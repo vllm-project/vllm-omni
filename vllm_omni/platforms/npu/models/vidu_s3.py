@@ -65,7 +65,19 @@ def get_refiner_laser_attention(config: OmniDiffusionConfig) -> Callable[..., Te
         logger.warning_once("Vidu LaserAttention requires MindIE-SD. Keeping the default attention backend.")
         return None
 
-    return attention_forward
+    def laser_attention(q: Tensor, k: Tensor, v: Tensor, *, scale: float) -> Tensor:
+        return attention_forward(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            head_first=True,
+            scale=scale,
+            opt_mode="manual",
+            op_type="ascend_laser_attention",
+            layout="BNSD",
+        )
+
+    return laser_attention
 
 
 _RUNTIME_ENTRYPOINTS = (

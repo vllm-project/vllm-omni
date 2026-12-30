@@ -370,16 +370,7 @@ class RefinerAttention(nn.Module):
     def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         """Attention over ``[batch, heads, tokens, head_dim]``, returning ``[tokens, heads, batch, head_dim]``."""
         if self._laser_attention is not None:
-            out = self._laser_attention(
-                q.contiguous(),
-                k.contiguous(),
-                v.contiguous(),
-                head_first=True,
-                scale=q.shape[-1] ** -0.5,
-                opt_mode="manual",
-                op_type="ascend_laser_attention",
-                layout="BNSD",
-            )
+            out = self._laser_attention(q, k, v, scale=q.shape[-1] ** -0.5)
             return out.permute(2, 1, 0, 3)
         return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
 

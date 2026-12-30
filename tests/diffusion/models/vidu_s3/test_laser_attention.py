@@ -57,6 +57,21 @@ def test_refiner_caller(setup_laser, monkeypatch, npu, a2, enabled):
         kernel.assert_not_called()
 
 
+def test_refiner_passes_only_tensors_and_scale_to_adapter(setup_laser, monkeypatch):
+    fallback, config, _ = setup_laser
+    config.model_config["enable_refiner_laser_attention"] = True
+    monkeypatch.setattr(dense_refiner, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    monkeypatch.setattr(layers, "Attention", Mock(return_value=fallback))
+    adapter = Mock(side_effect=lambda q, k, v, *, scale: q)
+    monkeypatch.setattr(vidu_s3, "get_refiner_laser_attention", lambda config: adapter)
+    with torch.device("meta"), set_current_diffusion_config(config):
+        layer = RefinerAttention(4096, 32, avatar=True, quantized=False)
+        q, k, v = (torch.empty(1, 17, 32, 128).transpose(1, 2) for _ in range(3))
+    assert layer.attend(q, k, v).shape == (17, 32, 1, 128)
+    adapter.assert_called_once_with(q, k, v, scale=128**-0.5)
+    fallback.assert_not_called()
+
+
 @pytest.mark.parametrize("soc", ["Ascend910B2C", "Ascend910B4", "Ascend910_9391", "Ascend950", "Ascend310P3"])
 def test_a2_only(monkeypatch, soc):
     npu = SimpleNamespace(get_device_name=lambda device: soc)
