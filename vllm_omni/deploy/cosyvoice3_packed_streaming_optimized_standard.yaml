@@ -8,6 +8,7 @@
 base_config: cosyvoice3_packed_streaming.yaml
 stages:
   - stage_id: 0
+    # S3 uses CUDA graphs by default with frame buckets of 256, 512, and 1024.
     max_num_seqs: 32
     hf_overrides:
       cosyvoice3_sampling_mode: standard

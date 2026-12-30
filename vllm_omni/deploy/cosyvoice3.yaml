@@ -39,6 +39,7 @@ connectors:
 
 stages:
   - stage_id: 0
+    # S3 uses CUDA graphs by default with frame buckets of 256, 512, and 1024.
     # Stage 0 batches short references by default on CUDA. To restore frontend
     # extraction (COSYVOICE3_TRT or ORT), uncomment the override below.
     # hf_overrides:

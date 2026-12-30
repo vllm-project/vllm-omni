@@ -188,13 +188,13 @@ def _stage0_enabled(config, model_config) -> bool:
 
 
 def can_batch_reference(config, model_config, waveform, rate) -> bool:
-    # S3 has 644 log-mel frames per graph. Longer clips need the original
+    # Each S3 log-mel frame spans 240 source samples. Longer clips use the original
     # segmentation logic. Short clips need enough samples for fbank and reflection.
     return (
         _stage0_enabled(config, model_config)
         and rate == 24000
         and waveform.ndim == 1
-        and 960 < len(waveform) <= 644 * 240
+        and 960 < len(waveform) <= 1024 * 240
     )
 
 
@@ -1317,7 +1317,7 @@ class CosyVoice3Model(
 
             model, _, _ = CosyVoice3MultiModalProcessor._ensure_s3_model()
             path = os.path.join(self.model_dir, self.config.campplus_onxx_path)
-            self._reference_encoder = ReferenceEncoder(model, path)
+            self._reference_encoder = ReferenceEncoder(model, path, max_num_seqs=self._max_num_seqs)
 
         return self._reference_encoder.run([wave.reshape(-1) for wave in waves])
 

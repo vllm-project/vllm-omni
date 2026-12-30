@@ -7,6 +7,8 @@ the same graph for another group. Only the conditioning sent to Flow needs
 to return to the host.
 """
 
+from itertools import product
+
 import numpy as np
 import torch
 from s3tokenizer.utils import _mel_filters
@@ -76,12 +78,8 @@ def _packed_mel(x, sizes, n, h, p, win, bank):
     return y, counts
 
 
-class _SpeakerEncoder(BatchedCampplus):
-    frame_buckets = (512, 640)
-
-
 class ReferenceEncoder:
-    def __init__(self, model, campplus_path: str):
+    def __init__(self, model, campplus_path: str, *, max_num_seqs: int):
         self.s3 = model
         self.device = torch.device("cuda", torch.accelerator.current_device_index())
         self.s3.encoder.freqs_cis = self.s3.encoder.freqs_cis.to(self.device)
@@ -90,14 +88,16 @@ class ReferenceEncoder:
         self.speech_window = torch.hann_window(1920, dtype=torch.float32).cuda()
         self.log_bank = _mel_filters(self.device, 128).T.contiguous()
         self.speech_bank = _get_mel_basis(24000, 1920, 80, 0, None, "cpu").cuda().T.contiguous()
-        self.camp = _SpeakerEncoder.from_onnx(campplus_path, self.device)
-
+        self.batch_buckets = tuple(1 << i for i in range((max_num_seqs - 1).bit_length())) + (max_num_seqs,)
+        self.frame_buckets = (256, 512, 1024)
+        self.camp = BatchedCampplus.from_onnx(campplus_path, self.device)
+        self.camp.frame_buckets = self.frame_buckets
         self.camp.capture_graphs()
         self.graphs = {}
         pool = torch.cuda.graph_pool_handle()
-        for b in (16, 8, 4, 2, 1):
-            x = torch.zeros((b, 128, 644), device=self.device, dtype=torch.float32)
-            n = torch.full((b,), 644, device=self.device, dtype=torch.int32)
+        for b, frames in product(reversed(self.batch_buckets), reversed(self.frame_buckets)):
+            x = torch.zeros((b, 128, frames), device=self.device, dtype=torch.float32)
+            n = torch.full((b,), frames, device=self.device, dtype=torch.int32)
 
             def forward(x=x, n=n):
                 v, z = self.s3.encoder(x, n)
@@ -112,7 +112,7 @@ class ReferenceEncoder:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
                 codes, lens = forward()
-            self.graphs[b] = (x, n, codes, lens, graph)
+            self.graphs[b, frames] = (x, n, codes, lens, graph)
 
     @torch.inference_mode()
     def run(self, wavs: list[torch.Tensor]):
@@ -134,17 +134,23 @@ class ReferenceEncoder:
         )
         mels = _packed_mel(resampled, sizes_16k, 400, 160, 200, self.log_window, self.log_bank)
         tokens = []
-        for i in range(0, len(sizes), 16):
-            part = mels[i : i + 16]
-            sz = next(k for k in [1, 2, 4, 8, 16] if k >= len(part))
-            inp, n, codes, lens, graph = self.graphs[sz]
+        max_batch = self.batch_buckets[-1]
+        for i in range(0, len(sizes), max_batch):
+            part = mels[i : i + max_batch]
+            frame_counts = [m.shape[1] for m in part]
+            longest = max(frame_counts)
+            sz = next(k for k in self.batch_buckets if k >= len(part))
+            frames = next(k for k in self.frame_buckets if k >= longest)
+            inp, n, codes, lens, graph = self.graphs[sz, frames]
             inp.zero_()
-            n.copy_(_upload([m.shape[1] for m in part] + [644] * (sz - len(part))))
+            n.copy_(_upload(frame_counts + [frames] * (sz - len(part))))
             for row, m in enumerate(part):
                 inp[row, :, : m.shape[1]].copy_(m)
             graph.replay()
             owned = codes[: len(part)].clone()
-            tokens.extend([t[:length].to(torch.int32) for t, length in zip(owned, lengths[i : i + 16], strict=True)])
+            tokens.extend(
+                [t[:length].to(torch.int32) for t, length in zip(owned, lengths[i : i + max_batch], strict=True)]
+            )
         feats, counts = _packed_mel(x, sizes, 1920, 480, 720, self.speech_window, self.speech_bank)
         embeddings = torch.stack(self.camp.embed([(t, 24000) for t in waves]))
         speakers = embeddings.cpu()

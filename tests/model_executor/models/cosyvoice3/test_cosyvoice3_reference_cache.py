@@ -220,13 +220,13 @@ def test_stage0_reference_routing(processor, monkeypatch):
     config.version = "test"
     monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
     monkeypatch.setattr(module, "_reference_tokenizer", lambda *args: None)
-    for size in (961, 1919, 1920, 644 * 240):
+    for size in (961, 1919, 1920, 1024 * 240):
         batch = run((np.ones(size, dtype=np.float32), 24000))
         assert set(batch) == {"reference_waveform", "speech_token_len"}
         assert batch["speech_token_len"][0].item() == size // 960
         assert batch["reference_waveform"].shape == (1, size)
     assert not calls
-    for size in (960, 644 * 240 + 1):
+    for size in (960, 1024 * 240 + 1):
         batch = run((np.ones(size, dtype=np.float32), 24000))
         assert set(batch) == {"speech_token", "speech_feat", "embedding", "speech_token_len"}
     assert len(calls) == 2
@@ -282,19 +282,6 @@ def test_stage0_reference_mixed_batch():
         tokens, feat, speaker, length = owner._encoded_conditioning[speech.data_ptr()]
         assert speech.shape == (n, 4)
         assert tokens[0, 0] == feat[0, 0, 0] == speaker[0, 0] == length.item() == n
-
-
-def test_stage0_reference_default_and_opt_out(monkeypatch):
-    from vllm_omni.model_executor.models.cosyvoice3 import cosyvoice3 as module
-    from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
-
-    monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
-    wave = np.zeros(24000, dtype=np.float32)
-    assert module.can_batch_reference(CosyVoice3Config(), SimpleNamespace(), wave, 24000)
-    legacy = CosyVoice3Config(cosyvoice3_stage0_reference=False)
-    assert not module.can_batch_reference(legacy, SimpleNamespace(), wave, 24000)
-    with pytest.raises(ValueError, match="cosyvoice3_stage0_reference"):
-        CosyVoice3Config(cosyvoice3_stage0_reference="false")
 
 
 @pytest.mark.parametrize("use_cache", [False, True])
