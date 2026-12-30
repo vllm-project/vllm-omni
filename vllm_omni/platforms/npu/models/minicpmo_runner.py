@@ -119,7 +119,6 @@ def _align_prefill_graphs(config: VllmConfig) -> frozenset[int]:
     limit = max(buckets, default=0)
     boundaries = range(16, limit + 1, 16)
     if shared and not coordinated and buckets.issuperset(range(8, limit + 1, 8)):
-        # Keep the short decode bucket only when truncation freed a capture slot.
         keep_eight = len(buckets) < len(sizes)
         buckets.difference_update(end - 8 for end in boundaries if end > 16 or not keep_eight)
         buckets.update(end - 1 for end in boundaries)
@@ -128,7 +127,6 @@ def _align_prefill_graphs(config: VllmConfig) -> frozenset[int]:
     if shared:
         compilation.cudagraph_capture_sizes = compilation.prefill_cudagraph_capture_token_sizes.copy()
         compilation.max_cudagraph_capture_size = limit
-    # Rank coordination can change padding after the local alignment check.
     if coordinated:
         return frozenset(range(1, limit + 1))
     return frozenset(

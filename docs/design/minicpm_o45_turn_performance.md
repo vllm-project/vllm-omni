@@ -53,9 +53,10 @@ tokens per batch, without reducing the 40960-token context. With a
 sparse or separate prefill grid, a batch that would cross an alignment
 boundary falls back instead of adding more capture sizes. Dense shared
 grids keep the 8-token bucket only if truncation frees a capture slot.
-With data or prefill context parallelism above one, prefill bypasses
-replay because cross-rank padding can change the local shape. Longer
-prefills use the regular forward path. A long prompt sharing a batch with
+With `data_parallel_size > 1`, prefill bypasses replay because cross-rank
+padding can change the local shape. MRv2 requires
+`prefill_context_parallel_size=1` and rejects larger values at startup.
+Longer prefills use the regular forward path. A long prompt sharing a batch with
 decode uses eager execution even for a short final chunk. All-visual
 prefills with `minicpmo_visual_a16_prefill` also bypass graph replay.
 The retired `minicpmo_prefill_graph_startup` option emits a warning.
