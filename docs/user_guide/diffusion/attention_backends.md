@@ -181,7 +181,11 @@ were close enough that users should benchmark their exact model and shape.
 
 This experimental path requires a BF16 checkpoint, the Ascend Laser backend
 (`MINDIE_SD_FA_TYPE=ascend_laser_attention`) and the matching
-[MindIE-SD Laser operators and encoder](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1296).
+[MindIE-SD Ulysses encoder](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1296).
+Install the [QK operators](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1200) for QK INT8.
+PV INT8 also needs `laser_pv_only` for BF16 Q/K or `laser_vpack` and `laser_pv_fuse` for INT8 Q/K.
+The [integration snapshot](https://gitcode.com/dangkan/MindIE-SD/tree/d1bf7500df9340eb7acea50b2d3f7722353e5606)
+contains the encoder and all native operators for building the full combination.
 Use the same settings on every worker before the model loads. Each setting accepts `0` or `1`.
 
 `ATTN_QUANT_PROJECTION` selects BF16 (0) or dynamic INT8 (1) computation for the main DiT's
