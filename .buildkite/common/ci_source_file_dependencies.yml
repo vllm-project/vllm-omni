@@ -786,11 +786,23 @@ source_file_dependencies:
   diffusion_layers:
     - tests/diffusion/layers/
     - tests/diffusion/test_denoise_graph_device.py
+    - tests/diffusion/test_device_reduction.py
     - tests/diffusion/test_diffusion_engine.py
     - tests/diffusion/test_diffusion_model_runner.py
     - tests/diffusion/test_diffusion_step_pipeline.py
     - tests/diffusion/test_graphed_forward_device.py
+    - tests/diffusion/test_mossimage_ops.py
+    - tests/diffusion/test_wan_device_reduction.py
     - vllm_omni/diffusion/layers/
+    - vllm_omni/diffusion/attention/schedule.py
+    - vllm_omni/diffusion/data.py
+    - vllm_omni/diffusion/executor/
+    - vllm_omni/diffusion/ipc.py
+    - vllm_omni/diffusion/media.py
+    - vllm_omni/diffusion/models/mossimage/ops.py
+    - vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py
+    - vllm_omni/diffusion/postprocess/
+    - vllm_omni/entrypoints/openai/video_api_utils.py
     - vllm_omni/diffusion/cuda_graph.py
     - vllm_omni/diffusion/graph.py
     - vllm_omni/diffusion/diffusion_engine.py

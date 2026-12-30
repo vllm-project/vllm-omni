@@ -131,6 +131,24 @@ def test_ready_pipeline_edits_still_filter_jobs() -> None:
     assert set(selected) < set(_ready_commands(None))
 
 
+@pytest.mark.parametrize(
+    ("module", "implementation"),
+    [
+        ("test_device_reduction.py", "postprocess/device_reduction.py"),
+        ("test_wan_device_reduction.py", "postprocess/media.py"),
+        ("test_mossimage_ops.py", "models/mossimage/ops.py"),
+    ],
+)
+def test_ready_routes_top_level_diffusion_cuda_tests(module: str, implementation: str) -> None:
+    target = f"tests/diffusion/{module}"
+    for changed in (target, f"vllm_omni/diffusion/{implementation}"):
+        commands = _ready_commands([changed])
+        assert any(
+            "core_model and cuda" in command and target in discover_test_files(command, Path.cwd())
+            for command in commands
+        ), changed
+
+
 def test_ready_cpu_directory_jobs_cover_the_full_suite_once() -> None:
     changed = [
         "tests/diffusion/attention/",
