@@ -23,10 +23,10 @@ def make_transformer(dtype: torch.dtype = torch.float32) -> nn.Module:
     return module
 
 
-def make_adapter(alpha: float | None) -> dict[str, torch.Tensor]:
+def make_adapter(alpha: float | None, dtype: torch.dtype = torch.float32) -> dict[str, torch.Tensor]:
     adapter = {
-        "transformer.proj_out.lora_A.weight": torch.ones(2, 1),
-        "transformer.proj_out.lora_B.weight": torch.ones(1, 2),
+        "transformer.proj_out.lora_A.weight": torch.ones(2, 1, dtype=dtype),
+        "transformer.proj_out.lora_B.weight": torch.ones(1, 2, dtype=dtype),
     }
     if alpha is not None:
         adapter["transformer.proj_out.alpha"] = torch.tensor(alpha)
@@ -98,17 +98,20 @@ def test_wan_fp16_scale_does_not_overflow_before_matmul(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("alpha", "bad_b", "error"),
+    ("alpha", "a_dtype", "bad_b", "error"),
     [
-        (6.0, torch.ones(2, 2), "shape"),
-        (6.0, torch.full((1, 2), 12000.0), "non-finite"),
-        (None, torch.ones(1, 2, dtype=torch.float16), "dtype"),
-        (2.0, torch.ones(1, 2, dtype=torch.float16), "dtype"),
+        pytest.param(6.0, torch.float32, torch.ones(2, 2), "shape", id="shape"),
+        pytest.param(6.0, torch.float32, torch.full((1, 2), 12000.0), "non-finite", id="fp16-overflow"),
+        pytest.param(None, torch.float32, torch.ones(1, 2, dtype=torch.float16), "dtype", id="mixed-no-alpha"),
+        pytest.param(2.0, torch.float32, torch.ones(1, 2, dtype=torch.float16), "dtype", id="mixed-unit-scale"),
+        pytest.param(1.0, torch.float32, torch.ones(1, 2, dtype=torch.float16), "dtype", id="mixed-non-unit"),
+        pytest.param(None, torch.int8, torch.ones(1, 2, dtype=torch.int8), "dtype", id="int-no-alpha"),
+        pytest.param(2.0, torch.int8, torch.ones(1, 2, dtype=torch.int8), "dtype", id="int-unit-scale"),
+        pytest.param(1.0, torch.int8, torch.ones(1, 2, dtype=torch.int8), "dtype", id="int-non-unit"),
     ],
-    ids=["shape", "fp16-overflow", "mixed-no-alpha", "mixed-unit-scale"],
 )
 def test_wan_second_error_leaves_first_adapter_unfused(
-    tmp_path: Path, alpha: float | None, bad_b: torch.Tensor, error: str
+    tmp_path: Path, alpha: float | None, a_dtype: torch.dtype, bad_b: torch.Tensor, error: str
 ) -> None:
     pipeline = WanLoraLoaderMixin()
     pipeline.has_transformer_2 = True
@@ -116,7 +119,7 @@ def test_wan_second_error_leaves_first_adapter_unfused(
     pipeline.transformer_2 = make_transformer(torch.float16)
     high, low = tmp_path / "high.safetensors", tmp_path / "low.safetensors"
     save_file(make_adapter(1.0), high)
-    invalid = make_adapter(alpha)
+    invalid = make_adapter(alpha, dtype=a_dtype)
     invalid["transformer.proj_out.lora_B.weight"] = bad_b
     save_file(invalid, low)
 

@@ -49,15 +49,24 @@ def get_converter_by_pipeline(pipeline):
     return None
 
 
+def _lora_factors(
+    state_dict: dict[str, torch.Tensor],
+    a_key: str,
+    b_key: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    a, b = state_dict[a_key], state_dict[b_key]
+    if a.dtype != b.dtype or not a.is_floating_point():
+        raise ValueError(f"LoRA weights {a_key!r} and {b_key!r} require the same floating-point dtype.")
+    return a, b
+
+
 def _lora_product(
     state_dict: dict[str, torch.Tensor],
     a_key: str,
     b_key: str,
     compute_device: torch.device | None,
 ) -> torch.Tensor:
-    a, b = state_dict[a_key], state_dict[b_key]
-    if a.dtype != b.dtype or not a.is_floating_point():
-        raise ValueError(f"LoRA weights {a_key!r} and {b_key!r} require the same floating-point dtype.")
+    a, b = _lora_factors(state_dict, a_key, b_key)
     if compute_device is not None and compute_device.type != "cpu":
         a, b = a.to(compute_device), b.to(compute_device)
     return torch.matmul(b, a)
@@ -366,8 +375,8 @@ def _scale_wan_lora(state_dict: dict[str, torch.Tensor]) -> tuple[dict[str, torc
             continue
         has_non_unit_scale = True
         a_key, b_key = f"{base}.lora_A.weight", f"{base}.lora_B.weight"
-        a, b = state_dict[a_key], state_dict[b_key]
-        dtype = torch.promote_types(torch.promote_types(a.dtype, b.dtype), torch.float32)
+        a, b = _lora_factors(state_dict, a_key, b_key)
+        dtype = torch.promote_types(a.dtype, torch.float32)
         scaled[a_key] = a.to(dtype)
         scaled[b_key] = b.to(dtype) * scale
         bias_key = f"{base}.lora_B.bias"
