@@ -2110,7 +2110,16 @@ completed calls participate in Qwen dialogue.
 
 Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel
 event. Its `runtime_config_for_function_output` places the result on a later
-frame of the request that is still open.
+frame of the request that is still open. If two or more calls were pending
+at the same time, each result includes its original function name and arguments
+alongside the output, for example
+`<TOOL_RESPONSE>[{"name":"temperature","arguments":{"city":"Tokyo"},"output":29}]</TOOL_RESPONSE>`.
+A result can therefore reach the next frame before an earlier call returns.
+The session remembers the overlap until each call settles, including a timeout
+or cancellation. Suppressed retries retain this context and count as overlapping
+with any pending calls. If the session call limit refuses a new call, the
+model has still seen the second request, so the pending result also carries
+its source. Isolated results keep the original value-only list.
 
 The application-side `DuplexToolRunner` must consume events before generation
 starts. It delivers tool output independently of generation, but only requests
@@ -2896,12 +2905,21 @@ cancels its tasks and releases its recordings.
 The [default CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
 uses `minicpmo_5_5.yaml` for both session modes. Checkpoint discovery reads
 the selected pipeline from the same file as an explicit launch.
+The optional [H200 deployment profile](gh-file:vllm_omni/deploy/minicpmo_5_5_h200.yaml)
+restores the 32-session, 98,304-token duplex profile on larger GPUs.
 With `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`,
 the three-stage speech pipeline runs the full BF16 Thinker on GPU 0
 and shares GPU 1 between the Talker and vocoder. Set it to `thinker`
 for the eager TP2 Thinker with up to eight text-only sessions or
 `turn` for turn-based speech with FP16 Flow and HiFT.
-The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
+On Ascend, `turn` and `thinker` select an eager TP2 Thinker from the
+same file. The Thinker-only profile uses an 8,192-token context and
+does not require the speech decoder.
+
+The separate `minicpmo_5_5_audio.yaml` runs TP2 speech with an eight-session
+limit shared by all three stages. On CUDA, only the Talker enables
+decode graphs. Its 13-frame step matches the opening codec block described
+below. The eager FP32 vocoder caches one reference setup per worker.
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
 Thinker-only pipeline independently of the default profile.
 Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
@@ -3059,7 +3077,7 @@ into the fixed convolution filters before capture. With `tts_hift_fp16`
 enabled, it also casts the waveform decoder's filters once while keeping
 the pitch predictor in its native precision.
 The Thinker admits one new prefill per scheduling step to limit the cost
-of uncommon batch layouts. Up to 32 sessions can remain active and
+of uncommon batch layouts. Up to 16 sessions can remain active and
 share decode steps.
 
 With `duplex_cache_ref_audio` enabled and no LoRA, each Thinker worker
@@ -3123,9 +3141,9 @@ interval between packets. Compare playback deadlines and audio duration
 alongside packet latency.
 
 The default `duplex` profile uses the same speech and sampling settings for all
-sessions. All three stages share the 32-session limit. The
+sessions. All three stages share the 16-session limit. The
 Thinker captures decode graphs for batches of one through eight and
-for larger batches up to 32. For repeated sampling policies it replays
+for larger batches up to 16. For repeated sampling policies it replays
 temperature, top-k, top-p and softmax in a CUDA graph. Random draws and
 the check for the end of a chunk stay outside the graph.
 
@@ -3233,9 +3251,28 @@ repeat suppression and interruption policy. MiniCPM-o 4.5 advertises
 `tool_mode: none`.
 
 Accepted Venus results are tokenized as `<backend>result</backend>` into a
-bounded private runtime queue. The delimiters are encoded separately; reserved
-token spellings inside the result body are encoded as ordinary text, preserving
-their readable content without adding model control tokens.
+bounded private runtime queue. When delegations overlap across turns, the
+frame carries the original question from the session ledger and the answer,
+for example `<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>`.
+If JSON escaping would overflow the remaining queue, Venus tries a literal
+`Question: …` line followed by `Answer: …` with a JSON string on the final
+line. Both formats carry the entire original question and answer. They
+remain self-contained after interruption or sliding-window eviction.
+Protocol tags in either field are encoded as ordinary text.
+
+Before publishing an overlapping call, Venus checks that each question fits
+in an empty queue with room for a terminal notice. If either cannot fit,
+the model has already seen both questions and a bare answer would be
+ambiguous. Venus emits `invalid_delegate` for a new call or
+`duplex.function_call.suppressed` for a retry of an abandoned call,
+then closes the session with `tool_call_lifecycle`. No second call is
+dispatched. Pending calls are released and late answers are rejected.
+Repeating a still-pending call does not create a second question and
+does not close the session. If the session call limit prevents dispatch
+but the labels fit, the session stays open and the pending answer still
+carries its question.
+The queue still applies backpressure. A client whose result cannot fit
+even after the queue drains must retry with a shorter answer.
 Results wait for a projected turn-end or genuine model-listen boundary;
 synthetic segment-complete listen events only schedule another unit and leave
 the result queued. Closing a delegate span alone does not end the foreground turn.

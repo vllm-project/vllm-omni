@@ -549,19 +549,30 @@ Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5
 Set `MODEL_PATH` to a checkpoint with
 `text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
 starts three-stage realtime speech with CUDA graphs and pipelined
-synthesis. This is the `duplex` profile. It needs two BF16-capable GPUs
-and more than 80 GB of memory on GPU 0. On two 80 GB H100s, use one
-of the TP2 profiles below.
+synthesis. For this `duplex` profile, use two BF16-capable GPUs with
+more than 80 GB on GPU 0. On two 80 GB H100s, use one of the
+[TP2 launch commands](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md#command)
+to shard the Thinker across both GPUs.
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
     --stage-init-timeout 1800 --init-timeout 1800
 ```
 
-This profile runs the full BF16 Thinker on GPU 0 with a memory fraction
-of 0.91 and a 98,304-token context.
+This profile runs the full BF16 Thinker (TP1) on GPU 0 with a memory fraction
+of 0.94, a 32,768-token context, a 2,048-token batch budget, and
+`skip_mm_profiling: true` to leave more room for the KV cache.
 The Talker and causal vocoder share GPU 1 with fractions of 0.25 and 0.58.
-The 32-session admission limit does not guarantee 32 full contexts.
+All three stages share a 16-session limit (`max_sessions: 16`,
+`max_num_seqs: 16`), which does not guarantee 16 full contexts, and skipping
+multimodal profiling omits the startup estimate for multimodal activations.
+On larger GPUs, you can use the
+[H200 deployment profile](gh-file:vllm_omni/deploy/minicpmo_5_5_h200.yaml).
+From the repository root, pass
+`--deploy-config vllm_omni/deploy/minicpmo_5_5_h200.yaml` (with
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`) to retain the
+32-session, 98,304-token context, 8,192-token batch budget, and 0.91 memory
+fraction profile with multimodal profiling enabled.
 The Thinker selects `attention_config.flash_attn_version: 3` for Hopper
 (SM90). On other CUDA architectures, override this setting in a deployment
 overlay if needed. Scaled JPEG decoding can change image pixels. Set
@@ -590,6 +601,11 @@ For the previous eight-session, text-only TP2 deployment, set
 across both GPUs in eager mode. For TP2 speech, use
 `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`. The Talker
 shares GPU 0 with the Thinker and the vocoder shares GPU 1.
+On CUDA, the Talker uses decode graphs and a 4 GiB KV cache. It can
+send the first 13 codec frames to the vocoder in one step. Subsequent
+units contain up to 25 frames. The TP2 Thinker and FP32 vocoder stay
+in eager mode.
+
 The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
 both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
 their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
@@ -788,8 +804,11 @@ graph capture. A successful request does not guarantee gap-free playback.
 
 The same `minicpmo_5_5.yaml` also serves turn-based chat completions and TTS.
 Select a profile at startup and restart the server to switch profiles.
-For `turn`, install `s3tokenizer==0.3.0` and make
+For `turn`, install `s3tokenizer==0.3.0`. On CUDA, also make
 `nvidia-cuda-mps-control` available on the executable path.
+On Ascend A3, the NPU settings in the same YAML disable CUDA MPS and
+use an eager TP2 Thinker across devices 0 and 1, with the Talker on
+device 0 and one Code2Wav worker on device 1.
 
 ```bash
 VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
@@ -799,7 +818,7 @@ VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
 
 For high concurrency this command starts four API processes sharing one
 set of stage workers. Keep one API process for realtime duplex.
-Turn mode gives the BF16 Thinker GPU 0 with `gpu_memory_utilization: 0.93`
+On CUDA, turn mode gives the BF16 Thinker GPU 0 with `gpu_memory_utilization: 0.93`
 to leave room for its KV cache on an RTX 6000D. The Talker shares GPU 1
 with two Code2Wav replicas running FP16 Flow/HiFT at `token2wav_cfg_rate: 0.25`.
 On larger GPUs such as H200 or L20X, you can restore the previous placement

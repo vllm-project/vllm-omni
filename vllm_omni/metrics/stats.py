@@ -870,8 +870,7 @@ class OrchestratorAggregator:
         stats = self._as_stage_request_stats(stage_id, req_id, metrics, final_output_type)
         assert stats.stage_id is not None
         self.stage_total_tokens[stats.stage_id] += int(stats.num_tokens_out)
-        if stats.stage_id == 0:
-            self.stage_total_tokens[stats.stage_id] += int(stats.num_tokens_in)
+        self.stage_total_tokens[stats.stage_id] += int(stats.num_tokens_in)
         self.stage_events.setdefault(str(stats.request_id), []).append(stats)
 
         self.record_transfer_rx(stats)
@@ -986,13 +985,10 @@ class OrchestratorAggregator:
         self.last_finish_ts = max(self.last_finish_ts, _t1)
         e2e_ms = (_t1 - _t0) * 1000.0
 
-        # Sum tokens from all stages for this request
-        # Include input tokens from stage 0 + output tokens from all stages
         total_tokens = 0
         if rid_key in self.stage_events:
             for evt in self.stage_events[rid_key]:
-                if evt.stage_id == 0:
-                    total_tokens += int(evt.num_tokens_in)
+                total_tokens += int(evt.num_tokens_in)
                 total_tokens += int(evt.num_tokens_out)
 
         self.e2e_total_ms += e2e_ms

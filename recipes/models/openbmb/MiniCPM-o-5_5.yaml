@@ -19,7 +19,7 @@ meta:
     ascend_910b: ascend_910b2
     ascend_950dt: ascend_950dt
   hardware:
-    h100: verified
+    h100: supported
     ascend_910b: supported
     ascend_950dt: supported
   supported_variants:
@@ -94,10 +94,11 @@ variants:
     label: "Speech (CUDA graphs)"
     precision: bf16
     vram_minimum_gb: 240
-    supported_hardware: *cuda_pairs
+    supported_hardware: [h200, b200, gb200, b300, gb300]
     description: >-
-      Realtime speech with CUDA graphs and pipelined synthesis. GPU 0 needs
-      more than 80 GB for the unsharded BF16 Thinker, KV cache and graphs.
+      Realtime speech with CUDA graphs and pipelined synthesis for up to
+      16 sessions with a 32,768-token context. Allow more than 80 GB on
+      GPU 0 for the unsharded BF16 Thinker, KV cache and graphs.
     extra_env:
       VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: "duplex"
   turn:
@@ -306,9 +307,9 @@ troubleshooting:
     when:
       hardware: [h100]
     body: |
-      Without a profile selector the runtime starts graph-based speech.
-      Use the TP2 speech deployment or the TP2 Thinker to split the weights
-      across both GPUs.
+      Launching without a profile selector places the entire Thinker on GPU 0.
+      On two 80 GB H100s, select Speech (TP2) or Thinker only (TP2) to split
+      the weights across both GPUs.
 
 omni:
   port: 8099
@@ -379,9 +380,10 @@ guide: |
 
   ### NVIDIA prerequisites
 
-  - Use two visible NVIDIA GPUs per server. On two 80 GB H100s, choose
-    TP2 speech or Thinker only. Without a profile selector the runtime
-    defaults to CUDA-graph speech.
+  - Use two visible NVIDIA GPUs per server. On two 80 GB H100s, select
+    TP2 speech or the TP2 Thinker. Without a profile selector the runtime
+    defaults to CUDA-graph speech (`minicpmo_5_5.yaml`), which places the
+    full Thinker on GPU 0.
   - Use a trusted checkpoint with `text_model_type: qwen3_5_moe_text` and
     `downsample_mode: 16x`. For a local snapshot, replace
     `openbmb/MiniCPM-o-5_5` with the same path in the server, client and
@@ -399,7 +401,8 @@ guide: |
   | --- | --- | --- | ---: | --- |
   | Speech (TP2) | Thinker rank 0 + Talker | Thinker rank 1 + vocoder | 98,304 | 8 realtime sessions |
   | Thinker only (TP2) | Thinker rank 0 | Thinker rank 1 | 98,304 | 8 realtime sessions |
-  | Speech (CUDA graphs) | Full Thinker | Talker + vocoder | 98,304 | 32 realtime sessions |
+  | Speech (CUDA graphs) | Full Thinker | Talker + vocoder | 32,768 | 16 realtime sessions |
+  | Speech (CUDA graphs, H200) | Full Thinker | Talker + vocoder | 98,304 | 32 realtime sessions |
   | Turn-based chat and TTS | Full Thinker | Talker + two vocoder replicas | 4,096 | 64 sequences per stage |
 
   The checkpoint's 262,144 positions exceed the serving limits above.
@@ -413,17 +416,27 @@ guide: |
   result before the next observation. The Talker's 4,096 positions per turn
   cover text conditions and audio codes.
 
-  **CUDA-graph speech** requires more than 80 GB on GPU 0. The unsharded
-  Thinker uses a memory fraction of 0.91. GPU 1 holds the Talker (0.25) and
-  vocoder (0.58). The profile targets FlashAttention 3 on Hopper. Check the
-  attention backend on other architectures.
+  **CUDA-graph speech** calls for more than 80 GB on GPU 0. The TP1 Thinker
+  uses a memory fraction of 0.94, a 32,768-token context and a 2,048-token
+  batch budget. With `skip_mm_profiling: true`, startup skips the estimate
+  for multimodal activations. Large inputs can exhaust GPU memory. GPU 1
+  holds the Talker (0.25) and vocoder (0.58). The profile targets
+  FlashAttention 3 on Hopper. Check the attention backend on other architectures.
+
+  For the previous 32-session, 98,304-token profile on larger GPUs, pass
+  `--deploy-config vllm_omni/deploy/minicpmo_5_5_h200.yaml` with
+  `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`.
 
   **Turn mode** serves `POST /v1/chat/completions`. The four API processes
   share one set of workers. The current layout gives the Thinker 0.93 of
   GPU 0 so its KV cache fits on an RTX 6000D. On GPU 1 the Talker uses 0.15
   and each Code2Wav replica uses 0.40.
 
-  ## NVIDIA qualification
+  ## NVIDIA validation history
+
+  The current TP2 speech profile awaits validation on two 80 GB H100s.
+  The earlier run predates Talker ngram decoding, CUDA decode graphs, the
+  4 GiB KV cache and the 13-frame opening block.
 
   The [H100 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/OpenBMB/MiniCPM-o-5_5-H100.md)
   records tests on two 80 GB H100s at `133588dc5`. TP2 speech completed five
@@ -438,5 +451,6 @@ guide: |
 
   - [MiniCPM-o 5.5 realtime API and turn-mode setup](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#minicpm-o-55)
   - [Deployment profiles](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5.yaml)
+  - [H200 deployment profile](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5_h200.yaml)
   - [TP2 speech deployment](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5_audio.yaml)
   - [Omni-DuplexEval benchmark](https://github.com/vllm-project/vllm-omni/blob/main/docs/cli/bench/serve.md#omni-duplexeval-realtime-benchmark)
