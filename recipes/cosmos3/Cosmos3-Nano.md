@@ -147,7 +147,7 @@ speed, but can increase quality loss. Setting `sea_max_consecutive_cached` to
 SeaCache keeps the residuals of recent computed steps for every guidance
 branch on the GPU. Set `"sea_offload_history": true` in `--cache-config` to
 keep them in pinned host memory instead; computed steps then copy the residual
-to the host and cached steps stream it back in chunks. This lowers GPU memory
+to the host and cached steps copy it back. This lowers GPU memory
 at the cost of host memory and transfer time, and does not change the result.
 
 To run **without** guardrails (you are responsible for license compliance),

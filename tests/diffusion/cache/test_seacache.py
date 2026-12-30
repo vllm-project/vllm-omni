@@ -481,8 +481,6 @@ def test_config_validation() -> None:
         SeaCacheConfig(max_consecutive_cached=-1)
     with pytest.raises(ValueError, match="offload_history"):
         SeaCacheConfig(offload_history=1)
-    with pytest.raises(ValueError, match="history_chunk_rows"):
-        SeaCacheConfig(history_chunk_rows=0)
 
 
 def test_sea_filter_matches_reference_equation() -> None:
@@ -558,9 +556,8 @@ def test_hook_skips_middle_steps_and_forces_endpoints() -> None:
     assert [step for step, _ in hook.state_manager._states["cond"].history] == [0, 3]
 
 
-@pytest.mark.parametrize("chunk_rows", [1, 3, 8, 65536])
 @pytest.mark.parametrize("residual_order", [0, 1, 2])
-def test_offloaded_history_matches_resident_history(chunk_rows: int, residual_order: int) -> None:
+def test_offloaded_history_matches_resident_history(residual_order: int) -> None:
     generator = torch.Generator().manual_seed(0)
     latents = [torch.randn(1, 2, 2, 2, 2, generator=generator) for _ in range(8)]
     outputs = []
@@ -576,7 +573,6 @@ def test_offloaded_history_matches_resident_history(chunk_rows: int, residual_or
                 residual_order=residual_order,
                 max_consecutive_cached=1,
                 offload_history=offload_history,
-                history_chunk_rows=chunk_rows,
             ),
         )
         hook.refresh(transformer)
