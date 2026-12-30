@@ -87,7 +87,7 @@ def test_flat_config_and_pipeline(tmp_path, checkpoint_config):
 
 
 @pytest.fixture
-def audio_encoder(checkpoint_config, monkeypatch):
+def speech_model(checkpoint_config, monkeypatch):
     decoder = torch.nn.Identity()
     decoder.make_empty_intermediate_tensors = None
     monkeypatch.setattr(hy_simulmt, "HYV3ForCausalLM", lambda **_: decoder)
@@ -101,17 +101,25 @@ def audio_encoder(checkpoint_config, monkeypatch):
         with_hf_config=lambda _, **kwargs: None,
     )
     with set_current_vllm_config(VllmConfig()):
-        model = HYV3SpeechForCausalLM(vllm_config=vllm_config)
-    return model.audio_encoder
+        return HYV3SpeechForCausalLM(vllm_config=vllm_config)
 
 
 @pytest.mark.parametrize(
     ("frames", "offsets"), [(800, [0, 104]), (801, [0, 104, 105]), (3000, [0, 104, 208, 312, 390])]
 )
-def test_encoder_window_boundaries(audio_encoder, frames, offsets):
+def test_encoder_window_boundaries(speech_model, frames, offsets):
+    audio_encoder = speech_model.audio_encoder
     assert audio_encoder.n_window_infer == 800
     metadata = audio_encoder.prepare_encoder_metadata([frames])
     assert metadata["cu_seqlens"].tolist() == offsets
+
+
+def test_embed_multimodal_preserves_frame_order(speech_model, monkeypatch):
+    encoded = torch.arange(96, dtype=torch.float32).reshape(3, 32)
+    monkeypatch.setattr(speech_model.audio_encoder, "forward_with_encoder_metadata", lambda *_: encoded)
+    monkeypatch.setattr(speech_model.audio_adapter, "forward", lambda frames: frames[::2])
+    (embedding,) = speech_model.embed_multimodal(audio_mel=[torch.zeros(128, 17)])
+    torch.testing.assert_close(embedding, encoded[[0, 2]])
 
 
 @pytest.mark.parametrize(
@@ -177,7 +185,8 @@ def test_invalid_batch_request(task, lang, samples, error):
 
 
 @pytest.mark.parametrize("chunks", [("<thi", "nk></think>Hello"), ("He", "llo")])
-def test_stream_strips_only_leading_think_scaffolding(chunks):
+def test_output_strips_only_leading_think_scaffolding(chunks):
+    assert HYV3SpeechForCausalLM.post_process_output("".join(chunks)) == "Hello"
     processor = HYV3SpeechForCausalLM.get_streaming_post_processor_cls()()
     assert processor.process_delta(chunks[0], False) + processor.process_delta(chunks[1], True) == "Hello"
 

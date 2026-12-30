@@ -32,9 +32,14 @@ curl --fail-with-body http://localhost:8000/v1/audio/transcriptions \
 ```
 
 The deployment uses one BF16 stage and greedy decoding, with a 64-token
-generation budget from the checkpoint configuration. The decoder and output
-head use upstream vLLM Hunyuan V3 numerics. The native head runs at the loaded
-model dtype even though the checkpoint enables the reference FP32 head.
+generation budget from the checkpoint configuration. A translation can hit
+this limit before the end of the clip. For longer clips, increase the output
+budget with a form field such as `-F max_completion_tokens=128` on either audio
+endpoint. The 30-second input limit still applies.
+
+The decoder and output head use upstream vLLM Hunyuan V3 numerics. The native
+head runs at the loaded model dtype even though the checkpoint enables the
+reference FP32 head.
 
 The audio tower resets convolution positions every 100 mel frames and groups
 eight such chunks per attention window. Convolution padding produces 13
