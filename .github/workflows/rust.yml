@@ -1,0 +1,60 @@
+name: Rust
+
+on:
+  pull_request:
+    branches: [main, "release/v*"]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  push:
+    branches: [main, "release/v*"]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Rust on Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and test the default workspace
+        run: |
+          rustc -vV
+          cargo build --workspace --locked
+          cargo test --workspace --locked
+
+      - uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: "3.12"
+
+      - name: Build and test with Python hooks
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          cargo build --workspace --locked --features rust-frontend/python-hooks
+          cargo test --workspace --locked --features rust-frontend/python-hooks

@@ -48,6 +48,13 @@ The second output line reports the embedded Python version, for example
 `Python 3.12`. This checks that the binary can initialize the interpreter
 without loading any models.
 
+## Continuous integration
+
+The [Rust workflow](../.github/workflows/rust.yml) runs on changes to
+`rust/` or the workflow itself. Native Linux x86_64 and ARM64 runners each
+build and test the workspace twice, first with default features and then
+with `rust-frontend/python-hooks` enabled against CPython 3.12.
+
 ## Extend the workspace
 
 - Add shared dependency versions to `[workspace.dependencies]` in the root
