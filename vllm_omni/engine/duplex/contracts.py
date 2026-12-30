@@ -363,6 +363,7 @@ class DuplexToolCall:
     call_id: str
     name: str
     arguments: str
+    response_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
