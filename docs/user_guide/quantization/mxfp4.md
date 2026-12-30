@@ -54,10 +54,11 @@ for the W4A4 and W8A8 storage contracts.
 
 ## MAGI-2 Preview on Ascend 950
 
-Install a [MindIE-SD build with the d256 kernels](../../design/module/diffusion/diffusion_model_integration.md#magi-2-preview-on-ascend-with-mindie-sd).
+Mixed precision requires a [MindIE-SD build with the d256 kernels](../../design/module/diffusion/diffusion_model_integration.md#magi-2-preview-on-ascend-with-mindie-sd).
 The NPU recipe in `recipes/SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md`
 includes the operator checks. For BF16, omit the quantization options and
-use a floating checkpoint.
+use a floating checkpoint. Preview keeps the native NPU BF16 path when
+the fused BF16 operator is unavailable on any participating rank.
 
 ### Online mixed precision
 
@@ -66,6 +67,8 @@ The first selects W4A4 with the 7.25 clip for routed experts and ordinary
 grouped projections. The second selects W8A8 for the four global and
 modality-specific shared projections per MoE layer. Attention is optional
 and uses a separate MXFP8 switch.
+Omit `act_quant` from MXFP4 metadata. The method fixes the activation
+format even when an online policy is supplied explicitly.
 
 ```bash
 MX='{"transformer":{"method":"mxfp4","mxfp4_scale_alg":2},"transformer.shared_experts":{"method":"mxfp8"},"default":null}'

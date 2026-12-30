@@ -461,6 +461,8 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
 
     path = Path(checkpoint_root) / "preview" / "config.json"
     disk_config = json.loads(path.read_text()).get("quantization_config") if path.is_file() else None
+    if component_config is not None and isinstance(disk_config, dict) and "act_quant" in disk_config:
+        raise TypeError("Preview derives activation precision from quant_method. Remove the act_quant override.")
     if isinstance(disk_config, dict) and "shared_experts" in disk_config:
         shared_disk = disk_config.pop("shared_experts")
         if not isinstance(shared_disk, dict) or str(shared_disk.get("quant_method")).lower() != "mxfp8":
@@ -483,7 +485,20 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
     return resolved
 
 
-def _check_preview_moe_backend(quant_config: QuantizationConfig | None) -> None:
+def _use_sd_bf16_moe(group: Magi2ParallelGroup) -> bool:
+    from .attention_parallel import agree_enabled
+    from .sd import check_local_moe_backend
+
+    try:
+        check_local_moe_backend(False)
+        available = True
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        logger.debug("MindIE-SD Preview BF16 operator unavailable: %s", exc)
+        available = False
+    return agree_enabled(group, available)
+
+
+def _check_preview_moe_backend(quant_config: QuantizationConfig) -> None:
     from .sd import check_local_moe_backend
 
     main = resolve_component_quant_config(quant_config, "transformer")
@@ -744,9 +759,6 @@ class Magi2Pipeline(
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
         model_config = MAGI2_PREVIEW_CONFIG
-        if current_omni_platform.is_npu():
-            group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
-            model_config = replace(model_config, npu=_npu_options(od_config, group, self.device_str))
         quant_config = _resolve_magi2_quant_config(od_config, self.checkpoint_root)
         if mmap_dlo and quant_config is not None:
             raise ValueError(
@@ -758,7 +770,16 @@ class Magi2Pipeline(
             )
         kv_quant_dtype = _resolve_kv_quant_dtype(od_config)
         if current_omni_platform.is_npu():
-            _check_preview_moe_backend(quant_config)
+            group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
+            model_config = replace(
+                model_config,
+                npu=_npu_options(od_config, group, self.device_str),
+                use_sd_bf16_moe=quant_config is None and _use_sd_bf16_moe(group),
+            )
+            if quant_config is not None:
+                _check_preview_moe_backend(quant_config)
+            elif not model_config.use_sd_bf16_moe:
+                logger.info("MAGI-2 Preview selected native NPU BF16 MoE")
         build_transformer = partial(
             Magi2PreviewTransformer, model_config, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype
         )

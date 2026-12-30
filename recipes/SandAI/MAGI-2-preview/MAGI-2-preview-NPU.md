@@ -37,11 +37,13 @@ below. It does not expand the qualification scope of the separate
 
 ### Ascend 950 Preview expert operators
 
-The original four-device results below predate this dependency. Use a
-MindIE-SD build with the public d256 operators for Preview. The tested
+The original BF16 profile works without the d256 operators. Preview
+selects fused BF16 only when every rank reports a usable operator.
+Otherwise it uses the native NPU MoE and separate shared projections.
+Mixed precision requires the public MindIE-SD d256 operators. The tested
 [SD snapshot](https://gitcode.com/Ascend/MindIE-SD/tree/d82eda8123b861ea3e43b3848aa5672799d05830)
 used CANN 9.3.0.P253, PyTorch 2.13.0+cpu and torch_npu 2.13.0.post1.
-The 3.3.4 wheel alone lacks the required kernels.
+The 3.3.4 wheel alone lacks these fused kernels.
 
 In an isolated matching development image with the Ascend toolkit
 environment loaded, build the two kernels and their PyTorch plugin.
@@ -64,7 +66,7 @@ export ASCEND_CUSTOM_OPP_PATH="$SD_OPS:${ASCEND_CUSTOM_OPP_PATH:-}"
 export LD_LIBRARY_PATH="$SD_OPS/op_api/lib:${LD_LIBRARY_PATH:-}"
 ```
 
-Set the operator paths before starting Python on every worker. From
+For fused execution, set the operator paths before starting Python on every worker. From
 the vLLM-Omni checkout, check registration and run the numerical tests
 on an allocated Ascend 950 device.
 
@@ -114,8 +116,7 @@ transformer layerwise offload.
 
 ## Historical software environment
 
-These versions describe the original four-device run. They predate the
-fused BF16 operator required by this branch.
+These versions describe the original four-device run using native BF16 MoE.
 
 | Item | Value |
 | --- | --- |

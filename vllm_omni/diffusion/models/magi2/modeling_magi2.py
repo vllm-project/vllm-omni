@@ -48,6 +48,7 @@ from .layers import (
     mhc_ops,
     try_fused_qkv,
 )
+from .layers.native.mh_moe import Magi2MultiHeadMoEBase
 from .parallel import Magi2SequenceDispatcher
 
 logger = init_logger(__name__)
@@ -263,20 +264,24 @@ class Magi2MultiHeadMoELayer(nn.Module):
         hidden = config.hidden_size
         project = partial(make_grouped_linear, hidden, hidden, dtype=config.params_dtype, quant_config=quant_config)
         self.split_linear = project(parallel_mode="column", prefix=f"{prefix}.split_linear")
-        self.moe_mlp = Magi2MultiHeadMoE(
-            Magi2MultiHeadMoEConfig(
-                hidden_size=config.hidden_size,
-                num_heads=moe.num_heads,
-                num_experts=moe.num_experts,
-                top_k=moe.top_k,
-                expert_intermediate_size=moe.expert_intermediate_size,
-                params_dtype=config.params_dtype,
-                score_func=moe.score_function,  # type: ignore[arg-type]
-                route_norm=moe.normalize_routing_weights,
-                route_scale=moe.routing_scale,
-            ),
-            **({"quant_config": quant_config, "prefix": f"{prefix}.moe_mlp"} if quant_config is not None else {}),
+        moe_config = Magi2MultiHeadMoEConfig(
+            hidden_size=config.hidden_size,
+            num_heads=moe.num_heads,
+            num_experts=moe.num_experts,
+            top_k=moe.top_k,
+            expert_intermediate_size=moe.expert_intermediate_size,
+            params_dtype=config.params_dtype,
+            score_func=moe.score_function,  # type: ignore[arg-type]
+            route_norm=moe.normalize_routing_weights,
+            route_scale=moe.routing_scale,
         )
+        self.moe_mlp: Magi2MultiHeadMoEBase
+        if quant_config is not None or config.use_sd_bf16_moe:
+            from .layers.npu.preview_mh_moe import Magi2MultiHeadMoE as SDMoE
+
+            self.moe_mlp = SDMoE(moe_config, quant_config=quant_config, prefix=f"{prefix}.moe_mlp")
+        else:
+            self.moe_mlp = Magi2MultiHeadMoE(moe_config)
         self.merge_linear = project(parallel_mode="row", prefix=f"{prefix}.merge_linear")
         self.fuse_shared = self.moe_mlp.fuses_shared_experts
         shared_config = resolve_component_quant_config(quant_config, "transformer.shared_experts")
@@ -797,7 +802,7 @@ class Magi2PreviewTransformer(nn.Module):
         modules = {f"transformer.{name}": layer for name, layer in self.named_modules()}
         for path in ignored:
             layer = modules.get(path)
-            if not isinstance(layer, (Magi2GroupedLinear, Magi2MultiHeadMoE)):
+            if not isinstance(layer, (Magi2GroupedLinear, Magi2MultiHeadMoEBase)):
                 raise ValueError(
                     f"ignored_layers requires an exact transformer path to a grouped linear or MoE, got {path!r}"
                 )
@@ -874,12 +879,12 @@ class Magi2PreviewTransformer(nn.Module):
         output = self.post_adapter(hidden_states, video_indices, audio_indices)
         return dispatcher.undispatch(output)
 
-    def _moe_for_weight(self, name: str) -> Magi2MultiHeadMoE | None:
+    def _moe_for_weight(self, name: str) -> Magi2MultiHeadMoEBase | None:
         if ".moe_mlp." not in name:
             return None
         module_name = name.split(".moe_mlp.", 1)[0] + ".moe_mlp"
         module = self.get_submodule(module_name)
-        return module if isinstance(module, Magi2MultiHeadMoE) else None
+        return module if isinstance(module, Magi2MultiHeadMoEBase) else None
 
     def validate_loaded_weights(self, loaded_names: set[str]) -> None:
         """Fail closed when the mmap loader misses a Preview tensor."""
@@ -950,13 +955,13 @@ class Magi2PreviewTransformer(nn.Module):
 
         if (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main":
             for module_name, module in self.named_modules():
-                if not isinstance(module, Magi2MultiHeadMoE):
+                if not isinstance(module, Magi2MultiHeadMoEBase):
                     continue
                 module.router.expert_bias.copy_(module.router.expert_bias_ema)
                 loaded.add(f"{module_name}.router.expert_bias")
 
         for module in self.modules():
-            if isinstance(module, Magi2MultiHeadMoE) and getattr(module, "mx_method", None) is None:
+            if isinstance(module, Magi2MultiHeadMoEBase) and getattr(module, "mx_method", None) is None:
                 module.prepare_bf16_weights()
 
         missing = set(targets) - loaded

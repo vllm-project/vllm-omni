@@ -78,15 +78,27 @@ def test_grouped_w4a4_keeps_existing_linear_dispatch(platform):
     assert group.spec == GroupedMXWeightSpec("mxfp4")
 
 
-def test_matching_mxfp4_checkpoint_preserves_online_policy():
+def test_matching_mxfp4_checkpoint_preserves_online_policy(platform):
     config = build_quant_config("mxfp4", ignored_layers=["skip"], w4a8_fallback_layers=["proj"])
-    assert resolve_quant_config_from_disk(config, {"quant_method": "mxfp4"}) is config
+    resolved = resolve_quant_config_from_disk(config, {"quant_method": "mxfp4"})
+    assert resolved is config
+    layer = GroupedLayer()
+    resolved.get_quant_method(layer, "group")
+    assert layer.spec.act_quant == "fp4"
 
 
 @pytest.mark.parametrize("activation", ["fp4", "fp8"])
 def test_mxfp4_has_no_activation_override(activation):
     with pytest.raises(TypeError, match="act_quant"):
         build_quant_config("mxfp4", act_quant=activation)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_grouped_serialized_mxfp4_rejects_fp8_activation_before_dispatch(auto):
+    disk = {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True, "act_quant": "fp8"}
+    active = None if auto else build_quant_config("mxfp4")
+    with pytest.raises(TypeError, match="act_quant"):
+        resolve_quant_config_from_disk(active, disk)
 
 
 def test_grouped_mxfp8_keeps_existing_expert_dispatch(platform):

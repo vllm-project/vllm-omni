@@ -34,7 +34,6 @@ def platform(mocker, monkeypatch):
     fake.get_torch_device.return_value = torch.device("cpu")
     for module in (pipeline, sd, mxfp4_config, mxfp8_config):
         monkeypatch.setattr(module, "current_omni_platform", fake)
-    monkeypatch.setattr(model, "Magi2MultiHeadMoE", Magi2MultiHeadMoE)
     return fake
 
 
@@ -51,8 +50,9 @@ def _mixed(offline=False):
     )
 
 
-def _tiny(quant):
-    cfg = Magi2PreviewConfig(
+def _tiny_config(use_sd_bf16_moe=False):
+    return Magi2PreviewConfig(
+        use_sd_bf16_moe=use_sd_bf16_moe,
         num_layers=2,
         hidden_size=128,
         head_dim=64,
@@ -68,7 +68,12 @@ def _tiny(quant):
             modality_shared_expert_intermediate_size=128,
         ),
     )
-    return model.Magi2PreviewTransformer(cfg, quant_config=quant, kv_quant_dtype="mxfp8")
+
+
+def _tiny(quant):
+    return model.Magi2PreviewTransformer(
+        _tiny_config(use_sd_bf16_moe=quant is None), quant_config=quant, kv_quant_dtype="mxfp8"
+    )
 
 
 def _write_config(root, config):
@@ -111,6 +116,20 @@ def test_preview_mxfp4_auto_detection_matches_shared_resolver(tmp_path, activati
         resolve_quant_config_from_disk(None, disk)
     with pytest.raises(TypeError, match="act_quant"):
         pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=None), tmp_path)
+
+
+@pytest.mark.parametrize("activation", ["fp4", "fp8"])
+def test_preview_active_online_policy_rejects_activation_override(tmp_path, activation):
+    disk = {
+        "quant_method": "mxfp4",
+        "is_checkpoint_mxfp4_serialized": False,
+        "mxfp4_scale_alg": 2,
+        "act_quant": activation,
+        "shared_experts": {"quant_method": "mxfp8", "is_checkpoint_mxfp8_serialized": False},
+    }
+    _write_config(tmp_path, disk)
+    with pytest.raises(TypeError, match="act_quant"):
+        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=_mixed()), tmp_path)
 
 
 def test_reject_w4a8_checkpoint(tmp_path):
@@ -349,26 +368,90 @@ def test_preflight_rejects_uniform_preview_experts(method):
         pipeline._check_preview_moe_backend(build_quant_config(method))
 
 
-@pytest.mark.parametrize("mixed", [True, False])
-def test_backend_preflight(mocker, monkeypatch, mixed):
+def test_backend_preflight(mocker, monkeypatch):
     path = "mindiesd.layers.mhmoe"
+    group = Magi2ParallelGroup(None, 1, 0)
     monkeypatch.setitem(sys.modules, path, None)
+    assert not pipeline._use_sd_bf16_moe(group)
     with pytest.raises(RuntimeError, match="MindIE-SD"):
-        pipeline._check_preview_moe_backend(_mixed() if mixed else None)
+        pipeline._check_preview_moe_backend(_mixed())
     backend = mocker.Mock()
     common = mocker.Mock()
     monkeypatch.setitem(sys.modules, path, backend)
     monkeypatch.setitem(sys.modules, path + ".mhmoe_common", common)
     check = common.is_op_backend_available
     check.return_value = False
+    assert not pipeline._use_sd_bf16_moe(group)
     with pytest.raises(RuntimeError, match="Ascend 950"):
-        pipeline._check_preview_moe_backend(_mixed() if mixed else None)
+        pipeline._check_preview_moe_backend(_mixed())
     check.return_value = True
-    pipeline._check_preview_moe_backend(_mixed() if mixed else None)
-    if mixed:
-        check.assert_called_with("local_moe_ffn_mixed_w4a4_w8a8", "aclnnLocalMoeFfnMixedW4a4W8a8")
-    else:
-        check.assert_called_with("local_moe_ffn_bf16", "aclnnLocalMoeFfnBf16")
+    pipeline._check_preview_moe_backend(_mixed())
+    check.assert_called_with("local_moe_ffn_mixed_w4a4_w8a8", "aclnnLocalMoeFfnMixedW4a4W8a8")
+    assert pipeline._use_sd_bf16_moe(group)
+    check.assert_called_with("local_moe_ffn_bf16", "aclnnLocalMoeFfnBf16")
+    agree = mocker.patch("vllm_omni.diffusion.models.magi2.attention_parallel.agree_enabled", return_value=False)
+    assert not pipeline._use_sd_bf16_moe(group)
+    agree.assert_called_once_with(group, True)
+
+
+@pytest.fixture
+def preview_startup(tmp_path, mocker, monkeypatch, platform):
+    platform.device_type = "meta"
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.mhmoe", None)
+    monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
+    monkeypatch.setattr(pipeline, "MAGI2_PREVIEW_CONFIG", _tiny_config())
+    mocker.patch.object(torch.accelerator, "current_device_index", return_value=0)
+    mocker.patch.object(torch, "use_deterministic_algorithms")
+    mocker.patch.object(pipeline, "_validate_native_topology")
+    mocker.patch.object(pipeline, "_resolve_checkpoint_root", return_value=tmp_path)
+    mocker.patch.object(pipeline, "get_magi2_replica_group", return_value=Magi2ParallelGroup(None, 2, 1))
+    mocker.patch.object(pipeline, "_npu_options", return_value=_tiny_config().npu)
+    mocker.patch.object(pipeline, "offload_streams_blocks", return_value=True)
+    mocker.patch.object(pipeline, "resolve_magi2_compiler_settings", return_value=SimpleNamespace(cpu_offload=False))
+    plan = mocker.patch.object(pipeline, "resolve_offload").return_value
+    plan.strategy = pipeline.OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    plan.uses_allgather.return_value = False
+    od = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        dtype=torch.bfloat16,
+        custom_pipeline_args={},
+        additional_config={},
+        parallel_config=SimpleNamespace(vae_patch_parallel_size=1),
+        pin_cpu_memory=False,
+        quantization_config=None,
+    )
+    return od, plan
+
+
+def test_preview_bf16_startup_without_sd(preview_startup):
+    od, _ = preview_startup
+    transformer = pipeline.Magi2Pipeline(od).transformer
+    layer = transformer.layers[1].mlp
+    assert isinstance(layer.moe_mlp, model.Magi2MultiHeadMoE)
+    assert not layer.fuse_shared
+    weights = {name: torch.zeros_like(value) for name, value in transformer.state_dict().items()}
+    bias = "block.layers.1.mlp.moe_mlp.router.expert_bias"
+    weights[bias + "_ema"].fill_(1)
+    transformer.load_weights(weights.items())
+    assert torch.equal(layer.moe_mlp.router.expert_bias, weights[bias + "_ema"])
+    x, dispatcher = _inputs()
+    routed, shared = layer.run_experts(x, x, dispatcher)
+    assert shared is x
+    assert layer.combine(shared, routed, dispatcher).shape == x.shape
+
+
+def test_preview_quantized_startup_checks_dlo_and_backend(preview_startup, mocker):
+    od, plan = preview_startup
+    od.quantization_config = _mixed()
+    build = mocker.patch.object(model, "Magi2PreviewTransformer")
+    plan.uses_allgather.return_value = True
+    with pytest.raises(ValueError, match="AllGather mmap DLO"):
+        pipeline.Magi2Pipeline(od)
+    plan.uses_allgather.return_value = False
+    with pytest.raises(RuntimeError, match="local_moe_ffn_mixed_w4a4_w8a8"):
+        pipeline.Magi2Pipeline(od)
+    build.assert_not_called()
 
 
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])

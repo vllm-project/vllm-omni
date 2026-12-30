@@ -177,7 +177,11 @@ boundary for that case. Calls without a residual still use `npu_rms_norm`.
 ## MAGI-2 Preview on Ascend with MindIE-SD
 
 Preview checks the [MindIE-SD d256 operators](https://gitcode.com/Ascend/MindIE-SD/blob/d82eda8123b861ea3e43b3848aa5672799d05830/mindiesd/layers/mhmoe/local_moe_ffn.py)
-before allocating the transformer. Missing kernels and backend errors propagate.
+before allocating the transformer. For unquantized weights, all ranks
+must agree that the BF16 operator is available. Otherwise the whole
+group uses the existing native NPU MoE and separate shared projections.
+Quantized configurations require the operators for all selected expert
+precisions. Errors after backend selection propagate.
 Base keeps its own dispatch. See the [Preview precision policy](../../../user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950)
 and [grouped MX weight preparation](../../feature/quantization.md#grouped-mx-weight-preparation-on-ascend).
 
