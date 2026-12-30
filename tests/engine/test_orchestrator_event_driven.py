@@ -332,6 +332,7 @@ async def test_stale_engine_dead_error_does_not_evict_replacement_client(monkeyp
         resume_dispatcher.set()
         await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
     finally:
+        resume_dispatcher.set()
         orch._shutdown_event.set()
         await asyncio.wait_for(task, timeout=2.0)
 
@@ -380,6 +381,7 @@ async def test_dead_reader_before_swap_does_not_strand_replacement_client(monkey
         resume_dispatcher.set()
         await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
     finally:
+        resume_dispatcher.set()
         orch._shutdown_event.set()
         await asyncio.wait_for(task, timeout=2.0)
 
@@ -472,6 +474,178 @@ async def test_stale_processing_engine_dead_error_does_not_evict_replacement_cli
     assert evicted == []
     assert pool.clients[0] is c2
     assert routed == [(0, 0, "GOOD_OUTPUT")]
+
+
+class _FailoverDiffusionPool:
+    """Minimal diffusion StagePool stand-in for stale queued-metrics failover tests."""
+
+    is_current_client = StagePool.is_current_client
+
+    def __init__(self, clients: list) -> None:
+        self.stage_type = "diffusion"
+        self.clients: list = list(clients)
+        self.collect_stage_metrics = False
+        self.membership_listener = None
+
+    @property
+    def num_replicas(self) -> int:
+        return len(self.clients)
+
+    def live_replica_ids(self) -> list[int]:
+        return [i for i, c in enumerate(self.clients) if c is not None]
+
+    def available_replica_ids(self) -> list[int]:
+        return self.live_replica_ids()
+
+    def poll_diffusion_output(self, replica_id: int):
+        client = self.clients[replica_id]
+        return None if client is None else client.poll_output()
+
+    async def process_diffusion_output(self, output):
+        return output
+
+    def record_output_timestamps(self, outputs) -> None:
+        return None
+
+    def swap_client(self, replica_id: int, new_client) -> None:
+        self.clients[replica_id] = new_client
+        if self.membership_listener is not None:
+            self.membership_listener()
+
+
+class _FailoverDiffusionClient:
+    def __init__(self, name: str, outputs: list, *, on_drained: asyncio.Event | None = None) -> None:
+        self.name = name
+        self._outputs = list(outputs)
+        self._on_drained = on_drained
+
+    def poll_output(self):
+        if self._outputs:
+            return self._outputs.pop(0)
+        if self._on_drained is not None:
+            self._on_drained.set()
+        return None
+
+
+@pytest.mark.asyncio
+async def test_stale_queued_diffusion_metrics_do_not_overwrite_replacement_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale metrics-only diffusion event queued before swap must not restore waiting counts on the replacement."""
+    waiting_key = orchestrator_module.metric_defs.DIFFUSION_SCHEDULER_WAITING_KEY
+    metrics_only_id = orchestrator_module.DIFFUSION_METRICS_ONLY_REQUEST_ID
+
+    dispatcher_paused = asyncio.Event()
+    resume_dispatcher = asyncio.Event()
+    stale_metrics_queued = asyncio.Event()
+    c2_routed = asyncio.Event()
+
+    c1 = _FailoverDiffusionClient(
+        "diff_1",
+        [
+            SimpleNamespace(request_id="req-1", metrics={waiting_key: 2}),
+            SimpleNamespace(request_id=metrics_only_id, metrics={waiting_key: 9}),
+        ],
+        on_drained=stale_metrics_queued,
+    )
+    c2 = _FailoverDiffusionClient(
+        "diff_2",
+        [SimpleNamespace(request_id="req-2", metrics={})],
+    )
+    pool = _FailoverDiffusionPool([c1])
+    orch = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[pool],
+        stage_metadata=[],
+        collect_stage_metrics=False,
+    )
+    routed: list[tuple[int, int, str]] = []
+
+    async def _process_diffusion(output):
+        if output.request_id == "req-1":
+            dispatcher_paused.set()
+            await asyncio.wait_for(resume_dispatcher.wait(), timeout=2.0)
+        return output
+
+    async def _handle_processed(stage_id: int, replica_id: int, outputs: list) -> None:
+        for out in outputs:
+            routed.append((stage_id, replica_id, out.request_id))
+            if out.request_id == "req-2":
+                c2_routed.set()
+
+    monkeypatch.setattr(pool, "process_diffusion_output", _process_diffusion)
+    monkeypatch.setattr(orch, "_handle_processed_outputs", _handle_processed)
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(dispatcher_paused.wait(), timeout=2.0)
+        assert orch._stage_replica_waiting.get((0, 0)) == 2
+        await asyncio.wait_for(stale_metrics_queued.wait(), timeout=2.0)
+        # Detach clears waiting stats and installs replacement diff_2 in slot 0
+        # while diff_1's metrics-only event is still queued in ready_q.
+        orch._remove_stage_replica_waiting(0, 0)
+        pool.swap_client(0, c2)
+        resume_dispatcher.set()
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        resume_dispatcher.set()
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert (0, 0) not in orch._stage_replica_waiting
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "req-1"), (0, 0, "req-2")]
+
+
+@pytest.mark.asyncio
+async def test_stale_queued_llm_output_is_dropped_after_client_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An LLM output queued by an old client before swap must not be processed under the replacement slot."""
+    dispatcher_paused = asyncio.Event()
+    resume_dispatcher = asyncio.Event()
+    stale_queued = asyncio.Event()
+    c2_routed = asyncio.Event()
+
+    async def mark_stale_queued():
+        stale_queued.set()
+        await asyncio.Event().wait()
+
+    c1 = _FailoverClient("client_1", ["INIT_FROM_C1", "STALE_FROM_C1", mark_stale_queued])
+    c2 = _FailoverClient("client_2", ["OUT_FROM_CLIENT2"])
+    pool = _FailoverLLMPool([c1])
+    orch, evicted, routed = _build_failover_orchestrator(pool, monkeypatch)
+
+    orig_proc = orch._process_llm_stage_outputs
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        res = await orig_proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
+        if raw_outputs == "INIT_FROM_C1":
+            dispatcher_paused.set()
+            await asyncio.wait_for(resume_dispatcher.wait(), timeout=2.0)
+        elif raw_outputs == "OUT_FROM_CLIENT2":
+            c2_routed.set()
+        return res
+
+    monkeypatch.setattr(orch, "_process_llm_stage_outputs", _proc)
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(dispatcher_paused.wait(), timeout=2.0)
+        await asyncio.wait_for(stale_queued.wait(), timeout=2.0)
+        pool.swap_client(0, c2, notify=True)
+        resume_dispatcher.set()
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        resume_dispatcher.set()
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == []
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "INIT_FROM_C1"), (0, 0, "OUT_FROM_CLIENT2")]
 
 
 # ---------------------------------------------------------------------------

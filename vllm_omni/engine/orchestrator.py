@@ -1959,6 +1959,10 @@ class OrchestratorBase:
                     )
                     raise payload
 
+                if not self.stage_pools[stage_id].is_current_client(replica_id, event.source_client):
+                    _reconcile_readers()
+                    continue
+
                 raw_terminal_request_ids: set[str] = set()
                 try:
                     if event.kind == "diffusion":
