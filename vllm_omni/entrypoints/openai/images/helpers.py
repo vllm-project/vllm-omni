@@ -31,6 +31,7 @@ import numpy as np
 import pybase64 as base64
 from fastapi import HTTPException, Request, UploadFile
 from PIL import Image
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
@@ -218,11 +219,13 @@ async def _load_input_images(
 
         # 2. URL
         elif isinstance(inp, str) and inp.startswith("http"):
+            allow_redirects = envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS
             try:
                 image_bytes = await download_media_bytes(
                     inp,
                     max_bytes=MAX_IMAGE_INPUT_BYTES,
                     source="image edit input",
+                    follow_redirects=allow_redirects,
                 )
                 img = open_image(io.BytesIO(image_bytes))
                 images.append(img)
