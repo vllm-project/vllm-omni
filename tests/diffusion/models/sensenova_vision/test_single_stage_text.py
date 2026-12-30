@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 import torch
 from PIL import Image
+from vllm import ir
 from vllm.outputs import CompletionOutput, RequestOutput
 
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
@@ -265,39 +266,45 @@ def test_single_stage_context_clone_isolates_branch_owned_state(seq_len: int, wi
     assert cloned_cache.seq_lens == seq_len + 1
 
 
-def test_single_stage_img2text_decodes_from_sensenova_local_context(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_single_stage_img2text_decodes_from_sensenova_local_context(monkeypatch: pytest.MonkeyPatch, mocker) -> None:
     """Text output does not fall back to BAGEL's generic image prefill."""
     pipeline = _pipeline()
     contexts = _contexts()
-    calls: dict[str, Any] = {}
-    monkeypatch.setattr(
-        pipeline,
-        "_prepare_single_stage_contexts",
-        lambda prompt, sampling: calls.setdefault("prepared", contexts),
-    )
-    monkeypatch.setattr(
-        pipeline,
-        "_decode_single_stage_text",
-        lambda context, sampling: calls.setdefault("decoded", "a giraffe beside a fence"),
-    )
+    rms_norm = ir.ops.rms_norm
+    previous = rms_norm.get_priority()
+    priority = mocker.spy(rms_norm, "set_priority")
+
+    def prepare(prompt, sampling):
+        assert rms_norm.get_priority() == ["native"]
+        return contexts
+
+    def decode(context, sampling):
+        assert context is contexts[0]
+        assert rms_norm.get_priority() == ["native"]
+        return "a giraffe beside a fence"
+
+    monkeypatch.setattr(pipeline, "_prepare_single_stage_contexts", prepare)
+    monkeypatch.setattr(pipeline, "_decode_single_stage_text", decode)
 
     output = pipeline._forward_single(
         {"prompt": "describe", "modalities": ["text"]},
         OmniDiffusionSamplingParams(extra_args={"max_think_tokens": 8192}),
     )
 
-    assert calls["prepared"] is contexts
-    assert calls["decoded"] == "a giraffe beside a fence"
+    priority.assert_called_once_with(["native"])
+    assert rms_norm.get_priority() == previous
     assert output.output["payload"] == {"text": "a giraffe beside a fence"}
 
 
 def test_single_stage_caption_generate_decodes_before_injected_kv_denoising(
     monkeypatch: pytest.MonkeyPatch,
+    mocker,
 ) -> None:
     """Thinking image modes retain their locally decoded caption for merging."""
     pipeline = _pipeline()
     contexts = _contexts()
     captured: dict[str, Any] = {}
+    priority = mocker.spy(ir.ops.rms_norm, "set_priority")
     monkeypatch.setattr(pipeline, "_prepare_single_stage_contexts", lambda prompt, sampling: contexts)
     monkeypatch.setattr(pipeline, "_decode_single_stage_text", lambda context, sampling: "interleaved caption")
     monkeypatch.setattr(
@@ -318,6 +325,7 @@ def test_single_stage_caption_generate_decodes_before_injected_kv_denoising(
         sampling,
     )
 
+    priority.assert_not_called()
     assert output.output["payload"] == {"image": "image"}
     assert captured["sampling"].past_key_values is contexts[0]["past_key_values"]
     assert captured["reencoded"] == (contexts[0], "interleaved caption")

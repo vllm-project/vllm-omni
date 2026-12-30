@@ -10,6 +10,7 @@ from typing import Any, TypedDict
 import numpy as np
 import PIL.Image
 import torch
+from vllm import ir
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
@@ -240,16 +241,20 @@ class SenseNovaVisionSingleStageMixin:
         """Run the single-stage text/image split, then delegate DiT to BAGEL."""
         if sampling.past_key_values is not None:
             return super()._forward_single(first_prompt, sampling, prepare_only=prepare_only)
-        gen_context, cfg_text_context, cfg_img_context, image_shape = self._prepare_single_stage_contexts(
-            first_prompt, sampling
-        )
         modalities = first_prompt.get("modalities", []) if isinstance(first_prompt, dict) else []
         if "text" in modalities:
             if prepare_only:
                 raise NotImplementedError("SenseNovaVision text output is not supported by step execution.")
-            text = self._decode_single_stage_text(gen_context, sampling)
+            # Match the reference cast before multiplying by the RMSNorm weight.
+            # Fused rounding can change greedy tokens even through the prefill KV.
+            with ir.ops.rms_norm.set_priority(["native"]):
+                gen_context, *_ = self._prepare_single_stage_contexts(first_prompt, sampling)
+                text = self._decode_single_stage_text(gen_context, sampling)
             return DiffusionOutput(output={"payload": {"text": text}, "metadata": {"text": {"text_output": text}}})
 
+        gen_context, cfg_text_context, cfg_img_context, image_shape = self._prepare_single_stage_contexts(
+            first_prompt, sampling
+        )
         extra_args = getattr(sampling, "extra_args", None) or {}
         if extra_args.get("think"):
             text = self._decode_single_stage_text(gen_context, sampling)
