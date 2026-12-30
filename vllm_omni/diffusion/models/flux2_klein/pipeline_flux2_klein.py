@@ -981,6 +981,7 @@ class Flux2KleinPipeline(
         self._num_timesteps = len(timesteps)
 
         # 7. Denoising loop
+        initial_noise = latents if mask is not None else None
         # We set the index here to remove DtoH sync, helpful especially during compilation.
         # Check out more details here: https://github.com/huggingface/diffusers/pull/11696
         self.scheduler.set_begin_index(0)
@@ -1040,9 +1041,8 @@ class Flux2KleinPipeline(
             if mask is not None and image_latents is not None:
                 init_latents_proper = image_latents
                 if i < len(timesteps) - 1:
-                    noise_timestep = timesteps[i + 1]
                     init_latents_proper = self.scheduler.scale_noise(
-                        init_latents_proper, torch.tensor([noise_timestep], device=device), latents
+                        init_latents_proper, timesteps[i + 1 : i + 2], initial_noise
                     )
                 latents = (1 - mask) * init_latents_proper + mask * latents
 
