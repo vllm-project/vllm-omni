@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """CPU checks for the numerics compatibility helpers of the LingBot-VA runtime."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -136,3 +138,80 @@ def test_repeat_for_cfg_restores_batch_dimension_when_guidance_is_disabled() -> 
     assert repeated["grid_id"].shape == (1, 4, tokens)
     assert repeated["timesteps"].shape == (1, frames)
     assert repeated["text_emb"].shape == (1, 5, 8)
+
+
+def _bare_runtime(config):
+    from vllm_omni.diffusion.models.lingbot_va.native_runtime import LingBotNativeRuntime
+
+    return LingBotNativeRuntime(
+        "unused-checkpoint",
+        device="cpu",
+        dtype="bfloat16",
+        config=config,
+        attention_backend="torch",
+    )
+
+
+def test_reset_seeds_rngs_for_seeds_above_numpy_uint32_range() -> None:
+    from vllm_omni.diffusion.models.lingbot_va.native_runtime import LingBotLiberoRuntimeConfig
+
+    runtime = _bare_runtime(LingBotLiberoRuntimeConfig())
+
+    class _FakeTransformer:
+        def clear_cache(self, cache_name: str) -> None:
+            pass
+
+        def create_empty_cache(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    class _FakeStreamingVae:
+        def clear_cache(self) -> None:
+            pass
+
+    runtime._require_loaded = lambda: None
+    runtime._encode_prompt = lambda prompt: None
+    runtime.transformer = _FakeTransformer()
+    runtime.streaming_vae = _FakeStreamingVae()
+    previous_seed = torch.initial_seed()
+    try:
+        for seed in (2**32 - 1, 2**32, 2**40):
+            runtime.reset(prompt="task", seed=seed)
+            assert torch.initial_seed() == seed
+    finally:
+        torch.manual_seed(previous_seed)
+
+
+def test_prompt_encoding_follows_use_cfg_when_only_action_guidance_is_enabled() -> None:
+    from vllm_omni.diffusion.models.lingbot_va.native_runtime import LingBotLiberoRuntimeConfig
+
+    runtime = _bare_runtime(LingBotLiberoRuntimeConfig(guidance_scale=1.0, action_guidance_scale=2.0))
+    assert runtime.use_cfg is True
+
+    class _FakeTokenizer:
+        def __call__(self, texts: list[str], **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                input_ids=torch.ones((1, 4), dtype=torch.long),
+                attention_mask=torch.ones((1, 4), dtype=torch.long),
+            )
+
+    class _FakeTextEncoder:
+        def __call__(self, ids: torch.Tensor, mask: torch.Tensor) -> SimpleNamespace:
+            return SimpleNamespace(last_hidden_state=torch.ones((1, ids.shape[1], 8)))
+
+    runtime.tokenizer = _FakeTokenizer()
+    runtime.text_encoder = _FakeTextEncoder()
+    runtime._encode_prompt("task")
+
+    assert runtime.prompt_embeds is not None
+    assert runtime.negative_prompt_embeds is not None
+    assert runtime.prompt_embeds.shape == (1, 512, 8)
+    assert runtime.negative_prompt_embeds.shape == (1, 512, 8)
+    repeated = runtime._repeat_for_cfg(
+        {
+            "noisy_latents": torch.zeros(1, 2, 4, 2, 2),
+            "grid_id": torch.zeros(4, 6),
+            "timesteps": torch.zeros(4),
+            "text_emb": runtime.prompt_embeds.clone(),
+        }
+    )
+    assert repeated["text_emb"].shape[0] == 2

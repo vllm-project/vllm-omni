@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+#
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 # Adapted from lingbot-va commit 7c6ffa9bfc4b83582cafc860fab4c82cc7deeeeb,
 # wan_va/wan_va_server.py and wan_va/modules/utils.py, under Apache License 2.0.
@@ -349,7 +352,6 @@ class LingBotNativeRuntime:
             torch.manual_seed(seed)
             if self.device.type == "npu":
                 torch.npu.manual_seed_all(seed)
-            np.random.seed(seed)
 
         cfg = self.config
         self.frame_st_id = 0
@@ -404,7 +406,7 @@ class LingBotNativeRuntime:
             return F.pad(encoded, (0, 0, 0, 512 - encoded.shape[1]))
 
         self.prompt_embeds = encode(prompt)
-        if self.config.guidance_scale > 1:
+        if self.use_cfg:
             self.negative_prompt_embeds = encode("")
         else:
             self.negative_prompt_embeds = None

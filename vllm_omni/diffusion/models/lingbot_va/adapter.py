@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """OpenPI request adapter for one worker-resident LingBot-VA model.
 
@@ -27,7 +27,11 @@ import numpy as np
 
 from vllm_omni.diffusion.models.lingbot_va.actions import native_actions_to_openpi, validate_native_actions
 from vllm_omni.diffusion.models.lingbot_va.backend import LingBotNativeBackend
-from vllm_omni.diffusion.models.lingbot_va.processing import parse_openpi_feedback, parse_openpi_reset
+from vllm_omni.diffusion.models.lingbot_va.processing import (
+    expected_feedback_key_frames,
+    parse_openpi_feedback,
+    parse_openpi_reset,
+)
 from vllm_omni.diffusion.models.lingbot_va.protocol import LingBotContextFeedback, LingBotObservation
 from vllm_omni.diffusion.models.lingbot_va.session import (
     LingBotChunkRequest,
@@ -125,13 +129,24 @@ class LingBotOpenPIAdapter:
         self._require_feedback_phase(snapshot, session_id)
         if self._session_prompt is None or self._initial_observation is None:
             raise LingBotSessionStateError("session has no stored reset context")
-        # Validate all client data before mutating the native caches.
-        feedback = parse_openpi_feedback(robot_obs, expected_prompt=self._session_prompt)
         generation = snapshot.generation
         policy = snapshot.policy
         next_chunk_index = snapshot.next_chunk_index
         if generation is None or policy is None or next_chunk_index is None:
             raise LingBotSessionStateError("session snapshot is missing generation or chunk state")
+        # Validate all client data before mutating the native caches. The
+        # feedback must belong to the chunk that was just returned: the key
+        # frame count follows that chunk index and the state must equal its
+        # actions, so a replayed earlier feedback cannot advance the caches.
+        feedback = parse_openpi_feedback(
+            robot_obs,
+            expected_prompt=self._session_prompt,
+            expected_key_frames=expected_feedback_key_frames(next_chunk_index - 1),
+        )
+        if self._last_native_actions is None or not np.array_equal(feedback.state, self._last_native_actions):
+            raise LingBotRequestRejectedError(
+                "LingBot feedback state must equal the most recent action chunk returned for this session"
+            )
 
         update_lease = self._slot.start_context_update(
             LingBotChunkRequest(

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import numpy as np
 import pytest
@@ -99,6 +99,72 @@ def test_third_chunk_uses_committed_chunk_index() -> None:
     assert [op["op"] for op in backend.ops] == ["reset", "infer", "update", "infer", "update", "infer"]
     assert backend.ops[4]["frames"] == 16
     assert np.array_equal(backend.ops[4]["state"], second.native_actions)
+
+
+def test_replayed_feedback_is_rejected_before_backend_call_and_retry_succeeds() -> None:
+    backend = FakeLingBotBackend()
+    adapter = LingBotOpenPIAdapter(backend)
+    first = adapter.reset_and_infer(session_id=SESSION, robot_obs=_reset_obs())
+    second = adapter.update_and_infer(session_id=SESSION, robot_obs=_feedback_obs(first.wire_actions))
+    third = adapter.update_and_infer(
+        session_id=SESSION,
+        robot_obs=_feedback_obs(second.wire_actions, frames=16),
+    )
+    replayed_feedback = _feedback_obs(second.wire_actions, frames=16)
+    ops_before = list(backend.ops)
+    snapshot_before = adapter.snapshot()
+
+    with pytest.raises(LingBotRequestRejectedError, match="most recent action chunk"):
+        adapter.update_and_infer(session_id=SESSION, robot_obs=replayed_feedback)
+
+    assert backend.ops == ops_before
+    assert adapter.snapshot() == snapshot_before
+    assert snapshot_before.phase is LingBotSlotPhase.AWAITING_UPDATE
+    assert snapshot_before.next_chunk_index == 3
+
+    fourth = adapter.update_and_infer(
+        session_id=SESSION,
+        robot_obs=_feedback_obs(third.wire_actions, frames=16),
+    )
+    assert fourth.chunk_index == 3
+    assert [op["op"] for op in backend.ops][-2:] == ["update", "infer"]
+
+
+def test_feedback_key_frame_count_follows_the_pending_chunk() -> None:
+    backend = FakeLingBotBackend()
+    adapter = LingBotOpenPIAdapter(backend)
+    first = adapter.reset_and_infer(session_id=SESSION, robot_obs=_reset_obs())
+    ops_before = list(backend.ops)
+
+    for wrong_frames in (11, 13, 16):
+        with pytest.raises(ValueError, match="exactly 12 key frames"):
+            adapter.update_and_infer(
+                session_id=SESSION,
+                robot_obs=_feedback_obs(first.wire_actions, frames=wrong_frames),
+            )
+        assert backend.ops == ops_before
+        assert adapter.snapshot().phase is LingBotSlotPhase.AWAITING_UPDATE
+        assert adapter.snapshot().next_chunk_index == 1
+
+    second = adapter.update_and_infer(session_id=SESSION, robot_obs=_feedback_obs(first.wire_actions))
+    assert second.chunk_index == 1
+    ops_before = list(backend.ops)
+
+    for wrong_frames in (12, 15, 17):
+        with pytest.raises(ValueError, match="exactly 16 key frames"):
+            adapter.update_and_infer(
+                session_id=SESSION,
+                robot_obs=_feedback_obs(second.wire_actions, frames=wrong_frames),
+            )
+        assert backend.ops == ops_before
+        assert adapter.snapshot().phase is LingBotSlotPhase.AWAITING_UPDATE
+        assert adapter.snapshot().next_chunk_index == 2
+
+    third = adapter.update_and_infer(
+        session_id=SESSION,
+        robot_obs=_feedback_obs(second.wire_actions, frames=16),
+    )
+    assert third.chunk_index == 2
 
 
 def test_invalid_feedback_does_not_mutate_session_or_native_state() -> None:

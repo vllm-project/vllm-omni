@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+#
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 # Adapted from lingbot-va commit 7c6ffa9bfc4b83582cafc860fab4c82cc7deeeeb,
 # wan_va/modules/model.py, under the Apache License 2.0. The attention cache,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Translate OpenPI robot observations into LingBot-VA native request values."""
 
@@ -53,16 +53,32 @@ def parse_openpi_reset(robot_obs: Mapping[str, object], *, seed: int | None = No
     return LingBotOpenPIReset(prompt=prompt, observation=observation, seed=seed)
 
 
+def expected_feedback_key_frames(previous_chunk_index: int) -> int:
+    """Key frames the LIBERO loop sends after executing a chunk.
+
+    The first chunk skips frame 0 (four action rows), so the client executes 12
+    of its 16 rows and sends 12 key frames. Later chunks execute all 16 rows
+    and send 16 key frames. The count must match the pending chunk because the
+    runtime advances its frame position by the encoded video length.
+    """
+    if previous_chunk_index < 0:
+        raise ValueError("previous_chunk_index must be non-negative")
+    return 12 if previous_chunk_index == 0 else 16
+
+
 def parse_openpi_feedback(
     robot_obs: Mapping[str, object],
     *,
     expected_prompt: str,
+    expected_key_frames: int,
 ) -> LingBotOpenPIFeedback:
     """Parse the key frames and prior action chunk required between generations.
 
     ``state`` may be the native float32 ``(7, 4, 4)`` chunk or the float32
     ``(16, 7)`` chunk previously returned over OpenPI. Both encode the same
     values and are normalized to the native layout before reaching a backend.
+    ``key_frames`` must contain exactly ``expected_key_frames`` observations,
+    which is 12 after chunk 0 and 16 after each later full chunk.
     """
     if not isinstance(robot_obs, Mapping):
         raise ValueError("LingBot robot_obs must be a mapping")
@@ -71,6 +87,11 @@ def parse_openpi_feedback(
     if "state" not in robot_obs:
         raise ValueError("LingBot follow-up requires robot_obs['state']")
     key_frames = parse_camera_sequence(robot_obs["key_frames"])
+    if len(key_frames) != expected_key_frames:
+        raise ValueError(
+            f"LingBot follow-up requires exactly {expected_key_frames} key frames for this chunk, "
+            f"got {len(key_frames)}"
+        )
     raw_state = robot_obs["state"]
     if not isinstance(raw_state, np.ndarray):
         raise ValueError("LingBot feedback state must be a NumPy array")

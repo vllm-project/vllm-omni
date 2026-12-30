@@ -1,5 +1,6 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Apply the NPU RoPE and attention paths to WanAttention."""
 
 import functools
