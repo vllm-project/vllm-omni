@@ -167,6 +167,7 @@ def test_talker_draft_tuple_is_unwrapped_before_logits_and_omni_output(cg_mode, 
     model = CosyVoice3Model.__new__(CosyVoice3Model)
     torch.nn.Module.__init__(model)
     model.model_stage = "cosyvoice3_talker"
+    model._step_conditioning = None
     model._dspark_config = SimpleNamespace(
         num_speculative_tokens=7,
         enable_adaptive_verification=False,

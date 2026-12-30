@@ -935,6 +935,10 @@ class CosyVoice3Model(
         self.model_dir = model_dir
         self.model = None
         if self.model_stage == "cosyvoice3_talker":
+            # Encoder entries outlive individual steps. Only prefill rows are
+            # carried from embed_input_ids to make_omni_output for this step.
+            self._encoded_conditioning: dict[int, tuple] = {}
+            self._step_conditioning: list[tuple] | None = None
             # Code2Wav consumes sampled tokens and prompt conditioning, not
             # hidden states. The processor opts into token-only chunk updates.
             if getattr(vllm_config.model_config, "async_chunk", False):
@@ -1249,9 +1253,6 @@ class CosyVoice3Model(
         state = getattr(sampler, "penalties_state", None)
         if state is not None:
             state.apply_staged_writes = MethodType(_generated_only_penalty_writes, state)
-        # MRv2 hands make_omni_output no multimodal kwargs; carry each prompt's
-        # conditioning from the encoder call to its batch row instead.
-        self._mrv2_encoded_conditioning = {}
         if getattr(self, "_dspark_config", None) is not None:
             if not cosyvoice3_standard_sampling(self.config):
                 from vllm_omni.model_executor.models.cosyvoice3.dspark import (
@@ -1335,20 +1336,19 @@ class CosyVoice3Model(
                 embeddings = [self.model.speech_embedding(t).reshape(-1, emb_dim) for t in speech_token]
             else:
                 embeddings = self.model.speech_embedding(speech_token)
-            encoded = getattr(self, "_mrv2_encoded_conditioning", None)
-            if encoded is not None:
-                conditioning = self._split_prompt_conditioning(
-                    speech_token, speech_feat, speaker, kwargs.get("speech_token_len")
-                )
-                # Iterating a batched tensor twice creates distinct Python views.
-                # Return the exact objects whose lifetime we track in the encoder cache.
-                if isinstance(embeddings, torch.Tensor):
-                    embeddings = list(embeddings)
-                for item, embedding in enumerate(embeddings):
-                    key = embedding.data_ptr()
-                    entry = tuple(None if values is None else values[item] for values in conditioning)
-                    encoded[key] = entry
-                    weakref.finalize(embedding, _release_conditioning, encoded, key, entry)
+            encoded = self._encoded_conditioning
+            conditioning = self._split_prompt_conditioning(
+                speech_token, speech_feat, speaker, kwargs.get("speech_token_len")
+            )
+            # Iterating a batched tensor twice creates distinct Python views.
+            # Return the exact objects whose lifetime we track in the encoder cache.
+            if isinstance(embeddings, torch.Tensor):
+                embeddings = list(embeddings)
+            for item, embedding in enumerate(embeddings):
+                key = embedding.data_ptr()
+                entry = tuple(None if values is None else values[item] for values in conditioning)
+                encoded[key] = entry
+                weakref.finalize(embedding, _release_conditioning, encoded, key, entry)
             return embeddings
         else:
             raise RuntimeError(f"embed_multimodal is only valid for {self.model_stage}.")
@@ -1424,7 +1424,7 @@ class CosyVoice3Model(
                 i for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])) if any(mm_mask[start:end])
             ]
             self._conditioning_request_count = len(boundaries) - 1
-            self._mrv2_step_conditioning = []
+            self._step_conditioning = []
 
             text_slots = []
             text_ids = []
@@ -1446,18 +1446,15 @@ class CosyVoice3Model(
                     raise ValueError("CosyVoice3 prefill is missing its speech embedding")
                 speech = multimodal_embeddings[mm_index]
                 mm_index += 1
-                encoded = getattr(self, "_mrv2_encoded_conditioning", None)
-                if encoded is not None:
-                    key = speech.data_ptr()
-                    conditioning = encoded.get(key)
-                    if conditioning is None:
-                        raise ValueError("CosyVoice3 MRv2 prefill lost its prompt conditioning")
-                    self._mrv2_step_conditioning.append(conditioning)
                 prefix_len = 2 + speech.shape[0]
                 # The processor marks SOS, TASK_ID and all speech placeholders.
                 # Rearrangement needs the complete prompt block in this call.
                 if request_mask != [True] * prefix_len + [False] * (end - start - prefix_len):
                     raise ValueError("CosyVoice3 requires a complete prefill block within each request boundary")
+                conditioning = self._encoded_conditioning.get(speech.data_ptr())
+                if conditioning is None:
+                    raise ValueError("CosyVoice3 prefill lost its prompt conditioning")
+                self._step_conditioning.append(conditioning)
                 segments.append(sos)
                 if start + prefix_len < end:
                     text_slots.append(len(segments))
@@ -1634,9 +1631,10 @@ class CosyVoice3Model(
         """
         multimodal_outputs = {}
 
-        step_conditioning = getattr(self, "_mrv2_step_conditioning", None)
+        step_conditioning = None
+        if self.model_stage == "cosyvoice3_talker":
+            step_conditioning, self._step_conditioning = self._step_conditioning, None
         if "speech_token" not in kwargs and step_conditioning:
-            self._mrv2_step_conditioning = None
             speech_token, speech_feat, embedding, speech_token_len = (
                 list(values) for values in zip(*step_conditioning)
             )

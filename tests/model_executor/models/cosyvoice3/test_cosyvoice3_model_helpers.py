@@ -115,6 +115,8 @@ def _make_code2wav_model(
 def _make_talker_model() -> CosyVoice3Model:
     model = object.__new__(CosyVoice3Model)
     nn.Module.__init__(model)
+    model._encoded_conditioning = {}
+    model._step_conditioning = None
     model._pending_rejection_rng = None
     model._sampled_token_feedback = None
     model.model_stage = "cosyvoice3_talker"
@@ -778,18 +780,19 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     model.model = SimpleNamespace(
         speech_embedding=speech, sos=0, task_id=1, llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=text))
     )
+    short, long = model.embed_multimodal(speech_token=[torch.tensor([2, 3]), torch.tensor([4, 5, 6])])
     requests = {
         "decode": (torch.tensor([7]), torch.tensor([False]), None, speech.weight[7:8]),
         "short": (
             torch.tensor([1, 1, 1, 1, 21]),
             torch.tensor([True] * 4 + [False]),
-            speech.weight[2:4],
+            short,
             torch.cat((speech.weight[0:1], text.weight[21:22], speech.weight[1:2], speech.weight[2:4])),
         ),
         "long": (
             torch.tensor([1, 1, 1, 1, 1, 30, 31]),
             torch.tensor([True] * 5 + [False] * 2),
-            speech.weight[4:7],
+            long,
             torch.cat((speech.weight[0:1], text.weight[30:32], speech.weight[1:2], speech.weight[4:7])),
         ),
     }
@@ -827,7 +830,7 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
 def test_mrv2_conditioning_follows_encoder_cache_lifetime():
     model = _make_talker_model()
     model.model = SimpleNamespace(speech_embedding=nn.Embedding(16, 4))
-    cache = model._mrv2_encoded_conditioning = {}
+    cache = model._encoded_conditioning
     # Mirror the runner extending its output list from a batched encoder result.
     outputs = []
     outputs.extend(model.embed_multimodal(speech_token=torch.tensor([[2, 3], [4, 5]])))
@@ -852,7 +855,6 @@ def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model.model = SimpleNamespace(
         speech_embedding=speech, sos=0, task_id=1, llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=text))
     )
-    model._mrv2_encoded_conditioning = {}
     tokens = [torch.tensor([2, 3]), torch.tensor([4, 5, 6])]
     feats = [torch.full((4, 2), 1.0), torch.full((6, 2), 2.0)]
     speakers = [torch.full((1, 3), 1.0), torch.full((1, 3), 2.0)]

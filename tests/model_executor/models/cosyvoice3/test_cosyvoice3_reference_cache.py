@@ -267,7 +267,7 @@ def test_stage0_reference_mixed_batch():
         model_stage="cosyvoice3_talker",
         model=SimpleNamespace(speech_embedding=torch.nn.Embedding(32, 4)),
         _reference_encoder=SimpleNamespace(run=encode),
-        _mrv2_encoded_conditioning={},
+        _encoded_conditioning={},
         _split_prompt_conditioning=module.CosyVoice3Model._split_prompt_conditioning,
     )
     owner._encode_references = module.CosyVoice3Model._encode_references.__get__(owner)
@@ -279,7 +279,7 @@ def test_stage0_reference_mixed_batch():
         embeddings.extend(module.CosyVoice3Model.embed_multimodal(owner, **kwargs))
     assert sizes == [2, 1, 1]
     for speech, n in zip(embeddings, [10, 20, 7, 8], strict=True):
-        tokens, feat, speaker, length = owner._mrv2_encoded_conditioning[speech.data_ptr()]
+        tokens, feat, speaker, length = owner._encoded_conditioning[speech.data_ptr()]
         assert speech.shape == (n, 4)
         assert tokens[0, 0] == feat[0, 0, 0] == speaker[0, 0] == length.item() == n
 

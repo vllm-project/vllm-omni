@@ -77,7 +77,9 @@ def test_multimodal_prefill_skips_non_multimodal_validation(mocker: MockerFixtur
 
     guard = mocker.patch.object(cosyvoice3, "_validate_speech_token_ids")
     hidden_size = 4
+    speech = torch.zeros(1, hidden_size)
     model = SimpleNamespace(
+        _encoded_conditioning={speech.data_ptr(): (None, None, None, None)},
         model_stage="cosyvoice3_talker",
         model=SimpleNamespace(
             llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=torch.nn.Embedding(16, hidden_size))),
@@ -90,7 +92,7 @@ def test_multimodal_prefill_skips_non_multimodal_validation(mocker: MockerFixtur
     output = cosyvoice3.CosyVoice3Model.embed_input_ids(
         model,
         torch.tensor([0, 1, 2, 3]),
-        multimodal_embeddings=[torch.zeros(1, hidden_size)],
+        multimodal_embeddings=[speech],
         is_multimodal=torch.tensor([True, True, True, False]),
         prefill_token_mask=True,
     )
@@ -124,7 +126,9 @@ def test_mixed_prefill_validates_text_only_request(
     from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import CosyVoice3Model
 
     hidden_size = 4
+    speech = torch.zeros(1, hidden_size)
     model = SimpleNamespace(
+        _encoded_conditioning={speech.data_ptr(): (None, None, None, None)},
         model_stage="cosyvoice3_talker",
         model=SimpleNamespace(
             llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=torch.nn.Embedding(7000, hidden_size))),
@@ -138,7 +142,7 @@ def test_mixed_prefill_validates_text_only_request(
         CosyVoice3Model.embed_input_ids(
             model,
             torch.tensor(input_ids),
-            multimodal_embeddings=[torch.zeros(1, hidden_size)],
+            multimodal_embeddings=[speech],
             is_multimodal=torch.tensor(is_multimodal),
             prefill_token_mask=True,
             scheduled_token_counts=scheduled_token_counts,
