@@ -296,6 +296,39 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block
         assert not turn[0][1] and turn[-1][1]
 
 
+@pytest.mark.parametrize("warmup_tails", [False, True])
+def test_stream_warmup_replays_full_history_and_keeps_clean_prompt(warmup_tails):
+    calls = []
+
+    class Decoder(_Decoder):
+        def stream(self, tokens, *, last_chunk, return_waveform):
+            assert not self.hift_cache_dict.get("finalized")
+            if last_chunk:
+                self.hift_cache_dict["finalized"] = True
+            calls.append((len(tokens), last_chunk))
+            return super().stream(tokens, last_chunk=last_chunk, return_waveform=return_waveform)
+
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = Decoder()
+    backend.silence_prefix = backend._cache_setup = True
+    backend._stream_block_frames = 13
+    backend.warmup_stream("ref", warmup_tails=warmup_tails)
+    # The third full unit reuses the 100-frame history of the second.
+    assert calls[:5] == [(16, False), (15, False), (28, False), (28, False), (28, False)]
+    assert calls[5:] == ([(n, True) for n in range(3, 28)] if warmup_tails else [(3, True)])
+    assert backend._setup is not None
+    item = SimpleNamespace(
+        previous=None,
+        tokens=torch.ones(13, dtype=torch.long),
+        last_chunk=False,
+        tts_is_last_chunk=False,
+        prompt_wav="ref",
+    )
+    _, state = backend.decode(item)
+    assert state.flow_cache["offset"].item() == 16
+    assert state.hift_cache["previous"] == 3 * SILENCE_CODE + 13
+
+
 def test_streaming_codec_block_overlaps_talker_and_preserves_tail():
     from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import tts2code2wav
 

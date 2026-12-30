@@ -16,6 +16,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
     _RequestState,
     _resolve_model_dir,
     _WorkItem,
+    load_default_prompt_audio,
 )
 from vllm_omni.platforms import current_omni_platform
 
@@ -117,6 +118,28 @@ class CausalVocoder:
                     pending.extend([SILENCE_CODE] * n)
                     self._render(decoder, pending, flushed, False, unit_frames=n)
         self.evict_prompt("", reference)
+
+    @torch.inference_mode()
+    def warmup_stream(self, reference: str, *, warmup_tails: bool = False) -> None:
+        """Prime the split opening and both growing and full 100-frame histories."""
+        decoder = copy(self.decoder)
+        decoder.bounded_vocoder = copy(self.decoder.bounded_vocoder)
+        self._start_turn(decoder, reference)
+        pending = [SILENCE_CODE] * decoder.flow.pre_lookahead_len if self.silence_prefix else []
+        decoder.prefix_mel_floor_frames = 2 if self.silence_prefix else 0
+        first = self._stream_block_frames
+        opening = (first, CODES_PER_SECOND - first) if first < CODES_PER_SECOND else (first,)
+        for index, frames in enumerate((*opening, CODES_PER_SECOND, CODES_PER_SECOND, CODES_PER_SECOND)):
+            pending.extend([SILENCE_CODE] * frames)
+            self._render(decoder, pending, index > 0, False, unit_frames=frames)
+            self._isolate_flow_cache(decoder)
+        # A final call consumes the lookahead plus 0..24 fresh codes. Start
+        # every length at the same history, before HiFT has been finalized.
+        flow, hift = decoder.stream_cache, decoder.hift_cache_dict
+        for tail in range(CODES_PER_SECOND if warmup_tails else 1):
+            decoder.stream_cache = flow
+            decoder.hift_cache_dict = self._clone_cache(hift)
+            self._render(decoder, pending + [SILENCE_CODE] * tail, True, True)
 
     def _size_solver_workspace(self) -> None:
         """Keep the per-session flow caches at the number of active Euler steps."""
@@ -295,10 +318,37 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 ),
                 first_flush_min=options.get("tts_first_flush_min", FIRST_FLUSH_MIN),
             )
+            if is_npu and "tts_hift_block_frames" in options:
+                frames = int(options["tts_hift_block_frames"])
+                if frames <= 0:
+                    raise ValueError("tts_hift_block_frames must be positive")
+                self.backend.decoder.bounded_vocoder.block_frames = frames
             if max_graphs > 0:
                 from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
 
-                enable_causal_flow_graphs(self.backend.decoder, max_graphs)
+                name = options.get("code2wav_npu_graph_warmup_ref")
+                self._warmup_ref = load_default_prompt_audio(self.model_path, prompt_names=(name,)) if name else None
+                self._precapture_pending = self._warmup_ref is not None
+                self._warmup_tails = self._precapture_pending and read_bool_flag(
+                    options, "code2wav_npu_graph_warmup_tails", False
+                )
+                self._flow_graphs = enable_causal_flow_graphs(
+                    self.backend.decoder, max_graphs, replay_tails=self._warmup_tails
+                )
+
+    def _precapture_default_prompt(self) -> None:
+        if self._batched_turn:
+            return super()._precapture_default_prompt()
+        self._precapture_pending = False
+        # Use the same cache key and WAV as a live session with this reference.
+        _, entry = self._materialize_runtime_prompt(*self._warmup_ref)
+        self._warmup_ref = None
+        with set_default_torch_dtype(torch.float32):
+            self.backend.warmup_stream(entry.path, warmup_tails=self._warmup_tails)
+        if self._warmup_tails:
+            # Never stall a live turn capturing a short-history tail.
+            self._flow_graphs.freeze()
+        self._trim_runtime_prompts()
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:
         if self._batched_turn:

@@ -2930,6 +2930,11 @@ The separate `minicpmo_5_5_audio.yaml` runs TP2 speech with an eight-session
 limit shared by all three stages. On CUDA, only the Talker enables
 decode graphs. Its 13-frame step matches the opening codec block described
 below. The eager FP32 vocoder caches one reference setup per worker.
+
+The 5.5 Thinker exposes the upstream weight mapper to vLLM's quantization
+setup so that the ModelSlim description and the loaded weights use the same
+language-model and vision-merger prefixes.
+
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
 Thinker-only pipeline independently of the default profile.
 Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
@@ -3194,6 +3199,27 @@ The default profile enables both `tts_causal_cuda_graphs` and
 for the bundled voice. The extra graph buffers
 can exhaust the GPU shared with the Talker, especially in FP32.
 Other reference lengths may still need new graphs.
+
+On Ascend, the 910B3 INT8 profile warms the causal Flow graphs using
+`code2wav_npu_graph_warmup_ref` from the checkpoint's `assets/` directory.
+Warmup follows the live 13-code and 12-code opening, then sends full
+25-code units until the history stops growing. These calls need four
+distinct graphs per reference length. With `code2wav_npu_graph_warmup_tails`
+enabled, warmup also runs each possible final length (three lookahead
+codes plus zero to 24 fresh codes) against the same full history. Each
+flush gets a fresh HiFT cache. The worker retains the clean reference
+setup and discards the warmup turn. Graph capture then stops so a short
+turn with a different history cannot stall playback to record a new graph.
+
+The decoder runs one chunk at a time. Its Flow graphs share matching
+input buffers to avoid retaining a full copy of the attention history
+for every tail length. Replay copies the current history into these
+buffers and returns independent outputs before the next chunk runs.
+The NPU option `tts_hift_block_frames` sets the internal HiFT block size
+in mel frames. A block of 54 fits a full second (50 frames) or the
+longest partial tail (27 codes). It does not delay a partial block or
+change the number of codes sent over the connector.
+
 On CUDA MRv2, the n-gram configuration on stage 1 reserves the output
 slots for the synchronous Talker loop. The Talker samples each frame
 autoregressively and stops at the first stop control.
