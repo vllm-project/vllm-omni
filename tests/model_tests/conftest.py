@@ -13,6 +13,9 @@ import pytest
 from filelock import FileLock, ReadWriteLock, Timeout
 
 from tests.model_tests.diffusion.model_settings import DIFFUSION_TEST_SETTINGS
+from tests.model_tests.omni.model_settings import OMNI_TEST_SETTINGS
+
+_MODEL_SETTINGS = {**DIFFUSION_TEST_SETTINGS, **OMNI_TEST_SETTINGS}
 
 
 @pytest.fixture(scope="session")
@@ -43,10 +46,10 @@ def tiny_model_paths(request, run_level, tmp_path_factory):
                     if not hasattr(item, "callspec"):
                         continue
                     model_name = item.callspec.params.get("model_name")
-                    if model_name is None or model_name not in DIFFUSION_TEST_SETTINGS:
+                    if model_name is None or model_name not in _MODEL_SETTINGS:
                         continue
                     if model_name not in model_paths:
-                        settings = DIFFUSION_TEST_SETTINGS[model_name]
+                        settings = _MODEL_SETTINGS[model_name]
                         if run_level == "core_model":
                             print(f"Calling tiny model builder for: {model_name}")
                             path = settings.builder()

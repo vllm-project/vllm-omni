@@ -42,15 +42,25 @@ def _capture_server_args(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return captured
 
 
-def _run_fixture(params: OmniServerParams):
+def _run_fixture(params: OmniServerParams, run_level: str = "core_model"):
     request = SimpleNamespace(
         param=params,
         node=SimpleNamespace(get_closest_marker=lambda _name: None),
     )
-    gen = runtime.iter_omni_server(request, "core_model", threading.Lock())
+    gen = runtime.iter_omni_server(request, run_level, threading.Lock())
     next(gen)
     with pytest.raises(StopIteration):
         next(gen)
+
+
+@pytest.mark.parametrize("run_level", ["core_model", "advanced_model", "full_model"])
+def test_explicit_core_profile_only_overrides_core_server(monkeypatch, run_level):
+    captured = _capture_server_args(monkeypatch)
+    monkeypatch.setattr(runtime, "stage_config_path_for_run_level", lambda path, level: f"{level}/{path}")
+    params = OmniServerParams(model="fake-model", stage_config_path="default", core_model_deploy_config="smoke")
+    _run_fixture(params, run_level)
+    expected = "smoke" if run_level == "core_model" else f"{run_level}/default"
+    assert captured[captured.index("--deploy-config") + 1] == expected
 
 
 def test_non_omni_skips_omni_flags(monkeypatch: pytest.MonkeyPatch) -> None:

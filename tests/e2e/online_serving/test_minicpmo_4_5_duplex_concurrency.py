@@ -21,6 +21,7 @@ from tests.e2e.online_serving.helpers.minicpmo_realtime_duplex_scenarios import 
 from tests.e2e.online_serving.run_minicpmo_realtime_duplex_multi_session import run_multi_session
 from tests.e2e.online_serving.test_minicpmo_4_5_duplex import _run_seeded_text_to_audio
 from tests.helpers.mark import hardware_test
+from tests.helpers.minicpmo_4_5 import image_chat_request
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.clients.duplex import build_realtime_url
@@ -348,28 +349,4 @@ def test_duplex_new_session_during_long_response(omni_server):
 @pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
 def test_duplex_server_answers_image_chat_from_the_image(omni_server, openai_client):
     """The duplex Thinker also serves /v1/chat/completions: its image features must reach the prompt."""
-    import base64
-    import io
-
-    from PIL import Image
-
-    buffer = io.BytesIO()
-    Image.new("RGB", (224, 224), (255, 0, 0)).save(buffer, format="JPEG")
-    image_url = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
-    request_config = {
-        "model": omni_server.model,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": image_url}},
-                    {"type": "text", "text": "What color is this image? Answer with one word."},
-                ],
-            }
-        ],
-        "stream": True,
-        "modalities": ["text"],
-        "key_words": {"text": ["red"]},
-        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-    }
-    openai_client.send_omni_request(request_config)
+    openai_client.send_omni_request(image_chat_request(omni_server.model))

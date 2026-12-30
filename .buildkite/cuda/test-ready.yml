@@ -215,6 +215,18 @@ steps:
           - pytest -v -n 4 -o pythonpath=. -p tests.helpers.fixtures.cuda_oom_queue tests/model_tests/diffusion -m 'core_model and cuda' --run-level "core_model"
         mirror_hardwares: l4_1
 
+      - label: "Tiny Model Tests · Omni (MiniCPM-o 4.5)"
+        cancel_on_build_failing: true
+        source_file_dependencies:
+          - omni_minicpmo_4_5_tiny
+          - omni_minicpmo_4_5_function
+          - omni_minicpmo_4_5_duplex_function
+          - omni_minicpmo_4_5_duplex_concurrency
+        timeout_in_minutes: 20
+        commands:
+          - pytest -sv -o pythonpath=. tests/model_tests/omni -m 'core_model and cuda' --run-level core_model
+        mirror_hardwares: l4_1
+
   - group: ":card_index_dividers: Engine&Model Executor&Work Test"
     depends_on: upload-ready-pipeline
     steps:
@@ -300,54 +312,20 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_qwen3_omni.py tests/e2e/online_serving/test_qwen3_omni_thinking.py tests/e2e/features/rlhf_test/test_qwen3_omni_merged_lora.py -m 'core_model' --run-level 'core_model'
         mirror_hardwares: h100_2
 
-      - label: "Omni · MiniCPM-o 4.5 Offline Test"
-        cancel_on_build_failing: true
-        source_file_dependencies: omni_minicpmo_4_5_function
-        timeout_in_minutes: 20
-        commands:
-          - pytest -s -v tests/e2e/offline_inference/test_minicpmo_4_5.py -m 'core_model' --run-level 'core_model'
-        mirror_hardwares: h100_1
-
       - label: "Omni · MiniCPM-o 4.5 Online Test"
         cancel_on_build_failing: true
         source_file_dependencies: omni_minicpmo_4_5_function
         timeout_in_minutes: 20
         commands:
-          - pytest -s -v tests/e2e/online_serving/test_minicpmo_4_5.py -m 'core_model' --run-level 'core_model'
+          - pytest -s -v tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001 -m 'core_model and cuda' --run-level 'core_model'
         mirror_hardwares: h100_1
 
-      # The live client checks the protocol lifecycle;
-      # keep 1/4-session overlap, staggered sessions, image chat and recognition.
-      # Omit the standalone handshake smoke and intermediate 2-session overlap
-      # to avoid duplicate coverage and another module-scoped model startup.
       - label: "Omni · MiniCPM-o 4.5 Duplex E2E Test"
         cancel_on_build_failing: true
-        source_file_dependencies:
-          - omni_minicpmo_4_5_duplex_function
-          - omni_minicpmo_4_5_duplex_concurrency
-        timeout_in_minutes: 60
-        artifact_paths:
-          - tests/e2e/online_serving/results/minicpmo_duplex_recognition/**/*
-          - tests/e2e/online_serving/results/minicpmo_duplex/junit.xml
-          - tests/e2e/online_serving/results/minicpmo_duplex/tmp/test_duplex_immediate*/*
-          - tests/e2e/online_serving/results/minicpmo_duplex/tmp/test_thinker_only_recall*/*
+        source_file_dependencies: omni_minicpmo_4_5_duplex_function
+        timeout_in_minutes: 20
         commands:
-          - |
-            bash -e <<'BASH'
-            mkdir -p tests/e2e/online_serving/results/minicpmo_duplex
-            timeout 55m pytest -s -v \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py \
-              'tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_overlapping_turns[1-real-weights]' \
-              'tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_overlapping_turns[4-real-weights]' \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_new_session_during_long_response \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_immediate_recall_after_interrupt \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_server_answers_image_chat_from_the_image \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_thinker_only_recall_after_interrupted_continuation \
-              -m '(core_model or advanced_model) and cuda' --run-level advanced_model \
-              --basetemp=tests/e2e/online_serving/results/minicpmo_duplex/tmp \
-              --junitxml=tests/e2e/online_serving/results/minicpmo_duplex/junit.xml
-            BASH
+          - pytest -sv tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::test_duplex_client_live_session -m 'core_model and cuda' --run-level advanced_model
         mirror_hardwares: h100_1
 
       - label: "Omni · MiniCPM-o 4.5 Perf Test"

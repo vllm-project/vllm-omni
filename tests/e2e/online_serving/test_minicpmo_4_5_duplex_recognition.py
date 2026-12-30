@@ -17,7 +17,7 @@ from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import SERVER_PARAMS, 
 from tests.e2e.online_serving.helpers.minicpmo_duplex_recognition import evaluate_session, load_manifest, unpack_inputs
 from tests.helpers.mark import hardware_test
 
-pytestmark = [pytest.mark.omni, pytest.mark.core_model]
+pytestmark = [pytest.mark.omni, pytest.mark.advanced_model]
 
 
 @pytest.mark.skip(
