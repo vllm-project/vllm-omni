@@ -93,13 +93,29 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu.platform",
     ): "Not covered by an RFC #6691 group (new in #11867): the HunyuanImage3 MoE gate calls platforms.npu.platform.get_modelslim_layer_quant_type to keep a W8A8_MXFP8 gate quantized; serve the ModelSlim per-layer lookup through a platform hook instead",
     (
+        "vllm_omni.diffusion.models.magi2.layers.npu.mh_moe",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #13235): the MAGI-2 NPU multi-head MoE imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
+    (
         "vllm_omni.diffusion.models.magi2.layers.npu.mhc",
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #12777): the MAGI-2 NPU mHC path imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
     (
+        "vllm_omni.diffusion.models.magi2.layers.npu.mhc_kernels",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #13235): the MAGI-2 NPU mHC Triton kernels import platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
+    (
         "vllm_omni.diffusion.models.magi2.layers.npu.norm_rope",
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #12328): the MAGI-2 NPU fused QKV post-processing imports platforms.npu.is_a5 at module level to gate its Triton path; expose the A5 check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.diffusion.models.magi2.layers.npu.turbo_vae_norm",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #13254): the MAGI-2 TurboVAE RMSNorm fast path imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.diffusion.models.magi2.pipeline",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #13235): the MAGI-2 RainFusion check asks platforms.npu.is_a5 for the SoC to validate the precision mode; expose the A5 check as a semantic capability on the platform interface instead",
     (
         "vllm_omni.diffusion.models.minimax_h3.ops.vae",
         "vllm_omni.platforms.npu",
@@ -140,6 +156,14 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum",
         "vllm_omni.platforms.npu.models.vidu_s3",
     ): "NPU group 1 (new module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.layers",
+        "vllm_omni.platforms.npu",
+    ): "Not covered by an RFC #6691 group (new in #12043): the Vidu S3 online MXFP8 validation asks platforms.npu.is_a5 for the SoC; expose the A5 check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.diffusion.models.vidu_s3.layers",
+        "vllm_omni.platforms.npu.models.vidu_s3",
+    ): "NPU group 1 (new consumer from #12043, module from #11831): move the Vidu S3 Ascend kernel and layout adapters out of platforms/npu/models to the vidu_s3 consumer package",
     (
         "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3",
         "vllm_omni.platforms.npu",
@@ -229,6 +253,18 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu.models.minicpmo_visual_precision",
     ): "NPU group 1 (new module from #10595): move the MiniCPM-o Thinker BF16 visual-prefill linear method next to the MiniCPM-o consumer package",
     (
+        "vllm_omni.model_executor.models.minicpmo_5_5.code2wav",
+        "vllm_omni.platforms.npu.models.minicpmo_4_5_code2wav",
+    ): "NPU group 1 (new consumer from #13228, module from #5604): move the MiniCPM-o Code2Wav NPUGraph runtime preparation next to the MiniCPM-o consumer packages",
+    (
+        "vllm_omni.model_executor.models.minicpmo_5_5.code2wav",
+        "vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav",
+    ): "NPU group 1 (new module from #13228): move the MiniCPM-o 5.5 causal Flow NPUGraph replay next to the minicpmo_5_5 consumer package",
+    (
+        "vllm_omni.model_executor.models.minicpmo_5_5.thinker",
+        "vllm_omni.platforms.npu.models.minicpmo_5_5_model_state",
+    ): "NPU group 1 (new module from #13228): move the MiniCPM-o 5.5 NPU model state next to the minicpmo_5_5 consumer package",
+    (
         "vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_codec",
         "vllm_omni.platforms.npu.models.moss_tts_streaming_decode_wrapper",
     ): "NPU group 1 (added after the RFC inventory): move the MOSS-TTS NPU graph wrapper to the moss_tts package",
@@ -300,6 +336,10 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.quantization.mxfp8_config",
         "vllm_omni.platforms.npu.layers.moe.online_moe",
     ): "Quant-provider follow-up (RFC step 9; new module from #11496): the Ascend online MoE quant method belongs with the quantization provider work, not platforms/npu/layers/moe",
+    (
+        "vllm_omni.quantization.npu_int",
+        "vllm_omni.platforms.npu.quant.minimax_h3_int",
+    ): "Quant-provider follow-up (RFC step 9; new module from #11991): the Ascend A3 native INT4/INT8 packing and QMM kernels belong with the quantization provider work, not platforms/npu/quant",
     (
         "vllm_omni.worker.model_states",
         "vllm_omni.platforms.npu.models.omni_model_state",
