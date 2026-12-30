@@ -54,7 +54,7 @@ def _args(**overrides):
     import types
 
     base = dict(model="m", seed=0, num_inference_steps=6, guidance_scale=None, image_seed=1, gen_param={},
-                concurrency=1, gpu_hour_price=None, num_gpus=1, dataset_size=2, budget=None, judge_model=None)  # fmt: skip
+                concurrency=1, gpu_hour_price=None, num_gpus=1, dataset_size=2, budget=None)  # fmt: skip
     return types.SimpleNamespace(**{**base, **overrides})
 
 
@@ -1072,8 +1072,8 @@ def test_ids_repeating_across_dataset_files_stop_the_run(tmp_path, capsys):
     """Two files' default line-<n> ids used to overwrite each other's images and merge tasks."""
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    rows = [{"category": "coloring_page", "prompt": "x"}]
-    a, b = write_jsonl(tmp_path / "a", rows), write_jsonl(tmp_path / "b", rows)
+    a = write_jsonl(tmp_path / "a", [{"id": "Page1", "category": "coloring_page", "prompt": "x"}])
+    b = write_jsonl(tmp_path / "b", [{"id": "page1", "category": "coloring_page", "prompt": "x"}])
     assert main(["--base-url", "x", "--model", "m", "--dataset", str(a), str(b), "--check-dataset"]) == 2
     assert "repeat across --dataset entries" in capsys.readouterr().err
 

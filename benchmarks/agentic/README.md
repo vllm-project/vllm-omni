@@ -180,6 +180,9 @@ python benchmarks/agentic/run_agentic_bench.py \
   --dataset ./my.jsonl --budget 20m --gpu-hour-price 2.0
 ```
 
+Add the model's own settings from [Per-model settings](#per-model-settings) (for
+MiniMax-H3-Image, `--num-inference-steps 6`).
+
 The file is read where it is and nothing is uploaded anywhere but the endpoint you name.
 
 ---
@@ -188,13 +191,12 @@ The file is read where it is and nothing is uploaded anywhere but the endpoint y
 
 ### Your data
 
-One JSON object per line. Only `prompt` and `category` are required.
+One JSON object per line (do not wrap an object across lines). Only `prompt` and `category` are
+required.
 
 ```json
-{"id": "book7-1", "category": "coloring_page", "task": "book7", "step": 1, "task_steps": 2,
- "prompt": "A colouring book page of a fox. Line art only, no shading...", "tier": "eco"}
-{"id": "book7-2", "category": "coloring_page", "task": "book7", "step": 2, "task_steps": 2,
- "prompt": "A colouring book page of the same fox asleep...", "tier": "eco"}
+{"id": "book7-1", "category": "coloring_page", "task": "book7", "step": 1, "task_steps": 2, "prompt": "A colouring book page of a fox. Line art only, no shading.", "tier": "eco"}
+{"id": "book7-2", "category": "coloring_page", "task": "book7", "step": 2, "task_steps": 2, "prompt": "A colouring book page of the same fox asleep. Line art only, no shading.", "tier": "eco"}
 ```
 
 | Key | Meaning |

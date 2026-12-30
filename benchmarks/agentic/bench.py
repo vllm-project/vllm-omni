@@ -578,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[agentic] {ds.describe()}", file=sys.stderr)
         ds_trajectories.extend(ds.trajectories)
     steps = [s for t in ds_trajectories for s in t.steps]
-    repeated = [i for i, c in Counter(s.id for s in steps).items() if c > 1]
+    repeated = [i for i, c in Counter(s.id.lower() for s in steps).items() if c > 1]
     repeated += [t for t, c in Counter(t.task for t in ds_trajectories).items() if c > 1]
     if repeated:
         print(f"[agentic] ids or tasks repeat across --dataset entries ({repeated[0]!r}); make them unique",
@@ -602,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
     out = ensure_dir(
         Path(args.output_dir) / f"{args.model.replace('/', '_')}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     )
-    write_json(out / "steps.json", {"steps": [i.to_dict() for i in steps]})
+    write_json(out / "steps.json", {"steps": [_without_home(i.to_dict()) for i in steps]})
     client = ImageClient(args.base_url, api_key=args.api_key, timeout=args.timeout)
 
     results: list[dict[str, Any]] = []
