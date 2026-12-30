@@ -104,6 +104,8 @@ _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
         "async_chunk",
         "disable_log_stats",
         "disable_websocket_compression",
+        # vLLM's AsyncEngineArgs flag; the API server builds its RequestLogger from it.
+        "enable_log_requests",
         "command",
         "headless",
         "model",
