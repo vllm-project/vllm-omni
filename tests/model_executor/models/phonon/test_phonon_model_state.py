@@ -10,7 +10,7 @@ import torch
 from vllm_omni.model_executor.models.phonon.mimi_decoder import MimiStreamingDecoder
 from vllm_omni.model_executor.models.phonon.model_state import PhononModelState
 from vllm_omni.model_executor.models.phonon.phonon_talker import PhononFlowLM
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -71,7 +71,7 @@ def test_feedback_eos_output_ownership_and_slot_reuse(monkeypatch, async_schedul
             return noise, hidden[:, :1]
 
     model = SimpleNamespace(phonon_config=config, flow_lm=FakeFlow(), mimi=MimiStreamingDecoder(config["mimi"], 1))
-    buffers = [{}]
+    buffers: list[dict[str, object]] = [{}]
     intermediate = SimpleNamespace(buffers=buffers)
 
     def base_init(owner, *args):

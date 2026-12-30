@@ -174,6 +174,8 @@ def test_async_chunk_finish_without_pending_frames_sends_eof_only() -> None:
         multimodal_output={"done": [True]},
         request=_req(rid, finished=False),
     )
+    assert payload is None
+    payload = talker2mimi_async_chunk(tm, None, _req(rid, finished=True))
     assert payload is not None
     assert payload.codes.audio.tolist() == []
     assert payload.meta.finished.item() is True
