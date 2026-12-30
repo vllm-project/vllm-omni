@@ -151,6 +151,7 @@ class _TrialClient(DuplexClient):
             connect=connect,
         )
         self._world = world
+        self._received_calls: set[str] = set()
         self.vad_error: ErrorEvent | None = None
 
     async def _after_dispatch(self, event: DuplexEvent, data: dict[str, object]) -> None:
@@ -158,8 +159,10 @@ class _TrialClient(DuplexClient):
             self.vad_error = event
         if self._world.recording:
             self._world.note("server_event", event=_loggable(event))
-            if (call := _function_call(event)) is not None and call.get("call_id"):
-                self._world.note("tool_call_received", for_call_id=str(call["call_id"]))
+            call_id = _complete_call_id(event)
+            if call_id and call_id not in self._received_calls:
+                self._received_calls.add(call_id)
+                self._world.note("tool_call_received", for_call_id=call_id)
         await super()._after_dispatch(event, data)
 
 
@@ -708,6 +711,30 @@ PATHS: dict[str, type[DuplexPath]] = {
     "native-tools": NativeToolPath,
     "qwen-vad": QwenVadPath,
 }
+
+
+def _complete_call_id(event: DuplexEvent) -> str | None:
+    """First complete payload is evidence for scoring, not permission to click."""
+    if event.type == "response.function_call_arguments.done":
+        payload = event.raw
+    elif event.type in (
+        "conversation.item.added",
+        "conversation.item.created",
+        "conversation.item.done",
+        "response.output_item.added",
+        "response.output_item.done",
+    ):
+        payload = event.raw.get("item")
+        if not isinstance(payload, dict) or payload.get("type") != "function_call":
+            return None
+        if event.type != "response.output_item.done" and payload.get("status") != "completed":
+            return None
+    else:
+        return None
+    if event.type != "response.output_item.done" and not payload.get("arguments"):
+        return None
+    call_id = payload.get("call_id")
+    return call_id if isinstance(call_id, str) else None
 
 
 def _function_call(event: DuplexEvent) -> dict[str, object] | None:

@@ -560,7 +560,15 @@ def _open_last_target(world):
 
 
 @pytest.mark.parametrize(
-    ("path", "mode"), [("sage", "paired"), ("sage", "standalone"), ("qwen-vad", "paired"), ("sage-planner", "paired")]
+    ("path", "mode"),
+    [
+        ("native-tools", "paired"),
+        ("native-tools", "standalone"),
+        ("sage", "paired"),
+        ("sage", "standalone"),
+        ("qwen-vad", "paired"),
+        ("sage-planner", "paired"),
+    ],
 )
 async def test_no_frame_when_the_last_target_expires_at_capture(path, mode, monkeypatch):
     world = World(Episode(7, follow_ups=(1, 0)))
@@ -580,6 +588,7 @@ async def test_no_frame_when_the_last_target_expires_at_capture(path, mode, monk
         monkeypatch.setattr(session.client, "append_audio", audio)
         await session.send_input(bytes(6400), end_us=1_000_000, frame=True)
     assert world.episode.done and world.frames == 0
+    assert not any(row["kind"] == "frame_sent" for row in world.trace)
 
 
 async def test_qwen_speech_interrupts_an_upload_before_response_create(monkeypatch):
@@ -911,6 +920,128 @@ def test_the_real_plugins_accept_each_session(path):
     check_input_clock_supported(plugin, config.extra_body)
     assert config.instructions == PATHS[path].instructions
     assert (config.extra_body.get("realtime_turn_detection") is not None) == (path == "qwen-vad")
+
+
+def test_cancelled_write_preserves_completed_peer(tmp_path, monkeypatch):
+    closed = asyncio.Event()
+
+    class First(_NativeServer):
+        async def close(self):
+            await super().close()
+            closed.set()
+
+    class Second(_NativeServer):
+        async def send(self, raw):
+            if json.loads(raw)["type"] == "input_audio_buffer.append":
+                await asyncio.wait_for(closed.wait(), 10)
+                write = asyncio.get_running_loop().create_future()
+                write.cancel()
+                await write
+            await super().send(raw)
+
+    peers = iter([First(_click_with_tool), Second(_click_with_tool)])
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: next(peers).connect(url))
+    monkeypatch.setattr(cli, "load_voice", lambda _: (_voice(), {}))
+    monkeypatch.setattr(cli, "_FOLLOW_UPS", FOLLOW_UPS)
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
+    args = ["run", "--path", "native-tools", "--model", "mock", "--output-dir", str(tmp_path)]
+    assert cli.main([*args, "--trials", "2", "--concurrency", "2", "--warmup", "0"]) == 1
+    summary = json.loads((tmp_path / "result.json").read_text())["summary"]
+    assert summary["trials"] == 2 and summary["failed_trials"] == 1
+    assert summary["clicks"]["outcomes"] == {"hit": 4}
+    assert json.loads((tmp_path / "trial-0.json").read_text())["failure"] is None
+    assert "CancelledError" in json.loads((tmp_path / "trial-1.json").read_text())["failure"]
+
+
+async def test_whole_run_cancellation_propagates(tmp_path, monkeypatch):
+    started = asyncio.Event()
+
+    async def run(self, voice):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(PATHS["native-tools"], "run", run)
+    monkeypatch.setattr(cli, "load_voice", lambda _: (_voice(), {}))
+    args = cli._parser().parse_args(
+        [
+            "run",
+            "--path",
+            "native-tools",
+            "--model",
+            "mock",
+            "--output-dir",
+            str(tmp_path),
+            "--trials",
+            "2",
+            "--concurrency",
+            "2",
+            "--warmup",
+            "0",
+        ]
+    )
+    task = asyncio.create_task(cli.run_path(args))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not (tmp_path / "result.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["paired", "standalone"])
+async def test_completed_arguments_before_capture_do_not_verify_a_hit(monkeypatch, mode):
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
+
+    async def trial(early):
+        world = World(Episode(7, follow_ups=FOLLOW_UPS))
+
+        class Peer(_NativeServer):
+            def handle(self, message):
+                super().handle(message)
+                if message.get("item", {}).get("call_id") != "cr1":
+                    return
+                x, y = world.episode.screen.centres[world.episode.target]
+                args = json.dumps({"x": round(x * 1000 / WIDTH), "y": round(y * 1000 / HEIGHT)})
+                item = {"type": "function_call", "call_id": "cr2", "name": "click", "arguments": args}
+                if early == "arguments":
+                    self.emit("response.function_call_arguments.done", call_id="cr2", arguments=args)
+                elif early == "partial":
+                    self.emit("response.function_call_arguments.delta", call_id="cr2", delta=args[:5])
+                    self.emit("response.output_item.added", item={**item, "status": "in_progress"})
+                else:
+                    self.emit(early, item={**item, "status": "completed"})
+
+        peer = Peer(_click_with_tool)
+        path = PATHS["native-tools"](
+            PathOptions(url="ws://test", model="m", frame_mode=mode), world, connect=peer.connect
+        )
+        await path.run(_voice())
+        trace = world.trace
+        arrivals = [
+            i for i, row in enumerate(trace) if row["kind"] == "tool_call_received" and row["for_call_id"] == "cr2"
+        ]
+        frame = next(i for i, row in enumerate(trace) if row["kind"] == "frame_sent" and row["layout"] == 1)
+        click = next(i for i, row in enumerate(trace) if row.get("call_id") == "cr2")
+        assert len(arrivals) == 1 and frame < click
+        assert (arrivals[0] < frame) == (early != "partial")
+        return cli._trial(7, world, None)
+
+    trials = await asyncio.gather(
+        *(
+            trial(kind)
+            for kind in (
+                "arguments",
+                "conversation.item.added",
+                "conversation.item.created",
+                "response.output_item.added",
+                "partial",
+            )
+        )
+    )
+    for i, trial_data in enumerate(trials):
+        summary = aggregate([trial_data], follow_ups=FOLLOW_UPS, tool_trace="ordered")
+        assert summary["clicks"]["outcomes"] == {"hit": 4}
+        assert summary["tool_trace"]["calls"] == summary["tool_trace"]["results_sent"] == 4
+        assert summary["tool_trace"]["verified_silent_hits"] == (2 if i == 4 else 1)
 
 
 @pytest.mark.parametrize("n", [1, 2, 4, 8])
@@ -1277,30 +1408,9 @@ def test_qwen_final_hit_stops_both_camera_and_reprompt():
     assert world.frames == 0
 
 
-@pytest.mark.parametrize("mode", ["paired", "standalone", "planner"])
-def test_final_timeout_at_capture_stops_visual_input(mode):
-    world, _ = _last_tool_click()
-    world.episode.opportunities[-1].deadline = 0
-    options = PathOptions(url="ws://test", model="mock", frame_mode=mode)
-    if mode == "planner":
-        planner = paths.SagePlannerPath(options, world, planner=object())
-        asyncio.run(planner._plan("click"))
-    else:
-        path = PATHS["native-tools"](options, world)
-
-        async def append(pcm):
-            assert mode == "standalone"
-
-        path.client = SimpleNamespace(append_audio=append)
-        asyncio.run(path.send_input(bytes(6400), end_us=1_000_000, frame=True))
-    assert world.episode.done and world.frames == 0
-    assert not any(row["kind"] in ("frame_sent", "planner_error") for row in world.trace)
-
-
 @pytest.mark.parametrize(
     ("expiry", "expected"),
     [
-        ("before", []),
         ("during", ["conversation.item.create"]),
         ("none", ["conversation.item.create", "response.create"]),
     ],
@@ -1313,16 +1423,16 @@ def test_qwen_rechecks_the_last_target_after_sending_the_image(expiry, expected)
 
     async def send(message):
         sent.append(message["type"])
+        if message["type"] == "response.create":
+            await path.on_event(paths.DuplexEvent({"type": "response.created"}))
         if expiry == "during":
             await asyncio.sleep(0)
             world.episode.tick(target.deadline)
 
-    if expiry == "before":
-        target.deadline = 0
     path.client = SimpleNamespace(send=send)
     asyncio.run(path._continue(0))
     assert sent == expected
-    assert world.frames == int(expiry != "before")
+    assert world.frames == 1
 
 
 @pytest.mark.parametrize("outcome", ["sent", "failed", "timeout"])

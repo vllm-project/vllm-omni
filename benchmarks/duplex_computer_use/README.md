@@ -80,12 +80,13 @@ For a server that supports native tools, reuse the same WAV directory across run
 for n in 1 2 4 8; do
   python -m benchmarks.duplex_computer_use run --path native-tools --model "$MODEL" \
     --trials 48 --seed 0 --warmup 1 --concurrency "$n" --frame-mode paired \
-    --voice-dir results/voice --output-dir "results/c$n"
+    --voice-dir results/voice --output-dir "results/c$n" || exit 1
 done
 ```
 
 Check that recording hashes, seeds and pacing match across runs. At concurrency above one, each scored trial
-records a zero-based wave and slot. A failure counts against that trial and does not cancel its peers.
+records a zero-based wave and slot. A failed or cancelled operation counts against its trial
+without discarding peer results. Cancelling the run still stops the sweep.
 The next wave waits for the slowest session, so this measures bursts, not sustained load.
 
 In `result.json`, `session_overlap` measures the interval from microphone start to session stopping on the client.
@@ -150,7 +151,10 @@ cannot establish which frame the model consumed.
 The original hit scores remain available. In `summary.tool_trace`, `verified_silent_hits`
 counts silent tool hits in this trace order: `tool_result_sent` for the preceding hit,
 first `frame_sent` for its new layout, then `tool_call_received` at client dispatch
-for the next correct click. A queued call cannot earn credit just because the reader
+for the next correct click. The first completed item with arguments or
+`response.function_call_arguments.done` establishes arrival for each call ID in its session.
+Only `response.output_item.done` triggers execution and a reply and serves as the
+fallback arrival when no earlier complete payload was seen. A queued call cannot earn credit just because the reader
 processed it later. Missing arrival evidence earns no verified hit. Regenerate older
 traces before comparing this metric. Trace order breaks
 timestamp ties. This diagnostic applies to native tools, not the client-driven Qwen loop. A stale click followed by a correct retry can
