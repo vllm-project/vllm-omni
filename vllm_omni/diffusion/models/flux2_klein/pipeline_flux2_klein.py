@@ -751,10 +751,7 @@ class Flux2KleinPipeline(
 
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         if len(req.prompts) > 1:
-            logger.warning(
-                """This model only supports a single prompt, not a batched request.""",
-                """Taking only the first image for now.""",
-            )
+            logger.warning("This pipeline supports a single prompt per request batch.")
         first_prompt = req.prompts[0]
         if isinstance(first_prompt, str):
             multi_modal_data = {}

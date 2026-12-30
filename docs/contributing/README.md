@@ -84,6 +84,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
 | `check-added-large-files` | Files over 4096 KiB | runs |
 | `check-security` | Private key material via the upstream `detect-private-key` hook | runs |
+| `ruff-check` | Includes checks for invalid exception handlers, control flow that suppresses exceptions in `finally`, mutable `ContextVar` defaults, blocking HTTP calls and sleeps in async functions, and logging argument counts | runs |
 | `ruff-bugbear` | B006 and B023 in pre-commit tools, Buildkite scripts, and platform modules | runs |
 | `check-code-style` | Boolean expressions used as context managers in Python | runs |
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
