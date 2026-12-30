@@ -301,6 +301,75 @@ Append to enable DiT block caching with TaylorSeer extrapolation — see the
   --cache-config '{"Fn_compute_blocks":2,"Bn_compute_blocks":1,"max_warmup_steps":4,"residual_diff_threshold":0.4,"max_continuous_cached_steps":4,"enable_taylorseer":true,"taylorseer_order":2}'
 ```
 
+> [!WARNING]
+> The profile above (`residual_diff_threshold=0.4`, `max_continuous_cached_steps=4`,
+> TaylorSeer order 2) is aggressive. On a four-card 86 GB 950PR host running the
+> recommended lossless BF16 + DLO + `FLASH_ATTN` stack (without RainFusion or
+> MXFP8), a single FL2VA probe with this profile cached 37 of 50 steps and
+> deviated strongly from `quality="lossless"` (SSIM 0.583, PSNR 21.19 dB; diffuse
+> 62.26 s). Do not assume it is quality-preserving on BF16 DLO; validate SSIM/PSNR
+> on your own prompts before using it there.
+
+For the **BF16 DLO lossless configuration** on a four-card 950PR host, use the
+following first-order TaylorSeer profile **instead of the block above**; it was
+measured to keep higher fidelity than the built-in `quality="high"` preset while
+running faster:
+
+```bash
+  --cache-backend cache_dit \
+  --enable-cache-dit-summary \
+  --cache-config '{"Fn_compute_blocks":1,"Bn_compute_blocks":0,"max_warmup_steps":4,"residual_diff_threshold":0.05,"max_continuous_cached_steps":2,"enable_taylorseer":true,"taylorseer_order":1}'
+```
+
+Omit the `quality` field on requests to apply this server-level `--cache-config`;
+sending `quality=high` or `quality=lossless` overrides it per request. Order-1
+TaylorSeer extrapolates the skipped steps' residuals rather than skipping more
+steps by itself: without TaylorSeer the same `R=0.05, MC=2` profile dropped to
+SSIM 0.8816 / PSNR 30.85 dB, while raising the threshold to `R=0.08, MC=3` even
+with order-1 TaylorSeer dropped to SSIM 0.745 / PSNR 25.51 dB.
+
+##### Four-card BF16 DLO Cache-DiT qualification evidence
+
+These are single bounded qualification runs per profile, not a benchmark sweep.
+Workload: FL2VA partition (`--task-type fl2va`), 1344x768, `num_frames=121`
+requested (124 frames aligned by the pipeline) at 24 FPS, 50 inference steps,
+seed 2202, fixed prompt (`A cinematic shot of a red paper boat floating down a
+quiet stream.`), one request in flight. Parallelism and offload flags match the
+recommended lossless configuration above (`--usp 4`, text encoder TP 4, VAE
+tile/patch parallel 4, DLO, `FLASH_ATTN`). Each row ran on a fresh server as its
+first request after all four NPUs cooled to a maximum temperature of 64–66 °C
+(`torch.compile` was skipped by the NPU platform). Quality metrics are whole-video
+ffmpeg SSIM/PSNR against this batch's `lossless` video.
+
+| Profile | Request `quality` | Cached steps | Diffuse (s) | Speedup vs `lossless` | SSIM (All) | PSNR (dB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `lossless` reference | `lossless` | 0 | 388.77 | 1.00× | 1.0000 | exact |
+| Built-in `high` (`R=0.04, MC=1`) | `high` | 15 | 225.04 | 1.73× | 0.9352 | 34.52 |
+| Order-1 TaylorSeer (`R=0.05, MC=2`) above | omitted | 19 | 182.13 | 2.13× | 0.9561 | 36.95 |
+
+Evidence scope and reproducibility notes:
+
+- The order-1 profile's output MP4 SHA-256 (`0c56a9742aff…`) was byte-identical
+  across three separate fresh-server runs and under both `cache-dit==1.5.11` and
+  `cache-dit==1.5.13`. The `lossless` SHA-256 (`4f256e19bcc1…`) and built-in `high`
+  SHA-256 (`31b52219fae3…`) also matched earlier runs on the same host.
+- Software environment: vLLM-Omni `22978fca` (`0.34.0+npu`), vLLM `0.35.0`,
+  PyTorch `2.13.0+cpu`, torch-npu `2.13.0.post1`, `cache-dit` `1.5.13`
+  (upstream-pinned `1.5.11` verified to give identical output SHA-256), CANN
+  `9.3.0.P253` (custom `vllm_ascend` environment rather than the official
+  container image), driver `25.7.rc1`. Startup logged an AclrtGetDeviceInfo
+  driver/CANN version-mismatch warning. Re-verify latency and quality on the
+  official image before treating these numbers as canonical.
+- Thermal sensitivity on 950PR is large: in each row above, max NPU temperature
+  was 64–66 °C at start and reached 98–99 °C at completion (end-of-request mean
+  91.8–93.5 °C; peaks up to 106–108 °C in separate thermal traces). Under
+  sustained back-to-back load, windowed mean AI Core frequency (`Aicore curFreq`)
+  dropped from its 1650 MHz rated clock toward ~974–1100 MHz; in one consecutive
+  sequence `high` stretched from 205.65 s (first request) to 382.53 s (third
+  request) with byte-identical output (SHA-256 `31b52219fae3…`). Compare
+  configurations only at matched starting temperatures or with cooldown
+  intervals between requests.
+
 #### MXFP4 online quantization
 
 Append to switch the DiT to MXFP4 online quantization:
