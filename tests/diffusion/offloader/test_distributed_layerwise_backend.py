@@ -55,6 +55,7 @@ from vllm_omni.diffusion.offloader.offload_plan import (
 )
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent, resolve_offload_plan
 from vllm_omni.diffusion.offloader.startup import OffloadStartupState, attach_offload_startup_state
+from vllm_omni.diffusion.offloader.submodule_offload_backend import SubmoduleOffloadBackend
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 from vllm_omni.host_weight_runtime import MappedHostRegion
 from vllm_omni.platforms import current_omni_platform
@@ -868,11 +869,13 @@ class TestDistributedLayerwiseOffloadHook:
             )
 
     @pytest.mark.parametrize("chunked", [True, False], ids=["manifest", "flat"])
+    @pytest.mark.parametrize("h3_bits", [None, 4, 8])
     def test_allgather_reconstructs_online_mxfp8_weight_and_scale(
         self,
         patched_offload_runtime,
         monkeypatch,
         chunked,
+        h3_bits,
     ):
         """DLO must reconstruct finalized online-MXFP8 tensors byte-for-byte.
 
@@ -887,6 +890,13 @@ class TestDistributedLayerwiseOffloadHook:
         class OnlineMxfp8Block(nn.Module):
             def __init__(self):
                 super().__init__()
+                if h3_bits is not None:
+                    w, u8 = 32 if h3_bits == 4 else 64, torch.uint8
+                    self.weight = nn.Parameter(torch.arange(3 * w, dtype=u8).reshape(3, w), requires_grad=False)
+                    self.weight_scale = nn.Parameter(
+                        torch.arange(121, 127, dtype=u8).reshape(3, 1, 2), requires_grad=False
+                    )
+                    return
                 logical = torch.arange(1.0, 13.0).reshape(3, 4)
                 # Build scales from raw e8m0 bit patterns (1 byte/elem).
                 npu_scale_bits = torch.arange(1, 13, dtype=torch.uint8).reshape(2, 3, 2)
@@ -967,7 +977,9 @@ class TestDistributedLayerwiseOffloadHook:
         assert torch.uint8 in collective_dtypes
         assert torch.float8_e8m0fnu not in collective_dtypes
 
+        assert set(dict(rank0_block.named_parameters()).keys()) == expected.keys()
         for name, tensor in rank0_block.named_parameters():
+            assert tensor.dtype == expected[name].dtype
             assert tensor.stride() == expected_strides[name]
             # Compare raw bytes in logical order: float8/e8m0 CPU upcasts are
             # version-sensitive, while contiguous().view(uint8) is an exact
@@ -3721,6 +3733,293 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="rank-local transport"):
             backend.enable(pipeline)
 
+    def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(self, tmp_path, patched_offload_runtime):
+        """A plan-backed encoder keeps streaming after the plan mappings are released.
+
+        With a multi-rank AllGather DiT the backend releases the checkpoint
+        mappings at the end of enable(). A rank-local mmap encoder planned
+        next to that DiT must still stage checkpoint values afterwards.
+        """
+
+        class Pipeline(_GenericDistributedEncoderPipeline):
+            _offload_plan = replace(
+                _GenericDistributedEncoderPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        pipeline.transformer = _SingleBlockModel(num_blocks=2)
+        expected = {}
+        for name, parameter in pipeline.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[name] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"transformer.", "text_encoder."}),
+            ),
+        )
+        backend.dp_group = object()
+
+        backend.enable(pipeline)
+
+        assert not hasattr(backend, "_mmap_file_cache")
+        encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
+        assert len(encoder_groups) == 1
+        encoder_hooks = encoder_groups[0]
+        for slot, hook in enumerate(encoder_hooks):
+            hook.prefetch_layer(slot=slot, non_blocking=False)
+        for index in range(2):
+            name = f"text_encoder.encoder.block.{index}.weight"
+            assert torch.equal(pipeline.text_encoder.encoder.block[index].weight, expected[name]), name
+
+    def test_failed_rank_local_mmap_enable_does_not_restore_encoder_weights(
+        self, tmp_path, patched_offload_runtime, monkeypatch
+    ):
+        class Pipeline(_GenericDistributedEncoderPipeline):
+            _offload_plan = replace(
+                _GenericDistributedEncoderPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        pipeline.transformer = _SingleBlockModel(num_blocks=2)
+        expected = {}
+        for name, parameter in pipeline.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[name] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"transformer.", "text_encoder."}),
+            ),
+        )
+        backend.dp_group = object()
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+        monkeypatch.setattr(
+            backend,
+            "_allocate_shared_cpu_staging_buffers",
+            Mock(side_effect=RuntimeError("injected staging failure")),
+        )
+
+        with pytest.raises(RuntimeError, match="injected staging failure"):
+            backend.enable(pipeline)
+
+        restore.assert_not_called()
+        assert not backend.enabled
+        assert not backend._all_hook_groups
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
+    def _rank_local_mmap_pipeline(self, tmp_path, *, dp_size, dlo_transfers):
+        class Pipeline(_GenericDistributedEncoderPipeline):
+            _offload_plan = replace(
+                _GenericDistributedEncoderPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        pipeline.transformer = _SingleBlockModel(num_blocks=2)
+        expected = {}
+        for name, parameter in pipeline.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[name] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(expected, str(checkpoint_file))
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=dp_size,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers=dlo_transfers,
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"transformer.", "text_encoder."}),
+            ),
+        )
+        return pipeline, backend
+
+    def test_enable_offload_backend_cleanup_retry_keeps_no_restore(
+        self, tmp_path, patched_offload_runtime, monkeypatch
+    ):
+        import vllm_omni.diffusion.offloader as offloader_module
+
+        pipeline, backend = self._rank_local_mmap_pipeline(
+            tmp_path,
+            dp_size=2,
+            dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+        )
+        backend.dp_group = object()
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+
+        sync_failing = {"armed": False}
+
+        def failing_sync():
+            if sync_failing["armed"]:
+                raise RuntimeError("injected sync failure")
+
+        def failing_cleanup(_backend):
+            sync_failing["armed"] = True
+            raise RuntimeError("injected late startup failure")
+
+        monkeypatch.setattr(dist_backend_module.current_omni_platform, "synchronize", failing_sync)
+        monkeypatch.setattr(DistributedLayerwiseOffloadBackend, "_cleanup_after_loading", failing_cleanup)
+        monkeypatch.setattr(offloader_module, "get_offload_backend", lambda *args, **kwargs: backend)
+
+        with pytest.raises(RuntimeError, match="injected late startup failure"):
+            offloader_module.enable_offload_backend(SimpleNamespace(), pipeline, device=torch.device("cpu"))
+
+        restore.assert_not_called()
+        assert backend._all_hook_groups
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
+    def test_first_hook_failure_after_mmap_load_poisons_backend(self, tmp_path, patched_offload_runtime, monkeypatch):
+        pipeline, backend = self._rank_local_mmap_pipeline(
+            tmp_path,
+            dp_size=2,
+            dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+        )
+        backend.dp_group = object()
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+        monkeypatch.setattr(
+            dist_backend_module,
+            "apply_distributed_block_hook",
+            Mock(side_effect=RuntimeError("injected first hook failure")),
+        )
+
+        with pytest.raises(RuntimeError, match="injected first hook failure"):
+            backend.enable(pipeline)
+
+        restore.assert_not_called()
+        assert not backend._all_hook_groups
+        assert backend.host_weight_plan is None
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
+    def test_first_hook_failure_after_rank_local_mmap_load_poisons_backend(
+        self, tmp_path, patched_offload_runtime, monkeypatch
+    ):
+        pipeline, backend = self._rank_local_mmap_pipeline(
+            tmp_path,
+            dp_size=1,
+            dlo_transfers={"dit": "rank-local", "text_encoder": "rank-local"},
+        )
+        restore = Mock()
+        monkeypatch.setattr(DistributedLayerwiseOffloadHook, "restore_next_block_to_cpu", restore)
+        monkeypatch.setattr(
+            dist_backend_module,
+            "apply_distributed_block_hook",
+            Mock(side_effect=RuntimeError("injected first hook failure")),
+        )
+
+        with pytest.raises(RuntimeError, match="injected first hook failure"):
+            backend.enable(pipeline)
+
+        restore.assert_not_called()
+        assert not backend._all_hook_groups
+        assert backend.host_weight_plan is None
+        assert backend._poisoned_reason is not None
+        with pytest.raises(RuntimeError, match="recreate the backend"):
+            backend.enable(pipeline)
+
+    def test_submodule_backend_streams_a_planned_encoder_including_vision_blocks(
+        self, tmp_path, patched_offload_runtime
+    ):
+        """SUBMODULE inherits the encoder mmap path; pin the vision blocks too.
+
+        The H3 encoder declares both ``vision.blocks`` and ``text_model.layers``.
+        The real-checkpoint e2e only executes the text stack, so this stages a
+        checkpoint through every declared block and checks the values.
+        """
+
+        class Pipeline(_DistributedComponentPipeline):
+            _offload_plan = replace(
+                _DistributedComponentPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        expected = {}
+        for name, parameter in pipeline.text_encoder.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[f"text_encoder.{name}"] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "encoder.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = SubmoduleOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.SUBMODULE,
+                pin_cpu_memory=False,
+                dlo_use_allgather=False,
+                components=frozenset({"text_encoder"}),
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"text_encoder."}),
+            ),
+        )
+
+        backend.enable(pipeline)
+
+        encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
+        assert len(encoder_groups) == 2
+        encoder_hooks = [hook for group in encoder_groups for hook in group]
+        blocks = [*pipeline.text_encoder.vision.blocks, *pipeline.text_encoder.text_model.layers]
+        names = [f"text_encoder.vision.blocks.{index}.weight" for index in range(2)] + [
+            f"text_encoder.text_model.layers.{index}.weight" for index in range(2)
+        ]
+        name_by_block = {id(block): name for block, name in zip(blocks, names, strict=True)}
+        assert len(encoder_hooks) == len(blocks) == 4
+        for index, hook in enumerate(encoder_hooks):
+            name = name_by_block[id(hook.next_block)]
+            hook.prefetch_layer(slot=index % 2, non_blocking=False)
+            assert torch.equal(hook.next_block.weight, expected[name]), name
+
     def test_partial_dit_enable_failure_restores_weights_and_hooks(
         self,
         patched_offload_runtime,
@@ -3863,7 +4162,7 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="injected startup failure"):
             backend.enable(_DistributedComponentPipeline())
 
-        cleanup.assert_called_once_with(restore_allgather_weights=False)
+        cleanup.assert_called_once_with(restore_allgather_weights=False, restore_host_weights=True)
 
     def test_multirank_failure_restores_only_rank_local_hooks(self, patched_offload_runtime):
         backend = DistributedLayerwiseOffloadBackend(
@@ -4074,3 +4373,48 @@ class TestDistributedComponentSelection:
 
         with pytest.raises(ValueError, match="not declared replicated"):
             resolve_offload_plan(StubEncoderPipeline(), config)
+
+
+@pytest.mark.parametrize(
+    ("threads", "cpus", "mib", "expected"),
+    [(8, 64, 1024, 1), (1, 64, 128, 1), (1, 4, 512, 1), (1, 8, 1024, 2), (1, 64, 512, 4)],
+)
+def test_mmap_staging_copy_budget(monkeypatch, threads, cpus, mib, expected):
+    monkeypatch.setattr(dist_backend_module.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads)
+    monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", lambda _: range(cpus), raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    assert dist_backend_module._host_copy_lanes(mib << 20) == expected
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@torch.inference_mode()
+def test_mmap_staging_joins_every_slice(monkeypatch, pinned):
+    monkeypatch.setattr(dist_backend_module, "_host_copy_lanes", lambda _: 4)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: pinned)
+    src = torch.arange(65539, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    out = torch.zeros(src.numel() + 2, dtype=src.dtype)
+    dist_backend_module._copy_mmap_tensor(out[1:-1], src)
+    assert torch.equal(out[1:-1].view(torch.int16), src.view(torch.int16))
+    assert not out[0] and not out[-1]
+
+
+def test_mmap_staging_survives_partial_thread_start(monkeypatch):
+    monkeypatch.setattr(dist_backend_module, "_host_copy_lanes", lambda _: 4)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    pool = dist_backend_module.ThreadPoolExecutor
+    submit = pool.submit
+
+    def limited(executor, fn, *args):
+        if len(calls) == 1:
+            raise RuntimeError("thread creation unavailable")
+        calls.append(args)
+        return submit(executor, fn, *args)
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(pool, "submit", limited)
+    src = torch.arange(37)
+    dst = torch.full_like(src, -1)
+    dist_backend_module._copy_mmap_tensor(dst, src)
+    assert len(calls) == 1 and torch.equal(dst, src)

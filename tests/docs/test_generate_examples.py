@@ -132,8 +132,6 @@ def test_doc_scope_vace_module_imports_without_eligible_snippets():
 
 
 def test_doc_scope_readmes_and_ci_dependencies():
-    import yaml
-
     from tests.examples.helpers import ReadmeSnippet, doc_models_allowed, models_in_snippet
 
     for name in ("text_to_image", "image_to_video"):

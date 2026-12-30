@@ -35,6 +35,13 @@ python examples/offline_inference/x_to_text/x_to_text.py \
   --prompt "Explain multimodal inference in three concise sentences."
 ```
 
+For batched text-only AR on four Ascend A2 devices, add
+`--deploy-config vllm_omni/deploy/hunyuan_image3_ar_a2_graph.yaml` to the
+command above. This profile uses FULL decode capture at batch sizes 1, 2, 4
+and 8, allows up to eight requests and sets the context limit to 4096 tokens.
+On CUDA and XPU this file inherits the standard profile unchanged.
+Use the standard Hunyuan profile for image inputs.
+
 ### MammothModa2
 
 ```bash

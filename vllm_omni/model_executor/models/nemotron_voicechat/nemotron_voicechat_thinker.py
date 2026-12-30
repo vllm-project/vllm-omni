@@ -46,7 +46,7 @@ import os
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
@@ -68,10 +68,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import (
     require_request_id,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
+from vllm_omni.worker.omni_sampler import OmniSampler
 
 logger = init_logger(__name__)
 
@@ -291,7 +288,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig) -> tuple[torch.dtype, torch.dtype]:
-        from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+        from vllm.models.nemotron_h import NemotronHForCausalLM
 
         return NemotronHForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
@@ -315,7 +312,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
 
     @classmethod
     def get_mamba_state_copy_func(cls):
-        from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+        from vllm.models.nemotron_h import NemotronHForCausalLM
 
         return NemotronHForCausalLM.get_mamba_state_copy_func()
 
@@ -390,7 +387,6 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         # Omni AR runner contract.
         self.have_multimodal_outputs = True
         self.has_preprocess = True
-        self.prefer_model_sampler = True
         self.has_postprocess = True  # per-step greedy function-channel token
         self.requires_full_prefix_cached_hidden_states = False
         # The per-step function token is a scalar; no GPU-resident buffers needed.
@@ -458,7 +454,9 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             inputs_embeds=inputs_embeds,
         )
 
-    def compute_logits(self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata: Any = None) -> torch.Tensor:
+    def compute_logits(
+        self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata: object = None
+    ) -> torch.Tensor:
         if isinstance(hidden_states, OmniOutput):
             hidden_states = hidden_states.text_hidden_states
         # These are the selected sampling rows, not the padded forward output.
@@ -587,7 +585,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
     def prepare_duplex_sampling(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: object,
         rows: tuple[DuplexSamplingRow, ...],
     ) -> None:
         del logits, sampling_metadata
@@ -596,7 +594,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
     def sample(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: object,
     ) -> SamplerOutput | None:
         del sampling_metadata
         rows = self._duplex_sampling_rows
@@ -729,10 +727,17 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         device: torch.device,
     ) -> None:
         """Prepare new duplex acoustic frames before the runner's scalar fusion."""
+        rows = ((req_id, model_intermediate_buffer.get(req_id)) for req_id in req_ids)
+        self._prepare_duplex_frames(rows, device)
+
+    def preprocess_batch_mrv2(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
+        rows = ((require_request_id(merge_runtime_info(info), "thinker"), info) for info in req_infos)
+        self._prepare_duplex_frames(rows, device)
+
+    def _prepare_duplex_frames(self, rows: Iterable[tuple[str, dict[str, Any] | None]], device: torch.device) -> None:
         entries = []
         sessions = {}
-        for request_id in req_ids:
-            info = model_intermediate_buffer.get(request_id)
+        for request_id, info in rows:
             if not isinstance(info, dict):
                 continue
             duplex = self._duplex_info(merge_runtime_info(info))
@@ -754,6 +759,25 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             entries.append((session, duplex))
         self._duplex_stable_frames(entries, device)
         self._sessions.update(sessions)
+
+    def preprocess_decode_batch_mrv2(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor,
+        req_infos: list[dict[str, Any]],
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        if not req_infos:
+            return input_ids, input_embeds, []
+
+        self.preprocess_batch_mrv2(req_infos=req_infos, device=input_ids.device)
+        fused_rows: list[torch.Tensor] = []
+        updates: list[dict[str, Any]] = []
+        for row, info in enumerate(req_infos):
+            _, fused, update = self.preprocess(input_ids[row : row + 1], None, **info)
+            fused_rows.append(fused)
+            updates.append(update)
+        return input_ids, torch.cat(fused_rows, dim=0), updates
 
     def _duplex_stable_frame(
         self,

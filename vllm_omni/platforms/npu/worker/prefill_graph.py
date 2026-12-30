@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Exact-length raw NPU graphs for single-request MiniCPM-o prefill."""
+"""Raw NPU graphs for single-request MiniCPM-o prefill."""
 
+from contextlib import contextmanager
 from copy import copy
-from pathlib import Path
 
 import torch
 from torch.utils._pytree import tree_leaves, tree_map
@@ -15,10 +15,9 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
 
 logger = init_logger(__name__)
-THINKER_STARTUP_PREFIX = "minicpmo-thinker-startup-"
-THINKER_STARTUP_LENGTHS = range(128, 161)
-TALKER_STARTUP_PREFIX = "minicpmo-talker-startup-"
-TALKER_STARTUP_LENGTHS = range(7, 24)
+THINKER_PREFILL_LENGTHS = range(128, 161)
+PREFIX_PAGE = 128
+TALKER_MAX_PREFILL_TOKENS = 64
 PREFILL_CAPTURE_FREE_BYTES = 6 * 1024**3
 
 
@@ -34,15 +33,24 @@ class PrefillGraph:
         layers,
         *,
         thinker=False,
+        bucket=None,
     ):
-        self.embeds = torch.empty_like(embeds)
-        self.positions = torch.empty_like(positions)
+        size = embeds.shape[0] if bucket is None else bucket
+        if bucket is None:
+            self.embeds = torch.empty_like(embeds)
+            self.positions = torch.empty_like(positions)
+        else:
+            self.embeds = embeds.new_zeros((size, *embeds.shape[1:]))
+            self.positions = positions.new_zeros(size)
         self.input_ids = torch.empty_like(input_ids) if input_ids is not None else None
         self.slot_groups = {}
         self.layer_slot_group = {}
         self.kv = []
         self.metadata = {}
         groups_by_address = {}
+        self.padding_rows = None
+        if bucket is not None:
+            self.padding_rows = torch.arange(1, size + 1, device=positions.device, dtype=torch.int32)
         for name, layer_metadata in metadata.items():
             impl = getattr(layers.get(name), "impl", None)
             if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or impl.use_bnsd_kv_cache:
@@ -57,17 +65,19 @@ class PrefillGraph:
             address = slots.data_ptr()
             if address not in groups_by_address:
                 groups_by_address[address] = name
-                self.slot_groups[name] = torch.empty_like(slots)
+                self.slot_groups[name] = torch.empty_like(slots) if bucket is None else slots.new_empty(size)
             group_name = groups_by_address[address]
             self.layer_slot_group[name] = group_name
             static = copy(layer_metadata)
             static.slot_mapping = self.slot_groups[group_name]
             if not thinker:
                 static.talker_prefill_exact = True
-                static.static_shape_prefill_bucket = embeds.shape[0]
+                static.static_shape_prefill_bucket = size
+                if bucket is not None:
+                    static.actual_seq_lengths_q = [size]
+                    static.num_actual_tokens = size
             self.metadata[name] = static
         self.bind(embeds, positions, input_ids, metadata)
-        size = embeds.shape[0]
 
         def call_model():
             return model(
@@ -122,15 +132,27 @@ class PrefillGraph:
         logger.info("[%s-prefill-graph] captured tokens=%d", "thinker" if thinker else "talker", size)
 
     def bind(self, embeds, positions, input_ids, metadata):
+        size = embeds.shape[0]
         if self.input_ids is not None:
             self.input_ids.copy_(input_ids)
-        self.embeds.copy_(embeds)
-        self.positions.copy_(positions)
+        if self.padding_rows is None:
+            self.embeds.copy_(embeds)
+            self.positions.copy_(positions)
+        else:
+            self.embeds[:size].copy_(embeds)
+            self.positions[:size].copy_(positions)
         for layer_name, group_name in self.layer_slot_group.items():
             if metadata[layer_name].slot_mapping.data_ptr() != metadata[group_name].slot_mapping.data_ptr():
                 raise ValueError("Prefill KV slot groups changed since graph capture")
         for name, slots in self.slot_groups.items():
-            slots.copy_(metadata[name].slot_mapping)
+            live_slots = metadata[name].slot_mapping
+            if self.padding_rows is None:
+                slots.copy_(live_slots)
+            else:
+                slots[:size].copy_(live_slots)
+                if size < slots.numel():
+                    # Eligibility guarantees the tail stays inside the request's last KV page.
+                    torch.add(self.padding_rows[: slots.numel() - size], live_slots[-1], out=slots[size:])
 
 
 def _read_indices(metadata):
@@ -148,13 +170,63 @@ def _kv_rows(kv, indices):
     return [cache.index_select(0, indices[name]) for name, cache in kv]
 
 
-def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=False):
-    lengths = THINKER_STARTUP_LENGTHS if thinker else TALKER_STARTUP_LENGTHS
-    if batch.num_reqs != 1 or batch.num_tokens not in lengths:
+def _talker_bucket_fits_kv(metadata, layers, size, bucket):
+    for name, layer_metadata in metadata.items():
+        if getattr(layer_metadata, "seq_lens_list", None) != [size]:
+            return False
+        impl = getattr(layers.get(name), "impl", None)
+        if (
+            not isinstance(impl, OmniStaticShapeAttentionBackendImpl)
+            or impl.key_cache is None
+            or impl.key_cache.ndim != 4
+        ):
+            return False
+        page_size = impl.key_cache.shape[1]
+        if (size - 1) // page_size != (bucket - 1) // page_size:
+            return False
+    return True
+
+
+def talker_prefill_bucket(size: int) -> int | None:
+    """Select the smallest supported bucket that holds the request."""
+    if 7 <= size <= TALKER_MAX_PREFILL_TOKENS:
+        return ((size + 31) // 32) * 32
+    return None
+
+
+def _supports_prefill_graph(metadata, size):
+    # FA3 uses per-request page tables and scheduler tensors that bind() does
+    # not refresh. Require explicit no-cache metadata before capturing or replaying.
+    first = next(iter(metadata.values()))
+    return all(
+        getattr(m, "attn_state", None) == AscendAttentionState.PrefillNoCache
+        and m.causal
+        and getattr(m, "actual_seq_lengths_q", None) == [size]
+        and m.num_actual_tokens == size
+        and m.slot_mapping.shape == (size,)
+        and hasattr(m, "attn_mask")
+        and m.attn_mask is first.attn_mask
+        for m in metadata.values()
+    )
+
+
+def _thinker_layers(runner):
+    names = getattr(runner, "_thinker_prefill_target_attention", None)
+    if names is None:
+        from vllm.model_executor.layers.attention import Attention
+
+        names = runner._thinker_prefill_target_attention = {
+            layer.layer_name for layer in runner.model.modules() if isinstance(layer, Attention)
+        }
+    return names
+
+
+def run_prefill(runner, model_inputs, batch, desc, *, thinker=False):
+    size = batch.num_tokens
+    bucket = None if thinker else talker_prefill_bucket(size)
+    if batch.num_reqs != 1 or (size not in THINKER_PREFILL_LENGTHS if thinker else bucket is None):
         return None
-    prefix = THINKER_STARTUP_PREFIX if thinker else TALKER_STARTUP_PREFIX
-    startup = batch.req_ids[0].startswith(prefix) and Path(startup_path).is_file()
-    if not startup and batch.num_tokens not in getattr(runner, "_exact_prefill_passed", ()):
+    if bucket is not None and bucket in getattr(runner, "_disabled_prefill_buckets", ()):
         return None
     if (
         not batch.has_prefill
@@ -166,39 +238,20 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
         or model_inputs.get("intermediate_tensors") is not None
     ):
         return None
-    metadata = get_forward_context().attn_metadata if thinker else runner.model_state.attn_metadata
+    context = get_forward_context()
+    metadata = context.attn_metadata if thinker else runner.model_state.attn_metadata
     if isinstance(metadata, list) and len(metadata) == 1:
         metadata = metadata[0]
     if not isinstance(metadata, dict) or not metadata:
         return None
-    if not isinstance(get_forward_context().slot_mapping, dict):
+    if not isinstance(context.slot_mapping, dict):
         return None
     if thinker:
-        target_layers = getattr(runner, "_thinker_prefill_target_attention", None)
-        if target_layers is None:
-            from vllm.model_executor.layers.attention import Attention
-
-            target_layers = runner._thinker_prefill_target_attention = {
-                layer.layer_name for layer in runner.model.modules() if isinstance(layer, Attention)
-            }
+        target_layers = _thinker_layers(runner)
         if not target_layers or not target_layers.issubset(metadata):
             return None
         metadata = {name: layer for name, layer in metadata.items() if name in target_layers}
-    first = next(iter(metadata.values()))
-    size = batch.num_tokens
-    if (
-        batch.num_tokens_after_padding != size
-        or first.slot_mapping.shape != (size,)
-        or not all(
-            m.attn_state == AscendAttentionState.PrefillNoCache
-            and m.causal
-            and m.actual_seq_lengths_q == [size]
-            and m.num_actual_tokens == size
-            and m.slot_mapping.shape == (size,)
-            and m.attn_mask is first.attn_mask
-            for m in metadata.values()
-        )
-    ):
+    if batch.num_tokens_after_padding != size or not _supports_prefill_graph(metadata, size):
         return None
     infos = model_inputs["model_intermediate_buffer"]
     if len(infos) != 1 or not isinstance(infos[0], dict) or infos[0].get("native_duplex"):
@@ -206,6 +259,19 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
     duplex = infos[0].get("duplex")
     if isinstance(duplex, dict) and duplex.get("data_plane") is True:
         return None
+    return _replay(runner, model_inputs, metadata, size, thinker, bucket)
+
+
+def _disable_thinker_prefills(runner):
+    runner._exact_prefill_disabled = True
+    graphs = getattr(runner, "_exact_prefill_graphs", None)
+    if graphs is not None:
+        graphs.clear()
+    getattr(runner, "_exact_prefill_passed", set()).clear()
+
+
+def _replay(runner, model_inputs, metadata, size, thinker, bucket, *, startup=False):
+    context = get_forward_context()
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
     if embeds is None or embeds.dtype != torch.bfloat16 or positions is None or positions.shape != (size,):
         return None
@@ -221,19 +287,24 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
         model = talker.tts_model
         input_ids = None
     stage = "thinker" if thinker else "talker"
+    layers = runner.vllm_config.compilation_config.static_forward_context
+    if bucket is not None and not _talker_bucket_fits_kv(metadata, layers, size, bucket):
+        return None
     graphs = getattr(runner, "_exact_prefill_graphs", None)
     if graphs is None:
         runner._prefill_graph_warmup_stream = torch.npu.Stream()
         graphs = runner._exact_prefill_graphs = {}
         runner._exact_prefill_passed = set()
+        runner._disabled_prefill_buckets = set()
+    qualified = size in getattr(runner, "_exact_prefill_passed", ())
     try:
-        graph = graphs.get(size)
+        graph_size = size if bucket is None else bucket
+        graph = graphs.get(graph_size)
         if graph is None:
             if torch.npu.mem_get_info()[0] < PREFILL_CAPTURE_FREE_BYTES:
-                logger.info_once("[%s-prefill-startup] remaining device memory below capture budget", stage)
+                logger.info_once("[%s-prefill-graph] remaining device memory below capture budget", stage)
                 return None
-            layers = runner.vllm_config.compilation_config.static_forward_context
-            graph = graphs[size] = PrefillGraph(
+            graph = graphs[graph_size] = PrefillGraph(
                 runner,
                 model,
                 embeds,
@@ -242,29 +313,49 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
                 metadata,
                 layers,
                 thinker=thinker,
+                bucket=bucket,
             )
+            if startup:
+                # Warmup wrote the expected KV. Invalidate only the borrowed rows to expose skipped writes.
+                for _, cache in graph.kv:
+                    cache[PREFIX_PAGE : PREFIX_PAGE + size].fill_(float("nan"))
         else:
-            if thinker and graph.skip_compiled != get_forward_context().skip_compiled:
+            if thinker and (
+                graph.skip_compiled != context.skip_compiled
+                or graph.input_ids.dtype != input_ids.dtype
+                or graph.positions.dtype != positions.dtype
+            ):
                 return None
             if any(x.attn_mask is not metadata[name].attn_mask for name, x in graph.metadata.items()):
                 return None
             graph.bind(embeds, positions, input_ids, metadata)
         graph.graph.replay()
     except (RuntimeError, ValueError, TypeError, AttributeError):
-        runner._exact_prefill_disabled = True
+        if bucket is None:
+            _disable_thinker_prefills(runner)
+        else:
+            runner._disabled_prefill_buckets.add(bucket)
         logger.exception("[%s-prefill-graph] capture or replay failed", stage)
         return None
-    if not startup:
+    live_hidden = graph.hidden if bucket is None else tree_map(lambda tensor: tensor[:size], graph.hidden)
+    if qualified:
         graph.replays += 1
         if graph.replays == 1:
             logger.info("[%s-prefill-graph] active replay tokens=%d", stage, size)
-        # A later request can replay the same exact-length graph while
-        # output materialization still owns this step's hidden tensor.
-        return tree_map(torch.clone, graph.hidden)
+        # Later replays overwrite the graph buffer while callers can still hold this output.
+        return tree_map(torch.clone, live_hidden)
     slot_indices = _read_indices(metadata)
     captured_kv = _kv_rows(graph.kv, slot_indices)
-    expected = runner.model(**model_inputs)
-    actual_leaves, expected_leaves = tree_leaves(graph.hidden), tree_leaves(expected)
+    if thinker:
+        expected = runner.model(**model_inputs)
+    else:
+        previous = context.skip_compiled
+        context.skip_compiled = True
+        try:
+            expected = runner.model(**model_inputs)
+        finally:
+            context.skip_compiled = previous
+    actual_leaves, expected_leaves = tree_leaves(live_hidden), tree_leaves(expected)
     hidden_match = len(actual_leaves) == len(expected_leaves) and all(
         torch.equal(actual, baseline) for actual, baseline in zip(actual_leaves, expected_leaves, strict=True)
     )
@@ -283,6 +374,103 @@ def run_prefill(runner, model_inputs, batch, desc, *, startup_path, thinker=Fals
     if hidden_match and kv_match:
         runner._exact_prefill_passed.add(size)
     else:
-        runner._exact_prefill_disabled = True
-        logger.warning("[%s-prefill-graph] shadow discrepancy", stage)
+        if bucket is None:
+            _disable_thinker_prefills(runner)
+        else:
+            runner._disabled_prefill_buckets.add(bucket)
+        logger.warning("[%s-prefill-graph] shadow discrepancy for %d tokens", stage, size)
     return expected
+
+
+@contextmanager
+def _scratch_pages(caches):
+    pages = [cache[1:3] for cache in caches]
+    saved = [page.clone() for page in pages]
+    try:
+        yield
+    finally:
+        for page, original in zip(pages, saved, strict=True):
+            page.copy_(original)
+
+
+def _capture_shape(runner, context, names, template, table, size):
+    device = table.device
+    m = copy(template)
+    m.attn_state = AscendAttentionState.PrefillNoCache
+    m.num_actual_tokens = m.max_query_len = size
+    m.num_decodes = 0
+    m.num_prefills = 1
+    m.num_decode_tokens = 0
+    m.seq_lens_list = [size]
+    m.seq_lens = m.seq_lens_cpu = torch.tensor(m.seq_lens_list, dtype=torch.int32, device="cpu")
+    m.seq_lens_device = m.seq_lens_gpu = m.seq_lens.to(device)
+    m.query_start_loc = m.query_start_loc_gpu = torch.tensor([0, size], device=device, dtype=torch.int32)
+    m.actual_seq_lengths_q = [size]
+    m.causal = True
+    m.qfa_metadata_cache = {}
+    m.static_shape_decode_step = False
+    m.block_tables = table
+    positions = torch.arange(size, device=device)
+    m.slot_mapping = positions.int() + PREFIX_PAGE
+    metadata = dict.fromkeys(names, m)
+    local = copy(context)
+    local.attn_metadata = [metadata] if isinstance(context.attn_metadata, list) else metadata
+    local.slot_mapping = dict.fromkeys(names, m.slot_mapping)
+    local.batch_descriptor = BatchDescriptor(num_tokens=size)
+    local.skip_compiled = False
+    # Distinct rows expose misplaced KV writes without consuming the sampling RNG.
+    columns = torch.arange(runner.model_config.get_hidden_size(), device=device, dtype=torch.int32)
+    pattern = (17 * positions.int()[:, None] + 31 * columns) % 251 - 125
+    inputs = dict(
+        input_ids=torch.ones(size, device=device, dtype=torch.int32),
+        positions=positions,
+        inputs_embeds=(pattern / 4096).to(torch.bfloat16),
+        model_intermediate_buffer=[{}],
+    )
+    with override_forward_context(local):
+        _replay(runner, inputs, metadata, size, True, None, startup=True)
+
+
+def capture_thinker_prefills(runner):
+    """Use the dummy forward's mask and paged KV layout before serving starts."""
+    context = get_forward_context()
+    layers = context.attn_metadata
+    if isinstance(layers, list) and len(layers) == 1:
+        layers = layers[0]
+    names = _thinker_layers(runner)
+    if not names or not isinstance(layers, dict) or not names.issubset(layers):
+        return
+    template = layers[next(iter(names))]
+    blocks = getattr(template, "block_tables", None)
+    if (
+        blocks is None
+        or blocks.dtype != torch.int32
+        or blocks.ndim != 2
+        or blocks.shape[1] < 2
+        or getattr(template, "attn_mask", None) is None
+    ):
+        return
+    caches = []
+    static = runner.vllm_config.compilation_config.static_forward_context
+    for name in names:
+        impl = getattr(static.get(name), "impl", None)
+        if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or impl.use_bnsd_kv_cache:
+            return
+        for cache in (impl.key_cache, impl.value_cache):
+            if cache is None or cache.ndim != 4 or cache.shape[0] < 3 or cache.shape[1] != PREFIX_PAGE:
+                return
+            caches.append(cache)
+    if torch.npu.mem_get_info()[0] < PREFILL_CAPTURE_FREE_BYTES:
+        return
+    table = blocks.new_zeros((1, blocks.shape[1]))
+    table[0, :2] = table.new_tensor([1, 2])
+    with _scratch_pages(caches):
+        for size in THINKER_PREFILL_LENGTHS:
+            try:
+                _capture_shape(runner, context, names, template, table, size)
+            except (RuntimeError, ValueError, TypeError, AttributeError, AssertionError, IndexError):
+                _disable_thinker_prefills(runner)
+                logger.exception("Disabling Thinker prefill graphs after qualification failed at %d tokens", size)
+                return
+            if size not in getattr(runner, "_exact_prefill_passed", ()):
+                return

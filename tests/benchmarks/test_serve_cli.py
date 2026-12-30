@@ -275,6 +275,20 @@ def test_preprocess_serve_args_merges_bot_task_without_overriding_extra_body(
     assert args.extra_body == expected
 
 
+def test_preprocess_serve_args_routes_sovbench_o() -> None:
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+
+    parser = TrackingArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    args = parser.parse_args(["--model", "test-model", "--dataset-name", "sovbench-o", "--backend", "openai-chat-omni"])
+
+    preprocess_serve_args(args)
+
+    assert args.backend == "sovbench-o"
+    assert args.num_prompts == 3
+    assert args.max_concurrency == 1
+
+
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [

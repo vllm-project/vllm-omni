@@ -58,14 +58,6 @@ def parse_action(raw: str) -> ParsedAction:
     return ParsedAction(Action.RESPONSE, text=payload, raw=raw)
 
 
-def to_token_form(action: ParsedAction) -> str:
-    if action.action is Action.SILENCE:
-        return SILENCE_TOKEN
-    if action.action is Action.DELEGATE:
-        return f"{RESPONSE_TOKEN} {action.text} {DELEGATION_TAG} {action.delegated_question or ''}".strip()
-    return f"{RESPONSE_TOKEN} {action.text}".strip()
-
-
 def _first_marker(text: str) -> int:
     present = [i for i in (text.find(SILENCE_TOKEN), text.find(RESPONSE_TOKEN)) if i != -1]
     return min(present) if present else -1
