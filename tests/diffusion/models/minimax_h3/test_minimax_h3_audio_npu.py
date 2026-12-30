@@ -302,7 +302,7 @@ def test_full_pipeline_audio_default_and_opt_out(tmp_path, monkeypatch, fake_aud
 
 
 @pytest.mark.parametrize("case", ["default", "enabled", "disabled", "ref2va", "fp32", "fp16"])
-def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, fake_audio_decoder, case):
+def test_decoder_stage_installs_by_default_when_eligible(tmp_path, monkeypatch, fake_audio_decoder, case):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder
 
@@ -310,12 +310,11 @@ def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, fake_audio
 
     monkeypatch.setattr(decoder, "get_local_device", lambda: SimpleNamespace(type="npu", index=0))
     partition = "Ref2VA" if case == "ref2va" else "FL2VA"
-    monkeypatch.setattr(decoder, "resolve_minimax_h3_decoder_model_path", lambda *a: partition)
     monkeypatch.setattr(decoder, "MiniMaxH3VideoVAE", lambda *a, **kw: nn.Module())
     monkeypatch.setattr(decoder.MiniMaxH3DecoderPipeline, "setup_diffusion_pipeline_profiler", lambda *a, **kw: None)
     options = {} if case == "default" else {audio_npu.AUDIO_VAE_FAST_OPS_CONFIG: case != "disabled"}
     config = OmniDiffusionConfig(
-        model="unused",
+        model=str(tmp_path),
         task_type=partition.lower(),
         dtype=torch.float16 if case == "fp16" else torch.bfloat16,
         additional_config={**options, "minimax_h3_vae_build_fp32": case == "fp32"},
