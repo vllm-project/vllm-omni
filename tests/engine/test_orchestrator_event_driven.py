@@ -127,7 +127,7 @@ async def test_backlogged_admission_yields_to_output_reader(event_driven):
     await orch._request_handler()
     await asyncio.sleep(0)
     assert admitted == list(range(16))
-    assert progress == ([4] if event_driven else [16])
+    assert progress == ([2] if event_driven else [16])
 
 
 @pytest.mark.asyncio

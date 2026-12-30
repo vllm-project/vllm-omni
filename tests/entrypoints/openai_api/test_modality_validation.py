@@ -109,7 +109,25 @@ async def test_preprocess_chat_inline_short_text(mocker, inline, content, use_sy
     assert selected.call_args.kwargs["prompt_extras"]["cache_salt"] == "isolated"
 
 
-async def _preprocess_chat(mocker, request_modalities, client_template_modalities, *, inline=False, content="hello"):
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref_key", "options", "inline"),
+    [
+        ("ref", {"use_tts_template": True, "enable_thinking": False}, True),
+        ("ref", {"use_tts_template": True, "extra": "x"}, False),
+        ("ref", {"use_tts_template": True, "enable_thinking": "yes"}, False),
+        (None, {"use_tts_template": True}, False),
+    ],
+)
+async def test_inline_tts_template_options(mocker, ref_key, options, inline):
+    renderer = await _preprocess_chat(mocker, ["text", "audio"], None, inline=True, ref_key=ref_key, options=options)
+    assert renderer.render_chat.call_count == int(inline)
+    assert renderer.render_chat_async.await_count == int(not inline)
+
+
+async def _preprocess_chat(
+    mocker, request_modalities, client_template_modalities, *, inline=False, content="hello", ref_key=None, options=None
+):
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
     serving = object.__new__(OmniOpenAIServingChat)
@@ -141,7 +159,8 @@ async def _preprocess_chat(mocker, request_modalities, client_template_modalitie
     request.mm_processor_kwargs = None
     request.cache_salt = "isolated"
     request.chat_template = None
-    request.chat_template_kwargs = None
+    request.chat_template_kwargs = options
+    mocker.patch.object(serving, "_chat_reference_audio_key", return_value=ref_key)
     request.tool_choice = None
     request.additional_information = None
     request.voice = None

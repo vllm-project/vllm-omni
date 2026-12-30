@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import math
 import time as _time
 from collections import Counter, OrderedDict
@@ -16,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
+from blake3 import blake3
 from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
@@ -1182,7 +1182,7 @@ class StagePool:
             return None
         if ref.numel() * ref.element_size() > self._MAX_REFERENCE_HASH_BYTES:
             return None
-        return hashlib.blake2b(ref.detach().contiguous().view(torch.uint8).numpy(), digest_size=16).digest()
+        return blake3(ref.detach().contiguous().view(torch.uint8).numpy()).digest(length=16)
 
     def select_reference_replica(self, request_id: str, ref: torch.Tensor) -> int | None:
         """Prefer the last worker for this reference when its queue is comparable."""

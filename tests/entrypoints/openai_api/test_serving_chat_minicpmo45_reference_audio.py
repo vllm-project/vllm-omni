@@ -25,6 +25,40 @@ from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def test_turn_pcm_matches_connector_and_respects_limits(monkeypatch):
+    import io
+    import wave
+
+    import pybase64
+    from vllm import envs
+    from vllm.multimodal.media.connector import MediaConnector
+
+    from vllm_omni.entrypoints.openai.turn_pcm import decode_pcm_reference
+
+    samples = np.array([-32768, -1, 0, 1, 32767], dtype="<i2")
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", ""))
+        wav.writeframes(samples.tobytes())
+    uri = "data:audio/wav;base64," + pybase64.b64encode(stream.getvalue()).decode()
+    connector = MediaConnector()
+    decoded = decode_pcm_reference(connector, uri)
+    assert decoded is not None
+    expected, rate = connector.fetch_audio(uri)
+    assert decoded[1] == rate
+    np.testing.assert_array_equal(decoded[0], expected)
+    tagged = bytearray(stream.getvalue() + b"_PMX\x03\0\0\0abc\0")
+    tagged[4:8] = (len(tagged) - 8).to_bytes(4, "little")
+    tagged_uri = "data:audio/wav;base64," + pybase64.b64encode(tagged).decode()
+    tagged_pcm = decode_pcm_reference(connector, tagged_uri)
+    assert tagged_pcm is not None
+    np.testing.assert_array_equal(tagged_pcm[0], expected)
+    assert decode_pcm_reference(connector, uri[:-4]) is None
+    assert decode_pcm_reference(MediaConnector(media_io_kwargs={"audio": {"audio_backend": "soundfile"}}), uri) is None
+    monkeypatch.setattr(envs, "VLLM_MAX_AUDIO_DECODE_BYTES", 4)
+    assert decode_pcm_reference(connector, uri) is None
+
+
 @dataclass
 class _EngineClientStub:
     stage_configs: list[object]

@@ -848,7 +848,7 @@ class OrchestratorBase:
             if await self._dispatch_message(msg):
                 if self._event_driven_orch and msg_type == "add_request":
                     burst += 1
-                    if burst == 4:
+                    if burst == 2:
                         burst = 0
                         if not self.request_async_queue.empty():
                             await asyncio.sleep(0)
@@ -1845,9 +1845,13 @@ class OrchestratorBase:
                 len(pollers),
             )
 
+            drained = 0
             while not self._shutdown_event.is_set():
                 if pending_get is None and not ready_q.empty():
-                    await asyncio.sleep(0)
+                    drained += 1
+                    if ready_q.qsize() == 1 or drained >= 8:
+                        drained = 0
+                        await asyncio.sleep(0)
                 else:
                     if pending_get is None:
                         pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
