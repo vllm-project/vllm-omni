@@ -197,6 +197,8 @@ async def _run_with_tools(
     finish_reason="stop",
     audio_finish_reason="stop",
     entry_reason=None,
+    entry_tokens=None,
+    continuous=False,
     num_cached_tokens=None,
     modalities=("audio",),
     tool_parser_cls=Hermes2ProToolParser,
@@ -212,6 +214,8 @@ async def _run_with_tools(
     tokenizer = mocker.MagicMock()
     tokenizer.get_vocab.return_value = vocab
     request = make_request(modalities=list(modalities), n=len(texts), stream=stream, include_usage=stream)
+    if continuous:
+        request.stream_options.continuous_usage_stats = True
     request.tools = [_WEATHER_TOOL]
     request.tool_choice = "auto"
     for name, value in fields.items():
@@ -250,6 +254,8 @@ async def _run_with_tools(
         audio.final_output_type = "audio"
         if entry_reason is not None:
             audio.metrics = _audio_only_output(entry_reason, reason).metrics
+            if entry_tokens is not None:
+                audio.metrics["stage_metrics"]["0"]["num_tokens_out"] = entry_tokens
         audio.outputs = []
         for index in range(len(texts)):
             output = make_text_omni_output(text="", token_ids=[], finish_reason=reason, index=index).outputs[0]
@@ -710,6 +716,52 @@ async def test_audio_only_with_tools_reports_usage(
     assert summary[0]["reasons"] == [expected]
     if expected == "tool_calls":
         _assert_weather_call(summary[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("audio_first", "entry_tokens", "expected_usage"),
+    [
+        (True, None, [(3, 2, 5), (3, 2, 5)]),
+        (False, None, [(3, 2, 5), (3, 2, 5)]),
+        (True, 1, [(30, 1, 31), (30, 2, 32), (30, 2, 32)]),
+        (False, 1, [(3, 2, 5), (30, 2, 32), (30, 2, 32)]),
+        (True, 16, [(30, 16, 46), (30, 16, 46), (30, 16, 46)]),
+        (False, 16, [(3, 2, 5), (30, 16, 46), (30, 16, 46)]),
+    ],
+)
+async def test_audio_only_tool_stream_continuous_usage(mocker, audio_first, entry_tokens, expected_usage):
+    raw, summary = await _run_with_tools(
+        mocker,
+        [["Let me check. ", _WEATHER_CALL]],
+        stream=True,
+        continuous=True,
+        audio_first=audio_first,
+        entry_reason="stop" if entry_tokens is not None else None,
+        entry_tokens=entry_tokens,
+    )
+    _assert_weather_call(summary[0])
+    chunks = parse_sse_chunks(raw.splitlines())
+    usage = [chunk["usage"] for chunk in chunks if chunk.get("usage")]
+    assert [(u["prompt_tokens"], u["completion_tokens"], u["total_tokens"]) for u in usage] == expected_usage
+
+
+@pytest.mark.asyncio
+async def test_audio_only_tool_stream_continuous_usage_with_partial_deltas(mocker):
+    pieces = [_WEATHER_CALL[start : start + 12] for start in range(0, len(_WEATHER_CALL), 12)]
+    raw, summary = await _run_with_tools(
+        mocker,
+        [pieces],
+        stream=True,
+        continuous=True,
+        audio_first=True,
+        entry_reason="stop",
+        entry_tokens=len(pieces),
+    )
+    _assert_weather_call(summary[0])
+    chunks = parse_sse_chunks(raw.splitlines())
+    assert sum(chunk.get("modality") == "text" for chunk in chunks) > 1
+    assert all(chunk["usage"]["completion_tokens"] == len(pieces) for chunk in chunks)
 
 
 @pytest.mark.asyncio

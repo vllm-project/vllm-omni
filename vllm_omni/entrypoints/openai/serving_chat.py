@@ -2624,6 +2624,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         # handle usage stats if requested & if continuous
                         if include_continuous_usage:
                             completion_tokens = previous_num_tokens[i]
+                            if audio_only:
+                                completion_tokens = max(completion_tokens, audio_usage.entry_total())
                             chunk.usage = UsageInfo(
                                 prompt_tokens=num_prompt_tokens,
                                 completion_tokens=completion_tokens,
@@ -2737,10 +2739,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         metrics=self._filter_stage_metrics_detail(omni_res.metrics, request),
                     )
                     if not audio_only or (include_continuous_usage and audio_usage.entry_stage_id is not None):
+                        completion_tokens = (
+                            max(sum(previous_num_tokens), audio_usage.entry_total()) if audio_only else 0
+                        )
                         chunk.usage = UsageInfo(
                             prompt_tokens=num_prompt_tokens,
-                            completion_tokens=audio_usage.entry_total() if audio_only else 0,
-                            total_tokens=num_prompt_tokens + (audio_usage.entry_total() if audio_only else 0),
+                            completion_tokens=completion_tokens,
+                            total_tokens=num_prompt_tokens + completion_tokens,
                         )
                     data = chunk.model_dump_json(exclude_unset=True)
                     yield f"data: {data}\n\n"
