@@ -356,6 +356,9 @@ PLATFORM_EAGER_IMPORT_ALLOWLIST: dict[tuple[str, str, str], str] = {}
 # ---------------------------------------------------------------------------
 
 
+_TRY_NODES: tuple[type[ast.Try], ...] = (ast.Try, getattr(ast, "TryStar", ast.Try))
+
+
 @dataclass(frozen=True)
 class ImportSite:
     module: str
@@ -421,7 +424,7 @@ def _walk_imports(body: list[ast.stmt], module: str, is_package: bool, eager: bo
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
             yield from _walk_imports(node.body, module, is_package, eager)
             yield from _walk_imports(getattr(node, "orelse", []), module, is_package, eager)
-        elif isinstance(node, ast.Try):
+        elif isinstance(node, _TRY_NODES):
             yield from _walk_imports(node.body, module, is_package, eager)
             for handler in node.handlers:
                 yield from _walk_imports(handler.body, module, is_package, eager)
@@ -512,6 +515,44 @@ def _neutral_violations() -> dict[tuple[str, str], list[ImportSite]]:
 def test_backends_are_discovered() -> None:
     assert "cuda" in BACKENDS, BACKENDS
     assert all((PLATFORMS_ROOT / backend / "__init__.py").is_file() for backend in BACKENDS)
+
+
+_EXCEPT_STAR_SOURCE = """\
+try:
+    import eager_body
+except* ValueError:
+    import eager_handler
+else:
+    import eager_else
+finally:
+    import eager_final
+
+
+def load():
+    try:
+        import lazy_body
+    except* ValueError:
+        import lazy_handler
+    else:
+        import lazy_else
+    finally:
+        import lazy_final
+"""
+
+
+def test_walk_imports_reads_except_star_suites() -> None:
+    body = ast.parse(_EXCEPT_STAR_SOURCE).body
+    sites = {(site.target, site.eager) for site in _walk_imports(body, "pkg.mod", is_package=False, eager=True)}
+    assert sites == {
+        ("eager_body", True),
+        ("eager_handler", True),
+        ("eager_else", True),
+        ("eager_final", True),
+        ("lazy_body", False),
+        ("lazy_handler", False),
+        ("lazy_else", False),
+        ("lazy_final", False),
+    }
 
 
 def test_neutral_modules_do_not_import_concrete_platforms() -> None:
