@@ -563,7 +563,6 @@ _CAN_BE_NONE = {
     "rl_rollout_serving",
     "openai_serving_chat",
     "openai_serving_chat_batch",
-    "request_logger",
 }
 _DIFFUSION_APP_STATE_KEYS = {
     "engine_client",
@@ -599,6 +598,8 @@ _DIFFUSION_MUST_BE_NONE = {
     "openai_serving_duplex",
     "openai_streaming_video",
     "openai_streaming_speech",
+    # _minimal_args leaves --enable-log-requests off.
+    "request_logger",
 }
 _DIFFUSION_CAN_BE_NONE = _CAN_BE_NONE.copy()
 _DIFFUSION_CAN_BE_NONE.add("openai_streaming_video_output")
@@ -633,6 +634,8 @@ _MULTISTAGE_APP_STATE_KEYS = {
 # The OpenPI robot server is None unless the policy declares policy_server_config.
 _MULTISTAGE_MUST_BE_NONE = {
     "openai_serving_duplex",
+    # _minimal_args leaves --enable-log-requests off.
+    "request_logger",
 }
 _MULTISTAGE_CAN_BE_NONE = _CAN_BE_NONE.copy()
 _MULTISTAGE_CAN_BE_NONE.add("openai_streaming_speech")
