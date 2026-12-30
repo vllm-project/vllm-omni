@@ -17,15 +17,17 @@ Each model still has its own OmniRunner.
 Abort / sleep-admission coverage is in ``test_qwen3_omni_colocate_async.py``.
 """
 
+import asyncio
 import os
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 import pytest
+from vllm import SamplingParams
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_video
-from tests.helpers.runtime import QWEN3_OMNI_COLD_STAGE_INIT_TIMEOUT_S
+from tests.helpers.runtime import QWEN3_OMNI_COLD_STAGE_INIT_TIMEOUT_S, AsyncOmniParams
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.platforms import current_omni_platform
 
@@ -111,3 +113,68 @@ def test_captioner_thinker_only_model_request(omni_runner, offline_client) -> No
 @pytest.mark.parametrize("omni_runner", thinking_test_params, indirect=True)
 def test_thinking_thinker_only_model_request(omni_runner, offline_client) -> None:
     _check_thinker_only_request(offline_client)
+
+
+def _codec_budget_deploy() -> str:
+    return modify_stage_config(
+        _CI_DEPLOY,
+        updates={
+            "async_chunk": False,
+            "platforms.cuda.cuda_mps": False,
+            "stages": {
+                0: {"enforce_eager": True},
+                1: {"enforce_eager": True},
+                2: {
+                    "devices": "1",
+                    "enforce_eager": True,
+                    "max_num_batched_tokens": 512,
+                    "max_model_len": 512,
+                    "gpu_memory_utilization": 0.15,
+                },
+            },
+        },
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.omni
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "async_omni_runner_function",
+    [AsyncOmniParams(model=models[0], deploy_config=_codec_budget_deploy())],
+    indirect=True,
+)
+async def test_oversized_full_payload_is_request_local(async_omni_runner_function):
+    """A 33-frame Talker output must not block a 32-frame Code2Wav input."""
+    engine = async_omni_runner_function.engine
+    prompt = {
+        "prompt": (
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+            "<|im_start|>user\nSay hello.<|im_end|>\n<|im_start|>assistant\n"
+        )
+    }
+
+    async def generate(request_id: str, frames: int) -> int:
+        # Force non-stop text and valid codec IDs so dummy weights produce exactly 16 tokens per frame.
+        params = [
+            SamplingParams(temperature=0, max_tokens=8, allowed_token_ids=[1000]),
+            SamplingParams(temperature=0, max_tokens=frames, detokenize=False, allowed_token_ids=[1]),
+            SamplingParams(temperature=0, max_tokens=1),
+        ]
+        samples = 0
+        async for output in engine.generate(
+            prompt, request_id=request_id, sampling_params_list=params, output_modalities=["audio"]
+        ):
+            if output.final_output_type == "audio":
+                audio = output.multimodal_output["audio"]
+                samples += sum(chunk.numel() for chunk in (audio if isinstance(audio, list) else [audio]))
+        return samples
+
+    async def expect_rejection() -> None:
+        with pytest.raises(RuntimeError, match="full payload requires 528 tokens, but max_num_scheduled_tokens is 512"):
+            await generate("oversized", 33)
+
+    _, exact = await asyncio.wait_for(asyncio.gather(expect_rejection(), generate("exact", 32)), timeout=120)
+    assert exact > 0
+    assert await asyncio.wait_for(generate("after-error", 8), timeout=120) > 0
