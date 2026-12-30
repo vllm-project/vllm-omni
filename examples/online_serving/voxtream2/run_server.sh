@@ -15,7 +15,7 @@ set -e
 MODEL="${MODEL:-herimor/voxtream2}"
 PORT="${PORT:-8091}"
 VOXTREAM2_ROOT="${VOXTREAM2_ROOT:-voxtream}"
-STAGE_CONFIG="${STAGE_CONFIG:-vllm_omni/model_executor/stage_configs/voxtream2_1stage.yaml}"
+STAGE_CONFIG="${STAGE_CONFIG:-vllm_omni/deploy/voxtream2_1stage.yaml}"
 
 export VOXTREAM2_ROOT
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-spawn}"

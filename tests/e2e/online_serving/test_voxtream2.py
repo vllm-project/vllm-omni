@@ -18,7 +18,7 @@ MODEL = "herimor/voxtream2"
 REPO_ROOT = Path(__file__).parents[3]
 VOXTREAM_ROOT = Path(os.environ.get("VOXTREAM2_ROOT", REPO_ROOT / "voxtream")).resolve()
 REF_AUDIO = VOXTREAM_ROOT / "assets" / "audio" / "english_female.wav"
-STAGE_CONFIG = REPO_ROOT / "vllm_omni" / "model_executor" / "stage_configs" / "voxtream2_1stage.yaml"
+STAGE_CONFIG = REPO_ROOT / "vllm_omni" / "deploy" / "voxtream2_1stage.yaml"
 MIN_AUDIO_BYTES = 5000
 
 TEST_PARAMS = [

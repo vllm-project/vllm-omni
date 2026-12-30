@@ -30,8 +30,7 @@ DEFAULT_STAGE_CONFIG = os.path.join(
     "..",
     "..",
     "vllm_omni",
-    "model_executor",
-    "stage_configs",
+    "deploy",
     "voxtream2_1stage.yaml",
 )
 
@@ -44,10 +43,10 @@ def parse_args():
     parser = FlexibleArgumentParser(description="Voxtream2 offline inference")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Model path or HF repo.")
     parser.add_argument(
-        "--stage-configs-path",
+        "--deploy-config",
         type=str,
         default=DEFAULT_STAGE_CONFIG,
-        help="Path to stage config yaml.",
+        help="Path to deployment config yaml.",
     )
     parser.add_argument("--text", type=str, required=True, help="Text to synthesize.")
     parser.add_argument("--ref-audio", type=str, required=True, help="Reference audio path.")
@@ -78,7 +77,7 @@ def main(args):
     prompt = _build_prompt(args.text, args.ref_audio)
     omni = Omni(
         model=args.model,
-        stage_configs_path=args.stage_configs_path,
+        deploy_config=args.deploy_config,
         log_stats=args.log_stats,
         stage_init_timeout=args.stage_init_timeout,
     )

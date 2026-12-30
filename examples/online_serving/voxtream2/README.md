@@ -10,7 +10,7 @@ Run from the repository root:
 ```bash
 VLLM_WORKER_MULTIPROC_METHOD=spawn VOXTREAM2_ROOT=voxtream \
   vllm serve herimor/voxtream2 \
-    --deploy-config vllm_omni/model_executor/stage_configs/voxtream2_1stage.yaml \
+    --deploy-config vllm_omni/deploy/voxtream2_1stage.yaml \
     --omni \
     --port 8091 \
     --trust-remote-code \

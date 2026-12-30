@@ -188,6 +188,7 @@ from vllm_omni.model_executor.models.taomate_r1.pipeline import TAOMATE_R1_PIPEL
 from vllm_omni.model_executor.models.vibevoice.pipeline import VIBEVOICE_PIPELINE
 from vllm_omni.model_executor.models.voxcpm2.pipeline import VOXCPM2_PIPELINE
 from vllm_omni.model_executor.models.voxtral_tts.pipeline import VOXTRAL_TTS_PIPELINE
+from vllm_omni.model_executor.models.voxtream2.pipeline import VOXTREAM2_PIPELINE
 from vllm_omni.model_executor.models.wan2_2.pipeline import (
     WAN2_2_EG_PIPELINE,
     WAN2_2_EGD_PIPELINE,
@@ -339,6 +340,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "taomate_r1": TAOMATE_R1_PIPELINE,
     "vibevoice": VIBEVOICE_PIPELINE,
     "voxcpm2": VOXCPM2_PIPELINE,
+    "voxtream2": VOXTREAM2_PIPELINE,
     "voxtral_tts": VOXTRAL_TTS_PIPELINE,
     "wan2_2": WAN2_2_PIPELINE,
     # Disaggregated diffusion variant (opt-in): Wan Encode/Generation split.

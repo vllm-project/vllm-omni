@@ -33,7 +33,7 @@ Useful options:
 | Option | Default | Description |
 | --- | --- | --- |
 | `--model` | `herimor/voxtream2` | HuggingFace repo ID or local model path. |
-| `--stage-configs-path` | `vllm_omni/model_executor/stage_configs/voxtream2_1stage.yaml` | Voxtream2 stage config. |
+| `--deploy-config` | `vllm_omni/deploy/voxtream2_1stage.yaml` | Voxtream2 deployment config. |
 | `--voxtream-root` | unset | Local Voxtream repo root containing `configs/*.json`. |
 | `--ref-audio` | required | Reference audio path. |
 | `--text` | required | Text to synthesize. |

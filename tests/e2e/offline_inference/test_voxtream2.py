@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 DEFAULT_MODEL = "herimor/voxtream2"
-DEFAULT_STAGE_CONFIG = REPO_ROOT / "vllm_omni" / "model_executor" / "stage_configs" / "voxtream2_1stage.yaml"
+DEFAULT_STAGE_CONFIG = REPO_ROOT / "vllm_omni" / "deploy" / "voxtream2_1stage.yaml"
 DEFAULT_META = REPO_ROOT / "voxtream" / "assets" / "benchmark" / "meta.csv"
 DEFAULT_REF_AUDIO = REPO_ROOT / "voxtream" / "assets" / "audio" / "english_male.wav"
 
