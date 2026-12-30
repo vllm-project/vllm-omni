@@ -44,9 +44,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": [0.5715, 0.5718],
-            "mean_e2el_ms": [1740.8585, 13875.4312],
-            "mean_peak_memory_mb": [33273.8, 36247.1375]
+            "request_throughput": [0.8485, 0.8954],
+            "mean_e2el_ms": [1236.3233, 9207.5385],
+            "mean_peak_memory_mb": [33273.8, 33904.4531]
           }
         }
       },
@@ -77,9 +77,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": [0.3446, 0.3691],
-            "mean_e2el_ms": [2893.014, 21510.9472],
-            "mean_peak_memory_mb": [39198.0, 67338.525]
+            "request_throughput": [0.6386, 0.657],
+            "mean_e2el_ms": [1651.4929, 13094.486],
+            "mean_peak_memory_mb": [35661.1765, 42274.8934]
           }
         }
       }
@@ -132,7 +132,7 @@
           "A3": {
             "request_throughput": [0.235, 0.2317],
             "mean_e2el_ms": [4248.2069, 34300.5077],
-            "mean_peak_memory_mb": [31978.8, 36784.3125]
+            "mean_peak_memory_mb": [31978.8, 36450.1033]
           }
         }
       }
@@ -191,8 +191,8 @@
         },
         "baseline": {
           "A3": {
-            "request_throughput": [0.1609, 0.1607],
-            "mean_e2el_ms": [6208.4061, 49028.9348],
+            "request_throughput": [0.1615, 0.1607],
+            "mean_e2el_ms": [6181.9204, 49028.9348],
             "mean_peak_memory_mb": [35242.0, 51744.875]
           }
         }

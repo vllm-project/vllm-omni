@@ -20,6 +20,8 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 
+from .duplex_zero_fbank import _has_zero_fbank_layout
+
 logger = init_logger(__name__)
 
 # Recompute start granularity, trailing recompute frames not kept, and the
@@ -102,6 +104,9 @@ class _IncrementalFbankMixin:
             fe.set_spac_log_norm(log_floor_db=-10)
         else:
             fe.set_spac_log_norm(dynamic_range_db=8)
+        if _has_zero_fbank_layout(self.sample_rate, fe) and not np.any(buffer):
+            self._ifb_valid = 0
+            return torch.full((1, 80, len(buffer) // 160), -1.5, dtype=torch.float32, device="cpu")
         return _log_mel(self._ifb_update_power(buffer, fe), self._ifb_mel_filters, fe)
 
     def _ifb_update_power(self, buffer: np.ndarray, fe: Any) -> torch.Tensor:
@@ -169,6 +174,12 @@ def _self_check(mel_processor: Any, incremental_cls: type) -> bool:  # Any: remo
     hop = int(fe.hop_length)
     audio = (0.1 * np.random.default_rng(0).standard_normal(8 * int(mel_processor.sample_rate))).astype(np.float32)
     try:
+        if _has_zero_fbank_layout(mel_processor.sample_rate, fe):
+            for samples in (16037, 80000):
+                probe.buffer = np.zeros(samples, dtype=np.float32)
+                expected = type(mel_processor)._extract_full(probe)
+                if not torch.equal(incremental_cls._extract_full(probe), expected):
+                    return False
         # Below and above the 5 s dynamic-range switch, then a slide of 100 hops.
         for dropped, end in ((0, len(audio) // 3 + 37), (0, len(audio) - 11), (100 * hop, len(audio))):
             probe.buffer, probe.left_samples_dropped = audio[dropped:end], dropped

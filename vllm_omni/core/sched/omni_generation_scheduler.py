@@ -908,6 +908,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if kv_connector_output and getattr(self, "kv_checksum", None) is not None:
+            # Adds the loads that fail verification to failed_recving.
+            self.kv_checksum.update_from_output(kv_connector_output)
         if kv_connector_output and getattr(kv_connector_output, "failed_recving", None):
             # Upstream d43bb2f37f (HiSparse #53781): a receive failure is
             # reported per request identity, so hybrid / multi-pool layouts
@@ -916,12 +919,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             # failure is being recomputed, matching _handle_failed_kv_load_outputs.
             failed_kv_load_req_ids.update(self._handle_failed_recving(kv_connector_output.failed_recving))
         if kv_connector_output and getattr(kv_connector_output, "invalid_block_ids", None):
-            failed_kv_load_req_ids.update(
-                self._handle_invalid_blocks(
-                    kv_connector_output.invalid_block_ids,
-                    num_scheduled_tokens,
-                )
-            )
+            failed_kv_load_req_ids.update(self._handle_invalid_blocks(kv_connector_output.invalid_block_ids))
 
         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
         # the below loop can be a performance bottleneck. We should do our best

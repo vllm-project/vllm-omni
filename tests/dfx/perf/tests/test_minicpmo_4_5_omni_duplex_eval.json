@@ -85,7 +85,15 @@
           "duplex_client_ttfp_ms",
           "duplex_busy_rtf",
           "duplex_stall_ratio"
-        ]
+        ],
+        "baseline": {
+          "H100": {
+            "mean_duplex_busy_rtf": 0.5081
+          },
+          "A3": {
+            "mean_duplex_busy_rtf": 1.1917
+          }
+        }
       },
       {
         "dataset_name": "omni-duplex-eval",
@@ -242,12 +250,12 @@
         "baseline": {
           "H100": {
             "mean_duplex_busy_rtf": [
-              1.5813
+              0.9258
             ]
           },
           "A3": {
             "mean_duplex_busy_rtf": [
-              2.1136
+              2.1031
             ]
           }
         }

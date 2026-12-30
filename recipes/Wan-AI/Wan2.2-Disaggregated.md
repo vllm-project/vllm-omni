@@ -69,3 +69,70 @@ target checkpoints and validate the selected transport (shared memory on the sam
 host or NIXL across the intended ranks/nodes), offload,
 VAE tiling and decoder ownership. Do not infer support for other Wan variants
 from these tests.
+
+## CPU encode stage with multi-replica generation (EG)
+
+For `Wan-AI/Wan2.2-T2V-A14B-Diffusers` on memory-constrained accelerators (for
+example, 8× Intel Arc Pro B60), aggregated TP4 replicates the full BF16 UMT5
+encoder (~10.6 GiB) on every rank alongside both DiT experts and the VAE, which
+exceeds per-card memory without offload and forces a single 1×TP8 replica.
+
+Setting `devices: "cpu"` on Stage 0 moves UMT5 execution onto host CPU/AMX and
+frees accelerator memory so the same 8 accelerators can run **2×TP4**
+generation replicas behind one CPU encode stage. Use
+`vllm_omni/deploy/wan2_2_eg_cpu_nixl.yaml` with an orchestrator and headless
+stage workers:
+
+```bash
+# 1. Orchestrator / API frontend (no accelerator required)
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --omni \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --deploy-config vllm_omni/deploy/wan2_2_eg_cpu_nixl.yaml \
+  --stage-id none \
+  --omni-master-address "${MASTER_IP}" \
+  --omni-master-port 21212 \
+  --omni-lb-policy round-robin
+
+# 2. Stage 0: CPU encode worker (no accelerator required)
+OMP_NUM_THREADS=32 MKL_NUM_THREADS=32 \
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --omni \
+  --headless \
+  --stage-id 0 \
+  --deploy-config vllm_omni/deploy/wan2_2_eg_cpu_nixl.yaml \
+  --omni-master-address "${MASTER_IP}" \
+  --omni-master-port 21212 \
+  --omni-replica-address "${ENCODE_IP}"
+
+# 3. Stage 1: Launch two TP4 generation replicas (each with 4 accelerators)
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --omni \
+  --headless \
+  --stage-id 1 \
+  --deploy-config vllm_omni/deploy/wan2_2_eg_cpu_nixl.yaml \
+  --omni-master-address "${MASTER_IP}" \
+  --omni-master-port 21212 \
+  --omni-replica-address "${GEN_REPLICA_IP}"
+```
+
+Notes:
+
+- Pass a routable address (such as the pod or host IP, not `0.0.0.0`) to
+  `--omni-master-address` when workers run in separate containers or pods.
+- Keep `OMP_NUM_THREADS` scoped to the CPU encode worker's core budget and pin
+  it to a single NUMA socket when available to avoid contention with TP4 host
+  threads.
+- Measured BF16 UMT5 encode latency (`Wan2.2-T2V-A14B`): **~2.7–3.5 s/req** on
+  32 Xeon AMX CPU cores (`OMP_NUM_THREADS=32`) vs **~1.3 s/req** on a single
+  Intel Arc Pro B60 XPU. With Stage 1 TP4 generation taking **~44.7 s/req**
+  (`384×384`, 33 frames, 16 steps), one CPU encode replica (`max_num_seqs: 1`)
+  can feed roughly **12–15 TP4 generation replicas** before becoming the
+  bottleneck.
+- On a shared host/container where accelerators are visible to the CPU encode
+  process, `transformers`' `is_tracing()` check calls
+  `torch.{cuda,xpu}.is_current_stream_capturing()` during the first UMT5
+  forward, which creates a small driver context on device 0 (~174 MiB on B70).
+  In Kubernetes/disaggregated deployments where the CPU encode pod has no
+  accelerator devices mounted, no device context is created.
