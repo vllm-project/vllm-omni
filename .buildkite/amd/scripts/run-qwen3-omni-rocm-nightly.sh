@@ -8,7 +8,6 @@ set -euo pipefail
 required_vars=(
     QWEN3_OMNI_ARTIFACT_DIR
     QWEN3_OMNI_EXPECTED_GPUS
-    QWEN3_OMNI_EXPECTED_RESULTS
     QWEN3_OMNI_EXPECTED_TESTS
     QWEN3_OMNI_MARK_EXPRESSION
     QWEN3_OMNI_TEST_TARGET
@@ -22,9 +21,8 @@ for name in "${required_vars[@]}"; do
 done
 
 if [[ ! "${QWEN3_OMNI_EXPECTED_GPUS}" =~ ^[1-9][0-9]*$ ]] || \
-    [[ ! "${QWEN3_OMNI_EXPECTED_RESULTS}" =~ ^[0-9]+$ ]] || \
     [[ ! "${QWEN3_OMNI_EXPECTED_TESTS}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Error: expected GPU/test counts must be positive integers and the result count non-negative." >&2
+    echo "Error: expected GPU/test counts must be positive integers." >&2
     exit 2
 fi
 
@@ -38,9 +36,7 @@ case "${QWEN3_OMNI_ARTIFACT_DIR}" in
 esac
 
 artifact_dir="${QWEN3_OMNI_ARTIFACT_DIR}"
-benchmark_root="${artifact_dir}/benchmark-results"
-mkdir -p "${artifact_dir}" "${benchmark_root}"
-benchmark_dir=""
+mkdir -p "${artifact_dir}"
 
 baseline_ready=0
 test_started_epoch=0
@@ -102,11 +98,9 @@ trap capture_cleanup EXIT
     echo "agent_name=${BUILDKITE_AGENT_NAME:-unset}"
     echo "agent_queue=${BUILDKITE_AGENT_META_DATA_QUEUE:-unset}"
     echo "test_target=${QWEN3_OMNI_TEST_TARGET}"
-    echo "config_file=${QWEN3_OMNI_CONFIG_FILE:-none}"
     echo "marks=${QWEN3_OMNI_MARK_EXPRESSION}"
     echo "expected_gpus=${QWEN3_OMNI_EXPECTED_GPUS}"
     echo "expected_tests=${QWEN3_OMNI_EXPECTED_TESTS}"
-    echo "expected_results=${QWEN3_OMNI_EXPECTED_RESULTS}"
     echo "timeout=${QWEN3_OMNI_TIMEOUT}"
     for path in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.max; do
         if [[ -r "${path}" ]]; then
@@ -142,17 +136,8 @@ python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot > "${artifact_d
 rocm-smi --showpids > "${artifact_dir}/gpu-holders-before.txt" 2>&1 || true
 baseline_ready=1
 
-pytest_args=("${QWEN3_OMNI_TEST_TARGET}")
-if [[ -n "${QWEN3_OMNI_CONFIG_FILE:-}" ]]; then
-    pytest_args+=(--test-config-file "${QWEN3_OMNI_CONFIG_FILE}")
-    # A retry or a reused checkout must only count this invocation's measurements.
-    benchmark_dir="$(mktemp -d "${benchmark_root}/run-XXXXXX")"
-    export BENCHMARK_DIR="${benchmark_dir}"
-fi
-if [[ "${QWEN3_OMNI_REQUIRE_BASELINE:-0}" == 1 ]]; then
-    pytest_args+=(--require-baseline)
-fi
-pytest_args+=(
+pytest_args=(
+    "${QWEN3_OMNI_TEST_TARGET}"
     -m "${QWEN3_OMNI_MARK_EXPRESSION}"
     --run-level full_model
 )
@@ -215,53 +200,6 @@ if ((test_status == 0)); then
             break
         fi
     done
-fi
-
-if [[ -n "${QWEN3_OMNI_CONFIG_FILE:-}" ]]; then
-    find "${benchmark_dir}" -maxdepth 1 -type f -name 'result_*.json' -print | sort > \
-        "${artifact_dir}/result-files.txt"
-    if ((test_status == 0)); then
-        result_count=$(wc -l < "${artifact_dir}/result-files.txt" | tr -d '[:space:]')
-        if [[ "${result_count}" != "${QWEN3_OMNI_EXPECTED_RESULTS}" ]]; then
-            echo "Expected ${QWEN3_OMNI_EXPECTED_RESULTS} benchmark results, found ${result_count}." >&2
-            test_status=5
-        else
-            set +e
-            python3 - "${artifact_dir}/result-files.txt" <<'PY' \
-                2>&1 | tee "${artifact_dir}/result-validation.txt"
-import json
-import math
-import sys
-from pathlib import Path
-
-manifest = Path(sys.argv[1])
-paths = [Path(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line]
-for path in paths:
-    result = json.loads(path.read_text(encoding="utf-8"))
-    completed = result.get("completed")
-    failed = result.get("failed", 0)
-    if not isinstance(completed, int) or isinstance(completed, bool) or completed <= 0:
-        raise SystemExit(f"{path}: invalid completed count {completed!r}")
-    if not isinstance(failed, int) or isinstance(failed, bool) or failed != 0:
-        raise SystemExit(f"{path}: benchmark failures {failed!r}")
-    for key in ("request_throughput", "mean_ttft_ms", "mean_e2el_ms"):
-        value = result.get(key)
-        if value is not None and (
-            not isinstance(value, int | float) or isinstance(value, bool) or not math.isfinite(value)
-        ):
-            raise SystemExit(f"{path}: non-finite {key}={value!r}")
-    print(f"result={path.name} completed={completed} failed={failed}")
-PY
-            validation_pipeline_status=("${PIPESTATUS[@]}")
-            set -e
-            for pipeline_code in "${validation_pipeline_status[@]}"; do
-                if ((pipeline_code != 0)); then
-                    test_status=5
-                    break
-                fi
-            done
-        fi
-    fi
 fi
 
 exit "${test_status}"

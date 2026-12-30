@@ -451,8 +451,8 @@ def test_lingbot_rms_norm_uses_global_tp_square_mean(monkeypatch) -> None:
         reduced_values.append(value.detach().clone())
         return value * 2
 
-    monkeypatch.setattr(module, "tensor_model_parallel_all_reduce", all_reduce)
-    norm = module._LingBotRMSNorm(hidden_size=2, eps=0.0)
+    monkeypatch.setattr(module, "get_tp_group", lambda: SimpleNamespace(world_size=2, all_reduce=all_reduce))
+    norm = module._projection_rmsnorm(2, eps=0.0, tp_size=2, use_fused_kernel=True)
     value = torch.tensor([[3.0, 4.0]])
 
     output = norm(value)
@@ -538,13 +538,13 @@ def test_constructor_propagates_quantization_to_parallel_linears(prefix: str, qu
 
 
 @pytest.mark.cpu
-def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size() -> None:
+def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size(monkeypatch: pytest.MonkeyPatch) -> None:
     module = attention_tests._load_module()
 
-    class ConfigProbe(module.CausalLingBotWorldTransformer3DModel):
-        def __init__(self, **kwargs) -> None:
-            self.received_kwargs = kwargs
+    def capture_init(self, **kwargs) -> None:
+        self.received_kwargs = kwargs
 
+    monkeypatch.setattr(module.CausalLingBotWorldTransformer3DModel, "__init__", capture_init)
     config = {
         "_class_name": "CausalLingBotWorldTransformer3DModel",
         "_diffusers_version": "0.35.0.dev0",
@@ -570,7 +570,7 @@ def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size() -> N
         "local_attn_size": -1,
     }
 
-    model = ConfigProbe.from_config(config, prefix="transformer")
+    model = module.CausalLingBotWorldTransformer3DModel.from_config(config, prefix="transformer")
 
     assert model.received_kwargs["patch_size"] == (1, 2, 2)
     assert model.received_kwargs["num_layers"] == 40
@@ -662,19 +662,38 @@ def test_load_weights_uses_parameter_loaders_and_rejects_unknown_model_keys() ->
     for name, param in model.named_parameters():
         torch.testing.assert_close(param, expected_parameters[name])
 
-    first_name = next(iter(checkpoint_weights))
-    partial = _tiny_model(module, num_layers=1)
-    partial_loaded = partial.load_weights([(first_name, checkpoint_weights[first_name])])
-    expected_partial = {first_name}
-    for projection in ("q", "k", "v"):
-        marker = f".self_attn.{projection}."
-        if marker in first_name:
-            expected_partial.add(first_name.replace(marker, ".self_attn.qkv."))
-            break
-    assert partial_loaded == expected_partial
-
     with pytest.raises(KeyError, match="unexpected_model.weight"):
         model.load_weights([("unexpected_model.weight", torch.ones(1))])
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("projection", ["q", "k", "v"])
+@pytest.mark.parametrize("suffix", ["weight", "bias"])
+def test_load_weights_reports_only_complete_qkv_parameters(projection: str, suffix: str) -> None:
+    model = _tiny_model(attention_tests._load_module(), num_layers=2)
+    checkpoint, _ = _checkpoint_weights_for_model(model)
+    del checkpoint[f"blocks.0.self_attn.{projection}.{suffix}"]
+    repeated = "q" if projection != "q" else "v"
+    name = f"blocks.0.self_attn.{repeated}.{suffix}"
+    loaded = model.load_weights([*checkpoint.items(), (name, checkpoint[name])])
+
+    assert set(checkpoint) <= loaded
+    assert set(dict(model.named_parameters())) - loaded == {f"blocks.0.self_attn.qkv.{suffix}"}
+
+
+@pytest.mark.cpu
+def test_load_weights_accepts_packed_qkv_and_partial_projection_updates() -> None:
+    model = _tiny_model(attention_tests._load_module(), num_layers=1)
+    packed = model.blocks[0].self_attn.qkv.weight
+    packed_name = "blocks.0.self_attn.qkv.weight"
+    key_name = "blocks.0.self_attn.k.weight"
+    original = torch.ones_like(packed)
+    assert model.load_weights([(packed_name, original)]) == {packed_name}
+
+    q, k, v = original.chunk(3)
+    update = torch.full_like(k, 2)
+    assert model.load_weights([(key_name, update)]) == {key_name}
+    torch.testing.assert_close(packed, torch.cat((q, update, v)))
 
 
 @pytest.mark.cpu

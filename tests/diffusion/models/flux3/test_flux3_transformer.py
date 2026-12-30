@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for Flux3Transformer2DModel.
 
-Tests run on CUDA.  All vllm tensor-parallel operations are mocked to
+All vllm tensor-parallel operations are mocked to
 world_size=1 so no distributed init is required.  Tests that need model
 construction or a forward pass are skipped automatically on machines
 without a GPU.
@@ -17,7 +17,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.flux3.flux3_transformer import (
     Flux3Transformer2DModel,
     _build_lora_weights_mapper,
@@ -31,11 +31,7 @@ from vllm_omni.diffusion.models.flux3.flux3_transformer import (
 
 require_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 
-pytestmark = [
-    pytest.mark.core_model,
-    pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=1),
-]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 DEVICE = torch.device("cuda")
 
@@ -172,11 +168,7 @@ def _make_inputs(
     return ctx, ctx_ids, vector, timesteps_ctx, kwargs
 
 
-# ---------------------------------------------------------------------------
-# Shape invariants — pure arithmetic checks (no model construction, no GPU).
-# ---------------------------------------------------------------------------
-
-
+@pytest.mark.cpu
 class TestShapeInvariants:
     """Shape / count invariants for the pipeline contract."""
 
@@ -360,6 +352,7 @@ class TestShapeInvariants:
 # ---------------------------------------------------------------------------
 
 
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
 @require_gpu
 class TestConstruction:
     def test_default_construction(self):
@@ -414,6 +407,7 @@ class TestConstruction:
 # ---------------------------------------------------------------------------
 
 
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
 @require_gpu
 class TestForwardShape:
     @pytest.fixture(scope="class")
@@ -631,6 +625,7 @@ class TestForwardShape:
 # ---------------------------------------------------------------------------
 
 
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
 @require_gpu
 class TestActiveInactiveModalities:
     @pytest.fixture(scope="class")
@@ -694,6 +689,7 @@ class TestActiveInactiveModalities:
 # ---------------------------------------------------------------------------
 
 
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
 @require_gpu
 class TestPAG:
     @pytest.fixture(scope="class")
@@ -726,6 +722,7 @@ class TestPAG:
 # ---------------------------------------------------------------------------
 
 
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
 @require_gpu
 class TestLoadWeights:
     def test_load_weights_empty_returns_empty_set(self):

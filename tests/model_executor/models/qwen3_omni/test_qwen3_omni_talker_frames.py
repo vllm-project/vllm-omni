@@ -22,10 +22,10 @@ from vllm_omni.data_entry_keys import OmniPayload, to_dict
 from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni as model_module
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 from vllm_omni.model_executor.stage_input_processors.qwen3_omni import thinker2talker_async_chunk
-from vllm_omni.worker_v2 import staged_writes
-from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker import staged_writes
+from vllm_omni.worker.model_states.mtp_model_state import MTPState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
