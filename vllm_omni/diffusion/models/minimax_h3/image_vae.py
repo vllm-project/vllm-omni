@@ -496,6 +496,11 @@ class MiniMaxH3ImageVAE(nn.Module):
         drawn on the generator's device, which makes the draw part of the
         request's RNG stream.
         """
+        return self.sample_image_moments(self.encode_image_moments(image, group=group), generator=generator)
+
+    @torch.inference_mode()
+    def encode_image_moments(self, image: Any, *, group: Any = None) -> torch.Tensor:
+        """Compute FP32 posterior parameters before drawing request-specific noise."""
         import numpy as np
 
         array = np.array(image.convert("RGB") if hasattr(image, "convert") else image, dtype=np.uint8)
@@ -510,7 +515,12 @@ class MiniMaxH3ImageVAE(nn.Module):
             moments = self._tiled(pixels, self._encode_moments, latent_in=False, group=group)
         else:
             moments = self._encode_moments(pixels)
-        moments = moments.to(torch.float32)
+        return moments.to(torch.float32)
+
+    @staticmethod
+    @torch.inference_mode()
+    def sample_image_moments(moments: torch.Tensor, *, generator: torch.Generator) -> torch.Tensor:
+        """Consume the original third RNG draw even on a cache hit."""
         mean, logvar = torch.chunk(moments, 2, dim=1)
         std = logvar.clamp(-30.0, 20.0).mul(0.5).exp_()
         noise = torch.randn(mean.shape, generator=generator, device=generator.device).to(mean.device)
