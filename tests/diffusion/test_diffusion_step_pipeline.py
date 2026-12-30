@@ -550,6 +550,7 @@ def _make_runner(
     runner.cache_backend = None
     runner.offload_backend = None
     runner.state_cache = {}
+    runner.input_batch = None
     runner.kv_transfer_manager = SimpleNamespace(
         receive_multi_kv_cache_distributed=lambda req, cfg_kv_collect_func=None, target_device=None: None
     )
@@ -706,6 +707,11 @@ class _RankFailureChunkPipeline(_CoordinatedInteractiveChunkPipeline):
         self.interaction_calls: list[tuple[str, int]] = []
         self.prepared_chunks: list[tuple[str, int]] = []
 
+    def prepare_encode(self, state, **kwargs):
+        if self.failure_stage == "prepare_encode" and torch.distributed.get_rank() == 1 and state.request_id == "req-1":
+            raise RuntimeError("prepare_encode failure")
+        return super().prepare_encode(state, **kwargs)
+
     def denoise_step(self, input_batch, **kwargs):
         torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
         return super().denoise_step(input_batch, **kwargs)
@@ -736,6 +742,12 @@ class _RankFailureChunkPipeline(_CoordinatedInteractiveChunkPipeline):
 
     def prepare_next_chunk(self, state: StepRequestState) -> None:
         self.prepared_chunks.append((state.request_id, state.chunk_index))
+        if (
+            self.failure_stage == "prepare_next_chunk"
+            and torch.distributed.get_rank() == 1
+            and state.request_id == "req-1"
+        ):
+            raise OmniClientError("prepare_next_chunk failure", status_code=422, error_type="InvalidChunkError")
 
     def release_step_request(self, state: StepRequestState) -> None:
         self.released.append(state.request_id)
@@ -752,7 +764,8 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
             monkeypatch.setattr(parallel_state, "_WORLD", parallel_state.init_world_group([0, 1], rank, "gloo"))
             monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
             monkeypatch.setattr(model_runner_module, "current_omni_platform", _FakePeakMemoryPlatform([0]))
-            for failure_stage in ("scheduler", "final_scheduler", "post_decode"):
+            stages = ("prepare_next_chunk", "prepare_encode", "scheduler", "final_scheduler", "post_decode")
+            for failure_stage in stages:
                 runner = _make_runner(runner_cls=_GroupedChunkRunner)
                 runner.od_config.streaming_output = True
                 pipeline = runner.pipeline = _RankFailureChunkPipeline(failure_stage)
@@ -766,13 +779,17 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
                 assert failed is not None and failed.finished and failed.result is not None
                 prefix = "Stepwise chunk execution failed on rank 1: " if rank == 0 else ""
                 assert failed.result.error == f"{prefix}{failure_stage} failure"
+                if failure_stage in ("prepare_encode", "prepare_next_chunk"):
+                    assert pipeline.denoise_calls == 0
                 if failure_stage == "scheduler":
                     assert pipeline.denoise_calls == 1
+                if failure_stage in ("prepare_next_chunk", "scheduler"):
                     assert failed.result.error_status_code == 422
                     assert failed.result.error_type == "InvalidChunkError"
                 assert pipeline.decode_calls == (1 if failure_stage == "post_decode" else 0)
                 assert pipeline.interaction_calls == []
-                assert pipeline.prepared_chunks == [("req-1", 0)]
+                prepared = [] if failure_stage == "prepare_encode" else [("req-1", 0)]
+                assert pipeline.prepared_chunks == prepared
                 assert failed.wait_for_interaction is None
                 assert pipeline.step_wait_calls == []
                 assert not runner.state_cache and runner.input_batch is None
@@ -791,7 +808,7 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
                         decoded_chunks.append(recovered.result.output.item())
                 assert decoded_chunks == [0.0, 1.0]
                 assert pipeline.interaction_calls == [("recovery", 1)]
-                assert pipeline.prepared_chunks == [("req-1", 0), ("recovery", 0), ("recovery", 1)]
+                assert pipeline.prepared_chunks == [*prepared, ("recovery", 0), ("recovery", 1)]
                 assert pipeline.step_wait_calls == ["recovery"]
                 assert recovered.finished and pipeline.released == ["req-1", "recovery"]
     finally:

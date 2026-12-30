@@ -121,6 +121,7 @@ from vllm_omni.metrics.execution import worker_runtime
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
     from vllm_omni.diffusion.weight_management.interfaces import MemoryPools
     from vllm_omni.diffusion.weight_management.startup import WeightRuntime
     from vllm_omni.inputs.data import OmniInteractionPrompt
@@ -191,34 +192,42 @@ def _normalize_pipeline_outputs(
     return outputs
 
 
-def _abort_stepwise_prep(
-    state_cache: dict[str, Any],
-    state: Any,
-    error_outputs: list[Any],
+def _abort_stepwise_prep_if_failed(
+    state_cache: dict[str, StepRequestState],
+    state: StepRequestState,
+    error_outputs: list[RunnerOutput],
+    world_group: GroupCoordinator | None,
     per_req_exc: BaseException | None,
-) -> None:
-    """Drop a stepwise request whose preparation failed, recording why.
-
-    Called on every DiT rank so a peer failure cannot leave one rank out of the
-    following collective.
-    """
-    state_cache.pop(state.request_id, None)
-    if per_req_exc is None:
-        per_req_exc = RuntimeError(f"Stepwise preparation failed on another DiT rank for {state.request_id}")
-    logger.error(
-        "Stepwise request preparation failed for %s: %s",
-        state.request_id,
-        per_req_exc,
-        exc_info=isinstance(per_req_exc, Exception),
-    )
+) -> bool:
+    """Stop preparation on all peers and let advance_chunk gather grouped errors and release state."""
+    if world_group is not None:
+        _, _, failed = sync_chunk_step_decision(
+            world_group, local_proceed=per_req_exc is None, local_failed=per_req_exc is not None
+        )
+        if not failed:
+            return False
+    else:
+        if not _dit_any_rank_failed(per_req_exc is not None):
+            return False
+        state_cache.pop(state.request_id, None)
+        if per_req_exc is None:
+            per_req_exc = RuntimeError(f"Stepwise preparation failed on another DiT rank for {state.request_id}")
+    if per_req_exc is not None:
+        logger.error(
+            "Stepwise request preparation failed for %s: %s",
+            state.request_id,
+            per_req_exc,
+            exc_info=per_req_exc,
+        )
     error_outputs.append(
         RunnerOutput(
             request_id=state.request_id,
             step_index=state.step_index,
             finished=True,
-            result=DiffusionOutput.from_exception(per_req_exc),
+            result=DiffusionOutput.from_exception(per_req_exc) if per_req_exc is not None else None,
         )
     )
+    return True
 
 
 def _attention_schedule_scope(
@@ -1653,6 +1662,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         states: list[StepRequestState],
         new_request_ids: list[str],
         use_mixfusion: bool = False,
+        world_group: GroupCoordinator | None = None,
     ) -> tuple[list[StepRequestState], InputBatch | None, list[RunnerOutput]]:
         # process new reqs
         pipeline = self.pipeline
@@ -1661,17 +1671,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         error_outputs: list[RunnerOutput] = []
         for state in states:
             if state.request_id in new_request_ids or state.pending_chunk_boundary:
-                # Everything that requires rank-synchronization must be called
-                # inside a try, record the exception and handle with `_dit_any_rank_failed`.
-                # Reason (example): An exception in ``_initialize_generator`` or
-                # ``clear_pipeline_stage_durations`` on one rank would skip the
-                # all-reduce here while every peer proceeds into it, and the
-                # peers then hang on the NCCL collective until timeout.
-                _abort_prep_failure = partial(
-                    _abort_stepwise_prep,
-                    self.state_cache,
-                    state,
-                    error_outputs,
+                abort_if_failed = partial(
+                    _abort_stepwise_prep_if_failed, self.state_cache, state, error_outputs, world_group
                 )
 
                 per_req_exc: BaseException | None = None
@@ -1693,8 +1694,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 # cross-check that every DiT rank agrees so a rank-local error
                 # (or a future pipeline that omits the guard) does not leave
                 # the process group half-way through a new request.
-                if _dit_any_rank_failed(per_req_exc is not None):
-                    _abort_prep_failure(per_req_exc)
+                if abort_if_failed(per_req_exc):
                     continue
                 # If the pipeline supports interaction, the interaction session initialization also needs to call
                 # synchronized_monotonic_time(). Wrap in another try-block to not block on prepare_encode failures.
@@ -1722,8 +1722,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     )
                 except Exception as exc:
                     per_req_exc = exc
-                if _dit_any_rank_failed(per_req_exc is not None):
-                    _abort_prep_failure(per_req_exc)
+                if abort_if_failed(per_req_exc):
                     continue
             prepared_states.append(state)
 
@@ -2038,7 +2037,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             ):
                 current_omni_platform.reset_peak_memory_stats()
             states, input_batch, runner_output_list = self._prepare_batch_inputs(
-                states, new_request_ids, getattr(scheduler_output, "use_mixfusion", False)
+                states, new_request_ids, getattr(scheduler_output, "use_mixfusion", False), world_group
             )
             grouped_aborted = False
             if input_batch is None:
