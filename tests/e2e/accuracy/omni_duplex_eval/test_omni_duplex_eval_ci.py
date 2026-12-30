@@ -396,6 +396,11 @@ def test_dfx_writes_both_artifacts_before_quality_gate(
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.platforms import current_omni_platform
 
+    # A standalone E2E run does not collect tests/dfx/conftest.py to register these flags.
+    for option in ("assert_baseline", "require_baseline", "require_duplex_eval_score_floors"):
+        if not hasattr(pytestconfig.option, option):
+            monkeypatch.setattr(pytestconfig.option, option, False, raising=False)
+
     dfx_config = _minicpmo_accuracy_guard_dfx_config()
     selected_baseline = select_duplex_eval_baseline(json.loads(_CONFIG_PATH.read_text()), resource_label)
     enforce_score_floors = bool(selected_baseline)

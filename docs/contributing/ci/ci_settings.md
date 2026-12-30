@@ -751,6 +751,9 @@ If no job matches, only the five CPU jobs in the **Simple Test** group run. Pipe
 shared helper edits follow the same matching rules as other changes.
 
 The Simple Test group partitions `core_model and cpu` by test directory.
+Diffusion and Model Executor use [automatic sharding](#automatic-shard-planning)
+within their directory jobs. Each of their four pytest workers uses up to two
+threads per numerical library.
 When adding a top-level test directory, include it in one directory command and
 add its test and production paths to the corresponding source preset.
 Shared inputs in `simple_common` select all five jobs. A full `--all` upload
