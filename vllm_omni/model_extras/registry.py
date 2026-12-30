@@ -8,7 +8,9 @@ from typing import Any, Literal, Protocol
 
 from PIL import Image
 
+from vllm_omni.diffusion.interaction.live_input import LiveInput
 from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
+from vllm_omni.diffusion.models.vidu_s3.live_input import vidu_s3_live_input
 from vllm_omni.model_executor.stage_input_processors.glm_image import (
     compute_max_tokens as glm_image_ar_max_tokens,
 )
@@ -76,6 +78,9 @@ from vllm_omni.model_extras.ltx2 import (
 from vllm_omni.model_extras.magi2 import (
     MAGI2_EXTRA_BODY_PARAMS,
     MAGI2_EXTRA_OUTPUT_PARAMS,
+    MAGI2_VIDEO_EXTRA_BODY_PARAMS,
+    MAGI2_VIDEO_EXTRA_OUTPUT_PARAMS,
+    get_magi2_request_video_generation_defaults,
     get_magi2_video_generation_defaults,
     magi2_preserves_reference_image_size,
 )
@@ -294,6 +299,12 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "video_generation_defaults_builder": get_magi2_video_generation_defaults,
         "reference_image_size_resolver": magi2_preserves_reference_image_size,
     },
+    "Magi2VideoPipeline": {
+        "extra_body_params": MAGI2_VIDEO_EXTRA_BODY_PARAMS,
+        "extra_output_params": MAGI2_VIDEO_EXTRA_OUTPUT_PARAMS,
+        "request_video_generation_defaults_builder": get_magi2_request_video_generation_defaults,
+        "reference_image_size_resolver": magi2_preserves_reference_image_size,
+    },
     "HyNomasPipeline": {
         "extra_body_params": HY_NOMAS_EXTRA_BODY_PARAMS,
         "video_generation_defaults_builder": get_hy_nomas_video_generation_defaults,
@@ -319,6 +330,9 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "InvokerRenderPipeline": {
         "reference_image_size_resolver": _always_preserve_reference_image_size,
         "proxy_stream_spec_resolver": invoker_render_proxy_stream_spec,
+    },
+    "ViduS3Pipeline": {
+        "live_input_resolver": vidu_s3_live_input,
     },
     "HeliosPyramidPipeline": {
         "extra_body_params": HELIOS_EXTRA_BODY_PARAMS,
@@ -497,20 +511,32 @@ def get_extra_output_params(model_class_name: str | None) -> frozenset[str]:
     return spec.get("extra_output_params", frozenset()) if spec is not None else frozenset()
 
 
+def has_request_video_generation_defaults(model_class_name: str | None) -> bool:
+    """Whether explicit video request fields participate in resolving the model's output grid."""
+    spec = _get_spec(model_class_name)
+    return spec is not None and "request_video_generation_defaults_builder" in spec
+
+
 def get_video_generation_defaults(
     model_class_name: str | None,
     extra_body: Mapping[str, Any] | None = None,
     model: str | None = None,
     revision: str | None = None,
+    *,
+    request_params: Mapping[str, Any] | None = None,
 ) -> VideoGenerationDefaults | None:
     """Return model-owned defaults for the shared video examples, if declared.
 
     Given the served ``model`` (and ``revision``), a pipeline class whose checkpoints differ in their defaults
     declares a ``checkpoint_video_generation_defaults_builder`` that reads them from the checkpoint.
+    Request-aware models may also resolve explicit output fields against their own size and time grids.
     """
     spec = _get_spec(model_class_name)
     if spec is None:
         return None
+    request_builder = spec.get("request_video_generation_defaults_builder")
+    if request_builder is not None:
+        return request_builder(extra_body, request_params=request_params)
     checkpoint_builder = spec.get("checkpoint_video_generation_defaults_builder")
     if checkpoint_builder is not None and model is not None:
         return checkpoint_builder(extra_body, model, revision)
@@ -547,6 +573,13 @@ def get_transformer_config_subfolder(
 def get_proxy_stream_spec_resolver(model_class_name: str | None) -> Callable[[str], ProxyStreamSpec] | None:
     spec = _get_spec(model_class_name)
     return spec.get("proxy_stream_spec_resolver") if spec else None
+
+
+def get_live_input_resolver(
+    model_class_name: str | None,
+) -> Callable[[Mapping[str, object]], type[LiveInput]] | None:
+    spec = _get_spec(model_class_name)
+    return spec.get("live_input_resolver") if spec else None
 
 
 def should_preserve_reference_image_size(

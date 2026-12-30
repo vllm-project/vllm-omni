@@ -14,6 +14,8 @@ Protocol:
             },
         }
         {"type": "session.playback", "position_seconds": 1.25}  # opt-in playback feedback
+        {"type": "session.input.append", "event_id": "..."}  # live input; then one binary frame of media
+        {"type": "session.input.commit" | "clear" | "cancel" | "reference" | "reset" | "finish", ...}
         {"type": "session.stop"}
         {"type": "session.ping"}  # optional; refreshes stall clock
 
@@ -49,6 +51,8 @@ from PIL import Image
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.data import is_diffusion_request_started_output
+from vllm_omni.diffusion.interaction.live_input import LiveInput, LiveRollout
 from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
@@ -59,8 +63,16 @@ from vllm_omni.entrypoints.openai.stage_params import (
     get_default_sampling_params_list,
     resolve_diffusion_sampling_params,
 )
-from vllm_omni.entrypoints.openai.utils import is_video_generation_pipeline, parse_lora_requests
-from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress
+from vllm_omni.entrypoints.openai.utils import get_stage_type, is_video_generation_pipeline, parse_lora_requests
+from vllm_omni.entrypoints.openai.video.live_input import (
+    INPUT_MESSAGE_PREFIX,
+    LIVE_INPUT_PARAM,
+    apply_live_interaction,
+    handle_input_message,
+    prepare_references,
+    validate_live_start,
+)
+from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress, live_diffusion_stage
 from vllm_omni.entrypoints.openai.video_api_utils import (
     FragmentedMP4VideoEncoder,
     StreamingVideoFormat,
@@ -117,6 +129,7 @@ class OmniStreamingVideoOutputHandler:
         *,
         allowed_local_media_path: str = "",
         proxy_spec: ProxyStreamSpec | None = None,
+        live_input_class: type[LiveInput] | None = None,
     ) -> None:
         self._engine_client = engine_client
         self._model_name = model_name
@@ -124,7 +137,28 @@ class OmniStreamingVideoOutputHandler:
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
         self._proxy_spec = proxy_spec
+        self._live_input_class = live_input_class
+        self._active_live_sessions = 0
         self._local_media_root = Path(allowed_local_media_path).resolve() if allowed_local_media_path else None
+
+    def _max_live_sessions(self) -> int:
+        if self._live_input_class is None:
+            return 0
+        stages = self._stage_configs or getattr(self._engine_client, "stage_configs", None) or ()
+        diffusion_stage = next((s for s in stages if get_stage_type(s) == "diffusion"), None)
+        try:
+            num_replicas = max(1, int(getattr(diffusion_stage, "num_replicas", None) or 1))
+        except (TypeError, ValueError):
+            num_replicas = 1
+        live_stage = live_diffusion_stage(self._engine_client, self._stage_configs)
+        raw_max_seqs = live_stage.option("max_num_seqs")
+        if raw_max_seqs is None and diffusion_stage is not None:
+            raw_max_seqs = getattr(diffusion_stage, "max_num_seqs", None)
+        try:
+            max_seqs = max(1, int(raw_max_seqs if raw_max_seqs is not None else 1))
+        except (TypeError, ValueError):
+            max_seqs = 1
+        return num_replicas * min(max_seqs, self._live_input_class.max_sessions_per_replica)
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -195,8 +229,11 @@ class OmniStreamingVideoOutputHandler:
         await websocket.accept()
 
         request_id: str | None = None
+        active_request_id: list[str] = []
+        live_session_admitted = False
         stop_event = asyncio.Event()
         send_lock = asyncio.Lock()
+        chunk_gate = asyncio.Lock()
         control_task: asyncio.Task[None] | None = None
         interaction_delivery_task: asyncio.Task[None] | None = None
         response_task: asyncio.Task[None] | None = None
@@ -233,6 +270,55 @@ class OmniStreamingVideoOutputHandler:
                 if start_error is not None:
                     await self._send_error(transport, start_error)
                     return
+            live = None
+            if (request.extra_params or {}).get(LIVE_INPUT_PARAM):
+                if self._live_input_class is None:
+                    await self._send_error(transport, "This deployment does not support live_input")
+                    return
+                start_error = validate_live_start(request, self._live_input_class)
+                if start_error is not None:
+                    await self._send_error(transport, start_error)
+                    return
+                try:
+                    start_images = await self._decode_image_reference(
+                        request, max_images=self._live_input_class.max_references
+                    )
+                except HTTPException as exc:
+                    await self._send_error(transport, exc.detail, code=exc.status_code)
+                    return
+                if self._active_live_sessions >= self._max_live_sessions():
+                    await self._send_error(
+                        transport,
+                        "A live_input session is already active; wait for it to finish",
+                        code="server_busy",
+                    )
+                    return
+                self._active_live_sessions += 1
+                live_session_admitted = True
+
+                # Bounded by the control loop, which stops reading while too many replies wait.
+                response_queue = asyncio.Queue()
+
+                def report_failed_update(event_id: str, message: str) -> None:
+                    interaction_event_ids.discard(event_id)
+                    response_queue.put_nowait(
+                        {
+                            "type": "error",
+                            "message": message,
+                            "code": "interaction_failed",
+                            "request_id": request_id,
+                            "event_id": event_id,
+                        }
+                    )
+
+                live = self._live_input_class(request.prompt, report_failure=report_failed_update)
+                if start_images is not None:
+                    images_list = start_images if isinstance(start_images, list) else [start_images]
+                    try:
+                        live.open_with(await asyncio.to_thread(prepare_references, live, images_list))
+                    except ValueError as exc:
+                        await self._send_error(transport, str(exc))
+                        return
             # Unpaced sessions keep the pre-backpressure unbounded sends.
             idle_timeout = pacing.idle_timeout_s if pacing is not None and pacing.enabled else None
             if request.streaming_buffer_seconds is not None:
@@ -245,6 +331,7 @@ class OmniStreamingVideoOutputHandler:
                         return
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
+            active_request_id.append(request_id)
             progress = _SessionProgress()
             await asyncio.wait_for(
                 self._send_json(
@@ -255,6 +342,7 @@ class OmniStreamingVideoOutputHandler:
                         "format": output_format,
                         "config": self._public_start_config(request),
                         **({"proxy": proxy.start_metadata()} if proxy is not None else {}),
+                        **({"input": live.start_metadata()} if live is not None else {}),
                     },
                     send_lock,
                 ),
@@ -277,6 +365,7 @@ class OmniStreamingVideoOutputHandler:
                     interaction_event_ids=interaction_event_ids,
                     track_playback=request.streaming_buffer_seconds is not None,
                     proxy=proxy,
+                    live=live,
                 )
             )
             control_task = asyncio.create_task(
@@ -292,12 +381,23 @@ class OmniStreamingVideoOutputHandler:
                     stop_received_at=stop_received_at,
                     response_queue=response_queue,
                     proxy=proxy,
+                    live=live,
+                    active_request_id=active_request_id,
+                    chunk_gate=chunk_gate,
                 )
             )
             if proxy is not None:
                 await proxy.wait_for_bootstrap(stop_event, self._stall_timeout)
             stream = self._stream_video_bytes(
-                request, request_id, output_format, progress, stop_event=stop_event, proxy=proxy
+                request,
+                request_id,
+                output_format,
+                progress,
+                stop_event=stop_event,
+                proxy=proxy,
+                live=live,
+                active_request_id=active_request_id,
+                chunk_gate=chunk_gate,
             )
             async with aclosing(stream) as chunks:
                 async for chunk, metadata in chunks:
@@ -405,7 +505,9 @@ class OmniStreamingVideoOutputHandler:
                     response_task.cancel()
                     await asyncio.gather(response_task, return_exceptions=True)
                 if request_id is not None and not generation_done:
-                    await self._abort_request(request_id)
+                    await self._abort_request(active_request_id[0] if active_request_id else request_id)
+                if live_session_admitted:
+                    self._active_live_sessions = max(0, self._active_live_sessions - 1)
 
     async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
         from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
@@ -652,12 +754,18 @@ class OmniStreamingVideoOutputHandler:
         stop_received_at: list[float],
         response_queue: asyncio.Queue[dict[str, Any]],
         proxy: ProxyIngress | None = None,
+        live: LiveInput | None = None,
+        active_request_id: list[str] | None = None,
+        chunk_gate: asyncio.Lock | None = None,
     ) -> None:
+        def current_engine_request_id() -> str:
+            return active_request_id[0] if active_request_id else request_id
+
         try:
             while not stop_event.is_set():
                 if progress.stalled_for(self._stall_timeout):
                     stop_event.set()
-                    await self._abort_request(request_id)
+                    await self._abort_request(current_engine_request_id())
                     await self._send_error(
                         websocket,
                         "Stall timeout: no generation progress",
@@ -667,13 +775,18 @@ class OmniStreamingVideoOutputHandler:
                     return
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
+                if live is not None and response_queue.qsize() >= _MAX_CONTROL_RESPONSE_QUEUE_SIZE:
+                    # Every live input message has a reply, so a burst waits here for the client to take them.
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(response_queue.join(), timeout=poll_timeout)
+                    continue
                 try:
                     raw = await receive_text_with_timeout(websocket, poll_timeout)
                 except (WebSocketDisconnect, KeyError) as exc:
                     if isinstance(exc, KeyError):
                         await self._send_error(websocket, "Expected a JSON control message", send_lock=send_lock)
                     stop_event.set()
-                    await self._abort_request(request_id)
+                    await self._abort_request(current_engine_request_id())
                     return
 
                 if raw is None:
@@ -706,7 +819,7 @@ class OmniStreamingVideoOutputHandler:
                 if msg_type == "session.stop":
                     if not stop_received_at:
                         stop_received_at.append(time.monotonic())
-                    await self._abort_request(request_id)
+                    await self._abort_request(current_engine_request_id())
                     stop_event.set()
                     return
                 if msg_type == "session.ping":
@@ -722,7 +835,7 @@ class OmniStreamingVideoOutputHandler:
                         continue
                     except (asyncio.TimeoutError, WebSocketDisconnect, KeyError):
                         stop_event.set()
-                        await self._abort_request(request_id)
+                        await self._abort_request(current_engine_request_id())
                         return
                     if packet is not None:
                         interaction_queue.put_nowait(proxy.interaction_prompt(packet))
@@ -736,6 +849,36 @@ class OmniStreamingVideoOutputHandler:
                         send_lock=send_lock,
                         response_queue=response_queue,
                     )
+                    continue
+                if live is not None and isinstance(msg_type, str) and msg_type.startswith(INPUT_MESSAGE_PREFIX):
+                    try:
+                        reply = await handle_input_message(
+                            websocket,
+                            msg,
+                            live,
+                            timeout=self._start_timeout,
+                            interaction_event_ids=interaction_event_ids,
+                            max_interaction_history=_MAX_INTERACTION_HISTORY_SIZE,
+                            chunk_gate=chunk_gate,
+                        )
+                    except ValueError as exc:
+                        event_id = msg.get("event_id")
+                        await self._send_error(
+                            websocket,
+                            str(exc),
+                            code="input_rejected",
+                            request_id=request_id,
+                            event_id=event_id if isinstance(event_id, str) else None,
+                            send_lock=send_lock,
+                            response_queue=response_queue,
+                        )
+                        continue
+                    except (asyncio.TimeoutError, WebSocketDisconnect, KeyError):
+                        stop_event.set()
+                        await self._abort_request(current_engine_request_id())
+                        return
+                    response_queue.put_nowait({**reply, "request_id": request_id})
+                    progress.touch()
                     continue
                 if msg_type == "session.playback":
                     position = msg.get("position_seconds")
@@ -756,14 +899,14 @@ class OmniStreamingVideoOutputHandler:
                         )
                         continue
                     try:
-                        await self._engine_client.update_streaming_playback(request_id, position)
+                        await self._engine_client.update_streaming_playback(current_engine_request_id(), position)
                     except Exception:
                         logger.exception("Failed to update streaming playback for %s", request_id)
                         await self._send_error(
                             websocket, "Failed to update playback", send_lock=send_lock, response_queue=response_queue
                         )
                         stop_event.set()
-                        await self._abort_request(request_id)
+                        await self._abort_request(current_engine_request_id())
                         return
                     progress.touch()
                     continue
@@ -779,6 +922,8 @@ class OmniStreamingVideoOutputHandler:
                         stop_event=stop_event,
                         progress=progress,
                         track_playback=track_playback,
+                        live=live,
+                        active_request_id=active_request_id,
                     )
                     continue
                 await self._send_error(
@@ -788,7 +933,7 @@ class OmniStreamingVideoOutputHandler:
         except asyncio.QueueFull:
             if not stop_event.is_set():
                 stop_event.set()
-                await self._abort_request(request_id)
+                await self._abort_request(current_engine_request_id())
             await self._send_error(
                 websocket, "control response queue is full", code="control_queue_full", send_lock=send_lock
             )
@@ -806,6 +951,7 @@ class OmniStreamingVideoOutputHandler:
         interaction_event_ids: set[str],
         track_playback: bool,
         proxy: ProxyIngress | None = None,
+        live: LiveInput | None = None,
     ) -> None:
         """Deliver accepted interactions in ingress order without blocking the reader."""
 
@@ -834,7 +980,9 @@ class OmniStreamingVideoOutputHandler:
                     try:
                         if proxy is not None:
                             await proxy.engine_ready.wait()
-                        if track_playback:
+                        if live is not None:
+                            apply_live_interaction(live, interaction)
+                        elif track_playback:
                             await self._engine_client.submit_interaction_async(
                                 request_id,
                                 interaction=interaction,
@@ -924,6 +1072,8 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
         track_playback: bool = False,
         response_queue: asyncio.Queue[dict[str, Any]],
+        live: LiveInput | None = None,
+        active_request_id: list[str] | None = None,
     ) -> None:
         interaction = msg.get("interaction")
         if not isinstance(interaction, dict):
@@ -1067,16 +1217,41 @@ class OmniStreamingVideoOutputHandler:
                 response_queue=response_queue,
             )
             return
+        if live is not None:
+            try:
+                apply_live_interaction(live, normalized)
+            except ValueError as exc:
+                await self._send_error(
+                    websocket,
+                    str(exc),
+                    code="interaction_failed",
+                    request_id=request_id,
+                    event_id=event_id,
+                    send_lock=send_lock,
+                    response_queue=response_queue,
+                )
+                return
+            interaction_event_ids.add(event_id)
+            response_queue.put_nowait(
+                {
+                    "type": "session.interaction.queued",
+                    "request_id": request_id,
+                    "event_id": event_id,
+                }
+            )
+            progress.touch()
+            return
         interaction_event_ids.add(event_id)
 
         received_at: float | None = None
         reservation_attempted = False
+        engine_request_id = active_request_id[0] if active_request_id else request_id
         try:
             if interaction_queue.full():
                 raise asyncio.QueueFull
             if track_playback:
                 reservation_attempted = True
-                received_at = await self._engine_client.reserve_streaming_interaction(request_id, event_id)
+                received_at = await self._engine_client.reserve_streaming_interaction(engine_request_id, event_id)
             response_queue.put_nowait(
                 {
                     "type": "session.interaction.queued",
@@ -1088,9 +1263,9 @@ class OmniStreamingVideoOutputHandler:
             interaction_queue.put_nowait(normalized)
         except asyncio.QueueFull:
             interaction_event_ids.discard(event_id)
-            await self._release_interaction_reservation(request_id, event_id, reservation_attempted)
+            await self._release_interaction_reservation(engine_request_id, event_id, reservation_attempted)
             stop_event.set()
-            await self._abort_request(request_id)
+            await self._abort_request(engine_request_id)
             await self._send_error(
                 websocket,
                 "interaction queue is full",
@@ -1130,15 +1305,23 @@ class OmniStreamingVideoOutputHandler:
         progress: _SessionProgress,
         *,
         proxy: ProxyIngress | None = None,
+        live: LiveInput | None = None,
         stop_event: asyncio.Event | None = None,
+        active_request_id: list[str] | None = None,
+        chunk_gate: asyncio.Lock | None = None,
     ) -> AsyncGenerator[tuple[bytes, dict[str, Any]], None]:
         """Yield encoded video bytes from diffusion streaming outputs."""
+        decode_references = live is None
         if stop_event is None:
-            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(request)
+            prompt, gen_params, vp = await self._build_prompt_and_sampling_params(
+                request, decode_references=decode_references
+            )
         else:
             if stop_event.is_set():
                 return
-            prep_task = asyncio.create_task(self._build_prompt_and_sampling_params(request))
+            prep_task = asyncio.create_task(
+                self._build_prompt_and_sampling_params(request, decode_references=decode_references)
+            )
             stop_task = asyncio.create_task(stop_event.wait())
             try:
                 done, _ = await asyncio.wait({prep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -1155,6 +1338,9 @@ class OmniStreamingVideoOutputHandler:
             prompt["multi_modal_data"] = {**media, **proxy.bootstrap_media()}
             gen_params.fps = gen_params.frame_rate = proxy.spec.fps
             vp.fps = proxy.spec.fps
+        if live is not None:
+            gen_params.fps = gen_params.frame_rate = live.fps
+            vp.fps = live.fps
         video_codec_options = {"preset": "ultrafast", "threads": "0", "tune": "zerolatency"}
         if isinstance(request.extra_params, dict) and "video_codec_options" in request.extra_params:
             video_codec_options = request.extra_params["video_codec_options"]
@@ -1164,6 +1350,7 @@ class OmniStreamingVideoOutputHandler:
             output_format=output_format,
             fps=output_fps,
             video_codec_options=video_codec_options,
+            **({"frag_duration_us": 20_000} if live is not None else {}),
         )
         pacing = request.streaming_pacing
         max_output_bytes = pacing.max_output_bytes if pacing is not None and pacing.enabled else None
@@ -1181,19 +1368,46 @@ class OmniStreamingVideoOutputHandler:
                 logger.exception("Failed to close streaming video encoder for %s", request_id)
                 raise
 
+        live_outputs: AsyncGenerator[tuple[OmniRequestOutput, LiveRollout], None] | None = None
         try:
-            async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
-                if result.error:
-                    raise RuntimeError(str(result.error))
-                if proxy is not None:
-                    proxy.engine_ready.set()
-                encoded_chunks = await loop.run_in_executor(
-                    executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
+            if live is None:
+                async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
+                    if result.error:
+                        raise RuntimeError(str(result.error))
+                    if proxy is not None:
+                        proxy.engine_ready.set()
+                    encoded_chunks = await loop.run_in_executor(
+                        executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
+                    )
+                    for chunk, metadata in encoded_chunks:
+                        if max_output_bytes is not None and len(chunk) > max_output_bytes:
+                            raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
+                        yield (chunk, metadata)
+            else:
+                assert stop_event is not None
+                gate = chunk_gate or asyncio.Lock()
+                live_outputs = self._iter_live_outputs(
+                    live, gen_params, request_id, progress, stop_event, active_request_id=active_request_id
                 )
-                for chunk, metadata in encoded_chunks:
-                    if max_output_bytes is not None and len(chunk) > max_output_bytes:
-                        raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
-                    yield (chunk, metadata)
+                async for result, rollout in live_outputs:
+                    if result.error:
+                        raise RuntimeError(str(result.error))
+                    async with gate:
+                        if stop_event.is_set() or not live.is_active_rollout(rollout):
+                            continue
+                        result_metadata = result.multimodal_output["metadata"]
+                        # Releases the next unit before this chunk is encoded: the engine renders it meanwhile.
+                        result_metadata["stream"] = {
+                            **result_metadata.get("stream", {}),
+                            **live.on_chunk(result_metadata),
+                        }
+                        encoded_chunks = await loop.run_in_executor(
+                            executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
+                        )
+                        for chunk, metadata in encoded_chunks:
+                            if max_output_bytes is not None and len(chunk) > max_output_bytes:
+                                raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
+                            yield (chunk, metadata)
 
             close_future = executor.submit(close_encoder)
             # Shield the queued close: cancelling the session must not cancel
@@ -1215,6 +1429,8 @@ class OmniStreamingVideoOutputHandler:
                     ),
                 )
         finally:
+            if live_outputs is not None:
+                await live_outputs.aclose()
             if close_future is None:
                 executor.submit(close_encoder)
             # Do not join a running encode on the event-loop thread. The
@@ -1250,6 +1466,8 @@ class OmniStreamingVideoOutputHandler:
     async def _build_prompt_and_sampling_params(
         self,
         request: VideoGenerationRequest,
+        *,
+        decode_references: bool = True,
     ) -> tuple[OmniTextPrompt, OmniDiffusionSamplingParams, VideoParams]:
         """Build text-only diffusion inputs for the streaming endpoint.
 
@@ -1268,7 +1486,8 @@ class OmniStreamingVideoOutputHandler:
             gen_params.streaming_max_output_bytes = request.streaming_pacing.max_output_bytes
             gen_params.streaming_idle_timeout_s = request.streaming_pacing.idle_timeout_s
         vp = request.resolve_video_params()
-        input_image = await self._decode_image_reference(request, max_images=self._validate_reference_limits(request))
+        max_images = self._validate_reference_limits(request)
+        input_image = await self._decode_image_reference(request, max_images=max_images) if decode_references else None
         if input_image is not None:
             prompt["multi_modal_data"] = {"image": input_image}
 
@@ -1332,6 +1551,19 @@ class OmniStreamingVideoOutputHandler:
         """Validate reference types and return the maximum ordered image count."""
         from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
         from vllm_omni.entrypoints.openai.serving_video import _stage_diffusion_model_class_name
+
+        if (request.extra_params or {}).get(LIVE_INPUT_PARAM) and self._live_input_class is not None:
+            if request.video_reference is not None or request.audio_reference is not None:
+                raise HTTPException(
+                    HTTPStatus.BAD_REQUEST.value, detail="live_input sessions support only image_reference."
+                )
+            limit = self._live_input_class.max_references
+            if isinstance(request.image_reference, list) and not 1 <= len(request.image_reference) <= limit:
+                raise HTTPException(
+                    HTTPStatus.BAD_REQUEST.value,
+                    detail=f"image_reference must list between 1 and {limit} images.",
+                )
+            return limit
 
         engine_client = getattr(self, "_engine_client", None)
         get_od_config = getattr(engine_client, "get_diffusion_od_config", None)
@@ -1445,13 +1677,123 @@ class OmniStreamingVideoOutputHandler:
             replace_diffusion_params=True,
         )
 
-        async for output in self._engine_client.generate(
+        engine_outputs = self._engine_client.generate(
             prompt=prompt,
             request_id=request_id,
             sampling_params_list=sampling_params_list,
-        ):
+        )
+        async with aclosing(engine_outputs):
+            async for output in engine_outputs:
+                progress.touch()
+                yield output
+
+    async def _iter_live_outputs(
+        self,
+        live: LiveInput,
+        gen_params: OmniDiffusionSamplingParams,
+        request_id: str,
+        progress: _SessionProgress,
+        stop_event: asyncio.Event,
+        *,
+        active_request_id: list[str] | None = None,
+    ) -> AsyncGenerator[tuple[OmniRequestOutput, LiveRollout], None]:
+        """Yield the rendered chunks of a live session, which runs one engine request per rollout."""
+        stopped = asyncio.create_task(stop_event.wait())
+        num_rollouts = 0
+        try:
+            while True:
+                opening = asyncio.create_task(live.next_rollout())
+                try:
+                    await asyncio.wait({opening, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                    if stopped.done():
+                        return
+                    rollout = opening.result()
+                finally:
+                    opening.cancel()
+                if rollout is None:
+                    return
+                rollout_id = f"{request_id}-{num_rollouts}" if num_rollouts else request_id
+                if active_request_id is not None:
+                    if active_request_id:
+                        active_request_id[0] = rollout_id
+                    else:
+                        active_request_id.append(rollout_id)
+                num_rollouts += 1
+                rollout_outputs = self._iter_rollout_outputs(live, rollout, gen_params, rollout_id, progress, stopped)
+                async with aclosing(rollout_outputs):
+                    async for output in rollout_outputs:
+                        yield (output, rollout)
+                if not rollout.ended.is_set():
+                    # The session was stopped, or the engine request was aborted from outside.
+                    return
+        finally:
+            stopped.cancel()
+
+    async def _iter_rollout_outputs(
+        self,
+        live: LiveInput,
+        rollout: LiveRollout,
+        gen_params: OmniDiffusionSamplingParams,
+        request_id: str,
+        progress: _SessionProgress,
+        stopped: asyncio.Task[bool],
+    ) -> AsyncGenerator[OmniRequestOutput, None]:
+        """Yield the chunks of one rollout until it ends; leaving aborts its engine request."""
+        rollout_params = gen_params.clone()
+        rollout_params.emit_request_lifecycle = True
+        outputs = self._iter_generation_outputs(
+            cast(OmniTextPrompt, rollout.opening), rollout_params, request_id, progress
+        )
+        ended = asyncio.create_task(rollout.ended.wait())
+        next_output: asyncio.Task[OmniRequestOutput | None] | None = None
+        sender: asyncio.Task[None] | None = None
+        try:
+            while True:
+                next_output = asyncio.create_task(anext(outputs, None))
+                await asyncio.wait({next_output, ended, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                if stopped.done() or rollout.ended.is_set():
+                    break
+                output = next_output.result()
+                if output is not None and output.error:
+                    raise RuntimeError(str(output.error))
+                # A live rollout has no last chunk: only an aborted request finishes.
+                if output is None or output.finished:
+                    break
+                if sender is None:
+                    sender = asyncio.create_task(self._send_live_units(rollout, request_id, progress))
+                    live.on_started()
+                if is_diffusion_request_started_output(output):
+                    continue
+                if live.on_control_output(output.custom_output or {}):
+                    continue
+                yield output
+        finally:
+            tasks = [task for task in (next_output, ended, sender) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await outputs.aclose()
+        if rollout.error is not None:
+            raise RuntimeError(rollout.error)
+
+    async def _send_live_units(self, rollout: LiveRollout, request_id: str, progress: _SessionProgress) -> None:
+        """Send the units of a rollout in order. One that the engine does not take ends the session."""
+
+        async def on_rejected(event_id: str, reason: str) -> None:
+            logger.warning("Live input %s rejected for request %s: %s", event_id, request_id, reason)
+            rollout.fail("The engine rejected the session input")
+
+        while True:
+            interaction = await rollout.outbox.get()
+            try:
+                await self._engine_client.submit_interaction_async(
+                    request_id, interaction=interaction, on_error=on_rejected
+                )
+            except Exception:
+                logger.exception("Failed to submit live input for request %s", request_id)
+                rollout.fail("Failed to submit the session input")
+                return
             progress.touch()
-            yield output
 
     @staticmethod
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:

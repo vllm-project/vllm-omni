@@ -19,7 +19,9 @@
 The server runs one active session. Avatar accepts 25 to 1441 frames in steps
 of 12 and applies `session.interaction` prompt updates at generation window
 boundaries. Editing uses one prompt for the session. Each request streams
-fragmented MP4 as its windows complete.
+fragmented MP4 as its windows complete. A session can instead take speech or
+camera frames while it renders, with no planned length; see
+[live input](../../docs/serving/streaming_video_output_api.md#live-input).
 
 ## Hardware and software
 

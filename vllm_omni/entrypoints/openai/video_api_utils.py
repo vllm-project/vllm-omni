@@ -538,7 +538,16 @@ def _normalize_frames(frames: list[Any]) -> list[np.ndarray]:
     normalized: list[np.ndarray] = []
     for frame in frames:
         if isinstance(frame, torch.Tensor):
-            frame_array = frame.detach().cpu().numpy()
+            frame = frame.detach().cpu()
+            if frame.is_floating_point() and frame.dtype not in (
+                torch.float16,
+                torch.float32,
+                torch.float64,
+            ):
+                # Promote non-NumPy floating dtypes (e.g. bfloat16, FP8) to
+                # float32 while keeping float16/float32/float64 zero-copy.
+                frame = frame.float()
+            frame_array = frame.numpy()
         elif isinstance(frame, Image.Image):
             frame_array = np.array(frame)
         elif isinstance(frame, np.ndarray):
@@ -1032,9 +1041,11 @@ class FragmentedMP4VideoEncoder:
         *,
         fps: int | float,
         video_codec_options: dict[str, str] | None = None,
+        frag_duration_us: int = 100_000,
     ) -> None:
         self._fps = float(fps)
         self._video_codec_options = video_codec_options
+        self._frag_duration_us = frag_duration_us
         self._muxer: Any | None = None
 
     def encode(
@@ -1081,6 +1092,7 @@ class FragmentedMP4VideoEncoder:
                 height=frames_u8.shape[1],
                 fps=self._fps,
                 video_codec_options=self._video_codec_options,
+                frag_duration_us=self._frag_duration_us,
                 **muxer_kwargs,
             )
         chunk = b""
@@ -1125,10 +1137,15 @@ def create_streaming_video_encoder(
     output_format: StreamingVideoFormat,
     fps: int | float,
     video_codec_options: dict[str, str] | None = None,
+    frag_duration_us: int = 100_000,
 ) -> FragmentedMP4VideoEncoder:
     """Create an incremental encoder for the requested WebSocket video format."""
     if output_format == "m4s":
-        return FragmentedMP4VideoEncoder(fps=fps, video_codec_options=video_codec_options)
+        return FragmentedMP4VideoEncoder(
+            fps=fps,
+            video_codec_options=video_codec_options,
+            frag_duration_us=frag_duration_us,
+        )
     raise ValueError(f"Unsupported streaming video format: {output_format}")
 
 

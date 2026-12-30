@@ -68,11 +68,16 @@ def test_backend_without_additional_config(tmp_path, monkeypatch):
     model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
     model.backend = model._model_revision = model._prompt_wav_override = None
     model.model_path = str(tmp_path)
-    model.vllm_config = SimpleNamespace(additional_config=None)
+    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"), additional_config=None)
     factory = Mock()
     monkeypatch.setattr(code2wav, "CausalVocoder", factory)
     model._build_backend()
     assert factory.call_args.kwargs["silence_prefix"] is True
+    assert factory.call_args.kwargs["stream_block_frames"] == 25
+    model.backend = None
+    model.vllm_config.model_config.stage_connector_config = {"extra": {"codec_first_chunk_frames": 16}}
+    model._build_backend()
+    assert factory.call_args.kwargs["stream_block_frames"] == 16
 
 
 @pytest.mark.asyncio
@@ -93,6 +98,8 @@ async def test_bundled_reference_matches_vocoder(tmp_path, monkeypatch, english)
     model.model_path = str(tmp_path)
     model._prompt_wav_override = None
     assert model._default_prompt_wav == str(assets / ("ref_audio_en.wav" if english else "ref_audio_zh.wav"))
+    model._prompt_wav_override = "custom.wav"
+    assert model._default_prompt_wav == "custom.wav"
     assert default_prompt_wav(str(tmp_path)) == str(assets / "HT_ref_audio.wav")
 
 

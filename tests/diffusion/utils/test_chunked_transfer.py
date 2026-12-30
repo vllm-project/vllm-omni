@@ -319,7 +319,7 @@ def test_session_gets_its_slot_back_after_a_real_encoder_failure():
     assert session.ring.slots_in_use == 0
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"})
+@hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
 @pytest.mark.parametrize("inference_producer", [False, True])
 def test_device_chunks_land_intact_through_the_pinned_ring(inference_producer):
     """On an accelerator the copy is deferred, so its event must order the read."""
