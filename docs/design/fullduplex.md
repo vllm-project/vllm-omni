@@ -3256,12 +3256,15 @@ the next response.
 When the answer commits, including on playback acknowledgement, the Session
 attaches the calls and results to that answer's source. The snapshot keeps
 the original message indices and client-visible `session.history` unchanged.
-Qwen orders pairs by their prompt positions, keeping delivery order for
-ties. It replays them as `assistant.tool_calls` and `role=tool` after their
-originating messages within the turn. A result from an earlier turn stays
-with the answer that consumed it. When results trigger separate answers,
-each new batch follows the previously committed results, even if it came
-from an earlier question. Playback and compression preserve that order.
+Qwen replays pairs as `assistant.tool_calls` and `role=tool` after their
+originating messages within the turn. At each prompt position, responses
+appear in order of their first result. Calls of one response share one
+assistant message, followed by their results in delivery order, even if
+another response delivered a result in between. A result from an
+earlier turn stays with the answer that consumed it. When results
+trigger separate answers, each new batch follows the previously
+committed results, even if it came from an earlier question. Playback
+and compression preserve that order.
 Deleting the answer or originating item removes the corresponding steps
 and invalidates affected summaries.
 
