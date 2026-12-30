@@ -17,7 +17,7 @@ implementation contract; it is not, by itself, a general support claim.
 
 ### Runtime and stage execution
 
-- [Full-Duplex Runtime (MiniCPM-o 4.5)](fullduplex.md)
+- [Full-Duplex Runtime (MiniCPM-o 4.5 and 5.5)](fullduplex.md)
 - [Full-Duplex Runtime (PersonaPlex)](fullduplex-personaplex.md)
 - [Full-Duplex Runtime (AURA_v2)](aura_v2_duplex.md)
 - [Disaggregated Inference](feature/disaggregated_inference.md)
@@ -29,7 +29,7 @@ implementation contract; it is not, by itself, a general support claim.
 - [Automatic Prefix Caching in Omni Models](feature/prefix_caching.md)
 - [Mooncake KV and Hidden-State Cache](feature/mooncake_kv_hs_cache.md)
 - [Model-local KV Caches](feature/model_local_kv_caches.md)
-- [Hunyuan AR VAE Request RNG](feature/mm_request_rng.md)
+- [AR VAE Request RNG (HunyuanImage3, BAGEL)](feature/mm_request_rng.md)
 - [Realtime AR-Diffusion Sessions](feature/realtime_ar_diffusion.md)
 - [Hy-SimulMT Streaming Session Contract](feature/hy_simulmt_streaming.md)
 - [Automatic Idle Sleep](feature/consumer_idle_sleep.md)

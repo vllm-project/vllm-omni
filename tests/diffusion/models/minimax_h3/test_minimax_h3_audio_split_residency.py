@@ -338,6 +338,88 @@ def test_production_audio_entry_points_stage_only_encoder(monkeypatch, entry_poi
     assert not vae._decoder_stager.loaded
 
 
+def test_regenerate_silence_uses_canvas_length_with_encoder_staging():
+    vae = _vae()
+    pipeline = _pipeline(vae)
+    pipeline._uses_manual_component_offload = lambda component: True
+    calls = []
+
+    def encode_waveform(waveform, sample_rate):
+        assert vae._encoder_stager.loaded
+        assert not vae._decoder_stager.loaded
+        assert sample_rate == 32000
+        calls.append(waveform.shape[-1])
+        encoded_t = -(-waveform.shape[-1] // 800)
+        return torch.zeros(2 * encoded_t, 32), encoded_t
+
+    vae.encode_waveform = encode_waveform
+    assert pipeline._regenerate_silence_rows(362, 603).shape == (1206, 32)
+    assert pipeline._regenerate_silence_rows(362, 603).shape == (1206, 32)
+    assert calls == [482400]
+    assert not vae._encoder_stager.loaded
+    assert not vae._decoder_stager.loaded
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("encode_fails", [False, True])
+def test_distributed_media_keeps_video_encoder_scope(monkeypatch, mocker, rank, encode_fails):
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_vae_split_residency import _vae as video_vae
+
+    audio = _vae()
+    video = video_vae()
+    pipeline = _pipeline(audio)
+    pipeline.video_vae = video
+    pipeline._uses_manual_component_offload = lambda component: True
+    events = []
+    monkeypatch.setattr(video, "is_distributed_enabled", lambda: True)
+    monkeypatch.setattr(pipeline_module, "_dit_cpu_rank_world", lambda: (None, rank, 2))
+    monkeypatch.setattr(pipeline, "_distribute_media_inputs", lambda media: media)
+    load = mocker.spy(video._encoder_stager, "load")
+    release = mocker.spy(video._encoder_stager, "offload")
+    decoder_load = mocker.spy(video._decoder_stager, "load")
+    audio_load = mocker.spy(audio._encoder_stager, "load")
+
+    def encode_video(frames):
+        assert video._encoder_stager.loaded
+        assert not video._decoder_stager.loaded
+        if encode_fails:
+            raise RuntimeError("video encode failed")
+        return torch.ones(1, 96), (1, 1, 1)
+
+    def gather(errors, error, group):
+        assert not video._encoder_stager.loaded
+        events.append("status")
+        errors[rank] = error
+
+    def broadcast(conditioning):
+        events.append("output")
+        return conditioning
+
+    monkeypatch.setattr(video, "encode_video", encode_video)
+    monkeypatch.setattr(pipeline_module.dist, "all_gather_object", gather)
+    monkeypatch.setattr(pipeline, "_broadcast_media_conditioning", broadcast)
+    media = MiniMaxH3EncoderMediaInput(
+        task="ref2va",
+        height=32,
+        width=32,
+        num_frames=4,
+        latent_t=1,
+        audio_t=7,
+        videos=(torch.zeros(4, 32, 32, 3, dtype=torch.uint8),),
+        video_audios=(None,),
+    )
+    if encode_fails:
+        with pytest.raises(RuntimeError, match="video encode failed"):
+            pipeline._encode_local_media(media)
+        assert events == ["status"]
+    else:
+        pipeline._encode_local_media(media)
+        assert events == ["status", "output"]
+    assert load.call_count == release.call_count == 1
+    decoder_load.assert_not_called()
+    audio_load.assert_not_called()
+
+
 def test_encoding_scope_releases_encoder_after_failure():
     vae = _vae()
     pipeline = _pipeline(vae)

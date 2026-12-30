@@ -85,7 +85,7 @@ def _install_fakes(monkeypatch, clock, generate_sample, *, prepare_s: float = _P
         clock.advance(prepare_s)
         return SimpleNamespace(prepared=True)
 
-    monkeypatch.setattr(patch, "time", SimpleNamespace(perf_counter=clock.perf_counter))
+    monkeypatch.setattr(patch, "time", SimpleNamespace(perf_counter=clock.perf_counter, monotonic=clock.perf_counter))
     monkeypatch.setattr(patch, "prepare_duplex_eval_sample", prepare)
     monkeypatch.setattr("vllm_omni.benchmarks.duplex.omni_duplex_eval_runner.generate_sample", generate_sample)
 

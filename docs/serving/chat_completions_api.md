@@ -112,9 +112,14 @@ top-level JSON sent to the server.
     A literal nested `"extra_body"` JSON object is accepted for compatibility,
     but it is not recommended for new direct HTTP clients. Do not provide the
     same parameter in multiple locations; the server returns a `400` error for
-    duplicate diffusion parameters. Prefer the dedicated [Image Generation
-    API](image_generation_api.md) or [Image Edit API](image_edit_api.md) when
-    either endpoint matches the task.
+    duplicate diffusion parameters. Out-of-range values also return a `400`
+    error: `num_outputs_per_prompt` must be 1-10, `num_inference_steps`
+    1-200, `guidance_scale`, `guidance_scale_2` and `true_cfg_scale` 0-20,
+    `height`, `width` and `num_frames` at least 1, and `seed` a signed 64-bit
+    integer. The same ranges apply to these fields in a diffusion stage's
+    `sampling_params_list` dictionary and its `extra_args`. Prefer the
+    dedicated [Image Generation API](image_generation_api.md) or [Image Edit
+    API](image_edit_api.md) when either endpoint matches the task.
 
 ## Per-Stage Sampling Parameters
 
@@ -152,6 +157,26 @@ configuration with library defaults plus that dictionary. Clients relying
 on those library defaults should now provide the desired values explicitly.
 Diffusion stage dictionaries retain their existing replacement semantics;
 omitted diffusion stages retain their deployment defaults.
+
+## Named Tool Choice
+
+vLLM-Omni supports named function calling by setting
+`tool_choice={"type": "function", "function": {"name": "get_weather"}}`. Only a
+call to the named function is returned, and at most one call per choice. With a
+Hugging Face tokenizer, start the server with both `--enable-auto-tool-choice`
+and `--tool-call-parser`.
+
+Some parsers, such as `hermes`, extract the call from the model's own format.
+With these, the model is not forced to call the function: if it writes only text,
+the response has that text as `content` and no tool call. A streamed call arrives
+in one piece when generation ends. Check `finish_reason`: when the output is cut
+off, some parsers return no call and others return one with incomplete arguments.
+
+If generation finishes normally and the model called only other functions, the
+server returns a `500` error, or an error event when streaming. Without
+streaming, the OpenAI Python client retries a `500` error twice by default, so one
+request can run up to three generations. With `n > 1`, one such choice fails the
+whole request, and choices already streamed to the client cannot be taken back.
 
 ## Batch Requests
 

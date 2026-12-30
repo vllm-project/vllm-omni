@@ -58,7 +58,7 @@ def _close_vae_tile_runtime(worker: DiffusionWorker) -> None:
     if runtime is None:
         return
     if runtime.mutation_open and getattr(worker, "_weight_update_active", False):
-        worker.abort_weight_update()
+        worker.abort_weight_update(getattr(worker, "_weight_update_id", None))
     runtime.close()
     del vars(worker)["_vae_tile_runtime"]
     vars(worker).pop("_vae_tile_restore_pending", None)
@@ -216,6 +216,8 @@ class StepRequestState:
 
     # Peak device memory observed while this request is active in step mode.
     peak_memory_mb: float = 0.0
+
+    cancellation_signal: str | None = None
 
     # ── Properties ──
 

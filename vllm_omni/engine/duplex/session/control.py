@@ -115,6 +115,14 @@ class SessionControl:
             return "turn_detection.type='semantic_vad' requires a turn-based (committing) session"
         return None
 
+    def vad_turn_in_progress(self) -> bool:
+        """Whether a detector-owned utterance is waiting for its turn boundary."""
+        return (
+            self._detector is not None
+            and not self._out.auto_responds()
+            and self._out.require_projector().input_speech_started
+        )
+
     def reset_vad(self) -> None:
         """Drop the detector's speech state (a barge-in or a clear starts a new turn)."""
         if self._detector is not None:
@@ -625,6 +633,7 @@ class SessionControl:
                 prepared_item["name"] = call.origin.name
             if call.origin.arguments is not None:
                 prepared_item["arguments"] = call.origin.arguments
+            prepared_item["response_id"] = call.origin.response_id
             candidate_runtime_config = self._ctx.plugin.runtime_config_for_function_output(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
