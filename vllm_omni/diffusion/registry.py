@@ -762,10 +762,12 @@ def initialize_model(
         from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 
         vae = getattr(model, "vae", None)
+        # Default off for configs that predate the field (e.g. lightweight test doubles).
+        tile_per_rank = bool(getattr(od_config, "vae_tile_per_rank", False))
         if isinstance(vae, DistributedAutoencoderKLWan):
             vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
-            vae.vae_tile_per_rank = bool(od_config.vae_tile_per_rank)
-        if od_config.vae_tile_per_rank and not (
+            vae.vae_tile_per_rank = tile_per_rank
+        if tile_per_rank and not (
             isinstance(vae, DistributedAutoencoderKLWan)
             and vae.config.patch_size is None
             and vae_mode == "tile"
