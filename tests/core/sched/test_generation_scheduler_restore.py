@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm import SamplingParams
-from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
+from vllm.distributed.aux_output_connector.connector import InlineAuxOutputSchedulerConnector
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
@@ -90,8 +90,11 @@ def test_generation_scheduler_preserves_auxiliary_output_metadata() -> None:
     # The pin sized the routed-experts row cache from one source
     # (upstream ec8b71e4a2): retained_objects() without an aux max_bytes is
     # num_blocks * (block_size // hash_block_size); this pool is 8 blocks of
-    # 16 tokens with 16-token hash blocks.
-    scheduler.aux_output_connector = AuxOutputSchedulerConnector(manager, 8 * (16 // 16))
+    # 16 tokens with 16-token hash blocks. Upstream d5e91d72b made the base
+    # AuxOutputSchedulerConnector abstract, so the inline row delivery (what
+    # create_aux_output_scheduler_connector returns without an object key
+    # prefix) is the concrete connector this contract exercises.
+    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(manager, 8 * (16 // 16))
 
     output = scheduler._build_generation_scheduler_output(
         new_reqs_data=[],

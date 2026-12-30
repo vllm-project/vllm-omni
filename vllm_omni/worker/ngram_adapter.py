@@ -54,27 +54,52 @@ def use_scheduler_ngram(config: VllmConfig) -> bool:
 
 def add_ngram_single_token_graphs(manager: CudaGraphManager) -> bool:
     """Extend the static K=7 capture plan before MRv2 records the graphs."""
-    from vllm.config import CUDAGraphMode
+    try:
+        from vllm.config import CUDAGraphMode
+        from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    except ImportError:
+        return False
 
-    if manager.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+    if getattr(manager, "cudagraph_mode", None) != CUDAGraphMode.FULL_DECODE_ONLY:
+        return False
+    decode = getattr(manager, "_decode_descs", None)
+    plans = getattr(manager, "_capture_descs", None)
+    limits = getattr(manager, "decode_max_reqs", None)
+    if not isinstance(decode, dict) or not isinstance(plans, dict) or not isinstance(limits, dict):
         return False
     # Dispatch keys are (uniform query length, active LoRAs, microbatches).
     # The native plan has a singleton ordinary decode and full-width verification.
-    plain = manager._decode_descs.get((1, 0, 1))
-    verify = manager._decode_descs.get((8, 0, 1), ())
+    plain = decode.get((1, 0, 1))
+    verify = decode.get((8, 0, 1))
+    captures = plans.get(CUDAGraphMode.FULL)
     sizes = (2, 4, 8)
-    if plain is None or len(plain) != 2 or len(verify) <= 8 or any(verify[n].num_reqs != n for n in sizes):
+    if (
+        getattr(manager, "_graphs_captured", True)
+        or not isinstance(plain, list)
+        or len(plain) != 2
+        or not isinstance(verify, list)
+        or len(verify) <= 8
+        or not isinstance(captures, list)
+        or limits.get(1) != 1
+        or 8 not in limits
+        or not all(isinstance(d, BatchExecutionDescriptor) and d.cg_mode == CUDAGraphMode.FULL for d in captures)
+    ):
+        return False
+
+    def matches(desc: BatchExecutionDescriptor, n: int, width: int) -> bool:
+        return desc in captures and (desc.num_reqs, desc.num_tokens, desc.uniform_token_count) == (n, n * width, width)
+
+    if not matches(plain[1], 1, 1) or not all(matches(verify[n], n, 8) for n in (1, *sizes)):
         return False
 
     # Index zero is unused. Pad each live batch to the smallest covering graph.
     # B8 x 1 and B1 x 8 share a token count but have distinct descriptors.
-    captures = manager._capture_descs[CUDAGraphMode.FULL]
     for n in sizes:
         desc = replace(plain[1], num_reqs=n, num_tokens=n)
         captures.append(desc)
         plain.extend([desc] * (n + 1 - len(plain)))
     captures.sort(key=lambda d: d.num_tokens, reverse=True)
-    manager.decode_max_reqs[1] = sizes[-1]
+    limits[1] = sizes[-1]
     return True
 
 
@@ -88,6 +113,9 @@ class _SchedulerNgramSpeculator:
 
     # The scheduler tracks request state and context limits for this proposer.
     def add_request(self, req_index: int, new_req_data: NewRequestData | None = None) -> None:
+        pass
+
+    def reset_state(self) -> None:
         pass
 
     def shutdown(self) -> None:

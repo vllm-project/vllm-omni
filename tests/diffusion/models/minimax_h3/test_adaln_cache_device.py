@@ -157,8 +157,8 @@ def _projection_worker(rank, world_size, rendezvous, offload_weights, compiled):
 @pytest.mark.parametrize(
     "world_size",
     [
-        pytest.param(1, marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)),
-        pytest.param(2, marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2)),
+        pytest.param(1, marks=hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=1)),
+        pytest.param(2, marks=hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=2)),
     ],
 )
 @pytest.mark.parametrize("offload_weights", [False, True], ids=["resident", "offloaded"])
