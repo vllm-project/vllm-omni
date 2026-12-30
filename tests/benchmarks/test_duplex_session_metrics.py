@@ -22,6 +22,8 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
 )
 from vllm_omni.clients import duplex, realtime
 from vllm_omni.clients.duplex import EventCollector
+from vllm_omni.engine.duplex.session.engine_session import RESPONSE_REQUEST_MEASUREMENT_ORIGIN
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import THINKER_FIRST_TEXT_TTFT_ORIGIN
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 
@@ -84,6 +86,41 @@ def test_client_latency_is_absent_for_a_response_without_output():
     bundle = collect_duplex_session_metrics(collector, stream_start=9.0, session_id="s")
 
     assert [metric["response_id"] for metric in bundle.request_metrics] == ["r1"]
+
+
+def test_response_latency_splits_ttft_by_measurement_origin(capsys):
+    rows: list[dict[str, object]] = [
+        {"ttft_ms": 70.0, "measurement_origin": {"ttft": THINKER_FIRST_TEXT_TTFT_ORIGIN}},
+        {"ttft_ms": 500.0, "measurement_origin": {"ttft": RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttft"]}},
+    ]
+
+    metrics = duplex_response_latency_metrics(rows)
+
+    assert metrics["num_duplex_response_ttft_ms_samples"] == 2
+    assert metrics["mean_duplex_response_ttft_ms"] == 285.0
+    assert metrics["num_duplex_response_thinker_ttft_ms_samples"] == 1
+    assert metrics["mean_duplex_response_thinker_ttft_ms"] == 70.0
+    assert metrics["median_duplex_response_thinker_ttft_ms"] == 70.0
+    assert metrics["p99_duplex_response_thinker_ttft_ms"] == 70.0
+    assert metrics["num_duplex_response_fallback_ttft_ms_samples"] == 1
+    assert metrics["mean_duplex_response_fallback_ttft_ms"] == 500.0
+    assert metrics["median_duplex_response_fallback_ttft_ms"] == 500.0
+    assert metrics["p99_duplex_response_fallback_ttft_ms"] == 500.0
+
+    thinker_only = duplex_response_latency_metrics(
+        [{"ttft_ms": 70.0, "measurement_origin": {"ttft": THINKER_FIRST_TEXT_TTFT_ORIGIN}}]
+    )
+    assert thinker_only["num_duplex_response_thinker_ttft_ms_samples"] == 1
+    assert thinker_only["num_duplex_response_fallback_ttft_ms_samples"] == 0
+    assert "mean_duplex_response_fallback_ttft_ms" not in thinker_only
+
+    print_duplex_response_latency_metrics(metrics)
+    printed = capsys.readouterr().out
+    lines = [" ".join(line.split()) for line in printed.splitlines()]
+    assert "Thinker TTFT samples: 1" in lines
+    assert "Fallback TTFT samples: 1" in lines
+    assert "Mean server Thinker TTFT (ms): 70.00" in lines
+    assert "Mean server fallback TTFT (ms): 500.00" in lines
 
 
 def test_response_latency_counts_every_response_once_across_sessions():

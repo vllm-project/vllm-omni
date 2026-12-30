@@ -109,6 +109,26 @@ def test_tiered_cache_reuses_only_ready_weights(cpu_offloader, monkeypatch):
 
 
 @pytest.mark.cpu
+def test_cache_promotion_and_eviction_with_zero_allocation_delta(cpu_offloader, monkeypatch):
+    offloader = cpu_offloader
+    n = offloader.max_bytes
+    budgets = iter([(2 * n, 0), (2 * n, 1 << 20), (0, 1 << 20), (0, 0)])
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(BlockCache, "budget", lambda self, ram, gpu: next(budgets))
+    outputs = []
+    for step in range(4):
+        offloader.begin_step(step, 4 - step)
+        with offloader.run():
+            for index in range(4):
+                with offloader.layer(index) as layer:
+                    outputs.append(layer.weight.clone())
+    assert offloader.stats["blocks_read"] == 4 + 2 + 0 + 4
+    assert offloader.stats["h2d_bytes"] == (4 + 4 + 0 + 4) * n
+    for i, weights in enumerate(outputs):
+        assert (weights.cpu() == i % 4 + 1).all()
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("cpu_offloader", [((2, 2), (1, 2))], indirect=True)
 def test_tiered_cache_promotes_later_block_to_refill_ram(cpu_offloader, monkeypatch):
     offloader = cpu_offloader
