@@ -91,6 +91,14 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
     from vllm_omni.config.resolver import resolve_omni_config
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(
+        current_omni_platform, "get_omni_ar_worker_cls", lambda: "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
+    )
+    monkeypatch.setattr(
+        current_omni_platform,
+        "get_omni_generation_worker_cls",
+        lambda: "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker",
+    )
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
@@ -469,6 +477,8 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     assert config.session_mode == mode
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
+    graph_mode = thinker.yaml_engine_args["compilation_config"]["cudagraph_mode"]
+    assert graph_mode == ("FULL" if mode == "turn" else "FULL_DECODE_ONLY")
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_engine_args["kv_cache_memory_bytes"] == 16 * 2**30
     thinker_options = thinker.yaml_engine_args["additional_config"]

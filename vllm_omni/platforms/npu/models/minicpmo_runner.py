@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import importlib
 import os
-import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
@@ -17,7 +17,6 @@ from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     MINICPMO_NATIVE_ROPE_CONTEXT,
-    resolve_prefill_graph_startup,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     MINICPMO_TALKER_FRAMES_MAX,
@@ -116,6 +115,22 @@ def _install_talker_static_kernel_blacklist() -> None:
     logger.info(prefix)
 
 
+def _align_prefill_graphs(config: VllmConfig) -> None:
+    compilation = config.compilation_config
+    if compilation.cudagraph_mode != CUDAGraphMode.FULL:
+        return
+    sizes = compilation.prefill_cudagraph_capture_token_sizes
+    if not sizes or sizes != compilation.cudagraph_capture_sizes:
+        return
+    boundaries = range(16, max(sizes) + 1, 16)
+    if not set(boundaries).issubset(sizes):
+        return
+    buckets = {n for n in sizes if n < 16 or n + 8 not in boundaries}
+    buckets.update(end - 1 for end in boundaries)
+    compilation.prefill_cudagraph_capture_token_sizes = sorted(buckets)
+    compilation.cudagraph_capture_sizes = compilation.prefill_cudagraph_capture_token_sizes.copy()
+
+
 class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     """Ascend Thinker and Talker execution policy."""
 
@@ -123,6 +138,10 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         cfg = kwargs.get("vllm_config") or (args[0] if args else None)
         if cfg is not None:
             install_minicpmo_shared_kv(cfg)
+            if (cfg.additional_config or {}).get(
+                "align_prefill_graphs"
+            ) is True and cfg.model_config.model_stage == "llm":
+                _align_prefill_graphs(cfg)
         architectures = getattr(getattr(cfg, "model_config", None), "architectures", None) or []
         if cfg is not None and is_minicpmo_talker(cfg):
             _install_talker_static_kernel_blacklist()
@@ -158,18 +177,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     def _minicpmo_rope_model(self):
         thinker = getattr(self.model, "thinker", None)
         return thinker if getattr(thinker, "rope_row_offsets", None) is not None else None
-
-    def _thinker_can_replay_prefill_rope(self, request_id: str) -> bool:
-        if request_id in self._minicpmo_native_rope_reqs:
-            return True
-        thinker = getattr(self.model, "thinker", None)
-        if thinker is None or thinker.rope_row_offsets is not None:
-            return False
-        if self.model_config.session_mode == "turn":
-            return True
-        config = thinker.llm.config
-        rope = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
-        return rope.get("rope_type", rope.get("type", "default")) == "default"
 
     def add_requests(self, scheduler_output):
         if self._visual_a16_prefill:
@@ -241,60 +248,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         finally:
             self._omni_kstep_dummy_profile = was_profile
 
-    def capture_model(self, *, profile_only: bool = False) -> int:
-        from vllm_omni.platforms.npu.worker.prefill_graph import THINKER_PREFILL_LENGTHS
-
-        max_length = THINKER_PREFILL_LENGTHS[-1]
-        config = self.vllm_config
-        startup = resolve_prefill_graph_startup(config.additional_config or {}, self.model_config.model_stage)
-        result = super().capture_model(profile_only=profile_only)
-        if (
-            not startup
-            or profile_only
-            or self.model_config.model_stage != "llm"
-            or self.model_config.session_mode != "turn"
-            or self.model_config.enforce_eager
-            or not config.cache_config.enable_prefix_caching
-            or self.lora_config is not None
-            or config.parallel_config.world_size != 1
-            or config.parallel_config.data_parallel_size != 1
-            or config.speculative_config is None
-            or config.speculative_config.method != "ngram"
-            or config.speculative_config.num_speculative_tokens != 15
-            or self.max_num_tokens < max_length
-            or self._visual_a16_prefill
-            or self._minicpmo_rope_model() is not None
-            or getattr(self, "_exact_prefill_graphs", None) is not None
-        ):
-            return result
-
-        import torch
-
-        with torch.inference_mode():
-            torch.npu.synchronize()
-            start = time.perf_counter()
-            free = torch.npu.mem_get_info()[0]
-            self._capture_thinker_prefills = True
-            try:
-                self._dummy_run(max_length, skip_eplb=True)
-            finally:
-                self._capture_thinker_prefills = False
-            torch.npu.synchronize()
-            delta = free - torch.npu.mem_get_info()[0]
-            logger.info(
-                "Thinker prefill: %d shapes qualified in %.3f s, free memory delta %.1f MiB",
-                len(getattr(self, "_exact_prefill_passed", ())),
-                time.perf_counter() - start,
-                delta / 2**20,
-            )
-        return result + max(delta, 0)
-
     def _call_model(self, model_inputs, *, input_batch, batch_desc):
-        if getattr(self, "_capture_thinker_prefills", False) and input_batch.is_dummy:
-            from vllm_omni.platforms.npu.worker.prefill_graph import capture_thinker_prefills
-
-            self._capture_thinker_prefills = False
-            capture_thinker_prefills(self)
         if (
             self._visual_a16_prefill
             and input_batch.has_prefill
@@ -314,24 +268,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             finally:
                 minicpmo_visual_precision.visual_prefill_active = False
                 context.skip_compiled = previous
-        if (
-            self.model_config.model_stage == "llm"
-            and not self.model_config.enforce_eager
-            and input_batch.has_prefill
-            and input_batch.num_reqs == 1
-            and self._thinker_can_replay_prefill_rope(input_batch.req_ids[0])
-        ):
-            from vllm_omni.platforms.npu.worker.prefill_graph import run_prefill
-
-            output = run_prefill(
-                self,
-                model_inputs,
-                input_batch,
-                batch_desc,
-                thinker=True,
-            )
-            if output is not None:
-                return output
         if self._kstep_active():
             if input_batch.has_prefill:
                 output = self._call_talker_prefill(model_inputs, input_batch, batch_desc)

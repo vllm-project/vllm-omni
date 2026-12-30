@@ -37,21 +37,18 @@ reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas
 reuse a 256-token graph for short single-request decode and qualify compact
 batches of 9–15 rows against the reference path.
 
-With prefix caching and 15 Ngram drafts, the single-rank Turn Thinker
-uses its initialization forward to qualify exact prefill graphs for
-128–160 fresh tokens. Capture temporarily borrows two KV pages and restores
-their contents before serving. Each graph must match the reference hidden
-states and KV writes. Prefix-cached queries use the normal forward path.
+Turn Thinker prefill uses the model runner's graph dispatcher. There is no
+per-length graph cache or request-time qualification. Decode-only mode
+leaves prefill on the regular forward path. With native full graphs, the
+attention builder supplies live sequence lengths, page tables and slot
+mappings. Shapes outside the configured graph capacities use the runner's
+regular fallback. Talker prefill retains its own KV and output checks.
 
-This trades startup time and graph memory for lower interactive latency.
-Capture stops when free device memory falls below the existing 6 GiB floor.
-It sends no inference requests and does not run the Talker or Code2Wav.
-To skip startup qualification while keeping 15 Ngram drafts, set
-`minicpmo_prefill_graph_startup: false` in the NPU stage 0
-`engine_extras.additional_config` alongside `per_request_rope`.
-Omitting the key keeps startup qualification enabled for eligible deployments.
-Quoted `"false"` also disables it. Invalid values and placement on the NPU
-Talker or Code2Wav are rejected. Eligible fresh prompts can still qualify on first use.
+The two-device NPU Turn profile uses FULL graphs for the Thinker.
+With `align_prefill_graphs`, the runner separates multiples of 16 from
+shorter rows in each tile. Rounding an unaligned batch up to an aligned
+shape can change BF16 projections and leave different KV values in
+the prefix cache. The capture limit stays unchanged.
 
 Turn shares the two-device layout and connector settings with Duplex.
 Its stage 2 `additional_config` replaces the Duplex map so reference routing
@@ -75,7 +72,6 @@ The Ascend encoder graph cache defaults to four entries. Set
 `encoder_max_npu_graphs: 0` to disable it. Existing configurations with an
 explicit `encoder_enable_npu_graph: false` still disable capture.
 
-On Ascend, Thinker validates exact-length prefill graphs on real requests.
 On both one-card and two-card deployments, Talker groups eligible single-request
 prefills of 7–64 tokens into 32- and 64-token graphs and validates each live length
 before direct replay. Padding stays inside the request's own KV pages, and the
