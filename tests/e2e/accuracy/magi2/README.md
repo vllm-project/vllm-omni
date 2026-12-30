@@ -23,48 +23,37 @@ The MP4s came directly from the vLLM-Omni API at revision
 The four- and eight-B300 runs produced identical files
 for these three requests. Each has 250 frames at 25 fps and 44.1 kHz stereo audio.
 
-[Assemble the checkpoint and companion models](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#prepare-the-checkpoint)
-before starting the server.
-The archived MP4s document the earlier revision. Check that the weight
-revisions and inference settings match before expecting identical bytes.
+## Run the release regression
 
-Start the [eight-B300 server with a resident transformer](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving).
-From the repo root, use Bash, curl and jq to generate only the candidate.
-The saved videos stay in `videos/`. If your checkout contains LFS pointers,
-run `git lfs pull --include="tests/e2e/accuracy/magi2/videos/*.mp4"` first.
+Start with an empty model directory and download these pinned revisions.
+Use the [B300 recipe](../../../../recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving)
+to start the server with `/models/MAGI-2` on the target hardware.
 
 ```bash
-samples=tests/e2e/accuracy/magi2
-url=http://127.0.0.1:8000/v1/videos
-
-magi2_demo() {
-  local tag=$1 prompt job id extra='{"resolution":"720p","aspect_ratio":"16:9"}'
-  local -a image=()
-  prompt=$(cat "$samples/$2") || return 1
-  if [[ -n "${3:-}" ]]; then
-    image=(-F "input_reference=@$samples/$3")
-    extra='{"resolution":"720p","aspect_ratio":"16:9","first_frame":0}'
-  fi
-  job=$(curl -fsS "$url" --form-string "prompt=$prompt" "${image[@]}" \
-    -F model=auto -F size=1280x720 -F seconds=10 -F fps=25 -F seed=42 \
-    -F num_inference_steps=16 --form-string "extra_params=$extra") || return 1
-  id=$(jq -er '.id' <<< "$job") || return 1
-  while true; do
-    job=$(curl -fsS "$url/$id") || return 1
-    case $(jq -r '.status' <<< "$job") in
-      queued|in_progress) sleep 3 ;;
-      completed) curl -fsS "$url/$id/content" -o "$out/$tag.mp4"; return ;;
-      *) printf '%s\n' "$job" >&2; return 1 ;;
-    esac
-  done
-}
-
-out=$(mktemp -d) &&
-magi2_demo D01 inputs/sample_000.txt inputs/sample_000.jpeg &&
-magi2_demo D02 inputs/sample_001.txt inputs/sample_001.jpeg &&
-magi2_demo D05 inputs/sample_enhanced_t2v.json &&
-printf 'Candidate videos in %s\n' "$out"
+model=/models/MAGI-2
+hf download sand-ai/MAGI-2 --revision b2622a9d6c127c66ca73d28a73fdd7050f9e171c --local-dir "$model/base"
+hf download sand-ai/MAGI-2-TurboVAED --revision e71461270f40d2d3f0105961213ba959e06d668b --local-dir "$model/turbo_vae"
+hf download Qwen/Qwen3.5-27B --revision 81a287ca484a5e71148f5beb7f367bb5286d70f9 --local-dir "$model/text_encoder"
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e --local-dir "$model/vae"
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --revision 5950873f1bca6d105fb873af8b68f43b05380093 --local-dir "$model/ear_vae"
 ```
 
-Compare the two files directly, for example `cmp "$samples/videos/D01.mp4" "$out/D01.mp4"`.
-This checks the entire encoded file. Changes in encoding can also change its bytes.
+With Python, `requests` and `ffprobe` installed, run from the repository root.
+The runner checks that each MP4 decodes to 250 frames at 1280x720 and 25 fps
+and contains 44.1 kHz stereo audio. The output directory must be new.
+
+```bash
+python tests/e2e/accuracy/magi2/run_regression.py /tmp/magi2-baseline
+```
+
+Use `--server-url` for a server on a different address and `--case D01`
+to run a single case. The runner uses the model served by the given API,
+so use the pinned download above for both baseline and candidate runs.
+
+To check MP4 bytes, generate a baseline on your known-good vLLM-Omni revision,
+then keep the checkpoint, server settings, hardware and encoder setup fixed
+when running the candidate. Encoding changes can affect MP4 bytes.
+
+```bash
+python tests/e2e/accuracy/magi2/run_regression.py /tmp/magi2-candidate --reference-dir /tmp/magi2-baseline
+```
