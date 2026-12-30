@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import inspect
 import os
 import sys
 from collections.abc import Callable
@@ -77,6 +78,32 @@ def _use_npu_prefix_kv_slice(metadata: AttentionMetadata | None, key: torch.Tens
 def _use_mindiesd_la_preprocess() -> bool:
     """Opt into MindIE-SD's native BSND-to-BNSD LaserAttention preprocessing."""
     return os.environ.get("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", "0") == "1"
+
+
+@cache
+def _mindiesd_accepts_fused_preprocess(attention_forward_fn: Callable[..., object]) -> bool:
+    """Whether the installed mindiesd attention_forward accepts fused_preprocess."""
+    try:
+        parameters = inspect.signature(attention_forward_fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.name == "fused_preprocess" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+
+
+def _mindiesd_la_preprocess_kwargs(attention_forward_fn: Callable[..., object]) -> dict[str, bool]:
+    """Forward fused_preprocess=True only when opted in and supported by mindiesd."""
+    if not _use_mindiesd_la_preprocess():
+        return {}
+    if not _mindiesd_accepts_fused_preprocess(attention_forward_fn):
+        logger.warning_once(
+            "VLLM_OMNI_MINDIE_SD_LA_PREPROCESS=1 ignored: installed mindiesd "
+            "attention_forward does not accept fused_preprocess"
+        )
+        return {}
+    return {"fused_preprocess": True}
 
 
 @cache
@@ -1718,7 +1745,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             opt_mode="manual",
             op_type="fused_attn_score",
             layout=layout,
-            fused_preprocess=_use_mindiesd_la_preprocess(),
+            **_mindiesd_la_preprocess_kwargs(attention_forward),
         )
 
     def _npu_piecewise_attn_func(
@@ -1965,6 +1992,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
                 layout=layout,
                 scale=scale,
-                fused_preprocess=_use_mindiesd_la_preprocess(),
+                **_mindiesd_la_preprocess_kwargs(attention_forward),
             )
         )
