@@ -256,14 +256,20 @@ def test_media_only_input_capabilities():
 async def test_session_initial_sampling_and_token_budgets(
     mocker, with_tools, explicit, temperature, speech_budget, stage0_budget
 ):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
-    tokenizer = SimpleNamespace(encode=lambda text, **kw: [1], convert_tokens_to_ids=lambda token: 1)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")))
     mocker.patch.object(plugin, "_tokenizer_for", return_value=tokenizer)
-    protocol = SimpleNamespace(context=lambda *args: ([1], [2]), stop=3)
-    mocker.patch.object(ToolProtocol, "from_model", return_value=protocol)
 
     session: dict[str, object] = {"output_modalities": ["text"]}
     if with_tools:
+        protocol = mocker.create_autospec(ToolProtocol, instance=True)
+        protocol.context.return_value = ([1], [2])
+        protocol.stop = 3
+        mocker.patch.object(ToolProtocol, "from_model", return_value=protocol)
         session["tools"] = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
     if explicit:
         session.update(

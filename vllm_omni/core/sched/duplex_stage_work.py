@@ -166,8 +166,6 @@ class DuplexStageWorkRecorder:
                     if start < begin_ns:
                         _add_span(request, chunk, start, min(end, begin_ns))
             _add_span(request, chunk, begin_ns, end_ns)
-            # Count a returned row even if its sample was discarded (stale
-            # frame or rejected drafts). KV load failures may have no forward.
             if req_id in returned_req_ids and req_id not in failed_kv_load_req_ids:
                 pending = getattr(request, _REQUEST_TOKENS_ATTR, None)
                 if pending is None:

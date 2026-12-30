@@ -1728,8 +1728,10 @@ for queue updates and the final validity check before delivery.
   and rejected drafts still contribute. Input preparation spans contribute no
   tokens. The next raw output for the request carries the pending chunk deltas
   in `OmniEngineCoreOutput.stage_work_tokens`, independently of span merging.
-  Stage outputs are ordered per request binding, so the orchestrator needs only
-  the latest report ID per stage to suppress duplicates. The ledger adds each
+  This optional field follows the existing positional fields for wire
+  compatibility. It carries a report ID and a list of `(epoch, seq, count)`
+  deltas. Duplicate suppression assumes FIFO delivery for each request and
+  stage binding and retains only the latest report ID. The ledger adds each
   delta to its original chunk and the session's stage total before applying
   span limits. See [session stats](../serving/realtime_duplex_api.md#session-lifecycle)
   for retention and interpretation.

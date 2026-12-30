@@ -89,8 +89,6 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     # session output, and the chunk of its latest producing step.
     pending_perf_chunks: dict[int, set[tuple[int, int]]] = field(default_factory=dict)
     stage_output_chunks: dict[int, tuple[int, int]] = field(default_factory=dict)
-    # Raw outputs are FIFO per bound request and stage. Keep one watermark
-    # per binding rather than retaining every delivered step id.
     last_token_report: dict[int, int] = field(default_factory=dict)
     # Decoupled control-plane sidecar (e.g. Fish ATD): survives data-plane barge-in epoch resets.
     is_control_plane: bool = False

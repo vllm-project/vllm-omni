@@ -284,7 +284,6 @@ def test_token_totals_survive_span_merging_truncation_and_turn_eviction() -> Non
     _open(ledger, seq=1)
     for start, count in [(0, 12), (5, 4), (25, 1), (50, 2)]:
         ledger.record_stage_work([(0, 0, 1, origin + start, 10)], token_counts=[(0, 0, 1, count)])
-    # The first span from stage 1 also exceeds the cap.
     ledger.record_stage_work([(1, 0, 1, origin + 80, 10)], token_counts=[(1, 0, 1, 6)])
     stats = ledger.snapshot()
     assert stats["dropped_spans"] == 2

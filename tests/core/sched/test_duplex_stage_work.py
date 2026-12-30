@@ -131,7 +131,7 @@ def test_async_scheduling_attributes_each_update_to_the_step_it_scheduled() -> N
 
     clock.now = 0
     recorder.step_begin(first, requests)
-    first.num_scheduled_tokens["r"] = 1  # do not reread a changed schedule at completion
+    first.num_scheduled_tokens["r"] = 1
     set_request_perf_chunk(request, (0, 2))
     clock.now = 5
     recorder.step_begin(second, requests)
@@ -156,12 +156,11 @@ def test_completed_rows_are_request_local_and_flushed_once_over_msgpack() -> Non
     prefill.num_scheduled_tokens = {"a": 120, "b": 30}
     recorder.step_begin(prefill, requests)
     recorder.step_end(prefill, {}, {"b": 0, "a": 1})
-    recorder.step_end(prefill, {}, {"a", "b"})  # already settled
+    recorder.step_end(prefill, {}, {"a", "b"})
 
     step = _scheduled("a", "b")
     step.num_scheduled_tokens["a"] = 4
     recorder.step_begin(step, requests)
-    # Only one sample survives speculative rejection, but all four slots were scheduled.
     outputs = OmniEngineCoreOutputs(
         outputs=[
             OmniEngineCoreOutput(request_id="a", new_token_ids=[9]),
@@ -186,7 +185,6 @@ def test_failed_kv_load_missing_row_and_abort_do_not_charge_a_retry() -> None:
     step = _scheduled(*requests, new=tuple(requests))
     recorder.step_begin(step, requests)
     recorder.step_end(step, {}, {"failed", "aborted"}, {"failed"})
-    # No carrier before abort. A replacement Request must not inherit pending work.
     requests["aborted"] = _request("aborted", [1, 1])
     outputs = _step(recorder, clock, requests, begin=1, end=2, emit=tuple(requests))
     assert outputs["failed"].stage_work_tokens == (2, [(0, 1, 1)])

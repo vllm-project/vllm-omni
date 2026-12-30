@@ -6,13 +6,14 @@
 from types import SimpleNamespace
 
 import pytest
+from vllm.v1.core.sched.output import SchedulerOutput
 
 from tests.core.sched.test_omni_ar_scheduler_logprobs import (
     _bind_request_lifecycle,
     _make_scheduler_stub,
     _Request,
 )
-from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
+from vllm_omni.core.sched import duplex_stage_work
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -34,25 +35,25 @@ def _runner_output(sampled_token_ids: list[list[int]]) -> SimpleNamespace:
     )
 
 
-def test_duplex_work_includes_stale_rows_and_rejected_drafts_under_the_scheduled_chunk() -> None:
+def test_duplex_work_includes_stale_rows_and_rejected_drafts_under_the_scheduled_chunk(monkeypatch) -> None:
+    monkeypatch.setattr(duplex_stage_work, "_perf_chunk_seen", False)
     request = _Request("r0")
-    request.sampling_params = SimpleNamespace(num_logprobs=None)
+    request.sampling_params.num_logprobs = None
     request.num_computed_tokens = 10
     request.num_in_flight_tokens = 5
     request.num_stale_output_tokens = 1
     request.drop_stale_output = True
     scheduler = _make_scheduler_stub([request])
     _bind_request_lifecycle(scheduler, update_request=lambda _request, ids: (ids, False))
-    recorder = scheduler._duplex_stage_work = DuplexStageWorkRecorder()
+    recorder = scheduler._duplex_stage_work = duplex_stage_work.DuplexStageWorkRecorder()
 
-    def schedule(seq, drafts):
-        request.model_intermediate_buffer = {"duplex": {"perf_chunk": [0, seq]}}
-        step = SimpleNamespace(
-            scheduled_new_reqs=[SimpleNamespace(req_id="r0")] if seq == 1 else [],
-            num_scheduled_tokens={"r0": 1 + len(drafts)},
-            scheduled_spec_decode_tokens={"r0": drafts} if drafts else {},
-            num_invalid_spec_tokens=0,
-        )
+    def schedule(seq: int, drafts: list[int]) -> SchedulerOutput:
+        duplex_stage_work.set_request_perf_chunk(request, (0, seq))
+        step = SchedulerOutput.make_empty()
+        step.total_num_scheduled_tokens = 1 + len(drafts)
+        step.num_scheduled_tokens[request.request_id] = step.total_num_scheduled_tokens
+        if drafts:
+            step.scheduled_spec_decode_tokens[request.request_id] = drafts
         recorder.step_begin(step, scheduler.requests)
         return step
 
@@ -61,7 +62,7 @@ def test_duplex_work_includes_stale_rows_and_rejected_drafts_under_the_scheduled
     OmniARScheduler.update_from_output(scheduler, stale, _runner_output([[42]]))
     outputs = OmniARScheduler.update_from_output(scheduler, current, _runner_output([[10, 11]]))
     assert request.output_token_ids == [10, 11]
-    assert request.num_computed_tokens == 8  # Two drafts were rejected.
+    assert request.num_computed_tokens == 8
     assert outputs[0].outputs[0].stage_work_tokens == (2, [(0, 1, 1), (0, 2, 4)])
 
 

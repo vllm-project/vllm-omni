@@ -125,7 +125,6 @@ class SessionPerfLedger:
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
         self.dropped_turns = 0
         self.dropped_spans = 0
-        # Session totals survive turn eviction. No per-step history is retained.
         self._completed_step_scheduled_tokens: dict[int, int] = {}
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
@@ -187,7 +186,6 @@ class SessionPerfLedger:
             if found is None or found[0].final or count <= 0:
                 continue
             chunk = found[1]
-            # A new stage may arrive after this chunk hit the span cap.
             chunk.stage_work.setdefault(stage_id, [])
             for totals in (chunk.completed_step_scheduled_tokens, self._completed_step_scheduled_tokens):
                 totals[stage_id] = totals.get(stage_id, 0) + count
@@ -357,7 +355,6 @@ def _turn_document(turn: TurnPerfRecord, origin: int) -> dict[str, object]:
 
 
 def _token_field(counts: Mapping[int, int], stage_id: int) -> dict[str, int]:
-    # A legacy producer supplies spans only. Absence is not a measured zero.
     return {"completed_step_scheduled_tokens": counts[stage_id]} if stage_id in counts else {}
 
 
