@@ -51,10 +51,10 @@ class ROCmMxfp8OnlineLinearMethod(VllmMxfp8OnlineLinearMethod):
 
 
 class ROCmMxfp8OnlineMoEMethod(VllmMxfp8OnlineMoEMethod):
-    """Enable native block-32 MXFP8 MoE on AMD ROCm CDNA4 (gfx950 / MI350X).
+    """Enable online block-32 MXFP8 MoE dispatch on AMD ROCm CDNA4 (gfx950).
 
-    Shares the exact same gfx950 eligibility guard as ROCmMxfp8OnlineLinearMethod
-    so RoutedExperts cannot silently fall back to gfx942 or emulation backends.
+    Shares the same gfx950 device eligibility guard as ROCmMxfp8OnlineLinearMethod;
+    backend selection on gfx950 is delegated to vLLM's MXFP8 MoE oracle.
     """
 
     def __init__(self, *args, **kwargs) -> None:

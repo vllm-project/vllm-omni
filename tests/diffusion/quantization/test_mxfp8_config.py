@@ -705,7 +705,6 @@ class TestROCmMXFP8Dispatch:
 
         from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
-        # Non-gfx950 arch confirms ignored layers bypass the ROCm arch probe.
         self._mock_rocm_platform(monkeypatch, gcn_arch="gfx942:sramecc+:xnack-")
         cfg = DiffusionMXFP8Config(
             is_checkpoint_mxfp8_serialized=False,
