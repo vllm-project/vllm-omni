@@ -12,10 +12,13 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use rust_omni::distributed::omni_connectors::lease::{
+    RegisterOutcome, RequestLeaseTracker, DEFAULT_TOMBSTONE_CAPACITY,
+};
 use rust_omni::distributed::omni_connectors::shm::{
     ShmPool, ShmPoolConfig, SlotPin, IPC_HANDLE_BYTES, IPC_UUID_BYTES,
 };
-use rust_omni::distributed::omni_connectors::{ConnectorError, TransferDescriptor, TransferKind};
+use rust_omni::distributed::omni_connectors::{ConnectorError, TransferKind};
 
 const MAX_TIMEOUT_SECS: f64 = 86_400.0 * 365.0;
 
@@ -200,10 +203,23 @@ impl PyRustShmPool {
         Ok(PyBytes::new(py, &desc.encode()))
     }
 
-    #[pyo3(signature = (descriptor_bytes, reader_id=0))]
-    fn claim_by_descriptor(&self, descriptor_bytes: &[u8], reader_id: u8) -> PyResult<Option<PyShmReadLease>> {
-        let desc = TransferDescriptor::decode(descriptor_bytes).map_err(to_py_err)?;
-        Ok(self.active()?.claim_by_descriptor(&desc, reader_id).map_err(to_py_err)?.map(|p| PyShmReadLease { pin: Some(p) }))
+    #[pyo3(signature = (descriptor_bytes, reader_id=0, expected_key=None))]
+    fn claim_by_descriptor(
+        &self,
+        descriptor_bytes: &[u8],
+        reader_id: u16,
+        expected_key: Option<&[u8]>,
+    ) -> PyResult<Option<PyShmReadLease>> {
+        Ok(self
+            .active()?
+            .claim_by_descriptor_checked(descriptor_bytes, reader_id, expected_key)
+            .map_err(to_py_err)?
+            .map(|p| PyShmReadLease { pin: Some(p) }))
+    }
+
+    #[pyo3(signature = (slot_idx, generation, reader_mask=0xFF))]
+    fn cancel_slot(&self, slot_idx: u32, generation: u64, reader_mask: u8) -> PyResult<bool> {
+        self.active()?.cancel_slot(slot_idx, generation, reader_mask).map_err(to_py_err)
     }
 
     #[pyo3(signature = (key, reader_id=0))]
@@ -310,9 +326,94 @@ impl PyRustShmPool {
     }
 }
 
+#[pyclass(name = "RustLeaseTracker")]
+pub struct PyRustLeaseTracker {
+    tracker: RequestLeaseTracker,
+}
+
+#[pymethods]
+impl PyRustLeaseTracker {
+    #[new]
+    #[pyo3(signature = (tombstone_capacity=DEFAULT_TOMBSTONE_CAPACITY))]
+    fn new(tombstone_capacity: usize) -> Self {
+        Self { tracker: RequestLeaseTracker::new(tombstone_capacity) }
+    }
+
+    fn attach_pool(&self, py: Python<'_>, pool_name: &str) -> PyResult<bool> {
+        let name = pool_name.to_string();
+        py.allow_threads(|| self.tracker.attach_pool(&name)).map_err(to_py_err)
+    }
+
+    fn detach_pool(&self, pool_name: &str) -> bool {
+        self.tracker.detach_pool(pool_name)
+    }
+
+    #[pyo3(signature = (request_id, pool_name, descriptor_bytes, reader_mask=0xFF))]
+    fn register_descriptor<'py>(
+        &self,
+        py: Python<'py>,
+        request_id: &str,
+        pool_name: &str,
+        descriptor_bytes: &[u8],
+        reader_mask: u8,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (req_id, pool_name, desc_vec) = (request_id.to_string(), pool_name.to_string(), descriptor_bytes.to_vec());
+        let outcome = py
+            .allow_threads(move || self.tracker.register_descriptor(&req_id, &pool_name, &desc_vec, reader_mask))
+            .map_err(to_py_err)?;
+        let d = PyDict::new(py);
+        match outcome {
+            RegisterOutcome::Tracked => {
+                d.set_item("tracked", true)?;
+                d.set_item("cancelled_late_arrival", false)?;
+                d.set_item("cancelled", false)?;
+            }
+            RegisterOutcome::CancelledLateArrival { cancelled } => {
+                d.set_item("tracked", false)?;
+                d.set_item("cancelled_late_arrival", true)?;
+                d.set_item("cancelled", cancelled)?;
+            }
+        }
+        Ok(d)
+    }
+
+    fn clear_tombstone(&self, request_id: &str) -> bool {
+        self.tracker.clear_tombstone(request_id)
+    }
+
+    fn complete_request(&self, request_id: &str) -> usize {
+        self.tracker.complete_request(request_id)
+    }
+
+    fn abort_request<'py>(&self, py: Python<'py>, request_id: &str) -> PyResult<Bound<'py, PyDict>> {
+        let rep = self.tracker.abort_request(request_id);
+        let d = PyDict::new(py);
+        d.set_item("tracked_leases", rep.tracked_leases)?;
+        d.set_item("cancelled_slots", rep.cancelled_slots)?;
+        d.set_item("already_claimed_or_stale", rep.already_claimed_or_stale)?;
+        d.set_item("errors", rep.errors)?;
+        Ok(d)
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let st = self.tracker.stats();
+        let d = PyDict::new(py);
+        d.set_item("active_requests", st.active_requests)?;
+        d.set_item("active_leases", st.active_leases)?;
+        d.set_item("tombstones", st.tombstones)?;
+        d.set_item("attached_pools", st.attached_pools)?;
+        Ok(d)
+    }
+
+    fn close(&self) {
+        self.tracker.close();
+    }
+}
+
 pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustShmPool>()?;
     m.add_class::<PyShmReadLease>()?;
     m.add_class::<ShmSliceExporter>()?;
+    m.add_class::<PyRustLeaseTracker>()?;
     Ok(())
 }

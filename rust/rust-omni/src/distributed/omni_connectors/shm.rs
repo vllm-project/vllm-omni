@@ -12,7 +12,9 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Atom
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{ConnectorError, TransferDescriptor, TransferKind, MAX_GENERATION, MAX_READERS};
+use super::{
+    ConnectorError, TransferDescriptor, TransferKind, MAX_GENERATION, MAX_READERS, WILDCARD_READER,
+};
 
 const POOL_MAGIC: [u8; 8] = *b"OMNISHM1";
 const POOL_VERSION: u32 = 2;
@@ -370,6 +372,10 @@ impl ShmPool {
         Ok(Self { region, is_writer: false, cursor: AtomicU32::new(0), writer_lock: Mutex::new(()), local_closed: AtomicBool::new(false) })
     }
 
+    pub fn attach_control(shm_name: &str) -> Result<Self, ConnectorError> {
+        Self::attach(shm_name, false)
+    }
+
     pub fn pool_id(&self) -> [u8; 16] { self.region.header().pool_id }
     pub fn num_slots(&self) -> usize { self.region.header().num_slots as usize }
     pub fn has_ipc(&self) -> bool { self.region.header().ipc_bytes != 0 }
@@ -558,7 +564,12 @@ impl ShmPool {
         if kind == TransferKind::Ipc { sm.done_mask.store(0, Ordering::Relaxed); sm.reserved.store(0, Ordering::Relaxed); }
         sm.state.store(pack_state(gen, reader_mask, 0), Ordering::Release);
         self.wake_all();
-        Ok(TransferDescriptor { kind, flags, pool_id: h.pool_id, generation: gen, slot: slot_idx as u32, reader: reader_mask.trailing_zeros() as u16, codec, payload_offset: if kind == TransferKind::Ipc { 0 } else { meta_cap as u64 }, payload_bytes: payload_len, metadata_bytes: metadata.len() as u32, extension_bytes: 0 })
+        let desc_reader = if reader_mask.count_ones() == 1 {
+            reader_mask.trailing_zeros() as u16
+        } else {
+            WILDCARD_READER
+        };
+        Ok(TransferDescriptor { kind, flags, pool_id: h.pool_id, generation: gen, slot: slot_idx as u32, reader: desc_reader, codec, payload_offset: if kind == TransferKind::Ipc { 0 } else { meta_cap as u64 }, payload_bytes: payload_len, metadata_bytes: metadata.len() as u32, extension_bytes: 0 })
     }
 
     pub fn put_slices(
@@ -633,26 +644,67 @@ impl ShmPool {
         Ok(SlotPin { region: Arc::clone(&self.region), slot_idx, generation, reader_id, kind, meta_len, payload_offset: if kind == TransferKind::Ipc { 0 } else { h.slot_meta_bytes as usize }, payload_len, codec: sm.codec.load(Ordering::Relaxed), flags: sm.flags.load(Ordering::Relaxed) })
     }
 
-    pub fn claim_by_descriptor(&self, desc: &TransferDescriptor, reader_id: u8) -> Result<Option<Arc<SlotPin>>, ConnectorError> {
-        if self.local_closed.load(Ordering::Acquire) { return Err(ConnectorError::PoolClosed); }
+    fn claim_by_descriptor_inner(
+        &self,
+        desc: &TransferDescriptor,
+        reader_id: u8,
+        expected_key: Option<&[u8]>,
+    ) -> Result<Option<Arc<SlotPin>>, ConnectorError> {
+        if self.local_closed.load(Ordering::Acquire) {
+            return Err(ConnectorError::PoolClosed);
+        }
         if desc.kind != TransferKind::Shm && desc.kind != TransferKind::Ipc {
             return Err(ConnectorError::InvalidDescriptor("unsupported descriptor kind"));
         }
-        if desc.kind == TransferKind::Ipc && self.is_ipc_poisoned() { return Err(ConnectorError::IpcPoisoned); }
-        if reader_id as usize >= MAX_READERS { return Err(ConnectorError::InvalidArgument("reader_id must be in 0..8")); }
+        if desc.kind == TransferKind::Ipc && self.is_ipc_poisoned() {
+            return Err(ConnectorError::IpcPoisoned);
+        }
+        if reader_id as usize >= MAX_READERS {
+            return Err(ConnectorError::InvalidArgument("reader_id must be in 0..8"));
+        }
+        if desc.reader != WILDCARD_READER && desc.reader != reader_id as u16 {
+            return Err(ConnectorError::InvalidDescriptor("descriptor reader mismatch"));
+        }
+        if let Some(ek) = expected_key {
+            if ek.is_empty() || ek.len() > MAX_KEY_BYTES {
+                return Err(ConnectorError::InvalidArgument("invalid key length"));
+            }
+        }
         let h = self.region.header();
         let slot_idx = desc.slot as usize;
         let exp_offset = if desc.kind == TransferKind::Ipc { 0 } else { h.slot_meta_bytes };
-        if desc.pool_id != h.pool_id || slot_idx >= h.num_slots as usize || desc.payload_offset != exp_offset
+        if desc.pool_id != h.pool_id
+            || slot_idx >= h.num_slots as usize
+            || desc.payload_offset != exp_offset
             || (desc.metadata_bytes as u64) > h.slot_meta_bytes
         {
             return Err(ConnectorError::InvalidDescriptor("descriptor does not match pool bounds"));
         }
         let bit = 1u8 << reader_id;
         let sm = self.region.slot_meta(slot_idx);
+        let expected_tag = expected_key.map(fnv1a_64);
+        let mut key_buf = [0u8; MAX_KEY_BYTES];
         let mut cur = sm.state.load(Ordering::Acquire);
         loop {
-            if state_gen(cur) != desc.generation || (state_pending(cur) & bit) == 0 { return Ok(None); }
+            if state_gen(cur) != desc.generation || (state_pending(cur) & bit) == 0 {
+                return Ok(None);
+            }
+            if let Some(ek) = expected_key {
+                if sm.key_tag.load(Ordering::Relaxed) != expected_tag.unwrap() {
+                    return Ok(None);
+                }
+                let Some((s2, klen)) = self.read_stable_key(slot_idx, desc.generation, &mut key_buf) else {
+                    cur = sm.state.load(Ordering::Acquire);
+                    continue;
+                };
+                cur = s2;
+                if state_gen(cur) != desc.generation || (state_pending(cur) & bit) == 0 {
+                    return Ok(None);
+                }
+                if &key_buf[..klen] != ek {
+                    return Ok(None);
+                }
+            }
             let next = pack_state(desc.generation, state_pending(cur) & !bit, state_claimed(cur) | bit);
             match sm.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
@@ -663,11 +715,64 @@ impl ShmPool {
                             return Err(e);
                         }
                     };
-                    if pin.kind != desc.kind || pin.payload_len != desc.payload_bytes as usize || pin.meta_len != desc.metadata_bytes as usize {
+                    if pin.kind != desc.kind
+                        || pin.payload_len != desc.payload_bytes as usize
+                        || pin.meta_len != desc.metadata_bytes as usize
+                    {
                         drop(pin);
                         return Err(ConnectorError::InvalidDescriptor("slot metadata mismatch"));
                     }
                     return Ok(Some(Arc::new(pin)));
+                }
+                Err(a) => cur = a,
+            }
+        }
+    }
+
+    pub fn claim_by_descriptor(&self, desc: &TransferDescriptor, reader_id: u8) -> Result<Option<Arc<SlotPin>>, ConnectorError> {
+        self.claim_by_descriptor_inner(desc, reader_id, None)
+    }
+
+    pub fn claim_by_descriptor_checked(
+        &self,
+        desc_bytes: &[u8],
+        reader_id: u16,
+        expected_key: Option<&[u8]>,
+    ) -> Result<Option<Arc<SlotPin>>, ConnectorError> {
+        if reader_id as usize >= MAX_READERS {
+            return Err(ConnectorError::InvalidArgument("reader_id must be in 0..8"));
+        }
+        let desc = TransferDescriptor::decode(desc_bytes)?;
+        self.claim_by_descriptor_inner(&desc, reader_id as u8, expected_key)
+    }
+
+    pub fn cancel_slot(&self, slot_idx: u32, generation: u64, reader_mask: u8) -> Result<bool, ConnectorError> {
+        if self.local_closed.load(Ordering::Acquire) {
+            return Err(ConnectorError::PoolClosed);
+        }
+        if (slot_idx as usize) >= self.num_slots()
+            || generation == 0
+            || generation > MAX_GENERATION
+            || reader_mask == 0
+        {
+            return Err(ConnectorError::InvalidArgument("invalid cancel_slot arguments"));
+        }
+        let sm = self.region.slot_meta(slot_idx as usize);
+        let mut cur = sm.state.load(Ordering::Acquire);
+        loop {
+            if state_gen(cur) != generation {
+                return Ok(false);
+            }
+            let pending = state_pending(cur);
+            let next_pending = pending & !reader_mask;
+            if next_pending == pending {
+                return Ok(false);
+            }
+            let next = pack_state(generation, next_pending, state_claimed(cur));
+            match sm.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.wake_all();
+                    return Ok(true);
                 }
                 Err(a) => cur = a,
             }
@@ -1012,6 +1117,79 @@ mod tests {
         cw.put_slices(b"bad", b"m", &[b"ok"], 0, 0, 1).unwrap();
         cw.region.slot_meta(0).meta_len.store(9999, Ordering::Relaxed);
         assert!(matches!(cr.claim_by_key(b"bad", 0), Err(ConnectorError::InvalidDescriptor(_))) && cw.stats().claimed_slots == 0);
+    }
+
+    #[test]
+    fn cancel_slot_pending_only_aba_safe_and_ipc_reclaim() {
+        let name = uname("cancel_slot");
+        let cfg = ShmPoolConfig { shm_name: name.clone(), num_slots: 2, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true, ipc_enabled: true };
+        let (w, r, ctrl) = (ShmPool::create(&cfg).unwrap(), ShmPool::attach(&name, true).unwrap(), ShmPool::attach_control(&name).unwrap());
+        w.publish_ipc_writer(100, 0, [0x11u8; IPC_UUID_BYTES], 8192, 4096, [0x22u8; IPC_HANDLE_BYTES], &[0x33u8; 2 * IPC_HANDLE_BYTES]).unwrap();
+
+        let d0 = w.put_slices(b"shm_fan", b"m0", &[b"hello"], 0, 0, 0b11).unwrap();
+        assert_eq!(d0.reader, WILDCARD_READER);
+        let p0 = r.claim_by_descriptor(&d0, 0).unwrap().unwrap();
+        let g = r.wakeup_generation();
+        assert!(ctrl.cancel_slot(d0.slot, d0.generation, 0b11).unwrap());
+        assert_ne!(r.wakeup_generation(), g);
+        assert!(!ctrl.cancel_slot(d0.slot, d0.generation, 0b11).unwrap());
+        assert!(r.claim_by_descriptor(&d0, 1).unwrap().is_none());
+        assert_eq!((w.stats().claimed_slots, p0.payload_bytes()), (1, &b"hello"[..]));
+        drop(p0);
+        assert_eq!(w.stats().free_slots, 2);
+
+        let d0_reused = w.put_slices(b"shm_new", b"", &[b"world"], 0, 0, 0b01).unwrap();
+        assert_eq!(d0_reused.reader, 0);
+        assert!(!ctrl.cancel_slot(d0.slot, d0.generation, 0xFF).unwrap());
+        let p_new = r.claim_by_descriptor(&d0_reused, 0).unwrap().unwrap();
+        assert_eq!(p_new.payload_bytes(), b"world");
+        drop(p_new);
+
+        let ((s0, dm0), (s1, dm1)) = (w.reserve_ipc_slot().unwrap(), w.reserve_ipc_slot().unwrap());
+        assert_eq!((dm0, dm1), (0, 0));
+        let d_ipc0 = w.commit_ipc_slot(s0, b"ipc_c", b"mc", 5, 0, 0b01, 1024).unwrap();
+        let d_ipc1 = w.commit_ipc_slot(s1, b"ipc_p", b"mp", 5, 0, 0b01, 1024).unwrap();
+        assert!(matches!(w.reserve_ipc_slot(), Err(ConnectorError::PoolFull)));
+
+        let pin_ipc0 = r.claim_by_descriptor(&d_ipc0, 0).unwrap().unwrap();
+        assert!(!ctrl.cancel_slot(d_ipc0.slot, d_ipc0.generation, 0xFF).unwrap());
+        assert!(ctrl.cancel_slot(d_ipc1.slot, d_ipc1.generation, 0xFF).unwrap());
+        assert_eq!((w.stats().free_slots, w.stats().claimed_slots), (1, 1));
+        let (reclaimed_slot, reclaimed_done) = w.reserve_ipc_slot().unwrap();
+        assert_eq!((reclaimed_slot, reclaimed_done), (s1, 0));
+        w.abort_ipc_slot(reclaimed_slot).unwrap();
+        pin_ipc0.complete_ipc().unwrap();
+        drop((pin_ipc0, ctrl));
+        assert!(std::path::Path::new(&format!("/dev/shm{name}")).exists() && !w.is_closed());
+    }
+
+    #[test]
+    fn claim_by_descriptor_checked_key_mismatch_wildcard_and_errors() {
+        let name = uname("checked");
+        let cfg = ShmPoolConfig { shm_name: name.clone(), num_slots: 2, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true, ipc_enabled: false };
+        let (w, r) = (ShmPool::create(&cfg).unwrap(), ShmPool::attach(&name, true).unwrap());
+
+        let d_single = w.put_slices(b"req_one", b"m1", &[b"abc"], 0, 0, 0b01).unwrap();
+        let enc_single = d_single.encode();
+        assert!(r.claim_by_descriptor_checked(&enc_single, 0, Some(b"wrong_key")).unwrap().is_none());
+        assert_eq!((w.stats().claimed_slots, w.stats().pending_slots), (0, 1));
+        assert!(matches!(r.claim_by_descriptor_checked(&enc_single, 1, Some(b"req_one")), Err(ConnectorError::InvalidDescriptor(_))));
+        let p = r.claim_by_descriptor_checked(&enc_single, 0, Some(b"req_one")).unwrap().unwrap();
+        assert_eq!(p.payload_bytes(), b"abc");
+        assert!(r.claim_by_descriptor_checked(&enc_single, 0, Some(b"req_one")).unwrap().is_none());
+        drop(p);
+
+        let d_fan = w.put_slices(b"req_fan", b"m2", &[b"xyz"], 0, 0, 0b11).unwrap();
+        let enc_fan = d_fan.encode();
+        let p0 = r.claim_by_descriptor_checked(&enc_fan, 0, Some(b"req_fan")).unwrap().unwrap();
+        let p1 = r.claim_by_descriptor_checked(&enc_fan, 1, Some(b"req_fan")).unwrap().unwrap();
+        assert_eq!((d_fan.reader, p0.payload_bytes(), p1.payload_bytes()), (WILDCARD_READER, &b"xyz"[..], &b"xyz"[..]));
+        drop((p0, p1));
+
+        let mut bad_pool = enc_fan;
+        bad_pool[8] ^= 0xFF;
+        assert!(matches!(r.claim_by_descriptor_checked(&bad_pool, 0, Some(b"req_fan")), Err(ConnectorError::InvalidDescriptor(_))));
+        assert!(matches!(r.claim_by_descriptor_checked(&enc_fan[..16], 0, None), Err(ConnectorError::InvalidDescriptor(_))));
     }
 
     #[test]

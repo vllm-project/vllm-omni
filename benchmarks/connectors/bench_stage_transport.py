@@ -179,7 +179,9 @@ def _worker_main(reader_id: int, cpu_id: int | None, cmd_q: mp.Queue, ack_q: mp.
             else:
                 while True:
                     gen = conn.get_wakeup_generation()
+                    t_get0 = time.perf_counter()
                     got = conn.get("0", "1", key, meta) if is_py else conn.get_lease("0", "1", key, meta)
+                    get_us = (time.perf_counter() - t_get0) * 1e6
                     if got is not None:
                         obj, lease = (got[0], None) if is_py else (got[0], got[2])
                         del got
@@ -194,7 +196,7 @@ def _worker_main(reader_id: int, cpu_id: int | None, cmd_q: mp.Queue, ack_q: mp.
                         del obj
                         if lease is not None:
                             lease.release()
-                        ack_q.put(("ack", reader_id, chk))
+                        ack_q.put(("ack", reader_id, chk, get_us))
                         break
                     if gen is not None:
                         conn.wait_for_change(gen, timeout=0.005 if is_py else 0.05)
@@ -376,7 +378,8 @@ def _run_case(
             for i in range(fanout):
                 cmd_qs[i].put(("recv", key, None if mode == "omni_payload" else meta, verify_exact))
         for _ in range(fanout):
-            tag, _, chk = ack_q.get(timeout=60)
+            ack = ack_q.get(timeout=60)
+            tag, _, chk = ack[0], ack[1], ack[2]
             assert tag == "ack"
             if verify_exact:
                 assert len(chk) == len(expected_leaves)
@@ -449,13 +452,280 @@ def _run_case(
     }
 
 
+def _open_rust_pair(shm: str, num_slots: int, pay_bytes: int, cmd_q: mp.Queue, ack_q: mp.Queue) -> Any:
+    from vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector import RustShmConnector
+
+    sender = RustShmConnector(
+        {
+            "role": "writer",
+            "shm_name": shm,
+            "num_slots": num_slots,
+            "slot_payload_bytes": pay_bytes + 64 * 1024,
+            "slot_meta_bytes": 16 * 1024,
+            "prefault": True,
+        }
+    )
+    cmd_q.put(("open", "raw", "rust_shm_zc", {"role": "reader", "shm_name": shm, "reader_id": 0}, False))
+    assert ack_q.get(timeout=30)[0] == "opened"
+    return sender
+
+
+def _run_descriptor_vs_keyscan(
+    slot_counts: list[int], nbytes: int, warmup: int, iters: int, cmd_q: mp.Queue, ack_q: mp.Queue
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    payload = _make_payload(nbytes)
+    actual_bytes = sum(t.numel() * t.element_size() for t in payload.values())
+    bg_payload = torch.zeros(64, dtype=torch.float32)
+    for num_slots in slot_counts:
+        bg_count = max(0, num_slots - 2)
+        for path in ("key_scan", "descriptor"):
+            sender = _open_rust_pair(f"/omni_bdesc_{uuid.uuid4().hex[:12]}", num_slots, actual_bytes, cmd_q, ack_q)
+            try:
+                for b in range(bg_count):
+                    assert sender.put("0", "1", f"bg_slot_{b:04d}", bg_payload)[0]
+                for w in range(warmup):
+                    ok, _, meta = sender.put("0", "1", f"w_{w}", payload)
+                    assert ok
+                    cmd_q.put(("recv", f"w_{w}", meta if path == "descriptor" else None, False))
+                    assert ack_q.get(timeout=30)[0] == "ack"
+                lats_us, get_lats_us = [], []
+                for step in range(iters):
+                    k = f"k_{step}"
+                    ok, _, meta = sender.put("0", "1", k, payload)
+                    assert ok
+                    t0 = time.perf_counter()
+                    cmd_q.put(("recv", k, meta if path == "descriptor" else None, False))
+                    ack = ack_q.get(timeout=30)
+                    assert ack[0] == "ack"
+                    lats_us.append((time.perf_counter() - t0) * 1e6)
+                    get_lats_us.append(float(ack[3]))
+                claim_us: list[float] = []
+                from vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector import RustShmConnector
+
+                probe = RustShmConnector({"role": "reader", "shm_name": sender.shm_name, "reader_id": 0})
+                try:
+                    for step in range(warmup):
+                        k = f"cw_{step}"
+                        kb = k.encode("utf-8")
+                        ok, _, meta = sender.put("0", "1", k, bg_payload)
+                        assert ok and meta is not None
+                        lease = (
+                            probe._pool.claim_by_descriptor(bytes(meta["descriptor"]), 0, kb)
+                            if path == "descriptor"
+                            else (res := probe._pool.claim_by_key(kb, 0)) and res[0]
+                        )
+                        assert lease is not None
+                        lease.release()
+                    for step in range(iters):
+                        k = f"c_{step}"
+                        kb = k.encode("utf-8")
+                        ok, _, meta = sender.put("0", "1", k, bg_payload)
+                        assert ok and meta is not None
+                        desc_b = bytes(meta["descriptor"])
+                        t0 = time.perf_counter()
+                        if path == "descriptor":
+                            lease = probe._pool.claim_by_descriptor(desc_b, 0, kb)
+                        else:
+                            res = probe._pool.claim_by_key(kb, 0)
+                            lease = res[0] if res is not None else None
+                        claim_us.append((time.perf_counter() - t0) * 1e6)
+                        assert lease is not None
+                        lease.release()
+                finally:
+                    probe.close()
+                cmd_q.put(("close",))
+                rh = ack_q.get(timeout=20)[5]
+                if path == "descriptor":
+                    assert rh.get("descriptor_hits", 0) >= iters and rh.get("key_scan_hits", 0) == 0
+                else:
+                    assert rh.get("key_scan_hits", 0) >= iters and rh.get("descriptor_hits", 0) == 0
+                lats_us.sort()
+                get_lats_us.sort()
+                claim_us.sort()
+                rows.append(
+                    {
+                        "mode": "descriptor_vs_keyscan",
+                        "num_slots": num_slots,
+                        "occupied_bg_slots": bg_count,
+                        "path": path,
+                        "bytes": actual_bytes,
+                        "iters": iters,
+                        "claim_p50_us": round(statistics.median(claim_us), 3),
+                        "claim_p99_us": round(claim_us[min(len(claim_us) - 1, int(0.99 * len(claim_us)))], 3),
+                        "get_p50_us": round(statistics.median(get_lats_us), 2),
+                        "get_p99_us": round(get_lats_us[min(len(get_lats_us) - 1, int(0.99 * len(get_lats_us)))], 2),
+                        "e2e_p50_us": round(statistics.median(lats_us), 2),
+                        "e2e_p95_us": round(lats_us[min(len(lats_us) - 1, int(0.95 * len(lats_us)))], 2),
+                        "e2e_p99_us": round(lats_us[min(len(lats_us) - 1, int(0.99 * len(lats_us)))], 2),
+                        "descriptor_hits": rh.get("descriptor_hits", 0),
+                        "key_scan_hits": rh.get("key_scan_hits", 0),
+                    }
+                )
+            finally:
+                sender.close()
+                gc.collect()
+    return rows
+
+
+def _run_abort_reclaim(
+    num_slots: int, nbytes: int, total_reqs: int, abort_pct: int, cmd_q: mp.Queue, ack_q: mp.Queue
+) -> list[dict[str, Any]]:
+    import threading
+
+    import _vllm_omni_native
+
+    payload = _make_payload(nbytes)
+    actual_bytes = sum(t.numel() * t.element_size() for t in payload.values())
+    cleanup_delay_ms = 15.0
+    rows: list[dict[str, Any]] = []
+    for mode_name, use_reclaim in (("rpc_delayed_cleanup", False), ("rust_lease_reclaim", True)):
+        shm = f"/omni_babort_{uuid.uuid4().hex[:12]}"
+        sender = _open_rust_pair(shm, num_slots, actual_bytes, cmd_q, ack_q)
+        tracker = _vllm_omni_native.RustLeaseTracker(4096) if use_reclaim else None
+        aborted = healthy = succeeded = failed = reclaimed = retries = 0
+        wait_ms_total = 0.0
+        healthy_lats_ms, reclaim_us = [], []
+        clean_lock, timers = threading.Lock(), []
+        pool_open = [True]
+
+        def _put_with_retry(key: str) -> tuple[bool, int, dict[str, Any] | None] | None:
+            nonlocal retries, wait_ms_total
+            t_w0 = time.perf_counter()
+            deadline = t_w0 + 0.05
+            retried = False
+            while True:
+                try:
+                    with clean_lock:
+                        res = sender.put("0", "1", key, payload)
+                    if retried:
+                        wait_ms_total += (time.perf_counter() - t_w0) * 1000.0
+                    return res
+                except MemoryError:
+                    retried = True
+                    retries += 1
+                    if time.perf_counter() >= deadline:
+                        wait_ms_total += (time.perf_counter() - t_w0) * 1000.0
+                        return None
+                    time.sleep(0.0002)
+
+        def _schedule_delayed_cleanup(key: str, t_abort: float) -> None:
+            def _do() -> None:
+                nonlocal reclaimed
+                with clean_lock:
+                    if not pool_open[0]:
+                        return
+                    if sender.cleanup(key):
+                        reclaimed += 1
+                        reclaim_us.append((time.perf_counter() - t_abort) * 1e6)
+
+            tmr = threading.Timer(cleanup_delay_ms / 1000.0, _do)
+            timers.append(tmr)
+            tmr.start()
+
+        try:
+            for i in range(total_reqs):
+                req_id = f"req_{i}"
+                is_abort = ((i + 1) * abort_pct) // 100 > (i * abort_pct) // 100
+                if is_abort:
+                    aborted += 1
+                    res = _put_with_retry(req_id)
+                    if res is None:
+                        continue
+                    ok, _, meta = res
+                    assert ok and meta is not None
+                    t0 = time.perf_counter()
+                    if tracker is not None:
+                        tracker.register_descriptor(req_id, shm, meta["descriptor"], meta["reader_mask"])
+                        reclaimed += int(tracker.abort_request(req_id)["cancelled_slots"])
+                        reclaim_us.append((time.perf_counter() - t0) * 1e6)
+                    else:
+                        _schedule_delayed_cleanup(req_id, t0)
+                else:
+                    healthy += 1
+                    t0 = time.perf_counter()
+                    res = _put_with_retry(req_id)
+                    if res is None:
+                        failed += 1
+                        continue
+                    ok, _, meta = res
+                    assert ok and meta is not None
+                    if tracker is not None:
+                        tracker.register_descriptor(req_id, shm, meta["descriptor"], meta["reader_mask"])
+                    cmd_q.put(("recv", req_id, meta, False))
+                    assert ack_q.get(timeout=30)[0] == "ack"
+                    if tracker is not None:
+                        tracker.complete_request(req_id)
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    healthy_lats_ms.append(dt_ms)
+                    succeeded += 1
+            for tmr in timers:
+                tmr.join(timeout=1.0)
+            cmd_q.put(("close",))
+            ack_q.get(timeout=20)
+        finally:
+            with clean_lock:
+                pool_open[0] = False
+            for tmr in timers:
+                tmr.cancel()
+            if tracker is not None:
+                tracker.close()
+            sender.close()
+            gc.collect()
+        healthy_lats_ms.sort()
+        reclaim_us.sort()
+        p99_h = (
+            healthy_lats_ms[min(len(healthy_lats_ms) - 1, int(0.99 * len(healthy_lats_ms)))]
+            if healthy_lats_ms
+            else None
+        )
+        p99_r = reclaim_us[min(len(reclaim_us) - 1, int(0.99 * len(reclaim_us)))] if reclaim_us else None
+        rows.append(
+            {
+                "mode": "abort_reclaim",
+                "variant": mode_name,
+                "cleanup_delay_ms": 0.0 if use_reclaim else cleanup_delay_ms,
+                "num_slots": num_slots,
+                "bytes": actual_bytes,
+                "total_requests": total_reqs,
+                "aborted_requests": aborted,
+                "healthy_requests": healthy,
+                "healthy_succeeded": succeeded,
+                "healthy_failed_pool_full": failed,
+                "pool_full_retries": retries,
+                "pool_full_wait_ms": round(wait_ms_total, 2),
+                "reclaimed_slots": reclaimed,
+                "healthy_p50_ms": round(statistics.median(healthy_lats_ms), 4) if healthy_lats_ms else None,
+                "healthy_p99_ms": round(p99_h, 4) if p99_h is not None else None,
+                "reclaim_p50_us": round(statistics.median(reclaim_us), 2) if reclaim_us else None,
+                "reclaim_p99_us": round(p99_r, 2) if p99_r is not None else None,
+            }
+        )
+    return rows
+
+
 def main() -> None:
     logging.getLogger("vllm_omni").setLevel(logging.WARNING)
     p = argparse.ArgumentParser(description="Benchmark Omni stage-to-stage SHM connectors.")
-    p.add_argument("--mode", choices=["raw", "omni_payload", "kv_transfer", "gpu_tensor", "gpu_kv"], default="raw")
+    p.add_argument(
+        "--mode",
+        choices=[
+            "raw",
+            "omni_payload",
+            "kv_transfer",
+            "gpu_tensor",
+            "gpu_kv",
+            "descriptor_vs_keyscan",
+            "abort_reclaim",
+        ],
+        default="raw",
+    )
     p.add_argument("--backends", default="py_shm,py_shm_atomic,rust_shm_zc,rust_shm_copy")
     p.add_argument("--sizes", default="16K,256K,4M,16M,128M,512M")
     p.add_argument("--fanouts", default="1,4")
+    p.add_argument("--slot-counts", default="16,64,256")
+    p.add_argument("--abort-pct", type=int, default=40)
+    p.add_argument("--abort-requests", type=int, default=100)
     p.add_argument("--kv-layers", type=int, default=32)
     p.add_argument("--full-read", action="store_true")
     p.add_argument("--cpus", default="")
@@ -469,7 +739,11 @@ def main() -> None:
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
     sizes = [_sz(s) for s in args.sizes.split(",") if s.strip()]
     f_list = [int(f) for f in args.fanouts.split(",") if f.strip()]
-    fanouts = [1] if args.mode in ("kv_transfer", "gpu_kv", "gpu_tensor") else f_list
+    fanouts = (
+        [1]
+        if args.mode in ("kv_transfer", "gpu_kv", "gpu_tensor", "descriptor_vs_keyscan", "abort_reclaim")
+        else f_list
+    )
     cpus = [int(c) for c in args.cpus.split(",") if c.strip()] or None
 
     _pin_cpu(cpus[0] if cpus else None)
@@ -489,21 +763,42 @@ def main() -> None:
 
     rows: list[dict[str, Any]] = []
     try:
-        for nb in sizes:
-            base_it = 200 if nb <= 256 * 1024 else (40 if nb <= 16 * 1024 * 1024 else 8)
-            warmup = 10 if nb <= 16 * 1024 * 1024 else 2
-            for n in fanouts:
-                it = 4 if (nb >= 512 * 1024 * 1024 and n > 1) else base_it
-                for bk in backends:
-                    r = _run_case(args.mode, bk, nb, n, warmup, it, args.full_read, args.kv_layers, cmd_qs, ack_q)
-                    rows.append(r)
-                    print(
-                        f"{r['mode']:12s} {r['backend']:14s} size={nb // 1024:7d}KiB N={n} p50={r['p50_ms']:8.4f}ms "
-                        f"p99={r['p99_ms']:8.4f}ms bw={r['useful_gib_s']:7.3f}GiB/s "
-                        f"cpu={r['sender_cpu_ms'] + r['readers_cpu_ms']:7.1f}ms "
-                        f"minflt={r['sender_minflt'] + r['readers_minflt']:7d}",
-                        flush=True,
-                    )
+        if args.mode == "descriptor_vs_keyscan":
+            slot_counts = [int(s) for s in args.slot_counts.split(",") if s.strip()]
+            rows = _run_descriptor_vs_keyscan(slot_counts, sizes[0], 20, 300, cmd_qs[0], ack_q)
+            for r in rows:
+                print(
+                    f"slots={r['num_slots']:4d} bg={r['occupied_bg_slots']:4d} path={r['path']:10s} "
+                    f"claim_p50={r['claim_p50_us']:6.3f}us claim_p99={r['claim_p99_us']:6.3f}us "
+                    f"e2e_p50={r['e2e_p50_us']:8.2f}us desc_hits={r['descriptor_hits']} scan_hits={r['key_scan_hits']}",
+                    flush=True,
+                )
+        elif args.mode == "abort_reclaim":
+            rows = _run_abort_reclaim(4, sizes[0], args.abort_requests, args.abort_pct, cmd_qs[0], ack_q)
+            for r in rows:
+                print(
+                    f"variant={r['variant']:20s} healthy={r['healthy_succeeded']}/{r['healthy_requests']} "
+                    f"failed={r['healthy_failed_pool_full']} retries={r['pool_full_retries']} "
+                    f"reclaimed={r['reclaimed_slots']} p50={r['healthy_p50_ms']}ms p99={r['healthy_p99_ms']}ms "
+                    f"reclaim_p50={r['reclaim_p50_us']}us",
+                    flush=True,
+                )
+        else:
+            for nb in sizes:
+                base_it = 200 if nb <= 256 * 1024 else (40 if nb <= 16 * 1024 * 1024 else 8)
+                warmup = 10 if nb <= 16 * 1024 * 1024 else 2
+                for n in fanouts:
+                    it = 4 if (nb >= 512 * 1024 * 1024 and n > 1) else base_it
+                    for bk in backends:
+                        r = _run_case(args.mode, bk, nb, n, warmup, it, args.full_read, args.kv_layers, cmd_qs, ack_q)
+                        rows.append(r)
+                        print(
+                            f"{r['mode']:12s} {r['backend']:14s} size={nb // 1024:7d}KiB N={n} "
+                            f"p50={r['p50_ms']:8.4f}ms p99={r['p99_ms']:8.4f}ms bw={r['useful_gib_s']:7.3f}GiB/s "
+                            f"cpu={r['sender_cpu_ms'] + r['readers_cpu_ms']:7.1f}ms "
+                            f"minflt={r['sender_minflt'] + r['readers_minflt']:7d}",
+                            flush=True,
+                        )
     finally:
         for q in cmd_qs:
             q.put(None)

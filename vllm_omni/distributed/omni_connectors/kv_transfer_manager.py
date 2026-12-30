@@ -355,6 +355,16 @@ class KVCacheTransferData:
         return KVCacheTransferData.from_bytes_device(tensor)
 
 
+def _is_sender_entry(info: Any) -> bool:
+    return isinstance(info, dict) and (
+        "host" in info
+        or "connector_metadata" in info
+        or isinstance(info.get("descriptor"), (bytes, bytearray, memoryview))
+    )
+
+
+
+
 @contextmanager
 def _device_guard(device: torch.device | None):
     """Switch active accelerator device for the duration of a deserialize+release block."""
@@ -812,7 +822,7 @@ class OmniKVTransferManager:
         if not sender_info:
             return None
 
-        if "host" in sender_info:
+        if _is_sender_entry(sender_info):
             return sender_info
 
         if not isinstance(sender_info, dict):
@@ -833,10 +843,10 @@ class OmniKVTransferManager:
 
         for key in dict.fromkeys(preferred_keys):
             info = sender_info.get(key)
-            if isinstance(info, dict) and "host" in info:
+            if _is_sender_entry(info):
                 return info
 
-        candidates = [info for info in sender_info.values() if isinstance(info, dict) and "host" in info]
+        candidates = [info for info in sender_info.values() if _is_sender_entry(info)]
         if len(candidates) == 1:
             return candidates[0]
 
@@ -1612,8 +1622,11 @@ class OmniKVTransferManager:
         deferred_memory: list[Any] = []
 
         # Per-call sender_info takes precedence over instance fields.
+        resolved_sender_info = (
+            self._resolve_sender_info(sender_info, sender_stage_id=from_stage) if sender_info is not None else None
+        )
         if sender_info is not None:
-            base_host, base_port = self._resolve_sender_base(sender_info)
+            base_host, base_port = self._resolve_sender_base(resolved_sender_info)
         else:
             base_host, base_port = self._sender_base_host, self._sender_base_zmq_port
 
@@ -1634,6 +1647,23 @@ class OmniKVTransferManager:
                 wake_gen = get_wakeup_gen() if callable(get_wakeup_gen) and callable(wait_for_change) else None
                 link_start = time.perf_counter()
                 for get_key, from_rank in list(pending_pairs):
+                    desc_metadata: dict[str, Any] | None = None
+                    meta_src = resolved_sender_info if resolved_sender_info is not None else sender_info
+                    if isinstance(meta_src, dict):
+                        conn_meta = meta_src.get("connector_metadata")
+                        if isinstance(conn_meta, dict):
+                            if isinstance(conn_meta.get("descriptor"), (bytes, bytearray, memoryview)):
+                                desc_metadata = conn_meta
+                            elif isinstance(conn_meta.get(get_key), dict) and isinstance(
+                                conn_meta[get_key].get("descriptor"), (bytes, bytearray, memoryview)
+                            ):
+                                desc_metadata = conn_meta[get_key]
+                        elif isinstance(meta_src.get("descriptor"), (bytes, bytearray, memoryview)):
+                            desc_metadata = {
+                                k: meta_src[k]
+                                for k in ("descriptor", "pool_name", "reader_mask", "shm_name", "size")
+                                if k in meta_src
+                            }
                     rank_metadata: dict[str, Any] | None = None
                     build_meta = from_rank is not None or sender_info is not None
                     if build_meta and base_host and base_port is not None:
@@ -1641,7 +1671,7 @@ class OmniKVTransferManager:
                             "source_host": base_host,
                             "source_port": base_port + (from_rank or 0) * KV_RANK_PORT_STRIDE,
                         }
-                    elif sender_info is not None:
+                    elif sender_info is not None and desc_metadata is None:
                         logger.error(
                             "KV receive for %s: unresolved per-call sender_info (host=%s, port=%s); aborting",
                             request_id,
@@ -1649,6 +1679,8 @@ class OmniKVTransferManager:
                             base_port,
                         )
                         return None, 0
+                    if desc_metadata is not None:
+                        rank_metadata = {**(rank_metadata or {}), **desc_metadata}
 
                     result = self.connector.get(
                         from_stage=from_stage,

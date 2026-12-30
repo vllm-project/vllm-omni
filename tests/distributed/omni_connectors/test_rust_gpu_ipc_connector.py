@@ -421,6 +421,130 @@ def test_gpu_ipc_fault_peer_death_full_pool_and_oversize_fallback() -> None:
             crash and os.path.exists(f"/dev/shm{u}") and os.unlink(f"/dev/shm{u}")
 
 
+class _NoKeyScanProxy:
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def claim_by_key(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("key scan must not run")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _desc_abort_worker(role: str, shm: str, dev_idx: int, w2r: mp.Queue, r2w: mp.Queue, out: mp.Queue) -> None:
+    import _vllm_omni_native
+
+    plat.set_device(dev_idx)
+    dev = torch.device("cuda", dev_idx)
+    if role == "writer":
+        w = RustShmConnector(_cfg("writer", shm, dev_idx, num_slots=2, gpu_slot_bytes=16 << 20, gpu_ipc_strict=True))
+        tracker = _vllm_omni_native.RustLeaseTracker(16)
+        w2r.put("ready")
+        assert _sq(r2w)
+        try:
+            with _ban_cpu():
+                t_desc = torch.full((1 << 18,), 3.5, dtype=torch.float32, device=dev)
+                ok0, _, m0 = w.put("0", "1", "k_desc", {"x": t_desc})
+                assert ok0 and m0 is not None
+                w2r.put(("desc", m0["descriptor"]))
+                assert _sq(r2w, "desc_done")
+
+                t_act = torch.full((2 << 20,), 13.0, dtype=torch.float32, device=dev)
+                t_pend = torch.full((2 << 20,), 27.0, dtype=torch.float32, device=dev)
+                t_ok = torch.full((2 << 20,), 88.0, dtype=torch.float32, device=dev)
+                plat.synchronize()
+
+                ok_a, _, m_a = w.put("0", "1", "k_act", {"v": t_act})
+                ok_p, _, m_p = w.put("0", "1", "k_pend", {"v": t_pend})
+                assert ok_a and ok_p and m_a is not None and m_p is not None
+                assert tracker.register_descriptor("req_act", shm, m_a["descriptor"], 1)["tracked"] is True
+                assert tracker.register_descriptor("req_pend", shm, m_p["descriptor"], 1)["tracked"] is True
+
+                w2r.put(("claim_act", m_a["descriptor"]))
+                assert _sq(r2w, "act_claimed")
+                with pytest.raises(MemoryError):
+                    w.put("0", "1", "k_full", {"v": t_ok})
+
+                rep_a = tracker.abort_request("req_act")
+                rep_p = tracker.abort_request("req_pend")
+                assert rep_a["cancelled_slots"] == 0 and rep_a["already_claimed_or_stale"] == 1
+                assert rep_p["cancelled_slots"] == 1
+                assert w.stats()["claimed_slots"] == 1 and w.stats()["free_slots"] == 1
+
+                ok_h, _, m_h = w.put("0", "1", "k_healthy", {"v": t_ok})
+                assert ok_h and m_h is not None
+                w2r.put(("healthy", m_h["descriptor"]))
+                assert _sq(r2w, "done")
+            out.put(("w", w.health()))
+        finally:
+            tracker.close()
+            w.close()
+        return
+
+    assert _sq(w2r)
+    r = RustShmConnector(_cfg("reader", shm, dev_idx, reader_id=0))
+    mats = _delay(dev)
+    r2w.put("ready")
+    try:
+        r._pool = _NoKeyScanProxy(r._pool)
+        tag, d0 = w2r.get(timeout=20)
+        assert tag == "desc"
+        with _ban_cpu():
+            res0 = r.get("0", "1", "k_desc", {"descriptor": d0})
+            assert res0 is not None and res0[0]["x"].device == dev
+            s0 = _fsum(res0[0]["x"])
+        r2w.put("desc_done")
+
+        tag, d_act = w2r.get(timeout=20)
+        assert tag == "claim_act"
+        with _ban_cpu():
+            with plat.stream(r._ipc_reader.consumer_stream):
+                _delay(dev, mats, 14)
+            lease_res = r.get_lease("0", "1", "k_act", {"descriptor": d_act})
+            assert lease_res is not None
+            act_obj, _, act_lease = lease_res
+            del lease_res
+        r2w.put("act_claimed")
+
+        tag, d_h = w2r.get(timeout=20)
+        assert tag == "healthy"
+        with _ban_cpu():
+            v_act = act_obj["v"]
+            act_ok = bool((v_act == 13.0).all().item())
+            act_min, act_max = float(v_act.min().item()), float(v_act.max().item())
+            del act_obj, v_act
+            act_lease.release()
+            res_h = r.get("0", "1", "k_healthy", {"descriptor": d_h})
+            assert res_h is not None
+            v_h = res_h[0]["v"]
+            h_ok = bool((v_h == 88.0).all().item())
+        out.put(("r", s0, act_ok, act_min, act_max, h_ok, r.get_stats()))
+        r2w.put("done")
+    finally:
+        r.close()
+
+
+def test_gpu_ipc_descriptor_fast_path_and_abort_reclaim() -> None:
+    ctx, shm = mp.get_context("spawn"), _shm("desc_abort")
+    w2r, r2w, out = ctx.Queue(), ctx.Queue(), ctx.Queue()
+    pw = ctx.Process(target=_desc_abort_worker, args=("writer", shm, 0, w2r, r2w, out))
+    pr = ctx.Process(target=_desc_abort_worker, args=("reader", shm, 1, w2r, r2w, out))
+    pw.start()
+    pr.start()
+    try:
+        res = {item[0]: item[1:] for item in [out.get(timeout=45) for _ in range(2)]}
+    finally:
+        for p in (pw, pr):
+            p.join(timeout=30)
+            assert p.exitcode == 0
+    (wh,) = res["w"]
+    s0, act_ok, act_min, act_max, h_ok, rs = res["r"]
+    assert s0 == pytest.approx(3.5 * (1 << 18))
+    assert act_ok and act_min == 13.0 and act_max == 13.0 and h_ok
+    assert wh["gpu_ipc_puts"] == 4 and wh["l2_fallback_puts"] == 0
+    assert rs["gpu_ipc_gets"] == 3 and rs["descriptor_hits"] == 3 and rs["key_scan_hits"] == 0
+
 def _teardown_worker(
     role: str, scenario: str, shm: str, dev_idx: int, timeout_s: float, w2r: mp.Queue, r2w: mp.Queue, out: mp.Queue
 ) -> None:

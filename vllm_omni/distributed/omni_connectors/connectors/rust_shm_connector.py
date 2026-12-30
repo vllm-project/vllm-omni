@@ -464,7 +464,17 @@ class RustShmConnector(OmniConnectorBase):
             self.gpu_device_index = ci.current_device_index()
         self._serde = OmniSerde()
         self._metrics: dict[str, int] = {
-            k: 0 for k in ("puts", "gets", "bytes_transferred", "gpu_ipc_puts", "gpu_ipc_gets", "l2_fallback_puts")
+            k: 0
+            for k in (
+                "puts",
+                "gets",
+                "bytes_transferred",
+                "gpu_ipc_puts",
+                "gpu_ipc_gets",
+                "l2_fallback_puts",
+                "descriptor_hits",
+                "key_scan_hits",
+            )
         }
         if self.role == "writer":
             pre_slab = self._create_ipc_writer_slab() if self.gpu_ipc else None
@@ -842,7 +852,17 @@ class RustShmConnector(OmniConnectorBase):
             self._metrics["puts"] += 1
             self._metrics["gpu_ipc_puts"] += 1
             self._metrics["bytes_transferred"] += pay_sz
-            return True, pay_sz, {"descriptor": desc, "size": pay_sz, "shm_name": self.shm_name}
+            return (
+                True,
+                pay_sz,
+                {
+                    "descriptor": desc,
+                    "pool_name": self.shm_name,
+                    "reader_mask": mask,
+                    "size": pay_sz,
+                    "shm_name": self.shm_name,
+                },
+            )
         if self.gpu_ipc_strict:
             raise RuntimeError("RustShmConnector gpu_ipc_strict=True refused L2 SHM fallback")
         self._metrics["l2_fallback_puts"] += 1
@@ -869,10 +889,21 @@ class RustShmConnector(OmniConnectorBase):
                 return ipc_res
             data = _stage_cpu_for_l2(data)
         codec, meta, buffers, payload_size = self._encode_payload(data)
-        desc = self._pool.put_buffers(put_key.encode("utf-8"), meta, buffers, codec, 0, (1 << expected_readers) - 1)
+        mask = (1 << expected_readers) - 1
+        desc = self._pool.put_buffers(put_key.encode("utf-8"), meta, buffers, codec, 0, mask)
         self._metrics["puts"] += 1
         self._metrics["bytes_transferred"] += payload_size
-        return True, payload_size, {"descriptor": desc, "size": payload_size, "shm_name": self.shm_name}
+        return (
+            True,
+            payload_size,
+            {
+                "descriptor": desc,
+                "pool_name": self.shm_name,
+                "reader_mask": mask,
+                "size": payload_size,
+                "shm_name": self.shm_name,
+            },
+        )
 
     def get_lease(
         self,
@@ -891,11 +922,21 @@ class RustShmConnector(OmniConnectorBase):
         if self._is_pool_closed():
             return None
         rid = self.reader_id if reader_id is None else reader_id
-        desc = metadata.get("descriptor") if isinstance(metadata, dict) else None
-        if isinstance(desc, (bytes, bytearray, memoryview)):
-            lease = self._pool.claim_by_descriptor(bytes(desc), rid)
+        if not 0 <= rid < 8:
+            raise ValueError(f"reader_id must be in 0..7, got {rid}")
+        key_bytes = get_key.encode("utf-8")
+        has_desc = isinstance(metadata, dict) and metadata.get("descriptor") is not None
+        if has_desc:
+            desc = metadata["descriptor"]
+            if not isinstance(desc, (bytes, bytearray, memoryview)):
+                return None
+            try:
+                lease = self._pool.claim_by_descriptor(bytes(desc), rid, key_bytes)
+            except ValueError as exc:
+                logger.warning("RustShmConnector rejected descriptor for %s: %s", get_key, exc)
+                return None
         else:
-            claimed = self._pool.claim_by_key(get_key.encode("utf-8"), rid)
+            claimed = self._pool.claim_by_key(key_bytes, rid)
             lease = claimed[0] if claimed is not None else None
         if lease is None:
             return None
@@ -906,6 +947,10 @@ class RustShmConnector(OmniConnectorBase):
             lease.release()
             raise
         self._metrics["gets"] += 1
+        if has_desc:
+            self._metrics["descriptor_hits"] += 1
+        else:
+            self._metrics["key_scan_hits"] += 1
         return obj, size, lease
 
     def get(
@@ -977,6 +1022,9 @@ class RustShmConnector(OmniConnectorBase):
                 return not self._is_pool_closed()
         return False
 
+    def cancel_slot(self, slot_idx: int, generation: int, reader_mask: int = 0xFF) -> bool:
+        return bool(self._pool.cancel_slot(slot_idx, generation, reader_mask)) if self._pool is not None else False
+
     def cleanup(self, request_id: str) -> bool:
         return bool(self._pool.cancel_key(request_id.encode("utf-8"))) if self._pool is not None else False
 
@@ -985,6 +1033,9 @@ class RustShmConnector(OmniConnectorBase):
 
     def stats(self) -> dict[str, int]:
         return dict(self._pool.stats()) if self._pool is not None else {}
+
+    def get_stats(self) -> dict[str, int]:
+        return {**self._metrics, **self.stats()}
 
     def health(self) -> dict[str, Any]:
         status = "closed" if self._closed else ("epoch_lost" if self._epoch_lost else "healthy")

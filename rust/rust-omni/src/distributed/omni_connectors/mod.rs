@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+pub mod lease;
 pub mod shm;
 
 use std::fmt;
@@ -9,6 +10,7 @@ pub const DESCRIPTOR_BYTES: usize = 64;
 pub const DESCRIPTOR_MAGIC: [u8; 4] = *b"OMTR";
 pub const DESCRIPTOR_VERSION: u8 = 1;
 pub const MAX_READERS: usize = 8;
+pub const WILDCARD_READER: u16 = 0xFFFF;
 pub const MAX_GENERATION: u64 = (1u64 << 48) - 1;
 
 #[repr(u8)]

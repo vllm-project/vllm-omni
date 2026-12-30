@@ -109,3 +109,14 @@ Linux local SHM backend (`SharedMemoryConnector` remains the default).
   CPU staging or host sync, falls back cleanly to L2 SHM when peers are
   CPU-only/same-PID/non-P2P or payloads exceed `gpu_slot_bytes`, and fails
   closed when an IPC epoch is poisoned or a peer dies.
+- **Descriptor-only forwarding & abort-driven lease reclaim:** `put()` returns
+  compact descriptor metadata (`descriptor`, `pool_name`, `reader_mask`) using
+  wildcard reader `0xFFFF` for 1-to-N fan-out. `get_lease()` claims directly
+  via O(1) `claim_by_descriptor_checked(..., expected_key=...)` without falling
+  back to O(slots) key scans, failing closed on mismatched keys, stale
+  generations, or tampered pool IDs while preserving slot claims on mismatch.
+  `OrchestratorBase` lazily attaches a pure-CPU `RustLeaseTracker` when Rust
+  descriptors flow across stages, immediately cancelling pending (never
+  claimed) L2 SHM and L1 GPU IPC slots via O(1) `cancel_slot()` before awaiting
+  downstream abort RPCs, auto-cancelling late-arrival descriptors for aborted
+  requests via bounded tombstones, and cleaning up completed requests.

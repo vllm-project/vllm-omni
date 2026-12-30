@@ -1490,6 +1490,16 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             port = sender_info.get("zmq_port")
             if host and port:
                 metadata = {"source_host": str(host), "source_port": int(port)}
+            conn_meta = sender_info.get("connector_metadata")
+            if isinstance(conn_meta, dict):
+                metadata = {**(metadata or {}), **conn_meta}
+            elif isinstance(sender_info.get("descriptor"), (bytes, bytearray, memoryview)):
+                desc_meta = {
+                    k: sender_info[k]
+                    for k in ("descriptor", "pool_name", "reader_mask", "shm_name", "size")
+                    if k in sender_info
+                }
+                metadata = {**(metadata or {}), **desc_meta}
         if isinstance(handle, dict):
             return (
                 str(handle.get("from_stage", from_stage)),
