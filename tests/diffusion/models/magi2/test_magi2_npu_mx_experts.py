@@ -19,9 +19,21 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
 @pytest.fixture
 def mx_modules(monkeypatch):
-    with patch.dict(sys.modules, {"torch_npu": SimpleNamespace()}):
+    # Preserve input markers for the loader checks. Device tests check the actual MX bytes.
+    def quantize(x, *, dst_type, axis, block_size, round_mode, scale_alg, dst_type_max=None):
+        assert x.is_contiguous() and x.dtype == torch.bfloat16
+        assert (axis, block_size, round_mode) == (-1, 32, "rint")
+        fp4 = dst_type is npu.float4_e2m1fn_x2
+        assert (scale_alg, dst_type_max) == ((2, 7.25) if fp4 else (1, None))
+        markers = x[..., ::2] if fp4 else x
+        scales = x[..., ::block_size].abs().byte() + 1
+        return markers.to(torch.int8).view(torch.uint8), scales.unflatten(-1, (-1, 2))
+
+    npu = SimpleNamespace(float4_e2m1fn_x2=object(), float8_e4m3fn=torch.float8_e4m3fn, npu_dynamic_mx_quant=quantize)
+    with patch.dict(sys.modules, {"torch_npu": npu}):
         from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe, mh_moe_quant
 
+        monkeypatch.setattr(mh_moe_quant, "current_omni_platform", SimpleNamespace(device_type="cpu"))
         monkeypatch.setattr(mh_moe, "_mhmoe_available", lambda mode: True)
         monkeypatch.setattr(
             mh_moe, "dist", SimpleNamespace(is_initialized=lambda: True, get_world_size=lambda: 2, get_rank=lambda: 1)
@@ -74,15 +86,12 @@ def test_rank_local_mx_load_and_rebind(mx_modules, monkeypatch, tmp_path, mode, 
     quant.finalize_mhmoe_weights(model)
     assert not any(t.is_meta for t in model.parameters())
     assert not any(t.is_inference() for t in layer.buffers(recurse=False))
-    # For 1.0 the normalized weight is 4 (packed E2M1, low nibble first) or 256 (E4M3).
     mixed = mode == "mxfp4_mxfp8"
     assert layer.gate.shape == (12, 64, 32 if mixed else 64)
     assert layer.gate_scale.shape == (12, 64, 2)
-    assert (layer.gate == (0x66 if mixed else 0x78)).all()
-    assert (layer.up == (0xEE if mixed else 0xF8)).all()
-    assert (layer.gate_scale == (125 if mixed else 119)).all()
-    assert (layer.down_scale == (127 if mixed else 121)).all()
-    assert (layer.fc1[:1] == 0x78).all() and (layer.fc1[1:] == 0xF8).all()
+    assert (layer.gate == 1).all() and (layer.up.view(torch.int8) == -2).all()
+    assert (layer.gate_scale == 2).all() and (layer.down_scale == 5).all()
+    assert (layer.fc1[:1] == 1).all() and (layer.fc1[1:].view(torch.int8) == -2).all()
     assert layer.fc1.shape == (4, 128, 64)
     prepare = Mock()
     sd = SimpleNamespace(prepare_mhmoe_weights=prepare, fused_mhmoe=lambda rows, *_args, **_kw: rows)
@@ -105,6 +114,15 @@ def test_rank_local_mx_load_and_rebind(mx_modules, monkeypatch, tmp_path, mode, 
         # Rebind the weights and scales as DLO would for a new layer.
         for name, tensor in layer.named_buffers(recurse=False):
             setattr(layer, name, tensor.clone())
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_mx_rejects_nonfinite_weights(mx_modules, bad):
+    _, quant = mx_modules
+    weight = torch.ones(1, 64, 64, dtype=torch.bfloat16)
+    weight[0, 1, 2] = bad
+    with pytest.raises(ValueError, match="must be finite"):
+        quant._pack(torch.nn.Module(), "gate", weight)
 
 
 def test_mx_requires_all_ranks_before_conversion(mx_modules, monkeypatch):

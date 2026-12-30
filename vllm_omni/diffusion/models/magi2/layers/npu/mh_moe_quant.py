@@ -4,59 +4,57 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
+
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from ...modeling import Magi2MoELayer, Magi2Transformer
 
 
-_FP32_MANTISSA_BITS = 23
-_FP32_MANTISSA_MASK = (1 << _FP32_MANTISSA_BITS) - 1
-_E8M0_EXPONENT_BIAS = 127
-_FP4_E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+_MXFP8_CEIL = 1
+_MXFP4_UOS = 2
 _MXFP4_UOS_QMAX = 7.25
-_FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
-
 _MX_GROUP_SIZE = 32
 _EXPERT_LOAD_BATCH_SIZE = 8
-_MX_TILE_TARGET_ELEMENTS = 1 << 20
-
-
-def _pack_fp4(x: torch.Tensor) -> torch.Tensor:
-    """E2M1, nearest even at midpoints, negative zero preserved, low nibble first."""
-    magnitude = x.abs()
-    code = torch.signbit(x).to(torch.uint8) << 3
-    for i, midpoint in enumerate(_FP4_E2M1_MIDPOINTS):
-        code.add_(magnitude >= midpoint if i % 2 else magnitude > midpoint)
-    return code[..., ::2] | (code[..., 1::2] << 4)
 
 
 def _quantize_mx(tile: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, *, fp4: bool) -> None:
-    """Encode groups of 32 K values as D512 clip725 MXFP4 or OCP MXFP8.
+    """Encode a batch of local experts on the current NPU into D512 host buffers."""
+    import torch_npu
 
-    Adding the mantissa mask rounds the binary exponent up. With the
-    E8M0 bias of 127, the reciprocal uses the biased exponent 254 - e.
-    """
-    qmax = _MXFP4_UOS_QMAX if fp4 else _FP8_E4M3_MAX
-    batch, rows, width = tile.shape
-    step = max(1, _MX_TILE_TARGET_ELEMENTS // (batch * width))
-    for start in range(0, rows, step):
-        span = slice(start, start + step)
-        groups = tile[:, span].float().unflatten(-1, (-1, _MX_GROUP_SIZE))
-        peak = groups.abs().amax(-1)
-        if not torch.isfinite(peak).all():
-            raise ValueError("MAGI-2 MX weights must be finite")
-        bits = (peak * (1.0 / qmax)).contiguous().view(torch.int32)
-        exponent = (bits + _FP32_MANTISSA_MASK) >> _FP32_MANTISSA_BITS
-        exponent.clamp_(1, 2 * _E8M0_EXPONENT_BIAS - 1)
-        scale[:, span].copy_(exponent)
-        inverse = ((2 * _E8M0_EXPONENT_BIAS - exponent) << _FP32_MANTISSA_BITS).view(torch.float32)
-        x = (groups * inverse.unsqueeze(-1)).flatten(-2)
-        weight[:, span].copy_(
-            _pack_fp4(x) if fp4 else x.clamp_(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
-        )
+    low, high = torch.aminmax(tile)
+    if not math.isfinite(low.item()) or not math.isfinite(high.item()):
+        raise ValueError("MAGI-2 MX weights must be finite")
+
+    dtype = torch_npu.float4_e2m1fn_x2 if fp4 else torch_npu.float8_e4m3fn
+    device = current_omni_platform.device_type
+    packed, scales = torch_npu.npu_dynamic_mx_quant(
+        tile.contiguous().to(device),
+        dst_type=dtype,
+        axis=-1,
+        block_size=_MX_GROUP_SIZE,
+        round_mode="rint",
+        scale_alg=_MXFP4_UOS if fp4 else _MXFP8_CEIL,
+        **({"dst_type_max": _MXFP4_UOS_QMAX} if fp4 else {}),
+    )
+    weight.copy_(packed.view(torch.uint8))
+    # The NPU pairs E8M0 codes, padding the last pair for an odd number of groups.
+    scale.copy_(scales.view(torch.uint8).flatten(-2)[..., : scale.size(-1)])
+
+    # D512's reference uses a minimum scale of 2^-126 (E8M0 code 1).
+    # Re-encode tiny nonzero groups at that scale before changing their codes.
+    if scale.amin().item() == 0:
+        mask = scale == 0
+        groups = tile.unflatten(-1, (-1, _MX_GROUP_SIZE))[mask]
+        if groups.any():
+            normalized = groups.float().div_(torch.finfo(torch.float32).tiny)
+            fixed = torch_npu.npu_dtype_cast(normalized.to(device), dtype)
+            weight.unflatten(-1, (scale.size(-1), -1))[mask] = fixed.view(torch.uint8).cpu()
+        scale[mask] = 1
 
 
 @torch.no_grad()

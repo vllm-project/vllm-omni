@@ -41,6 +41,32 @@ def test_base_npu_kernel_selection(monkeypatch):
     assert not model._use_npu_kernels(x)
 
 
+@pytest.mark.parametrize("fp4", [False, True])
+@torch.inference_mode()
+def test_mx_expert_weight_bytes(fp4):
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        pytest.skip("MX expert weights require Ascend A5")
+    from vllm_omni.diffusion.models.magi2.layers.npu.mh_moe_quant import _pack
+
+    # Non-contiguous Gate slice across two batches. Three groups exercise E8M0 pair padding.
+    gate = torch.zeros(9, 4, 96, dtype=torch.bfloat16)[:, :2]
+    gate[..., :8] = torch.tensor([0.0, -0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 7.25])
+    gate[..., 64] = torch.finfo(torch.float32).tiny
+    layer = torch.nn.Module()
+    _pack(layer, "gate", gate, fp4=fp4)
+
+    # D512 encodes ties to even, the first FP4 value in the low nibble, and minimum scale code 1.
+    expected = torch.zeros(48 if fp4 else 96, dtype=torch.uint8)
+    codes = [0x80, 0x20, 0x42, 0x74] if fp4 else [0x00, 0x80, 0x50, 0x5C, 0x62, 0x66, 0x6A, 0x76]
+    expected[: len(codes)] = torch.tensor(codes, dtype=torch.uint8)
+    expected[32 if fp4 else 64] = 0x02 if fp4 else 0x38
+    scales = torch.tensor([127 if fp4 else 122, 1, 1], dtype=torch.uint8)
+    assert torch.equal(layer.gate, expected.expand(9, 2, -1))
+    assert torch.equal(layer.gate_scale, scales.expand(9, 2, -1))
+
+
 @pytest.mark.parametrize("num_modality", [1, 3])
 @torch.no_grad()
 def test_grouped_mx_projection_with_empty_modality(num_modality):
