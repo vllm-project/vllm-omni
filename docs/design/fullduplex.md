@@ -1471,28 +1471,43 @@ for queue updates and the final validity check before delivery.
   the task awaits `_offload(decode/resample/VAD)` on a dedicated
   `ThreadPoolExecutor` owned by the manager, then `plugin.plan_append`, then
   `stage_port.submit`. The worker returns to the mailbox immediately, so a
-  later `CancelResponse` is not blocked behind an in-flight append.
-- **One input buffer is one audio stream.** PCM16 and G.711 appends at a rate
-  other than 16 kHz pass through a `PCM16InputStream`. The WebSocket envelope
-  and the inline client each own one, and the runner owns one for typed
-  appends. Its filter state carries over between appends, so append edges add
-  no distortion and uneven appends add no samples. It starts with the filter's
-  look-ahead as silence. Each append therefore still completes its units at
-  once, with the audio at most 1.25 ms late.
-    - A client commit, clear or `input.cancel`, a change of sample rate, an
-      append in `pcm_f32le`, and a new connection each start a new stream and
-      drop that last 1.25 ms or less. Draining it at a commit would add up to 20
-      samples, which opens another padded unit when the audio ends on a unit
-      boundary.
-    - A barge-in may keep the buffered audio, so the wire stream runs on. The
-      typed stream restarts only when the runner drops the buffer.
-    - A `session.update` changes the stream only once it is accepted.
-    - The start of an append can hold the end of the one before
-      (`carried_samples`). The loudness check that decides whether an append is
-      speech skips that part, so silence after speech is not taken for speech.
-      An append no longer than that part, at most 2.5 ms, is judged whole.
-    - Audio inside a conversation item is a complete clip and is converted on
-      its own. It also ends the typed stream, but not the wire stream.
+  later `CancelResponse` is not blocked behind an in-flight append. Only up to
+  200 ms of audio from a front end is resampled on the loop, because the thread
+  hop costs about as much as that work.
+- **The input a session accepts is one audio stream.** The front end unpacks
+  PCM16 and G.711 appends and leaves any rate other than 16 kHz to the runner,
+  which resamples them with one `PCM16InputStream`. Its filter state carries
+  over between appends, so append edges add no distortion and uneven appends
+  add no samples. It starts with the filter's look-ahead as silence. Each
+  append therefore still completes its units at once, with the audio at most
+  1.25 ms late.
+    - The state moves on when the input buffer takes an append. One that the
+      front end, the admission check or the runner refuses, or that is dropped
+      as silence, leaves no trace: the next append continues the last accepted
+      one. An append kept only in part ends the stream.
+    - A client commit starts a new stream once it has emptied the buffer. So
+      does whatever empties it without a commit: a clear, `input.cancel`, a
+      barge-in that drops the input, and a reply that ends on a sound too short
+      for a turn. An interruption that keeps the input keeps the stream, and so
+      does a server VAD commit, because the microphone goes on.
+    - A change of sample rate, an append in `pcm_f32le`, audio inside a
+      conversation item (a complete clip, converted on its own) and the first
+      append after a resume start a new stream too.
+    - A new stream drops the last 1.25 ms or less of the old one. Draining it
+      at a commit would add up to 20 samples, which opens another padded unit
+      when the audio ends on a unit boundary.
+    - A weight update can refuse a unit after the buffer took it. That starts a
+      new stream unless part of a later unit is already waiting in the buffer.
+      Audio accepted behind the refused unit was resampled as its continuation
+      and stays as it is.
+    - Admission charges an append the front end left unresampled at its size
+      once decoded to 16 kHz (`AppendAudio.pending_bytes`), so the session's
+      input limit holds the same audio at every rate.
+    - The runner also decides whether such an append is speech, because the
+      loudness check needs the resampled audio. It skips the part that can
+      still hold the end of the append before it (`carried_samples`), so
+      silence after speech is not taken for speech. An append no longer than
+      that part, at most 2.5 ms, is judged whole.
 - **Re-validation after every `await`.** A tracked task captures `(epoch,
   turn_id)` when it starts and re-checks them before the stage submit and
   before committing ledgers; a task that finds the epoch advanced rolls back

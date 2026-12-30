@@ -6,8 +6,14 @@ import numpy as np
 import pybase64 as base64
 import pytest
 
-from vllm_omni.protocol.realtime import RealtimeInputDefaults, decode_audio_append, resample_pcm16_mono
-from vllm_omni.protocol.realtime.audio import PCM16InputStream, encode_g711_alaw, encode_g711_ulaw
+from vllm_omni.protocol.realtime import resample_pcm16_mono
+from vllm_omni.protocol.realtime.audio import (
+    PCM16InputStream,
+    convert_input_audio_to_pcm_f32,
+    encode_g711_alaw,
+    encode_g711_ulaw,
+)
+from vllm_omni.protocol.realtime.audio_input import input_looks_like_speech
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -20,12 +26,17 @@ def _tone(rate: int, seconds: float = 1.0) -> np.ndarray:
     return (6000 * np.sin(2 * np.pi * 440 * t) + 3000 * np.sin(2 * np.pi * 1900 * t)).astype("<i2")
 
 
-def _append(stream: PCM16InputStream | None, audio: np.ndarray, rate: int, fmt: str = "pcm16") -> np.ndarray:
+def _convert(stream: PCM16InputStream | None, audio: np.ndarray, rate: int, fmt: str = "pcm16") -> np.ndarray:
     encoded = base64.b64encode(audio.tobytes()).decode("ascii")
-    event = {"audio": encoded, "sample_rate_hz": rate, "format": fmt}
-    decoded = decode_audio_append(event, defaults=RealtimeInputDefaults(), stream=stream)
-    assert (decoded.format, decoded.sample_rate_hz) == ("pcm_f32le", 16_000)
-    return np.frombuffer(decoded.audio, dtype="<f4")
+    pcm, *converted = convert_input_audio_to_pcm_f32(encoded, fmt, sample_rate_hz=rate, stream=stream)
+    assert converted == ["pcm_f32le", 16_000]
+    return np.frombuffer(pcm, dtype="<f4")
+
+
+def _append(stream: PCM16InputStream, audio: np.ndarray, rate: int, fmt: str = "pcm16") -> np.ndarray:
+    samples = _convert(stream, audio, rate, fmt)
+    stream.accept()
+    return samples
 
 
 @pytest.mark.parametrize("rate", [8_000, 22_050, 24_000, 44_100, 48_000, IRREGULAR_RATE])
@@ -92,9 +103,10 @@ def test_one_millisecond_appends_are_judged_whole() -> None:
     stream = PCM16InputStream()
 
     def is_speech(level: int) -> bool:
-        audio = base64.b64encode(np.full(24, level, dtype="<i2").tobytes()).decode("ascii")
-        event = {"audio": audio, "sample_rate_hz": 24_000}
-        return decode_audio_append(event, defaults=RealtimeInputDefaults(), stream=stream).is_speech
+        audio = _append(stream, np.full(24, level, dtype="<i2"), 24_000).tobytes()
+        return input_looks_like_speech(
+            {}, audio=audio, fmt="pcm_f32le", overlap_silence_rms=0.003, skip_samples=stream.carried_samples
+        )
 
     assert [is_speech(level) for level in (8000, 8000, 0, 0, 0)] == [True, True, True, False, False]
 
@@ -116,20 +128,31 @@ def test_a_rate_change_starts_a_new_stream(next_rate: int) -> None:
     np.testing.assert_array_equal(_append(stream, np.zeros(480, dtype="<i2"), 24_000), np.zeros(320))
 
 
-def test_an_append_that_needs_no_conversion_ends_the_stream() -> None:
-    stream = PCM16InputStream()
-    for _ in range(2):
-        _append(stream, _tone(24_000), 24_000)
-    _append(stream, np.zeros(320, dtype="<f4"), 16_000, "pcm_f32le")
+@pytest.mark.parametrize("dropped_rate", [24_000, 48_000, 16_000])
+def test_the_stream_follows_only_what_is_accepted(dropped_rate: int) -> None:
+    stream, control = PCM16InputStream(), PCM16InputStream()
+    tone = _tone(24_000)
+    for appends in (stream, control):
+        _append(appends, tone[:12_000], 24_000)
+    _convert(stream, _tone(dropped_rate), dropped_rate)
 
-    assert stream.carried_samples == 0
+    np.testing.assert_array_equal(_append(stream, tone[12_000:], 24_000), _append(control, tone[12_000:], 24_000))
+
+
+def test_an_append_without_its_end_cannot_be_continued() -> None:
+    stream = PCM16InputStream()
+    _append(stream, _tone(24_000), 24_000)
+    _convert(stream, _tone(24_000), 24_000)
+    stream.accept(complete=False)
+
     np.testing.assert_array_equal(_append(stream, np.zeros(480, dtype="<i2"), 24_000), np.zeros(320))
+    assert stream.carried_samples == 0
 
 
 def test_audio_without_a_stream_is_a_complete_clip() -> None:
     tone = _tone(24_000, 0.02)
 
     np.testing.assert_array_equal(
-        _append(None, tone, 24_000) / LSB,
+        _convert(None, tone, 24_000) / LSB,
         np.frombuffer(resample_pcm16_mono(tone.tobytes(), source_rate_hz=24_000, target_rate_hz=16_000), dtype="<i2"),
     )

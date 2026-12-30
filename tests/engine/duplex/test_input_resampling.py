@@ -1,188 +1,426 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Every way into a duplex session resamples its appends as one stream per input buffer.
+"""A session resamples the audio it accepts as one stream, and nothing else.
 
-Each test sends a loud append at 24 kHz and then a silent one. The silent one
-starts with the end of the loud audio only if both belong to the same stream.
+Most tests run two sessions. One gets an extra append or command. The other is
+the control and never sees it. Stage 0 must receive the same bytes from both.
 """
+
+import asyncio
 
 import numpy as np
 import pybase64 as base64
 import pytest
 
-from tests.engine.duplex.test_session_runner import close_harness, listen_output, open_harness, tts_output
+from tests.engine.duplex.test_native_tool_input import buffered, tick
+from tests.engine.duplex.test_resident_interruption import _plugin as resident_plugin
+from tests.engine.duplex.test_session_manager import FakeClock
+from tests.engine.duplex.test_session_runner import (
+    SESSION_ID,
+    _SplitDetector,
+    close_harness,
+    listen_output,
+    open_harness,
+    tts_output,
+)
+from tests.engine.duplex.test_session_runner_nemotron_voicechat import deliver, submitted_payloads
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
-from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
+from vllm_omni.engine.duplex.messages import ResumeDuplexSessionMessage
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
-from vllm_omni.protocol.duplex import PCM16InputStream
+from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import decode_pcm_f32le
+from vllm_omni.protocol.duplex import convert_input_audio_with_rate
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 RATE = 24_000
-LOUD = np.full(RATE, 8000, dtype="<i2").tobytes()
-SILENT = bytes(len(LOUD))
+LOUD = 8000
+QUIET = 50
 
 
-def _wire_append(pcm16: bytes) -> dict[str, object]:
-    audio = base64.b64encode(pcm16).decode("ascii")
-    return {"type": "input_audio_buffer.append", "audio": audio, "sample_rate_hz": RATE}
+def _pcm16(level: int, ms: int = 1000) -> bytes:
+    return np.full(RATE * ms // 1000, level, dtype="<i2").tobytes()
 
 
-def _continues(command: commands.DuplexCommand) -> bool:
-    assert isinstance(command, commands.AppendAudio)
-    samples = np.frombuffer(command.audio, dtype="<f4")
-    assert samples.size == 16_000
-    return bool(samples[:10].any())
+def _wire(audio: bytes, *, rate: int = RATE, **fields: object) -> dict[str, object]:
+    encoded = base64.b64encode(audio).decode("ascii")
+    return {"type": "input_audio_buffer.append", "audio": encoded, "sample_rate_hz": rate, **fields}
 
 
-@pytest.mark.parametrize(
-    ("event", "continues"),
-    [
-        ({"type": "input_audio_buffer.commit"}, False),
-        ({"type": "input.commit"}, False),
-        ({"type": "input_audio_buffer.clear"}, False),
-        ({"type": "input.cancel"}, False),
-        ({"type": "barge_in"}, True),
-        ({"type": "turn.signal", "event": "input.cancel"}, False),
-        ({"type": "response.cancel"}, True),
-        ({"type": "session.heartbeat"}, True),
-        (
-            {
-                "type": "conversation.item.create",
-                "item": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_audio", "audio": base64.b64encode(SILENT).decode("ascii")}],
-                },
-            },
-            True,
-        ),
-    ],
-)
-def test_only_commands_that_always_end_the_input_buffer_start_a_new_stream(
-    event: dict[str, object], continues: bool
-) -> None:
-    stream = PCM16InputStream()
-    translate_realtime_command(_wire_append(LOUD), input_stream=stream)
-    translate_realtime_command(event, input_stream=stream)
-
-    assert _continues(translate_realtime_command(_wire_append(SILENT), input_stream=stream)) is continues
+def _typed(audio: bytes, **fields: object) -> commands.AppendAudio:
+    return commands.AppendAudio(audio=audio, format="pcm16", sample_rate_hz=RATE, **fields)
 
 
-def test_each_websocket_connection_has_its_own_stream() -> None:
-    envelope = RealtimeEnvelope()
-    envelope.translate(_wire_append(LOUD))
-
-    assert not _continues(RealtimeEnvelope().translate(_wire_append(SILENT)))
-    assert _continues(envelope.translate(_wire_append(SILENT)))
+both_front_ends = pytest.mark.parametrize("append", [_wire, _typed], ids=["wire", "typed"])
 
 
-def test_two_interleaved_connections_decode_like_each_one_alone() -> None:
-    def decoded(appends: np.ndarray):
-        envelope = RealtimeEnvelope()
-        return (envelope.translate(_wire_append(pcm16.tobytes())).audio for pcm16 in appends)
-
-    speakers = np.random.default_rng(0).integers(-9000, 9000, (2, 10, 480), dtype="<i2")
-
-    interleaved = zip(*(decoded(appends) for appends in speakers))
-
-    assert [list(audio) for audio in zip(*interleaved)] == [list(decoded(appends)) for appends in speakers]
+async def _open(*, limit: int = 1_000_000, detector=None, **session):
+    """Open a session for one WebSocket connection, whose events ``h.envelope`` translates."""
+    h = await open_harness(
+        runtime_config=DuplexSessionRuntimeConfig(max_pending_input_bytes_per_session=limit), **session
+    )
+    h.runner.control._detector = detector
+    h.envelope = RealtimeEnvelope()
+    return h
 
 
-@pytest.mark.parametrize(("accepted", "rate"), [(True, 48_000), (False, RATE)])
-def test_a_session_update_changes_the_stream_only_once_it_is_accepted(accepted: bool, rate: int) -> None:
-    def session(rate_hz: int) -> dict[str, object]:
-        return {"audio": {"input": {"format": {"type": "audio/pcm", "rate": rate_hz}}}}
-
-    def append(pcm16: bytes) -> commands.DuplexCommand:
-        audio = base64.b64encode(pcm16).decode("ascii")
-        return envelope.translate({"type": "input_audio_buffer.append", "audio": audio})
-
-    envelope = RealtimeEnvelope()
-    envelope.apply_accepted_session(session(RATE))
-    append(LOUD)
-    envelope.translate({"type": "session.update", "session": session(48_000)})
-    if accepted:
-        envelope.apply_accepted_session(session(48_000))
-
-    assert _continues(append(bytes(2 * rate))) is not accepted
+async def _send(h, step) -> None:
+    """Run a client's event, a typed command or a function of the session."""
+    if callable(step):
+        await step(h)
+    else:
+        await h.run(h.envelope.translate(step) if isinstance(step, dict) else step)
 
 
-def _typed_append(pcm16: bytes) -> commands.AppendAudio:
-    return commands.AppendAudio(audio=pcm16, format="pcm16", sample_rate_hz=RATE)
+async def _heard(*steps, **session) -> tuple[list[bytes], list[str]]:
+    """Run one session step by step. Return the audio of each unit Stage 0 received, and the error codes."""
+    h = await _open(**session)
+    refused = []
+    try:
+        for step in steps:
+            try:
+                await _send(h, step)
+            except commands.DuplexCommandError as exc:
+                refused.append(exc.code)
+        payloads = [unit.prompt["model_intermediate_buffer"]["duplex"]["payload"] for unit in h.port.submissions]
+        units = [base64.b64decode(payload["audio"]) for payload in payloads if payload.get("audio")]
+        return units, refused + [event.code for event in h.events if event.type == "error"]
+    finally:
+        await close_harness(h)
+
+
+def _reply(h, *, samples: int = 2400, **output: object):
+    return h.deliver_and_settle(tts_output(h.stage0_request_id(), text="hi", samples=samples, **output), stage_id=1)
+
+
+def _samples(unit: bytes) -> np.ndarray:
+    return np.frombuffer(unit, dtype="<f4")
+
+
+async def _verdict(second: np.ndarray, rate: int, hints: dict[str, object]) -> object:
+    """Send one second of audio. Return whether the model is told that it is speech."""
+    h = await _open()
+    try:
+        await _send(h, _wire(second.tobytes(), rate=rate, **hints))
+        return h.port.submissions[0].prompt["model_intermediate_buffer"]["duplex"]["payload"]["is_speech"]
+    finally:
+        await close_harness(h)
+
+
+@both_front_ends
+@pytest.mark.asyncio
+@pytest.mark.parametrize("append_ms", [250, 1000])
+async def test_the_append_size_does_not_change_what_the_model_hears(append, append_ms: int) -> None:
+    tone = (LOUD * np.sin(2 * np.pi * 440 * np.arange(2 * RATE) / RATE)).astype("<i2").tobytes()
+    size = 2 * RATE * append_ms // 1000
+
+    whole, _ = await _heard(append(tone))
+    pieces, _ = await _heard(*(append(tone[start : start + size]) for start in range(0, len(tone), size)))
+
+    np.testing.assert_allclose(_samples(b"".join(pieces)), _samples(b"".join(whole)), atol=1 / 32768, rtol=0)
+
+
+@both_front_ends
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_response", [True, False], ids=["auto", "turns"])
+@pytest.mark.parametrize("between", [[], [commands.AppendAudio(video_frames=("ZnJhbWU=",))]], ids=["", "camera"])
+async def test_a_refused_append_leaves_no_trace_in_the_next_one(append, between, auto_response: bool) -> None:
+    """The wire append is refused at admission. The typed one is charged as sent and refused by the buffer."""
+    before, refused = append(_pcm16(LOUD, 500)), append(_pcm16(-LOUD, 2000))
+    after = [*between, append(_pcm16(0, 500), is_speech=True), commands.Commit(create_response=True)]
+    session = {"auto_response": auto_response, "limit": 150_000}
+
+    control, _ = await _heard(before, *after, **session)
+
+    assert await _heard(before, refused, *after, **session) == (control, ["input_backpressure"])
+    assert _samples(control[0])[8_000:8_010].any(), "the silent append still ends the loud one that was accepted"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("invalid", "error"),
+    [
+        ({"type": "input_audio_buffer.append", "audio": "!!!!", "format": "pcm_f32le"}, "bad_audio"),
+        (_typed(_pcm16(-LOUD) + b"\0"), "bad_audio"),
+        (commands.AppendAudio(audio=_pcm16(-LOUD), format="pcm_f32le", sample_rate_hz=RATE), "bad_event"),
+    ],
+    ids=["front end", "decoder", "input buffer"],
+)
+async def test_an_invalid_append_does_not_end_the_stream(invalid, error: str) -> None:
+    before, after = _wire(_pcm16(LOUD)), _wire(_pcm16(0))
+
+    control, _ = await _heard(before, after)
+
+    assert await _heard(before, invalid, after) == (control, [error])
+    assert _samples(control[1])[:10].any()
+
+
+@both_front_ends
+@pytest.mark.asyncio
+async def test_an_append_dropped_as_silence_leaves_no_trace_in_the_next_one(append) -> None:
+    before, dropped, after = append(_pcm16(LOUD)), append(_pcm16(QUIET)), append(_pcm16(-LOUD))
+    commit = commands.Commit(create_response=True)
+
+    control = await _heard(before, after, commit, auto_response=False)
+
+    assert await _heard(before, dropped, after, commit, auto_response=False) == control
+    assert _samples(control[0][0]).size == 32_000
+
+
+@both_front_ends
+@pytest.mark.asyncio
+@pytest.mark.parametrize("discard", [commands.BargeIn(), commands.ClearInput(), commands.CancelInput()])
+async def test_discarded_input_is_not_heard_in_the_next_append(append, discard: commands.DuplexCommand) -> None:
+    control = await _heard(append(_pcm16(0)))
+
+    assert await _heard(append(_pcm16(LOUD, 20)), discard, append(_pcm16(0))) == control
+
+
+@pytest.mark.asyncio
+async def test_input_discarded_at_the_end_of_a_reply_is_not_heard_in_the_next_turn() -> None:
+    """The reply ends with a turn waiting behind it and, after that turn, a sound too short to be another one."""
+    commit = commands.Commit(create_response=True)
+
+    def end_reply(h):
+        turn_id = h.port.submissions[-1].context.fence.turn_id
+        return _reply(h, samples=0, tts_is_last_chunk=True, finished=True, turn_end=True, turn_id=turn_id)
+
+    waiting = [_typed(_pcm16(LOUD)), commit, _typed(_pcm16(LOUD, 100)), commit]
+    after = [end_reply, end_reply, _typed(_pcm16(0), is_speech=True), commit]
+
+    control = await _heard(*waiting, *after, auto_response=False)
+
+    assert await _heard(*waiting, _typed(_pcm16(LOUD, 20)), *after, auto_response=False) == control
+    assert len(control[0]) == 3
+
+
+async def _update_weights_before_the_unit_is_submitted(h) -> None:
+    h.manager.weight_sync_fence.arm()
+    if h.port.submit_gate is not None:
+        h.port.submit_gate.set()
+    await h.settle()
+    h.manager.weight_sync_fence.disarm()
+
+
+@pytest.mark.asyncio
+async def test_a_unit_refused_by_a_weight_update_is_not_heard_when_the_client_sends_it_again() -> None:
+    async def send_during_a_weight_update(h):
+        h.submit(h.envelope.translate(_wire(_pcm16(LOUD))))
+        await _update_weights_before_the_unit_is_submitted(h)
+
+    control, _ = await _heard(_wire(_pcm16(0)))
+
+    heard = await _heard(send_during_a_weight_update, _wire(_pcm16(0)))
+    assert heard == (control, ["weight_sync_in_progress"])
+
+
+@pytest.mark.asyncio
+async def test_audio_buffered_behind_a_refused_unit_keeps_its_end() -> None:
+    async def hold_submissions(h):
+        h.port.submit_gate = asyncio.Event()
+        h.submit(h.envelope.translate(_wire(_pcm16(LOUD))))
+        await h.port.submit_started.wait()
+        for ms in (1000, 500):
+            h.submit(h.envelope.translate(_wire(_pcm16(LOUD, ms))))
+        while h.runner._pending_input_appends:
+            await asyncio.sleep(0)
+
+    units, errors = await _heard(hold_submissions, _update_weights_before_the_unit_is_submitted, _wire(_pcm16(0, 500)))
+
+    assert errors == ["weight_sync_in_progress"]
+    assert _samples(units[-1])[8_000:8_010].any()
+
+
+@pytest.mark.asyncio
+async def test_an_aborted_commit_does_not_end_the_stream() -> None:
+    """A commit behind a failed unit is refused, and the unit's audio stays in the buffer."""
+
+    async def fail(h):
+        h.port.fail_submit = RuntimeError("stage 0 is unreachable")
+
+    async def recover(h):
+        h.port.fail_submit = None
+
+    before, after = [fail, _wire(_pcm16(LOUD)), recover], _wire(_pcm16(LOUD))
+
+    control, _ = await _heard(*before, after)
+
+    assert await _heard(*before, commands.Commit(), after) == (control, ["runtime_append_failed", "commit_aborted"])
+    assert len(control) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "end",
+    [
+        [commands.Commit()],
+        [commands.AppendAudio(video_frames=("ZnJhbWU=",), is_speech=False), commands.Commit(is_speech=False)],
+        [commands.AppendAudio(audio=bytes(64_000), format="pcm_f32le", sample_rate_hz=16_000)],
+    ],
+    ids=["commit", "camera commit", "pcm_f32le"],
+)
+async def test_the_stream_ends_with_the_turn_or_its_format(end: list[commands.DuplexCommand]) -> None:
+    units, errors = await _heard(_wire(_pcm16(LOUD, 500)), *end, _wire(_pcm16(0)))
+
+    assert errors == []
+    assert not _samples(units[-1]).any()
+
+
+@pytest.mark.asyncio
+async def test_an_interruption_that_keeps_the_input_keeps_the_stream() -> None:
+    before = [_wire(_pcm16(LOUD)), _reply, _wire(_pcm16(LOUD, 20))]
+    after = _wire(_pcm16(0, 980))
+    session = {"plugin": resident_plugin(False), "extra_body": {"silence_continuation": False}}
+
+    control, _ = await _heard(*before, after, **session)
+
+    assert (await _heard(*before, commands.BargeIn(), after, **session))[0] == control
+    assert _samples(control[1])[320:330].any()
+
+
+async def _resume(h) -> None:
+    h.envelope = RealtimeEnvelope()
+    await h.manager.handle(
+        ResumeDuplexSessionMessage(
+            control_id="c-resume", session_id=SESSION_ID, expected_lease_generation=h.session.lease_generation
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_new_connection_starts_one_new_stream() -> None:
+    """The old connection's append is still in the mailbox when the client resumes the session."""
+
+    async def resume_behind_a_queued_append(h):
+        h.submit(h.envelope.translate(_wire(_pcm16(LOUD, 20))))
+        await _resume(h)
+
+    new = [_wire(_pcm16(level, 245)) for level in (0, LOUD, 0, 0)]
+    (unit,), errors = await _heard(resume_behind_a_queued_append, {"type": "session.heartbeat"}, *new)
+
+    assert errors == []
+    old, silent, loud, tail, _ = np.split(_samples(unit), [320, 4_240, 8_160, 8_170])
+    assert [bool(part.any()) for part in (old, silent, loud, tail)] == [True, False, True, True]
+
+
+@pytest.mark.asyncio
+async def test_a_new_connection_does_not_continue_audio_queued_behind_a_native_frame(monkeypatch) -> None:
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
+        h.envelope = RealtimeEnvelope()
+        await _send(h, _wire(_pcm16(LOUD, 80)))
+        await _send(h, _wire(_pcm16(LOUD, 80)))
+        await _resume(h)
+        await _send(h, _wire(_pcm16(0, 80)))
+        for _ in range(2):
+            await deliver(h, nvc_function_token=[12])
+            await tick(h)
+
+        frames = [np.array(decode_pcm_f32le(payload)) for payload in submitted_payloads(h)]
+        assert [bool(frame.any()) for frame in frames] == [True, True, False]
+
+
+@pytest.mark.asyncio
+async def test_an_append_kept_only_in_part_ends_the_stream() -> None:
+    """The detector splits two seconds after the first, and the limit has no room for the rest."""
+    units, errors = await _heard(
+        _typed(_pcm16(LOUD, 2000), is_speech=True),
+        _typed(_pcm16(0, 20), is_speech=True),
+        commands.Commit(create_response=True),
+        limit=100_000,
+        detector=_SplitDetector(),
+        auto_response=False,
+    )
+
+    assert errors == ["input_backpressure"]
+    assert not _samples(units[0])[16_000:].any()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("append", "in_pool"),
+    [(_wire(_pcm16(LOUD, 200)), False), (_wire(_pcm16(LOUD, 201)), True), (_typed(_pcm16(LOUD, 20)), True)],
+)
+async def test_only_long_appends_of_a_front_end_are_resampled_in_the_pool(monkeypatch, append, in_pool: bool) -> None:
+    h = await _open()
+    offloaded = []
+
+    async def offload(fn, *args, **kwargs):
+        offloaded.append(fn)
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(h.runner, "offload", offload)
+    try:
+        await _send(h, append)
+        assert (convert_input_audio_with_rate in offloaded) is in_pool
+    finally:
+        await close_harness(h)
+
+
+@both_front_ends
+@pytest.mark.asyncio
 @pytest.mark.parametrize("append_ms", [20, 1000])
-@pytest.mark.parametrize("typed", [False, True], ids=["wire", "typed"])
-async def test_a_silent_append_does_not_interrupt_the_reply(typed: bool, append_ms: int) -> None:
+async def test_a_silent_append_does_not_interrupt_the_reply(append, append_ms: int) -> None:
     """The silent append starts with the end of the loud one, which must not count as new speech."""
-    envelope = RealtimeEnvelope()
-    size = 2 * RATE * append_ms // 1000
-
-    def append(pcm16: bytes) -> commands.DuplexCommand:
-        return _typed_append(pcm16) if typed else envelope.translate(_wire_append(pcm16))
-
-    h = await open_harness()
+    h = await _open()
     try:
         h.session.config.overlap_policy = "barge_in_on_speech"
-        await h.run(append(LOUD))
-        await h.deliver_and_settle(tts_output(h.stage0_request_id(), text="hi", samples=2400), stage_id=1)
+        await _send(h, append(_pcm16(LOUD)))
+        await _reply(h)
         reply = h.session.active_response_id
         assert reply is not None
 
-        await h.run(append(SILENT[:size]))
+        await _send(h, append(_pcm16(0, append_ms)))
         assert h.session.active_response_id == reply
 
-        await h.run(append(LOUD[:size]))
+        await _send(h, append(_pcm16(LOUD, append_ms)))
         assert h.session.active_response_id != reply
     finally:
         await close_harness(h)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [16_000, 48_000])
+@pytest.mark.parametrize(
+    ("level", "hints", "is_speech"),
+    [
+        (LOUD, {}, True),
+        (LOUD, {"is_speech": False}, False),
+        (LOUD, {"is_speech": 0}, True),
+        (LOUD, {"overlap_silence_rms": 0.5, "vad": {"silence_rms": 0.001}}, False),
+        (LOUD, {"vad": {"silence_rms": 0.5}}, False),
+        (QUIET, {}, False),
+        (QUIET, {"speech_probability": 0.9}, True),
+        (QUIET, {"overlap_silence_rms": 0.001}, True),
+    ],
+)
+async def test_the_sample_rate_does_not_change_the_speech_verdict(
+    rate: int, level: int, hints: dict[str, object], is_speech: bool
+) -> None:
+    """The front end judges 16 kHz audio itself. The session judges the rest once it has resampled it."""
+    assert await _verdict(np.full(rate, level, dtype="<i2"), rate, hints) is is_speech
+
+
+@pytest.mark.asyncio
+async def test_sound_that_resampling_removes_is_not_speech() -> None:
+    whistle = LOUD * np.sin(2 * np.pi * 12_000 * np.arange(48_000) / 48_000)
+
+    assert await _verdict(whistle.astype("<i2"), 48_000, {}) is False
+
+
+@pytest.mark.asyncio
 async def test_uneven_appends_keep_units_and_timestamps_on_the_clients_clock() -> None:
     """Two seconds of 48 kHz audio in 1024-sample appends, then a commit."""
-    envelope = RealtimeEnvelope()
-    seconds = np.full(2 * 48_000, 8000, dtype="<i2")
-    h = await open_harness(extra_body={"clock": "input"})
+    seconds = np.full(2 * 48_000, LOUD, dtype="<i2")
+    h = await _open(extra_body={"clock": "input"})
     try:
         for start in range(0, seconds.size, 1024):
-            append = _wire_append(seconds[start : start + 1024].tobytes()) | {"sample_rate_hz": 48_000}
-            h.submit(envelope.translate(append))
-        await h.run(envelope.translate({"type": "input_audio_buffer.commit"}))
+            h.submit(h.envelope.translate(_wire(seconds[start : start + 1024].tobytes(), rate=48_000)))
+        await h.run(commands.Commit())
         assert len(h.port.submissions) == 2, "the commit must not add a unit for a few leftover samples"
 
         for _ in range(2):
             events = await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
         assert events[-1].type == "input_audio_buffer.processed"
         assert (events[-1].audio_end_ms, events[-1].unit_end_ms) == (2000, 2000)
-    finally:
-        await close_harness(h)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command", "continues"),
-    [
-        (None, True),
-        (commands.ClearInput(), False),
-        (commands.CancelInput(), False),
-        (commands.Commit(), False),
-        (commands.AppendAudio(audio=bytes(4 * 16_000), format="pcm_f32le", sample_rate_hz=16_000), False),
-    ],
-)
-async def test_typed_pcm16_appends_reach_the_model_as_one_stream(command, continues: bool) -> None:
-    h = await open_harness()
-    try:
-        await h.run(_typed_append(LOUD))
-        assert len(h.port.submissions) == 1, "a whole second must run without waiting for the next append"
-        if command is not None:
-            await h.run(command)
-        await h.run(_typed_append(SILENT))
-
-        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-        samples = np.frombuffer(base64.b64decode(payload["audio"]), dtype="<f4")
-        assert (samples.size, bool(samples[:10].any()), bool(samples[20:].any())) == (16_000, continues, False)
     finally:
         await close_harness(h)

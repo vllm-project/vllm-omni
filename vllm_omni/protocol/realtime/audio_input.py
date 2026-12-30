@@ -11,9 +11,8 @@ are free to use or ignore.
 
 :func:`decode_audio_append` turns that into :class:`RealtimeAudioAppend`, a
 value object: bytes at 16 kHz ``pcm_f32le``, the surviving hints, and a speech
-verdict. It is a function of the event, the session's
-:class:`~vllm_omni.protocol.realtime.session.RealtimeInputDefaults` and the
-caller's :class:`~vllm_omni.protocol.realtime.audio.PCM16InputStream`, so any
+verdict. It is a pure function of the event plus the session's
+:class:`~vllm_omni.protocol.realtime.session.RealtimeInputDefaults`, so any
 consumer decodes an append the same way. Building a consumer's own command
 object out of it is one constructor call --- see
 ``vllm_omni.engine.duplex.realtime_commands.build_append_audio``, which wraps it
@@ -35,7 +34,7 @@ from typing import cast
 
 import numpy as np
 
-from vllm_omni.protocol.realtime.audio import PCM16InputStream, convert_input_audio_to_pcm_f32
+from vllm_omni.protocol.realtime.audio import convert_input_audio_to_pcm_f32
 from vllm_omni.protocol.realtime.errors import RealtimeProtocolError
 from vllm_omni.protocol.realtime.formats import (
     is_supported_realtime_input_format,
@@ -63,6 +62,7 @@ REALTIME_INPUT_HINT_KEYS = (
     "speech",
     "speech_probability",
     "vad",
+    "overlap_silence_rms",
     "overlap_action",
     "overlap",
     "force_barge_in",
@@ -78,7 +78,7 @@ class RealtimeAudioAppend:
 
     ``audio`` is raw bytes in ``format`` at ``sample_rate_hz`` --- after
     :func:`decode_audio_append` that is 16 kHz ``pcm_f32le`` for every input
-    format the codec converts.
+    format the codec converts, unless the caller resamples.
     """
 
     audio: bytes
@@ -120,7 +120,12 @@ def input_looks_like_speech(
     audio: object,
     fmt: object,
     overlap_silence_rms: float,
+    skip_samples: int = 0,
 ) -> bool:
+    """Whether the client's hints, or else the loudness of ``pcm_f32le`` audio, mark this append as speech.
+
+    The loudness leaves out the first ``skip_samples``, unless the audio is no longer than that.
+    """
     if input_explicitly_non_speech(event):
         return False
     for key in ("is_speech", "speech"):
@@ -151,6 +156,8 @@ def input_looks_like_speech(
     samples = np.frombuffer(raw, dtype=np.float32)
     if samples.size == 0:
         return False
+    if skip_samples < samples.size:
+        samples = samples[skip_samples:]
     rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32)))))
     threshold = event.get("overlap_silence_rms")
     if not isinstance(threshold, int | float):
@@ -175,7 +182,7 @@ def decode_audio_append(
     *,
     defaults: RealtimeInputDefaults,
     hints_source: Mapping[str, object] | None = None,
-    stream: PCM16InputStream | None = None,
+    resample: bool = True,
 ) -> RealtimeAudioAppend:
     """Validate and pack one input append (audio and/or video frames).
 
@@ -186,10 +193,9 @@ def decode_audio_append(
     something larger than a bare append --- a ``conversation.item.create``
     audio part, say --- so its hints apply unless the part overrides them.
 
-    ``stream`` carries resampling state from one append to the next. Leave it
-    out for audio that is complete in itself, such as an item's audio part. The
-    speech verdict is about this append alone: it skips what the stream carried
-    over from the one before.
+    ``resample=False`` leaves resampling to a caller that treats its appends as
+    one stream. Audio at another rate then stays ``pcm16`` at that rate, and
+    ``is_speech`` is None because the verdict needs the resampled audio.
 
     Raises :class:`RealtimeProtocolError` for an unsupported format, undecodable
     audio or invalid camera frames.
@@ -247,7 +253,7 @@ def decode_audio_append(
             audio,
             fmt,
             sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int | float) else None,
-            stream=stream,
+            resample=resample,
         )
     except ValueError as exc:
         raise RealtimeProtocolError(str(exc), code="bad_event", event_id=event_id) from exc
@@ -260,13 +266,14 @@ def decode_audio_append(
     if hints_source is not None:
         copy_realtime_input_hints(hints_source, hints)
     copy_realtime_input_hints(event, hints)
-    carried_bytes = 0 if stream is None else 4 * stream.carried_samples
-    looks_like_speech = input_looks_like_speech(
-        {**(hints_source or {}), **event},
-        audio=audio_bytes[carried_bytes:] or audio_bytes,
-        fmt=fmt,
-        overlap_silence_rms=defaults.overlap_silence_rms,
-    )
+    looks_like_speech = None
+    if resample or fmt != "pcm16":
+        looks_like_speech = input_looks_like_speech(
+            {**(hints_source or {}), **event},
+            audio=audio_bytes,
+            fmt=fmt,
+            overlap_silence_rms=defaults.overlap_silence_rms,
+        )
     duration_ms = hints.get("duration_ms", hints.get("audio_duration_ms"))
     audio_end_ms = hints.get("audio_end_ms")
     return RealtimeAudioAppend(

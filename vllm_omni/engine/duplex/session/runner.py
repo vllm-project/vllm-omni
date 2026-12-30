@@ -151,7 +151,11 @@ from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
 )
 from vllm_omni.metrics.stats import StageRequestStats
-from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, PCM16InputStream, convert_input_audio_with_rate
+from vllm_omni.protocol.duplex import (
+    CONVERTIBLE_INPUT_FORMATS,
+    convert_input_audio_with_rate,
+    input_looks_like_speech,
+)
 from vllm_omni.protocol.duplex.action_records import STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION
 
 if TYPE_CHECKING:
@@ -330,6 +334,7 @@ class DuplexSessionRunner:
         # too, even before it reaches the PCM buffer. Continuations must not
         # insert a synthetic frame ahead of that already-received audio.
         self._pending_input_appends = 0
+        self._connection_resumed = False
         # Last speech append the current uncommitted buffer accepted. A VAD
         # commit echoes it so a later mic frame cannot steal this turn's JPEG.
         self._last_speech_input_event_id: str | None = None
@@ -433,7 +438,6 @@ class DuplexSessionRunner:
         self._input_clock_timer: asyncio.TimerHandle | None = None
         self._input_clock_expire_queued = False
         self._input_clock_config: tuple[int, Mapping[str, object]] | None = None
-        self._input_stream = PCM16InputStream()
         self.tool_input = NativeToolInput(self)
 
     # ------------------------------------------------------------------ #
@@ -459,9 +463,16 @@ class DuplexSessionRunner:
         self._worker = self._loop.create_task(self._run(), name=f"duplex-session-{session.session_id}")
         self.emit({"type": "session.created", "session": session.as_public_dict()})
 
+    def connection_resumed(self) -> None:
+        """The next append comes from a new connection and does not continue the audio before it."""
+        self._connection_resumed = True
+
     def submit(self, command: DuplexCommand) -> None:
         if isinstance(command, AppendAudio | AppendText):
             self._pending_input_appends += 1
+        if self._connection_resumed and isinstance(command, AppendAudio):
+            self._connection_resumed = False
+            command = replace(command, new_connection=True)
         clock = self._input_clock
         if clock is not None and command.wire_type in ACKNOWLEDGED_INPUTS:
             # Indexed on admission, in wire order: a teardown before the worker
@@ -1235,9 +1246,7 @@ class DuplexSessionRunner:
         elif isinstance(command, Commit) or (isinstance(command, CreateResponse) and self.tool_input.enabled):
             self.session.release_pending_turn()
         elif isinstance(command, AppendAudio):
-            self.session.release_input_bytes(
-                len(command.audio) + sum(len(frame) for frame in command.video_frames), queued=True
-            )
+            self.session.release_input_bytes(command.pending_bytes, queued=True)
         elif isinstance(command, AppendText):
             self.session.release_input_bytes(len(command.text.encode("utf-8")), queued=True)
         elif isinstance(command, GetSessionStats):
@@ -1455,12 +1464,13 @@ class DuplexSessionRunner:
         if isinstance(command, BufferedAudioItem):
             await self.tool_input.replay_item_part(command)
         elif isinstance(command, AppendAudio):
+            if command.new_connection:
+                self.run.input_stream.reset()
             # The manager charged the wire size (audio + video) at admission.
             # Keep it charged across decoding/VAD and release it once: at the
             # PCM handoff, or on an earlier return, error or cancellation.
-            admission = len(command.audio) + sum(len(frame) for frame in command.video_frames)
             with ExitStack() as reservation:
-                reservation.callback(session.release_input_bytes, admission, queued=True)
+                reservation.callback(session.release_input_bytes, command.pending_bytes, queued=True)
                 await self._on_append_audio(command.payload(encode_audio=False), release_queued_input=reservation.close)
         elif isinstance(command, AppendText):
             # Keep the admitted UTF-8 bytes charged while this append waits
@@ -1496,7 +1506,6 @@ class DuplexSessionRunner:
                 release = reservation.pop_all().close
                 task.add_done_callback(lambda _done: release())
         elif isinstance(command, Commit):
-            self._input_stream.reset()
             session.release_pending_turn()
             if (
                 command.is_speech is False
@@ -1513,6 +1522,8 @@ class DuplexSessionRunner:
                 self.control.reset_vad()
             if resolved.payload is not None:
                 await self._on_commit(resolved.payload)
+                if not self.model_state.audio_buffer.has_pending():
+                    self.run.input_stream.reset()
         elif isinstance(command, CreateResponse):
             if tool_input_replay:
                 session.release_pending_turn()
@@ -1678,9 +1689,9 @@ class DuplexSessionRunner:
         self._emit_events([SessionHeartbeatAck()])
 
     def _discard_buffered_input(self) -> None:
-        self._input_stream.reset()
         model_state = self.model_state
         model_state.audio_buffer.clear()
+        self.run.input_stream.reset()
         self.session.release_buffered_input_bytes()
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
@@ -2136,7 +2147,11 @@ class DuplexSessionRunner:
         *,
         release_queued_input: Callable[[], None] | None = None,
     ) -> None:
-        """Prepare audio, then replace its admission charge with a PCM reservation."""
+        """Prepare audio, then replace its admission charge with a PCM reservation.
+
+        Up to 200 ms of audio that the front end left at its own rate is
+        resampled here: handing it to a thread costs about as much as the work.
+        """
         if self._drop_frame_on_fast_path():
             return
         session = self.session
@@ -2186,19 +2201,23 @@ class DuplexSessionRunner:
             event["video_frames"] = video_frames
             detected = [(event, None)]
         else:
-            # The front end already decodes appends to pcm_f32le, where conversion is a
-            # no-op; only pcm16 / G.711 still left as such goes to the pool to convert.
+            input_stream = self.run.input_stream
+            silence_rms = event.get("silence_rms")
             if fmt.lower() in CONVERTIBLE_INPUT_FORMATS:
-                if isinstance(audio, bytes):
-                    audio = base64.b64encode(audio).decode("ascii")
+                converted: tuple[object, object, int | float | None]
                 try:
-                    converted: tuple[object, object, int | float | None] = await self.offload(
-                        convert_input_audio_with_rate,
-                        audio,
-                        fmt,
-                        sample_rate_hz=sample_rate_hz,
-                        stream=self._input_stream,
-                    )
+                    if silence_rms is not None and helpers.pcm_sample_count(audio, fmt) / sample_rate_hz <= 0.2:
+                        converted = convert_input_audio_with_rate(
+                            audio, fmt, sample_rate_hz=sample_rate_hz, stream=input_stream
+                        )
+                    else:
+                        converted = await self.offload(
+                            convert_input_audio_with_rate,
+                            audio,
+                            fmt,
+                            sample_rate_hz=sample_rate_hz,
+                            stream=input_stream,
+                        )
                 except ValueError as exc:
                     self._refuse_append("bad_event", str(exc), event)
                     return
@@ -2211,12 +2230,20 @@ class DuplexSessionRunner:
                         "bad_audio", "input_audio_buffer.append pcm16 audio could not be decoded", event
                     )
                     return
-                event["carried_samples"] = self._input_stream.carried_samples
             else:
-                self._input_stream.reset()
+                input_stream.skip()
             event["audio"] = audio
             event["format"] = fmt
             event["sample_rate_hz"] = sample_rate_hz
+            event["carried_samples"] = input_stream.carried_samples
+            if isinstance(silence_rms, int | float):
+                event["is_speech"] = input_looks_like_speech(
+                    event,
+                    audio=audio,
+                    fmt=fmt,
+                    overlap_silence_rms=silence_rms,
+                    skip_samples=input_stream.carried_samples,
+                )
             if self.plugin.input_audio_channels > 1:
                 event["channels"] = self.plugin.input_audio_channels
             if clock is not None and ack is not None and isinstance(sample_rate_hz, int | float):
@@ -2272,6 +2299,7 @@ class DuplexSessionRunner:
                     # Later segments stay charged for admission but, as on main,
                     # do not count against this segment's limit: overflow drops the tail.
                     queued_tail_bytes=sum(charges[index + 1 :]),
+                    ends_append=index == len(detected) - 1,
                 )
                 if release is not None:
                     # A dropped or skipped segment never reached its handoff.
@@ -2301,6 +2329,7 @@ class DuplexSessionRunner:
         *,
         release_queued_input: Callable[[], None] | None = None,
         queued_tail_bytes: int = 0,
+        ends_append: bool = True,
     ) -> None:
         """Buffer one segment and apply its commit before accepting the next one."""
         session = self.session
@@ -2521,6 +2550,8 @@ class DuplexSessionRunner:
                 session.release_input_bytes(-pending_delta)
             if pcm_reservation is not None:
                 pcm_reservation.commit()
+            if not video_only:
+                self.run.input_stream.accept(complete=ends_append)
             # A buffer can retain video while dropping an incomplete float PCM sample.
             if payload["is_speech"] and raw_audio_bytes > 0 and (fmt != "pcm_f32le" or raw_audio_bytes % 4 == 0):
                 session.touch_lease(DuplexLeaseActivity.APPEND)
@@ -2532,6 +2563,8 @@ class DuplexSessionRunner:
             return
         if pcm_reservation.byte_count == 0:
             session.release_input_bytes(input_bytes)
+        if not video_only:
+            self.run.input_stream.accept(complete=ends_append)
         append_payload = pcm_reservation.payload
         await self._start_append(append_payload, final=False, pcm_reservation=pcm_reservation)
         if allow_emit:

@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Time the decoding of Realtime audio appends and check that their size does not change the audio.
+"""Time a session taking Realtime audio appends and check that their size does not change the audio.
 
-Each row sends a 440 Hz tone through a new ``RealtimeEnvelope``, as one WebSocket
-connection does, in appends of one size. It reports the median time to decode an
-append, the largest difference from the tone sent in a single append (in 16-bit
+Each row opens a session on the test harness, whose stages only record what
+they receive, and sends a 440 Hz tone in appends of one size. It reports the
+median CPU time from the client's event to the audio being in the model's input
+buffer, the largest difference from the tone sent in a single append (in 16-bit
 steps) and how much longer the result is.
 
-Run it with vLLM-Omni installed. To compare two revisions, run this same file
-with each checkout on ``PYTHONPATH``.
+Run it from the repository root in an environment that runs the tests. To
+compare two revisions, run this same file with each checkout on ``PYTHONPATH``.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import platform
 import statistics
@@ -23,7 +25,7 @@ import numpy as np
 import pybase64 as base64
 
 import vllm_omni
-from vllm_omni.engine.duplex.commands import AppendAudio
+from tests.engine.duplex.test_session_runner import close_harness, open_harness
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
 
 
@@ -35,43 +37,58 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def send(tone: np.ndarray, rate: int, append_samples: int) -> tuple[np.ndarray, list[int]]:
-    """Return the decoded tone in 16-bit steps and the nanoseconds each append took."""
+async def send(tone: np.ndarray, rate: int, append_samples: int) -> tuple[np.ndarray, int, list[int]]:
+    """Return the audio in whole units (16-bit steps), the samples beyond them and the CPU nanoseconds per append."""
     envelope = RealtimeEnvelope()
-    decoded: list[np.ndarray] = []
-    elapsed_ns: list[int] = []
-    for start in range(0, tone.size, append_samples):
-        audio = base64.b64encode(tone[start : start + append_samples].tobytes()).decode("ascii")
-        event = {"type": "input_audio_buffer.append", "audio": audio, "sample_rate_hz": rate}
-        started = time.perf_counter_ns()
-        command = envelope.translate(event)
-        elapsed_ns.append(time.perf_counter_ns() - started)
-        assert isinstance(command, AppendAudio)
-        decoded.append(np.frombuffer(command.audio, dtype="<f4"))
-    return np.concatenate(decoded) * 32768, elapsed_ns
+    cpu_ns: list[int] = []
+    session = await open_harness(extra_body={"silence_continuation": False})
+    handle_append = session.runner._on_append_audio
+    handled = asyncio.Event()
+
+    async def handle(*args: object, **kwargs: object) -> None:
+        await handle_append(*args, **kwargs)
+        handled.set()
+
+    session.runner._on_append_audio = handle
+    try:
+        for start in range(0, tone.size, append_samples):
+            audio = base64.b64encode(tone[start : start + append_samples].tobytes()).decode("ascii")
+            event = {"type": "input_audio_buffer.append", "audio": audio, "sample_rate_hz": rate}
+            handled.clear()
+            started = time.process_time_ns()
+            session.submit(envelope.translate(event))
+            await handled.wait()
+            cpu_ns.append(time.process_time_ns() - started)
+        await session.settle()
+        payloads = [unit.prompt["model_intermediate_buffer"]["duplex"]["payload"] for unit in session.port.submissions]
+        units = np.concatenate([np.frombuffer(base64.b64decode(payload["audio"]), "<f4") for payload in payloads])
+        rest = session.runner.model_state.audio_buffer.pending_byte_count // 4
+        return units * 32768, rest, cpu_ns
+    finally:
+        await close_harness(session)
 
 
-def main() -> None:
+async def main() -> None:
     args = parse_args()
     print(f"vllm_omni={os.path.dirname(vllm_omni.__file__)}")
     print(f"python={platform.python_version()} numpy={np.__version__}")
     print(f"platform={platform.platform()} cpus={os.cpu_count()}")
     print(f"seconds={args.seconds} rounds={args.rounds}")
-    print("rate_hz,append_samples,median_us,max_error,extra_ms")
+    print("rate_hz,append_samples,median_cpu_us,max_error,extra_ms")
     for rate in args.rates:
         tone = (9000 * np.sin(2 * np.pi * 440 * np.arange(rate * args.seconds) / rate)).astype("<i2")
-        whole, _ = send(tone, rate, tone.size)
-        for append_samples in (rate // 50, 1024):
-            elapsed_ns: list[int] = []
+        whole, _, _ = await send(tone, rate, tone.size)
+        for append_samples in (rate // 50, 1024, rate // 5, rate):
+            cpu_ns: list[int] = []
             for _ in range(args.rounds):
-                joined, appends_ns = send(tone, rate, append_samples)
-                elapsed_ns += appends_ns
-            median_us = statistics.median(elapsed_ns) / 1000
-            shared = min(joined.size, whole.size)
-            max_error = np.abs(joined[:shared] - whole[:shared]).max()
-            extra_ms = (joined.size - whole.size) / 16
+                units, rest, appends_ns = await send(tone, rate, append_samples)
+                cpu_ns += appends_ns
+            median_us = statistics.median(cpu_ns) / 1000
+            shared = min(units.size, whole.size)
+            max_error = np.abs(units[:shared] - whole[:shared]).max()
+            extra_ms = (units.size + rest - whole.size) / 16
             print(f"{rate},{append_samples},{median_us:.1f},{max_error:.0f},{extra_ms:.2f}")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
