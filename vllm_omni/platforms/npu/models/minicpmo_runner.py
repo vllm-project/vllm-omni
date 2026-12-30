@@ -30,11 +30,14 @@ from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
 logger = init_logger(__name__)
 
+_MAX_ALIGNED_PREFILL_TOKENS = 256
+
 _RETIRED_PREFILL_DECODE_OPTIONS = {
+    "minicpmo_prefill_graph_startup",
     "minicpmo_long_prefill_eager",
     "minicpmo_talker_short_prefill_eager",
     "minicpmo_talker_hybrid_context",
@@ -47,20 +50,6 @@ def _supports_talker_fused_frame(config: VllmConfig) -> bool:
     """Return True when the Talker can capture TND attention with ``pse_shift``."""
     # Ascend 950 FIA rejects pse_shift with the TND layout (EZ0037); keep per-frame replay there.
     return is_minicpmo_talker(config) and not is_a5()
-
-
-def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) -> bool:
-    model = config.model_config
-    if (
-        model.model_stage != "llm"
-        or "MiniCPMO45OmniForConditionalGeneration" not in (model.architectures or ())
-        or not batch.has_prefill
-        or batch.is_dummy
-    ):
-        return False
-    prefill = batch.is_prefilling_np
-    long_prefill = (batch.prefill_len_np > config.scheduler_config.max_num_batched_tokens) & prefill
-    return bool(long_prefill.any() and (~prefill).any())
 
 
 def _optional_import(module_name: str):
@@ -120,15 +109,20 @@ def _align_prefill_graphs(config: VllmConfig) -> None:
     if compilation.cudagraph_mode != CUDAGraphMode.FULL:
         return
     sizes = compilation.prefill_cudagraph_capture_token_sizes
-    if not sizes or sizes != compilation.cudagraph_capture_sizes:
+    if not sizes:
         return
-    boundaries = range(16, max(sizes) + 1, 16)
-    if not set(boundaries).issubset(sizes):
-        return
-    buckets = {n for n in sizes if n < 16 or n + 8 not in boundaries}
-    buckets.update(end - 1 for end in boundaries)
+    shared = sizes == compilation.cudagraph_capture_sizes
+    buckets = {n for n in sizes if n <= _MAX_ALIGNED_PREFILL_TOKENS}
+    limit = max(buckets, default=0)
+    boundaries = range(16, limit + 1, 16)
+    if shared and buckets.issuperset(boundaries):
+        buckets.difference_update(end - 8 for end in boundaries if end > 16)
+        buckets.update(end - 1 for end in boundaries)
     compilation.prefill_cudagraph_capture_token_sizes = sorted(buckets)
-    compilation.cudagraph_capture_sizes = compilation.prefill_cudagraph_capture_token_sizes.copy()
+    compilation.max_prefill_cudagraph_capture_tokens = limit
+    if shared:
+        compilation.cudagraph_capture_sizes = compilation.prefill_cudagraph_capture_token_sizes.copy()
+        compilation.max_cudagraph_capture_size = limit
 
 
 class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
@@ -248,26 +242,35 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         finally:
             self._omni_kstep_dummy_profile = was_profile
 
+    def _requires_eager_prefill(self, batch: BatchReqState) -> bool:
+        if not batch.has_prefill or self.model_config.model_stage != "llm":
+            return False
+        if self._visual_a16_prefill and self._visual_a16_reqs.issuperset(batch.req_ids):
+            return True
+        if len(batch.req_ids) < 2:
+            return False
+        # A mixed long prefill can change the stop token near the context limit.
+        prefill = batch.is_prefilling_np
+        return not prefill.all() and bool(
+            (batch.prefill_len_np[prefill] > self.vllm_config.scheduler_config.max_num_batched_tokens).any()
+        )
+
     def _call_model(self, model_inputs, *, input_batch, batch_desc):
         if (
             self._visual_a16_prefill
             and input_batch.has_prefill
             and not input_batch.is_dummy
             and input_batch.req_ids
-            and all(req_id in self._visual_a16_reqs for req_id in input_batch.req_ids)
+            and self._visual_a16_reqs.issuperset(input_batch.req_ids)
         ):
             from vllm_omni.platforms.npu.models import minicpmo_visual_precision
 
-            context = get_forward_context()
-            previous = context.skip_compiled
-            context.skip_compiled = True
             minicpmo_visual_precision.visual_prefill_active = True
             logger.info_once("MiniCPM-o uses W8A16 for all-visual prefill")
             try:
                 return super()._call_model(model_inputs, input_batch=input_batch, batch_desc=batch_desc)
             finally:
                 minicpmo_visual_precision.visual_prefill_active = False
-                context.skip_compiled = previous
         if self._kstep_active():
             if input_batch.has_prefill:
                 output = self._call_talker_prefill(model_inputs, input_batch, batch_desc)
@@ -276,17 +279,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             kstep_output = self._run_kstep_frames(model_inputs, input_batch)
             if kstep_output is not None:
                 return kstep_output
-        if _minicpmo_mixed_long_prefill(self.vllm_config, input_batch):
-            # Pure prefill stays compiled. The mixed shape can change the point
-            # at which a near-limit request emits its stop token.
-            logger.info_once("MiniCPM-o Thinker uses eager execution for mixed long prefill")
-            context = get_forward_context()
-            previous = context.skip_compiled
-            context.skip_compiled = True
-            try:
-                return super()._call_model(model_inputs, input_batch=input_batch, batch_desc=batch_desc)
-            finally:
-                context.skip_compiled = previous
         return super()._call_model(model_inputs, input_batch=input_batch, batch_desc=batch_desc)
 
     def _call_talker_prefill(self, model_inputs, input_batch, batch_desc):

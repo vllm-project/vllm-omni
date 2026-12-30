@@ -12,7 +12,7 @@ pytest.importorskip("vllm_ascend")
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NATIVE_ROPE_CONTEXT
 from vllm_omni.platforms.npu.models import minicpmo_runner
-from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner, _minicpmo_mixed_long_prefill
+from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
 from vllm_omni.platforms.npu.worker import prefill_graph
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
@@ -20,7 +20,7 @@ from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("sizes", [[1, 2, 4, *range(8, 100, 8), 101], [16, 48]])
+@pytest.mark.parametrize("sizes", [[1, 2, 4, *range(8, 100, 8), 101], [16, 48], [*range(8, 1025, 8)]])
 def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
     compilation = SimpleNamespace(
         cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
@@ -33,36 +33,61 @@ def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
     if sizes == [16, 48]:
         assert buckets == sizes
         return
-    assert buckets[-1] == sizes[-1]
-    for length in range(1, sizes[-1] + 1):
+    assert buckets[-1] == compilation.max_prefill_cudagraph_capture_tokens == min(sizes[-1], 256)
+    for length in range(1, buckets[-1] + 1):
         padded = next(n for n in buckets if n >= length)
         assert (length % 16 == 0) == (padded % 16 == 0)
         assert padded - length < 16
 
 
 @pytest.mark.parametrize(
-    ("lengths", "prefilling", "is_dummy", "stage", "expected"),
+    ("lengths", "prefilling", "stage", "expected"),
     [
-        ([39958], [True], False, "llm", False),
-        ([39958, 39925], [True, True], False, "llm", False),
-        ([39958, 39925], [True, False], False, "llm", True),
-        ([8192, 39925], [True, False], False, "llm", False),
-        ([39958, 39925], [True, False], True, "llm", False),
-        ([39958, 39925], [True, False], False, "tts", False),
+        ([39958], [True], "llm", False),
+        ([39958, 39925], [True, True], "llm", False),
+        ([39958, 39925], [True, False], "llm", True),
+        ([8192, 39925], [True, False], "llm", False),
+        ([39958, 39925], [True, False], "tts", False),
     ],
 )
-def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefilling, is_dummy, stage, expected):
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(model_stage=stage, architectures=["MiniCPMO45OmniForConditionalGeneration"]),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
-    )
+def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefilling, stage, expected):
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage=stage)
+    runner.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_batched_tokens=8192))
+    runner._visual_a16_prefill = False
     batch = SimpleNamespace(
+        req_ids=[str(i) for i in range(len(lengths))],
         has_prefill=any(prefilling),
-        is_dummy=is_dummy,
         is_prefilling_np=np.array(prefilling),
         prefill_len_np=np.array(lengths),
     )
-    assert _minicpmo_mixed_long_prefill(config, batch) is expected
+    assert runner._requires_eager_prefill(batch) is expected
+
+
+def test_visual_a16_prefill_bypasses_graph_and_restores_precision(monkeypatch):
+    from vllm_omni.platforms.npu.models import minicpmo_visual_precision
+
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage="llm")
+    runner._visual_a16_prefill = True
+    runner._visual_a16_reqs = {"image"}
+    batch = SimpleNamespace(req_ids=["image"], has_prefill=True, is_dummy=False)
+    assert runner._requires_eager_prefill(batch)
+
+    def forward(*args, **kwargs):
+        assert minicpmo_visual_precision.visual_prefill_active
+        raise RuntimeError("forward failed")
+
+    monkeypatch.setattr(NPUOmniARModelRunner, "_call_model", forward)
+    with pytest.raises(RuntimeError, match="forward failed"):
+        runner._call_model({}, input_batch=batch, batch_desc=None)
+    assert not minicpmo_visual_precision.visual_prefill_active
+
+    batch.has_prefill = False
+    assert not runner._requires_eager_prefill(batch)
+    batch.has_prefill = True
+    batch.req_ids = ["text"]
+    assert not runner._requires_eager_prefill(batch)
 
 
 @pytest.mark.parametrize(

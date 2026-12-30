@@ -63,6 +63,7 @@ from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
     from vllm_omni.outputs import OmniModelRunnerOutput
@@ -798,6 +799,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         kwargs.pop("num_actual_tokens", None)
         return set_forward_context(attn_metadata, vllm_config, **kwargs)
 
+    def _requires_eager_prefill(self, batch: BatchReqState) -> bool:
+        """Allow model-specific prefill paths to opt out before graph dispatch."""
+        return False
+
     def _dispatch_batch_descriptor(
         self,
         *,
@@ -1067,6 +1072,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # Encoder-decoder models: disable compilation when encoder inputs
         # are scheduled (dynamic cross-attention cache updates).
         skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
+        if batch_req_state is not None:
+            skip_compiled = skip_compiled or self._requires_eager_prefill(batch_req_state)
         decode_guard = getattr(self.model_state, "can_replay_decode", None)
         if decode_guard is not None and not dummy_run and not getattr(self, "_exclude_full_graph", True):
             skip_compiled = (
