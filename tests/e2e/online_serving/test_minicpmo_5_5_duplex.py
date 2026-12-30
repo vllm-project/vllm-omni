@@ -97,18 +97,27 @@ def test_duplex_video_and_speech(omni_server, tmp_path: Path) -> None:
     assert result["all_audio_responses_have_transcript"]
 
 
-@pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
-@pytest.mark.parametrize("tools", [False, True])
-def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
+def _run_cancel_probe(
+    omni_server,
+    tools: bool,
+    *,
+    modalities: tuple[str, ...] = ("text", "audio"),
+) -> None:
     args = argparse.Namespace(
         url=realtime_url(omni_server),
         model=omni_server.model,
         question_wav=validated_input_wav(),
         interrupt_wav=validated_soft_interrupt_wav(),
     )
-    asyncio.run(asyncio.wait_for(probe(args, tools), timeout=120))
+    asyncio.run(asyncio.wait_for(probe(args, tools, modalities=modalities), timeout=120))
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
+@pytest.mark.parametrize("tools", [False, True])
+def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
+    _run_cancel_probe(omni_server, tools)
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=2)
@@ -122,10 +131,4 @@ def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
     ],
 )
 def test_duplex_thinker_cancel_and_reply_npu(omni_server, tools: bool) -> None:
-    args = argparse.Namespace(
-        url=realtime_url(omni_server),
-        model=omni_server.model,
-        question_wav=validated_input_wav(),
-        interrupt_wav=validated_soft_interrupt_wav(),
-    )
-    asyncio.run(asyncio.wait_for(probe(args, tools, modalities=("text",)), timeout=120))
+    _run_cancel_probe(omni_server, tools, modalities=("text",))

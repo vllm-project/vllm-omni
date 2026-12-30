@@ -32,6 +32,7 @@ stages:
       max_tokens: 4096
       seed: 42
       detokenize: false
+      stop_token_ids: [6561]
 
 platforms:
   cuda:
@@ -41,6 +42,17 @@ platforms:
         compilation_config: null
         speculative_config: null
         async_scheduling: null
+        attention_backend: null
+        max_logprobs: null
+        kv_cache_memory_bytes: null
+        hf_overrides:
+          rope_parameters:
+            rope_type: default
+          text_config:
+            rope_parameters:
+              mrope_section: null
+          duplex_talker_nonterminal_graph: false
+          duplex_talker_backbone_graph: false
         default_sampling_params:
           stop_token_ids: [6561]
   npu:
@@ -63,8 +75,6 @@ platforms:
         kv_cache_memory_bytes: 536870912
         enable_flashinfer_autotune: false
         compilation_config: *npu_eager
-        default_sampling_params:
-          stop_token_ids: [6561]
       - stage_id: 2
         async_scheduling: false
         enable_flashinfer_autotune: false

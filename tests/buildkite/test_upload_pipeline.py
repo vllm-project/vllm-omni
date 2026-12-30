@@ -833,6 +833,7 @@ def test_minicpmo_5_5_npu_job_selection():
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
         "vllm_omni/platforms/npu/models/minicpmo_5_5_model_state.py",
+        "vllm_omni/platforms/npu/models/minicpmo_worker.py",
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "docker/Dockerfile.npu.ci",
     ):
@@ -840,6 +841,7 @@ def test_minicpmo_5_5_npu_job_selection():
     assert selected("tests/e2e/minicpmo_5_5_turn.yaml") == turn_jobs
     assert selected("tests/e2e/minicpmo_5_5_duplex_thinker_npu.yaml") == {duplex_job}
     assert selected("tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
+    assert selected("tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py") == {duplex_job}
     assert not selected("docker/Dockerfile.ci")
     assert not selected("vllm_omni/deploy/minicpmo_4_5.yaml")
 

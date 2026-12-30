@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Exercise response.cancel and a new spoken reply on the same 5.5 WebSocket."""
+"""Exercise response.cancel and a new spoken or text-only reply on the same 5.5 WebSocket."""
 
 import argparse
 import asyncio
