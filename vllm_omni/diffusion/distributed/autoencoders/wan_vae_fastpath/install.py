@@ -201,6 +201,8 @@ def install_wan_vae_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanV
     decoder = getattr(vae, "decoder", None)
     if type(decoder) is not family.decoder:
         return _skip(level, f"decoder is {type(decoder).__name__}, not {family.decoder.__name__}")
+    if getattr(vae, "_qwen_spatial_shard_config", None) is not None:
+        return _skip(level, "spatial-shard decode is already installed on this VAE")
     spatial = getattr(vae, "_vllm_omni_wan_spatial_shard_installed", False)
     executor = getattr(vae, "distributed_executor", None)
     parallel_mode = getattr(executor, "parallel_mode", "tile")
@@ -287,9 +289,12 @@ def _install_bindings(
             for dtype in (torch.bfloat16, torch.float16)
             if rn.silu_epilogue_is_exact(device, dtype, spatial_shard=spatial_shard)
         )
+    npu_convs = level == "channels_last" and getattr(vae, "_vllm_omni_wan_npu_fast_path", False)
     cfg = forwards.FastPathConfig(
         fused_silu_dtypes=fused_silu_dtypes,
-        channels_last=level == "channels_last",
+        channels_last=level == "channels_last" and not npu_convs,
+        single_frame_conv2d=npu_convs and encoder,
+        implicit_spatial_padding=npu_convs and not encoder,
         clone_encoder_shortcuts=clone_encoder_shortcuts,
         fuse_norm_cache=encoder,
         exact_bf16_norm=encoder,
@@ -310,7 +315,7 @@ def _install_bindings(
     # Preserve the output projection's validated formulation. Internal decoder
     # convolutions can use implicit padding under the channels-last tolerance
     # contract without allocating full-size first-use equivalence probes.
-    output_cfg = replace(tail_cfg if tail else cfg, verify_spatial_padding=True)
+    output_cfg = replace(tail_cfg if tail else cfg, verify_spatial_padding=True, implicit_spatial_padding=False)
 
     with ExitStack() as rollback:
         undo: list[Callable[[], None]] = []
@@ -413,8 +418,10 @@ def _install_bindings(
         return report
 
 
-def install_wan_vae_encoder_fastpath(vae: nn.Module, *, level: str = "lossless") -> WanVaeFastPathReport:
-    """Install on the residual, patchified Wan encoder used by Cosmos3.
+def install_wan_vae_encoder_fastpath(
+    vae: nn.Module, *, level: str = "lossless", allow_unpatched: bool = False
+) -> WanVaeFastPathReport:
+    """Install on the residual, patchified Wan encoder or an explicitly enabled unpatched Wan encoder.
 
     State and layouts are independent of the decoder installation. Spatial
     sharding only replaces decoder modules, so it does not exclude this path.
@@ -441,6 +448,16 @@ def install_wan_vae_encoder_fastpath(vae: nn.Module, *, level: str = "lossless")
     if family is not fam.WAN:
         return _install_family_encoder(vae, family, level, skip)
     config = vae.config
+    if (
+        allow_unpatched
+        and config.patch_size is None
+        and not config.is_residual
+        and config.in_channels == 3
+        and config.scale_factor_temporal == 4
+        and config.scale_factor_spatial == 8
+        and list(config.temperal_downsample) == [False, True, True]
+    ):
+        return _install_family_encoder(vae, family, level, skip)
     if not (
         config.is_residual
         and config.patch_size == 2
@@ -525,7 +542,7 @@ def install_wan_vae_encoder_fastpath(vae: nn.Module, *, level: str = "lossless")
 def _install_family_encoder(
     vae: nn.Module, family: fam.WanVaeFamily, level: str, skip: Callable[[str], WanVaeFastPathReport]
 ) -> WanVaeFastPathReport:
-    """The encoder fast path for a non-diffusers-Wan family: causal convs, residual blocks and norms.
+    """The encoder fast path for a non-patchified family: causal convs, residual blocks and norms.
 
     The Cosmos3-specific encoder forwards (patchified chunk assembly, residual down blocks) are not used; the encoder
     and its down blocks keep their reference forwards and call the bound modules.
