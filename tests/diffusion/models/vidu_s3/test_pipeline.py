@@ -161,6 +161,14 @@ def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
         ViduS3Pipeline(od_config=od_config)
 
 
+@pytest.mark.parametrize("value", ["yes", True])
+def test_refiner_video_qk_option_rejects_invalid_config(tmp_path, value):
+    cfg = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig())
+    cfg.model_config["fuse_refiner_video_qk"] = value
+    with pytest.raises(ValueError, match="fuse_refiner_video_qk"):
+        ViduS3Pipeline(od_config=cfg)
+
+
 @pytest.mark.parametrize("variant", ["avatar-mini", "editing-pro"])
 @pytest.mark.parametrize("backbone", [False, True])
 def test_online_refiner_is_independent(tmp_path, monkeypatch, variant, backbone):
@@ -1885,6 +1893,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.expert_int8_weights = False
     pipe.fp8_linear = "off"
     pipe.sm90_int8_kernel = False
+    pipe.fuse_refiner_video_qk = False
     pipe.avatar_cuda_graph = False
     pipe.refiner_cuda_graph = False
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)

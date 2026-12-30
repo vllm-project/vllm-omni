@@ -1220,3 +1220,31 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("device", [_ASCEND[0]], indirect=True)
+@pytest.mark.parametrize("tokens", [1, 33, 65])
+def test_refiner_video_qk(device, tokens):
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
+    from vllm_omni.platforms.npu.models.vidu_s3 import _is_910b
+    from vllm_omni.platforms.npu.models.vidu_s3_refiner import try_refiner_video_qk
+
+    if not _is_910b(device):
+        pytest.skip("Requires Ascend 910B")
+    generator = torch.Generator().manual_seed(7)
+    qkv = torch.randn(tokens, 3, 1, 3, 128, generator=generator).to(device, torch.bfloat16)
+    original = qkv.clone()
+    weights = torch.randn(2, 128, generator=generator).to(device, torch.bfloat16)
+    angles = torch.randn(tokens, 64, generator=generator).to(device)
+    phases = RotaryPhases(angles.cos(), angles.sin(), (32, 48, 48))
+    result = try_refiner_video_qk(qkv, *weights, phases)
+    assert result is not None
+    for actual, x, weight in zip(result, qkv.permute(2, 1, 0, 3, 4).unbind(-2)[:2], weights, strict=True):
+        expected = apply_rotary(
+            x, phases, norm_weight=weight, apply_norm=True, intermediate_cast=False, output_dtype=x.dtype
+        )
+        torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
+    assert torch.equal(qkv, original)
+    assert try_refiner_video_qk(qkv.float(), *weights, phases) is None
+    assert try_refiner_video_qk(qkv, *weights, phases._replace(widths=(64, 32, 32))) is None
+    assert try_refiner_video_qk(qkv.expand(-1, -1, 2, -1, -1), *weights, phases) is None

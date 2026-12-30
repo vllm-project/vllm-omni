@@ -333,6 +333,7 @@ class RefinerAttention(nn.Module):
     ):
         super().__init__()
         self.cp_group = cp_group
+        self.fuse_video_qk = False
         self.heads, self.head_dim = heads, hidden // heads
         cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
         self.local_heads = heads // cp_size
@@ -369,23 +370,31 @@ class RefinerAttention(nn.Module):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
-        # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
-        q = apply_rotary(
-            q,
-            video_rope,
-            norm_weight=self.q_layernorm.weight,
-            apply_norm=True,
-            intermediate_cast=False,
-            output_dtype=q.dtype,
-        )
-        k = apply_rotary(
-            k,
-            video_rope,
-            norm_weight=self.k_layernorm.weight,
-            apply_norm=True,
-            intermediate_cast=False,
-            output_dtype=k.dtype,
-        )
+        fused = None
+        if self.fuse_video_qk:
+            from vllm_omni.platforms.npu.models.vidu_s3_refiner import try_refiner_video_qk
+
+            fused = try_refiner_video_qk(qkv, self.q_layernorm.weight, self.k_layernorm.weight, video_rope)
+        if fused is not None:
+            q, k = fused
+        else:
+            # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
+            q = apply_rotary(
+                q,
+                video_rope,
+                norm_weight=self.q_layernorm.weight,
+                apply_norm=True,
+                intermediate_cast=False,
+                output_dtype=q.dtype,
+            )
+            k = apply_rotary(
+                k,
+                video_rope,
+                norm_weight=self.k_layernorm.weight,
+                apply_norm=True,
+                intermediate_cast=False,
+                output_dtype=k.dtype,
+            )
         if audio is not None:
             band = slice(self.head_start, self.head_start + self.local_heads)
             aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]

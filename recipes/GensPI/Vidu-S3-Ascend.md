@@ -145,6 +145,23 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
+## Optional Avatar Mini refiner video Q/K fusion on Ascend A2
+
+For a single 910B with Triton Ascend, set the following fields in the
+diffusion configuration and keep the parallel world size at one.
+
+```yaml
+model_config:
+  model_variant: avatar-mini
+  fuse_refiner_video_qk: true
+```
+
+This option defaults to false. It combines video Q/K RMSNorm and three-axis
+RoPE in FP32 before storing BF16 outputs. V and audio processing are unchanged.
+Other NPU models and unsupported layouts use the original operations.
+Reduction order can affect rounding. Compare generated video with the option
+disabled before adopting it for a workload.
+
 ## Avatar Mini VAE on Ascend A2
 
 For Vidu S3 Avatar Mini, set `model_config.enable_vae_fast_path` to
