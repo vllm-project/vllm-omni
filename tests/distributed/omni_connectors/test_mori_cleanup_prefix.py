@@ -110,13 +110,17 @@ def test_cleanup_prefix_reclaims_unread_mori_buffer_before_ttl(mori_sender):
 
 
 def test_query_alone_does_not_claim_chunk(mori_sender):
-    assert mori_sender.put("0", "1", "a_0_0", torch.ones(1))[0]
+    data = torch.ones(1)
+    assert mori_sender.put("0", "1", "a_0_0", data)[0]
     full_key = mori.MoriTransferEngineConnector._make_key("a_0_0", "0", "1")
     query_payload = mori.QUERY_INFO + msgspec.msgpack.encode(mori.QueryRequest(full_key))
 
     responses: Queue[tuple[bytes, bytes]] = Queue()
     mori_sender._handle_pull_request(responses, "", b"id", query_payload)
-    assert responses.get_nowait()[1] != mori.INFO_NOT_FOUND
+    reply = msgspec.msgpack.decode(responses.get_nowait()[1], type=mori.QueryResponse)
+    assert reply.request_id == full_key
+    assert reply.data_size == data.nbytes
+    assert reply.is_fast_path is True
     assert not mori_sender._in_flight_buffers
     assert mori_sender.cleanup_prefix("a_0_") == 1
     assert mori_sender.allocator.free_blocks == [(0, 4096)]
