@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.sampling_params import SamplingParams
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
@@ -16,7 +17,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas, a
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY, DuplexOptions
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin, frame_grid, vision_slots
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import TOOLS, tool_definitions
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import TOOLS, ToolProtocol, tool_definitions
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -241,6 +242,57 @@ def test_media_only_input_capabilities():
     assert capabilities.accepts_input_modality("video")
     assert not capabilities.accepts_input_modality("text")
     assert not capabilities.supports_chat_completions
+
+
+@pytest.mark.parametrize(
+    "with_tools,explicit,temperature,speech_budget,stage0_budget",
+    [
+        pytest.param(False, False, 0.7, 20, 20, id="default-no-tools"),
+        pytest.param(True, False, 0.0, 24, 74, id="default-tools"),
+        pytest.param(False, True, 0.0, 20, 20, id="explicit-no-tools"),
+        pytest.param(True, True, 0.0, 20, 70, id="explicit-tools"),
+    ],
+)
+async def test_session_initial_sampling_and_token_budgets(
+    mocker, with_tools, explicit, temperature, speech_budget, stage0_budget
+):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    tokenizer = SimpleNamespace(encode=lambda text, **kw: [1], convert_tokens_to_ids=lambda token: 1)
+    mocker.patch.object(plugin, "_tokenizer_for", return_value=tokenizer)
+    protocol = SimpleNamespace(context=lambda *args: ([1], [2]), stop=3)
+    mocker.patch.object(ToolProtocol, "from_model", return_value=protocol)
+
+    session: dict[str, object] = {"output_modalities": ["text"]}
+    if with_tools:
+        session["tools"] = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+    if explicit:
+        session.update(
+            temperature=0.0,
+            top_k=7,
+            top_p=0.75,
+            extra_body={"max_new_speak_tokens_per_chunk": 20, "repetition_penalty": 1.1},
+        )
+    config = DuplexSessionConfig.from_realtime(session)
+    runtime = await plugin.prepare_runtime_config(config)
+    if with_tools:
+        assert runtime[TOOLS] == tool_definitions(config.extra_body["realtime_tools"])
+    else:
+        assert TOOLS not in runtime
+
+    assert runtime[OPTIONS_KEY]["max_new_speak_tokens_per_chunk"] == speech_budget
+    assert runtime["duplex_stage_max_tokens"]["0"] == stage0_budget
+    (stage0,) = plugin.configure_sampling_params(runtime_config=runtime, defaults=(SamplingParams(),))
+    assert stage0.max_tokens == stage0_budget
+    expected = {
+        "temperature": temperature,
+        "top_k": 7 if explicit else 100,
+        "top_p": 0.75 if explicit else 0.8,
+        "repetition_penalty": 1.1 if explicit else 1.05,
+    }
+    for name, value in expected.items():
+        assert runtime[OPTIONS_KEY][name] == value
+        assert runtime["duplex_stage_sampling_params"]["0"][name] == value
+        assert getattr(stage0, name) == value
 
 
 async def test_session_sampling_overrides_and_reset():
