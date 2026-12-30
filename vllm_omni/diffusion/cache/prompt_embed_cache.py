@@ -267,14 +267,20 @@ def install_prompt_embed_cache(
 
     By default this wraps ``encode_prompt`` and keys by argument identity.
     Pipelines with ``manages_prompt_embed_cache`` use ``_prompt_embed_cache``
-    directly. Returns the existing cache if already installed, or ``None``
-    if the pipeline has no supported encoding entry point.
+    directly. Pipelines whose conditioning depends on request state outside
+    the arguments can set ``supports_prompt_embed_cache = False`` to opt out.
+    Returns the existing cache if already installed, or ``None`` if the
+    pipeline opts out or has no supported encoding entry point.
     """
     existing = getattr(pipeline, "_prompt_embed_cache", None)
     if existing is not None:
         return existing
 
     tag = model_tag or type(pipeline).__name__
+    if getattr(pipeline, "supports_prompt_embed_cache", True) is False:
+        logger.info("Skipping prompt-embed cache for %s (supports_prompt_embed_cache=False).", tag)
+        return None
+
     cache: PromptEmbedCache | None
     if getattr(pipeline, "manages_prompt_embed_cache", False) is True:
         cache = PromptEmbedCache(max_size=max_size, enabled=enabled)

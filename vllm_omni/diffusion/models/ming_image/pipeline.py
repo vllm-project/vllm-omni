@@ -103,6 +103,7 @@ class MingImageDiffusionPipeline(ZImagePipeline):
     """Ming-Image component adapter around the canonical Z-Image loop."""
 
     supports_request_batch = False
+    supports_prompt_embed_cache: ClassVar[bool] = False
 
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["conditioning"]

@@ -30,7 +30,9 @@ from vllm_omni.diffusion.cache.prompt_embed_cache import (
     _detach_output,
     _hashable,
     install_prompt_embed_cache,
+    new_prompt_embed_cache_stats,
     resolve_prompt_embed_cache_config,
+    track_prompt_embed_cache_stats,
     uninstall_prompt_embed_cache,
 )
 
@@ -331,8 +333,11 @@ class TestInstallAndUninstall:
 
         assert install_prompt_embed_cache(Empty()) is None
 
-    def test_cache_hits_on_identical_args(self):
+    @pytest.mark.parametrize("explicit_support", [False, True], ids=["default", "supported"])
+    def test_cache_hits_on_identical_args(self, monkeypatch, explicit_support):
         pipe = _FakePipeline()
+        if explicit_support:
+            monkeypatch.setattr(pipe, "supports_prompt_embed_cache", True, raising=False)
         cache = install_prompt_embed_cache(pipe, max_size=4)
         assert cache is not None
 
@@ -346,6 +351,31 @@ class TestInstallAndUninstall:
         assert stats["hits"] == 1
         assert stats["misses"] == 1
         assert stats["bypassed"] == 0
+
+    def test_runner_reports_unsupported_cache_as_disabled(self):
+        from vllm_omni.diffusion.data import OmniDiffusionConfig
+        from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+        class UncachedPipeline(_FakePipeline):
+            supports_prompt_embed_cache = False
+
+        runner = object.__new__(DiffusionModelRunner)
+        runner.od_config = OmniDiffusionConfig(enable_execution_summary=True)
+        runner.pipeline = UncachedPipeline()
+        runner._install_runtime_services(enable_pec=True, pec_size=4)
+
+        stats = new_prompt_embed_cache_stats()
+        with track_prompt_embed_cache_stats(stats):
+            runner.pipeline.encode_prompt("cat")
+            runner.pipeline.encode_prompt("cat")
+
+        assert runner.pipeline.call_count == 2
+        assert runner.prompt_embed_cache is None
+        runner.clear_prompt_embed_cache()
+        assert runner.get_prompt_embed_cache_stats() is None
+        runtime = runner._request_execution_runtime(None, stats)
+        assert runtime["prompt_embed_cache"] is False
+        assert runtime["prompt_embed_cache_stats"] == {"hits": 0, "misses": 0, "bypassed": 0}
 
     def test_positional_and_keyword_share_cache_slot(self):
         pipe = _FakePipeline()

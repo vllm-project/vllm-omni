@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -70,6 +70,7 @@ class MingImagePipeline(ZImagePipeline):
     """
 
     supports_request_batch = False
+    supports_prompt_embed_cache: ClassVar[bool] = False
 
     def __init__(
         self,
