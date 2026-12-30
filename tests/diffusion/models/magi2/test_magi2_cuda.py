@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -712,3 +714,255 @@ def test_fp8_routed_kernels_accept_narrow_uint8_and_int8_ids():
         out = routed_experts(x, probs, idx, w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
         ref = routed_experts(x, probs, idx.to(torch.int64), w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
         torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@pytest.mark.parametrize("rows,features", [(0, 6144), (1, 12), (301, 1024), (301, 1025), (301, 4100), (64, 6144)])
+def test_mhc_post_mix_4_stream_inplace_bit_exact_with_generic_kernel(rows, features):
+    from vllm.triton_utils import triton
+
+    s = _bf16(rows, 4, features, seed=21)
+    branch = _bf16(rows, features, seed=22)
+    h_post = _bf16(rows, 4, seed=23)
+    h_res = _fp32(rows, 4, 4, seed=24).softmax(-1).bfloat16()
+
+    generic = torch.empty_like(s)
+    if rows:
+        mhc_kernels._post_mix_kernel[(rows, triton.cdiv(features, mhc_kernels._MIX_BLOCK_C))](
+            s,
+            branch,
+            h_post,
+            h_res,
+            generic,
+            features,
+            s.stride(0),
+            s.stride(1),
+            branch.stride(0),
+            h_post.stride(0),
+            h_res.stride(0),
+            h_res.stride(1),
+            generic.stride(0),
+            generic.stride(1),
+            NUM_STREAMS=4,
+            BLOCK_C=mhc_kernels._MIX_BLOCK_C,
+            num_warps=4,
+        )
+
+    s_orig = s.clone()
+    with torch.inference_mode():
+        out_fresh = mhc_kernels.mhc_post_mix(s, branch, h_post, h_res, in_place=False)
+        assert out_fresh.data_ptr() != s.data_ptr() or rows == 0
+        assert torch.equal(s, s_orig)
+        assert torch.equal(out_fresh, generic)
+
+        s_mut = s.clone()
+        out_inplace = mhc_kernels.mhc_post_mix(s_mut, branch, h_post, h_res, in_place=True)
+        assert out_inplace.data_ptr() == s_mut.data_ptr()
+        assert torch.equal(out_inplace, generic)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+def test_mhc_post_mix_inplace_safety_guards():
+    rows, features = 64, 256
+    for streams in (2, 8):
+        s = _bf16(rows, streams, features, seed=30 + streams)
+        branch = _bf16(rows, features, seed=31)
+        h_post = _bf16(rows, streams, seed=32)
+        h_res = _fp32(rows, streams, streams, seed=33).softmax(-1).bfloat16()
+        snap = s.clone()
+        with torch.inference_mode():
+            out = mhc_kernels.mhc_post_mix(s, branch, h_post, h_res, in_place=True)
+        assert out.data_ptr() != s.data_ptr()
+        assert torch.equal(s, snap)
+        spread = torch.einsum("tn,tc->tnc", h_post.float(), branch.float())
+        eager = (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
+        exact = torch.einsum("tij,tjc->tic", h_res.double(), s.double()) + torch.einsum(
+            "tn,tc->tnc", h_post.double(), branch.double()
+        )
+        _assert_as_accurate(out, eager, exact)
+
+    s = _bf16(rows, 4, features, seed=40)
+    h_post = _bf16(rows, 4, seed=41)
+    h_res = _fp32(rows, 4, 4, seed=42).softmax(-1).bfloat16()
+    snap = s.clone()
+    aliased_cases = (
+        (s[:, 0], h_post, h_res),
+        (s.view(-1, features)[:rows], h_post, h_res),
+        (s[:, 0, :1].expand(rows, features), h_post, h_res),
+        (_bf16(rows, features, seed=45), s[:, 0, :4], h_res),
+        (_bf16(rows, features, seed=46), h_post, s[:, 0, :16].view(rows, 4, 4)),
+    )
+    for branch_arg, post_arg, res_arg in aliased_cases:
+        with torch.inference_mode():
+            ref = mhc_kernels.mhc_post_mix(snap, branch_arg.clone(), post_arg.clone(), res_arg.clone(), in_place=False)
+            out = mhc_kernels.mhc_post_mix(s, branch_arg, post_arg, res_arg, in_place=True)
+        assert out.data_ptr() != s.data_ptr()
+        assert torch.equal(s, snap)
+        assert torch.equal(out, ref)
+
+    branch = _bf16(rows, features, seed=44)
+    eye_res = torch.eye(4, device="cuda", dtype=torch.bfloat16).expand(rows, 4, 4).contiguous()
+    zero_post = torch.zeros((rows, 4), device="cuda", dtype=torch.bfloat16)
+    for s_noncontig in (
+        _bf16(rows, 4, features + 8, seed=47)[..., :features],
+        _bf16(rows, 4, 2 * features, seed=49)[..., ::2],
+    ):
+        snap_nc = s_noncontig.clone()
+        with torch.inference_mode():
+            ref_nc = mhc_kernels.mhc_post_mix(snap_nc.contiguous(), branch, h_post, h_res, in_place=False)
+            out_nc = mhc_kernels.mhc_post_mix(s_noncontig, branch, h_post, h_res, in_place=True)
+            out_id = mhc_kernels.mhc_post_mix(s_noncontig, branch, zero_post, eye_res, in_place=True)
+        assert out_nc.data_ptr() != s_noncontig.data_ptr()
+        assert torch.equal(s_noncontig, snap_nc)
+        assert torch.equal(out_nc, ref_nc)
+        assert torch.equal(out_id, snap_nc.contiguous())
+
+    s_grad = _bf16(rows, 4, features, seed=43)
+    snap_grad = s_grad.clone()
+    with torch.enable_grad():
+        out = mhc_kernels.mhc_post_mix(s_grad, branch, h_post, h_res, in_place=True)
+    assert out.data_ptr() != s_grad.data_ptr()
+    assert torch.equal(s_grad, snap_grad)
+
+    s_req = _bf16(rows, 4, features, seed=48).requires_grad_(True)
+    snap_req = s_req.detach().clone()
+    with torch.no_grad():
+        out_req = mhc_kernels.mhc_post_mix(s_req, branch, h_post, h_res, in_place=True)
+    assert out_req.data_ptr() != s_req.data_ptr()
+    assert torch.equal(s_req.detach(), snap_req)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+def test_mhc_post_mix_inplace_peak_memory_and_ownership_contracts(monkeypatch):
+    import weakref
+
+    rows, features = 8192, 6144
+    s = _bf16(rows, 4, features, seed=50)
+    branch = _bf16(rows, features, seed=51)
+    h_post = _bf16(rows, 4, seed=52)
+    h_res = _fp32(rows, 4, 4, seed=53).softmax(-1).bfloat16()
+    with torch.inference_mode():
+        _ = mhc_kernels.mhc_post_mix(s[:4].clone(), branch[:4], h_post[:4], h_res[:4], in_place=True)
+        torch.accelerator.synchronize()
+        torch.accelerator.reset_peak_memory_stats()
+        base_alloc = torch.accelerator.memory_allocated()
+        out = mhc_kernels.mhc_post_mix(s, branch, h_post, h_res, in_place=True)
+        torch.accelerator.synchronize()
+        peak_delta = torch.accelerator.max_memory_allocated() - base_alloc
+    assert out.data_ptr() == s.data_ptr()
+    assert peak_delta < 1 << 20
+
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+    model = Magi2Transformer(_tiny_config()).eval().cuda()
+    _initialize(model)
+    x, text, coords, modality, time_features, valid = [
+        t.cuda() if isinstance(t, torch.Tensor) else t for t in _inputs()
+    ]
+    ctx, rope, first, last = model.prepare_metadata(coords, modality, valid)
+
+    with torch.inference_mode():
+        borrowed = _bf16(modality.shape[0], model.config.virtual_width, seed=55)
+        snap = borrowed.clone()
+        _ = model.layers[0](borrowed, rope, ctx)
+        assert torch.equal(borrowed, snap)
+        _ = model.block(borrowed, rope, ctx)
+        assert torch.equal(borrowed, snap)
+
+        inplace_flags: list[bool] = []
+        orig_post = mhc_kernels.mhc_post_mix
+
+        def record_post(*args, in_place=False, **kwargs):
+            inplace_flags.append(in_place)
+            return orig_post(*args, in_place=in_place, **kwargs)
+
+        monkeypatch.setattr(mhc_kernels, "mhc_post_mix", record_post)
+        out_inplace = model(x, text, coords, modality, time_features, valid)
+        assert len(inplace_flags) == 2 * model.config.num_layers
+        assert all(inplace_flags)
+
+        monkeypatch.setattr(
+            mhc_kernels, "mhc_post_mix", lambda *args, in_place=False, **kwargs: orig_post(*args, in_place=False)
+        )
+        out_fresh = model(x, text, coords, modality, time_features, valid)
+        assert torch.equal(out_inplace, out_fresh)
+
+        monkeypatch.setattr(mhc_kernels, "mhc_post_mix", orig_post)
+        captured: list[torch.Tensor] = []
+        handle = model.layers[0].register_forward_hook(lambda _mod, _inp, output: captured.append(output))
+        try:
+            out_hooked = model(x, text, coords, modality, time_features, valid)
+        finally:
+            handle.remove()
+        assert torch.equal(out_hooked, out_fresh)
+        hidden = model.pre_adapter(x, text[first:last], ctx)
+        hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)
+        expected_l0 = model.layers[0](hidden, rope, ctx)
+        assert torch.equal(captured[0], expected_l0)
+
+        layer1_inputs: list[torch.Tensor] = []
+        handle_l1 = model.layers[1].register_forward_pre_hook(lambda _mod, args: layer1_inputs.append(args[0]))
+        try:
+            out_l1_hooked = model(x, text, coords, modality, time_features, valid)
+        finally:
+            handle_l1.remove()
+        assert torch.equal(out_l1_hooked, out_fresh)
+        assert torch.equal(layer1_inputs[0], expected_l0)
+
+        global_l0: list[torch.Tensor] = []
+        global_handle = torch.nn.modules.module.register_module_forward_hook(
+            lambda mod, _inp, output: global_l0.append(output) if mod is model.layers[0] else None
+        )
+        try:
+            out_global = model(x, text, coords, modality, time_features, valid)
+        finally:
+            global_handle.remove()
+        assert torch.equal(out_global, out_fresh)
+        assert torch.equal(global_l0[0], expected_l0)
+
+        oneshot_flags: list[bool] = []
+        oneshot_captured: list[torch.Tensor] = []
+        oneshot_saved: list[torch.Tensor] = []
+        oneshot_handle: list[Any] = []
+
+        def record_oneshot_post(*args, in_place=False, **kwargs):
+            oneshot_flags.append(in_place)
+            return orig_post(*args, in_place=in_place, **kwargs)
+
+        def oneshot_pre_adapter_hook(_mod, _inp, output):
+            oneshot_captured.append(output)
+            oneshot_saved.append(output[:, time_features.shape[-1] :].clone())
+            oneshot_handle[0].remove()
+
+        monkeypatch.setattr(mhc_kernels, "mhc_post_mix", record_oneshot_post)
+        oneshot_handle.append(model.pre_adapter.register_forward_hook(oneshot_pre_adapter_hook))
+        out_oneshot = model(x, text, coords, modality, time_features, valid)
+        monkeypatch.setattr(mhc_kernels, "mhc_post_mix", orig_post)
+        assert oneshot_flags[0] is False
+        assert torch.equal(out_oneshot, out_fresh)
+        assert torch.equal(oneshot_captured[0][:, time_features.shape[-1] :], oneshot_saved[0])
+
+        monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+        l0_ref: list[weakref.ReferenceType[torch.Tensor]] = []
+        l0_alive_at_l1_mlp: list[bool] = []
+        orig_l0_forward = model.layers[0].forward
+        orig_l1_mlp_forward = model.layers[1].mlp.forward
+
+        def track_l0(hs, r, c):
+            result = orig_l0_forward(hs, r, c)
+            l0_ref.append(weakref.ref(result))
+            return result
+
+        def check_l1_mlp(hs, c):
+            l0_alive_at_l1_mlp.append(l0_ref[-1]() is not None)
+            return orig_l1_mlp_forward(hs, c)
+
+        monkeypatch.setattr(
+            type(model.layers[0]),
+            "forward",
+            lambda self, hs, r, c: (
+                track_l0(hs, r, c) if self is model.layers[0] else orig_l0_forward.__func__(self, hs, r, c)
+            ),
+        )
+        monkeypatch.setattr(model.layers[1].mlp, "forward", check_l1_mlp)
+        _ = model(x, text, coords, modality, time_features, valid)
+        assert l0_alive_at_l1_mlp == [False]
