@@ -2189,11 +2189,11 @@ class Qwen3OmniMoeForConditionalGeneration(
         if stream is not None:
             try:
                 stream.warmup(self.code2wav, streaming_batch_sizes)
-            except RuntimeError as error:
+            except Exception as error:
                 if current_omni_platform.is_npu():
                     self.code2wav.release_cudagraph()
                     raise
-                if not is_recoverable_capture_error(error):
+                if not isinstance(error, RuntimeError) or not is_recoverable_capture_error(error):
                     raise
                 self.codec_stream = None
                 self.on_requests_finished = None
