@@ -83,6 +83,21 @@ def test_plain_chat_handoff_owns_talker_prompt_contract() -> None:
     assert info["meta"]["next_stage_prompt_len"] == 4
 
 
+@pytest.mark.parametrize(
+    "prompt_ids,stop", [([101, 151703, 102], 248101), ([101, 248100, 102], 248046), ([101, 248100], 248101)]
+)
+def test_o55_turn_handoff_uses_only_current_reply(prompt_ids, stop):
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts as o55_handoff
+
+    reply = [11, 151703, 151704, 151645, 12]
+    latent = torch.arange(len(prompt_ids) + len(reply) + 1, dtype=torch.float32).reshape(-1, 1)
+    source = _output(prompt_ids=prompt_ids, output_ids=[*reply, stop], latent=latent)
+    info = o55_handoff([source], prompt=[{}])[0]["model_intermediate_buffer"]
+    assert info["ids"]["tts"] == reply
+    hidden = torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"]))
+    torch.testing.assert_close(hidden, latent[len(prompt_ids) : -1])
+
+
 def test_plain_chat_handoff_uses_full_text_and_latent_after_streaming() -> None:
     latent = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     source = _output(prompt_ids=[101, 102], output_ids=[12], latent=latent)
@@ -425,6 +440,56 @@ def _native_source(prompt_ids, output_ids, row_ids, positions=None):
 def _native_handoff(source):
     context = SimpleNamespace(bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}})
     return llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+
+@pytest.mark.parametrize("content,suffix", [([], 1), ([21], 1), ([21, 9310], 2)])
+def test_o5_talker_keeps_one_codec_unit_per_handoff(content, suffix):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _DRAIN_NONE,
+        _native_duplex_chunk_budget,
+        _turn_end_drain_kind,
+    )
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts as o55_handoff
+
+    source, _ = _native_source(
+        prompt_ids=[101, 102],
+        output_ids=[9304, *content, 9308],
+        row_ids=[101, 102, 9304, *content],
+    )
+    source.outputs[0].multimodal_output["meta"]["duplex_tools_enabled"] = 0
+    context = StreamingInputState(
+        bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}},
+        source_token_decoder=lambda ids, **_: "unfinished" if 21 in ids else "",
+    )
+    prompt = o55_handoff([source], prompt=[{}], _streaming_context=context)[0]
+    meta = prompt["model_intermediate_buffer"]["meta"]
+    assert meta["turn_end"] is (suffix == 2)
+    assert meta["next_stage_prompt_len"] == len(prompt["prompt_token_ids"]) == len(content) + suffix
+    assert meta["next_stage_generation_tokens"] == 26
+    assert _native_duplex_chunk_budget(meta) == (26, 0)
+    assert _turn_end_drain_kind(True, meta) == _DRAIN_NONE
+    assert _native_duplex_chunk_budget({**meta, "turn_start": False}) == (26, 0 if suffix == 2 else 26)
+
+
+def test_o55_tool_unit_forwards_tts_pad_with_its_own_hidden_row() -> None:
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts as o55_handoff
+
+    spoken = [9304, 9311, 9308]
+    ids = [*spoken, 248160, 248161, 248163, 248162]
+    source, latent = _native_source([101], ids, [101, *ids[:-1]])
+    source.outputs[0].multimodal_output["meta"].update(
+        tts_pad_token_id=9311, spoken_end_token_id=248160, non_spoken_end_token_id=248162, duplex_tools_enabled=1
+    )
+    context = StreamingInputState(bridge_states={"duplex": {"epoch": 0, "model_turn_id": 1}})
+    (prompt,) = o55_handoff([source], prompt=[{}], _streaming_context=context)
+    info = prompt["model_intermediate_buffer"]
+    assert info["ids"]["tts"] == [9311]
+    assert torch.equal(unpack_handoff_tensor(info["hidden_states"]["tts"]), latent[2:3])
+    assert info["meta"]["next_stage_prompt_len"] == 2
+
+    previous, _ = _native_source([101], spoken, [101, *spoken[:-1]])
+    previous.outputs[0].multimodal_output["meta"]["tts_pad_token_id"] = 9311
+    assert llm2tts([previous], prompt=[{}], _streaming_context=StreamingInputState()) == []
 
 
 def test_native_duplex_packs_condition_rows_and_voice_reference() -> None:
@@ -1169,7 +1234,7 @@ def test_venus_mixed_delegate_zero_frames_reaches_tool_parser(split_delegate, tu
     from vllm_omni.model_executor.models.realtime_venus.duplex import VenusDataPlane
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import tts2code2wav_async_chunk
     from vllm_omni.outputs import OmniRequestOutput
-    from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
 
     context = StreamingInputState(
         bridge_states={"duplex": {"epoch": 0, "model_turn_id": 0}},

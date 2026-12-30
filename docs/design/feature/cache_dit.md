@@ -247,6 +247,7 @@ CUSTOM_DIT_ENABLERS.update(
         "Cosmos3OmniDiffusersPipeline": enable_cache_for_cosmos3,
         "Krea2Pipeline": enable_cache_for_krea2,
         "Magi2Pipeline": enable_cache_for_magi2,
+        "Magi2VideoPipeline": enable_cache_for_magi2,
         "MammothModa2DiTPipeline": enable_cache_for_mammothmoda2,
         "YourCustomPipeline": enable_cache_for_your_model,  # Add here
     }
@@ -331,6 +332,7 @@ Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
 | ------- | ------ | --------- | ------- |
+| **MAGI-2** | `cachedit.model_specific::enable_cache_for_magi2` | Nested Pattern 3 stack | Cache only `transformer.block.layers`. Refresh at admission and clear residuals on cancellation. Step mode requires one active request. |
 | **Standard DiT** | `cachedit.backend::enable_cache_for_dit` | Default enabler | Single transformer, automatic |
 | **Wan2.2** | `cachedit.model_specific::enable_cache_for_wan22` | Single or dual-transformer | Auto-detects mode based on transformer_2 presence |
 | **LongCat** | `cachedit.config::CacheDiTAdapterConfig` | Declarative block adapter | Two block lists in one transformer |

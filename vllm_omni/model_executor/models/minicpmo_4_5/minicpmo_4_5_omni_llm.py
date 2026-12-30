@@ -112,6 +112,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
@@ -2481,7 +2482,53 @@ class MiniCPMWhisperEncoder(WhisperEncoder):
 _MAX_FRAMES_PER_VIDEO = 64
 
 
-class MiniCPMO45OmniLLMProcessingInfo(BaseProcessingInfo):
+class MiniCPMOAudioPromptMixin:
+    """Omni-specific audio replacements and optional TTS suffix for both Thinkers."""
+
+    def with_tts_prompt(self, inputs: ProcessorInputs) -> ProcessorInputs:
+        """Consume Omni's optional TTS suffix before invoking the checkpoint processor."""
+        options = inputs.hf_processor_mm_kwargs
+        if not options.get("use_tts"):
+            return inputs
+        suffix = self.get_tokenizer().convert_tokens_to_ids(["<|spk_bos|>", "<|spk|>", "<|spk_eos|>", "<|tts_bos|>"])
+        return replace(
+            inputs,
+            prompt=[*inputs.prompt, *suffix],
+            hf_processor_mm_kwargs={k: v for k, v in options.items() if k != "use_tts"},
+        )
+
+    def get_audio_prompt_update(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_kwargs: Mapping[str, object],
+        *,
+        chunk_input: bool = False,
+    ) -> PromptReplacement:
+        """Align MiniCPM-o audio placeholders with pooled features or precomputed embeddings."""
+        tokenizer = self.get_tokenizer()
+        unk_id = tokenizer.convert_tokens_to_ids("<unk>")
+
+        def replacement(item_idx: int):
+            audios = mm_items.get_items("audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems))
+            if isinstance(audios, MiniCPMOAudioEmbeddingItems):
+                count = len(audios.get(item_idx)["audio_embeds"])
+                audio_len = self.get_audio_len_by_num_chunks(count)
+            else:
+                audio_len = audios.get_audio_length(item_idx)
+
+            text = self.get_audio_placeholder(audio_len, chunk_input=chunk_input)
+            if hf_kwargs.get("live_duplex_unit"):
+                text = text.replace("<|audio_start|>", "").replace("<|audio_end|>", "")
+            return PromptUpdateDetails.select_token_id(tokenizer.encode(text, add_special_tokens=False), unk_id)
+
+        return PromptReplacement(
+            modality="audio",
+            target=tokenizer.encode(self.audio_pattern, add_special_tokens=False),
+            replacement=replacement,
+        )
+
+
+class MiniCPMO45OmniLLMProcessingInfo(MiniCPMOAudioPromptMixin, BaseProcessingInfo):
     """Processing info for MiniCPM-o thinker multimodal processor."""
 
     audio_pattern = "(<audio>./</audio>)"
@@ -2547,22 +2594,6 @@ class MiniCPMO45OmniLLMProcessingInfo(BaseProcessingInfo):
         num_tokens_per_chunk = self.get_max_audio_tokens_per_chunk()
         return int(num_chunks * sampling_rate / num_tokens_per_chunk) + 1
 
-    def get_num_frames_with_most_features(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-    ) -> int:
-        max_images = mm_counts.get("image", 0)
-        max_videos = mm_counts.get("video", 0)
-        max_audios = mm_counts.get("audio", 0)
-
-        max_image_tokens = self.get_max_image_tokens() * max_images
-        max_audio_tokens = self.get_max_audio_tokens() * max_audios
-        max_total_frames = self.get_max_video_frames(seq_len - max_image_tokens - max_audio_tokens)
-        max_frames_per_video = min(max_total_frames // max(max_videos, 1), _MAX_FRAMES_PER_VIDEO)
-
-        return max(max_frames_per_video, 1)
-
     def get_hf_config(self):
         return self.ctx.get_hf_config()
 
@@ -2593,6 +2624,22 @@ class MiniCPMO45OmniLLMProcessingInfo(BaseProcessingInfo):
                 setattr(image_processor, attr, val.tolist())
 
         return hf_processor
+
+    def get_num_frames_with_most_features(
+        self,
+        seq_len: int,
+        mm_counts: Mapping[str, int],
+    ) -> int:
+        max_images = mm_counts.get("image", 0)
+        max_videos = mm_counts.get("video", 0)
+        max_audios = mm_counts.get("audio", 0)
+
+        max_image_tokens = self.get_max_image_tokens() * max_images
+        max_audio_tokens = self.get_max_audio_tokens() * max_audios
+        max_total_frames = self.get_max_video_frames(seq_len - max_image_tokens - max_audio_tokens)
+        max_frames_per_video = min(max_total_frames // max(max_videos, 1), _MAX_FRAMES_PER_VIDEO)
+
+        return max(max_frames_per_video, 1)
 
     def get_model_version(self) -> tuple[int, int]:
         # Required by the upstream MiniCPMV processor's prompt batching helper.
@@ -2905,21 +2952,8 @@ _REQUEST_ONLY_MM_KWARGS = frozenset({"use_tts", "live_duplex_unit"})
 class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45OmniLLMProcessingInfo]):
     """Multimodal processor for MiniCPM-o thinker stage."""
 
-    _TTS_SUFFIX = "<|spk_bos|><|spk|><|spk_eos|><|tts_bos|>"
-
     def apply(self, inputs, timing_ctx):
-        hf_processor_mm_kwargs = inputs.hf_processor_mm_kwargs
-        if hf_processor_mm_kwargs.get("use_tts", False):
-            tokenizer = self.info.get_tokenizer()
-            tts_ids = tokenizer.convert_tokens_to_ids(["<|spk_bos|>", "<|spk|>", "<|spk_eos|>", "<|tts_bos|>"])
-            inputs = replace(
-                inputs,
-                prompt=[*inputs.prompt, *tts_ids],
-                hf_processor_mm_kwargs={
-                    key: value for key, value in hf_processor_mm_kwargs.items() if key != "use_tts"
-                },
-            )
-        return super().apply(inputs, timing_ctx)
+        return super().apply(self.info.with_tts_prompt(inputs), timing_ctx)
 
     def _apply_hf_processor_main(
         self,
@@ -2980,18 +3014,6 @@ class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45Omn
                 use_image_id=False,
             )
             * num_frames
-        )
-
-    def get_audio_prompt_texts(
-        self,
-        audio_lens: int,
-        chunk_input: bool = False,  # it should be False to avoid different process
-        chunk_length: int = 1,
-    ) -> str:
-        return self.info.get_audio_placeholder(
-            audio_lens,
-            chunk_input=chunk_input,
-            chunk_length=chunk_length,
         )
 
     def process_audios(
@@ -3183,37 +3205,7 @@ class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45Omn
             for modality, pattern in placeholders
         ]
 
-        audio_placeholder = self.info.audio_pattern
-        # OpenAI Live duplex units carry bare audio embeddings after <unit>,
-        # without the chat format's <|audio_start|>/<|audio_end|> markers.
-        live_duplex_unit = bool(hf_processor_mm_kwargs.get("live_duplex_unit", False))
-
-        def get_audio_replacement(item_idx: int):
-            audios = mm_items.get_items("audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems))
-
-            if isinstance(audios, MiniCPMOAudioEmbeddingItems):
-                single_audio_embeds = audios.get(item_idx)["audio_embeds"]
-                # One item is ``(s, h)``, so its leading dim is the audio embedding count.
-                audio_len = self.info.get_audio_len_by_num_chunks(len(single_audio_embeds))
-            else:
-                audio_len = audios.get_audio_length(item_idx)
-
-            text = self.get_audio_prompt_texts(audio_len)
-            if live_duplex_unit:
-                text = text.replace("<|audio_start|>", "").replace("<|audio_end|>", "")
-            return _select_unk_positions(text)
-
-        return [
-            *base_updates,
-            PromptReplacement(
-                modality="audio",
-                target=tokenizer.encode(
-                    audio_placeholder,
-                    add_special_tokens=False,
-                ),
-                replacement=get_audio_replacement,
-            ),
-        ]
+        return [*base_updates, self.info.get_audio_prompt_update(mm_items, hf_processor_mm_kwargs)]
 
     def _get_mm_fields_config(
         self,

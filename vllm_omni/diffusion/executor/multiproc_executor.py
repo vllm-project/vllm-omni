@@ -12,8 +12,10 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
 
@@ -42,13 +44,35 @@ from vllm_omni.diffusion.sched.request_scheduler import (
 )
 from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.worker import WorkerProc
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms import OMNI_PLATFORM_ENV, current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _worker_platform_env(od_config: Any) -> Iterator[None]:
+    """Make spawned workers of a CPU stage resolve the host-CPU OmniPlatform.
+
+    The environment is only changed around ``Process.start()`` so other
+    stages launched from this process keep their accelerator platform.
+    """
+    if getattr(od_config, "execution_device", None) != "cpu":
+        yield
+        return
+    previous = os.environ.get(OMNI_PLATFORM_ENV)
+    os.environ[OMNI_PLATFORM_ENV] = "cpu"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(OMNI_PLATFORM_ENV, None)
+        else:
+            os.environ[OMNI_PLATFORM_ENV] = previous
+
 
 _DEQUEUE_TIMEOUT_S = 5.0
 _DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
@@ -58,6 +82,8 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+_RESULT_PUMP_IDLE_TIMEOUT_S = 1.0
+_RESULT_PUMP_RECHECK_S = 0.005
 
 
 @dataclass
@@ -66,7 +92,7 @@ class _ExecutorShutdownCleaner:
 
     broadcast_mq: MessageQueue | None = None
     num_workers: int = 0
-    processes: list[mp.Process] | None = None
+    processes: list[BaseProcess] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __call__(self) -> None:
@@ -136,7 +162,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     _rpc_wave_id: int = 0
 
     def _init_executor(self) -> None:
-        self._processes: list[mp.Process] = []
+        self._processes: list[BaseProcess] = []
         self._closed = False
         self._is_failed = False
         self._failure_callbacks: list[Callable[[], None]] = []
@@ -344,7 +370,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self,
         broadcast_handle: Handle,
         wake_events: list[Event],
-    ) -> tuple[list[mp.Process], list[Handle]]:
+    ) -> tuple[list[BaseProcess], list[Handle]]:
         od_config = self.od_config
         # The shared registry is only valid as a spawn argument. Request RPCs
         # serialize od_config with ordinary pickle, which cannot carry it.
@@ -359,7 +385,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         set_multiprocessing_worker_envs(local_world_size=num_gpus)
         mp.set_start_method("spawn", force=True)
         mp_context = getattr(self, "_mp_context", mp.get_context("spawn"))
-        processes = []
+        processes: list[BaseProcess] = []
 
         # Extract worker_extension_cls and custom_pipeline_args from od_config
         worker_extension_cls = od_config.worker_extension_cls
@@ -388,7 +414,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 daemon=True,
             )
             scheduler_pipe_readers.append(reader)
-            process.start()
+            if getattr(od_config, "execution_device", None) == "cpu":
+                with _worker_platform_env(od_config):
+                    process.start()
+            else:
+                process.start()
             processes.append(process)
 
         # Wait for all workers to be ready
@@ -707,6 +737,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             # Propagate async_output_id to per-request RunnerOutputs so the
             # engine waits in step_streaming() instead of blocking here.
             batch_id = result.async_output_id
+            if not batch_id:
+                raise RuntimeError("Batch COMPUTE_DONE requires an async_output_id")
             per_req_map: dict[str, str] = {}
             runner_outputs: list[RunnerOutput] = []
             for new_req in scheduler_output.scheduled_new_reqs:
@@ -933,14 +965,24 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         if result_mq is None:
             return
 
+        spin = getattr(result_mq, "_spin_condition", None)
+        after_read_timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
+        if spin is not None and hasattr(spin, "busy_loop_s"):
+            spin.busy_loop_s = 0.0
+            after_read_timeout = _RESULT_PUMP_RECHECK_S
+
+        timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
         while not self._pump_stop.is_set():
             try:
-                msg = result_mq.dequeue(timeout=1.0)
+                msg = result_mq.dequeue(timeout=timeout)
+                timeout = after_read_timeout
             except TimeoutError:
+                timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
                 if self._is_failed:
                     break
                 continue
             except Exception:
+                timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
                 logger.exception("Result pump dequeue failed")
                 if self._is_failed:
                     break
@@ -1138,12 +1180,12 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             self._result_mqs = []
             self._result_pump_threads = []
             with self._futures_lock:
-                for fut in self._rpc_futures.values():
-                    if not fut.done():
-                        try_set_exception(fut, RuntimeError("Executor shut down"))
-                for fut in self._output_futures.values():
-                    if not fut.done():
-                        try_set_exception(fut, RuntimeError("Executor shut down"))
+                for rpc_fut in self._rpc_futures.values():
+                    if not rpc_fut.done():
+                        try_set_exception(rpc_fut, RuntimeError("Executor shut down"))
+                for output_fut in self._output_futures.values():
+                    if not output_fut.done():
+                        try_set_exception(output_fut, RuntimeError("Executor shut down"))
                 self._rpc_futures.clear()
                 self._output_futures.clear()
                 self._batch_split_map.clear()

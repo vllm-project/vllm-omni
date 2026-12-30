@@ -68,7 +68,7 @@ pytest -sv tests/dfx/perf/scripts/run_benchmark.py \
 Use the matching device and count for the other rows. Cache the GPT-2 tokenizer
 and model weights before running offline. Editing uses a synthetic reference.
 
-## Diffusers accuracy calibration
+## Diffusers accuracy checks
 
 On one H100, the pinned Modular Diffusers pipeline generates reference images in PNG format
 with component-level CPU offload. The vLLM-Omni server uses single-GPU
@@ -98,21 +98,46 @@ up to 3 minutes for reference preflight, 20 for CUDA reference generation, 10
 for server startup, and 3 per image request. These limits leave at
 least 10 minutes of the 60-minute job for setup, cleanup, and artifacts.
 
-`H3_IMAGE_CALIBRATE` defaults to `1`. Successful calibration reports SKIP
-after retaining artifacts with `calibration_only=true` because it does not
-enforce numerical accuracy floors.
-Runtime errors still fail the test. To enforce thresholds, set `H3_IMAGE_CALIBRATE=0`
-after selecting device-specific `ssim` and `psnr` floors for the cases run on the
-device in `tests/e2e/accuracy/minimax_h3_image/thresholds.json` and changing its
-status to `selected`. The shared accuracy helpers resolve the device profile.
-All floors currently remain `null`. Gate mode requires each case to meet both
-floors and fails before model startup when the floors are unselected or invalid.
+Every run checks both SSIM and PSNR against the device and task floors in
+[`thresholds.json`](../accuracy/minimax_h3_image/thresholds.json).
+`resolve_similarity_thresholds()` selects the device row for each task.
+Unmatched devices use `default`, the lowest measured floors across devices
+for that task. The test saves images, `metrics.json`
+and the measured values and baselines in `result_acc_*.json` before assertions.
+
+The December 26–28, 2026 runs used model revision `8ced60068623def5b74b4d10558117cb61d6482d`.
+For each device and task, take the minimum of each metric independently across
+the three runs and all measured profiles. Round down to 0.01 SSIM and whole dB.
+The H100 runs covered `default-dlo` and `cuda-tp1-nightly`. The four-GPU profile
+uses the same H100 floors and was not measured in these builds.
+
+| Device | Task | Min SSIM | Min PSNR (dB) | SSIM floor | PSNR floor (dB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| H100 | t2i | 0.975755 | 29.221186 | 0.97 | 29 |
+| H100 | edit | 0.973567 | 31.934130 | 0.97 | 31 |
+| A3 | t2i | 0.988619 | 34.550255 | 0.98 | 34 |
+| MI300 | t2i | 0.982421 | 31.107796 | 0.98 | 31 |
+| MI300 | edit | 0.978441 | 32.037300 | 0.97 | 32 |
+
+The AMD jobs select the `MI325` pytest marker and ran on MI300X hardware,
+recorded as `MI300` in the results. Both device rows use the MI300X floors.
+The three builds contain no independent MI325X measurements.
+
+- H100 builds [23761](https://buildkite.com/vllm/vllm-omni/builds/23761#01a2b1ce-21f9-401d-8a6d-7b58ad02cddf),
+  [23792](https://buildkite.com/vllm/vllm-omni/builds/23792#01a2b6f5-3bcb-4cc4-a96a-ae658a363117)
+  and [23839](https://buildkite.com/vllm/vllm-omni/builds/23839#01a2bc1c-a14f-478e-8634-46e5f5b3d418).
+- A3 builds [15410 (successful retry)](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/15410#01a2b6b6-515a-40a2-9d90-bee4e179f3be),
+  [15433](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/15433#01a2b8ab-be3c-4c52-8ff6-c7090162f676)
+  and [15489](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/15489#01a2bdd2-05c6-42de-9f2d-f31004cc3926).
+- MI300X builds [19894](https://buildkite.com/vllm/vllm-omni-amd-ci/builds/19894#01a2b1a4-6d95-42a5-8de3-ed8972e253ca),
+  [19919](https://buildkite.com/vllm/vllm-omni-amd-ci/builds/19919#01a2b6ca-ef3b-4239-9778-24b365859006)
+  and [19963](https://buildkite.com/vllm/vllm-omni-amd-ci/builds/19963#01a2bbf1-2a26-45fe-97b3-a6600bb18634).
 
 A3 Nightly compares direct 1024² text-to-image on one die per implementation. The
 Diffusers reference uses leaf-level offload for the text encoder and one block
 per group for the DiT, with a 35-minute generation timeout. Omni has 20 minutes
 for engine initialization within a 21-minute server startup budget. The NPU
 phase budgets total 62 minutes of the 75-minute job, and the job retains the
-text-to-image calibration artifacts. For a manual run, initialize the CANN
+text-to-image accuracy artifacts. For a manual run, initialize the CANN
 environment, source `setup_reference.sh`, and select
 `full_model and npu and A3 and cards_1`.

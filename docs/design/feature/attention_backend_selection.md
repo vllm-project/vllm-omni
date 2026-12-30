@@ -55,6 +55,17 @@ existing `get_diffusion_attn_backend_cls()` implementation. It must:
 - account for head size and other platform-visible constraints; and
 - return a qualified class path implementing `AttentionBackend`.
 
+Model metadata `default_attention_backends` keys match either a CUDA compute
+capability major or a non-CUDA platform name from
+`OmniPlatform.get_platform_name()` (such as `"npu"`), with `None` as the
+cross-platform default. Platforms enforce hardware restrictions through
+`validate_diffusion_attn_backend()` (for example, Ascend 310P rejects
+`FLASH_ATTN` so model defaults fall back to the platform `TORCH_SDPA` path).
+On supported Ascend NPUs, `FlashAttentionImpl.forward_fa_npu` runs native
+`torch_npu.npu_fusion_attention` in `BSND` layout for unmasked, noncausal 4D
+dense calls when `mindiesd` is absent, while retaining
+`mindiesd.attention_forward` when `mindiesd` is installed.
+
 Hub preflight and execution share the same version resolver. FlashAttention 2
 tries versions 1, 2, then 3 so Torch stable-ABI builds remain available when
 older per-Torch builds do not match. An explicit selection still fails when
@@ -148,6 +159,17 @@ Triton reads adjacent head scales with unit stride. Materialize each scalar
 as a contiguous batch-by-KV-head tensor with identical values.
 Unsupported metadata must not silently switch a quantized call to SDPA.
 See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
+
+MAGI-2 selects RF-v2 for BF16 by default and RF-v3 for mixed precision.
+It uses mode 0 for BF16 and mode 6 for mixed precision with external sinks.
+Generic RainFusion retains its existing precision defaults.
+MAGI-2 uses the standard self-attention config and keeps its THD
+custom kernel, distributed execution and sink normalization. With RainFusion
+selected, only the trimmed self-attention block delegates to MindIE-SD
+through the same RainFusion function as MiniMax-H3 and Wan. The MAGI-2
+pipeline resolves a single RainFusionConfig at initialization. The shared
+function delegates RF-v2 and RF-v3 kernel selection to MindIE-SD. Generic
+RainFusion keeps its equal-head input checks and single output.
 
 ## Model integration contract
 
