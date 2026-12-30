@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from vllm_omni.benchmarks.omniinteract import _session_capabilities, _wants_annotation_video_clock
 from vllm_omni.model_executor.models.aura_omni.benchmarks.omniinteract_clock import (
+    _load_annotation_pcm,
     stream_annotation_clock,
     wants_annotation_video_clock,
 )
@@ -155,3 +157,16 @@ def test_annotation_clock_holds_vision_while_a_response_is_open(monkeypatch, tmp
         )
     )
     assert sent == []
+
+
+def test_annotation_wav_read_does_not_inherit_stdin(monkeypatch: pytest.MonkeyPatch):
+    seen: dict[str, object] = {}
+
+    def run(command, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, b"pcm", b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert _load_annotation_pcm(Path("annotation.wav")) == b"pcm"
+    # A background process group reading the CI tty is stopped by SIGTTIN.
+    assert seen["stdin"] is subprocess.DEVNULL

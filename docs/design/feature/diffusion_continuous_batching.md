@@ -145,8 +145,8 @@ deadline, or the engine stops.
 
 ## Step-Batch Execution
 
-Step execution exposes denoising progress to the scheduler. A supporting
-pipeline implements four stateful operations:
+Step execution exposes denoising progress to the scheduler. The standard
+step protocol separates four operations.
 
 | Operation | Responsibility |
 | --- | --- |
@@ -155,12 +155,18 @@ pipeline implements four stateful operations:
 | `step_scheduler(state, noise_pred)` | Update latents and advance request progress |
 | `post_decode(state)` | Decode and postprocess a completed request or output boundary |
 
+A `SupportsSamplingStep` pipeline sets `denoise_step_updates_state=True` and
+combines denoising and the scheduler update in `denoise_step()`. It returns
+one entry per request ID with an exception or `None`. The runner skips
+`step_scheduler()` for these pipelines. MAGI-2 uses this contract to
+advance video and audio together on separate time schedules.
+
 Persistent request state lives in `StepRequestState`. Pipeline-specific fields
 that do not belong in the shared contract should be stored in `state.extra`.
 Queueing and lifecycle metadata remain in the scheduler's request state.
 
 Current native pipelines that explicitly enable step execution include
-Qwen-Image, BAGEL, HunyuanImage3, and Helios. Step execution alone does not
+Qwen-Image, BAGEL, HunyuanImage3, Helios, and MAGI-2. Step execution alone does not
 imply continuous-batching support: Qwen-Image accepts batched step states.
 BAGEL accepts batched step states for image generation with its default,
 think-mode, and single-stage deploy configs. Only the diffusion stage uses the
@@ -177,8 +183,33 @@ Configure `DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA` or
 `diffusion_attention_config.default.backend=TORCH_SDPA` when
 `max_num_seqs>1`. See the
 [HunyuanImage-3.0 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/HunyuanImage-3.0-Instruct.md)
-for its validated configuration. Helios supports only a single active step
-request and must use `max_num_seqs=1`.
+for its validated configuration. Helios and MAGI-2 each require
+`max_num_seqs=1` in step mode.
+
+MAGI-2 opts into `supports_step_cache_dit`. The runner refreshes the
+transformer cache at admission and preserves it over subsequent ticks of the
+same request. The pipeline discards residuals when the request retires,
+including after an abort. This relies on exactly one active request.
+
+### Cancellation during a step
+
+The scheduler handles queued requests and aborts between steps. A pipeline
+can also set both `supports_request_cancellation` and
+`supports_step_cancellation` to check for aborts inside a running tick.
+The engine owns the signal from admission to finalization. Each worker keeps
+the signal name in `StepRequestState` and attaches a reader for each tick,
+including initial encoding and the possible final decode. Ranks must call `check_request_cancellation()` in
+the same order. An in-flight wave stops only after all ranks agree that every
+request in that wave was cancelled. The runner retires the cached batch and
+request state on that tick, even if no subsequent tick runs.
+
+MAGI-2 commits the video and audio updates together. Its first tick
+prepares both schedules, the packed layout and reference tensors. The step
+state owns those objects and the lifetime of any resident DLO layers.
+Before distributed decode, every rank agrees on staging success. The
+worker checks cancellation again between the two codecs and before
+handing the result to the caller. Cleanup releases the resident layers
+and cached tensors on success, cancellation or failure.
 
 ### Continuous Batching
 
@@ -400,9 +431,9 @@ When converting a request-level pipeline:
 
 - Reuse the same helpers as `forward()` to avoid behavior drift.
 - Copy request-scoped scheduler state into `state.scheduler`.
-- Advance `state.step_index` only in `step_scheduler()`.
-- Keep model forward work in `denoise_step()`.
-- Keep latent mutation in `step_scheduler()`.
+- Run model forward work in `denoise_step()`.
+- Update the latents and advance `state.step_index` exactly once in
+  `step_scheduler()` or in the combined `SupportsSamplingStep` call.
 - Keep final decoding equivalent to the tail of `forward()`.
 - Store masks, condition latents, and other request-local tensors in the
   request state rather than on the shared pipeline.
@@ -419,12 +450,14 @@ mapping, seeded concurrency, LoRA compatibility, and tensor IPC.
 
 - Request batching requires an explicit pipeline capability when
   `max_num_seqs>1`.
-- Step execution requires the four-method stateful pipeline contract.
+- Step execution requires the standard stateful pipeline contract or
+  `SupportsSamplingStep`.
 - Both batching paths currently require homogeneous compatibility keys.
 - FIFO scheduling can reduce batching opportunities.
 - `request_batch_max_wait_ms` trades first-request latency for burst
   coalescing.
-- All diffusion cache backends are currently unsupported in step mode.
+- Step execution supports Cache-DiT only for pipelines that explicitly
+  opt into it with a single active request.
 - KV transfer is supported for newly admitted step requests; some other
   request-mode extras remain unsupported.
 - Step continuous batching remains experimental; use `max_num_seqs=1` for the
