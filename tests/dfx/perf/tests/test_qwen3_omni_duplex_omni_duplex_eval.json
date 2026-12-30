@@ -83,7 +83,12 @@
         "duplex_eval_mix": "question",
         "required_duplex_metrics": [
           "duplex_busy_rtf"
-        ]
+        ],
+        "baseline": {
+          "H100": {
+            "mean_duplex_busy_rtf": 0.1648
+          }
+        }
       },
       {
         "name": "c8_accuracy_response_stats",
@@ -246,7 +251,7 @@
         "baseline": {
           "H100": {
             "mean_duplex_busy_rtf": [
-              0.1749
+              0.162
             ]
           }
         }
@@ -347,7 +352,12 @@
         "duplex_eval_mix": "question",
         "required_duplex_metrics": [
           "duplex_busy_rtf"
-        ]
+        ],
+        "baseline": {
+          "A3": {
+            "mean_duplex_busy_rtf": 0.7269
+          }
+        }
       },
       {
         "name": "c8_accuracy_response_stats",

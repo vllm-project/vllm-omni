@@ -9,6 +9,7 @@ import io
 import json
 import warnings
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, get_args
 
@@ -248,6 +249,12 @@ class OpenAIFullDuplexConnection:
 
         self._connected = True
         self._response_task: asyncio.Task | None = None
+        self._active_resolved_response: _ResolvedResponse | None = None
+        # A closing turn's events must finish before a replacement response
+        # starts (see _cancel_active_response); a send stuck on a client
+        # that stopped reading bounds how long the dispatcher waits for
+        # them, so the receive loop is never blocked indefinitely.
+        self._closing_drain_timeout: float = 60.0
         # #11074: transcription-mode sessions replace responses with
         # per-turn ASR; the committed audio is the only model input.
         self._transcription_mode = False
@@ -262,6 +269,7 @@ class OpenAIFullDuplexConnection:
         ] = asyncio.Queue()
         self._transcription_task: asyncio.Task | None = None
         self._active_transcription_request_id: str | None = None
+        self._transcription_submitted: asyncio.Future[None] | None = None
         self._response_cancel_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._session_trace: SessionTrace | None = None
@@ -912,6 +920,18 @@ class OpenAIFullDuplexConnection:
             finally:
                 self._transcription_queue.task_done()
 
+    def _track_mm_submission(self, engine_input: EngineInput) -> tuple[asyncio.Future[None] | None, Callable[[], None]]:
+        hashes = _new_mm_hashes(engine_input)
+        submitted: asyncio.Future[None] | None = asyncio.get_running_loop().create_future() if hashes else None
+
+        def invalidate_unsent() -> None:
+            nonlocal hashes
+            if hashes and submitted is not None and (not submitted.done() or submitted.cancelled()):
+                self.chat_handler.renderer.queue_mm_cache_invalidations(hashes)
+                hashes = []
+
+        return submitted, invalidate_unsent
+
     async def _run_transcription(
         self,
         item: types.RealtimeConversationItemUserMessage,
@@ -984,27 +1004,31 @@ class OpenAIFullDuplexConnection:
 
         request_id = _gen_id("transcription")
         self._active_transcription_request_id = request_id
-        full_transcript = ""
-        # Same parameter plumbing as a plain response: one entry per stage
-        # from the engine defaults, delta outputs, and greedy decoding on the
-        # thinker — the transcript is deterministic ASR output.
-        sampling_params_list = [
-            sp.clone() if isinstance(sp, SamplingParams) else sp for sp in self.engine.default_sampling_params_list
-        ]
-        thinker_params_configured = False
-        for sp in sampling_params_list:
-            if isinstance(sp, SamplingParams):
-                sp.output_kind = RequestOutputKind.DELTA
-                if not thinker_params_configured:
-                    sp.temperature = 0.0
-                    sp.max_tokens = 4096
-                    thinker_params_configured = True
+        submitted, invalidate_unsent = self._track_mm_submission(engine_input)
+        self._transcription_submitted = submitted
         try:
+            full_transcript = ""
+            # Same parameter plumbing as a plain response: one entry per stage
+            # from the engine defaults, delta outputs, and greedy decoding on the
+            # thinker — the transcript is deterministic ASR output.
+            sampling_params_list = [
+                sp.clone() if isinstance(sp, SamplingParams) else sp for sp in self.engine.default_sampling_params_list
+            ]
+            thinker_params_configured = False
+            for sp in sampling_params_list:
+                if isinstance(sp, SamplingParams):
+                    sp.output_kind = RequestOutputKind.DELTA
+                    if not thinker_params_configured:
+                        sp.temperature = 0.0
+                        sp.max_tokens = 4096
+                        thinker_params_configured = True
+            opt_kwargs: dict[str, Any] = {"submitted": submitted} if submitted is not None else {}
             gen = self.engine.generate(
                 prompt=engine_input,
                 request_id=request_id,
                 sampling_params_list=sampling_params_list,
                 output_modalities=["text"],
+                **opt_kwargs,
             )
             async for output in gen:
                 outputs = getattr(output, "outputs", None) or ()
@@ -1035,6 +1059,8 @@ class OpenAIFullDuplexConnection:
         finally:
             if self._active_transcription_request_id == request_id:
                 self._active_transcription_request_id = None
+                self._transcription_submitted = None
+            invalidate_unsent()
 
         await self._send_event(
             {
@@ -1268,7 +1294,27 @@ class OpenAIFullDuplexConnection:
 
         if had_active_response:
             if s.active_response is not None:
-                await self._cancel_active_response()
+                if not await self._cancel_active_response(wait_for_closing=True):
+                    # The previous turn's closing events are stuck (a client
+                    # that stopped reading): starting now would build the new
+                    # prompt before the finished turn is committed, so reject
+                    # without touching the closing task. The receive loop keeps
+                    # reading, so a queued disconnect still reaches _cleanup,
+                    # whose teardown cancels the stuck send. The error itself
+                    # must not be awaited inline -- it would block on the same
+                    # stuck send -- so it is delivered from a task.
+                    async def _tell_client_still_finishing() -> None:
+                        try:
+                            await self._send_error(
+                                "The previous response is still finishing; retry the request once it completes",
+                                "server_error",
+                                event_id=event.event_id,
+                            )
+                        except Exception:
+                            logger.debug("[realtime] could not deliver still-finishing error", exc_info=True)
+
+                    asyncio.create_task(_tell_client_still_finishing())
+                    return
             try:
                 preflight_items = await self._truncate_prompt_items(response)
             except VLLMValidationError as exc:
@@ -1297,13 +1343,7 @@ class OpenAIFullDuplexConnection:
             s.commit_model_context_items(preflight_items)
 
         response_id = _gen_id("resp")
-        hashes = _new_mm_hashes(engine_input)
-        submitted: asyncio.Future[None] | None = asyncio.get_running_loop().create_future() if hashes else None
-
-        def invalidate_unsent(_task: asyncio.Task[None] | None = None) -> None:
-            if submitted is not None and (not submitted.done() or submitted.cancelled()):
-                self.chat_handler.renderer.queue_mm_cache_invalidations(hashes)
-
+        submitted, invalidate_unsent = self._track_mm_submission(engine_input)
         try:
             await self._send_event(
                 types.ResponseCreatedEvent(
@@ -1317,12 +1357,22 @@ class OpenAIFullDuplexConnection:
             raise
 
         s.active_response = ActiveResponse(response_id=response_id, request_id=f"rt-{response_id}")
+        self._active_resolved_response = response
 
         self._response_cancel_event.clear()
         s.active_response.submitted = submitted
-        self._response_task = asyncio.create_task(self._run_response(response_id, response, engine_input))
+
+        async def run_response() -> None:
+            try:
+                await self._run_response(response_id, response, engine_input)
+            finally:
+                # A revoked submit may finish during abort(), before done callbacks run.
+                invalidate_unsent()
+
+        self._response_task = asyncio.create_task(run_response())
         if submitted is not None:
-            self._response_task.add_done_callback(invalidate_unsent)
+            # A task cancelled before its first step never enters the finally block.
+            self._response_task.add_done_callback(lambda _: invalidate_unsent())
 
     def _response_object(
         self,
@@ -1384,6 +1434,7 @@ class OpenAIFullDuplexConnection:
                 if not completed:
                     await self._fail_response(s, response_id, response, active.item_id)
                 s.active_response = None
+                self._active_resolved_response = None
             finally:
                 if self._session_trace is not None:
                     self._session_trace.finish_turn(response_id, outcome)
@@ -1477,7 +1528,6 @@ class OpenAIFullDuplexConnection:
         )
 
     async def _run_response_inner(self, response_id, response, s, active, engine_input: EngineInput):
-        previous_item_id = s.items[-1].id if s.items else None
         modalities = response.modalities
         is_audio = "audio" in modalities
         tools, tool_choice = response.tools, response.tool_choice
@@ -1513,15 +1563,8 @@ class OpenAIFullDuplexConnection:
             content=[],
         )
 
-        try:
-            s.insert_item(item_obj, previous_item_id=previous_item_id or "root")
-        except ValueError:
-            logger.warning(
-                "[realtime] previous item '%s' vanished while starting response %s; appending instead",
-                previous_item_id,
-                response_id,
-            )
-            s.insert_item(item_obj)
+        previous_item_id = s.items[-1].id if s.items else None
+        s.insert_item(item_obj)
         s.item_in_progress[item_id] = True
 
         await self._send_event(
@@ -1754,6 +1797,14 @@ class OpenAIFullDuplexConnection:
         except asyncio.CancelledError:
             cancelled = True
         finally:
+            # Generation is over; only generator cleanup and the closing
+            # events remain. Mark the response as closing *before* awaiting
+            # generator cleanup: aclose() may suspend, and a response.cancel
+            # landing in that window must not cancel the task and drop the
+            # finished item from the conversation (#12880). A genuine
+            # mid-generation cancel has already raised (cancelled=True), so
+            # it still takes the normal cancelled-response teardown.
+            active.closing = True
             aclose = getattr(gen, "aclose", None)
             if aclose is not None:
                 try:
@@ -1905,8 +1956,9 @@ class OpenAIFullDuplexConnection:
             and bool(pending_tool_calls)
         )
 
-        chain_after = previous_item_id
-        if s.find_item_index(item_id) is not None:
+        item_idx = s.find_item_index(item_id)
+        if item_idx is not None:
+            chain_after = s.items[item_idx - 1].id if item_idx > 0 else None
             # Captured before remove_item below, whose own cleanup pops
             # pending_truncations_ms as part of deleting the item -- reading
             # it only after (as the item_in_progress.pop block used to)
@@ -1934,7 +1986,7 @@ class OpenAIFullDuplexConnection:
                     # than splice raw tool markup into it.
                     if not pending_tool_calls:
                         s.item_token_ids[item_obj.id] = full_token_ids
-                await self._send_conversation_item_added_and_done(history_item, previous_item_id)
+                await self._send_conversation_item_added_and_done(history_item, chain_after)
                 chain_after = history_item.id
 
             # Only now -- after item_duration_ms/item_token_ids are finally
@@ -1947,11 +1999,9 @@ class OpenAIFullDuplexConnection:
             s.item_in_progress.pop(item_id, None)
             if not drop_message_item and pending_event is not None:
                 await self._do_item_truncate(pending_event)
+        else:
+            chain_after = previous_item_id
 
-        # Function calls aren't subject to the truncate-race protection the
-        # message item needed above -- per spec only assistant message items
-        # can ever be truncated, so there's no client action that could race
-        # ahead and remove one of these before we get here.
         function_call_items: list[types.RealtimeConversationItemFunctionCall] = []
         for entry in pending_tool_calls.values():
             await self._send_event(
@@ -1983,7 +2033,7 @@ class OpenAIFullDuplexConnection:
                     item=fc_item,  # type: ignore[arg-type]
                 )
             )
-            s.insert_item(fc_item, previous_item_id=chain_after or "root")
+            chain_after = s.insert_function_call(fc_item, chain_after)
             await self._send_conversation_item_added_and_done(fc_item, chain_after)
             chain_after = fc_item.id
             function_call_items.append(fc_item)
@@ -2051,30 +2101,63 @@ class OpenAIFullDuplexConnection:
             return
         await self._cancel_active_response()
 
-    async def _cancel_active_response(self) -> None:
+    async def _cancel_active_response(self, *, wait_for_closing: bool = False) -> bool:
+        """Tear down the active response, or step aside during its closing phase.
+
+        Returns False only when ``wait_for_closing`` was requested and the
+        closing events did not finish within ``_closing_drain_timeout`` (a
+        send stuck on a client that stopped reading): the finished turn is
+        not committed yet, so a replacement response must not start on top
+        of it. Without ``wait_for_closing`` the call never parks the caller
+        behind a closing send.
+        """
         active = self.session.active_response
         if active is None:
-            return
-        self._response_cancel_event.set()
-        if active.submitted is not None:
-            active.submitted.cancel()
-        # engine.abort() tears down orchestrator/stage-pool bookkeeping for
-        # the request, but never pushes a completion sentinel through the
-        # per-request output queue -- so it does NOT by itself unblock
-        # _run_response_inner's `async for output in gen:` loop, which would
-        # otherwise wait on that queue forever. Cancelling the task is what
-        # actually stops it (injects CancelledError at the current await),
-        # which _run_response_inner catches to still emit response.done.
-        try:
-            await self.engine.abort(active.request_id)
-        except Exception:
-            logger.exception("Failed to abort request %s", active.request_id)
+            return True
+        if not active.closing or not self._connected:
+            self._response_cancel_event.set()
+            if active.submitted is not None:
+                active.submitted.cancel()
+            try:
+                await self.engine.abort(active.request_id)
+            except Exception:
+                logger.exception("Failed to abort request %s", active.request_id)
+
+        if active.closing and self._connected:
+            if not wait_for_closing:
+                return True
+            task = self._response_task
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=self._closing_drain_timeout)
+                except asyncio.TimeoutError:
+                    return False
+                except Exception:
+                    # _run_response already logged its own failure; a
+                    # failed closing task must not take the new response
+                    # down with it.
+                    pass
+            return True
         if self._response_task and not self._response_task.done():
             self._response_task.cancel()
             try:
                 await self._response_task
             except asyncio.CancelledError:
                 pass
+        # #12987: a cancel that lands before the response task first runs
+        # cancels it before _run_response enters its try block, so no
+        # response.done is emitted there. Emit the terminal event here,
+        # and clear the active fields even if sending it fails.
+        resolved = self._active_resolved_response
+        if not active.terminal_event_sent and resolved is not None:
+            try:
+                await self._finish_cancelled_response(self.session, active.response_id, resolved, active)
+            finally:
+                if self.session.active_response is active:
+                    self.session.active_response = None
+                if self._active_resolved_response is resolved:
+                    self._active_resolved_response = None
+        return True
 
     async def _cancel_active_transcription(self) -> None:
         """Abort the in-flight ASR request and stop the transcription worker.
@@ -2085,6 +2168,8 @@ class OpenAIFullDuplexConnection:
         with it — a disconnecting client will not read the transcripts.
         """
         request_id = self._active_transcription_request_id
+        if self._transcription_submitted is not None:
+            self._transcription_submitted.cancel()
         if request_id is not None:
             try:
                 await self.engine.abort(request_id)
