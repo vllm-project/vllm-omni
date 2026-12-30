@@ -23,6 +23,8 @@ These helpers intentionally do not create or own process groups.
 
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -198,9 +200,202 @@ def gather_sequence(
         raise ValueError(f"rank {group.rank} owns {tensor.shape[0]} tokens, expected {split_sizes[group.rank]}")
     output_shape = (sum(split_sizes), *tensor.shape[1:])
     output = torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
+    if _use_npu_safe_allgather(tensor):
+        return _chunked_all_gather_via_a2a(
+            output,
+            tensor,
+            split_sizes=split_sizes,
+            group=group.group,
+            limit=_npu_a2a_limit(tensor),
+            async_op=False,
+        )
     chunks = list(torch.split(output, split_sizes, dim=0))
     dist.all_gather(chunks, tensor.contiguous(), group=group.group)
     return output
+
+
+class _DoneWork:
+    def wait(self) -> None:
+        return None
+
+
+class _NpuEventWork:
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+        self._ev = torch.npu.Event()
+        self._ev.record(torch.npu.current_stream(device))
+
+    def wait(self) -> None:
+        torch.npu.current_stream(self._device).wait_event(self._ev)
+
+
+def _npu_a2a_chunk_bytes() -> int:
+    raw = os.getenv("MAGI2_NPU_A2A_CHUNK_MIB", "0").strip()
+    mib = int(raw) if raw else 0
+    return max(0, mib) * 1024 * 1024
+
+
+def _npu_a2a_limit(tensor: torch.Tensor) -> int:
+    return _npu_a2a_chunk_bytes() if tensor.device.type == "npu" else 0
+
+
+def _use_npu_safe_allgather(tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "npu" and os.getenv("MAGI2_NPU_SAFE_ALLGATHER", "0").strip() == "1"
+
+
+def _agreed_shared_split_rows(
+    in_rows: int,
+    out_rows: int,
+    input_split_sizes: list[int] | None,
+    output_split_sizes: list[int] | None,
+    shared_split_sizes: list[int] | None,
+) -> int:
+    if input_split_sizes is None and output_split_sizes is None:
+        if in_rows != out_rows:
+            raise ValueError("equal-split chunked all_to_all_single requires matching input and output rows")
+        return in_rows
+    if shared_split_sizes is None:
+        raise ValueError("chunked all_to_all_single with split sizes requires explicit shared_split_sizes")
+    world = len(shared_split_sizes)
+    if world == 0:
+        raise ValueError("shared_split_sizes must be non-empty")
+    in_matches = input_split_sizes == shared_split_sizes and (
+        output_split_sizes is not None and len(output_split_sizes) == world and len(set(output_split_sizes)) <= 1
+    )
+    out_matches = output_split_sizes == shared_split_sizes and (
+        input_split_sizes is not None and len(input_split_sizes) == world and len(set(input_split_sizes)) <= 1
+    )
+    if not (in_matches or out_matches):
+        raise ValueError(
+            "chunked all_to_all_single requires one side to match shared_split_sizes and the other to be uniform"
+        )
+    return max(sum(shared_split_sizes), max(shared_split_sizes) * world)
+
+
+def _chunked_all_gather_via_a2a(
+    output: torch.Tensor,
+    inp: torch.Tensor,
+    *,
+    split_sizes: list[int],
+    group: dist.ProcessGroup | None,
+    limit: int,
+    async_op: bool,
+):
+    if output.numel() == 0:
+        if async_op:
+            return _NpuEventWork(inp.device) if inp.device.type == "npu" else _DoneWork()
+        return output
+    world = len(split_sizes)
+    local_rows = int(inp.shape[0])
+    row_width = math.prod(inp.shape[1:])
+    if not output.is_contiguous() or output.numel() != sum(split_sizes) * row_width:
+        raise ValueError("chunked all_gather requires contiguous output matching split_sizes")
+    agreed_rows = max(sum(split_sizes), max(split_sizes) * world)
+    if limit > 0:
+        col_bytes = agreed_rows * inp.element_size()
+        if col_bytes > limit:
+            raise ValueError(f"chunk budget ({limit} B) is smaller than one column ({col_bytes} B)")
+        max_cols = limit // col_bytes
+    else:
+        max_cols = row_width
+    src2 = inp.contiguous().reshape(local_rows, row_width)
+    out2 = output.view(sum(split_sizes), row_width)
+    in_splits = [local_rows] * world
+    for start in range(0, row_width, max_cols):
+        stop = min(start + max_cols, row_width)
+        width = stop - start
+        sc = (
+            src2[:, start:stop]
+            .unsqueeze(0)
+            .expand(world, local_rows, width)
+            .reshape(world * local_rows, width)
+            .contiguous()
+        )
+        rc = torch.empty((out2.shape[0], width), dtype=output.dtype, device=output.device)
+        dist.all_to_all_single(
+            rc,
+            sc,
+            output_split_sizes=split_sizes,
+            input_split_sizes=in_splits,
+            group=group,
+        )
+        out2[:, start:stop].copy_(rc)
+    if async_op:
+        return _NpuEventWork(inp.device) if inp.device.type == "npu" else _DoneWork()
+    return output
+
+
+def npu_safe_all_to_all_single(
+    output: torch.Tensor,
+    inp: torch.Tensor,
+    output_split_sizes: list[int] | None = None,
+    input_split_sizes: list[int] | None = None,
+    group: dist.ProcessGroup | None = None,
+    async_op: bool = False,
+    *,
+    shared_split_sizes: list[int] | None = None,
+):
+    limit = _npu_a2a_limit(inp)
+    if limit > 0 and inp.ndim >= 2:
+        in_rows, out_rows = inp.shape[0], output.shape[0]
+        row_width = math.prod(inp.shape[1:])
+        agreed_rows = _agreed_shared_split_rows(
+            in_rows, out_rows, input_split_sizes, output_split_sizes, shared_split_sizes
+        )
+        if agreed_rows > 0 and row_width > 0 and agreed_rows * row_width * inp.element_size() > limit:
+            if output.numel() != out_rows * row_width or not output.is_contiguous():
+                raise ValueError("chunked all_to_all_single requires matching contiguous row layouts")
+            col_bytes = agreed_rows * inp.element_size()
+            if col_bytes > limit:
+                raise ValueError(f"chunk budget ({limit} B) is smaller than one column ({col_bytes} B)")
+            in2 = inp.contiguous().reshape(in_rows, row_width)
+            out2 = output.view(out_rows, row_width)
+            max_cols = limit // col_bytes
+            for start in range(0, row_width, max_cols):
+                stop = min(start + max_cols, row_width)
+                ic = in2[:, start:stop].contiguous()
+                oc = torch.empty((out_rows, stop - start), dtype=output.dtype, device=output.device)
+                dist.all_to_all_single(
+                    oc,
+                    ic,
+                    output_split_sizes=output_split_sizes,
+                    input_split_sizes=input_split_sizes,
+                    group=group,
+                )
+                out2[:, start:stop].copy_(oc)
+            if not async_op:
+                return None
+            return _NpuEventWork(inp.device) if inp.device.type == "npu" else _DoneWork()
+    return dist.all_to_all_single(
+        output,
+        inp,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+        async_op=async_op,
+    )
+
+
+def npu_safe_all_gather_into_tensor(
+    output: torch.Tensor,
+    inp: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+    async_op: bool = False,
+):
+    if _use_npu_safe_allgather(inp):
+        if output.numel() == 0:
+            return (_NpuEventWork(inp.device) if inp.device.type == "npu" else _DoneWork()) if async_op else None
+        world = dist.get_world_size(group=group)
+        res = _chunked_all_gather_via_a2a(
+            output,
+            inp.contiguous().reshape(1, -1),
+            split_sizes=[1] * world,
+            group=group,
+            limit=_npu_a2a_limit(inp),
+            async_op=async_op,
+        )
+        return res if async_op else None
+    return dist.all_gather_into_tensor(output, inp, group=group, async_op=async_op)
 
 
 def scatter_seqlen_gather_heads(
@@ -224,12 +419,13 @@ def scatter_seqlen_gather_heads(
         dtype=tensor.dtype,
         device=tensor.device,
     )
-    dist.all_to_all_single(
+    npu_safe_all_to_all_single(
         output,
         tensor,
         output_split_sizes=[local_tokens] * group.world_size,
         input_split_sizes=split_sizes,
         group=group.group,
+        shared_split_sizes=split_sizes,
     )
     output = (
         output.view(group.world_size, local_tokens, tensor.shape[1], tensor.shape[2])
@@ -283,12 +479,13 @@ def scatter_heads_gather_seqlen(
         dtype=fused.dtype,
         device=fused.device,
     )
-    dist.all_to_all_single(
+    npu_safe_all_to_all_single(
         output,
         fused,
         output_split_sizes=split_sizes,
         input_split_sizes=[local_tokens] * group.world_size,
         group=group.group,
+        shared_split_sizes=split_sizes,
     )
     return list(torch.split(output, local_head_counts, dim=1))
 
@@ -323,12 +520,13 @@ def ep_dispatch(
         device=tensor.device,
     )
     row_width = local_heads * dim
-    dist.all_to_all_single(
-        output.view(-1),
-        send.view(-1),
-        output_split_sizes=[size * row_width for size in sequence_split_sizes],
-        input_split_sizes=[sequence * row_width] * group.world_size,
+    npu_safe_all_to_all_single(
+        output.view(-1, row_width),
+        send.view(-1, row_width),
+        output_split_sizes=sequence_split_sizes,
+        input_split_sizes=[sequence] * group.world_size,
         group=group.group,
+        shared_split_sizes=sequence_split_sizes,
     )
     return output
 
@@ -360,12 +558,13 @@ def ep_undispatch(
         device=tensor.device,
     )
     row_width = local_heads * dim
-    dist.all_to_all_single(
-        output.view(-1),
-        send.view(-1),
-        output_split_sizes=[sequence * row_width] * group.world_size,
-        input_split_sizes=[size * row_width for size in sequence_split_sizes],
+    npu_safe_all_to_all_single(
+        output.view(-1, row_width),
+        send.view(-1, row_width),
+        output_split_sizes=[sequence] * group.world_size,
+        input_split_sizes=sequence_split_sizes,
         group=group.group,
+        shared_split_sizes=sequence_split_sizes,
     )
     return output.permute(1, 0, 2, 3).contiguous().view(sequence, group.world_size * local_heads, dim)
 

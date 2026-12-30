@@ -313,3 +313,162 @@ def test_ce_auto_tolerates_missing_runtime(monkeypatch):
 
     monkeypatch.setattr(a2a_permute, "ensure_a2a_permute_available", Mock(side_effect=OSError("missing runtime")))
     assert not attention_parallel._copy_engine_ready()
+
+
+def _chunked_collectives_worker(rank: int, rendezvous: str):
+    from vllm_omni.diffusion.models.magi2 import parallel as magi2_par
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        world = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
+        gen = torch.Generator().manual_seed(100 + rank)
+
+        for split_sizes in ([3, 5], [0, 5]):
+            local_rows = split_sizes[rank]
+            in_splits = split_sizes
+            out_splits = [local_rows, local_rows]
+            inp = torch.randn(sum(in_splits), 4, 8, generator=gen, dtype=torch.bfloat16)
+            expected = torch.empty(sum(out_splits), 4, 8, dtype=torch.bfloat16)
+            dist.all_to_all_single(expected, inp, output_split_sizes=out_splits, input_split_sizes=in_splits)
+            actual = torch.empty_like(expected)
+            with patch.object(magi2_par, "_npu_a2a_limit", return_value=64):
+                work = magi2_par.npu_safe_all_to_all_single(
+                    actual,
+                    inp,
+                    output_split_sizes=out_splits,
+                    input_split_sizes=in_splits,
+                    async_op=True,
+                    shared_split_sizes=split_sizes,
+                )
+            assert work is not None
+            work.wait()
+            assert torch.equal(actual, expected)
+
+            q_local = torch.randn(local_rows, 4, 8, generator=gen, dtype=torch.bfloat16)
+            k_local = torch.randn(local_rows, 2, 8, generator=gen, dtype=torch.bfloat16)
+            q_ref, k_ref = magi2_par.scatter_heads_gather_seqlen([q_local, k_local], split_sizes, world)
+            q_back_ref = magi2_par.scatter_seqlen_gather_heads(q_ref.contiguous(), split_sizes, world)
+            ep_in = torch.randn(local_rows, 4, 8, generator=gen, dtype=torch.bfloat16)
+            ep_ref = magi2_par.ep_dispatch(ep_in, world, split_sizes)
+            ep_back_ref = magi2_par.ep_undispatch(ep_ref, world, split_sizes)
+
+            shards = [
+                torch.randn(s, 5, 7, generator=torch.Generator().manual_seed(500 + r), dtype=torch.bfloat16)
+                for r, s in enumerate(split_sizes)
+            ]
+            expected_gather = torch.cat(shards, dim=0)
+
+            with (
+                patch.object(magi2_par, "_npu_a2a_limit", return_value=64),
+                patch.object(magi2_par, "_use_npu_safe_allgather", return_value=True),
+            ):
+                q_act, k_act = magi2_par.scatter_heads_gather_seqlen([q_local, k_local], split_sizes, world)
+                q_back_act = magi2_par.scatter_seqlen_gather_heads(q_act.contiguous(), split_sizes, world)
+                ep_act = magi2_par.ep_dispatch(ep_in, world, split_sizes)
+                ep_back_act = magi2_par.ep_undispatch(ep_act, world, split_sizes)
+                actual_gather = magi2_par.gather_sequence(shards[rank], split_sizes, world)
+            assert torch.equal(q_act, q_ref) and torch.equal(k_act, k_ref)
+            assert torch.equal(q_back_act, q_back_ref)
+            assert torch.equal(ep_act, ep_ref) and torch.equal(ep_back_act, ep_back_ref)
+            assert torch.equal(actual_gather, expected_gather)
+
+        local_t = torch.randn(3, 17, generator=gen, dtype=torch.bfloat16)
+        expected_ag = torch.empty(6, 17, dtype=torch.bfloat16)
+        dist.all_gather_into_tensor(expected_ag, local_t)
+        actual_ag = torch.empty_like(expected_ag)
+        with (
+            patch.object(magi2_par, "_npu_a2a_limit", return_value=64),
+            patch.object(magi2_par, "_use_npu_safe_allgather", return_value=True),
+        ):
+            magi2_par.npu_safe_all_gather_into_tensor(actual_ag, local_t)
+        assert torch.equal(actual_ag, expected_ag)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
+def test_magi2_npu_safe_chunked_collectives_parity(tmp_path):
+    mp.spawn(_chunked_collectives_worker, args=((tmp_path / "a2a_init").as_uri(),), nprocs=2, join=True)
+
+
+def test_magi2_npu_safe_collectives_passthrough_validation_and_tile_bound(monkeypatch):
+    from vllm_omni.diffusion.models.magi2 import parallel as magi2_par
+
+    monkeypatch.setenv("MAGI2_NPU_A2A_CHUNK_MIB", "invalid-int")
+    monkeypatch.setenv("MAGI2_NPU_SAFE_ALLGATHER", "1")
+    out = torch.empty(4, 8)
+    inp = torch.zeros(4, 8)
+    sentinel = object()
+    a2a_mock = Mock(return_value=sentinel)
+    ag_mock = Mock(return_value=sentinel)
+    all_gather_mock = Mock()
+    monkeypatch.setattr(magi2_par.dist, "all_to_all_single", a2a_mock)
+    monkeypatch.setattr(magi2_par.dist, "all_gather_into_tensor", ag_mock)
+    monkeypatch.setattr(magi2_par.dist, "all_gather", all_gather_mock)
+
+    assert magi2_par.npu_safe_all_to_all_single(out, inp, async_op=True) is sentinel
+    a2a_mock.assert_called_once_with(
+        out, inp, output_split_sizes=None, input_split_sizes=None, group=None, async_op=True
+    )
+    assert magi2_par.npu_safe_all_gather_into_tensor(out, inp, async_op=True) is sentinel
+    ag_mock.assert_called_once_with(out, inp, group=None, async_op=True)
+    magi2_par.gather_sequence(inp, [4, 4], Magi2ParallelGroup(None, 2, 0))
+    all_gather_mock.assert_called_once()
+
+    with patch.object(magi2_par, "_npu_a2a_limit", return_value=0):
+        a2a_mock.reset_mock()
+        assert magi2_par.npu_safe_all_to_all_single(out, inp) is sentinel
+        a2a_mock.assert_called_once()
+
+    with patch.object(magi2_par, "_npu_a2a_limit", return_value=16):
+        with pytest.raises(ValueError, match="shared_split_sizes"):
+            magi2_par.npu_safe_all_to_all_single(
+                torch.empty(5, 8),
+                torch.zeros(5, 8),
+                output_split_sizes=[2, 3],
+                input_split_sizes=[2, 3],
+            )
+        for in_splits, out_splits in (([2, 2], [2, 2]), ([2, 3], [2, 3])):
+            with pytest.raises(ValueError, match="uniform"):
+                magi2_par.npu_safe_all_to_all_single(
+                    torch.empty(sum(out_splits), 8),
+                    torch.zeros(sum(in_splits), 8),
+                    output_split_sizes=out_splits,
+                    input_split_sizes=in_splits,
+                    shared_split_sizes=[2, 3],
+                )
+
+    tile_bytes = []
+
+    def record_tile(rc, sc, **_kwargs):
+        tile_bytes.append((sc.numel() * sc.element_size(), rc.numel() * rc.element_size()))
+        rc.zero_()
+
+    monkeypatch.setattr(magi2_par.dist, "all_to_all_single", record_tile)
+    big_in = torch.zeros(2, 256, dtype=torch.bfloat16)
+    with (
+        patch.object(magi2_par, "_use_npu_safe_allgather", return_value=True),
+        patch.object(magi2_par, "_npu_a2a_limit", return_value=512),
+    ):
+        magi2_par.gather_sequence(big_in, [2] * 8, Magi2ParallelGroup(None, 8, 0))
+    assert len(tile_bytes) > 1
+    assert max(max(s, r) for s, r in tile_bytes) <= 512
+    assert max(s for s, _ in tile_bytes) < 8 * big_in.numel() * big_in.element_size()
+
+    a2a_fail = Mock()
+    monkeypatch.setattr(magi2_par.dist, "all_to_all_single", a2a_fail)
+    with (
+        patch.object(magi2_par, "_use_npu_safe_allgather", return_value=True),
+        patch.object(magi2_par, "_npu_a2a_limit", return_value=512),
+    ):
+        with pytest.raises(ValueError, match="smaller than one column"):
+            magi2_par.gather_sequence(
+                torch.zeros(150, 4, dtype=torch.bfloat16), [150, 150], Magi2ParallelGroup(None, 2, 0)
+            )
+        with pytest.raises(ValueError, match="smaller than one column"):
+            magi2_par.npu_safe_all_to_all_single(
+                torch.empty(300, 4, dtype=torch.bfloat16),
+                torch.zeros(300, 4, dtype=torch.bfloat16),
+            )
+    a2a_fail.assert_not_called()
