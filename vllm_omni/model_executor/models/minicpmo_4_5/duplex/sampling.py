@@ -7,13 +7,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
-from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+from vllm.v1.outputs import SamplerOutput as PolicyOutput
+from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.model_executor.duplex_action_capture import publish_action_capture
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
 from vllm_omni.utils.device_copy import index_to_device
-from vllm_omni.worker.omni_sampler import OmniSampler
+from vllm_omni.worker.omni_sampler import OmniSampler, OmniSamplingOutput
 
 
 def _sampling_context(input_batch: Any, infos: dict[str, Any]) -> SimpleNamespace:
@@ -148,6 +149,9 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         # mirrors it into multimodal_output too, so every llm2tts row would be
         # accumulated twice and the per-unit ledger lookup would fail.
         output = super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample)
+        return self._finish_step(input_batch, output)
+
+    def _finish_step(self, input_batch: InputBatch, output: OmniSamplingOutput) -> OmniSamplingOutput:
         request_sessions = getattr(self.model, "_minicpmo45_duplex_request_sessions", None) or {}
         helper = getattr(self.model, "_minicpmo45_duplex_data_plane_helper", None)
         sessions = getattr(helper, "sessions", None) or {}
@@ -205,6 +209,9 @@ class MiniCPMO45DuplexSampler(OmniSampler):
             output = self.base_sampler(logits, input_batch)
             output.sampled_token_ids.index_copy_(0, selected, policy_output.sampled_token_ids.long())
             return output
+        return self._duplex_output(input_batch, policy_output)
+
+    def _duplex_output(self, input_batch: InputBatch, policy_output: PolicyOutput) -> SamplerOutput:
         counts, rejected = get_num_sampled_and_rejected(
             input_batch.seq_lens.new_ones(input_batch.num_reqs),
             input_batch.seq_lens,

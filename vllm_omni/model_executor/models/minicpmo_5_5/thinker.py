@@ -24,6 +24,7 @@ from vllm.multimodal.inputs import MultiModalKwargsItems, NestedTensors
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing.processor import MultiModalPromptUpdates
 from vllm.v1.outputs import SamplerOutput
+from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
@@ -35,6 +36,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMWhisperEncoder,
     MultiModalProjector,
 )
+from vllm_omni.platforms import current_omni_platform
+from vllm_omni.worker.omni_sampler import OmniSampler
 
 from .duplex.canvas import Canvas, apply_canvas_positions
 from .duplex.sampling import SpokenHistory, UnitSampler, must_end_spoken
@@ -341,6 +344,24 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             updates["request_error"] = str(exc)
         return ids, embeds, updates
 
+    def mrv2_custom_sampler(self, sampler: Sampler) -> tuple[OmniSampler, object | None] | None:
+        config = self.vllm_config
+        if (
+            config.model_config.session_mode == "duplex"
+            and config.additional_config.get("minicpmo_duplex_ls_projection") is True
+            and not config.model_config.masked_token_ids
+            and current_omni_platform.is_cuda()
+            and config.parallel_config.world_size == 1
+            and config.speculative_config is None
+            and config.lora_config is None
+        ):
+            from .duplex.projection import ListenSpeakSampler
+
+            return ListenSpeakSampler(sampler, self), None
+        if config.additional_config.get("minicpmo_duplex_ls_projection") is True:
+            logger.warning_once("MiniCPM-o Listen/Speak projection disabled for this deployment. Using the full head.")
+        return super().mrv2_custom_sampler(sampler)
+
     def prepare_duplex_sampling(self, logits, sampling_metadata, rows):
         """Bind sessions for the unit-boundary Listen/Speak decision in _sample_unit_token."""
         self._minicpmo45_active_duplex_rows = [row.row_idx for row in rows]
@@ -425,20 +446,13 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         generator = metadata.generators.get(row)
         if not generated:
             payload = self._minicpmo45_duplex_payload_for_row(row) or {}
-            if payload.get("force_listen"):
-                return sampler.listen
-            if not state.current_turn_ended:
-                return sampler.speak
-            if (
-                payload.get("is_speech") is False
-                and not state.tools_enabled
-                and not options.allow_proactive_speech
-                and not state.pending_speech_context
-                and not payload.get("open_assistant_turn")
-            ):
-                return sampler.listen
+            fixed = sampler.fixed_token(state, payload)
+            if fixed is not None:
+                return fixed
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
+            if getattr(metadata, "listen_speak_only", False):
+                return sampler.binary_decision(logits, options)
             return sampler.decision(logits, options, state.decision_history, generator)
         if state.tools_enabled:
             decoder = self.slot_decoder
