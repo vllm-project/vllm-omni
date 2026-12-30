@@ -2674,6 +2674,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             session.streaming_queue.clear()
 
     def _serves_minicpmo45_turn_thinker(self) -> bool:
+        """MiniCPM-o 4.5 turn-mode Thinker, whether or not the deployment streams async chunks."""
         cache = getattr(self, "_minicpmo45_turn_thinker_cache", None)
         if cache is None:
             model = getattr(getattr(self, "vllm_config", None), "model_config", None)

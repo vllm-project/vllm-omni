@@ -457,7 +457,7 @@ PREFILLED = [*HISTORY, TTS_BOS, *range(2001, 2008)]
 OPENS_AT_END = [*range(1001, 1016), TTS_BOS]
 
 
-def _repeat(scheduler, prompt, **extra):
+def _repeat(scheduler, prompt, hit_limit=None, **extra):
     """A prefills ``prompt``; B repeats it once A's blocks are cached. Returns B, its booked start, its rows."""
     a = _request("A", prompt, 4)
     scheduler.add_request(a)
@@ -466,6 +466,7 @@ def _repeat(scheduler, prompt, **extra):
     _deliver(scheduler, prefill, _booked(scheduler, prefill), {"A": [111]})
 
     b = OmniRequest("B", prompt, SamplingParams(max_tokens=4), None, client_index=0, block_hasher=_HASHER, **extra)
+    b.prefix_cache_hit_limit = hit_limit
     scheduler.add_request(b)
     step = scheduler.schedule()
     start, ids = _booked(scheduler, step)["B"]
@@ -488,6 +489,12 @@ def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec, async_
         assert rows.shape[0] == len(PREFILLED) - reply
     else:
         assert b.prefix_cache_hit_limit is None and start == (len(PREFILLED) - 1) // BLOCK * BLOCK
+
+
+def test_reply_bound_keeps_a_tighter_hit_limit():
+    scheduler = _scheduler(True, async_chunk=True)
+    b, start, _ = _repeat(scheduler, PREFILLED, hit_limit=0)
+    assert (b.prefix_cache_hit_limit, start) == (0, 0)
 
 
 def test_preempted_prefilled_speech_request_recomputes_its_reply_rows():
