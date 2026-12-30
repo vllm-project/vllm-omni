@@ -341,7 +341,6 @@ def test_mhc_multimodal_skips_chunk_when_npu_mhc_disabled_or_sharded(monkeypatch
     monkeypatch.setattr(model, "_project_mhc_chunked", lambda *a, **kw: (hits.append("chunk"), orig_chunk(*a, **kw))[1])
     monkeypatch.setattr(mhc_kernels, "mhc_pre_mix", lambda *a, **kw: (hits.append("mix"), orig_mix(*a, **kw))[1])
 
-    # Direct helper still bounds projection workspace and matches unchunked projection.
     torch.npu.synchronize()
     base_mem = torch.npu.memory_allocated()
     torch.npu.reset_peak_memory_stats()
@@ -354,11 +353,9 @@ def test_mhc_multimodal_skips_chunk_when_npu_mhc_disabled_or_sharded(monkeypatch
     del ref_x
     assert (chunked_h - ref_h).norm() / ref_h.norm().clamp_min(1e-8) < 1e-5
 
-    # When NPU mHC fusion is disabled (MAGI2_MHC_FUSION=0 or non-A5 device), pre() skips chunking and pre_mix.
     unchunked = layer.pre(s, ctx)
     assert hits == []
 
-    # When NPU mHC fusion is enabled, sharded proj still falls back to self.proj(...) while keeping pre_mix.
     monkeypatch.delenv("MAGI2_MHC_FUSION")
     assert model._use_npu_mhc_kernels(s)
     monkeypatch.setattr(layer.proj, "tp_group", MagicMock(world_size=2))
