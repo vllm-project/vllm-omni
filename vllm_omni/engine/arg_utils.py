@@ -130,11 +130,15 @@ def _register_omni_hf_configs() -> None:
         )
         from vllm_omni.transformers_utils.configs.omnivoice import OmniVoiceConfig
         from vllm_omni.transformers_utils.configs.realtime_venus import RealtimeVenusOmniConfig
-        from vllm_omni.transformers_utils.configs.vibevoice_realtime import VibeVoiceStreamingConfig
         from vllm_omni.transformers_utils.configs.voxcpm2 import VoxCPM2Config
     except Exception as exc:  # pragma: no cover - best-effort optional registration
         logger.warning("Skipping omni HF config registration due to import error: %s", exc)
         return
+
+    try:
+        from vllm_omni.transformers_utils.configs.vibevoice_realtime import VibeVoiceStreamingConfig
+    except ImportError:
+        VibeVoiceStreamingConfig = None
 
     # Register with both transformers AutoConfig and vLLM's config registry
     # so models with empty/missing config.json (e.g. CosyVoice3) can be
@@ -165,7 +169,6 @@ def _register_omni_hf_configs() -> None:
         ("cosyvoice3", CosyVoice3Config),
         ("glm_tts", GLMTTSConfig),
         ("omnivoice", OmniVoiceConfig),
-        ("vibevoice_streaming", VibeVoiceStreamingConfig),
         ("voxcpm2", VoxCPM2Config),
         ("chatterbox", ChatterboxConfig),
         ("realtime_venus_omni", RealtimeVenusOmniConfig),
@@ -178,6 +181,14 @@ def _register_omni_hf_configs() -> None:
             pass
         if _CONFIG_REGISTRY is not None and model_type not in _CONFIG_REGISTRY:
             _CONFIG_REGISTRY[model_type] = config_cls
+
+    if VibeVoiceStreamingConfig is not None:
+        try:
+            AutoConfig.register("vibevoice_streaming", VibeVoiceStreamingConfig)
+        except ValueError:
+            pass
+        if _CONFIG_REGISTRY is not None and "vibevoice_streaming" not in _CONFIG_REGISTRY:
+            _CONFIG_REGISTRY["vibevoice_streaming"] = VibeVoiceStreamingConfig
 
 
 def register_omni_models_to_vllm():
