@@ -3346,7 +3346,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             and all(
                 (has_prefill_flags and bool(prefilling[i]))
                 or (
-                    self._k_step_frames > 1
+                    int(getattr(self, "_k_step_frames", 0) or 0) > 1
                     and isinstance(active_buffers[i], dict)
                     and active_buffers[i].get("native_duplex") is True
                     and isinstance(active_buffers[i].get("audio_state"), dict)

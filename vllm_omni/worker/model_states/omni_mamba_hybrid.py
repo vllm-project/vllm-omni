@@ -237,22 +237,8 @@ class OmniMambaHybridModelState(OmniModelState, MambaHybridModelState):
         self._mamba_kv_group_ids: list[int] = []
         # MambaHybridModelState initializes num_accepted_tokens_gpu to all ones.
         # Without speculative decoding or prefix-cache/ReplaySSM/RecoverSSM
-        # updates, every admission/step only rewrites 1 -> skip redundant launches.
+        # updates, every step only rewrites 1 -> skip redundant postprocess launches.
         self._num_accepted_all_ones: bool = True
-
-    def _super_add_request(self, req_index: int, new_req_data: Any) -> None:
-        can_skip_fill = (
-            getattr(self, "_num_accepted_all_ones", False)
-            and getattr(self, "num_speculative_tokens", 1) == 0
-            and not getattr(self, "prefix_caching", True)
-            and not getattr(self, "_use_replayssm_trackers", True)
-            and getattr(self, "recoverssm", None) is None
-        )
-        if can_skip_fill:
-            super(MambaHybridModelState, self).add_request(req_index, new_req_data)
-            return
-        self._num_accepted_all_ones = False
-        super()._super_add_request(req_index, new_req_data)
 
     def postprocess_state(
         self,
