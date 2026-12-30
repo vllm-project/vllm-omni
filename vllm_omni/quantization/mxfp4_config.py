@@ -161,7 +161,6 @@ class DiffusionMXFP4Config(QuantizationConfig):
         w4a8_fallback_layers: list[str] | None = None,
         mxfp4_scale_alg: int = 0,
         mxfp4_recipe: str = "default",
-        act_quant: str = "fp4",
     ) -> None:
         super().__init__()
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
@@ -186,8 +185,6 @@ class DiffusionMXFP4Config(QuantizationConfig):
         ):
             raise ValueError("native C7 requires floating weights, no scale-alg override and no W4A8 fallback")
         self.mxfp4_recipe = mxfp4_recipe
-        if act_quant != "fp4":
-            raise ValueError("MXFP4 requires act_quant='fp4'")
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -223,7 +220,6 @@ class DiffusionMXFP4Config(QuantizationConfig):
             require_smooth_scale=config.get("require_smooth_scale", False),
             mxfp4_scale_alg=config.get("mxfp4_scale_alg", 0),
             mxfp4_recipe=config.get("mxfp4_recipe", "default"),
-            act_quant=config.get("act_quant", "fp4"),
         )
 
     _XPU_OFFLINE_UNSUPPORTED = (

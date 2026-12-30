@@ -103,6 +103,27 @@ def test_resolve_serialized_preview(tmp_path, method):
         pipeline._resolve_magi2_quant_config(od, tmp_path)
 
 
+@pytest.mark.parametrize("serialized", [False, True])
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize(("routed", "shared"), [("mxfp4", "mxfp8"), ("MXFP4", "MXFP8")])
+def test_preview_mxfp4_checkpoint_activation(tmp_path, serialized, auto, routed, shared):
+    disk = {
+        "quant_method": routed,
+        "act_quant": "fp4",
+        "mxfp4_scale_alg": 2,
+        "is_checkpoint_mxfp4_serialized": serialized,
+        "shared_experts": {"quant_method": shared, "is_checkpoint_mxfp8_serialized": serialized},
+    }
+    path = _write_config(tmp_path, disk)
+    od = SimpleNamespace(quantization_config=None if auto else _mixed())
+    config = pipeline._resolve_magi2_quant_config(od, tmp_path)
+    assert config.resolve("transformer").is_checkpoint_mxfp4_serialized is serialized
+    assert config.resolve("transformer.shared_experts").is_checkpoint_mxfp8_serialized is serialized
+    path.write_text(json.dumps({"quantization_config": {**disk, "act_quant": "fp8"}}))
+    with pytest.raises(ValueError, match="act_quant"):
+        pipeline._resolve_magi2_quant_config(od, tmp_path)
+
+
 def test_reject_w4a8_checkpoint(tmp_path):
     _write_config(tmp_path, {"quant_method": "w4a8_mxfp4", "act_quant": "fp8", "is_checkpoint_mxfp4_serialized": True})
     with pytest.raises(ValueError, match="Unknown quantization method"):
