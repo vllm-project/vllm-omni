@@ -133,6 +133,7 @@ the local URL printed in the terminal.
 | [`InternLM/Sage-Interaction.md`](./InternLM/Sage-Interaction.md) | Live full-duplex spoken dialogue with native `<\|delegate\|>` tool handoff over `/v1/realtime?duplex=1` | 1x NVIDIA RTX 6000D 85GB (or 80GB+ CUDA GPU) |
 | [`Kyutai/AURA-1.3B.md`](./Kyutai/AURA-1.3B.md) | Speech-driven talking-head video from one portrait, generated chunk by chunk | 1x H100 80GB |
 | [`Microsoft/VibeVoice-1.5B-H100.md`](./Microsoft/VibeVoice-1.5B-H100.md) | Offline single-speaker TTS with optional voice clone (eager) | 1x H100 80GB |
+| [`Microsoft/VibeVoice-Realtime-0.5B-H20.md`](./Microsoft/VibeVoice-Realtime-0.5B-H20.md) | Cached-prompt VibeVoice realtime TTS; model-level forward validation | 1x NVIDIA H20 96GB |
 | [`MiniMaxAI/MiniMax-H3.md`](./MiniMaxAI/MiniMax-H3.md) | T2VA, FL2VA, image+audio Ref2VA, and multi-video Ref2VA serving | 1x GPU with CPU offload / 4x B300 |
 | [`MiniMaxAI/MiniMax-H3-Image-AMD.md`](./MiniMaxAI/MiniMax-H3-Image-AMD.md) | Six-step text-to-image and image editing HTTP serving | 1x–8x AMD Instinct MI325X or MI350X (measured) |
 | [`MiniMaxAI/MiniMax-H3-Spark-GB10.md`](./MiniMaxAI/MiniMax-H3-Spark-GB10.md) | MiniMax H3 T2VA and Ref2VA on DGX Spark | 1x or 2x DGX Spark (GB10) |

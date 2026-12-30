@@ -186,6 +186,7 @@ from vllm_omni.model_executor.models.step_audio2.pipeline import (
 from vllm_omni.model_executor.models.taomate_h3.pipeline import TAOMATE_H3_PIPELINE
 from vllm_omni.model_executor.models.taomate_r1.pipeline import TAOMATE_R1_PIPELINE
 from vllm_omni.model_executor.models.vibevoice.pipeline import VIBEVOICE_PIPELINE
+from vllm_omni.model_executor.models.vibevoice_realtime.pipeline import VIBEVOICE_REALTIME_PIPELINE
 from vllm_omni.model_executor.models.voxcpm2.pipeline import VOXCPM2_PIPELINE
 from vllm_omni.model_executor.models.voxtral_tts.pipeline import VOXTRAL_TTS_PIPELINE
 from vllm_omni.model_executor.models.wan2_2.pipeline import (
@@ -338,6 +339,8 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "taomate_h3": TAOMATE_H3_PIPELINE,
     "taomate_r1": TAOMATE_R1_PIPELINE,
     "vibevoice": VIBEVOICE_PIPELINE,
+    "vibevoice_realtime": VIBEVOICE_REALTIME_PIPELINE,
+    "vibevoice_streaming": VIBEVOICE_REALTIME_PIPELINE,
     "voxcpm2": VOXCPM2_PIPELINE,
     "voxtral_tts": VOXTRAL_TTS_PIPELINE,
     "wan2_2": WAN2_2_PIPELINE,
