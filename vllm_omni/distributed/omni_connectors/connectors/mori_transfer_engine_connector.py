@@ -485,9 +485,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                     is_fast_path,
                     _time_mod.monotonic(),
                 )
-                prefix = self._chunk_prefix(put_key)
-                if prefix is not None:
-                    self._unread_chunks.setdefault(prefix, set()).add(put_key)
+                self._remember_unread_locked(put_key)
 
             metadata = {
                 "source_host": self.host,
@@ -664,6 +662,11 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         if not (source.isdecimal() and target.isdecimal() and chunk.isdecimal() and prefix.endswith(f"_{source}")):
             return None
         return f"{prefix}_"
+
+    def _remember_unread_locked(self, key: str) -> None:
+        prefix = self._chunk_prefix(key)
+        if prefix is not None:
+            self._unread_chunks.setdefault(prefix, set()).add(key)
 
     def _forget_unread_locked(self, key: str) -> None:
         prefix = self._chunk_prefix(key)
@@ -901,11 +904,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
 
             length_mismatch_src_size: int | None = None
             with self._local_buffers_lock:
-                item = (
-                    None
-                    if pull.request_id in self._in_flight_buffers
-                    else self._local_buffers.get(pull.request_id)
-                )
+                item = None if pull.request_id in self._in_flight_buffers else self._local_buffers.get(pull.request_id)
                 if item is not None:
                     src_offset, src_size, _, _, _, _ = item
                     # Validate against sender's own src_size before claiming in-flight:
@@ -966,8 +965,11 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             finally:
                 with self._local_buffers_lock:
                     self._in_flight_buffers.discard(pull.request_id)
-                    if success and pull.request_id in self._local_buffers:
-                        self._release_buffer_locked(pull.request_id)
+                    if pull.request_id in self._local_buffers:
+                        if success:
+                            self._release_buffer_locked(pull.request_id)
+                        else:
+                            self._remember_unread_locked(pull.request_id)
 
             if success:
                 response_queue.put((identity, TRANS_DONE))

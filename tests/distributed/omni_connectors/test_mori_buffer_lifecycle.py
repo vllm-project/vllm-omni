@@ -74,7 +74,7 @@ def test_cleanup_prefix_reclaims_unread_chunks_immediately():
     assert ok_after
 
 
-def test_in_flight_rdma_write_protects_buffer_from_cleanup_ttl_duplicate_put_and_pull(monkeypatch):
+def test_in_flight_rdma_write_protects_buffer_from_cleanup_ttl_and_pull(monkeypatch):
     entered = threading.Event()
     release_write = threading.Event()
     write_calls = 0
@@ -140,11 +140,7 @@ def test_in_flight_rdma_write_protects_buffer_from_cleanup_ttl_duplicate_put_and
         ok_b, _, _ = connector.put("0", "1", "b_0_0", torch.zeros(4, dtype=torch.float32))
         assert not ok_b
 
-        # 5. Duplicate put for the same in-flight key is rejected.
-        ok_dup, _, _ = connector.put("0", "1", "a_0_0", torch.zeros(4, dtype=torch.float32))
-        assert not ok_dup
-
-        # 6. Duplicate concurrent pull is rejected with TRANS_ERROR without another RDMA write.
+        # 5. Duplicate concurrent pull is rejected with TRANS_ERROR without another RDMA write.
         dup_q: queue.Queue = queue.Queue()
         connector._handle_pull_request(dup_q, "inproc://notify", b"id2", pull_payload)
         assert dup_q.get_nowait() == (b"id2", mori.TRANS_ERROR)
@@ -163,12 +159,74 @@ def test_in_flight_rdma_write_protects_buffer_from_cleanup_ttl_duplicate_put_and
     assert ok_after
 
 
-def test_failed_rdma_write_clears_in_flight_and_retains_buffer_for_retry(monkeypatch):
+def test_duplicate_put_rejected_for_in_flight_key_with_free_pool_space(monkeypatch):
+    entered = threading.Event()
+    release_write = threading.Event()
+
+    def blocking_batch_write(*args, **kwargs):
+        entered.set()
+        assert release_write.wait(timeout=5.0)
+        return [SimpleNamespace(Wait=lambda: None, Failed=lambda: False, Message=lambda: "")]
+
+    engine = SimpleNamespace(
+        allocate_transfer_uid=lambda: 43,
+        batch_write=blocking_batch_write,
+    )
+    # Use a 2-block pool so the duplicate put succeeds in allocating a block and
+    # genuinely exercises the _in_flight_buffers guard rather than failing on OOM.
+    connector = _make_sender(pool_size=4096 * 2, engine=engine)
+    monkeypatch.setattr(mori, "MemoryDesc", SimpleNamespace(unpack=lambda b: b), raising=False)
+
+    ok, size, _ = connector.put("0", "1", "a_0_0", torch.ones(4, dtype=torch.float32))
+    assert ok and size > 0
+    put_key = "a_0_0@0_1"
+    orig_entry = connector._local_buffers[put_key]
+    assert connector.allocator.free_blocks == [(4096, 4096)]
+
+    pull_payload = msgspec.msgpack.encode(
+        mori.MoriPullRequest(
+            request_id=put_key,
+            engine_desc_packed=b"eng",
+            mem_desc_packed=b"mem",
+            dst_offset=0,
+            length=size,
+        )
+    )
+    resp_q: queue.Queue = queue.Queue()
+    worker = threading.Thread(
+        target=connector._handle_pull_request,
+        args=(resp_q, "inproc://notify", b"id1", pull_payload),
+    )
+    worker.start()
+    assert entered.wait(timeout=5.0)
+
+    try:
+        assert put_key in connector._in_flight_buffers
+        ok_dup, _, _ = connector.put("0", "1", "a_0_0", torch.zeros(4, dtype=torch.float32))
+        assert not ok_dup
+        # Original in-flight entry stays intact and the temporary allocation is released.
+        assert connector._local_buffers[put_key] == orig_entry
+        assert connector.allocator.free_blocks == [(4096, 4096)]
+    finally:
+        release_write.set()
+        worker.join(timeout=5.0)
+
+    assert resp_q.get_nowait() == (b"id1", mori.TRANS_DONE)
+    assert connector._in_flight_buffers == set()
+    assert connector._local_buffers == {}
+    assert connector.allocator.free_blocks == [(0, 4096 * 2)]
+
+
+@pytest.mark.parametrize("raise_exc", [False, True])
+def test_failed_or_raised_rdma_write_restores_unread_and_retains_buffer_for_retry(monkeypatch, raise_exc):
+    def failing_batch_write(*args, **kwargs):
+        if raise_exc:
+            raise RuntimeError("rdma transport error")
+        return [SimpleNamespace(Wait=lambda: None, Failed=lambda: True, Message=lambda: "rdma err")]
+
     engine = SimpleNamespace(
         allocate_transfer_uid=lambda: 7,
-        batch_write=lambda *a, **kw: [
-            SimpleNamespace(Wait=lambda: None, Failed=lambda: True, Message=lambda: "rdma err")
-        ],
+        batch_write=failing_batch_write,
     )
     connector = _make_sender(pool_size=4096, engine=engine)
     monkeypatch.setattr(mori, "MemoryDesc", SimpleNamespace(unpack=lambda b: b), raising=False)
@@ -191,10 +249,12 @@ def test_failed_rdma_write_clears_in_flight_and_retains_buffer_for_retry(monkeyp
     assert resp_q.get_nowait() == (b"id1", mori.TRANS_ERROR)
     assert put_key not in connector._in_flight_buffers
     assert put_key in connector._local_buffers
+    assert put_key in connector._unread_chunks.get("retry_0_", set())
 
-    # After failure clears in-flight state, explicit cleanup reclaims the slot.
-    connector.cleanup("retry_0_0", "0", "1")
+    # After failure restores unread tracking, cleanup_prefix immediately reclaims the slot.
+    assert connector.cleanup_prefix("retry_0_") == 1
     assert connector._local_buffers == {}
+    assert connector._unread_chunks == {}
     assert connector.allocator.free_blocks == [(0, 4096)]
 
 
