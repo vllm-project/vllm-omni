@@ -28,6 +28,7 @@ from PIL import Image
 from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.attention.schedule import (
@@ -81,6 +82,7 @@ from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
     _sync_if_useful,
+    wrap_methods_by_paths,
 )
 from vllm_omni.diffusion.sampler import RENOISE_SAMPLER, SamplingState, resolve_sampler_name, sampler_object
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
@@ -2255,6 +2257,12 @@ class MiniMaxH3Pipeline(
                         path = os.path.join(vae_model_path, name)
                         _check_trust_remote_code(path, _load_component_config(path), od_config.trust_remote_code)
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
+                # The VAE methods only exist while their decoders are staged.
+                self._staged_vae_profiler_targets = [
+                    name for name in self._PROFILER_TARGETS if name.startswith(("video_vae.", "audio_vae."))
+                ]
+                for name in self._staged_vae_profiler_targets:
+                    self._PROFILER_TARGETS.remove(name)
             else:
                 self.video_vae = video_vae_factory()
                 self.audio_vae = audio_vae_factory()
@@ -2405,8 +2413,12 @@ class MiniMaxH3Pipeline(
                 if self._media_requires_audio_encoder(media):
                     self.audio_vae = audio_factory(encode_only=True, decode_only=False, pin_memory=False)
             else:
-                self.video_vae = video_factory(decode_only=True, file_backed=True, pin_memory=False)
-                self.audio_vae = audio_factory(decode_only=True, pin_memory=False)
+                # DLO used to build these decoders inside the loader's dtype context.
+                with nullcontext() if self._file_backed_offload else set_default_torch_dtype(self.od_config.dtype):
+                    self.video_vae = video_factory(decode_only=True, file_backed=True, pin_memory=False)
+                    self.audio_vae = audio_factory(decode_only=True, pin_memory=False)
+                if self.enable_diffusion_pipeline_profiler:
+                    wrap_methods_by_paths(self, self._staged_vae_profiler_targets)
             self.vae = self.video_vae
             yield
         finally:

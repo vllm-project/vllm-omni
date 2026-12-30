@@ -224,14 +224,20 @@ def _load_selected_state_dict(
     weights_path: Path,
     prefixes: tuple[str, ...],
     *,
-    assign: bool = False,
+    build_dtypes: dict[str, torch.dtype] | None = None,
 ) -> None:
     with safe_open(str(weights_path), framework="pt", device="cpu") as checkpoint:
         selected = sorted(name for name in checkpoint.keys() if name.startswith(prefixes))
         if not selected:
             raise ValueError(f"{weights_path}: no VAE weights match prefixes {prefixes!r}")
         state_dict = {name: checkpoint.get_tensor(name) for name in selected}
-    model.load_state_dict(state_dict, strict=True, assign=assign)
+    if build_dtypes is not None:
+        # assign=True skips the cast performed by a normal load_state_dict copy.
+        # Round through the construction dtype before the decoder's runtime dtype.
+        for name, target in model.state_dict().items():
+            if name in state_dict:
+                state_dict[name] = state_dict[name].to(build_dtypes[name]).to(target.dtype)
+    model.load_state_dict(state_dict, strict=True, assign=build_dtypes is not None)
 
 
 def _remove_modules(model: nn.Module, names: tuple[str, ...]) -> None:
@@ -246,6 +252,7 @@ def _build_video_vae_model(
     config: dict[str, Any],
     *,
     meta_parameters: bool = False,
+    build_fp32: bool = True,
 ) -> tuple[type[nn.Module], nn.Module]:
     class_reference = (config.get("auto_map") or {}).get("AutoModel")
     if not isinstance(class_reference, str):
@@ -283,7 +290,7 @@ def _build_video_vae_model(
         init = init_on_device_without_buffers("meta")
     else:
         init = nullcontext()
-    with set_default_torch_dtype(torch.float32), torch.device("cpu"), init:
+    with _vae_build_dtype(build_fp32), torch.device("cpu"), init:
         model, _unused = source_cls.from_config(source_config, return_unused_kwargs=True, **load_kwargs)
     return component_cls, model
 
@@ -300,16 +307,21 @@ def _load_video_vae_encoder(
     return component_cls(model)
 
 
-def _load_file_backed_video_vae(component_path: str, config: dict[str, Any], *, encode_only: bool) -> nn.Module:
-    component_cls, model = _build_video_vae_model(component_path, config, meta_parameters=True)
+def _load_file_backed_video_vae(
+    component_path: str, config: dict[str, Any], *, encode_only: bool, build_fp32: bool, device: torch.device
+) -> nn.Module:
+    component_cls, model = _build_video_vae_model(
+        component_path, config, meta_parameters=True, build_fp32=encode_only or build_fp32
+    )
     weights_path = Path(component_path) / str(config["source_path"]) / str(config["source_safetensors_path"])
-    if encode_only:
-        _remove_modules(model, ("decoder", "post_quant_conv"))
-        _load_selected_state_dict(model, weights_path, ("encoder.", "quant_conv."), assign=True)
-    else:
-        _remove_modules(model, ("encoder", "quant_conv"))
-        _load_selected_state_dict(model, weights_path, ("decoder.", "post_quant_conv."), assign=True)
-    model.eval()
+    _remove_modules(model, ("decoder", "post_quant_conv") if encode_only else ("encoder", "quant_conv"))
+    prefixes = ("encoder.", "quant_conv.") if encode_only else ("decoder.", "post_quant_conv.")
+    build_dtypes = {name: tensor.dtype for name, tensor in model.state_dict().items()}
+    model.eval().float()
+    if not encode_only:
+        # Plan FP16 linears on meta so BF16 rounding never materializes a full FP32 decoder in RAM.
+        install_h3_vae_optimizations(model.decoder, device=device)
+    _load_selected_state_dict(model, weights_path, prefixes, build_dtypes=build_dtypes)
     return component_cls(model)
 
 
@@ -560,11 +572,17 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             raise ValueError("offline video_vae weights cannot be combined with online video_vae MXFP8")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
-        native_decode_only = (
-            self.decode_only and decoder_path is None and lightvae_decoder_path is None and decoder_quant is None
+        mapped_decoder = (
+            file_backed
+            and self.decode_only
+            and decoder_path is None
+            and lightvae_decoder_path is None
+            and decoder_quant is None
         )
-        if file_backed and (self.encode_only or native_decode_only):
-            self.remote = _load_file_backed_video_vae(component_path, self.config_dict, encode_only=self.encode_only)
+        if (file_backed and self.encode_only) or mapped_decoder:
+            self.remote = _load_file_backed_video_vae(
+                component_path, self.config_dict, encode_only=self.encode_only, build_fp32=build_fp32, device=device
+            )
         elif self.encode_only:
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
         elif offline_checkpoint is not None:
@@ -605,14 +623,19 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             if decoder_path is not None or decoder_quant is not None or offline_native
             else initial_device
         )
-        self.remote.eval().to(device=weight_device, dtype=torch.float32)
+        self.remote.eval().to(device=weight_device, dtype=None if mapped_decoder else torch.float32)
         if decoder_path is not None:
             install_nvfp4_video_decoder(self.remote.model, decoder_path)
             self.decode_dtype = torch.bfloat16
             self.remote.to(device=initial_device)
         decoder = getattr(self.remote.model, "decoder", None)
         # LiteVAE retains native transformer blocks and has a separate validation scope.
-        if decoder is not None and decoder_path is None and (device.type != "npu" or lightvae_decoder_path is None):
+        if (
+            not mapped_decoder
+            and decoder is not None
+            and decoder_path is None
+            and (device.type != "npu" or lightvae_decoder_path is None)
+        ):
             install_h3_vae_optimizations(
                 decoder,
                 device=device,

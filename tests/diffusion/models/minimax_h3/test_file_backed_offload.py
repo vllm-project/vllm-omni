@@ -641,6 +641,53 @@ def test_minimax_h3_rank_local_dlo_preserves_dit_source_and_encoder_ownership(ti
 
 
 @pytest.mark.cpu
+def test_rank_local_dlo_preserves_staged_vae_dtype_and_profiling(tiny_h3_partition, rank_local_components, monkeypatch):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+    from vllm_omni.diffusion.profiler import diffusion_pipeline_profiler as profiler
+    from vllm_omni.metrics.utils import extract_diffusion_vae_decode_ms
+
+    class Decoder(nn.Module):
+        def decode_latent(self, latent):
+            return latent
+
+    def make_decoder(*args, **kwargs):
+        assert torch.get_default_dtype() == config.dtype
+        return Decoder()
+
+    module.MiniMaxH3VideoVAE.side_effect = make_decoder
+    module.MiniMaxH3AudioVAE.side_effect = make_decoder
+    monkeypatch.setattr(profiler, "_sync_if_useful", lambda: None)
+    monkeypatch.setattr(profiler, "time", SimpleNamespace(perf_counter=count().__next__))
+    config = OmniDiffusionConfig(
+        model=str(tiny_h3_partition.parent),
+        task_type="fl2va",
+        dtype=torch.bfloat16,
+        num_gpus=1,
+        enforce_eager=True,
+        trust_remote_code=True,
+        diffusion_offload_config=rank_local_components,
+        enable_diffusion_pipeline_profiler=True,
+    )
+    pipeline = module.MiniMaxH3Pipeline(od_config=config)
+    monkeypatch.setattr(pipeline, "_release_stage_cache", lambda: None)
+    latent = torch.zeros(1)
+    for expected_seconds in (1, 2):
+        with pipeline._file_backed_vaes():
+            assert torch.get_default_dtype() == latent.dtype
+            video, audio = weakref.ref(pipeline.video_vae), weakref.ref(pipeline.audio_vae)
+            pipeline.video_vae.decode_latent(latent)
+            pipeline.audio_vae.decode_latent(latent)
+
+        assert video() is audio() is None
+        assert pipeline.stage_durations == {
+            "MiniMaxH3Pipeline.video_vae.decode_latent": expected_seconds,
+            "MiniMaxH3Pipeline.audio_vae.decode_latent": expected_seconds,
+        }
+        assert extract_diffusion_vae_decode_ms(pipeline) == 2000 * expected_seconds
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("compact", [True, False])
 def test_rank_local_dlo_dit_only_keeps_encoder_and_vae_loading(tiny_h3_partition, compact, rank_local_components):
     from vllm_omni.diffusion.data import OmniDiffusionConfig

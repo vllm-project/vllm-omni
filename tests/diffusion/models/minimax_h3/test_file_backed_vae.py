@@ -11,6 +11,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -28,6 +29,7 @@ class _VideoModel(nn.Module):
         model.post_quant_conv = nn.Linear(2, 2, bias=False)
         model.decoder = nn.Linear(2, 2, bias=False)
         model.decoder.register_buffer("inv_freq", torch.arange(2, dtype=torch.float32), persistent=False)
+        model.decoder.register_buffer("scale", torch.tensor(1 / 3), persistent=False)
         model.decoder.register_buffer("mask_token", torch.zeros(2))
         assert all(p.is_meta for p in model.parameters())
         return model, {}
@@ -39,9 +41,8 @@ class _VideoComponent(nn.Module):
         self.model = model
 
 
-@pytest.mark.parametrize("missing", [False, True])
-@pytest.mark.parametrize("encode_only", [False, True], ids=["decoder", "encoder"])
-def test_file_backed_video_vae_binds_only_requested_weights(tmp_path, monkeypatch, missing, encode_only):
+@pytest.fixture
+def video_weights(tmp_path, monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3 import vae
 
     monkeypatch.setattr(sys.modules[__name__], "_SOURCE_CLASSES", {"VideoModel": _VideoModel}, raising=False)
@@ -66,17 +67,46 @@ def test_file_backed_video_vae_binds_only_requested_weights(tmp_path, monkeypatc
         "vae_chunk_dim": 2,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
-    weights = {
+    return {
         "encoder.weight": torch.ones(2, 2),
         "quant_conv.weight": torch.ones(2, 2),
         "post_quant_conv.weight": torch.eye(2),
-        "decoder.weight": torch.arange(4, dtype=torch.float32).view(2, 2),
-        "decoder.mask_token": torch.ones(2),
+        "decoder.weight": torch.full((2, 2), 1 / 3),
+        "decoder.mask_token": torch.full((2,), 1 / 3),
     }
+
+
+@pytest.mark.parametrize("build_fp32", [False, True])
+def test_file_backed_decoder_preserves_build_precision(tmp_path, video_weights, build_fp32):
+    from vllm_omni.diffusion.models.minimax_h3 import vae
+
+    save_file(video_weights, tmp_path / "model.safetensors")
+    with set_default_torch_dtype(torch.bfloat16):
+        video = vae.MiniMaxH3VideoVAE(
+            str(tmp_path),
+            device=torch.device("cpu"),
+            trust_remote_code=True,
+            decode_only=True,
+            file_backed=True,
+            build_fp32=build_fp32,
+        )
+        assert torch.get_default_dtype() == torch.bfloat16
+
+    expected = torch.tensor(1 / 3, dtype=torch.float32 if build_fp32 else torch.bfloat16).float()
+    decoder = video.model.decoder
+    for value in (decoder.weight, decoder.mask_token, decoder.scale):
+        torch.testing.assert_close(value, expected.expand_as(value), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("encode_only", [False, True], ids=["decoder", "encoder"])
+def test_file_backed_video_vae_binds_only_requested_weights(tmp_path, monkeypatch, video_weights, missing, encode_only):
+    from vllm_omni.diffusion.models.minimax_h3 import vae
+
     required = "quant_conv.weight" if encode_only else "post_quant_conv.weight"
     if missing:
-        del weights[required]
-    save_file(weights, tmp_path / "model.safetensors")
+        del video_weights[required]
+    save_file(video_weights, tmp_path / "model.safetensors")
     mapped = {}
 
     @contextmanager
@@ -114,4 +144,4 @@ def test_file_backed_video_vae_binds_only_requested_weights(tmp_path, monkeypatc
         torch.testing.assert_close(video.model.decoder.inv_freq, torch.tensor([0.0, 1.0]))
     for name, tensor in video.model.state_dict().items():
         assert tensor.data_ptr() == mapped[name].data_ptr()
-        torch.testing.assert_close(tensor, weights[name])
+        torch.testing.assert_close(tensor, video_weights[name])
