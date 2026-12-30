@@ -198,8 +198,36 @@ async def test_replacement_serves_after_old_client_queues_death(stage_type, orch
 
 
 @pytest.mark.asyncio
+async def test_queued_metrics_belong_to_the_polling_client(orchestrator_factory, monkeypatch) -> None:
+    old = FakeStageClient(stage_type="diffusion", final_output=True)
+    new = FakeStageClient(stage_type="diffusion", final_output=True)
+    pools = _build_stage_pools([[old]])
+    key = orchestrator_module.metric_defs.DIFFUSION_SCHEDULER_WAITING_KEY
+    metrics_id = orchestrator_module.DIFFUSION_METRICS_ONLY_REQUEST_ID
+    stale = SimpleNamespace(request_id=metrics_id, metrics={key: 17})
+    current = SimpleNamespace(request_id=metrics_id, metrics={key: 3})
+    new.push_diffusion_output(current)
+
+    def last_poll():
+        asyncio.get_running_loop().call_soon(lambda: pools[0].add_client("new", new, replica_id=0))
+        return stale
+
+    monkeypatch.setattr(old, "get_diffusion_output_nowait", last_poll)
+    fixture = orchestrator_factory([old], stage_pools=pools)
+    try:
+        await _wait_for(lambda: key not in current.metrics)
+        assert stale.metrics == {key: 17}
+        assert fixture.orchestrator._stage_replica_waiting[0, 0] == 3
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replace", [False, True])
-async def test_abort_failure_evicts_only_the_client_that_handled_it(replace, orchestrator_factory, monkeypatch) -> None:
+@pytest.mark.parametrize("abort_fails", [False, True])
+async def test_abort_completion_respects_client_ownership(
+    replace, abort_fails, orchestrator_factory, monkeypatch, mocker
+) -> None:
     old = FakeStageClient(final_output=True)
     new = FakeStageClient(final_output=True)
     processor = FakeOutputProcessor()
@@ -207,27 +235,38 @@ async def test_abort_failure_evicts_only_the_client_that_handled_it(replace, orc
     pool = pools[0]
     dispatched = threading.Event()
 
-    async def fail_abort(request_ids):
+    async def abort(request_ids):
         assert request_ids == ["abort-me"]
         await asyncio.sleep(0)
         if replace:
             pool.add_client("new", new, replica_id=0)
         asyncio.get_running_loop().call_soon(dispatched.set)
-        raise EngineDeadError("abort failed")
+        if abort_fails:
+            raise EngineDeadError("abort failed")
 
-    monkeypatch.setattr(old, "abort_requests_async", fail_abort)
+    monkeypatch.setattr(old, "abort_requests_async", abort)
     monkeypatch.setattr(
         processor,
         "process_outputs",
         lambda *args, **kwargs: SimpleNamespace(request_outputs=[], reqs_to_abort=["abort-me"]),
     )
+    update_stats = mocker.spy(processor, "update_scheduler_stats")
     fixture = orchestrator_factory([old], stage_pools=pools)
+    monkeypatch.setattr(fixture.orchestrator, "_prom_metrics", mocker.Mock())
     try:
-        old.push_engine_core_outputs(_engine_core_outputs("abort-me", 1.0))
+        raw = _engine_core_outputs("abort-me", 1.0)
+        raw.scheduler_stats = SimpleNamespace(num_waiting_reqs=7)
+        old.push_engine_core_outputs(raw)
         await _wait_for(dispatched.is_set)
-        assert pool.clients[0] is (new if replace else None)
+        assert pool.clients[0] is (new if replace else None if abort_fails else old)
         assert new.shutdown_calls == 0
-        assert old.shutdown_calls == (0 if replace else 1)
+        assert old.shutdown_calls == int(abort_fails and not replace)
+        if replace or abort_fails:
+            assert (0, 0) not in fixture.orchestrator._stage_replica_waiting
+            update_stats.assert_not_called()
+        else:
+            assert fixture.orchestrator._stage_replica_waiting[0, 0] == 7
+            update_stats.assert_called_once_with(raw.scheduler_stats)
     finally:
         await _shutdown_orchestrator(fixture)
 
