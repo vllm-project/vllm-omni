@@ -5,7 +5,7 @@ A unified script for text-to-video generation. Supports multiple models with mod
 ## Supported Models
 
 | Model | Default Resolution | Default Frames | Default Steps | Guidance | VRAM (BF16) |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | `Wan-AI/Wan2.1-VACE-1.3B-diffusers` | 480x832 | 81 | 30 | 5.0 | ~20 GiB (RTX 5090, VAE tiling) |
 | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | 720x1280 | 81 | 40 | 4.0 | ~60 GiB |
 | `robbyant/lingbot-video-dense-1.3b` / `robbyant/lingbot-video-moe-30b-a3b` | 192x320 | 9 | 2 | 3.0 | ~68 GiB (MoE smoke) |
@@ -18,12 +18,18 @@ A unified script for text-to-video generation. Supports multiple models with mod
 | `BestWishYsh/Helios-Base` / `Helios-Mid` / `Helios-Distilled` | 384x640 | 99 | 50 | 5.0 / 5.0 / 1.0 | — |
 | `kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers` | 480x864 | 125 | 50 | 5.0 | ~75 GiB reserved (H100, CPU offload, SDPA) |
 | `sand-ai/MAGI-2-preview` | 512x896 | 125 | 100 | Model-fixed | Native four-GPU TP/SP; resident SP4 default; DLO available |
+| [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) | 720x1280 | 250 | 16 | Model-fixed | Eight B300s with a resident transformer |
 | `Efficient-Large-Model/SANA-Video_2B_480p_diffusers` | 480x832 | 81 | 50 | 6.0 | BF16 DiT + FP32 Wan VAE wrapper |
 | `Efficient-Large-Model/SANA-Video_2B_720p_diffusers` | 704x1280 | 81 | 50 | 6.0 | BF16 DiT + LTX-2 Video VAE wrapper |
 
+MAGI-2 defaults to 10 seconds at 720p and 25 fps. Use
+`--fps 12.5 --extra-body '{"resolution":"540p"}'` for 125 frames at
+896×512 with stereo audio. The [MAGI-2 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#offline-generation)
+covers all six aspect ratios and both frame rates.
+
 MAGI-2 native Preview setup, four-GPU topology and DLO choices, request
 constraints, and eight-GPU validation status are documented in the
-[`MAGI-2 Preview L20X recipe`](../../../recipes/SandAI/MAGI-2-preview-L20X.md).
+[`MAGI-2 Preview L20X recipe`](../../../recipes/SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md).
 
 ## Local CLI Usage
 
@@ -333,7 +339,7 @@ the shared [`image_to_video.py`](../image_to_video/README.md) example with
 ### HunyuanVideo-1.5 Optimal Configs
 
 | Variant | flow_shift | guidance_scale | steps |
-|---------|-----------|----------------|-------|
+| --------- | ----------- | ---------------- | ------- |
 | 480p T2V | 5.0 | 6.0 | 50 |
 | 720p T2V | 9.0 | 6.0 | 50 |
 | 480p I2V | 5.0 | 6.0 | 50 |

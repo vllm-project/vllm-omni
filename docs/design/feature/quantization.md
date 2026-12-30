@@ -170,16 +170,22 @@ rejects pre-quantized checkpoints and never reconstructs quantized base weights.
 See the [LoRA guide](../../user_guide/diffusion/lora.md#fixed-startup-fusion-before-quantization-minimax-h3).
 
 MiniMax H3's `additional_config.offline_quantization` overrides component weight
-sources (`transformer`, `video_vae`, `audio_vae`) with ModelSlim MXFP8/MXFP4
-deliveries while keeping the original snapshot's architecture and non-overridden
-components (`dequantize` reconstructs on CPU; `native_mx` on Ascend A5 encodes
+sources (`transformer`, `video_vae`, `audio_vae`) with ModelSlim MXFP8/MXFP4 or
+dynamic INT4/INT8 deliveries while keeping the original architecture (`dequantize`
+reconstructs on CPU; `native_auto` selects A5 `native_mx` or A3 `native_int` and
+rejects mismatches without implicit conversion; `native_mx` encodes
 once into plain ND uint8 bytes via `vllm_omni/quantization/npu_mx.py` for native
 MX GEMM without floating fallback, compatible with DLO AllGather and bypassing
 direct mmap; HSDP/HWR rejected). Offline native MX VAE layers are installed on
 CPU before resident transfer or staging, storing `packed_weight` so floating
 activation-dtype helpers stay unchanged alongside instance-local audio QKV
-adapters; split `vae_decode` rejects offline VAE overrides. See the
-[MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints).
+adapters; split `vae_decode` rejects offline VAE overrides. On Ascend A3,
+`native_int` similarly dispatches serialized `W4A4_DYNAMIC`/`W8A8_DYNAMIC` codes
+and FP32 per-channel scales via `vllm_omni/quantization/npu_int.py` and
+`vllm_omni/platforms/npu/quant/minimax_h3_int.py` (with bounded INT4 FP16
+epilogue scaling and `packed_weight` VAE layers). See the
+[MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints)
+and [INT8 guide](../../user_guide/quantization/int8.md#minimax-h3-offline-int4int8-checkpoints).
 
 ## Model and layer integration
 
@@ -348,8 +354,8 @@ passing factory tests alone does not establish production support.
 - `quantization_config` is the single runtime source of truth after config
   normalization, except for MiniMax H3 offline transformer overrides where
   `additional_config.offline_quantization` requires resolved transformer
-  `quantization_config=None` (and `native_mx` enables per-layer native methods
-  from delivery metadata).
+  `quantization_config=None` (`native_mx` and `native_int` enable per-layer
+  native methods from delivery metadata).
 - A checkpoint method mismatch fails loudly instead of risking weight
   corruption.
 - Components without an explicit supported quantization path remain in their

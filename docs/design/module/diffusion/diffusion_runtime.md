@@ -272,7 +272,12 @@ streaming request whose pipeline declares `supports_chunk_step_grouping`
 through the penultimate step of its chunk in one call. Later steps reuse the
 cached request without admission or connector work. The final step runs in
 the next call, so the scheduler can process interactions before the chunk
-boundary. A one-step chunk finishes in its first call.
+boundary. A one-step chunk finishes in its first call. In multi-rank
+execution, all world ranks agree over the CPU process group before
+chunk-boundary decode, before post-decode boundary hooks, and before each
+continuation step; if any rank fails, diverges, or exhausts the chunk step
+budget, every rank stops before the next collective, retires the request state,
+and returns a terminal error output.
 
 A streaming pipeline may hold a request at a chunk boundary. After a clean,
 nonterminal chunk the runner asks the pipeline's `ar_diffusion_step_wait` hook
@@ -465,6 +470,13 @@ workers before returning. This keeps deferred device work from carrying over
 to the first real request. If all warmups are skipped, no synchronization RPC
 is needed. If warmup or synchronization fails, the engine closes and propagates
 the error.
+
+### Verifying reuse of a warmed entry
+
+Take `replay_snapshot(kwargs, variant=...)` before and after an isolated
+request, then pass the two snapshots to `evaluate_graph_replay_window(before,
+after)`. Snapshots are process-local and must not be serialized or compared
+across processes.
 
 When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
 `additional_config` requests up to two text-to-image profiles after the dummy

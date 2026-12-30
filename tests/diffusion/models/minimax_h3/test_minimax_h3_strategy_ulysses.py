@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""H3 strategy parity with real Gloo collectives or two-GPU NCCL/FA4 execution."""
+"""H3 strategy parity with Gloo or two-GPU NCCL and FlashInfer FA2 or FA4."""
 
 from contextlib import nullcontext
 from datetime import timedelta
@@ -9,13 +9,13 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_test
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.core_model]
+pytestmark = [pytest.mark.diffusion, pytest.mark.parallel]
 
 
 @torch.inference_mode()
-def _worker(rank, device_type, offload_mode, init_method):
+def _worker(rank, device_type, offload_mode, init_method, use_flashinfer=False):
     from tests.model_executor.helpers import bootstrap_vllm_layer_custom_op_modules
 
     bootstrap_vllm_layer_custom_op_modules()
@@ -29,7 +29,6 @@ def _worker(rank, device_type, offload_mode, init_method):
         _inputs,
     )
     from tests.helpers.attention_strategy import configure_strategy_test
-    from vllm_omni.diffusion.attention import layer as layer_mod
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
     from vllm_omni.diffusion.attention.block_sparse import BlockSparseAttention
     from vllm_omni.diffusion.attention.capabilities import ExecutionContext, ParallelStrategy, SupportStatus
@@ -67,9 +66,9 @@ def _worker(rank, device_type, offload_mode, init_method):
             _cpu_group(rank, patch)
             patch.setattr(parallel_state, "get_allgather_parallel_world_size", lambda: 1)
         try:
-            factory = layer_mod.build_parallel_attention_strategy
-            common, _ = configure_strategy_test(patch, device_type, "minimax_h3.dit")
-            patch.setattr(layer_mod, "build_parallel_attention_strategy", factory)
+            common, _ = configure_strategy_test(
+                patch, device_type, "minimax_h3.dit", parallel=True, use_flashinfer=use_flashinfer
+            )
             patch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
             patch.setattr(vllm_distributed, "get_tensor_model_parallel_world_size", lambda: 1)
             # CPU substitutes SDPA for both providers but retains all three
@@ -100,6 +99,7 @@ def _worker(rank, device_type, offload_mode, init_method):
             for config in configs:
                 if device_type == "cpu":
                     config.parallel_config.ulysses_a2a_backend = "nccl"
+                    config.cache_config = {"minimax_h3_adaln_cache": False}
                 config.diffusion_attention_config = attention
                 config.enforce_eager = True
                 config.diffusion_compile_granularity = "regional"
@@ -126,7 +126,8 @@ def _worker(rank, device_type, offload_mode, init_method):
                 apply_sequence_parallel(model, SequenceParallelConfig(ulysses_degree=2), model._sp_plan)
                 assert model.token_refiner.blocks[0].attn.attention.for_layout(0).skip_sequence_parallel
                 assert model.blocks[0].attn.attention.for_layout(0).parallel_strategy.name == "ulysses"
-                inputs = [_inputs(length, device) for length in (256, 257)]
+                lengths = (1024, 1089) if use_flashinfer else (256, 257)
+                inputs = [_inputs(length, device) for length in lengths]
                 expected = {}
                 for request in range(2):
                     for index, values in enumerate(inputs):
@@ -161,7 +162,7 @@ def _worker(rank, device_type, offload_mode, init_method):
                 dispatch = BlockSparseAttention._dispatch_request
 
                 def record_sparse(impl, q, k, v, prefix):
-                    assert q.shape[1] in (256, 257)  # Packed padding is trimmed.
+                    assert q.shape[1] in lengths  # Packed padding is trimmed.
                     assert q.shape[2] == 1  # Two heads split across two ranks.
                     sparse_calls.append(q.shape[1])
                     output = dispatch(impl, q, k, v, prefix)
@@ -175,6 +176,8 @@ def _worker(rank, device_type, offload_mode, init_method):
                     )
                     assert path.parallel_strategy is ParallelStrategy.ULYSSES
                     assert path.support.status is SupportStatus.SUPPORTED
+                    if use_flashinfer:
+                        assert path.kernel_variant == "flashinfer_variable_fa2"
                     return output
 
                 patch.setattr(BlockSparseAttention, "_dispatch_request", record_sparse)
@@ -192,7 +195,7 @@ def _worker(rank, device_type, offload_mode, init_method):
                 runner = model._attention_strategy_runner
                 with pytest.raises(ValueError, match="regional compilation or eager"):
                     runner.compile()
-                for compiled in (False, True):
+                for compiled in (False,) if use_flashinfer else (False, True):
                     if compiled:
                         runner.compile(granularity="regional", backend=backend, dynamic=True)
                     for request in range(2):
@@ -221,7 +224,7 @@ def _worker(rank, device_type, offload_mode, init_method):
                                     actual, expected[request, index, step], atol=0.005, rtol=0.02
                                 )
                                 if device_type == "cuda":
-                                    assert len(sparse_calls) == (3 if runner.warming else step)
+                                    assert sparse_calls == [lengths[index]] * (3 if runner.warming else step)
                                 if compiled:
                                     assert len(executions) > before
                                 if offload_mode == "model":
@@ -244,22 +247,25 @@ def _worker(rank, device_type, offload_mode, init_method):
                 dist.destroy_process_group()
 
 
-@pytest.mark.parametrize(
-    ("device_type", "offload_mode"),
-    [
-        pytest.param("cpu", "none", marks=pytest.mark.cpu),
-        pytest.param("cuda", "none", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-        pytest.param("cuda", "model", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-        pytest.param("cuda", "layerwise", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-    ],
-)
-def test_strategy_ulysses_two_rank_parity(tmp_path, device_type, offload_mode):
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_strategy_ulysses_two_rank_parity_cpu(tmp_path):
+    torch.multiprocessing.spawn(_worker, args=("cpu", "none", f"file://{tmp_path / 'rendezvous'}"), nprocs=2)
+
+
+@pytest.mark.local_model
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.parametrize("offload_mode", ["none", "model", "layerwise"])
+def test_strategy_ulysses_two_rank_parity(tmp_path, offload_mode):
     from vllm_omni.platforms import current_omni_platform
 
-    if device_type == "cuda":
-        if current_omni_platform.get_device_count() < 2 or torch.cuda.get_device_capability() != (9, 0):
-            pytest.skip("Requires two Hopper GPUs for NCCL and FA4 sparse attention")
-        pytest.importorskip("flash_attn.cute")
-    torch.multiprocessing.spawn(
-        _worker, args=(device_type, offload_mode, f"file://{tmp_path / 'rendezvous'}"), nprocs=2
-    )
+    if current_omni_platform.get_device_count() < 2 or current_omni_platform.get_device_capability(0) != (9, 0):
+        pytest.skip("Requires two Hopper GPUs for NCCL and FA4 sparse attention")
+    pytest.importorskip("flash_attn.cute")
+    torch.multiprocessing.spawn(_worker, args=("cuda", offload_mode, f"file://{tmp_path / 'rendezvous'}"), nprocs=2)
+
+
+@pytest.mark.core_model
+@hardware_test(res={"cuda": "L4"}, num_cards=2)
+def test_packed_ulysses_flashinfer(tmp_path):
+    torch.multiprocessing.spawn(_worker, args=("cuda", "none", f"file://{tmp_path / 'rendezvous'}", True), nprocs=2)

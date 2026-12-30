@@ -39,6 +39,10 @@ class ActiveResponse:
     request_id: str
     item_id: str | None = None
     terminal_event_sent: bool = False
+    #: Generation has finished and only the closing events (item done,
+    #: response.done) are still being sent. A response.cancel arriving in
+    #: this window must not tear the finished item out of the conversation.
+    closing: bool = False
 
 
 def _default_config() -> types.RealtimeSessionCreateRequest:
@@ -177,6 +181,19 @@ class AudioFullDuplexSessionState:
         self.model_context_cursor_at_end = not items
 
     def insert_item(self, item: Any, previous_item_id: str | None = None) -> int:
+        if previous_item_id is None:
+            pos = len(self.items)
+        elif previous_item_id == "root":
+            pos = 0
+        else:
+            idx = self.find_item_index(previous_item_id)
+            if idx is None:
+                raise ValueError(f"previous_item_id '{previous_item_id}' not found")
+            pos = idx + 1
+
+        return self._insert_item_at(item, pos)
+
+    def _insert_item_at(self, item: Any, pos: int) -> int:
         if item.id is not None:
             existing_idx = self.find_item_index(item.id)
             if existing_idx is not None:
@@ -188,16 +205,6 @@ class AudioFullDuplexSessionState:
             item.object = "realtime.item"
         if item.status is None:
             item.status = "completed"
-
-        if previous_item_id is None:
-            pos = len(self.items)
-        elif previous_item_id == "root":
-            pos = 0
-        else:
-            idx = self.find_item_index(previous_item_id)
-            if idx is None:
-                raise ValueError(f"previous_item_id '{previous_item_id}' not found")
-            pos = idx + 1
 
         candidate = [*self.items]
         candidate.insert(pos, item)
@@ -212,6 +219,30 @@ class AudioFullDuplexSessionState:
         elif prepend_to_full_context:
             self.model_context_first_item_id = item.id
         return pos
+
+    def insert_function_call(
+        self, item: types.RealtimeConversationItemFunctionCall, previous_item_id: str | None
+    ) -> str | None:
+        """Keep a generated call visible without bringing back truncated history. Return its live predecessor."""
+        previous = self.find_item_index(previous_item_id) if previous_item_id is not None else -1
+        start = self._model_context_start_index()
+        pos = len(self.items) if previous is None else max(start, previous + 1)
+        awaiting_result = False
+        for i in range(start, pos):
+            existing = self.items[i]
+            if existing.type == "function_call" and existing.call_id == item.call_id:
+                awaiting_result = True
+            elif existing.type == "function_call_output" and existing.call_id == item.call_id:
+                if not awaiting_result:
+                    pos = i
+                    break
+                awaiting_result = False
+        predecessor = self.items[pos - 1].id if pos else None
+        self._insert_item_at(item, pos)
+        if pos == start:
+            self.model_context_first_item_id = item.id
+            self.model_context_cursor_at_end = False
+        return predecessor
 
     def replace_item(self, item: Any) -> int:
         if item.id is None:

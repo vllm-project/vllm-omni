@@ -14,7 +14,7 @@ Extends ``OmniGPUModelRunner`` with:
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -146,6 +146,8 @@ def _client_multimodal_output_keys(model: object) -> tuple[str, ...]:
 
 class OmniARModelRunner(OmniGPUModelRunner):
     """AR stage runner. Produces per-request hidden states + multimodal outputs."""
+
+    _pending_duplex_draft: tuple[Any, DraftInputs, torch.Tensor, torch.Tensor, Any] | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -308,6 +310,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
+        self._pending_duplex_draft = None
         flush_pending_metadata = getattr(self.model, "flush_pending_metadata", None)
         if callable(flush_pending_metadata):
             # Capture and unsuccessful forwards can leave unassigned metadata.
@@ -370,6 +373,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(self, grammar_output: GrammarOutput | None) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        self._pending_duplex_draft = None
         kv_extracted = self._kv_extracted_req_ids
         self._kv_extracted_req_ids = None
 
@@ -624,12 +628,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self.model, "eager_frames_active", False)
         ):
             finalize_multimodal = frame_hook(input_batch)
+        taker_fn = getattr(self.kv_connector, "transfer_results_taker", None)
+        take_kv_transfer_results = taker_fn() if callable(taker_fn) else None
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
+            take_kv_transfer_results=take_kv_transfer_results,
             text_hidden=text_hidden if need_pooler and include_hidden else None,
             multimodal_outputs=multimodal_outputs if publish_multimodal else None,
             input_batch=input_batch if publish_multimodal else None,
@@ -683,14 +690,40 @@ class OmniARModelRunner(OmniGPUModelRunner):
             num_rejected,
             input_batch.query_start_loc,
         )
+        pending_draft = None
         if draft_inputs is not None:
-            self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            if (
+                getattr(self.model, "early_duplex_sample", False) is True
+                and not self.vllm_config.scheduler_config.async_scheduling
+                and self.vllm_config.kv_transfer_config is None
+                and self.vllm_config.parallel_config.data_parallel_size == 1
+                and input_batch.is_prefilling_np.any()
+            ):
+                pending_draft = (input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            else:
+                self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+        if self.speculator is not None and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before the drafter's KV writes.
+            # Mirrors upstream GPUModelRunner.sample_tokens; kept ahead of
+            # post_forward and the native materializer so the re-recorded
+            # copy event is the one every consumer synchronizes on.
+            async_output.wait_for_stream(self.main_stream)
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         model_runner_output.ec_connector_output = ec_connector_output
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
-        return self._finalize_runner_output(output, idle=False)
+        result = self.kv_connector.add_kv_checksums(self._finalize_runner_output(output, idle=False))
+        self._pending_duplex_draft = pending_draft
+        return result
+
+    @torch.inference_mode()
+    def take_draft_token_ids(self):
+        pending = getattr(self, "_pending_duplex_draft", None)
+        if pending is not None:
+            self._pending_duplex_draft = None
+            self._propose_draft_tokens(*pending)
+        return super().take_draft_token_ids()
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
@@ -699,7 +732,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return (
             (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
             or self._uses_draft_free_speculative_payload()
-        ) and (self._omni_data_plane is None or uses_native_resumable_speech(self.model_config))
+        ) and (
+            self._omni_data_plane is None
+            or uses_native_resumable_speech(self.model_config)
+            or (
+                spec.method == "dflash"
+                and getattr(self.model_config, "session_mode", "turn") == "duplex"
+                and getattr(self.model_config, "supports_resumable_speech", False)
+            )
+        )
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs
@@ -762,7 +803,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     num_rejected,
                     self.req_states.last_sampled_tokens,
                     self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.draft_temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
                     num_speculative_tokens=num_spec_tokens,
                     dp_sync_state=draft.dp_sync_state,
@@ -1497,11 +1538,14 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         request_errors: tuple[torch.Tensor, str | dict[str, str]] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
+        take_kv_transfer_results: Callable[[OmniModelRunnerOutput], None] | None = None,
     ):
+        self.take_kv_transfer_results = take_kv_transfer_results
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
+        self.copy_stream = copy_stream
         self.copy_event = copy_event if copy_event is not None else torch.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
@@ -1699,6 +1743,17 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
 
             self.copy_event.record(copy_stream)
 
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes.
+
+        Mirrors upstream ``AsyncOutput.wait_for_stream``: the drafter's KV
+        writes land on the main stream after this output's D2H copies were
+        enqueued, so a KV producer/receiver must not see the step as done
+        before them.
+        """
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
+
     def get_output(self) -> OmniModelRunnerOutput:
         self.copy_event.synchronize()
 
@@ -1836,6 +1891,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 if output.multimodal_outputs is not None:
                     output.multimodal_outputs[index] = {}
 
+        if self.take_kv_transfer_results is not None:
+            self.take_kv_transfer_results(self.model_runner_output)
         if self._finalize_output is not None:
             return self._finalize_output(self.model_runner_output)
         return self.model_runner_output
