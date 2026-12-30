@@ -42,7 +42,6 @@ from merge_shard_timings import (  # noqa: E402
 )
 from runtime_shard import (  # noqa: E402
     FILE_TIME_BUDGET_RATIO,
-    MAX_AUTOMATIC_SHARDS,
     PLUGIN_MODULE,
     _file_matches_marker,
     _file_shard_command,
@@ -473,7 +472,8 @@ def test_one_over_budget_file_does_not_open_extra_jobs() -> None:
 def test_plan_uses_a_greedy_shard_count() -> None:
     assert plan_shard_count([1000, 1000], budget_seconds=25 * 60) == 2
     assert plan_shard_count([400, 400, 400], budget_seconds=25 * 60) == 1
-    assert plan_shard_count([1000, 1000, 1000, 1000], budget_seconds=25 * 60) == 4
+    assert plan_shard_count([1000] * 4, budget_seconds=25 * 60) == 2
+    assert plan_shard_count([1000] * 5, budget_seconds=25 * 60) == 3
     # Two bins can hold 16 exactly (8+4+4 and 6+5+5). Greedy placement returns 3.
     assert plan_shard_count([8, 6, 5, 5, 4, 4], budget_seconds=16) == 3
 
@@ -1068,7 +1068,7 @@ def test_missing_profile_uses_the_smaller_of_job_cap_and_file_count(monkeypatch:
 
     six = [f"tests/f{index}_test.py" for index in range(6)]
     step = render(six)
-    assert step["parallelism"] == MAX_AUTOMATIC_SHARDS
+    assert step["parallelism"] == 3
     assert sorted(path for group in _read_shard_lists("cpu-sweep") for path in group) == six
 
 

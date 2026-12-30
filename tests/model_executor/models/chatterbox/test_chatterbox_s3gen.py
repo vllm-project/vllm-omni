@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ from tests.model_executor.models.chatterbox.helpers import (
     write_model_dir,
     write_s3gen_checkpoint,
 )
+from vllm_omni.model_executor.models.chatterbox import chatterbox_s3gen
 from vllm_omni.model_executor.models.chatterbox.chatterbox import ChatterboxForConditionalGeneration
 from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import (
     SAMPLES_PER_FRAME,
@@ -36,7 +38,7 @@ from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import (
 )
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = pytest.mark.cpu
 
 # (cumulative prefix length, token offset, finalize) per chunk: what the
 # chunk processor sends for 70 and for 140 tokens under the deploy file's
@@ -82,11 +84,41 @@ def stream_payload(ref: Reference | None, finished: bool, offset: int) -> dict:
     return payload
 
 
+def _tiny_decoder(config: ChatterboxConfig, context: int, seed: int) -> S3GenDecoder:
+    """Keep real encoder, flow and vocoder calls with smaller internal layers."""
+    encoder = chatterbox_s3gen.UpsampleConformerEncoder(
+        pre_lookahead_len=config.pre_lookahead_len, linear_units=128, num_blocks=1
+    )
+    estimator = chatterbox_s3gen.ConditionalDecoder(
+        channels=(32,), attention_head_dim=8, num_heads=2, n_blocks=1, num_mid_blocks=1
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(chatterbox_s3gen, "UpsampleConformerEncoder", lambda **_: encoder)
+        patch.setattr(chatterbox_s3gen, "ConditionalDecoder", lambda **_: estimator)
+        patch.setattr(chatterbox_s3gen, "HiFTGenerator", partial(chatterbox_s3gen.HiFTGenerator, base_channels=64))
+        return S3GenDecoder(config, context, seed)
+
+
+DecoderFactory = Callable[[ChatterboxConfig, int, int], S3GenDecoder]
+ORIGINAL_DECODER = pytest.param(S3GenDecoder, marks=pytest.mark.slow, id="original")
+
+
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(_tiny_decoder, marks=pytest.mark.core_model, id="tiny"),
+        ORIGINAL_DECODER,
+    ],
+)
+def make_decoder(request: pytest.FixtureRequest) -> DecoderFactory:
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def decoder() -> S3GenDecoder:
+def decoder(make_decoder: DecoderFactory) -> S3GenDecoder:
     """A float32 flow: the value-level checks below compare float32 computations."""
     torch.manual_seed(0)
-    return S3GenDecoder(ChatterboxConfig(flow_dtype="float32"), CONTEXT, SEED).eval()
+    return make_decoder(ChatterboxConfig(flow_dtype="float32"), CONTEXT, SEED).eval()
 
 
 @pytest.fixture(scope="module")
@@ -97,6 +129,7 @@ def references() -> list[Reference]:
     return [reference(20), reference(32)]
 
 
+@pytest.mark.core_model
 def test_fade_in_out_blends_the_overlap() -> None:
     """The new audio rises over the window's first half while the tail's last samples fall over its second."""
     win = torch.tensor([0.0, 0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25])
@@ -109,13 +142,13 @@ def test_fade_in_out_blends_the_overlap() -> None:
     assert blended.tolist() == [[2.0, 2.75, 3.0, 2.75, 2.0, 2.0, 2.0, 2.0]]
 
 
-def test_bfloat16_flow_keeps_vocoder_and_audio_in_float32(decoder: S3GenDecoder) -> None:
+def test_bfloat16_flow_keeps_vocoder_and_audio_in_float32(decoder: S3GenDecoder, make_decoder: DecoderFactory) -> None:
     """Actual flow and HiFT calls enforce the mixed-precision boundary.
 
     The decoder is built from the default config, whose flow runs in
     bfloat16, with the float32 decoder's weights.
     """
-    bf16 = S3GenDecoder(ChatterboxConfig(), CONTEXT, SEED).eval()
+    bf16 = make_decoder(ChatterboxConfig(), CONTEXT, SEED).eval()
     bf16.load_state_dict(decoder.state_dict())
     flow_dtypes, vocoder_dtypes = [], []
 
@@ -236,6 +269,7 @@ def test_one_final_row_is_upstreams_flow_inference(decoder: S3GenDecoder, refere
     assert torch.equal(mel, feat[:, :, prompt_frames:])
 
 
+@pytest.mark.core_model
 def test_encoder_attention_returns_the_key_value_cache_without_an_input_cache() -> None:
     """A first chunk with no ``cache`` gets back its keys and values, as an empty cache of the right shape does.
 
@@ -639,7 +673,7 @@ def test_a_non_final_chunk_shorter_than_the_mel_cache_is_refused(
         decoder.chunked_decode_streaming([Chunk(tokens, 0, references[0], None, False)])
 
 
-def test_a_longer_context_keeps_the_noise_of_the_default_cap():
+def test_a_longer_context_keeps_the_noise_of_the_default_cap(make_decoder: DecoderFactory) -> None:
     """The buffer of a longer context begins with the buffer sized for the default output cap.
 
     A buffer redrawn at the longer size would give every position other
@@ -648,8 +682,8 @@ def test_a_longer_context_keeps_the_noise_of_the_default_cap():
     it has always been.
     """
     config = ChatterboxConfig()
-    capped = S3GenDecoder(config, config.max_new_tokens, SEED).flow_noise
-    longer = S3GenDecoder(config, CONTEXT, SEED).flow_noise
+    capped = make_decoder(config, config.max_new_tokens, SEED).flow_noise
+    longer = make_decoder(config, CONTEXT, SEED).flow_noise
 
     frames = 2 * (250 + config.max_new_tokens + config.n_silence_tokens)
     assert capped.shape == (1, 80, frames)
@@ -657,7 +691,7 @@ def test_a_longer_context_keeps_the_noise_of_the_default_cap():
     assert longer.shape == (1, 80, 2 * (250 + CONTEXT + config.n_silence_tokens))
     assert torch.equal(longer[:, :, :frames], capped)
     # A context under the cap still gets the capped buffer.
-    assert torch.equal(S3GenDecoder(config, 300, SEED).flow_noise, capped)
+    assert torch.equal(make_decoder(config, 300, SEED).flow_noise, capped)
 
 
 def test_an_utterance_at_the_context_limit_has_noise_for_its_last_frame(
@@ -820,6 +854,7 @@ def test_a_live_stream_and_a_first_chunk_in_one_step(decoder: S3GenDecoder, refe
     assert first_state.speech.shape == live_state.speech.shape == (1, SOURCE_CACHE_SAMPLES)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("max_num_batched_tokens", "max_num_scheduled_tokens", "names"),
     [
@@ -859,6 +894,7 @@ def stage(built_stage: Callable[[str, int], ChatterboxForConditionalGeneration])
     return built_stage("original", 1).model
 
 
+@pytest.mark.parametrize("make_decoder", [ORIGINAL_DECODER], indirect=True)
 def test_the_deploy_files_stage_loads_its_own_weights_and_draws_the_shared_noise(
     stage: ChatterboxS3Gen, decoder: S3GenDecoder
 ) -> None:
@@ -867,6 +903,7 @@ def test_the_deploy_files_stage_loads_its_own_weights_and_draws_the_shared_noise
     assert torch.equal(stage.flow_noise, decoder.flow_noise)
 
 
+@pytest.mark.slow
 def test_a_largest_chunk_below_the_first_is_refused_at_startup(model_dir: str) -> None:
     """The schedule grows from codec_chunk_frames to codec_max_chunk_frames; a cap below the start is a typo."""
     deploy = modify_stage_config(
@@ -877,6 +914,7 @@ def test_a_largest_chunk_below_the_first_is_refused_at_startup(model_dir: str) -
         build_stage(stage_vllm_config(model_dir, deploy, 1), "cpu")
 
 
+@pytest.mark.slow
 def test_the_stage_seeds_its_flow_noise_with_its_own_seed(model_dir: str) -> None:
     """The flow noise is the draw of stage 1's vLLM ``seed``, as ``--stage-overrides`` gives it."""
     config = stage_vllm_config(model_dir, DEPLOY["original"], 1, seed=7)
@@ -886,6 +924,7 @@ def test_the_stage_seeds_its_flow_noise_with_its_own_seed(model_dir: str) -> Non
     assert torch.equal(stage.flow_noise, expected.flow_noise)
 
 
+@pytest.mark.slow
 def test_forward_returns_each_requests_new_audio_and_rate(stage: ChatterboxS3Gen, references: list[Reference]) -> None:
     """The runner's contract: per request, 1-D float32 delta audio and an int32 rate, in batch order."""
     torch.manual_seed(11)
@@ -914,13 +953,12 @@ def test_forward_returns_each_requests_new_audio_and_rate(stage: ChatterboxS3Gen
     stage.on_requests_finished({"live"})
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("rocm", "expected"), [(True, False), (False, True)], ids=["rocm", "cuda"])
 def test_forward_decodes_without_miopen_on_rocm(
     stage: ChatterboxS3Gen, monkeypatch: pytest.MonkeyPatch, rocm: bool, expected: bool
 ) -> None:
     """MIOpen searches every new convolution shape; ROCm decodes with native convolutions and restores the flag."""
-    from vllm_omni.model_executor.models.chatterbox import chatterbox_s3gen
-
     monkeypatch.setattr(chatterbox_s3gen.current_omni_platform, "is_rocm", lambda: rocm)
     seen = []
 
@@ -937,6 +975,7 @@ def test_forward_decodes_without_miopen_on_rocm(
     assert torch.backends.cudnn.enabled == before
 
 
+@pytest.mark.slow
 def test_load_weights_fills_every_parameter_and_skips_the_reference_encoders(tmp_path: Path) -> None:
     """The checkpoint also holds the tokenizer and speaker encoder, which run in the API process.
 
@@ -961,6 +1000,7 @@ def test_load_weights_fills_every_parameter_and_skips_the_reference_encoders(tmp
     assert unified.load_weights(checkpoint.items()) == {name for name, _ in unified.named_parameters()}
 
 
+@pytest.mark.slow
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -982,6 +1022,7 @@ def test_a_stage_that_has_decoded_reloads_its_checkpoint(
     assert stage.load_weights(checkpoint.items()) == before
 
 
+@pytest.mark.parametrize("make_decoder", [ORIGINAL_DECODER], indirect=True)
 @pytest.mark.parametrize(
     ("change", "match"),
     [("foreign", "Unexpected key"), ("missing", "Missing key")],
@@ -1082,6 +1123,7 @@ def test_profile_with_64_slots_skips_neural_decode(decoder: S3GenDecoder) -> Non
     assert all(audio.numel() == 0 for audio in audios)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("variant", ["original"])
 def test_each_profiles_stage_1_passes_its_startup_budget_check(model_dir: str, variant: str) -> None:
     """Stage 1 refuses at startup a step budget that could split an utterance; each profile's must pass.
@@ -1161,6 +1203,7 @@ def test_streaming_batch_preserves_request_state(decoder: S3GenDecoder) -> None:
                 assert torch.equal(changed_state.speech, state.speech)
 
 
+@pytest.mark.core_model
 def test_sinusoidal_pos_emb_preserves_fp32_phase_for_bf16_timesteps() -> None:
     """1000 * t must be computed in FP32 so BF16 timesteps do not introduce phase errors."""
     from vllm_omni.model_executor.models.chatterbox.s3gen_core.matcha_decoder import SinusoidalPosEmb
@@ -1174,6 +1217,7 @@ def test_sinusoidal_pos_emb_preserves_fp32_phase_for_bf16_timesteps() -> None:
     assert torch.allclose(out_bf16, out_fp32, atol=1e-6, rtol=0.0)
 
 
+@pytest.mark.core_model
 def test_original_cfm_schedule_matches_mu_dtype_quantized_times() -> None:
     """Original flow computes the cosine schedule in mu.dtype, then promotes to FP32 in solve_euler."""
     from vllm_omni.model_executor.models.chatterbox.s3gen_core.flow_matching import CausalConditionalCFM

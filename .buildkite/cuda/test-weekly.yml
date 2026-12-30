@@ -767,6 +767,7 @@ steps:
           - export VLLM_USE_DEEP_GEMM="0"
           - export VLLM_MOE_USE_DEEP_GEMM="0"
           - pytest -s -v tests/e2e/online_serving/test_chatterbox.py tests/e2e/offline_inference/test_chatterbox.py tests/e2e/online_serving/test_chatterbox_expansion.py -m "slow and cuda and L4 and tts and cards_1" --run-level "full_model"
+          - OMP_NUM_THREADS=1 pytest -sv tests/model_executor/models/chatterbox/test_chatterbox_s3gen.py -m "slow and cpu"
         mirror_hardwares: l4_1
 
       # HunyuanVideo-1.5 and LingBot-Video function cases are slow.
