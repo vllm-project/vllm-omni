@@ -755,9 +755,12 @@ Diffusion and Model Executor use [automatic sharding](#automatic-shard-planning)
 within their directory jobs. Both run four pytest workers per shard. Diffusion
 sets `OMP_NUM_THREADS=2`. Model Executor sets `OMP_NUM_THREADS=1` to keep
 Chatterbox's exact audio comparisons stable.
-When adding a top-level test directory, include it in one directory command and
-add its test and production paths to the corresponding source preset.
-Shared inputs in `simple_common` select all five jobs. A full `--all` upload
+
+Include each top-level test directory in one CPU command. List a shared source
+in every preset whose tests exercise it. For example, changing
+`vllm_omni/quantization/fp8_config.py` selects the runtime CPU tests and the
+diffusion CPU tests that check MAGI-2 weight loading. Reserve `simple_common`
+for inputs shared by all five jobs. A full `--all` upload
 includes those same jobs once. The ROCm collection guard has its own dependencies.
 
 **CUDA Merge and NPU Ready** retain their fallback for changes to the uploaded

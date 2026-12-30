@@ -126,6 +126,37 @@ def test_ready_selects_the_union_of_matching_directories() -> None:
     assert sorted(combined) == sorted(cache + tools)
 
 
+@pytest.mark.parametrize(
+    ("source", "consumer"),
+    [
+        ("quantization/fp8_config.py", "diffusion/models/magi2/test_magi2_weights.py"),
+        ("quantization/factory.py", "diffusion/models/magi2/test_magi2_flashinfer.py"),
+        ("quantization/component_config.py", "model_executor/models/qwen2_5_omni/test_talker_quant_routing.py"),
+        ("quantization/__init__.py", "config/test_omni_config.py"),
+        ("config/config_factory.py", "diffusion/test_diffusion_config_propagation.py"),
+        ("config/live_session.py", "entrypoints/openai/live/test_live_config.py"),
+        ("platforms/__init__.py", "diffusion/test_cpu_stage_platform.py"),
+        ("diffusion/model_loader/diffusers_loader.py", "distributed/weight_sharing/test_shared_postload.py"),
+        ("model_executor/stage_input_processors/diffusion_disagg.py", "diffusion/test_diffusion_disagg.py"),
+    ],
+)
+def test_ready_routes_shared_sources_to_cpu_consumers(source: str, consumer: str) -> None:
+    changed = f"vllm_omni/{source}"
+    assert Path(changed).is_file()
+    assert any(
+        "core_model and cpu" in command and f"tests/{consumer}" in discover_test_files(command, Path.cwd())
+        for command in _ready_commands([changed])
+    )
+
+
+def test_ready_fp8_change_only_selects_the_affected_cpu_suites() -> None:
+    def cpu_commands(changed: list[str]) -> set[str]:
+        return {command for command in _ready_commands(changed) if "core_model and cpu" in command}
+
+    consumers = ["tests/quantization/test_online_factory.py", "tests/diffusion/models/magi2/test_magi2_weights.py"]
+    assert cpu_commands(["vllm_omni/quantization/fp8_config.py"]) == cpu_commands(consumers)
+
+
 def test_ready_pipeline_edits_still_filter_jobs() -> None:
     selected = _ready_commands([READY.as_posix()])
     assert any("core_model and cpu" in command for command in selected)
