@@ -42,11 +42,21 @@ def _records(runtime: Mapping[str, object]) -> list[_FunctionResult]:
 
 @dataclass
 class _DelegateTurn:
-    """Number the model's completed <delegate> spans across turns of this request."""
+    """Count model-visible opening tags independently of tool admission."""
 
     turn_id: object
     first_span: int
     parser: DelegateParser = field(default_factory=DelegateParser)
+    openings: int = 0
+    tail: str = ""
+
+    def feed(self, text: str, *, end_of_turn: bool) -> str | None:
+        """Include split tags, repeats and rejected calls in the next turn's position."""
+        tag = DelegateParser.OPEN
+        window = self.tail + text
+        self.openings += window.count(tag)
+        self.tail = window[1 - len(tag) :]
+        return self.parser.feed(text, end_of_turn=end_of_turn)
 
 
 def _delegate_call_id(span: int, *, epoch: int = 0) -> str:
@@ -121,13 +131,13 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                 turn_id = result.get("model_turn_id", context.turn_id if context is not None else None)
                 turn = self._delegations.get(request_id)
                 if turn is None or turn.turn_id != turn_id:
-                    first_span = 1 if turn is None else turn.first_span + turn.parser.completed_spans
+                    first_span = 1 if turn is None else turn.first_span + turn.openings
                     turn = _DelegateTurn(turn_id, first_span)
                     self._delegations[request_id] = turn
                 text = result.get("text")
                 completed_before = turn.parser.completed_spans
                 try:
-                    query = turn.parser.feed(
+                    query = turn.feed(
                         text if isinstance(text, str) else "", end_of_turn=result.get("end_of_turn") is True
                     )
                 except ValueError as exc:

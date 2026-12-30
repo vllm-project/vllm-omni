@@ -296,8 +296,11 @@ def test_delegate_numbers_follow_visible_spans_per_request(monkeypatch):
     assert project("b", 7, "<delegate>Rome</delegate>") == [1]
     assert project("a", 8, "no tool") == []
     assert project("a", 9, "<delegate>Tokyo</delegate>") == [3]
-    assert project("a", 10, "<delegate>X</delegate><delegate>Y</delegate>") == []
-    assert project("a", 11, "<delegate>Oslo</delegate>") == [6]
+    assert project("a", 10, "<delegate>X</delegate><delegate>Y</delegate><delegate>Z</delegate>") == []
+    assert project("a", 10, "<dele") == []
+    assert project("a", 10, "gate>ignored</delegate>") == []
+    assert project("a", 11, "<delegate></delegate>") == []
+    assert project("a", 12, "<delegate>Oslo</delegate>") == [9]
     plane.close_request("a")
     assert project("a", 1, "<delegate>Berlin</delegate>") == [1]
     assert project("b", 8, "<delegate>Madrid</delegate>") == [2]
