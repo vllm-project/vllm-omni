@@ -50,6 +50,9 @@ replies.
   YAML or the Thinker selector defaults to a different
   [three-stage deployment](../../docs/serving/realtime_duplex_api.md#minicpm-o-55)
   that needs the unsharded Thinker on GPU 0.
+- Attention backend: FlashAttention 2 (`FLASH_ATTN`) for Thinker
+  full-attention layers and the Talker; `GDN_ATTN` for Thinker
+  linear-attention layers.
 
 The TP2 speech profile sets `gpu_memory_utilization` to 0.67 for each
 Thinker rank, 0.15 for the Talker and 0.18 for the vocoder. When running
@@ -123,6 +126,15 @@ The second reply returned `Seven plus five equals twelve.` with a playable
 
 ## Notes
 
+- Memory usage: after speech startup, `nvidia-smi` reported 61.5 GiB on
+  GPU 0 and 52.5 GiB on GPU 1. During one two-turn speech session sampled
+  every second, peak memory was 61.8 GiB on GPU 0 and 56.9 GiB on GPU 1.
+- Prefill latency: the short input is one duplex unit of mono 16 kHz audio
+  (1.0 s). The first unit of a session is a 170-token Thinker prefill.
+  Across five two-turn sessions, later one-second units had a median
+  stage time of 136 ms over 58 warm samples (`stage_gen_time_ms` on listen
+  units after the first unit of each session). This is qualification
+  evidence from a bounded run, not a throughput benchmark.
 - Key flags: `--omni`, `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`
   for speech, and `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker` for text.
 - Stage placement: Thinker TP2 on GPU 0 and GPU 1, Talker on GPU 0, vocoder
