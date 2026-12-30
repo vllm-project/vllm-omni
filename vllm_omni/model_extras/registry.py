@@ -294,7 +294,7 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "Magi2Pipeline": {
         "extra_body_params": MAGI2_EXTRA_BODY_PARAMS,
         "extra_output_params": MAGI2_EXTRA_OUTPUT_PARAMS,
-        "video_generation_defaults_builder": get_magi2_video_generation_defaults,
+        "fixed_video_generation_defaults_builder": get_magi2_video_generation_defaults,
         "reference_image_size_resolver": magi2_preserves_reference_image_size,
     },
     "Magi2VideoPipeline": {
@@ -519,6 +519,7 @@ def get_video_generation_defaults(
     revision: str | None = None,
     *,
     request_params: Mapping[str, Any] | None = None,
+    fixed_duration_only: bool = False,
 ) -> VideoGenerationDefaults | None:
     """Return model-owned defaults for the shared video examples, if declared.
 
@@ -528,6 +529,11 @@ def get_video_generation_defaults(
     """
     spec = _get_spec(model_class_name)
     if spec is None:
+        return None
+    fixed_builder = spec.get("fixed_video_generation_defaults_builder")
+    if fixed_builder is not None:
+        return fixed_builder(extra_body)
+    if fixed_duration_only:
         return None
     request_builder = spec.get("request_video_generation_defaults_builder")
     if request_builder is not None:

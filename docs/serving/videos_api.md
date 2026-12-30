@@ -444,6 +444,13 @@ Alternatively, specify `size` using one of the
 For example, `size=896x512` selects 540p at 16:9. The same options apply
 to text, first-frame and mixed-reference requests.
 
+MAGI-2 Preview (`Magi2Pipeline`) has separate timing defaults. For its
+10-second clips, queued and running jobs report 125 frames at 12.5 fps
+when both fields are omitted. Explicit values remain subject to validation.
+Before completion, `duration_s` uses the requested seconds if provided,
+otherwise the frame count divided by the frame rate. When the output frame
+count and rate are available, the completed job reports their ratio.
+
 Prepare [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) and its encoders
 using the [checkpoint instructions](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#prepare-the-checkpoint).
 Start the [MAGI-2 server on eight B300s](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving).
