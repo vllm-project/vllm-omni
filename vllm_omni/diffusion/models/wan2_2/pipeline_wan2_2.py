@@ -128,6 +128,20 @@ def refresh_cache_for_denoise_schedule(pipeline: Any, timesteps: torch.Tensor, b
         refresh(pipeline, timesteps, boundary_timestep)
 
 
+def set_wan_cache_cfg(pipeline: nn.Module, do_cfg: bool, do_cfg_2: bool | None = None) -> None:
+    """Match each resident expert's Cache-DiT context to its upcoming denoise loop."""
+    if getattr(pipeline, "_cache_dit_refresh_for_schedule", None) is None:
+        return
+
+    from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
+
+    if pipeline.transformer is not None:
+        set_separate_cfg(pipeline.transformer, do_cfg)
+    transformer_2 = getattr(pipeline, "transformer_2", None)
+    if transformer_2 is not None:
+        set_separate_cfg(transformer_2, do_cfg if do_cfg_2 is None else do_cfg_2)
+
+
 def load_wan_weights_with_optional_gate(model: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
     """Load Wan weights and discard optional VSA gates absent from the checkpoint."""
     gate_param_names = {name for name, _ in model.named_parameters() if ".to_gate_compress." in name}
@@ -712,6 +726,26 @@ class Wan22Pipeline(
     def current_timestep(self):
         return self._current_timestep
 
+    def combine_cfg_noise(
+        self,
+        positive_noise_pred: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...],
+        negative_noise_pred: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...],
+        true_cfg_scale: float,
+        cfg_normalize: bool = False,
+        kwargs: dict[str, Any] | None = None,
+    ) -> torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...]:
+        if true_cfg_scale == 1.0 and not cfg_normalize:
+            if isinstance(positive_noise_pred, tuple) and len(positive_noise_pred) == 1:
+                return positive_noise_pred[0]
+            return positive_noise_pred
+        return super().combine_cfg_noise(
+            positive_noise_pred,
+            negative_noise_pred,
+            true_cfg_scale,
+            cfg_normalize,
+            kwargs,
+        )
+
     def diffuse(
         self,
         latents: torch.Tensor,
@@ -726,6 +760,7 @@ class Wan22Pipeline(
         latent_condition: torch.Tensor | None = None,
         first_frame_mask: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
+        pair_mixed_cfg: bool = False,
     ) -> torch.Tensor | AsyncLatents:
         if attention_kwargs is None:
             attention_kwargs = {}
@@ -794,6 +829,10 @@ class Wan22Pipeline(
                     timestep = t.expand(latents.shape[0])
 
                 do_true_cfg = current_guidance_scale > 1.0 and negative_prompt_embeds is not None
+                return_positive_only = pair_mixed_cfg and not do_true_cfg
+                if return_positive_only:
+                    do_true_cfg = True
+                    current_guidance_scale = 1.0
                 positive_kwargs = {
                     "hidden_states": latent_model_input,
                     "timestep": timestep,
@@ -1424,6 +1463,19 @@ class Wan22Pipeline(
         if boundary_ratio is not None:
             boundary_timestep = boundary_ratio * self.scheduler.config.num_train_timesteps
         refresh_cache_for_denoise_schedule(self, timesteps, boundary_timestep)
+        do_cfg = guidance_low > 1.0 and negative_prompt_embeds is not None
+        do_cfg_2 = guidance_high > 1.0 and negative_prompt_embeds is not None
+        pair_mixed_cfg = False
+        if (
+            do_cfg != do_cfg_2
+            and (self.transformer is None or self.transformer_2 is None)
+            and boundary_timestep is not None
+            and getattr(self, "_cache_dit_refresh_for_schedule", None) is not None
+        ):
+            first_steps = int((timesteps >= boundary_timestep).sum())
+            pair_mixed_cfg = 0 < first_steps < len(timesteps)
+            do_cfg = do_cfg_2 = (do_cfg and first_steps > 0) or (do_cfg_2 and first_steps < len(timesteps))
+        set_wan_cache_cfg(self, do_cfg, do_cfg_2)
 
         if DEBUG_PERF:
             _t_latent_prep_start = time.perf_counter()
@@ -1519,6 +1571,7 @@ class Wan22Pipeline(
             latent_condition=latent_condition,
             first_frame_mask=first_frame_mask,
             generator=generator,
+            pair_mixed_cfg=pair_mixed_cfg,
         )
 
         # Wan2.2 is prone to out of memory errors when predicting large videos

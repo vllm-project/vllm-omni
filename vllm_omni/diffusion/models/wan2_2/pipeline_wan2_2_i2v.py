@@ -55,6 +55,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     resolve_wan_guidance_scales,
     resolve_wan_sample_solver,
     retrieve_latents,
+    set_wan_cache_cfg,
 )
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanTransformer3DModel
 from vllm_omni.diffusion.postprocess import interpolate_video_tensor
@@ -659,6 +660,11 @@ class Wan22I2VPipeline(
         if boundary_ratio is not None:
             boundary_timestep = boundary_ratio * self.scheduler.config.num_train_timesteps
         refresh_cache_for_denoise_schedule(self, timesteps, boundary_timestep)
+        set_wan_cache_cfg(
+            self,
+            guidance_low > 1.0 and negative_prompt_embeds is not None,
+            guidance_high > 1.0 and negative_prompt_embeds is not None,
+        )
 
         # Prepare latents (use out_channels=16 for VAE latent, not in_channels=36)
         num_channels_latents = self.transformer.config.out_channels

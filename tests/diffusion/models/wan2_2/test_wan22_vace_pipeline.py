@@ -66,11 +66,13 @@ def test_vace_default_flow_shift_preserves_compact_offload_runtime_state(monkeyp
     assert captured["prefix"] == "stage"
 
 
-def _make_vace_pipeline() -> Wan22VACEPipeline:
+def _make_vace_pipeline(*, dual: bool = False) -> Wan22VACEPipeline:
     pipeline = object.__new__(Wan22VACEPipeline)
     nn.Module.__init__(pipeline)
     pipeline.device = torch.device("cpu")
     pipeline.transformer = StubTransformer(in_channels=4, out_channels=4)
+    pipeline.transformer.vace_patch_embedding = None
+    pipeline.transformer_2 = StubTransformer() if dual else None
     pipeline.transformer_config = pipeline.transformer.config
     pipeline.vae = StubVAE(z_dim=4)
     pipeline.vae_scale_factor_temporal = 4

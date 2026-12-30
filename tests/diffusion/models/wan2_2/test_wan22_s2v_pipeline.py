@@ -887,17 +887,29 @@ def test_s2v_preencode_rejects_request_output_types_it_cannot_serve(output_type)
         pipeline.forward(batch)
 
 
-def test_s2v_preencode_keeps_the_full_decode_path_untouched() -> None:
+@pytest.mark.parametrize("scale, negative, clips", [(1.0, True, 1), (1.0, True, 2), (5.0, True, 2), (5.0, False, 2)])
+def test_s2v_preencode_keeps_the_full_decode_path_untouched(mocker, scale, negative, clips) -> None:
     """Without the flag the loop still returns the (video, audio, rate) tuple."""
     pipeline = _make_s2v_preencode_pipeline()
     audio_a = np.zeros(16000, dtype=np.float32)
     audio_b = np.ones(16000, dtype=np.float32)
-    batch = _make_s2v_preencode_batch(audio_a, audio_b)
+    batch = _make_s2v_preencode_batch(audio_a, audio_b, guidance_scale=scale)
+    if not negative:
+        mocker.patch.object(pipeline, "encode_prompt", return_value=(torch.zeros(4, 2, 3), None))
+    mocker.patch.object(pipeline, "encode_audio", return_value=(torch.zeros(1, 1, 2, 8 * clips), clips, 8 * clips))
+    paired = scale > 1 and negative
+    events = mocker.Mock()
+    pipeline._cache_dit_refresh_for_schedule = events.refresh
+    mocker.patch("vllm_omni.diffusion.cache.cachedit.set_separate_cfg", events.sync)
+    events.attach_mock(pipeline.diffuse, "diffuse")
 
     with patch("vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_s2v.current_omni_platform") as platform:
         platform.is_available.return_value = False
         outputs = pipeline.forward(batch)
 
+    assert [c[0] for c in events.mock_calls] == ["refresh", "sync", "diffuse"] * clips
+    assert events.sync.call_args_list == [mocker.call(pipeline.transformer, paired)] * clips
+    assert [(c.kwargs["negative_audio_emb"] is not None) for c in events.diffuse.call_args_list] == [paired] * clips
     assert outputs[0].output[0].shape[0] == 2
     np.testing.assert_array_equal(outputs[0].output[1], audio_a)
     np.testing.assert_array_equal(outputs[1].output[1], audio_b)

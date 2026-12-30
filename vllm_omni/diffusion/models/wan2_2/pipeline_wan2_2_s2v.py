@@ -46,8 +46,10 @@ from vllm_omni.diffusion.models.wan2_2.chunked_mp4 import (
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     load_transformer_config,
     load_wan_weights_with_optional_gate,
+    refresh_cache_for_denoise_schedule,
     resolve_wan_transformer_quant_config,
     retrieve_latents,
+    set_wan_cache_cfg,
 )
 from vllm_omni.diffusion.models.wan2_2.wan2_2_s2v_transformer import (
     create_s2v_transformer_from_config,
@@ -1457,6 +1459,9 @@ class Wan22S2VPipeline(
                     negative_audio_emb = None
                 if _audio_on_cpu:
                     _audio_enc.to("cpu")
+
+                refresh_cache_for_denoise_schedule(self, timesteps, None)
+                set_wan_cache_cfg(self, do_true_cfg)
 
                 # -- Denoising loop --
                 latents = self.diffuse(
