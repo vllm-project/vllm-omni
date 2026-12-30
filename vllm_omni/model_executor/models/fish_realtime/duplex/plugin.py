@@ -175,7 +175,7 @@ def _render_fish_tool_response(entry: Mapping[str, Any]) -> str:
         except ValueError:
             parsed = None
     echo_lines: list[str] = []
-    if isinstance(parsed, Mapping) and parsed and isinstance(name, str) and name.strip():
+    if isinstance(parsed, Mapping) and isinstance(name, str) and name.strip():
         echo_lines.append(f"<function={name.strip()}>")
         for arg_name, arg_value in parsed.items():
             serialized = (

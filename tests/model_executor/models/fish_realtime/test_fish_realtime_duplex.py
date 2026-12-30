@@ -3122,3 +3122,60 @@ async def test_fish_realtime_parallel_tool_results_keep_call_identity(first_retu
         assert "<parameter=location>" in followup
     finally:
         await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_fish_realtime_parallel_no_arg_tools_keep_names_in_return_order(reverse):
+    """Identical results for different no-argument tools still need their names."""
+    from tests.engine.duplex.test_session_runner import append_audio, close_harness, open_harness
+    from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+    from vllm_omni.protocol.realtime.items import normalize_conversation_item
+
+    names = ("is_door_open", "is_light_on")
+    plugin = FishRealtimeDuplexPlugin(lambda *_a, **_kw: "B64")
+    h = await open_harness(
+        plugin=plugin,
+        model="fishaudio/realtime1-mini-thinker",
+        modalities=("text", "audio"),
+        stage_count=4,
+        extra_body={"realtime_tools": [{"type": "function", "name": name} for name in names]},
+    )
+    try:
+        coordinator = h.session.model_state.coordinator
+        coordinator.turn_controller = _ScriptedTurnController(
+            [
+                [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0)],
+                [TurnControllerOutput(TurnControllerEvent.EAGER_END, chunk_index=1)],
+                [TurnControllerOutput(TurnControllerEvent.TURN_END, chunk_index=2)],
+            ]
+        )
+        await h.run(append_audio(5120))
+        await h.run(append_audio(5120))
+        xml = "\n".join(f"<tool_call>\n<function={name}>\n</function>\n</tool_call>" for name in names)
+        _, held = coordinator.on_thinker_delta(f"plan</think>\n{xml}", is_final=True)
+        assert held
+        events = await h.run(append_audio(5120))
+        calls = [event for event in events if event.type == "response.function_call_arguments.done"]
+        assert len(calls) == 2, events
+        assert calls[0].call_id != calls[1].call_id
+        assert [h.runner.tool_calls.record(call.call_id).origin.name for call in calls] == list(names)
+
+        if reverse:
+            calls.reverse()
+        for call in calls:
+            item = normalize_conversation_item(
+                {"type": "function_call_output", "call_id": call.call_id, "output": "yes"}
+            )
+            events = await h.run(CreateItem(item=item))
+            assert not [event for event in events if event.type == "error"], events
+
+        before = len(h.port.submissions)
+        await h.run(CreateResponse())
+        assert len(h.port.submissions) == before + 1
+        prompt = h.port.submissions[-1].prompt["prompt"]
+        blocks = [part.split("</tool_response>")[0].strip() for part in prompt.split("<tool_response>")[1:]]
+        assert blocks == [f"<function={name}>\n</function>\nyes" for name in (names[::-1] if reverse else names)]
+    finally:
+        await close_harness(h)
