@@ -1889,8 +1889,6 @@ class DiffusionEngine:
                     close_error = exc
                 finally:
                     if not finished:
-                        # Unfinished requests still need an abort even if dropping
-                        # unclaimed async outputs fails after queue unregistration.
                         try:
                             self.abort(request_id)
                         except Exception:
@@ -1915,8 +1913,6 @@ class DiffusionEngine:
                 self._out_streams.pop(request_id, None)
             abandoned_ids = self._unclaimed_async_outputs.pop(queue, set())
             self._shutdown_output_futures.pop(queue, None)
-        # Attempt every abandoned output once so an early drop failure does not
-        # leak the remaining IDs after the set has been removed from tracking.
         first_error: Exception | None = None
         for async_output_id in abandoned_ids:
             try:
