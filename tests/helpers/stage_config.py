@@ -827,10 +827,14 @@ def load_stage_replica_counts(resolved_config: dict[str, Any]) -> dict[int, int]
     return replica_counts
 
 
-def minicpmo_5_5_deploy(mode: str, updates: dict[str, Any] | None = None) -> str:
+def minicpmo_5_5_deploy(
+    mode: str,
+    updates: dict[str, Any] | None = None,
+    rel_path: str = "minicpmo_5_5.yaml",
+) -> str:
     """Resolve the packaged profile before pytest starts workers or collects another mode."""
     with patch.dict(os.environ, VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=mode):
-        return modify_stage_config(get_deploy_config_path("minicpmo_5_5.yaml"), updates=updates)
+        return modify_stage_config(get_deploy_config_path(rel_path), updates=updates)
 
 
 def get_deploy_config_path(rel_path: str) -> str:

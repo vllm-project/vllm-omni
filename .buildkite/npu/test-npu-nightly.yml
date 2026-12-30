@@ -85,6 +85,17 @@ steps:
           HF_TOKEN: "${HF_TOKEN}"
         commands:
           - pytest -s -v tests/e2e/offline_inference/test_minicpmo_5_5.py tests/e2e/online_serving/test_minicpmo_5_5.py -m 'advanced_model and npu and A3 and omni and cards_2' --run-level 'full_model'
+      - label: ":full_moon: Omni · MiniCPM-o 5.5 Test · A2"
+        key: nightly-omni-minicpmo-5-5-a2
+        timeout_in_minutes: 90
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_4
+        env:
+          VLLM_WORKER_MULTIPROC_METHOD: spawn
+          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+          HF_TOKEN: "${HF_TOKEN}"
+        commands:
+          - pytest -s -v tests/e2e/offline_inference/test_minicpmo_5_5.py tests/e2e/online_serving/test_minicpmo_5_5.py -m 'advanced_model and npu and A2 and omni and cards_4' --run-level 'full_model'
       - label: ":full_moon: Omni · MiniCPM-o 5.5 · Duplex Test"
         key: nightly-omni-minicpmo-5-5-duplex-a3
         timeout_in_minutes: 90
