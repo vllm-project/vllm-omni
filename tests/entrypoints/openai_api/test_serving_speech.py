@@ -1948,23 +1948,28 @@ class TestSpeechAPI:
 class TestTTSMethods:
     """Unit tests for TTS validation and parameter building."""
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("enabled", [False, True, None])
-    async def test_segmented_cache_salt_respects_prefix_caching(self, speech_server, mocker, enabled):
+    @pytest.fixture
+    def segmented_server(self, speech_server, mocker):
         from vllm_omni.entrypoints.openai.tts_adapters.indextts2 import IndexTTS25Adapter
 
-        server = speech_server
-        server._tts_stage = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=enabled))
-        server.engine_client.default_sampling_params_list = []
-        adapter = IndexTTS25Adapter(SpeechServingContext(server=server))
-        mocker.patch.object(server, "_get_tts_adapter", return_value=adapter)
+        speech_server._tts_model_type = "indextts2_5"
+        speech_server.engine_client.default_sampling_params_list = []
+        adapter = IndexTTS25Adapter(SpeechServingContext(server=speech_server))
+        mocker.patch.object(speech_server, "_get_tts_adapter", return_value=adapter)
         mocker.patch.object(adapter, "validate", return_value=None)
+        return speech_server, mocker.patch.object(adapter, "build")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [False, True, None])
+    async def test_segmented_cache_salt_respects_prefix_caching(self, segmented_server, mocker, enabled):
+        server, build = segmented_server
+        server._tts_stage = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=enabled))
         prepared = PreparedRequest(
             prompt={"prompt_token_ids": [0]},
             additional_prompts=[{"cache_salt": "segment"}],
             model_type="indextts2_5",
         )
-        mocker.patch.object(adapter, "build", return_value=prepared)
+        build.return_value = prepared
         derive = mocker.patch(
             "vllm_omni.entrypoints.openai.serving_speech.conditioning_cache_salt", return_value="main"
         )
@@ -1982,27 +1987,14 @@ class TestTTSMethods:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failure", [None, "empty", "nan", "rate"])
-    async def test_segmented_request_encodes_all_audio_once(self, speech_server, mocker, failure):
-        from vllm_omni.entrypoints.openai.tts_adapters.indextts2 import IndexTTS25Adapter
-
-        server = speech_server
-        server._tts_model_type = "indextts2_5"
-        adapter = IndexTTS25Adapter(SpeechServingContext(server=server))
-        mocker.patch.object(server, "_get_tts_adapter", return_value=adapter)
-        mocker.patch.object(adapter, "validate", return_value=None)
-        mocker.patch.object(
-            adapter,
-            "build",
-            new=mocker.AsyncMock(
-                return_value=PreparedRequest(
-                    prompt={"part": 0, "cache_salt": "segment-0"},
-                    additional_prompts=[{"part": 1, "cache_salt": "segment-1"}],
-                    model_type="indextts2_5",
-                    segment_silence_ms=0,
-                )
-            ),
+    async def test_segmented_request_encodes_all_audio_once(self, segmented_server, mocker, failure):
+        server, build = segmented_server
+        build.return_value = PreparedRequest(
+            prompt={"part": 0, "cache_salt": "segment-0"},
+            additional_prompts=[{"part": 1, "cache_salt": "segment-1"}],
+            model_type="indextts2_5",
+            segment_silence_ms=0,
         )
-        server.engine_client.default_sampling_params_list = []
         server.engine_client.abort = mocker.AsyncMock()
         calls = []
 

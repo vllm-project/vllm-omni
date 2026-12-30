@@ -19,6 +19,73 @@ pytestmark = [
 
 @pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_packed_resample_matches_scipy():
+    from scipy.signal import resample_poly
+    from vllm.triton_utils import triton
+
+    from vllm_omni.model_executor.models.cosyvoice3.stage0_reference import _resample_24k_to_16k, _resample_filter
+
+    # Cover all three length remainders, partial output blocks and a silent
+    # clip between nonzero neighbors to catch leakage across packed boundaries.
+    rng = torch.Generator().manual_seed(0)
+    waves = [torch.randn(n, generator=rng) for n in (961, 24000, 16001)]
+    waves[1].zero_()
+    expected = [torch.from_numpy(resample_poly(w.numpy(), 2, 3)) for w in waves]
+    offsets = []
+    src = dst = 0
+    for wave, ref in zip(waves, expected, strict=True):
+        offsets.append((src, wave.numel(), dst))
+        src += wave.numel()
+        dst += ref.numel()
+
+    actual = torch.full((dst,), torch.nan, device="cuda", dtype=torch.float32)
+    grid = (triton.cdiv(max(map(len, expected)), 256), len(waves))
+    _resample_24k_to_16k[grid](
+        torch.cat(waves).cuda(),
+        torch.tensor(offsets, device="cuda", dtype=torch.int32),
+        actual,
+        _resample_filter().cuda(),
+    )
+    torch.testing.assert_close(actual.cpu(), torch.cat(expected), atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("width,hop,pad", [(400, 160, 200), (1920, 480, 720)], ids=["s3", "speech"])
+def test_packed_frames_match_windowed_unfold(width, hop, pad):
+    from vllm.triton_utils import triton
+
+    from vllm_omni.model_executor.models.cosyvoice3.stage0_reference import _frames
+
+    rng = torch.Generator().manual_seed(0)
+    waves = [torch.randn(n, generator=rng) for n in (961, 24000, 3173)]
+    window = torch.hann_window(width)
+    meta: list[tuple[int, int, int]] = []
+    expected: list[torch.Tensor] = []
+    start = 0
+    for wave in waves:
+        count = wave.numel() // hop
+        meta.extend((start, wave.numel(), frame) for frame in range(count))
+        padded = nn.functional.pad(wave[None], (pad, pad), mode="reflect")
+        expected.append(padded[0].unfold(0, width, hop)[:count] * window)
+        start += wave.numel()
+
+    actual = torch.empty((len(meta), width), device="cuda", dtype=torch.float32)
+    _frames[(len(meta),)](
+        torch.cat(waves).cuda(),
+        torch.tensor(meta, device="cuda", dtype=torch.int32),
+        window.cuda(),
+        actual,
+        width,
+        hop,
+        pad,
+        triton.next_power_of_2(width),
+    )
+    torch.testing.assert_close(actual.cpu(), torch.cat(expected), atol=0, rtol=0)
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_code2wav_streaming_batch_matches_ragged_flow_numerics(monkeypatch):
     """A padded flow batch must match individual flow calls on valid mels."""
     from omegaconf import DictConfig

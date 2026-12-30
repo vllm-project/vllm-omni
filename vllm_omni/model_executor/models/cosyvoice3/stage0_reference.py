@@ -23,7 +23,7 @@ from vllm_omni.model_executor.models.ming3_tts.batched_campplus import BatchedCa
 def _frames(
     samples, meta, window, output, width: tl.constexpr, hop: tl.constexpr, pad: tl.constexpr, block: tl.constexpr
 ):
-    # Reflect at the clip boundaries, never across adjacent packed clips.
+    # Extract Hann-windowed STFT frames with reflection padding at each packed clip boundary.
     f = tl.program_id(0)
     start = tl.load(meta + 3 * f)
     length = tl.load(meta + 3 * f + 1)
@@ -38,7 +38,7 @@ def _frames(
 
 @triton.jit
 def _resample_24k_to_16k(samples, offsets, out, coeffs):
-    # Polyphase resample_poly(up=2, down=3), zero beyond each clip.
+    # Resample each packed clip from 24 kHz to 16 kHz using a polyphase FIR filter.
     i = tl.program_id(1)
     t = tl.program_id(0) * 256 + tl.arange(0, 256)
     start = tl.load(offsets + i * 3)
@@ -51,6 +51,10 @@ def _resample_24k_to_16k(samples, offsets, out, coeffs):
         h = 30 + 3 * t - 2 * k
         v += a * tl.load(coeffs + h, h <= 60, 0.0)
     tl.store(out + dst + t, v, t < ((n * 2 + 2) // 3))
+
+
+def _resample_filter() -> torch.Tensor:
+    return torch.from_numpy((2 * firwin(61, 1 / 3, window=("kaiser", 5.0))).astype("float32"))
 
 
 def _upload(x):
@@ -83,7 +87,7 @@ class ReferenceEncoder:
         self.s3 = model
         self.device = torch.device("cuda", torch.accelerator.current_device_index())
         self.s3.encoder.freqs_cis = self.s3.encoder.freqs_cis.to(self.device)
-        self.filter = torch.from_numpy((2 * firwin(61, 1 / 3, window=("kaiser", 5.0))).astype("float32")).cuda()
+        self.filter = _resample_filter().cuda()
         self.log_window = torch.hann_window(400, dtype=torch.float32).cuda()
         self.speech_window = torch.hann_window(1920, dtype=torch.float32).cuda()
         self.log_bank = _mel_filters(self.device, 128).T.contiguous()

@@ -179,7 +179,7 @@ def _campplus_onnx_providers() -> list[str]:
 
 def _stage0_enabled(config, model_config) -> bool:
     return (
-        getattr(config, "cosyvoice3_stage0_reference", False) is True
+        getattr(config, "cosyvoice3_stage0_reference", True) is True
         and config.sample_rate == config.target_sr == 24000
         and getattr(model_config, "use_v2_model_runner", True)
         and not getattr(model_config, "enforce_eager", False)

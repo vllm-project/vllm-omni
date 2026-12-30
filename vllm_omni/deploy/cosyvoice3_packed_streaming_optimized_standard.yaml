@@ -10,6 +10,7 @@ stages:
   - stage_id: 0
     # S3 uses CUDA graphs by default with frame buckets of 256, 512, and 1024.
     max_num_seqs: 32
+    mm_processor_cache_gb: 0.125
     hf_overrides:
       cosyvoice3_sampling_mode: standard
     default_sampling_params:

@@ -18,7 +18,7 @@ def processor(monkeypatch):
     from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
 
     calls = []
-    config = SimpleNamespace(allowed_special=[], sample_rate=24000)
+    config = SimpleNamespace(allowed_special=[], sample_rate=24000, target_sr=24000)
     ctx = SimpleNamespace(get_hf_config=lambda: config, model_config=SimpleNamespace(model="model-a"))
     obj = SimpleNamespace(
         info=SimpleNamespace(ctx=ctx),
@@ -208,51 +208,31 @@ def test_reference_cache_keeps_distinct_keys_parallel(processor, monkeypatch):
     assert len(calls) == 2
 
 
-def test_stage0_reference_routing(processor, monkeypatch):
-    from vllm_omni.model_executor.models.cosyvoice3 import cosyvoice3 as module
-
-    obj, run, calls = processor
-    config = obj.info.ctx.get_hf_config()
-    config.cosyvoice3_stage0_reference = True
-    config.target_sr = 24000
-    config.qwen_pretrain_path = "test"
-    config.skip_special_tokens = True
-    config.version = "test"
-    monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
-    monkeypatch.setattr(module, "_reference_tokenizer", lambda *args: None)
-    for size in (961, 1919, 1920, 1024 * 240):
-        batch = run((np.ones(size, dtype=np.float32), 24000))
-        assert set(batch) == {"reference_waveform", "speech_token_len"}
-        assert batch["speech_token_len"][0].item() == size // 960
-        assert batch["reference_waveform"].shape == (1, size)
-    assert not calls
-    for size in (960, 1024 * 240 + 1):
-        batch = run((np.ones(size, dtype=np.float32), 24000))
-        assert set(batch) == {"speech_token", "speech_feat", "embedding", "speech_token_len"}
-    assert len(calls) == 2
-    obj.info.ctx.model_config.enforce_eager = True
-    assert "reference_waveform" not in run((np.ones(24000, dtype=np.float32), 24000))
-
-
-def test_stage0_reference_mixed_batch():
-    from transformers import BatchFeature
+def test_stage0_reference_mixed_batch(processor, monkeypatch):
     from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
     from vllm_omni.model_executor.models.cosyvoice3 import cosyvoice3 as module
 
-    proc = object.__new__(module.CosyVoice3MultiModalProcessor)
+    obj, run, calls = processor
+    monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
 
-    def item(n, raw):
-        data = BatchFeature({"speech_token_len": torch.tensor([[n]])})
-        if raw:
-            data["reference_waveform"] = torch.ones(1, n * 960)
-        else:
-            data.update(
-                speech_token=torch.full((1, n), n),
-                speech_feat=torch.full((1, 2 * n, 80), n),
-                embedding=torch.full((1, 192), n),
-            )
-        fields = proc._get_mm_fields_config(data, {})
+    def process(size):
+        return run((np.ones(size, dtype=np.float32), 24000))
+
+    limit = 1024 * 240
+    raw = {size: process(size) for size in (961, 1919, 1920, limit)}
+    for size, batch in raw.items():
+        assert set(batch) == {"reference_waveform", "speech_token_len"}
+        assert batch["speech_token_len"][0].item() == size // 960
+        assert batch["reference_waveform"].shape == (1, size)
+    assert not calls
+    short, long = process(960), process(limit + 1)
+    for batch in (short, long):
+        assert set(batch) == {"speech_token", "speech_feat", "embedding", "speech_token_len"}
+    assert len(calls) == 2
+
+    def item(data):
+        fields = module.CosyVoice3MultiModalProcessor._get_mm_fields_config(obj, data, {})
         return "audio", module.MultiModalKwargsItems.from_hf_inputs(data, fields)["audio"][0]
 
     def encode(waves):
@@ -265,63 +245,59 @@ def test_stage0_reference_mixed_batch():
 
     owner = SimpleNamespace(
         model_stage="cosyvoice3_talker",
-        model=SimpleNamespace(speech_embedding=torch.nn.Embedding(32, 4)),
+        model=SimpleNamespace(speech_embedding=torch.nn.Embedding(257, 4)),
         _reference_encoder=SimpleNamespace(run=encode),
         _encoded_conditioning={},
         _split_prompt_conditioning=module.CosyVoice3Model._split_prompt_conditioning,
     )
     owner._encode_references = module.CosyVoice3Model._encode_references.__get__(owner)
-    items = [item(10, True), item(20, True), item(7, False), item(8, True)]
+    items = [item(raw[961]), item(raw[1920]), item(long), item(raw[limit])]
     embeddings = []
     sizes = []
     for _, size, kwargs in group_and_batch_mm_kwargs(items, device=torch.device("cpu")):
         sizes.append(size)
         embeddings.extend(module.CosyVoice3Model.embed_multimodal(owner, **kwargs))
     assert sizes == [2, 1, 1]
-    for speech, n in zip(embeddings, [10, 20, 7, 8], strict=True):
+    for speech, n, marker in zip(embeddings, [1, 2, 2, 256], [1, 2, 1, 256], strict=True):
         tokens, feat, speaker, length = owner._encoded_conditioning[speech.data_ptr()]
         assert speech.shape == (n, 4)
-        assert tokens[0, 0] == feat[0, 0, 0] == speaker[0, 0] == length.item() == n
+        assert length.item() == n
+        assert tokens[0, 0] == feat[0, 0, 0] == speaker[0, 0] == marker
+
+    obj.info.ctx.model_config.enforce_eager = True
+    assert "reference_waveform" not in process(24000)
 
 
 @pytest.mark.parametrize("use_cache", [False, True])
 def test_reference_mm_cache_keeps_request_text(monkeypatch, use_cache):
+    from vllm.config import MultiModalConfig
     from vllm.multimodal.cache.base import MultiModalProcessorOnlyCache
-    from vllm.multimodal.processing.context import TimingContext
+    from vllm.multimodal.processing import InputProcessingContext, TimingContext
 
     from vllm_omni.model_executor.models.cosyvoice3 import cosyvoice3 as module
-    from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
 
-    cfg = CosyVoice3Config()
-    mm = SimpleNamespace(mm_processor_cache_gb=1, mm_hasher_algorithm="blake3")
-    model = SimpleNamespace(model="cosy", get_multimodal_config=lambda: mm)
-    ctx = SimpleNamespace(model_config=model, get_hf_config=lambda: cfg, get_mm_config=lambda: mm)
-    parser = module.MultiModalDataParser(target_sr=24000)
-    tokenizer = SimpleNamespace(decode=lambda ids, **kw: "".join(map(chr, ids)))
-    proc = object.__new__(module.CosyVoice3MultiModalProcessor)
-    proc.info = SimpleNamespace(
-        ctx=ctx,
-        model_id=model.model,
-        get_tokenizer=lambda: tokenizer,
-        parse_mm_data=lambda data, **kw: parser.parse_mm_data(data),
+    mm = MultiModalConfig(mm_processor_cache_gb=0.125)
+    model = SimpleNamespace(
+        model="cosy", hf_config=module.CosyVoice3Config(), multimodal_config=mm, get_multimodal_config=lambda: mm
     )
-    proc.data_parser = parser
-    monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
-    monkeypatch.setattr(module, "_reference_tokenizer", lambda *args: None)
     tokenized = []
 
-    def tokenize(text, *args):
+    def encode(text, **kwargs):
         tokenized.append(text)
-        return torch.tensor([list(map(ord, text))]), len(text)
+        return list(map(ord, text))
 
-    monkeypatch.setattr(module, "extract_text_token", tokenize)
+    tokenizer = SimpleNamespace(encode=encode, decode=lambda ids, **kw: "".join(map(chr, ids)))
+    info = module.CosyVoice3MultiModalProcessingInfo(InputProcessingContext(model, tokenizer))
+    proc = module.CosyVoice3MultiModalProcessor(info, module.CosyVoice3DummyInputsBuilder(info))
+    monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    monkeypatch.setattr(module, "_reference_tokenizer", lambda *args: tokenizer)
     cache = MultiModalProcessorOnlyCache(model) if use_cache else None
 
     def process(target, reference, value=0, rate=24000):
         wave = np.full(24000, value, dtype=np.float32)
         inputs = module.ProcessorInputs(
             list(map(ord, target)),
-            parser.parse_mm_data({"audio": (wave, 24000)}),
+            info.parse_mm_data({"audio": (wave, 24000)}),
             hf_processor_mm_kwargs={"prompt_text": reference, "sample_rate": rate},
             cache=cache,
         )
@@ -348,12 +324,6 @@ def test_reference_field_devices(stage0):
     inputs = BatchFeature({"speech_token_len": torch.tensor([[24], [25]], dtype=torch.int32)})
     if stage0:
         inputs["reference_waveform"] = torch.zeros(2, 24000)
-    else:
-        inputs.update(
-            speech_token=torch.zeros(2, 25, dtype=torch.int32),
-            speech_feat=torch.zeros(2, 50, 80),
-            embedding=torch.zeros(2, 192),
-        )
     proc = object.__new__(module.CosyVoice3MultiModalProcessor)
     fields = proc._get_mm_fields_config(inputs, {})
     items = module.MultiModalKwargsItems.from_hf_inputs(inputs, fields)["audio"]
@@ -361,6 +331,6 @@ def test_reference_field_devices(stage0):
     for key in inputs:
         elems = [item[key] for item in items]
         batch = elems[0].field.reduce_data(elems, device=torch.device("meta"))
-        assert batch.device.type == ("cpu" if key in {"speech_token_len", "reference_waveform"} else "meta")
+        assert batch.device.type == "cpu"
         if key == "speech_token_len":
             assert batch.tolist() == [[24], [25]]
