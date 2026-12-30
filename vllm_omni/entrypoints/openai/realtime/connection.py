@@ -1257,21 +1257,25 @@ class OpenAIFullDuplexConnection:
             await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
             return
 
-        had_active_response = s.active_response is not None
-        try:
-            preflight_items = await self._truncate_prompt_items(response)
-        except VLLMValidationError as exc:
-            await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
-            return
-        if preflight_items is None:
-            await self._send_error(
-                "The response input exceeds the model's input token limit",
-                "invalid_request_error",
-                event_id=event.event_id,
-            )
-            return
+        active = s.active_response
+        if active is not None:
+            try:
+                initial_items = await self._truncate_prompt_items(response)
+            except VLLMValidationError as exc:
+                # A closing turn can announce a call before inserting it into
+                # history. Recheck its early result after the bounded wait below.
+                if not (isinstance(exc, _UnmatchedToolResultsError) and response.input is None and active.closing):
+                    await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
+                    return
+            else:
+                if initial_items is None:
+                    await self._send_error(
+                        "The response input exceeds the model's input token limit",
+                        "invalid_request_error",
+                        event_id=event.event_id,
+                    )
+                    return
 
-        if had_active_response:
             if s.active_response is not None:
                 if not await self._cancel_active_response(wait_for_closing=True):
                     # The previous turn's closing events are stuck (a client
@@ -1294,18 +1298,19 @@ class OpenAIFullDuplexConnection:
 
                     asyncio.create_task(_tell_client_still_finishing())
                     return
-            try:
-                preflight_items = await self._truncate_prompt_items(response)
-            except VLLMValidationError as exc:
-                await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
-                return
-            if preflight_items is None:
-                await self._send_error(
-                    "The response input exceeds the model's input token limit",
-                    "invalid_request_error",
-                    event_id=event.event_id,
-                )
-                return
+
+        try:
+            preflight_items = await self._truncate_prompt_items(response)
+        except VLLMValidationError as exc:
+            await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
+            return
+        if preflight_items is None:
+            await self._send_error(
+                "The response input exceeds the model's input token limit",
+                "invalid_request_error",
+                event_id=event.event_id,
+            )
+            return
 
         try:
             engine_input = await self._build_full_prompt(

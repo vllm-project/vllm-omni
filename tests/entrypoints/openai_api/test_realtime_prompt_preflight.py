@@ -2730,29 +2730,84 @@ async def test_response_create_during_closing_waits_for_the_closing_task() -> No
     assert second_prompts, "the second response never generated"
 
 
+class _GatedAcloseGen:
+    def __init__(self, agen: Any, gate: asyncio.Event) -> None:
+        self._agen = agen
+        self.gate = gate
+        # Set as soon as aclose() is entered, so the test can wait for
+        # the task to be exactly in that window instead of sleeping.
+        self.entered = asyncio.Event()
+
+    def __aiter__(self):
+        return self._agen.__aiter__()
+
+    async def aclose(self) -> None:
+        self.entered.set()
+        await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+        await self._agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_early_tool_result_waits_for_closing_call(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+
+    async def generate():
+        yield _text_output("", [1], finish_reason="stop")
+
+    gate = asyncio.Event()
+    gen = _GatedAcloseGen(generate(), gate)
+    connection.engine.generate = lambda **kwargs: gen if not gate.is_set() else generate()
+    # Explicit input leaves no user message in the default history.
+    response = _function_tool_response()
+    response.input = [_message_item("question")]
+    response.output_modalities = ["text"]
+    await connection._handle_response_create(types.ResponseCreateEvent(type="response.create", response=response))
+    first = connection._response_task
+    assert first is not None
+    await asyncio.wait_for(gen.entered.wait(), timeout=30.0)
+    try:
+        call = next(
+            e["item"]
+            for e in _websocket_events(websocket)
+            if e["type"] == "response.output_item.added" and e["item"]["type"] == "function_call"
+        )
+        await connection._handle_item_create(
+            types.ConversationItemCreateEvent(
+                type="conversation.item.create",
+                item=types.RealtimeConversationItemFunctionCallOutput(
+                    type="function_call_output", call_id=call["call_id"], output="12:00"
+                ),
+            )
+        )
+        # Release cleanup on the next loop iteration, after the first preflight.
+        asyncio.get_running_loop().call_soon(gate.set)
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(
+                type="response.create", response=types.RealtimeResponseCreateParams(output_modalities=["text"])
+            )
+        )
+    finally:
+        gate.set()
+        await first
+
+    assert not [e for e in _websocket_events(websocket) if e["type"] == "error"]
+    assert connection._response_task is not None and connection._response_task is not first
+    await connection._response_task
+    messages = connection.chat_handler.renderer.conversations[-1]
+    assert [m["role"] for m in messages] == ["assistant", "tool"]
+    assert [tc["id"] for tc in messages[0]["tool_calls"]] == [call["call_id"]]
+    assert messages[1] == {"role": "tool", "tool_call_id": call["call_id"], "content": "12:00"}
+
+
 @pytest.mark.asyncio
 async def test_response_cancel_during_generator_cleanup_keeps_the_finished_item() -> None:
     """A cancel landing while the response task is suspended in the generator's
     aclose() -- after the final delta was already sent -- must not tear the
     finished item out: the closing flag is set before the cleanup await, so the
     cancel waits for the closing events instead of cancelling the task."""
-
-    class _GatedAcloseGen:
-        def __init__(self, agen: Any, gate: asyncio.Event) -> None:
-            self._agen = agen
-            self.gate = gate
-            # Set as soon as aclose() is entered, so the test can wait for
-            # the task to be exactly in that window instead of sleeping.
-            self.entered = asyncio.Event()
-
-        def __aiter__(self):
-            return self._agen.__aiter__()
-
-        async def aclose(self) -> None:
-            self.entered.set()
-            await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await self._agen.aclose()
-
     gate = asyncio.Event()
     websocket = _FakeWebSocket()
     connection = _make_run_connection(websocket)
