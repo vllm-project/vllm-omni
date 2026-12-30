@@ -126,11 +126,14 @@ chunks as they arrive, handle `output.images[0]` and
 ### Serve a complete MP4
 
 ```bash
+stage_overrides=$(python -c '
+import json, os
+print(json.dumps({"0": {"model_config": {"wav2vec2_path": os.environ["FLASHHEAD_WAV2VEC2_PATH"]}}}))
+')
 vllm serve "$FLASHHEAD_LITE_PATH" --omni --host 127.0.0.1 --port 18875 \
-    --enforce-eager --stage-overrides '{"0":{"model_config":{"wav2vec2_path":"/models/wav2vec2-base-960h"}}}'
+    --enforce-eager --stage-overrides "$stage_overrides"
 ```
 
-Set `wav2vec2_path` to the actual encoder directory if it differs.
 In a second terminal with the same environment variables, send the short
 speech fixture and the portrait.
 
@@ -179,8 +182,10 @@ This reuse is exact and independent of Cache-DiT.
 
 Measure chunk delivery at playback, including encoding and decoding. With
 the same variables as above, run the [local benchmark](../../benchmarks/diffusion/bench_flashhead_lite.py).
-It repeats the speech fixture, offsets the audio and varies seeds across
-sessions. One two-chunk request warms up the engine before measurement.
+By default the benchmark keeps the original clip, including a short final
+chunk. Use `--chunks 10` to repeat or trim it to ten full chunks for the
+measurements below. Each session uses a different audio offset and seed.
+One request of up to two chunks warms up the engine before measurement.
 
 ```bash
 python benchmarks/diffusion/bench_flashhead_lite.py \

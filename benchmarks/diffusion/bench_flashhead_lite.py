@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Time received and playable 960 ms avatar chunks using a local AsyncOmni engine."""
+"""Time received and playable avatar chunks using a local AsyncOmni engine."""
 
 import argparse
 import asyncio
@@ -31,7 +31,8 @@ def _play(video: np.ndarray, audio: np.ndarray) -> None:
                 frames += 1
             elif isinstance(frame, av.AudioFrame):
                 samples += frame.samples
-    if frames != CHUNK_FRAMES or samples < CHUNK_SAMPLES:
+    expected_frames = (len(audio) * FPS + SAMPLE_RATE - 1) // SAMPLE_RATE
+    if frames != expected_frames or samples < len(audio):
         raise RuntimeError(f"Incomplete MP4 chunk with {frames} frames and {samples} audio samples")
 
 
@@ -44,17 +45,21 @@ async def _stream(
     await asyncio.sleep(stagger_ms * row / 1000)
     start = time.monotonic()
     times = []
+    offset = 0
     async for out in engine.generate(prompt, params, request_id=f"{run_id}-{row}"):
         if not out.images:
             continue
         received = time.monotonic()
         samples = out.multimodal_output["audio"]
-        offset = len(times) * CHUNK_SAMPLES
-        np.testing.assert_array_equal(samples[:, 0], audio[offset : offset + CHUNK_SAMPLES])
+        end = min(offset + CHUNK_SAMPLES, len(audio))
+        if offset == end:
+            raise RuntimeError("Unexpected chunk after the end of the audio")
+        np.testing.assert_array_equal(samples[:, 0], audio[offset:end])
+        offset = end
         await asyncio.to_thread(_play, out.images[0], samples)
         times.append(((received - start) * 1000, (time.monotonic() - start) * 1000))
-    if len(times) * CHUNK_SAMPLES != len(audio):
-        raise RuntimeError(f"Incomplete stream with {len(times)} chunks")
+    if offset != len(audio):
+        raise RuntimeError(f"Incomplete stream with {offset} of {len(audio)} audio samples")
     return times
 
 
@@ -64,7 +69,7 @@ def _summarize(times: np.ndarray) -> dict:
         intervals = np.diff(timeline, axis=1)
         result[label] = {
             "first_ms_p95": float(np.percentile(timeline[:, 0], 95)),
-            "interval_ms_p95": float(np.percentile(intervals, 95)),
+            "interval_ms_p95": float(np.percentile(intervals, 95)) if intervals.size else None,
             "late_intervals": int((intervals > _CHUNK_MS).sum()),
             "intervals": intervals.size,
         }
@@ -90,7 +95,7 @@ async def run(engine: AsyncOmni, args: argparse.Namespace) -> None:
     wave, _ = load_audio(str(args.audio), sr=SAMPLE_RATE, mono=True)
     if not len(wave):
         raise ValueError("Supply a nonempty audio clip")
-    audio = np.resize(wave, args.chunks * CHUNK_SAMPLES)
+    audio = wave if args.chunks is None else np.resize(wave, args.chunks * CHUNK_SAMPLES)
     await _stream(engine, portrait, audio[: 2 * CHUNK_SAMPLES], "warmup", 0, 0)
     for count in args.concurrency:
         samples = []
@@ -115,15 +120,17 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--wav2vec2-path", required=True)
     parser.add_argument("--image", type=Path, required=True)
-    parser.add_argument("--audio", type=Path, required=True, help="Repeated or trimmed to --chunks full chunks")
+    parser.add_argument("--audio", type=Path, required=True)
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 2, 3, 4])
     parser.add_argument("--stagger-ms", type=int, default=0)
-    parser.add_argument("--chunks", type=int, default=10)
+    parser.add_argument("--chunks", type=int, help="Repeat or trim the input to this many full chunks")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--ulysses-degree", type=int, default=1)
     args = parser.parse_args()
-    if args.chunks < 2 or args.rounds < 1 or min(args.concurrency) < 1 or args.stagger_ms < 0:
-        parser.error("Use >=2 chunks, positive rounds and concurrency, and nonnegative stagger")
+    if args.chunks is not None and args.chunks < 1:
+        parser.error("--chunks must be positive")
+    if args.rounds < 1 or min(args.concurrency) < 1 or args.stagger_ms < 0:
+        parser.error("Use positive rounds and concurrency, and nonnegative stagger")
     engine = AsyncOmni(
         model=args.model,
         model_config={"wav2vec2_path": args.wav2vec2_path},
