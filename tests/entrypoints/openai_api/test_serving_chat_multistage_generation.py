@@ -253,6 +253,37 @@ def test_build_multistage_generation_inputs_leaves_mm_uuids_to_content_hash(serv
         assert "multi_modal_uuids" not in engine_prompt
 
 
+def test_build_multistage_generation_inputs_propagates_seed_to_pd_decode(serving_chat):
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="llm", is_comprehension=False),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(max_tokens=1, seed=11),
+            SamplingParams(max_tokens=8192, seed=22),
+            OmniDiffusionSamplingParams(seed=33),
+        ],
+        _pd_separation_pair=(0, 1),
+    )
+
+    _, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="draw a robot",
+        extra_body={},
+        reference_images=[],
+        gen_params=OmniDiffusionSamplingParams(seed=1234),
+    )
+
+    assert [params.seed for params in sampling_params_list] == [1234, 1234, 1234]
+    assert sampling_params_list[0].max_tokens == 1
+    assert sampling_params_list[1].max_tokens == 8192
+
+
 def test_prepare_multistage_multimodal_inputs_defers_downstream_modalities(serving_chat):
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
@@ -471,6 +502,209 @@ def test_build_multistage_generation_inputs_tokenizer_path_emits_prompt_token_id
         # (4) N <img> token ids (id=2 in FakeTokenizer)
         img_count = token_ids.count(2)
         assert img_count == n, f"N={n}: expected {n} <img> token ids in prompt_token_ids, got {img_count}"
+
+
+def test_build_multistage_generation_inputs_hunyuan_default_builds_prompt_tokens(serving_chat):
+    """Default Hunyuan API requests must also use the Hunyuan prompt builder.
+
+    Omitting all prompt knobs used to bypass ``build_prompt_tokens``. AR then
+    tokenized raw text (no BOS/system/user/Assistant prefix) while DiT always
+    applied the Hunyuan chat template. Under KV reuse the transferred prefix
+    could not match the layout and the request failed or injected mismatched
+    KV. Default T2I is plain mode with the unified system prompt.
+    """
+    from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import build_prompt_tokens, resolve_stop_token_ids
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    class FakeTokenizer:
+        SPECIAL = {
+            "<|startoftext|>": 1,
+            "<img>": 2,
+            " thinking": 3,
+            "<recaption>": 4,
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self.SPECIAL.get(tok, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return list(range(100, 100 + len(text)))
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(temperature=0.0),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
+    tokenizer = FakeTokenizer()
+    engine_prompt, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="draw a cat",
+        extra_body={},
+        reference_images=[],
+        gen_params=OmniDiffusionSamplingParams(),
+        tokenizer=tokenizer,
+    )
+
+    expected = build_prompt_tokens("draw a cat", tokenizer, task="t2i")
+    assert engine_prompt["prompt_token_ids"] == expected.token_ids
+    assert engine_prompt["use_system_prompt"] == "en_unified"
+    assert "bot_task" not in engine_prompt
+    # Normal requests retain the model-derived Hunyuan stops.
+    assert sampling_params_list[0].stop_token_ids == resolve_stop_token_ids(task="t2i")
+
+
+@pytest.mark.parametrize("explicit_stop_token_ids", [[], [17, 18]])
+def test_build_multistage_generation_inputs_hunyuan_explicit_stops_replace_model_stops(
+    serving_chat, explicit_stop_token_ids
+):
+    """An explicit stop list must win over Hunyuan's model-derived stops.
+
+    This splits prompt construction from stop policy: prompt tokens still come
+    from the Hunyuan builder, while fixed-length/throughput requests can pass
+    ``stop_token_ids=[]`` so ``max_tokens`` controls the output length.
+    """
+    from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import build_prompt_tokens
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    class FakeTokenizer:
+        SPECIAL = {
+            "<|startoftext|>": 1,
+            "<img>": 2,
+            " thinking": 3,
+            "<recaption>": 4,
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self.SPECIAL.get(tok, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return list(range(100, 100 + len(text)))
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(max_tokens=1024, ignore_eos=True),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
+    tokenizer = FakeTokenizer()
+    engine_prompt, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="draw a cat",
+        extra_body={
+            "use_system_prompt": "custom",
+            "system_prompt": "",
+            "stop_token_ids": explicit_stop_token_ids,
+        },
+        reference_images=[],
+        gen_params=OmniDiffusionSamplingParams(),
+        tokenizer=tokenizer,
+    )
+
+    expected = build_prompt_tokens("draw a cat", tokenizer, task="t2i", sys_type="custom", custom_system_prompt="")
+    assert engine_prompt["prompt_token_ids"] == expected.token_ids
+    assert engine_prompt["use_system_prompt"] == "custom"
+    assert "bot_task" not in engine_prompt
+    assert sampling_params_list[0].stop_token_ids == explicit_stop_token_ids
+    assert sampling_params_list[0].max_tokens == 1024
+
+
+def test_build_multistage_generation_inputs_hunyuan_default_reference_prompt_tokens(serving_chat):
+    """Default image-editing requests keep the task's ``think`` AR default."""
+    from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import build_prompt_tokens
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    class FakeTokenizer:
+        SPECIAL = {
+            "<|startoftext|>": 1,
+            "<img>": 2,
+            " thinking": 3,
+            "<recaption>": 4,
+        }
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self.SPECIAL.get(tok, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return list(range(100, 100 + len(text)))
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(temperature=0.0),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
+    tokenizer = FakeTokenizer()
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="edit me",
+        extra_body={},
+        reference_images=[Image.new("RGB", (32, 32), color="red")],
+        gen_params=OmniDiffusionSamplingParams(),
+        tokenizer=tokenizer,
+    )
+
+    expected = build_prompt_tokens("edit me", tokenizer, task="it2i", num_images=1)
+    assert engine_prompt["prompt_token_ids"] == expected.token_ids
+    assert engine_prompt["use_system_prompt"] == "en_unified"
+    assert engine_prompt["bot_task"] == "think"
+
+
+@pytest.mark.parametrize(
+    ("reference_images", "expected_bot_task"),
+    [
+        ([], None),
+        ([Image.new("RGB", (32, 32), color="red")], "think"),
+    ],
+)
+def test_build_multistage_generation_inputs_matches_prompt_builder_bot_task_default(
+    serving_chat, reference_images, expected_bot_task
+):
+    """An omitted bot_task must follow the prompt builder's task default.
+
+    Text-to-image uses plain mode (no bot_task); image editing defaults to
+    ``think``. Forcing one default for both made DiT rebuild a different
+    trigger/system-prompt prefix than AR tokenized.
+    """
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(temperature=0.0),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="edit me",
+        extra_body={"use_system_prompt": "en_recaption"},
+        reference_images=reference_images,
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+    assert engine_prompt.get("bot_task") == expected_bot_task
 
 
 def test_build_multistage_generation_inputs_bot_task_semantic_changes_trigger_and_sys(serving_chat):
