@@ -6,8 +6,6 @@ from __future__ import annotations
 import copy
 from collections.abc import Iterable
 from dataclasses import replace
-from functools import cached_property
-from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -23,12 +21,8 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.quantization.component_config import ComponentQuantizationConfig
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 
 class Qwen2_5OmniTalkerForConditionalGeneration(
@@ -97,15 +91,6 @@ class Qwen2_5OmniTalkerForConditionalGeneration(
         # Kept for qwen2_5_omni.py, which projects the BOS/EOS codec embeddings with it.
         return self.language_model.model.thinker_to_talker_proj
 
-    @cached_property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.language_model, "sampler"):
-            return self.language_model.sampler
-
-        return Sampler()
-
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Embed codec input IDs."""
         return self.language_model.embed_input_ids(input_ids)
@@ -157,13 +142,6 @@ class Qwen2_5OmniTalkerForConditionalGeneration(
         logits = self.language_model.compute_logits(hidden_states)
         logits = self.bad_word_processor(logits)
         return logits
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput | None:
-        return self.language_model.sample(logits, sampling_metadata)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

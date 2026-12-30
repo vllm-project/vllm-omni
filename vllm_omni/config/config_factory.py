@@ -22,7 +22,7 @@ from vllm_omni.config.omni_config import (
     VllmOmniConfig,
     normalize_and_validate_diffusion_engine_ingress_kwargs,
 )
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
+from vllm_omni.config.pipeline_registry import DEPLOY_PIPELINE_ALIASES, OMNI_PIPELINES, resolve_pipeline_config
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     DeployConfig,
@@ -95,6 +95,21 @@ def _name_match_candidate(model: str) -> str:
     not resolve to the ``qwen3_tts`` pipeline.
     """
     return model.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _is_removed_chatterbox_turbo_name(model: str) -> bool:
+    """True when the basename contains ``chatterbox-turbo`` or ``chatterbox_turbo`` as a token."""
+    name = _name_match_candidate(model).lower()
+    for marker in ("chatterbox-turbo", "chatterbox_turbo"):
+        start = 0
+        while (index := name.find(marker, start)) != -1:
+            before = index == 0 or not name[index - 1].isalnum()
+            end = index + len(marker)
+            after = end == len(name) or not name[end].isalnum()
+            if before and after:
+                return True
+            start = index + 1
+    return False
 
 
 def _match_pipeline_key(model: str, keys: Iterable[str]) -> str | None:
@@ -364,7 +379,10 @@ class StageConfigFactory:
         # so "cosyvoice3" (length 10) beats "cosyvoice" (length 9). Only
         # the basename is scanned so URI segments such as the bucket name
         # cannot select an unrelated pipeline.
-        return _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        matched = _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        if matched == "chatterbox" and _is_removed_chatterbox_turbo_name(model):
+            return None
+        return matched
 
     @classmethod
     def get_pipeline_config(
@@ -455,7 +473,8 @@ class StageConfigFactory:
         if deploy_config is None or deploy_config.pipeline is None:
             return None
 
-        pipeline_cfg = resolve_pipeline_config(deploy_config.pipeline, hf_config)
+        key = DEPLOY_PIPELINE_ALIASES.get(deploy_config.pipeline, deploy_config.pipeline)
+        pipeline_cfg = resolve_pipeline_config(key, hf_config)
         if pipeline_cfg is None:
             raise KeyError(
                 f"Pipeline {deploy_config.pipeline!r} from deploy config is not registered "

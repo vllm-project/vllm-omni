@@ -20,6 +20,7 @@ import yaml
 from prometheus_client.parser import text_string_to_metric_families
 
 from tests.helpers.mark import hardware_test
+from tests.helpers.media import _merge_base64_audio_to_segment
 from tests.helpers.runtime import OmniServer
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.benchmarks.data_modules.daily_omni_dataset import ensure_daily_omni_hub_videos_dir
@@ -133,18 +134,16 @@ def _stream(client: httpx.Client, content: list[dict], output: Path) -> tuple[st
                 if not value:
                     continue
                 if event.get("modality") == "audio":
-                    data, rate = sf.read(io.BytesIO(base64.b64decode(value)), dtype="float32")
-                    if data.size:
-                        chunks.append(data)
+                    chunks.append(value)
                 else:
                     overlap |= bool(chunks)
                     text.append(value)
         else:
             pytest.fail(f"{output.stem}: missing stream terminator")
     assert text and len(chunks) > 1, (output.stem, len(text), len(chunks))
-    pcm = np.concatenate(chunks)
-    assert np.isfinite(pcm).all() and np.any(pcm), output.stem
-    sf.write(output, pcm, rate)
+    audio = _merge_base64_audio_to_segment(chunks)
+    assert np.isfinite(audio.data).all() and np.any(audio.data), output.stem
+    sf.write(output, audio.data, audio.sample_rate)
     return "".join(text), overlap
 
 
