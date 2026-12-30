@@ -641,12 +641,33 @@ class MyModel(nn.Module):
 
 ---
 
+### MAGI-2 ownership
+
+The model pads the token axis once and uses the same contiguous slices
+for all 40 layers. For uneven Ulysses layouts, pad complete groups of
+queries and their one KV head. Expert heads have a separate padding
+boundary. A rank without real heads must still join both exchanges.
+The reverse exchange drops virtual heads. Ring forwards the KV partition
+even on ranks without any real query rows. It merges normalization
+statistics before applying the sink once.
+
+For unchunked strict Ulysses with TP1 and four or eight CUDA ranks,
+`BaseParallel.resolve` uses the shared transport probe. Automatic selection
+requires one host, full NVLink connectivity, peer access and symmetric memory
+for copy-engine transfers. Other automatic layouts use NCCL. Explicit
+copy-engine selection and overlap require a compatible strict, pure Ulysses
+group. QKV and MoE exchange equal splits with the same contiguous rank
+ownership. Each expert head travels as an integral number of narrower lanes.
+The zero-copy workspace belongs to this group and stream. Chunked overlap
+compares against plain exchange across all ranks before reusing a decision.
+
 ## Reference Implementations
 
 Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
 | ------- | ------ | --------- | ------- |
+| **MAGI-2** | `vllm_omni/diffusion/models/magi2/attention_parallel.py` | GQA and head-sharded MoE | Compose Ulysses with either Ring or AllGather-KV. Exclude padding and apply the attention sink once across all KV partitions. Expert exchange uses the full SP group. |
 | **LongCat** | `vllm_omni/diffusion/models/longcat_image/longcat_image_transformer.py` | Dual-stream | Text components replicated, image components sharded |
 | **Qwen-Image** | `vllm_omni/diffusion/models/qwen_image/qwen_image_transformer.py` | Dual-stream + preprocessing | auto_pad, separate RoPE |
 | **Wan2.2** | `vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py` | Dual-Transformer + RoPE | Video transformer |

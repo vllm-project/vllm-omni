@@ -51,6 +51,12 @@ The CPU fallback `UnspecifiedOmniPlatform` provides a no-op `empty_cache()`:
 CPU execution has no accelerator allocator cache, so shared cleanup paths can
 release resources without replacing the original failure with a platform error.
 
+For explicit host-CPU stages (`devices: "cpu"`), `CPUOmniPlatform` subclasses
+`UnspecifiedOmniPlatform` with `dist_backend = "gloo"`, `current_device() -> 0`,
+and no-op `set_device()`, `synchronize()`, and `record_device_event()`. It is
+never auto-detected; `MultiprocDiffusionExecutor` selects it for spawned CPU
+stage workers by setting `VLLM_OMNI_PLATFORM=cpu` around `process.start()`.
+
 External platforms use `Operator.register_oot(Implementation)` before model
 construction and implement `forward_oot`. Overrides preserve the operator's
 constructor, parameters, and outputs; `forward_native` is the default fallback.

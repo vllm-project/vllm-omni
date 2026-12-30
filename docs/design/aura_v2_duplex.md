@@ -152,6 +152,12 @@ A call with spoken prose before it keeps its TTS and ends on the normal path.
 call is the whole turn, so the follow-up `response.create` is not rejected as
 `response_already_active`.
 
+For a batch of calls, AURA waits for a result or a fixed status notice for
+each call. A timeout or a client `function_call.cancel` with reason `failed`
+or `cancelled` supplies that notice. When the client sends `response.create`
+after the batch settles, AURA appends the results and notices to history
+in the original call order.
+
 ## Session history
 
 `duplex/history.py` keeps one ChatML history per session in the Stage1

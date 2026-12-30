@@ -79,6 +79,8 @@ HSDP_DATA_PARALLEL_CACHE_BACKENDS: frozenset[str] = frozenset({"sea_cache"})
 # next wave.
 HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
 
+MH_MOE_PREFETCH_OVERLAP_LAYERS: tuple[int, ...] = (0, 1)
+
 
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
@@ -260,7 +262,11 @@ def validate_host_weight_runtime_options(*, mode: object, root: object) -> None:
         raise ValueError("enabled Host Weight Runtime requires host_weight_runtime_root")
 
 
-def validate_diffusion_sleep(model_class_name: str | None, additional_config: Mapping[str, Any]) -> None:
+def validate_diffusion_sleep(
+    model_class_name: str | None,
+    additional_config: Mapping[str, Any],
+    custom_pipeline_args: Mapping[str, Any] | None = None,
+) -> None:
     """Reject sleep when retained DiT weights live outside the sleep allocator."""
     # Some stage configs leave pipeline selection to the worker at load time.
     if (
@@ -268,6 +274,12 @@ def validate_diffusion_sleep(model_class_name: str | None, additional_config: Ma
         and additional_config.get("minimax_h3_retain_resident_cores") is True
     ):
         raise ValueError("minimax_h3_retain_resident_cores is incompatible with sleep mode")
+    key = "magi2_dlo_retain_resident"
+    if (
+        model_class_name in (None, "Magi2VideoPipeline")
+        and (custom_pipeline_args or {}).get(key, additional_config.get(key)) is True
+    ):
+        raise ValueError("magi2_dlo_retain_resident is incompatible with sleep mode")
 
 
 def validate_dlo_host_registration_options(
@@ -1047,6 +1059,8 @@ class OmniDiffusionConfig:
     # Model and path configuration (for convenience)
     stage_id: int = 0
 
+    execution_device: str | None = field(default=None, init=False, repr=False)
+
     model: str | None = None
 
     model_class_name: str | None = None
@@ -1201,6 +1215,8 @@ class OmniDiffusionConfig:
     dlo_chunk_size_mb: int = 64
     # Leading main-DiT blocks kept resident by distributed layerwise offload.
     dlo_resident_layers: int = 0
+    mh_moe_num_head_groups: int = 0
+    mh_moe_prefetch_overlap_layers: int = 0
     # Final-layout Host Weight Runtime policy. The loader only activates this
     # for eligible no-AllGather DLO; all other configurations preserve their
     # existing loader/storage path.
@@ -1527,6 +1543,18 @@ class OmniDiffusionConfig:
 
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
             raise ValueError(f"dlo_chunk_size_mb must be a positive integer, got {self.dlo_chunk_size_mb!r}")
+        if type(self.mh_moe_num_head_groups) is not int or self.mh_moe_num_head_groups < 0:
+            raise ValueError(
+                f"mh_moe_num_head_groups must be a non-negative integer, got {self.mh_moe_num_head_groups!r}"
+            )
+        if (
+            type(self.mh_moe_prefetch_overlap_layers) is not int
+            or self.mh_moe_prefetch_overlap_layers not in MH_MOE_PREFETCH_OVERLAP_LAYERS
+        ):
+            raise ValueError(
+                f"mh_moe_prefetch_overlap_layers must be one of {MH_MOE_PREFETCH_OVERLAP_LAYERS}, "
+                f"got {self.mh_moe_prefetch_overlap_layers!r}"
+            )
 
         validate_kv_isolate(self.kv_isolate)
         if not self.kv_isolate:
@@ -2725,7 +2753,7 @@ class SpargeAttnSpec:
 # Backends that select key blocks instead of attending densely, and so accept
 # a ``block_sparse`` spec. Each maps the same knobs onto its own kernel.
 _BLOCK_SPARSE_TYPES = {
-    "RAINFUSION_ATTN": ("rf_v2", "rf_v3"),
+    "RAINFUSION_ATTN": (None, "rf_v2", "rf_v3"),
     "FASTVIDEO_VSA": ("vsa",),
 }
 BLOCK_SPARSE_BACKENDS = frozenset(_BLOCK_SPARSE_TYPES)
@@ -2785,6 +2813,9 @@ class BlockSparseSpec:
     to 0.8 and ``bf16`` and treats an explicit ``sparsity=None`` as zero.
     ``start_step`` and ``end_step`` keep the first and last N denoise steps dense.
     ``skip_layers`` exempts individual DiT blocks by index (for example, "0-3,38").
+    ``precision`` selects the kernel precision mode (see ``RainFusionPrecision``).
+    Leave ``sparse_type`` unset for the consuming backend's default (rf_v2 for
+    BF16 RainFusion and rf_v3 for MAGI-2 mixed precision).
     """
 
     sparsity: float | None = _BLOCK_SPARSE_UNSET
@@ -2793,7 +2824,7 @@ class BlockSparseSpec:
     precision: str = _BLOCK_SPARSE_UNSET
     skip_layers: str | list[int] | None = None
     skip_layer_indices: set[int] | None = field(default=None, repr=False)
-    sparse_type: str = "rf_v2"
+    sparse_type: str | None = None
     bsa_backend: str | None = None
     parallel: dict | None = None
     image_sparsity: float = 0.0
@@ -2804,10 +2835,10 @@ class BlockSparseSpec:
             self.sparsity = None if is_vsa else 0.8
         if self.precision is _BLOCK_SPARSE_UNSET:
             self.precision = "mix" if is_vsa else RainFusionPrecision.BF16.value
+        for name, value in (("sparsity", self.sparsity), ("image_sparsity", self.image_sparsity)):
+            if isinstance(value, bool):
+                raise ValueError(f"block_sparse.{name} cannot be a boolean")
         if is_vsa:
-            for name, value in (("sparsity", self.sparsity), ("image_sparsity", self.image_sparsity)):
-                if isinstance(value, bool):
-                    raise ValueError(f"block_sparse.{name} cannot be a boolean")
             # Check before set conversion merges True with 1 and False with 0.
             if isinstance(self.skip_layers, (list, tuple, set)) and any(isinstance(i, bool) for i in self.skip_layers):
                 raise ValueError("block_sparse.skip_layers cannot contain booleans")
@@ -2838,7 +2869,7 @@ class BlockSparseSpec:
         if self.bsa_backend not in (None, "cann", "eagle"):
             raise ValueError("block_sparse.bsa_backend must be cann or eagle")
         if self.parallel is not None:
-            self.bsa_backend = resolve_mindie_sparse_backend(self.sparse_type, precision, self.bsa_backend)
+            self.bsa_backend = resolve_mindie_sparse_backend(self.sparse_type or "rf_v2", precision, self.bsa_backend)
         self.skip_layer_indices = parse_kv_cache_skip_selector(self.skip_layers)
 
 
@@ -2932,7 +2963,8 @@ class AttentionSpec:
                 f"backend={self.backend!r}. Remove block_sparse or set a supported backend."
             )
         if self.block_sparse.sparse_type not in _BLOCK_SPARSE_TYPES[backend]:
-            raise ValueError(f"Unsupported block_sparse.sparse_type={self.block_sparse.sparse_type!r} for {backend}")
+            sparse_type = self.block_sparse.sparse_type or "rf_v2"
+            raise ValueError(f"Unsupported block_sparse.sparse_type={sparse_type!r} for {backend}")
         if backend == "FASTVIDEO_VSA" and (
             self.fastvideo_vsa_topk is not None
             or self.fastvideo_vsa_provider != "auto"
@@ -3001,7 +3033,7 @@ class AttentionSpec:
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
-            if bs.sparse_type == "rf_v3":
+            if bs.sparse_type in ("rf_v2", "rf_v3"):
                 kw["sparse_type"] = bs.sparse_type
             if bs.bsa_backend is not None:
                 kw["bsa_backend"] = bs.bsa_backend

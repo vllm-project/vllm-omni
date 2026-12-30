@@ -182,7 +182,9 @@ def test_first_prefill_through_runner_preserves_parent_eager_contract(monkeypatc
         compute_prompt_token_id_logprobs=mocker.Mock(return_value={}),
     )
     runner.postprocess_sampled = mocker.Mock()
-    runner.kv_connector = SimpleNamespace(post_forward=mocker.Mock(return_value=None))
+    runner.kv_connector = SimpleNamespace(
+        post_forward=mocker.Mock(return_value=None), add_kv_checksums=lambda output: output
+    )
     mock_out = SimpleNamespace(copy_event=None)
     monkeypatch.setattr(runner_module, "OmniAsyncOutput", mocker.Mock(return_value=mock_out))
 

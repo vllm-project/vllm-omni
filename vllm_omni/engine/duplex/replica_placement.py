@@ -160,6 +160,12 @@ class DuplexReplicaPlacement:
         live_per_stage = Counter(stage for stage, _ in self._reserved.keys() - self._unavailable)
         return prod(live_per_stage[stage] for stage in range(len(self._stage_replica_counts)))
 
+    @property
+    def has_free_group(self) -> bool:
+        if self._groups is None:
+            return self._choose_implicit_group() is not None
+        return self._choose_explicit_group() is not None
+
     def frontend_session_limit(self, global_max_sessions: int) -> int:
         """Bound this frontend by its equal share and its owned replica capacity.
 
