@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import FinishReason
 from vllm.v1.request import RequestStatus
 
@@ -27,7 +28,7 @@ AUDIO = torch.arange(6, dtype=torch.float32)
 def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNamespace]:
     requests = [_Request(f"r{i}") for i in range(4)]
     for request in requests:
-        request.sampling_params = SimpleNamespace(num_logprobs=None)
+        request.sampling_params = SamplingParams()
         request.num_computed_tokens = 10
         request.num_in_flight_tokens = 1
     # r3 is still being decoded but its output belongs to a later segment.
@@ -109,6 +110,41 @@ def test_fast_decode_matches_the_general_path():
     assert by_id["r1"].finish_reason is FinishReason.STOP
     assert by_id["r0"].multimodal_output["model_outputs"] is AUDIO
     assert "r3" not in by_id
+
+
+def test_fast_decode_prepends_imported_pd_output():
+    request = _Request("pd")
+    request.sampling_params = SimpleNamespace(num_logprobs=None)
+    request.num_computed_tokens = 10
+    request.num_in_flight_tokens = 1
+    request.pd_continuation = SimpleNamespace(token_ids=[791])
+    request.pd_output_prefix_pending = True
+    scheduler = _make_scheduler_stub([request])
+    _bind_request_lifecycle(scheduler, update_request=lambda _request, token_ids: (token_ids, False))
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={"pd": 1},
+        scheduled_spec_decode_tokens={},
+        num_invalid_spec_tokens=0,
+    )
+    model_runner_output = SimpleNamespace(
+        sampled_token_ids=[[5]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=None,
+        multimodal_outputs=[{}],
+        num_nans_in_logits=None,
+        kv_connector_output=None,
+        cudagraph_stats=None,
+        req_ids=["pd"],
+        routed_experts=None,
+    )
+
+    outputs = OmniARScheduler.update_from_output(scheduler, scheduler_output, model_runner_output)
+
+    emitted = list(outputs[0].outputs)
+    assert len(emitted) == 1
+    assert emitted[0].new_token_ids == [791, 5]
+    assert request.pd_output_prefix_pending is False
 
 
 def test_fast_decode_forwards_action_capture():

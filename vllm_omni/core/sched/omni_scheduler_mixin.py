@@ -922,7 +922,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         request.stop_reason = reason
         # Preserve upstream preemption's auxiliary-output lifecycle: finish_requests
         # removes the request before this step builds connector metadata.
-        if self.aux_output_connector is not None:
+        if getattr(self, "aux_output_connector", None) is not None:
             self.aux_output_connector.request_finished(request)
         # The caller already popped this request from ``running``; freeing here
         # is what upstream's requeue path would otherwise do later.
@@ -965,6 +965,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         base: SchedulerOutput,
         *,
         finished_requests_needing_kv_transfer: dict | None = None,
+        requests_needing_kv_recv: list[str] | None = None,
+        pd_kv_expected_seq_lens: dict[str, int] | None = None,
         pending_input_registrations: list[OmniChunkRecvHandle] | None = None,
         data_plane_terminal_req_ids: set[str] | None = None,
         input_terminal_req_ids: set[str] | None = None,
@@ -1017,6 +1019,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         scheduler_output = OmniSchedulerOutput(
             **base_data,
             finished_requests_needing_kv_transfer=finished_requests_needing_kv_transfer or {},
+            requests_needing_kv_recv=requests_needing_kv_recv or [],
+            pd_kv_expected_seq_lens=pd_kv_expected_seq_lens or {},
             pending_input_registrations=pending_input_registrations,
             data_plane_terminal_req_ids=data_plane_terminal_req_ids,
             input_terminal_req_ids=input_terminal_req_ids or set(),

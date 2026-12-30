@@ -16,6 +16,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
@@ -153,6 +154,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
         super().__init__(*args, **kwargs)
         self.kv_transfer_manager: OmniKVTransferManager | None = None
         self._kv_extracted_req_ids: list[str] | None = None
+        self._kv_req_block_ids: dict[str, tuple[list[int], ...]] = {}
+        self._pd_recv_started: set[str] = set()
         self._async_mm_snapshot_slots: list[dict[tuple[Any, ...], torch.Tensor]] = [{} for _ in range(4)]
         self._async_mm_snapshot_events: list[torch.cuda.Event | None] = [None] * 4
         self._async_mm_snapshot_pending = [False] * 4
@@ -299,6 +302,204 @@ class OmniARModelRunner(OmniGPUModelRunner):
         super().update_requests(scheduler_output)
         self._apply_hybrid_checkpoint_ops(scheduler_output, phase="pre_forward", truncate_block_tables=False)
 
+    @staticmethod
+    def _drop_pd_receive_rows(scheduler_output, drop_ids: set[str]):
+        """Return a step view that excludes unready PD receive rows.
+
+        The scheduler gives pending continuations a receive-only admission
+        step and then overlaps later polls with ordinary decode. This is the
+        worker-side backstop: if an unready continuation still appears in a
+        mixed step, remove it from every scheduled-request view so it cannot
+        enter the model batch. The caller reports the dropped ids through
+        ``pd_kv_pending_req_ids`` or ``pd_kv_failed_req_ids``.
+        """
+        if not drop_ids:
+            return scheduler_output
+        filtered = copy(scheduler_output)
+        new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
+        if new_reqs:
+            filtered.scheduled_new_reqs = [
+                request for request in new_reqs if getattr(request, "req_id", None) not in drop_ids
+            ]
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        cached_ids = getattr(cached, "req_ids", None) if cached is not None else None
+        if cached is not None and cached_ids is not None:
+            keep = [index for index, req_id in enumerate(cached_ids) if req_id not in drop_ids]
+            if len(keep) != len(cached_ids):
+                filtered_cached = copy(cached)
+                for attr in (
+                    "req_ids",
+                    "new_token_ids",
+                    "new_block_ids",
+                    "num_computed_tokens",
+                    "num_output_tokens",
+                ):
+                    values = getattr(filtered_cached, attr, None)
+                    # new_token_ids is empty when pipeline parallelism is
+                    # disabled; only filter list payloads that are aligned
+                    # one-to-one with req_ids.
+                    if isinstance(values, list) and len(values) == len(cached_ids):
+                        setattr(filtered_cached, attr, [values[index] for index in keep])
+                for attr in ("prompt_token_ids", "additional_information"):
+                    values = getattr(filtered_cached, attr, None)
+                    if isinstance(values, dict):
+                        setattr(
+                            filtered_cached,
+                            attr,
+                            {req_id: value for req_id, value in values.items() if req_id not in drop_ids},
+                        )
+                filtered.scheduled_cached_reqs = filtered_cached
+        num_scheduled = getattr(scheduler_output, "num_scheduled_tokens", None)
+        if isinstance(num_scheduled, dict):
+            filtered.num_scheduled_tokens = {
+                req_id: count for req_id, count in num_scheduled.items() if req_id not in drop_ids
+            }
+            filtered.total_num_scheduled_tokens = sum(filtered.num_scheduled_tokens.values())
+        for attr in (
+            "scheduled_spec_decode_tokens",
+            "scheduled_encoder_inputs",
+            "encoder_input_updates",
+            "finished_requests_needing_kv_transfer",
+            "pd_kv_expected_seq_lens",
+        ):
+            values = getattr(scheduler_output, attr, None)
+            if isinstance(values, dict):
+                setattr(filtered, attr, {req_id: value for req_id, value in values.items() if req_id not in drop_ids})
+        for attr in (
+            "requests_needing_kv_recv",
+            "pd_receive_only_req_ids",
+            "data_plane_terminal_req_ids",
+            "input_terminal_req_ids",
+            "input_segment_finished_req_ids",
+            "resume_chunk_receivers",
+            "discarded_req_ids",
+        ):
+            values = getattr(scheduler_output, attr, None)
+            if isinstance(values, (list, tuple, set)):
+                retained = [req_id for req_id in values if req_id not in drop_ids]
+                if isinstance(values, set):
+                    setattr(filtered, attr, set(retained))
+                elif isinstance(values, tuple):
+                    setattr(filtered, attr, tuple(retained))
+                else:
+                    setattr(filtered, attr, retained)
+        for attr in (
+            "pending_input_registrations",
+            "pending_request_prewarms",
+            "chunk_commits",
+            "duplex_carry_ops",
+            "omni_checkpoint_ops",
+        ):
+            values = getattr(scheduler_output, attr, None)
+            if isinstance(values, (list, tuple)):
+                retained = [item for item in values if getattr(item, "request_id", None) not in drop_ids]
+                setattr(filtered, attr, retained if isinstance(values, list) else tuple(retained))
+        return filtered
+
+    @staticmethod
+    def _merge_pd_kv_status(
+        entries: list[dict[str, Any]],
+    ) -> tuple[list[str] | None, set[str], set[str], dict[str, str]]:
+        """Merge PD KV acknowledgements reported by all TP ranks.
+
+        ``kv_extracted`` and receive readiness are rank-wide preconditions:
+        a request is only acknowledged when every rank extracted/received it.
+        A failure on any rank is terminal, so failures are unioned.  A pending
+        peer blocks readiness as well; only all-ready ranks release a request.
+        The scheduler and release paths run on rank 0 only, so returning its
+        local status would let the other ranks continue with incomplete KV.
+        """
+        extracted_values = [entry.get("kv_extracted") for entry in entries]
+        if all(value is None for value in extracted_values):
+            extracted: list[str] | None = None
+        else:
+            first = next((list(value) for value in extracted_values if value is not None), [])
+            common = set(first)
+            for value in extracted_values:
+                common.intersection_update(value or ())
+            extracted = [req_id for req_id in first if req_id in common]
+
+        ready_sets = [set(entry.get("pd_kv_ready") or ()) for entry in entries]
+        pending_sets = [set(entry.get("pd_kv_pending") or ()) for entry in entries]
+        ready = set.intersection(*ready_sets) if ready_sets else set()
+        pending = set.union(*pending_sets) if pending_sets else set()
+
+        failed: dict[str, str] = {}
+        for entry in entries:
+            for req_id, reason in (entry.get("pd_kv_failed") or {}).items():
+                failed.setdefault(req_id, reason)
+
+        # Failure is terminal and pending is stronger than ready.  A pending
+        # peer must not be hidden by another rank's ready ack.
+        failed_ids = set(failed)
+        ready.difference_update(failed_ids)
+        pending.difference_update(failed_ids)
+        ready.difference_update(pending)
+        return extracted, ready, pending, failed
+
+    def _collect_pd_kv_status(
+        self,
+        *,
+        extracted: list[str] | None,
+        receive_only: set[str],
+        ready: set[str],
+        pending: set[str],
+        failed: dict[str, str],
+    ) -> tuple[list[str] | None, set[str], set[str], dict[str, str]]:
+        """Collect PD KV acknowledgements across the TP group when needed.
+
+        PD handoff steps are the only steps that emit these fields, so the
+        collective is request-frequency rather than token-frequency. A
+        single-rank run and tests that have not initialized distributed state
+        keep the local status unchanged.
+        """
+        local = {
+            "kv_extracted": list(extracted) if extracted is not None else None,
+            "pd_kv_ready": sorted(receive_only.intersection(ready)),
+            "pd_kv_pending": sorted(receive_only.intersection(pending)),
+            "pd_kv_failed": dict(failed),
+        }
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            tp_group = get_tp_group()
+        except Exception:
+            tp_group = None
+        if tp_group is None or tp_group.world_size <= 1:
+            return (
+                extracted,
+                receive_only.intersection(ready),
+                receive_only.intersection(pending),
+                dict(failed),
+            )
+        if tp_group.cpu_group is None:
+            raise RuntimeError("PD KV status aggregation requires a TP CPU process group")
+        gathered: list[dict[str, Any] | None] = [None] * tp_group.world_size
+        torch.distributed.all_gather_object(gathered, local, group=tp_group.cpu_group)
+        return self._merge_pd_kv_status([entry for entry in gathered if entry is not None])
+
+    def _apply_pd_mixed_acks(self, output: Any) -> None:
+        """Attach delayed mixed-step PD acknowledgements before output wrapping.
+
+        Forward steps return ``None`` from execute_model() and their PD fields
+        are emitted later by sample_tokens().  They must be attached to the
+        base OmniModelRunnerOutput before OmniAsyncOutput wraps it; fields set
+        after materialization would not reach the scheduler-visible output.
+        """
+        mixed_ready = getattr(self, "_pd_mixed_ready", None)
+        mixed_pending = getattr(self, "_pd_mixed_pending", None)
+        mixed_failed = getattr(self, "_pd_mixed_failed", None)
+        if mixed_ready:
+            self._pd_mixed_ready = None
+            output.pd_kv_ready_req_ids = mixed_ready
+            output.pd_kv_forwarded_req_ids = mixed_ready
+        if mixed_pending:
+            self._pd_mixed_pending = None
+            output.pd_kv_pending_req_ids = mixed_pending
+        if mixed_failed:
+            self._pd_mixed_failed = None
+            output.pd_kv_failed_req_ids = mixed_failed
+
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -311,6 +512,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
         randomize_inputs: bool = False,
     ) -> Any:
         self._pending_duplex_draft = None
+        forward_output = scheduler_output
+        self._pd_mixed_ready = None
+        self._pd_mixed_pending = None
+        self._pd_mixed_failed = None
+        self._pd_kv_failed = {}
+        self._pd_kv_pending = set()
         flush_pending_metadata = getattr(self.model, "flush_pending_metadata", None)
         if callable(flush_pending_metadata):
             # Capture and unsuccessful forwards can leave unassigned metadata.
@@ -318,9 +525,95 @@ class OmniARModelRunner(OmniGPUModelRunner):
             flush_pending_metadata(())
         if not dummy_run:
             self._handle_kv_transfer_pre(scheduler_output)
+            _kv_ready, kv_pending, kv_failed = self._handle_kv_receive_pre(scheduler_output)
+            self._pd_kv_failed = dict(kv_failed)
+            self._pd_kv_pending = set(kv_pending)
+            receive_only = set(getattr(scheduler_output, "pd_receive_only_req_ids", ()) or ())
+            scheduled_ids = set(getattr(scheduler_output, "num_scheduled_tokens", {}) or {})
+            received: set[str] = set()
+            current_pending: set[str] = set()
+            current_failed: dict[str, str] = {}
+            if receive_only:
+                received = receive_only.intersection(getattr(self, "_kv_recv_req_ids", ()) or ())
+                current_pending = receive_only.intersection(getattr(self, "_pd_kv_pending", ()) or ())
+                current_failed = {
+                    rid: reason for rid, reason in getattr(self, "_pd_kv_failed", {}).items() if rid in receive_only
+                }
+                for rid in receive_only - received - current_pending - set(current_failed):
+                    current_failed[rid] = "receive_unavailable"
+            is_pd_stage = getattr(getattr(self, "model_config", None), "pd_role", None) is not None
+            if receive_only or (
+                is_pd_stage and getattr(scheduler_output, "finished_requests_needing_kv_transfer", None)
+            ):
+                extracted, received, current_pending, current_failed = self._collect_pd_kv_status(
+                    extracted=getattr(self, "_kv_extracted_req_ids", None),
+                    receive_only=receive_only,
+                    ready=received,
+                    pending=current_pending,
+                    failed=current_failed,
+                )
+                self._kv_extracted_req_ids = extracted
+                if receive_only:
+                    self._pd_kv_failed = current_failed
+                    self._pd_kv_pending = current_pending
+            if (
+                receive_only
+                and receive_only == scheduled_ids
+                and not getattr(self.scheduler_config, "async_scheduling", False)
+            ):
+                # A receive-only step can coincide with other requests
+                # finishing. Free those runner slots before admitting the
+                # receive-only rows, otherwise the runner's fixed-size
+                # free-index pool leaks and later high-concurrency steps hit
+                # "No free indices".
+                self.finish_requests(scheduler_output)
+                self.free_states(scheduler_output)
+                # Register the request in runner state without running a
+                # forward. The next (real decode) step arrives as a cached
+                # request and requires req_states/block tables to exist.
+                self.add_requests(scheduler_output)
+                self.update_requests(scheduler_output)
+                output = OmniModelRunnerOutput(
+                    req_ids=list(receive_only),
+                    sampled_token_ids=[[] for _ in receive_only],
+                    prompt_logprobs_dict={},
+                    kv_connector_output=None,
+                )
+                # _handle_kv_transfer_pre() above may have extracted KV for
+                # requests that finished during this receive-only admission.
+                # Forward that ack in the synthetic output and clear it here;
+                # otherwise the next sample_tokens() would delay it, or a later
+                # _handle_kv_transfer_pre() would overwrite it.
+                output.kv_extracted_req_ids = self._kv_extracted_req_ids
+                self._kv_extracted_req_ids = None
+                output.pd_kv_ready_req_ids = received
+                output.pd_kv_pending_req_ids = current_pending or None
+                output.pd_kv_failed_req_ids = current_failed or None
+                logger.debug(
+                    "PD receive-only step reqs=%s ready=%s pending=%s failed=%s",
+                    sorted(receive_only),
+                    sorted(received),
+                    sorted(current_pending),
+                    current_failed,
+                )
+                return output
+            if (
+                receive_only
+                and receive_only != scheduled_ids
+                and not getattr(self.scheduler_config, "async_scheduling", False)
+            ):
+                drop_ids = set(current_failed) | set(current_pending)
+                if drop_ids:
+                    forward_output = self._drop_pd_receive_rows(scheduler_output, drop_ids)
+                    logger.debug(
+                        "PD mixed step dropped unready receive rows reqs=%s ready=%s pending=%s",
+                        sorted(drop_ids),
+                        sorted(received),
+                        sorted(current_pending),
+                    )
         previous_state = self.execute_model_state if not dummy_run else None
         output = super().execute_model(
-            scheduler_output,
+            forward_output,
             intermediate_tensors,
             dummy_run=dummy_run,
             skip_attn_for_dummy_run=skip_attn_for_dummy_run,
@@ -330,7 +623,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             randomize_inputs=randomize_inputs,
         )
         if not dummy_run:
-            self._apply_hybrid_checkpoint_ops(scheduler_output, phase="post_forward")
+            self._apply_hybrid_checkpoint_ops(forward_output, phase="post_forward")
         state = self.execute_model_state
         if not dummy_run and state is not None and state is not previous_state:
             # Preserve model-owned RoPE metadata in the actual forward order
@@ -338,7 +631,35 @@ class OmniARModelRunner(OmniGPUModelRunner):
             if callable(flush_pending_metadata):
                 flush_pending_metadata(state.input_batch.req_ids)
         if not dummy_run and isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput)):
-            output = self._finalize_runner_output(output, idle=not scheduler_output.total_num_scheduled_tokens)
+            output = self._finalize_runner_output(
+                output, idle=not getattr(forward_output, "total_num_scheduled_tokens", 0)
+            )
+        if (
+            not dummy_run
+            and receive_only
+            and receive_only != scheduled_ids
+            and not getattr(self.scheduler_config, "async_scheduling", False)
+        ):
+            forwarded = set(received)
+            # Unready receive rows were excluded before the forward. Attach the
+            # ready rows that did forward, pending rows still waiting on their
+            # background receive, and failures the scheduler must terminate,
+            # without treating any unready row as forwarded.
+            if forwarded or current_pending or current_failed:
+                if output is None:
+                    # Sync execution returns None here and the engine follows
+                    # with sample_tokens(); attach the ack there.
+                    self._pd_mixed_ready = forwarded
+                    self._pd_mixed_pending = current_pending or None
+                    self._pd_mixed_failed = current_failed or None
+                else:
+                    if forwarded:
+                        output.pd_kv_ready_req_ids = forwarded
+                        output.pd_kv_forwarded_req_ids = forwarded
+                    if current_pending:
+                        output.pd_kv_pending_req_ids = current_pending
+                    if current_failed:
+                        output.pd_kv_failed_req_ids = current_failed
         return output
 
     @torch.inference_mode()
@@ -577,6 +898,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             kv_connector_output=None,
         )
         model_runner_output.kv_extracted_req_ids = kv_extracted
+        self._apply_pd_mixed_acks(model_runner_output)
         model_runner_output._async_chunk = bool(getattr(self.model_config, "async_chunk", False))
         if encoded_capture:
             model_runner_output.action_capture_payloads = [encoded_capture.get(rid) for rid in input_batch.req_ids]
@@ -1028,6 +1350,405 @@ class OmniARModelRunner(OmniGPUModelRunner):
     # ------------------------------------------------------------------
     # KV transfer
     # ------------------------------------------------------------------
+
+    def _cache_kv_block_ids(self, scheduler_output) -> None:
+        """Track the physical block table of requests that have a PD continuation."""
+        cache = getattr(self, "_kv_req_block_ids", None)
+        if cache is None:
+            cache = {}
+            self._kv_req_block_ids = cache
+        recv = getattr(self, "_kv_recv_req_ids", None)
+        started = getattr(self, "_pd_recv_started", None)
+        manager = getattr(self, "kv_transfer_manager", None)
+        finished_ids = set(getattr(scheduler_output, "finished_req_ids", ()) or ())
+        preempted_ids = set(getattr(scheduler_output, "preempted_req_ids", ()) or ())
+        for rid in sorted(finished_ids | preempted_ids):
+            cache.pop(rid, None)
+            if recv is not None:
+                recv.discard(rid)
+            if started is not None:
+                started.discard(rid)
+            if manager is not None and hasattr(manager, "cancel_pd_receive"):
+                if rid in finished_ids:
+                    manager.cancel_pd_receive(rid)
+                else:
+                    # A pending continuation may be re-admitted after preemption;
+                    # retain an already-started receive so it can reuse the payload.
+                    manager.cancel_pd_receive(rid, retain_if_started=True)
+        for nr in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
+            bids = getattr(nr, "block_ids", None)
+            if bids:
+                cache[nr.req_id] = tuple([int(x) for x in g] for g in bids)
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is not None:
+            rids = list(getattr(cached, "req_ids", []) or [])
+            new_bids = getattr(cached, "new_block_ids", None) or []
+            for idx, rid in enumerate(rids):
+                if idx >= len(new_bids) or not new_bids[idx]:
+                    continue
+                old = cache.get(rid)
+                if old is None:
+                    continue
+                merged = []
+                for gi, g in enumerate(old):
+                    add = new_bids[idx][gi] if gi < len(new_bids[idx]) and new_bids[idx][gi] else []
+                    merged.append(list(g) + [int(x) for x in add])
+                cache[rid] = tuple(merged)
+
+    def _write_received_kv_to_cache(
+        self,
+        rid: str,
+        data: dict,
+        prompt_block_ids=None,
+        expected_prompt_len: int | None = None,
+        strict: bool | None = None,
+    ) -> tuple[bool, str | None]:
+        """Write flat per-layer KV ([seq, H, D]) into this worker's paged cache.
+
+        The sender stores each layer's flat key/value tensors; split them by
+        ``block_size`` and write them through the same normalized K/V views that
+        extraction uses.  The cache layout is resolved by
+        :func:`resolve_layer_kv_layout`, using the same strictness and physical
+        CacheConfig layout as the transfer manager's sender side. Any layer
+        failure rejects the whole request instead of leaving a partially
+        populated cache marked ready.
+        """
+        from vllm_omni.distributed.omni_connectors.utils.kv_utils import (
+            get_kv_cache_layout_name,
+            get_local_kv_head_count,
+            resolve_layer_kv_layout,
+        )
+
+        manager = getattr(self, "kv_transfer_manager", None)
+        manager_config = getattr(manager, "config", None)
+        if strict is None:
+            if manager_config is not None and hasattr(manager_config, "strict_kv_layout"):
+                strict = bool(manager_config.strict_kv_layout)
+            else:
+                # Preserve the pre-existing strict receiver behavior when no
+                # manager is available (e.g. direct worker unit tests).
+                strict = True
+
+        try:
+            layer_blocks = data.get("layer_blocks") or {}
+            meta = data.get("metadata") or {}
+            block_size = int(meta.get("block_size") or getattr(self.cache_config, "block_size", None) or 64)
+            seq_len = int(meta.get("seq_len") or 0)
+            if seq_len <= 0:
+                return False, "invalid_seq_len"
+            if expected_prompt_len is not None and seq_len != expected_prompt_len:
+                logger.warning(
+                    "%s: received KV seq_len mismatch: metadata=%s expected_prompt_len=%s",
+                    rid,
+                    seq_len,
+                    expected_prompt_len,
+                )
+                return False, "seq_len_mismatch"
+            n_blocks = (seq_len + block_size - 1) // block_size
+            kv_caches = getattr(self, "_omni_kv_caches_for_transfer", getattr(self, "kv_caches", None))
+            if kv_caches is None:
+                logger.warning("%s: no kv_caches to write into", rid)
+                return False, "no_kv_caches"
+            key_cache = layer_blocks.get("key_cache") or []
+            value_cache = layer_blocks.get("value_cache") or []
+            if not key_cache or not value_cache:
+                logger.warning("%s: received KV has no layers", rid)
+                return False, "no_layers"
+            if len(key_cache) != len(value_cache) or len(kv_caches) != len(key_cache):
+                logger.warning(
+                    "%s: received KV layer count mismatch: target=%s key=%s value=%s",
+                    rid,
+                    len(kv_caches),
+                    len(key_cache),
+                    len(value_cache),
+                )
+                return False, "layer_count_mismatch"
+
+            kv_cache_layout = get_kv_cache_layout_name(getattr(self, "cache_config", None))
+            if kv_cache_layout is None and manager_config is not None:
+                kv_cache_layout = getattr(manager_config, "kv_cache_layout", None)
+            num_kv_heads = getattr(manager_config, "num_kv_heads", None)
+            if num_kv_heads is None:
+                num_kv_heads = get_local_kv_head_count(
+                    getattr(self, "model_config", None),
+                    getattr(self, "vllm_config", None),
+                )
+            if not strict:
+                # Preserve the pre-PR layout resolver surface for non-strict
+                # callers; the layout/head metadata is only authoritative on
+                # the Hunyuan strict path.
+                kv_cache_layout = None
+                num_kv_heads = None
+            target_block_ids = list(prompt_block_ids or [])
+            if len(target_block_ids) < n_blocks:
+                logger.warning(
+                    "prompt block table for %s is shorter than prompt blocks: ids=%s nb=%s",
+                    rid,
+                    target_block_ids,
+                    n_blocks,
+                )
+                return False, "block_table_too_short"
+            write_ids = target_block_ids[:n_blocks]
+
+            # Validate and build every layer before mutating the cache so a late
+            # layout/shape failure cannot leave an incomplete request marked ready.
+            pending_writes: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+            for layer_idx in range(len(key_cache)):
+                flat_k, flat_v = key_cache[layer_idx], value_cache[layer_idx]
+                if flat_k is None or flat_v is None:
+                    logger.warning("layer %s missing received KV for %s", layer_idx, rid)
+                    return False, "missing_layer_kv"
+                if flat_k.shape[0] < seq_len or flat_v.shape[0] < seq_len:
+                    logger.warning(
+                        "layer %s truncated received KV for %s: key=%s value=%s seq_len=%s",
+                        layer_idx,
+                        rid,
+                        tuple(flat_k.shape),
+                        tuple(flat_v.shape),
+                        seq_len,
+                    )
+                    return False, "truncated_kv"
+                if flat_k.shape[0] > seq_len or flat_v.shape[0] > seq_len:
+                    logger.warning(
+                        "layer %s received KV token count mismatch for %s: key=%s value=%s seq_len=%s",
+                        layer_idx,
+                        rid,
+                        tuple(flat_k.shape),
+                        tuple(flat_v.shape),
+                        seq_len,
+                    )
+                    return False, "token_count_mismatch"
+                layout = resolve_layer_kv_layout(
+                    kv_caches[layer_idx],
+                    req_id=rid,
+                    layer_idx=layer_idx,
+                    block_size=block_size,
+                    strict=strict,
+                    kv_cache_layout=kv_cache_layout,
+                    num_kv_heads=num_kv_heads,
+                )
+                if layout is None:
+                    layer_cache = kv_caches[layer_idx]
+                    cache_dim = layer_cache.dim() if isinstance(layer_cache, torch.Tensor) else None
+                    cache_shape = tuple(layer_cache.shape) if isinstance(layer_cache, torch.Tensor) else None
+                    logger.warning(
+                        "layer %s layout unsupported for %s: dim=%s shape=%s",
+                        layer_idx,
+                        rid,
+                        cache_dim,
+                        cache_shape,
+                    )
+                    return False, "unsupported_layout"
+                k_blocks_ref, v_blocks_ref = layout.key_blocks, layout.value_blocks
+                if k_blocks_ref.shape != v_blocks_ref.shape:
+                    logger.warning(
+                        "layer %s K/V shape mismatch for %s: key=%s value=%s",
+                        layer_idx,
+                        rid,
+                        tuple(k_blocks_ref.shape),
+                        tuple(v_blocks_ref.shape),
+                    )
+                    return False, "shape_mismatch"
+                if layout.block_axis == 1:
+                    bs_ref, h_ref = k_blocks_ref.shape[1], k_blocks_ref.shape[2]
+                elif layout.block_axis == 2:
+                    bs_ref, h_ref = k_blocks_ref.shape[2], k_blocks_ref.shape[1]
+                else:
+                    return False, "unsupported_layout"
+                if bs_ref != block_size:
+                    logger.warning(
+                        "layer %s block-size mismatch for %s: cache=%s metadata=%s ref=%s",
+                        layer_idx,
+                        rid,
+                        bs_ref,
+                        block_size,
+                        tuple(k_blocks_ref.shape),
+                    )
+                    return False, "shape_mismatch"
+                depth = k_blocks_ref.shape[3]
+                if (
+                    flat_k.ndim != 3
+                    or flat_v.ndim != 3
+                    or flat_k.shape[1] != h_ref
+                    or flat_v.shape[1] != h_ref
+                    or flat_k.shape[2] != depth
+                    or flat_v.shape[2] != depth
+                ):
+                    logger.warning(
+                        "layer %s geom mismatch for %s: flat_k=%s flat_v=%s ref_k=%s ref_v=%s",
+                        layer_idx,
+                        rid,
+                        tuple(flat_k.shape),
+                        tuple(flat_v.shape),
+                        tuple(k_blocks_ref.shape),
+                        tuple(v_blocks_ref.shape),
+                    )
+                    return False, "shape_mismatch"
+                expected_numel = n_blocks * bs_ref * h_ref * depth
+                if flat_k.numel() > expected_numel or flat_v.numel() > expected_numel:
+                    logger.warning(
+                        "layer %s has more received tokens than prompt blocks for %s: flat_k=%s flat_v=%s expected=%s",
+                        layer_idx,
+                        rid,
+                        tuple(flat_k.shape),
+                        tuple(flat_v.shape),
+                        expected_numel,
+                    )
+                    return False, "shape_mismatch"
+
+                def _to_blocks(flat: torch.Tensor) -> torch.Tensor:
+                    pad = expected_numel - flat.numel()
+                    if pad > 0:
+                        flat = torch.nn.functional.pad(flat.reshape(-1), (0, pad))
+                    blocks = flat.reshape(n_blocks, bs_ref, h_ref, depth)
+                    if layout.block_axis == 2:
+                        blocks = blocks.permute(0, 2, 1, 3).contiguous()
+                    return blocks
+
+                pending_writes.append((k_blocks_ref, v_blocks_ref, _to_blocks(flat_k), _to_blocks(flat_v)))
+
+            for _k_ref, _v_ref, kb, vb in pending_writes:
+                for _i, _bid in enumerate(write_ids):
+                    _k_ref[_bid] = kb[_i]
+                    _v_ref[_bid] = vb[_i]
+
+            logger.debug(
+                "wrote %s/%s received KV layers for %s (seq=%s blocks=%s target_blocks=%s)",
+                len(pending_writes),
+                len(key_cache),
+                rid,
+                seq_len,
+                n_blocks,
+                (write_ids[:3], write_ids[-3:]) if write_ids else [],
+            )
+            return True, None
+        except Exception:
+            logger.exception("write received KV pool failed for %s", rid)
+            return False, "write_failed"
+
+    def _handle_kv_receive_pre(self, scheduler_output) -> tuple[set[str], set[str], dict[str, str]]:
+        """Start/poll prompt KV receipt for scheduled PD continuations.
+
+        The first sight of a continuation submits a background receive and
+        returns it as pending.  Later steps only poll the future; a completed
+        payload is written to this worker's cache on the model execution
+        thread.  Only continuations scheduled this step are advanced.  A
+        request already in ``_kv_recv_req_ids`` is ready.  Newly attempted
+        requests become ready, pending, or failed; failures are not retried
+        silently, so the scheduler can fail the request instead of wedging it
+        at the receive-only admission gate.
+        """
+        self._cache_kv_block_ids(scheduler_output)
+        recv = set(getattr(self, "_kv_recv_req_ids", set()))
+        scheduled = set(getattr(scheduler_output, "num_scheduled_tokens", {}) or {})
+        needed: list[str] = []
+        seen: set[str] = set()
+        for source in (
+            getattr(scheduler_output, "requests_needing_kv_recv", None) or (),
+            getattr(scheduler_output, "pd_receive_only_req_ids", None) or (),
+        ):
+            for rid in source:
+                if rid not in seen:
+                    seen.add(rid)
+                    needed.append(rid)
+        targets = [rid for rid in needed if rid in scheduled]
+        pending = [rid for rid in targets if rid not in recv]
+        if not pending:
+            return recv.intersection(targets), set(), {}
+
+        try:
+            mgr = self._ensure_kv_transfer_manager()
+        except Exception:
+            logger.exception("failed to initialize KV transfer manager for PD receive")
+            return recv.intersection(targets), set(), {rid: "receive_failed" for rid in pending}
+        if mgr is None or not getattr(getattr(mgr, "config", None), "need_recv_cache", False):
+            return recv.intersection(targets), set(), {rid: "receive_unavailable" for rid in pending}
+
+        failed: dict[str, str] = {}
+        pending_set: set[str] = set()
+        started = getattr(self, "_pd_recv_started", set())
+        expected_seq_lens = getattr(scheduler_output, "pd_kv_expected_seq_lens", None) or {}
+        for rid in pending:
+            if rid not in started:
+                try:
+                    mgr.start_pd_receive(rid)
+                except Exception:
+                    logger.exception("failed to start PD KV receive for %s", rid)
+                    failed[rid] = "receive_failed"
+                    continue
+                started.add(rid)
+
+            try:
+                state, data, size = mgr.poll_pd_receive(rid)
+            except Exception:
+                logger.exception("failed to poll PD KV receive for %s", rid)
+                failed[rid] = "receive_failed"
+                started.discard(rid)
+                mgr.cancel_pd_receive(rid)
+                continue
+
+            if state == "pending":
+                pending_set.add(rid)
+                continue
+            if state == "missing":
+                failed[rid] = "receive_unavailable"
+                started.discard(rid)
+                continue
+            if state == "failed":
+                failed[rid] = "receive_failed"
+                started.discard(rid)
+                continue
+            if state != "done":
+                failed[rid] = "receive_failed"
+                started.discard(rid)
+                mgr.cancel_pd_receive(rid)
+                continue
+
+            logger.debug(
+                "received KV cache rid=%s size=%s has_blocks=%s", rid, size, bool(data and "layer_blocks" in data)
+            )
+            if not data or "layer_blocks" not in data:
+                logger.warning("received no KV blocks for %s", rid)
+                failed[rid] = "receive_empty"
+                started.discard(rid)
+                continue
+            bids = (getattr(self, "_kv_req_block_ids", {}) or {}).get(rid)
+            if not bids or not bids[0]:
+                logger.warning("no block table cached for KV receive rid=%s", rid)
+                failed[rid] = "missing_block_table"
+                started.discard(rid)
+                continue
+            logger.debug(
+                "KV receive block table rid=%s groups=%s lens=%s prompt_ids=%s",
+                rid,
+                len(bids),
+                [len(g) for g in bids],
+                (bids[0][:3], bids[0][-3:]),
+            )
+            ok, reason = self._write_received_kv_to_cache(
+                rid,
+                data,
+                list(bids[0]),
+                expected_prompt_len=expected_seq_lens.get(rid),
+                strict=bool(getattr(getattr(mgr, "config", None), "strict_kv_layout", True)),
+            )
+            started.discard(rid)
+            if ok:
+                recv.add(rid)
+            else:
+                failed[rid] = reason or "write_failed"
+
+        self._pd_recv_started = started
+        self._kv_recv_req_ids = recv
+        block_cache = getattr(self, "_kv_req_block_ids", None)
+        for rid in failed:
+            recv.discard(rid)
+            if block_cache is not None:
+                block_cache.pop(rid, None)
+        for rid in pending:
+            if rid not in recv and rid not in failed and rid not in pending_set:
+                failed[rid] = "receive_unavailable"
+        return recv.intersection(targets), pending_set, failed
 
     def _handle_kv_transfer_pre(self, scheduler_output: SchedulerOutput) -> None:
         finished: dict = getattr(scheduler_output, "finished_requests_needing_kv_transfer", {})
@@ -1797,6 +2518,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         if self._need_pooler and (
             self._async_chunk or self._finalize_multimodal is not None or self._streaming_audio is not None
         ):
+            if self._query_start_loc_np is None or self._num_scheduled_tokens is None or num_output_rows is None:
+                raise RuntimeError("Pooler output requires query-start locations and scheduled tokens")
             if self._finalize_multimodal is not None:
                 self._mm_snapshot = self._finalize_multimodal(self._mm_snapshot, num_sampled_tokens)
             pooler_inter: list[dict[str, Any] | None] | None
@@ -1830,7 +2553,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 copy_payload = _ensure_tensor_values
             else:
 
-                def copy_payload(payload: dict[str, Any]) -> dict[str, torch.Tensor]:
+                def copy_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     return _ensure_tensor_values(_async_copy_mm_value(payload))
 
             # Connector senders publish through inter_stage_outputs only.
@@ -1839,10 +2562,13 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             # output processor accumulate every latent row twice.
             self.model_runner_output.pooler_output = None if self._partition_async_payload else pooler_inter
             self.model_runner_output.inter_stage_outputs = pooler_inter
-            self.model_runner_output.multimodal_outputs = (
-                [copy_payload(p) if p else {} for p in pooler_client] if pooler_client else None
+            self.model_runner_output.multimodal_outputs = cast(
+                Any,
+                [copy_payload(p) if p else {} for p in pooler_client] if pooler_client else None,
             )
         elif self._need_pooler:
+            if self._query_start_loc_np is None or self._num_scheduled_tokens is None or num_output_rows is None:
+                raise RuntimeError("Pooler output requires query-start locations and scheduled tokens")
             pooler_output = OmniARModelRunner._build_pooler_output_from_cpu(
                 self._hidden_cpu,
                 self._mm_cpu,
@@ -1861,7 +2587,11 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.multimodal_outputs = (
                 None
                 if self._defer_full_payload_d2h
-                else ([_ensure_tensor_values(p) if p else {} for p in pooler_payload] if pooler_payload else None)
+                else (
+                    cast(Any, [_ensure_tensor_values(p) if p else {} for p in pooler_payload])
+                    if pooler_payload
+                    else None
+                )
             )
             token_ranges = self._full_payload_token_ranges(num_output_rows)
             if token_ranges is not None:
