@@ -19,6 +19,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import ClassVar, cast
 
+from PIL import Image
+
 from vllm_omni.inputs.data import OmniInteractionEvent, OmniInteractionPrompt
 
 # One unit renders while the next one waits at the engine, so chunks follow without a gap.
@@ -81,8 +83,6 @@ class LiveInput(ABC):
         self._coalesced_event_ids: list[str] = []
         self._rollout: LiveRollout | None = None
         self._changed = asyncio.Event()
-        # session.start and session.input.reference can prepare images at the same time.
-        self._references_lock = asyncio.Lock()
         self._units_submitted = 0
         self._units_rendered = 0
         self._finishing = False
@@ -120,10 +120,6 @@ class LiveInput(ABC):
     def _submit_update(self, revision: int, update: PendingUpdate) -> None: ...
 
     @abstractmethod
-    async def _prepare_references(self, images: list[bytes]) -> tuple[bytes, ...]:
-        """Validate reference images, or raise ``ValueError``."""
-
-    @abstractmethod
     def on_control_output(self, custom_output: Mapping[str, object]) -> bool:
         """Handle an engine output that carries no media; return whether it was one."""
 
@@ -131,15 +127,16 @@ class LiveInput(ABC):
     def _on_updates(self, metadata: Mapping[str, object]) -> None:
         """Handle the update outcomes that come with a rendered chunk."""
 
+    def fit_references(self, images: list[Image.Image]) -> list[Image.Image]:
+        """Fit decoded reference images to the output. Slow, so the endpoint runs it off the event loop."""
+        return images
+
     # ---- client messages ----
 
-    async def open_with(self, images: list[bytes]) -> None:
-        """Use the images of ``session.start``, unless the client already sent others."""
-        async with self._references_lock:
-            references = await self._prepare_references(images)
-        if not self._wanted.references:
-            self._wanted = replace(self._wanted, references=references)
-            self._advance()
+    def open_with(self, references: tuple[bytes, ...]) -> None:
+        """Use the images of ``session.start``."""
+        self._wanted = replace(self._wanted, references=references)
+        self._advance()
 
     async def append(self, data: bytes) -> dict[str, object]:
         self._require_open_input()
@@ -186,19 +183,14 @@ class LiveInput(ABC):
 
     def reset(self, event_id: str) -> dict[str, object]:
         """Restart the model history before the next unit submitted. Buffered media is kept."""
-        self._require_open_input()
         self._update(RESET, event_id, self._wanted)
         return {"type": "session.input.reset.queued", "next_chunk_index": self._units_submitted}
 
-    async def set_references(self, event_id: str, images: list[bytes]) -> dict[str, object]:
-        self._require_open_input()
-        async with self._references_lock:
-            references = await self._prepare_references(images)
+    def set_references(self, event_id: str, references: tuple[bytes, ...]) -> dict[str, object]:
         self._update(REFERENCE, event_id, replace(self._wanted, references=references))
         return {"type": "session.input.reference.queued"}
 
     def set_prompt(self, event_id: str, prompt: str) -> None:
-        self._require_open_input()
         self._update(PROMPT, event_id, replace(self._wanted, prompt=prompt))
 
     def finish(self) -> dict[str, object]:
@@ -255,6 +247,12 @@ class LiveInput(ABC):
         if self._finishing:
             raise ValueError("the session input is finished")
 
+    def require_room_for_update(self) -> None:
+        """Raise ``ValueError`` when an update would be refused now."""
+        self._require_open_input()
+        if len(self._pending) >= MAX_PENDING_UPDATES:
+            raise ValueError("too many pending updates; wait for the next chunk")
+
     def _buffered_metadata(self, prefix: str) -> dict[str, object]:
         return {f"{prefix}_{self.media_unit}": self._buffered()}
 
@@ -284,8 +282,7 @@ class LiveInput(ABC):
         self._settled.append((kind, event_id))
 
     def _update(self, kind: str, event_id: str, conditions: Conditions) -> None:
-        if len(self._pending) >= MAX_PENDING_UPDATES:
-            raise ValueError("too many pending updates; wait for the next chunk")
+        self.require_room_for_update()
         self._wanted = conditions
         if self._rollout is None:
             # Nothing runs yet: the rollout opens with the update.

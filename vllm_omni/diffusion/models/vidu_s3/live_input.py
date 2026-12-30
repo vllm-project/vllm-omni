@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import math
 from abc import abstractmethod
 from collections import deque
@@ -142,10 +141,11 @@ class ViduS3AvatarInput(ViduS3LiveInput):
             unit[UNIT_REFERENCES_KEY] = list(update.conditions.references)
         self._submit(unit)
 
-    async def _prepare_references(self, images: list[bytes]) -> tuple[bytes, ...]:
-        portrait, size = await asyncio.to_thread(_fit_portrait, images[-1], self._portrait_size)
-        self._portrait_size = self._portrait_size or size
-        return (portrait,)
+    def fit_references(self, images: list[Image.Image]) -> list[Image.Image]:
+        portrait = images[-1]
+        if self._portrait_size is None:
+            self._portrait_size = portrait.size
+        return [_fit_portrait(portrait, self._portrait_size)]
 
     def _on_condition(self, revision: int, condition: Mapping[str, object]) -> None:
         if condition["ready"]:
@@ -255,11 +255,6 @@ class ViduS3EditingInput(ViduS3LiveInput):
             unit[UNIT_REFERENCES_KEY] = list(self._prepared_references)
         self._submit(unit)
 
-    async def _prepare_references(self, images: list[bytes]) -> tuple[bytes, ...]:
-        for image in images:
-            await asyncio.to_thread(decode_image, image)
-        return tuple(images)
-
     def _on_condition(self, revision: int, condition: Mapping[str, object]) -> None:
         if revision != self._preparing:
             return
@@ -271,21 +266,15 @@ class ViduS3EditingInput(ViduS3LiveInput):
             self._fail({PROMPT, REFERENCE}, revision, str(condition["reason"]))
 
 
-def _fit_portrait(data: bytes, size: tuple[int, int] | None) -> tuple[bytes, tuple[int, int]]:
+def _fit_portrait(portrait: Image.Image, size: tuple[int, int]) -> Image.Image:
     """Crop a portrait to the aspect ratio of the opening one, which fixed the size of the output video."""
-    portrait = decode_image(data)
-    if size is None:
-        return data, portrait.size
     width, height = size
     if portrait.width * height == portrait.height * width:
-        return data, portrait.size
+        return portrait
     gcd = math.gcd(width, height)
     aspect_w, aspect_h = width // gcd, height // gcd
     scale = max(1, min(portrait.width // aspect_w, portrait.height // aspect_h))
-    fitted = ImageOps.fit(portrait, (aspect_w * scale, aspect_h * scale), method=Image.Resampling.BICUBIC)
-    encoded = io.BytesIO()
-    fitted.save(encoded, format="PNG")
-    return encoded.getvalue(), fitted.size
+    return ImageOps.fit(portrait, (aspect_w * scale, aspect_h * scale), method=Image.Resampling.BICUBIC)
 
 
 def vidu_s3_live_input(model_config: Mapping[str, object]) -> type[ViduS3LiveInput]:

@@ -68,8 +68,8 @@ from vllm_omni.entrypoints.openai.video.live_input import (
     INPUT_MESSAGE_PREFIX,
     LIVE_INPUT_PARAM,
     apply_live_interaction,
-    encode_png,
     handle_input_message,
+    prepare_references,
     validate_live_start,
 )
 from vllm_omni.entrypoints.openai.video.proxy_ingress import ProxyIngress, live_diffusion_stage
@@ -315,8 +315,7 @@ class OmniStreamingVideoOutputHandler:
                 if start_images is not None:
                     images_list = start_images if isinstance(start_images, list) else [start_images]
                     try:
-                        encoded_refs = [await asyncio.to_thread(encode_png, img) for img in images_list]
-                        await live.open_with(encoded_refs)
+                        live.open_with(await asyncio.to_thread(prepare_references, live, images_list))
                     except ValueError as exc:
                         await self._send_error(transport, str(exc))
                         return

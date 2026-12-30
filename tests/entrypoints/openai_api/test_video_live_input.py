@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import ExifTags, Image, ImageChops, ImageOps
 
 from vllm_omni.diffusion.data import (
     DIFFUSION_REQUEST_LIFECYCLE_KEY,
@@ -23,6 +23,7 @@ from vllm_omni.diffusion.data import (
     STREAM_UNIT_CONDITION_KEY,
     STREAM_UNIT_PREPARED_KEY,
 )
+from vllm_omni.diffusion.interaction.live_input import MAX_PENDING_UPDATES
 from vllm_omni.diffusion.models.vidu_s3.live_input import (
     MAX_BUFFERED_FRAMES,
     MAX_BUFFERED_SPEECH_SECONDS,
@@ -33,6 +34,7 @@ from vllm_omni.entrypoints.openai.serving_video_output_stream import (
     _MAX_CONTROL_RESPONSE_QUEUE_SIZE,
     OmniStreamingVideoOutputHandler,
 )
+from vllm_omni.entrypoints.openai.video import live_input as live_input_messages
 from vllm_omni.entrypoints.openai.video.live_input import live_input_class
 from vllm_omni.entrypoints.websocket import WebSocketTransport
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -467,7 +469,7 @@ def test_cancel_twice_before_any_speech_keeps_the_session_usable(avatar):
         ("append", [_pcm(9)], {"event_id": ""}, "event_id"),
         ("reset", [], {}, "requires an event_id"),
         ("reference", [_image(1)], {}, "requires an event_id"),
-        ("reference", [b"not an image"], {"event_id": "r"}, "Invalid Vidu S3 image"),
+        ("reference", [b"not an image"], {"event_id": "r"}, "Invalid reference image"),
         ("reference", [_image(1), _image(2)], {"event_id": "r", "images": 2}, "at most 1 reference"),
         ("rewind", [], {}, "Unknown message type"),
     ],
@@ -553,6 +555,53 @@ def test_a_smaller_portrait_is_not_upscaled_to_a_large_opening_portrait():
         session.wait_for_chunks(2)
     (portrait,) = engine.controls
     assert Image.open(io.BytesIO(portrait["reference_images"][0])).size == (384, 512)
+
+
+def test_a_new_portrait_reaches_the_engine_upright_and_with_its_own_pixels(avatar):
+    noise = np.random.default_rng(0).integers(0, 256, (120, 200, 3), dtype=np.uint8)
+    stored = Image.fromarray(noise)
+    exif = stored.getexif()
+    exif[ExifTags.Base.Orientation] = 6
+    source = io.BytesIO()
+    stored.save(source, format="PNG", exif=exif)
+
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(1)
+    avatar.send("reference", source.getvalue(), event_id="r1")
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(2)
+
+    upright = stored.transpose(Image.Transpose.ROTATE_270)
+    expected = ImageOps.fit(upright, (120, 90), method=Image.Resampling.BICUBIC)
+    (portrait,) = avatar.engine.controls
+    received = Image.open(io.BytesIO(portrait["reference_images"][0]))
+    assert received.size == expected.size
+    assert ImageChops.difference(received, expected).getbbox() is None
+
+
+def test_a_portrait_is_refused_before_it_is_prepared_while_too_many_updates_wait(avatar, monkeypatch):
+    prepared = []
+    prepare_references = live_input_messages.prepare_references
+
+    def record(live, images):
+        prepared.append(images)
+        return prepare_references(live, images)
+
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(1)
+    monkeypatch.setattr(live_input_messages, "prepare_references", record)
+    avatar.hold_rendering()
+    for i in range(MAX_PENDING_UPDATES):
+        avatar.prompt(f"p{i}", f"prompt {i}")
+    refused = avatar.send("reference", _image(7), event_id="r1")
+    assert refused["code"] == "input_rejected" and "too many pending updates" in refused["message"]
+    assert not prepared
+
+    avatar.render()
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(2)
+    assert avatar.send("reference", _image(7), event_id="r1")["type"] == "session.input.reference.queued"
+    assert len(prepared) == 1
 
 
 def test_paused_avatar_stream_flushes_low_latency_fragments_before_finish(avatar):

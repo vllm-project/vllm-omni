@@ -3,15 +3,16 @@
 """Live-input sessions of ``/v1/realtime/video``: who takes them, and their ``session.input.*`` messages."""
 
 import asyncio
-import io
 from collections.abc import Mapping
 from typing import Any
 
 from PIL import Image, ImageOps
 
 from vllm_omni.diffusion.interaction.live_input import LiveInput
+from vllm_omni.entrypoints.openai.image_api_utils import encode_png_uncompressed
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 from vllm_omni.entrypoints.openai.video.proxy_ingress import live_diffusion_stage
+from vllm_omni.entrypoints.openai.video_api_utils import _decode_image_bytes
 from vllm_omni.entrypoints.websocket import WebSocketTransport
 from vllm_omni.inputs.data import OmniInteractionPrompt
 from vllm_omni.model_extras import get_live_input_resolver
@@ -106,7 +107,10 @@ async def handle_input_message(
             reply = live.cancel()
     elif kind == "reference":
         required_id = _required_event_id(kind, event_id)
-        reply = await live.set_references(required_id, data)
+        # Preparing images is slow, and the messages behind them wait for it.
+        live.require_room_for_update()
+        references = await asyncio.to_thread(_decode_references, live, data)
+        reply = live.set_references(required_id, references)
         if interaction_event_ids is not None:
             interaction_event_ids.add(required_id)
     elif kind == "reset":
@@ -133,10 +137,14 @@ def _required_event_id(kind: str, event_id: str | None) -> str:
     return event_id
 
 
-def encode_png(image: Image.Image) -> bytes:
-    encoded = io.BytesIO()
-    ImageOps.exif_transpose(image).convert("RGB").save(encoded, format="PNG")
-    return encoded.getvalue()
+def _decode_references(live: LiveInput, data: list[bytes]) -> tuple[bytes, ...]:
+    return prepare_references(live, [_decode_image_bytes(item, source="reference image") for item in data])
+
+
+def prepare_references(live: LiveInput, images: list[Image.Image]) -> tuple[bytes, ...]:
+    """Fit decoded reference images to the output and encode them for the engine."""
+    fitted = live.fit_references([ImageOps.exif_transpose(image) for image in images])
+    return tuple(bytes(encode_png_uncompressed(image)) for image in fitted)
 
 
 def apply_live_interaction(live: LiveInput, interaction: OmniInteractionPrompt) -> None:
