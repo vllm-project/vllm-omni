@@ -14,10 +14,18 @@ CHUNK_METADATA_KEYS: frozenset[str] = frozenset(
         "duplex_audio_cache_epoch",
         "duplex_audio_chunk_seq",
         "duplex_epoch",
+        "duplex_explicit_reply",
+        "duplex_input_item_id_utf8",
+        "duplex_interruption",
+        "duplex_speech_yield",
+        "duplex_text_input",
         "duplex_turn_id",
         "finished",
         "llm_output_text_utf8",
         "segment_end",
+        "speech_flush",
+        "text_without_audio",
+        "streaming_condition_seq",
         "tts_is_last_chunk",
         "turn_end",
     }
@@ -30,13 +38,17 @@ def _is_chunk_metadata_key(key: str) -> bool:
     return key in CHUNK_METADATA_KEYS
 
 
+def _is_persistent_snapshot_key(key: str) -> bool:
+    return key.startswith("meta.") and key.endswith("_token_id")
+
+
 def replace_snapshot_keys(
     accumulated: MultimodalPayload,
     incoming: MultimodalPayload,
 ) -> None:
     """Replace per-chunk metadata with the latest values."""
     for key in (*incoming.tensors, *incoming.metadata):
-        if _is_chunk_metadata_key(key):
+        if _is_chunk_metadata_key(key) or _is_persistent_snapshot_key(key):
             accumulated.tensors.pop(key, None)
             accumulated.metadata.pop(key, None)
 
@@ -65,6 +77,23 @@ _NEMOTRON_SNAPSHOT_KEYS = frozenset(
         "meta.nvc_tts_step",
         "meta.nvc_logical_prompt_len",
         "meta.codec_streaming",
+    }
+)
+
+
+# NemotronVoiceChat thinker per-frame client keys (its
+# ``omni_client_multimodal_output_keys``): each step carries that frame's
+# function-channel token, while a tool result is queued its consumed
+# generation, and while a call is decoded or a tool response is injected its
+# fast-path flag. None is a stream to concatenate, so a DELTA emission drains
+# them; otherwise every completion would repeat the session's history, a stale
+# acknowledgement, or a fast-path flag from a stretch that has already ended
+# (the thinker omits the flag on other frames).
+_NEMOTRON_PER_FRAME_KEYS = frozenset(
+    {
+        "nvc_function_token",
+        "nvc_function_response_consumed_generation",
+        "nvc_function_fast_path",
     }
 )
 
@@ -98,8 +127,7 @@ def replace_nemotron_snapshot_keys(
 
 def drain_delta_payload(payload: MultimodalPayload) -> None:
     """Remove client-facing delta data while retaining request-level state."""
-    for modality_key in DRAINABLE_MODALITIES:
-        key = str(modality_key)
+    for key in (*map(str, DRAINABLE_MODALITIES), *_NEMOTRON_PER_FRAME_KEYS):
         payload.tensors.pop(key, None)
         payload.metadata.pop(key, None)
 
@@ -115,6 +143,22 @@ def drain_delta_payload(payload: MultimodalPayload) -> None:
             payload.metadata["meta"] = filtered
         else:
             payload.metadata.pop("meta", None)
+
+
+_SEGMENT_LATENT_LEDGER_KEYS: tuple[str, ...] = (
+    "latent",
+    "latent_input_ids",
+    "latent_positions",
+)
+
+
+def drain_segment_latent_ledger(payload: MultimodalPayload) -> None:
+    """Drop consumed row-ledger latents before a new streaming segment."""
+    if "latent_input_ids" not in payload and "latent_positions" not in payload:
+        return
+    for key in _SEGMENT_LATENT_LEDGER_KEYS:
+        payload.tensors.pop(key, None)
+        payload.metadata.pop(key, None)
 
 
 def _payload_meta_value(payload: MultimodalPayload, key: str) -> Any:

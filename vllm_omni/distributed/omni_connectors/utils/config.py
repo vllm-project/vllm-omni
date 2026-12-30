@@ -46,12 +46,17 @@ def get_stage_connector_role(model_config: Any) -> str | None:
 
 def stage_receives_chunks(model_config: Any) -> bool:
     """Whether connector chunks, rather than the orchestrator, feed a stage."""
-    return bool(getattr(model_config, "async_chunk", True)) and get_stage_connector_role(model_config) != "sender"
+    return bool(getattr(model_config, "async_chunk", True)) and get_stage_connector_role(model_config) not in {
+        "sender",
+        "none",
+    }
 
 
 def stage_sends_async_output(model_config: Any) -> bool:
     """Whether async output should be partitioned for connector transport."""
     role = get_stage_connector_role(model_config)
+    if role == "receiver":
+        return bool(getattr(model_config, "custom_process_next_stage_input_func", None))
     if role is not None:
         return role == "sender"
     # Preserve legacy partitioning while keeping stage-0 orchestrator bridges

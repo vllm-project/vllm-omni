@@ -10,8 +10,9 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, SupportsInt, cast
 
 import pybase64 as base64
 from fastapi import HTTPException
@@ -23,11 +24,14 @@ from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.diffusion.model_metadata import DiffusionModelMetadata, get_diffusion_model_metadata
 from vllm_omni.diffusion.utils.media_utils import count_mp4_frames, normalize_preencode_batch_frames
 from vllm_omni.entrypoints.async_omni import ABORT_TIMEOUT_S, AsyncOmni
+from vllm_omni.entrypoints.openai.image_api_utils import parse_size
 from vllm_omni.entrypoints.openai.protocol.videos import (
+    DEFAULT_FPS,
     VideoAction,
     VideoData,
     VideoGenerationRequest,
     VideoGenerationResponse,
+    VideoParams,
 )
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
@@ -46,8 +50,15 @@ from vllm_omni.inputs.data import (
     absorb_attention_schedule_extra_args,
 )
 from vllm_omni.metrics import count_video_frames
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_dir as resolve_latent_cache_dir,
+)
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_retention as resolve_latent_cache_retention,
+)
 from vllm_omni.model_extras import get_video_generation_defaults, should_preserve_reference_image_size
 from vllm_omni.model_extras.cosmos3_lidar import lidar_output_requested, serialize_lidar_output
+from vllm_omni.model_extras.registry import has_request_video_generation_defaults
 from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
 from vllm_omni.outputs.output_metadata import (
     DiffusionMetadataMapping,
@@ -84,8 +95,43 @@ def _stage_diffusion_model_class_name(stage_config: Any) -> str | None:
     return str(model_class_name) if model_class_name else None
 
 
+class ResolvedVideoParams(VideoParams):
+    """A model-resolved output grid, including any padding to a valid frame count."""
+
+    width: int
+    height: int
+    fps: float
+    num_frames: int
+    num_inference_steps: int
+
+
+def _explicit_video_fields(request: VideoGenerationRequest) -> dict[str, Any]:
+    """Check duplicates before combining size, top-level and nested video fields."""
+    fields: dict[str, Any] = {}
+    if request.size is not None:
+        fields["width"], fields["height"] = parse_size(request.size)
+    for source in (request, request.video_params):
+        if source is None:
+            continue
+        for key in ("width", "height", "fps", "num_frames"):
+            value = getattr(source, key)
+            if value is not None and fields.setdefault(key, value) != value:
+                raise ValueError(f"Conflicting video {key} values: {fields[key]!r} and {value!r}.")
+    if request.aspect_ratio is not None:
+        fields["aspect_ratio"] = request.aspect_ratio
+    if request.seconds is not None:
+        fields["seconds"] = request.seconds
+    return fields
+
+
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import numpy as np
+    import torch
+
     from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.model_executor.models.minimax_h3.continuation_request import LatentCacheRetention
 
 
 @dataclass
@@ -141,6 +187,7 @@ class VideoGenerationArtifacts:
     video_frame_counts: list[int] | None = None
     lidar: DiffusionPayloadValue | None = None
     lidar_metadata: dict[str, Any] = field(default_factory=dict)
+    video_encoder_backend: str = "pyav"
 
 
 @dataclass
@@ -247,12 +294,40 @@ class OmniOpenAIServingVideo:
         od_config = self._resolve_diffusion_od_config()
         model_class_name = None if od_config is None else getattr(od_config, "model_class_name", None)
         try:
-            return get_video_generation_defaults(model_class_name, request.extra_params)
+            return get_video_generation_defaults(
+                model_class_name,
+                request.extra_params,
+                model=getattr(od_config, "model", None),
+                revision=getattr(od_config, "revision", None),
+            )
         except (TypeError, ValueError) as exc:
             raise HTTPException(
                 status_code=HTTPStatus.BAD_REQUEST.value,
                 detail=str(exc),
             ) from exc
+
+    def resolve_video_params(self, request: VideoGenerationRequest) -> VideoParams:
+        """Leave the frame rate unset when the pipeline owns duration conversion."""
+        od_config, metadata = self._resolve_diffusion_metadata()
+        for arch in self._get_model_architectures(od_config):
+            if not has_request_video_generation_defaults(arch):
+                continue
+            try:
+                resolved = get_video_generation_defaults(
+                    arch, request.extra_params, request_params=_explicit_video_fields(request)
+                )
+                if resolved is not None:
+                    return ResolvedVideoParams(
+                        width=resolved.width,
+                        height=resolved.height,
+                        fps=resolved.fps,
+                        num_frames=resolved.num_frames,
+                        num_inference_steps=resolved.num_inference_steps,
+                    )
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+        uses_model_fps = any(item.uses_model_fps_for_video_duration for item in metadata)
+        return request.resolve_video_params(default_fps=None if uses_model_fps else DEFAULT_FPS)
 
     @property
     def model_name(self) -> str | None:
@@ -285,6 +360,15 @@ class OmniOpenAIServingVideo:
         """Return whether the active pipeline owns reference-image resizing."""
         od_config = self._resolve_diffusion_od_config()
         model_class_name = None if od_config is None else getattr(od_config, "model_class_name", None)
+        if not model_class_name:
+            model_class_name = next(
+                (
+                    arch
+                    for arch in self._get_model_architectures(od_config)
+                    if has_request_video_generation_defaults(arch)
+                ),
+                None,
+            )
         model = getattr(od_config, "model", None) if od_config is not None else None
         model = model or self.model_name
         revision = getattr(od_config, "revision", None) if od_config is not None else None
@@ -320,6 +404,32 @@ class OmniOpenAIServingVideo:
         """Return whether the configured diffusion model can continue a cached clip."""
         _, metadata = self._resolve_diffusion_metadata()
         return any(item.supports_latent_continuation for item in metadata)
+
+    @property
+    def latent_cache_dir(self) -> Path | None:
+        return resolve_latent_cache_dir(self._latent_cache_options())
+
+    @property
+    def latent_cache_retention(self) -> LatentCacheRetention:
+        return resolve_latent_cache_retention(self._latent_cache_options())
+
+    def _latent_cache_options(self) -> Any:
+        options = _config_value(self._resolve_diffusion_od_config(), "additional_config")
+        if options is None:
+            for stage in self.stage_configs or getattr(self._engine_client, "stage_configs", None) or ():
+                if get_stage_type(stage) == "diffusion":
+                    projection = _config_value(stage, "diffusion_config")
+                    if projection is None:
+                        projection = _config_value(stage, "engine_args")
+                    options = _config_value(projection, "additional_config")
+                    break
+        return options
+
+    @property
+    def preencode_mp4_default_fps(self) -> float | None:
+        """Return the worker's MP4 frame rate if complete-MP4 requests pre-encode on the worker by default."""
+        _, metadata = self._resolve_diffusion_metadata()
+        return next((item.preencode_mp4_default_fps for item in metadata if item.preencode_mp4_default_fps), None)
 
     @property
     def is_minimax_h3(self) -> bool:
@@ -413,6 +523,7 @@ class OmniOpenAIServingVideo:
         reference_audio: ReferenceAudio | None = None,
         on_started: Callable[[], Awaitable[None]] | None = None,
         latent_edit_input: LatentEditInput | None = None,
+        cache_latents: bool = True,
     ) -> VideoGenerationArtifacts:
         """Run the generation pipeline and extract video/audio/profiler outputs."""
         if request.streaming_buffer_seconds is not None:
@@ -434,12 +545,12 @@ class OmniOpenAIServingVideo:
                 detail="This diffusion model does not support mixed image and video references.",
             )
         provided_fields = request.model_fields_set
-        fps_provided = self._request_fps_provided(request)
+        vp = self.resolve_video_params(request)
+        resolved = isinstance(vp, ResolvedVideoParams)
+        fps_provided = resolved or self._request_fps_provided(request)
         num_frames_provided = self._request_num_frames_provided(request)
-        video_defaults = self._resolve_video_generation_defaults(request)
-        if video_defaults is None:
-            vp = request.resolve_video_params()
-        else:
+        video_defaults = None if resolved else self._resolve_video_generation_defaults(request)
+        if video_defaults is not None:
             vp = request.resolve_video_params(
                 default_fps=video_defaults.fps,
                 default_num_frames=video_defaults.num_frames,
@@ -456,7 +567,10 @@ class OmniOpenAIServingVideo:
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail=(f"This diffusion model requires {video_defaults.num_frames} frames; got {vp.num_frames}."),
                 )
-            if "num_inference_steps" not in provided_fields and gen_params.num_inference_steps is None:
+        if "num_inference_steps" not in provided_fields and gen_params.num_inference_steps is None:
+            if isinstance(vp, ResolvedVideoParams):
+                gen_params.num_inference_steps = vp.num_inference_steps
+            elif video_defaults is not None:
                 gen_params.num_inference_steps = video_defaults.num_inference_steps
 
         # Some native pipelines have a fixed duration. Validate both the
@@ -519,6 +633,8 @@ class OmniOpenAIServingVideo:
         guide_input = request._timeline_guide_input
         if guide_input is not None:
             multi_modal_data["timeline_guides"] = guide_input.guides
+        if request._minimax_h3_reference_order:
+            multi_modal_data["reference_order"] = list(request._minimax_h3_reference_order)
         if request._minimax_h3_control_media:
             # MINIMAX_H3_CONTROL_MEDIA_KEY: server-persisted control uploads, never request extras.
             multi_modal_data["minimax_h3_control"] = dict(request._minimax_h3_control_media)
@@ -537,9 +653,6 @@ class OmniOpenAIServingVideo:
         if vp.num_frames is not None:
             gen_params.num_frames = vp.num_frames
         gen_params.num_outputs_per_prompt = request.num_outputs_per_prompt
-        if request.seconds is not None:
-            if video_defaults is None or video_defaults.duration_seconds is None:
-                gen_params.extra_args.setdefault("duration", float(request.seconds))
         if request.aspect_ratio is not None:
             gen_params.extra_args["aspect_ratio"] = request.aspect_ratio
         if request.short_edge is not None:
@@ -594,11 +707,6 @@ class OmniOpenAIServingVideo:
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail="extra_params must be a JSON object/dict.",
                 )
-            if request.extra_params.get("preencode_mp4") and "preencode_batch_frames" in request.extra_params:
-                try:
-                    normalize_preencode_batch_frames(request.extra_params["preencode_batch_frames"])
-                except ValueError as exc:
-                    raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
             # Merge extra_params into extra_args
             gen_params.extra_args.update(request.extra_params)
             try:
@@ -624,10 +732,59 @@ class OmniOpenAIServingVideo:
                 loggable = {**loggable, **redacted}
             logger.info("Applied extra_params: %s", loggable)
 
+        if request.seconds is not None and (video_defaults is None or video_defaults.duration_seconds is None):
+            seconds = float(request.seconds)
+            if vp.num_frames is None and vp.fps is None:
+                # Reset the stage's frame count so the pipeline can use its own FPS.
+                gen_params.num_frames = 1
+                gen_params.extra_args["duration"] = seconds
+            else:
+                gen_params.extra_args.setdefault("duration", seconds)
+
+        if isinstance(vp, ResolvedVideoParams) and vp.num_frames == 1:
+            if gen_params.extra_args.get("seconds") is None and gen_params.extra_args.get("duration") is None:
+                gen_params.extra_args["duration"] = 1 / vp.fps
+
         if self.supports_latent_continuation and (request.extra_params or {}).get("regenerate") is not True:
             # Server-owned: the job id is the only key a later continue_from can name.
             # A regenerate job is refined at 2K, off the base canvas, and is never cached.
-            gen_params.extra_args["latent_cache_key"] = reference_id
+            gen_params.extra_args.pop("latent_cache_key", None)
+            if cache_latents:
+                gen_params.extra_args["latent_cache_key"] = reference_id
+
+        video_encoder_backend = gen_params.extra_args.get("video_encoder_backend", "pyav")
+        if video_encoder_backend not in ("pyav", "ffmpeg"):
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail=f"Unsupported video encoder backend: {video_encoder_backend}",
+            )
+
+        default_fps = self.preencode_mp4_default_fps
+        if (
+            default_fps is not None
+            and "preencode_mp4" not in gen_params.extra_args
+            and video_encoder_backend == "pyav"
+            # The worker muxes at the model's native rate and never hands frames to interpolation.
+            and not gen_params.enable_frame_interpolation
+            and (not fps_provided or vp.fps == default_fps)
+        ):
+            gen_params.extra_args["preencode_mp4"] = True
+        if gen_params.extra_args.get("preencode_mp4"):
+            if video_encoder_backend == "ffmpeg":
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_REQUEST.value,
+                    detail="preencode_mp4 cannot be combined with video_encoder_backend=ffmpeg.",
+                )
+            if gen_params.enable_frame_interpolation:
+                raise HTTPException(
+                    status_code=HTTPStatus.BAD_REQUEST.value,
+                    detail="preencode_mp4 cannot be combined with enable_frame_interpolation.",
+                )
+            if "preencode_batch_frames" in gen_params.extra_args:
+                try:
+                    normalize_preencode_batch_frames(gen_params.extra_args["preencode_batch_frames"])
+                except ValueError as exc:
+                    raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
 
         self._apply_lora(request.lora, gen_params)
 
@@ -649,7 +806,9 @@ class OmniOpenAIServingVideo:
         metadata = multimodal_output.get("metadata") if isinstance(multimodal_output, dict) else {}
         common_metadata = metadata.get("common") if isinstance(metadata, dict) else {}
         action_only = bool(isinstance(common_metadata, dict) and common_metadata.get("action_only_output"))
-        videos = [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        videos: list[DiffusionPayloadValue] = (
+            [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        )
         audios = self._extract_audio_outputs(result, expected_count=len(videos))
         actions = self._extract_action_outputs(result, expected_count=len(videos))
         audio_sample_rate = self._resolve_audio_sample_rate(result)
@@ -664,7 +823,7 @@ class OmniOpenAIServingVideo:
         lidar_metadata = metadata.get("lidar", {}) if isinstance(metadata, Mapping) else {}
         video_metadata = metadata.get("video") if isinstance(metadata, Mapping) else None
         frame_counts = video_metadata.get("frame_counts") if isinstance(video_metadata, Mapping) else None
-        if not valid_frame_counts(frame_counts, len(cast(list[DiffusionPayloadValue], videos))):
+        if not valid_frame_counts(frame_counts, len(videos)):
             frame_counts = None
         return VideoGenerationArtifacts(
             videos=videos,
@@ -678,6 +837,7 @@ class OmniOpenAIServingVideo:
             lidar=lidar,
             lidar_metadata=dict(lidar_metadata),
             video_frame_counts=list(frame_counts) if frame_counts is not None else None,
+            video_encoder_backend=video_encoder_backend,
         )
 
     async def generate_videos(
@@ -717,6 +877,7 @@ class OmniOpenAIServingVideo:
                 audio_sample_rate=artifacts.audio_sample_rate,
                 video_codec_options=video_codec_options,
                 frame_converter=self._video_frame_converter,
+                backend=artifacts.video_encoder_backend,
                 **encoding_options,
             )
 
@@ -747,6 +908,7 @@ class OmniOpenAIServingVideo:
         reference_audio: ReferenceAudio | None = None,
         on_started: Callable[[], Awaitable[None]] | None = None,
         latent_edit_input: LatentEditInput | None = None,
+        cache_latents: bool = True,
     ) -> EncodedVideoResult:
         """Generate a video and return raw MP4 bytes, bypassing base64 encoding."""
         artifacts = await self._run_and_extract(
@@ -757,6 +919,7 @@ class OmniOpenAIServingVideo:
             reference_audio=reference_audio,
             on_started=on_started,
             latent_edit_input=latent_edit_input,
+            cache_latents=cache_latents,
         )
         if len(artifacts.videos) > 1:
             logger.warning(
@@ -798,6 +961,7 @@ class OmniOpenAIServingVideo:
                 fps=artifacts.output_fps,
                 video_codec_options=video_codec_options,
                 frame_converter=self._video_frame_converter,
+                backend=artifacts.video_encoder_backend,
                 **encoding_options,
             )
             _t_encode_ms = (time.perf_counter() - _t_encode_start) * 1000
@@ -851,7 +1015,7 @@ class OmniOpenAIServingVideo:
             return
 
         gen_params.lora_request = lora_requests
-        gen_params.lora_scale = lora_scales
+        gen_params.lora_scale = cast(float | list[float], lora_scales)
 
     async def _run_generation(
         self,
@@ -912,8 +1076,9 @@ class OmniOpenAIServingVideo:
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
         if videos is None:
             return []
-        if hasattr(videos, "ndim") and videos.ndim == 5:
-            return [videos[i] for i in range(videos.shape[0])]
+        if getattr(videos, "ndim", None) == 5:
+            batched = cast("torch.Tensor | np.ndarray", videos)
+            return [batched[i] for i in range(batched.shape[0])]
         if isinstance(videos, list):
             if not videos:
                 return []
@@ -1072,23 +1237,25 @@ class OmniOpenAIServingVideo:
     @staticmethod
     def _index_action(action: DiffusionPayloadValue, index: int) -> DiffusionPayloadValue | None:
         try:
-            return action[index]
+            return cast("Sequence[DiffusionPayloadValue]", action)[index]
         except (IndexError, KeyError, TypeError):
             return None
 
     @classmethod
     def _to_jsonable(cls, value: DiffusionPayloadValue) -> DiffusionPayloadValue:
-        if hasattr(value, "detach"):
-            value = value.detach()
-        if hasattr(value, "cpu"):
-            value = value.cpu()
-        if hasattr(value, "tolist"):
-            return cls._to_jsonable(value.tolist())
+        for name in ("detach", "cpu"):
+            method = getattr(value, name, None)
+            if callable(method):
+                value = method()
+        tolist = getattr(value, "tolist", None)
+        if callable(tolist):
+            return cls._to_jsonable(tolist())
         if isinstance(value, (list, tuple)):
             return [cls._to_jsonable(item) for item in value]
-        if hasattr(value, "item"):
+        item = getattr(value, "item", None)
+        if callable(item):
             try:
-                return value.item()
+                return item()
             except (TypeError, ValueError):
                 pass
         return value
@@ -1118,7 +1285,7 @@ class OmniOpenAIServingVideo:
             return None
         try:
             value = value.item() if hasattr(value, "item") else value
-            return int(value)
+            return int(cast(SupportsInt, value))
         except (TypeError, ValueError):
             return None
 

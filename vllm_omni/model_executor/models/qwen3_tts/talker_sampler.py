@@ -29,7 +29,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
+from vllm_omni.worker.omni_sampler import OmniSampler
 
 if TYPE_CHECKING:
     from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import Qwen3TTSTalkerForConditionalGeneration
@@ -40,7 +40,9 @@ MAX_TOP_K = 64
 MAX_VOCAB = 8192
 
 
-@triton.jit
+# counts[1] (num_rejected) is 16-byte aligned only when the batch is a multiple
+# of 4. Specializing on that would compile the kernel again while serving.
+@triton.jit(do_not_specialize_on_alignment=["num_rejected_ptr"])
 def _talker_sample_kernel(
     logits_ptr,
     logits_stride,

@@ -381,6 +381,10 @@ def test_native_topology_accepts_qualified_tensor_parallelism():
     _validate_native_topology(_topology_config(tensor_parallel_size=4))
 
 
+def test_native_topology_accepts_text_encoder_tensor_parallelism():
+    _validate_native_topology(_topology_config(text_encoder_tp_size=8))
+
+
 def test_native_topology_rejects_nondivisible_tensor_parallelism():
     config = _topology_config(tensor_parallel_size=3)
     with pytest.raises(ValueError, match="does not divide"):
@@ -592,6 +596,7 @@ class _FakeLayerwiseHook:
         self.current_slot = 0
         self.dp_size = 1
         self.rank_local_mmap = False
+        self.cpu_shards: dict[torch.dtype, torch.Tensor] = {}
         self.prefetch_layer = Mock()
         self.get_weights = Mock()
 

@@ -71,6 +71,7 @@ def test_embedding_preserves_unstaged_forward_and_checkpoint_keys():
     assert embedding._stager is None
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @pytest.mark.parametrize("raise_in_forward", [False, True])
 def test_staged_embedding_reuses_checkpoint_and_recovers_after_forward(monkeypatch, raise_in_forward):

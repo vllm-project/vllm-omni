@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import binascii
 import math
+import secrets
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -68,7 +69,11 @@ _EXTRA_BODY = {
 
 def _frame_buffer() -> FixedFramePcmAppendBuffer:
     return FixedFramePcmAppendBuffer(
-        sample_rate_hz=SAMPLE_RATE, frame_samples=FRAME_SAMPLES, chunk_period_ms=CHUNK_PERIOD_MS, model="Haru"
+        sample_rate_hz=SAMPLE_RATE,
+        frame_samples=FRAME_SAMPLES,
+        chunk_period_ms=CHUNK_PERIOD_MS,
+        model="Haru",
+        raw_bytes=True,
     )
 
 
@@ -205,14 +210,24 @@ class HaruDuplexPlugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object,
     ) -> DuplexAppendPlan:
-        decode_pcm_f32le_payload(payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SAMPLES, model="Haru")
+        raw = decode_pcm_f32le_payload(
+            payload,
+            sample_rate_hz=SAMPLE_RATE,
+            exact_samples=FRAME_SAMPLES,
+            model="Haru",
+            allow_raw_bytes=True,
+        )
         first = seq <= 1
+        # Carry raw PCM bytes directly to the worker (avoids redundant base64 decode on GPU worker thread).
+        wire_payload = dict(payload)  # type: ignore[call-overload]
+        wire_payload.pop("data", None)
+        wire_payload["audio"] = b"" if first else raw
         duplex: dict[str, object] = {
             "data_plane": True,
             "session_id": fence.session_id,
             "epoch": fence.epoch,
             "seq": seq,
-            "payload": dict(payload),  # type: ignore[call-overload]
+            "payload": wire_payload,
         }
         if first:
             duplex["runtime_config"] = {"haru": runtime_config.get("haru")}
@@ -281,7 +296,8 @@ class HaruDuplexPlugin(DuplexModelPlugin):
             eop_bias=extra.get("eop_bias", 0.0),
             speak_first=extra.get("speak_first", False),
             dry=extra.get("dry", True),
-            seed=extra.get("seed"),
+            # Drawn once in the API process so all tensor-parallel workers share identical noise.
+            seed=extra.get("seed", secrets.randbits(63)),
         )
         sampling = {k: extra[k] for k in ("top_k", "top_p") if k in extra}
         if config.temperature is not None:

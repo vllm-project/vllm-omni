@@ -105,7 +105,7 @@ response shorter than the cap is the model finishing rather than a truncation.
   geometry are fixed by the checkpoint and are not request parameters.
 - **Model runner:** both stages use the vLLM 0.34 MRV2 default. For the tested CUDA
   configuration and stage-1 batch budget, see
-  [MiniMax-Music3 with Model Runner V2](../../docs/configuration/stage_configs.md#minimax-music3-with-model-runner-v2).
+  [MiniMax-Music3 deployment](../../docs/configuration/stage_configs.md#minimax-music3-deployment).
 - **Streaming:** `stream: true` returns SSE events and `stream_format: "audio"`
   returns raw audio bytes, one window at a time with the default
   `async_chunk: true`. Use `response_format: "pcm"` when streaming.

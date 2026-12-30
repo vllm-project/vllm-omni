@@ -31,6 +31,7 @@ from . import triton_rms_norm_cl as cl
 from ._utils import on_kernel_device
 
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_MAX_CHANNELS = 1024
 # Grid axis 1 (tiles per plane) is limited by CUDA; larger planes decline.
 _MAX_TILES = 65535
 
@@ -177,7 +178,7 @@ def norm_act_cat_time(
     if gamma.numel() != c:
         return None
     if channels_last:
-        if c < 2 or c > cl._MAX_CHANNELS or not x.is_contiguous(memory_format=torch.channels_last_3d):
+        if c < 2 or c > _MAX_CHANNELS or not x.is_contiguous(memory_format=torch.channels_last_3d):
             return None
         if bias is not None and (
             bias.ndim != 1

@@ -98,6 +98,62 @@ def _leaves(steps: list) -> list[dict]:
     return leaves
 
 
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("models/cosmos3/test_cosmos3_strategy_parallel_compile.py", [(2, "l4_2"), (4, "l4_4")]),
+        ("models/minimax_h3/test_adaln_cache_device.py", [(1, "l4_1"), (2, "l4_2")]),
+        ("models/sana_wm/test_reverse_delta_scan.py", [(1, "l4_1")]),
+        ("attention/test_sparse_ulysses.py", [(2, "l4_2")]),
+        ("models/cosmos3/test_cosmos3_sparse_ulysses.py", [(1, "h100_1"), (2, "h100_2")]),
+        ("models/minimax_h3/test_minimax_h3_strategy_ulysses.py", [(2, "l4_2")]),
+        ("models/minimax_h3/test_minimax_h3_sparse_ulysses.py", [(1, "h100_1")]),
+        ("models/minimax_h3/test_minimax_h3_vae_encoder_fusion_cuda.py", [(1, "h100_1"), (2, "h100_2")]),
+        ("attention/test_flashinfer_sparse_adapter.py", [(1, "h100_1"), (1, "l4_1")]),
+        ("attention/test_vsa2_cuda.py", [(1, "l4_1")]),
+    ],
+)
+def test_ready_diffusion_cases_run_once_on_matching_gpus(path: str, expected: list[tuple[int, str]]) -> None:
+    target = Path("tests/diffusion") / path
+    assert target.is_file()
+    ready = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    filtered = filter_pipeline_by_source_dependencies(ready, [target.as_posix()], pipeline_path=READY)
+    matches = []
+    for step in _leaves(filtered["steps"]):
+        for command in step["commands"]:
+            if "pytest " not in command or "tests/diffusion/" not in command:
+                continue
+            argv = shlex.split(command)
+            if not any(arg.startswith("tests/") and target.is_relative_to(arg) for arg in argv):
+                continue
+            selector = argv[argv.index("-m") + 1]
+            for count in (1, 2, 4):
+                if _file_matches_marker(target, f"({selector}) and cards_{count}"):
+                    matches.append((count, step["mirror_hardwares"]))
+    assert sorted(matches) == expected
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        ("vllm_omni/diffusion/models/cosmos3/transformer_cosmos3.py", True),
+        ("vllm_omni/diffusion/models/minimax_h3/ops/vae/dispatch.py", True),
+        ("vllm_omni/diffusion/attention/block_sparse.py", True),
+        ("vllm_omni/diffusion/distributed/parallel_state.py", True),
+        ("vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py", False),
+        ("vllm_omni/diffusion/models/sana_wm/sana_wm_transformer.py", False),
+        ("tests/diffusion/attention/test_sparse_ulysses.py", False),
+    ],
+)
+def test_dual_h100_model_dependencies(changed: str, expected: bool) -> None:
+    ready = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    filtered = filter_pipeline_by_source_dependencies(ready, [changed], pipeline_path=READY)
+    assert (
+        any(step.get("label") == "Diffusion · Model Test with 2*H100" for step in _leaves(filtered["steps"]))
+        is expected
+    )
+
+
 def test_source_filter_does_not_plan_cuda_shards() -> None:
     """AMD nightly filtering imports this uploader and must not plan shards."""
     document = {
@@ -151,6 +207,7 @@ def test_uploader_splits_without_timings_up_to_the_job_cap(monkeypatch: pytest.M
     assert "timings/jobs/*.json" in step["artifact_paths"]
     text = "\n".join(step["commands"])
     assert PLUGIN_MODULE in text
+    assert "-n 4 --dist loadgroup" in text
     assert ".buildkite/common/scripts" in text
     assert "$${PYTHONPATH:+:$$PYTHONPATH}" in text
     assert NUM_SHARDS not in text
@@ -265,7 +322,7 @@ def test_two():
     pass
 """
 
-SIMPLE_TEST_COMMAND = "pytest -sv tests/ -m 'core_model and cpu'"
+SIMPLE_TEST_COMMAND = "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
 
 
 def _write_marker_suite(root: Path, cpu_files: int = 6) -> tuple[list[str], list[str]]:
@@ -412,6 +469,93 @@ def test_two_invocations_in_one_job_keep_both_measurements(tmp_path: Path, monke
     written = sorted((tmp_path / "timings" / "jobs").glob("*.json"))
     assert [path.name for path in written] == ["job-1-111.json", "job-1-222.json"]
     assert build_step_details(written) == {"Entrypoints Test": ({"tests/entrypoints/test_async_omni.py": 7}, "")}
+
+
+def test_xdist_worker_does_not_double_count_a_controller_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker subset under the same Buildkite job must not be summed onto the controller file."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BUILDKITE_JOB_ID", "job-1")
+    monkeypatch.setenv("BUILDKITE_LABEL", "Simple Test · Shard 1/2")
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    location = ("tests/a_test.py", 0, "test_a")
+    pytest_file_timings._timings.clear()
+    pytest_file_timings._started.clear()
+    try:
+        pytest_file_timings._timings["tests/a_test.py"] = 10
+        monkeypatch.setattr(pytest_file_timings.os, "getpid", lambda: 10)
+        pytest_file_timings._write()
+
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+        monkeypatch.setattr(pytest_file_timings.os, "getpid", lambda: 99)
+        pytest_file_timings._timings.clear()
+        pytest_file_timings._started.clear()
+        pytest_file_timings.pytest_runtest_logstart("tests/a_test.py::test_a", location)
+        pytest_file_timings.pytest_runtest_logfinish("tests/a_test.py::test_a", location)
+        pytest_file_timings.pytest_sessionfinish(session=None, exitstatus=0)
+
+        assert pytest_file_timings._timings == {}
+        assert pytest_file_timings._started == {}
+        written = sorted((tmp_path / "timings" / "jobs").glob("*.json"))
+        assert [path.name for path in written] == ["job-1-10.json"]
+        assert build_step_details(written) == {"Simple Test": ({"tests/a_test.py": 10}, "")}
+    finally:
+        pytest_file_timings._timings.clear()
+        pytest_file_timings._started.clear()
+
+
+def test_xdist_controller_writes_each_file_once(tmp_path: Path) -> None:
+    """The controller file is the whole shard. Workers must not add timings/jobs files."""
+    proj = tmp_path / "proj"
+    tests = proj / "tests"
+    tests.mkdir(parents=True)
+    (proj / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = []\n", encoding="utf-8")
+    for name in ("test_one.py", "test_two.py"):
+        (tests / name).write_text("import time\n\ndef test_sleep():\n    time.sleep(0.05)\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["BUILDKITE_JOB_ID"] = "job-xdist"
+    env["BUILDKITE_LABEL"] = "Simple Test · Shard 1/5"
+    env.pop("PYTEST_XDIST_WORKER", None)
+    env.pop("PYTEST_XDIST_WORKER_COUNT", None)
+    env.pop("PYTEST_XDIST_TESTRUNUID", None)
+    scripts = Path(".buildkite/common/scripts").resolve()
+    env["PYTHONPATH"] = str(scripts) + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "pytest_file_timings",
+            "-n",
+            "2",
+            "--dist",
+            "loadgroup",
+            "-q",
+            "tests",
+        ],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    written = sorted((proj / "timings" / "jobs").glob("*.json"))
+    assert len(written) == 1, output
+    assert written[0].name.startswith("job-xdist-"), written[0].name
+    payload = json.loads(written[0].read_text(encoding="utf-8"))
+    assert set(payload["file_seconds"]) == {"tests/test_one.py", "tests/test_two.py"}
+    observed, _queue = build_step_details(written)["Simple Test"]
+    assert set(observed) == {"tests/test_one.py", "tests/test_two.py"}
+    assert observed == {name: float(payload["file_seconds"][name]) for name in payload["file_seconds"]}
 
 
 def test_profile_uses_raw_job_files_not_a_previous_merged_profile(tmp_path: Path) -> None:
@@ -990,14 +1134,17 @@ def test_file_shard_command_reads_the_parallel_job_list(tmp_path: Path) -> None:
     )
     interpreter = _shell_python(bash)
     dumper_arg = _bash_command(dumper, bash=bash)
-    rendered = _inject_plugin(_file_shard_command("pytest -sv tests/ -m 'core_model and cpu'", slug))
+    rendered = _inject_plugin(
+        _file_shard_command("pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup", slug)
+    )
     assert NUM_SHARDS not in rendered
     assert SHARD_ID not in rendered
     assert "'$" not in rendered
     assert PLUGIN_MODULE in rendered
     assert "VLLM_OMNI_FILE_SHARD_LIST" in rendered
     # Directory targets stay so each directory conftest.py is collected.
-    assert "pytest -p pytest_file_timings -sv tests/ -m 'core_model and cpu'" in rendered
+    # -p pytest_file_timings is injected; -n 4 --dist loadgroup stays.
+    assert "pytest -p pytest_file_timings -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup" in rendered
     expanded = rendered.replace("$$", "$").replace("pytest ", f"{interpreter} {dumper_arg} ", 1)
     if sys.platform == "win32" and "system32" in bash.lower():
         expanded = expanded.replace("$", r"\$")
@@ -1016,6 +1163,8 @@ def test_file_shard_command_reads_the_parallel_job_list(tmp_path: Path) -> None:
     assert "tests/b_test.py" not in argv, completed.stderr
     assert any(line.startswith("SHARD=") and line.endswith("1.txt") for line in argv), completed.stderr
     assert "pytest_file_timings" in argv
+    assert "-n" in argv and argv[argv.index("-n") + 1] == "4", completed.stderr
+    assert "--dist" in argv and argv[argv.index("--dist") + 1] == "loadgroup", completed.stderr
 
 
 def test_shard_list_keeps_directory_conftest_and_drops_other_files(tmp_path: Path) -> None:

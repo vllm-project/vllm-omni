@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm_omni.model_executor.models.haru.configuration_haru import HaruHeadConfig
+from vllm_omni.model_executor.models.haru.configuration_haru import DEFAULT_GRAPH_BUCKETS, HaruHeadConfig
 
 _FREQUENCY_DIM = 256
 
@@ -50,8 +50,18 @@ class FeedForward(nn.Module):
         self.gate_proj = nn.Linear(hidden, ffn, bias=False)
         self.up_proj = nn.Linear(hidden, ffn, bias=False)
         self.down_proj = nn.Linear(ffn, hidden, bias=False)
+        self._gate_up_weight: torch.Tensor | None = None
+
+    def prepare_fused_weights(self) -> None:
+        """Pack ``gate_proj`` and ``up_proj`` into one contiguous GEMM weight after loading."""
+        self._gate_up_weight = torch.cat(
+            [self.gate_proj.weight.detach(), self.up_proj.weight.detach()], dim=0
+        ).contiguous()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._gate_up_weight is not None:
+            gate, up = F.linear(x, self._gate_up_weight).chunk(2, dim=-1)
+            return self.down_proj(F.silu(gate) * up)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -96,23 +106,71 @@ class MeanFlowHead(nn.Module):
         ffn = int(hidden * config.ffn_ratio)
         self.layers = nn.ModuleList(HeadLayer(hidden, ffn, config.norm_eps) for _ in range(config.num_layers))
         self.final = FinalLayer(hidden, config.latent_dim, config.norm_eps)
+        self._static_step0_embed: torch.Tensor | None = None
+        self._sample_graphs: dict[
+            int, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        self._graph_buckets: list[int] = []
+
+    @torch.no_grad()
+    def optimize_for_inference(
+        self,
+        max_batch_size: int = 64,
+        buckets: tuple[int, ...] = DEFAULT_GRAPH_BUCKETS,
+    ) -> None:
+        """Fuse FFN weights, precompute constant 1-step time/interval embeddings, and capture CUDA graphs."""
+        for layer in self.layers:
+            layer.ffn.prepare_fused_weights()
+        device = self.cond_proj.weight.device
+        dtype = self.cond_proj.weight.dtype
+        if self.config.num_steps == 1:
+            s0 = torch.zeros((1,), device=device, dtype=dtype)
+            sdt = torch.full((1,), self.config.interval_embed, device=device, dtype=dtype)
+            sh = torch.ones((1,), device=device, dtype=dtype)
+            self._static_step0_embed = (self.t_embed(s0) + self.dt_embed(sdt) + self.h_embed(sh)).detach()
+        if device.type == "cuda" and self.config.num_steps == 1:
+            self._graph_buckets = sorted({b for b in buckets if b <= max_batch_size} | {max(1, max_batch_size)})
+            pool = torch.cuda.graph_pool_handle()
+            for b in self._graph_buckets:
+                sh = torch.zeros((b, self.config.hidden_size), device=device, dtype=dtype)
+                sz = torch.zeros((b, self.config.latent_dim), device=device, dtype=dtype)
+                sg = torch.full((b,), self.config.guidance_scale, device=device, dtype=torch.float32)
+                # Eager warmup
+                self._sample_eager(sh, sz, sg, steps=1)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool, capture_error_mode="thread_local"):
+                    so = self._sample_eager(sh, sz, sg, steps=1)
+                self._sample_graphs[b] = (g, sh, sz, sg, so)
 
     def velocity(self, z: torch.Tensor, cond: torch.Tensor, t: float, h: float, guidance: torch.Tensor) -> torch.Tensor:
         """``z [B, D]``, projected condition ``cond [B, H]``, ``guidance [B]`` float32."""
         batch, dtype = z.shape[0], z.dtype
 
-        def scalar(value: float) -> torch.Tensor:
-            return torch.full((batch,), value, device=z.device, dtype=dtype)
+        if self._static_step0_embed is not None and t == 0.0 and h == 1.0:
+            c = cond + self._static_step0_embed
+        else:
 
-        c = cond + self.t_embed(scalar(t))
-        c = c + self.dt_embed(scalar(self.config.interval_embed))
-        c = c + self.h_embed(scalar(h))
+            def scalar(value: float) -> torch.Tensor:
+                return torch.full((batch,), value, device=z.device, dtype=dtype)
+
+            c = cond + self.t_embed(scalar(t))
+            c = c + self.dt_embed(scalar(self.config.interval_embed))
+            c = c + self.h_embed(scalar(h))
         c = c + self.omega_embed((1.0 - 1.0 / guidance.float()).to(dtype))
         c = F.silu(c)
         x = self.latent_proj(z)
         for layer in self.layers:
             x = layer(x, c)
         return self.final(x, c)
+
+    def _sample_eager(
+        self, hidden: torch.Tensor, noise: torch.Tensor, guidance: torch.Tensor, steps: int
+    ) -> torch.Tensor:
+        cond = self.cond_proj(hidden.to(noise.dtype))
+        z, h = noise, 1.0 / steps
+        for i in range(steps):
+            z = z + h * self.velocity(z, cond, i * h, h, guidance)
+        return z
 
     @torch.no_grad()
     def sample(
@@ -123,13 +181,22 @@ class MeanFlowHead(nn.Module):
         steps: int | None = None,
     ) -> torch.Tensor:
         """LM hidden states ``[B, H]`` and noise ``[B, D]`` -> normalized latents ``[B, D]``."""
+        batch = int(noise.shape[0])
+        if batch == 0:
+            return torch.empty((0, self.config.latent_dim), device=noise.device, dtype=noise.dtype)
         steps = steps or self.config.num_steps
         if guidance is None:
             guidance = self.config.guidance_scale
         if not torch.is_tensor(guidance):
-            guidance = torch.full((noise.shape[0],), float(guidance), device=noise.device)
-        cond = self.cond_proj(hidden.to(noise.dtype))
-        z, h = noise, 1.0 / steps
-        for i in range(steps):
-            z = z + h * self.velocity(z, cond, i * h, h, guidance)
-        return z
+            guidance = torch.full((batch,), float(guidance), device=noise.device, dtype=torch.float32)
+        if steps == 1 and self._sample_graphs and hidden.is_cuda and not torch.cuda.is_current_stream_capturing():
+            for b in self._graph_buckets:
+                if b >= batch:
+                    g, sh, sz, sg, so = self._sample_graphs[b]
+                    sh[:batch].copy_(hidden)
+                    sz[:batch].copy_(noise)
+                    sg[:batch].copy_(guidance)
+                    g.replay()
+                    # Clone static CUDA graph output buffer so the next replay cannot overwrite caller state.
+                    return so[:batch].clone()
+        return self._sample_eager(hidden, noise, guidance, steps)

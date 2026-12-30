@@ -8,11 +8,18 @@ E2E Online tests for Qwen2.5-Omni model with video input and audio output.
 import os
 
 import pytest
+import regex as re
 
 from tests.helpers.mark import hardware_test
-from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
+from tests.helpers.media import (
+    generate_synthetic_audio,
+    generate_synthetic_image,
+    generate_synthetic_video,
+    get_asset_path,
+)
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -20,13 +27,24 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 models = ["Qwen/Qwen2.5-Omni-7B"]
 
 # Single CI deploy YAML; rocm/xpu deltas are picked automatically via the
-# platforms: section in vllm_omni/deploy/ci/qwen2_5_omni.yaml.
+# qwen2_5_omni overlay's platforms: section in tests/helpers/stage_config.py.
+
+# The default 16384-token profiling step leaves the Thinker and the Talker too little KV cache on
+# 22 GiB L4 cards; no request in this file exceeds 8192 tokens, so the smaller step does not chunk any.
+_CUDA_BATCH = {"max_num_batched_tokens": 8192} if current_omni_platform.is_cuda() else {}
+
 stage_configs = [
     modify_stage_config(
         get_deploy_config_path("ci/qwen2_5_omni.yaml"),
         # This suite requests two cards. Share the Talker's card with
         # Code2Wav and leave room for its whole-sequence DiT workspace.
-        updates={"stages": {1: {"gpu_memory_utilization": 0.3}, 2: {"devices": "1"}}},
+        updates={
+            "stages": {
+                0: dict(_CUDA_BATCH),
+                1: {"gpu_memory_utilization": 0.3, **_CUDA_BATCH},
+                2: {"devices": "1"},
+            }
+        },
     )
 ]
 
@@ -69,7 +87,7 @@ def get_max_batch_size(size_type="few"):
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_mix_to_text_audio_001(omni_server, online_client) -> None:
+def test_mix_to_text_audio_001(omni_server, online_client, run_level: str) -> None:
     """
     Test multi-modal input processing and text/audio output generation via OpenAI API.
     Deploy Setting: default yaml
@@ -79,28 +97,41 @@ def test_mix_to_text_audio_001(omni_server, online_client) -> None:
     Datasets: single request
     """
 
-    video_data_url = f"data:video/mp4;base64,{generate_synthetic_video(224, 224, 300)['base64']}"
-    image_data_url = f"data:image/jpeg;base64,{generate_synthetic_image(224, 224)['base64']}"
-    audio_data_url = f"data:audio/wav;base64,{generate_synthetic_audio(5, 1, sample_rate=16000)['base64']}"
+    if run_level == "full_model":
+        video = generate_synthetic_video(224, 224, 300, seed=2)
+        image_data_url = get_asset_path("wan22_i2v/rabbit.png", as_data_url=True)
+        audio_data_url = get_asset_path("minicpmo_4_5/text_stream_number_16k.wav", as_data_url=True)
+        prompt = (
+            "In one short English sentence, name the number spoken in the audio, the animal in the image, "
+            "and the shape of the moving objects in the video. Spell out the number."
+        )
+        keywords = {}
+    else:
+        video = generate_synthetic_video(224, 224, 300)
+        image_data_url = f"data:image/jpeg;base64,{generate_synthetic_image(224, 224)['base64']}"
+        audio_data_url = f"data:audio/wav;base64,{generate_synthetic_audio(5, 1, sample_rate=16000)['base64']}"
+        prompt = get_prompt("mix")
+        keywords = {"video": ["sphere", "globe", "circle", "round", "ball"]}
     messages = dummy_messages_from_mix_data(
         system_prompt=get_system_prompt(),
-        video_data_url=video_data_url,
+        video_data_url=f"data:video/mp4;base64,{video['base64']}",
         image_data_url=image_data_url,
         audio_data_url=audio_data_url,
-        content_text=get_prompt("mix"),
+        content_text=prompt,
     )
 
     request_config = {
         "model": omni_server.model,
         "messages": messages,
         "stream": True,
-        "key_words": {
-            "video": ["sphere", "globe", "circle", "round", "ball"],
-        },
+        "key_words": keywords,
     }
-
-    # Test single completion
-    online_client.send_omni_request(request_config)
+    response = online_client.send_omni_request(request_config)[0]
+    if run_level == "full_model":
+        answer = (response.text_content or "").lower()
+        assert re.search(r"\b(?:seven|7)\b", answer), answer
+        assert re.search(r"\b(?:rabbit|bunny|hare)\b", answer), answer
+        assert re.search(r"\b(?:round|circular|spherical|spheres?|circles?|balls?|dis[ck]s?|dots?)\b", answer), answer
 
 
 @pytest.mark.slow
