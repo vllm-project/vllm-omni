@@ -856,24 +856,16 @@ def test_minicpmo_5_5_dependencies_are_job_local(platform, pipeline_path):
         assert {step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"} == jobs
         return
 
-    # NPU jobs must prepend /opt/minicpmo-5-5 in commands rather than replacing
-    # container or set_env.sh PYTHONPATH entries through step-level env.
-    preserve_expr = 'PYTHONPATH="/opt/minicpmo-5-5$${PYTHONPATH:+:$$PYTHONPATH}"'
+    # NPU installs the four 5.5 model files directly into vLLM and does not
+    # install CUDA-only minicpmo-utils, so no NPU step should override PYTHONPATH.
     assert all("PYTHONPATH" not in step.get("env", {}) for step in steps)
-    scoped_platform_keys = {"ready-platforms-test", "ready-diffusion-online-moe-a5"}
-    using_55 = {step["label"] for step in steps if any("/opt/minicpmo-5-5" in cmd for cmd in _step_commands(step))}
-    expected_using = jobs | {step["label"] for step in steps if step.get("key") in scoped_platform_keys}
-    assert using_55 == expected_using
-    for step in steps:
-        cmds = _step_commands(step)
-        label = step.get("label", "")
-        if label in jobs:
-            assert any(preserve_expr in cmd for cmd in cmds), label
-        elif step.get("key") in scoped_platform_keys:
-            minicpm55_cmds = [c for c in cmds if "test_minicpmo_5_5_" in c]
-            assert len(minicpm55_cmds) == 1
-            assert preserve_expr in minicpm55_cmds[0]
-            assert all("/opt/minicpmo-5-5" not in c for c in cmds if c not in minicpm55_cmds)
+    assert all("/opt/minicpmo-5-5" not in cmd for step in steps for cmd in _step_commands(step))
+    if pipeline_path.endswith("test-npu-ready.yml"):
+        for key in ("ready-platforms-test", "ready-diffusion-online-moe-a5"):
+            step = next(s for s in steps if s.get("key") == key)
+            joined = "\n".join(_step_commands(step))
+            assert "tests/platforms/npu/test_minicpmo_5_5_code2wav.py" in joined
+            assert "tests/platforms/npu/test_minicpmo_5_5_model_state.py" in joined
 
 
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:

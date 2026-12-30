@@ -46,15 +46,25 @@ def test_npu_base_matches_expected_vllm_version(dockerfile: str):
 def test_npu_ci_dockerfile_stages_minicpmo_5_5_backport_with_same_pin():
     cuda = (ROOT / "docker/Dockerfile.ci").read_text()
     npu = (ROOT / "docker/Dockerfile.npu.ci").read_text()
-    commit_url = "https://github.com/vllm-project/vllm/commit/d3e0270018e5f77054b3de951855007238176cd9.diff"
-    checksum = "ed3a937bbba99e42fc6986a6b85e544be125be0d88d8aa256d9f4a41f6beb41f"
+    base_url = (
+        "https://raw.githubusercontent.com/vllm-project/vllm/"
+        "d3e0270018e5f77054b3de951855007238176cd9/vllm/model_executor/models"
+    )
+    pinned_files = {
+        "minicpmo.py": "3e02e0fb950365df7255bbd161482a1565fb6c565327d307f0771b057628566f",
+        "minicpmo5_5.py": "0b4182e52eb9edee4435e23114c20933bd139e2c3f3c5469f35c963314741d5f",
+        "minicpmv4_6.py": "6026f2a4f5c701ca86cb608c50c8dd841fad7c2e3c2fe68b9aa04291ce047f3b",
+        "minicpmv4_7.py": "7adeab5dcdf28d0dc215b0a42e3fc042f412f5e814b0009b6880ece8e8556e27",
+    }
     for text in (cuda, npu):
-        assert commit_url in text
-        assert checksum in text
-        assert "/opt/minicpmo-5-5" in text
-        assert "git apply --include='vllm/model_executor/models/minicpm*.py' /tmp/minicpmo-5-5.diff" in text
-        assert "rm -f /tmp/minicpmo-5-5.diff" in text
-    assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c" in npu
-    assert "minicpmo-utils==2.0.2" in cuda
+        commands = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        assert base_url in commands
+        for name, digest in pinned_files.items():
+            assert f'"{name}": "{digest}"' in commands
+        assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'" in commands
+        assert "git apply" not in commands
+        assert ".diff" not in commands
+    assert "uv pip install --target /opt/minicpmo-5-5 --no-deps 'minicpmo-utils==2.0.2'" in cuda
     npu_commands = "\n".join(line for line in npu.splitlines() if not line.lstrip().startswith("#"))
     assert "minicpmo-utils" not in npu_commands
+    assert "/opt/minicpmo-5-5" not in npu_commands

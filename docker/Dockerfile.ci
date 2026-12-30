@@ -157,20 +157,36 @@ print(json.dumps({
 }))
 PY
 
-# Stage the pinned upstream MiniCPM-o 5.5 model backport and CUDA-only
-# minicpmo-utils in a job-local import directory so non-5.5 jobs keep
-# the unmodified vLLM 0.36.0 installation.
-ADD --checksum=sha256:ed3a937bbba99e42fc6986a6b85e544be125be0d88d8aa256d9f4a41f6beb41f \
-    https://github.com/vllm-project/vllm/commit/d3e0270018e5f77054b3de951855007238176cd9.diff /tmp/minicpmo-5-5.diff
-RUN mkdir -p /opt/minicpmo-5-5 && cd /opt/minicpmo-5-5 && \
-    uv pip install --target . --no-deps 'minicpmo-utils==2.0.2' && \
-    vllm_dir=$(python3 -c 'from importlib.util import find_spec; print(find_spec("vllm").submodule_search_locations[0])') && \
-    if [ ! -f "$vllm_dir/model_executor/models/minicpmo5_5.py" ]; then \
-        cp -as "$vllm_dir" vllm && \
-        cp --remove-destination "$vllm_dir"/model_executor/models/minicpm*.py vllm/model_executor/models/ && \
-        git apply --include='vllm/model_executor/models/minicpm*.py' /tmp/minicpmo-5-5.diff; \
-    fi && \
-    rm -f /tmp/minicpmo-5-5.diff
+# Backport the four MiniCPM-o 5.5 model files from upstream vLLM PR #76852 onto
+# pinned vLLM 0.36.0 directly (no diff file, git apply, or symlink clone).
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'
+import hashlib, time, urllib.request
+from importlib.util import find_spec
+from pathlib import Path
+
+models = Path(find_spec("vllm").submodule_search_locations[0]) / "model_executor/models"
+if not (models / "minicpmo5_5.py").exists():
+    base = "https://raw.githubusercontent.com/vllm-project/vllm/d3e0270018e5f77054b3de951855007238176cd9/vllm/model_executor/models"
+    pins = {
+        "minicpmo.py": "3e02e0fb950365df7255bbd161482a1565fb6c565327d307f0771b057628566f",
+        "minicpmo5_5.py": "0b4182e52eb9edee4435e23114c20933bd139e2c3f3c5469f35c963314741d5f",
+        "minicpmv4_6.py": "6026f2a4f5c701ca86cb608c50c8dd841fad7c2e3c2fe68b9aa04291ce047f3b",
+        "minicpmv4_7.py": "7adeab5dcdf28d0dc215b0a42e3fc042f412f5e814b0009b6880ece8e8556e27",
+    }
+    for name, expected in pins.items():
+        for attempt in range(3):
+            try:
+                data = urllib.request.urlopen(f"{base}/{name}", timeout=60).read()
+                break
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(2)
+        assert hashlib.sha256(data).hexdigest() == expected, name
+        (models / name).write_bytes(data)
+PY
+# Isolate CUDA-only minicpmo-utils so MiniCPM-o 4.5 keeps step-audio2.
+RUN uv pip install --target /opt/minicpmo-5-5 --no-deps 'minicpmo-utils==2.0.2'
 
 # The final stage just copies the working dir on top of the
 # dependencies image. This uses --link so that we can skip
