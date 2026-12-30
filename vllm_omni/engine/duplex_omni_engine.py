@@ -68,6 +68,7 @@ _COMMAND_PUT_TIMEOUT_S = 30.0
 class DuplexOmniEngine(AsyncOmniEngine):
     """Engine for full-duplex models; sessions run inside ``DuplexOrchestrator``."""
 
+    _stage0_sender_in_orchestrator = True
     plugin: DuplexModelPlugin | None = None
     #: Set by ``_validate_deployment`` from the deploy config before any stage starts.
     duplex_session_config: DuplexSessionRuntimeConfig

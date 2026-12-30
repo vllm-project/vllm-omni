@@ -222,6 +222,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     linear_backend: str
     hf_overrides: Any
     limit_mm_per_prompt: dict[str, Any]
+    mm_encoder_tp_mode: str
     interleave_mm_strings: bool
     renderer_num_workers: int
     media_io_kwargs: dict[str, Any]
@@ -674,6 +675,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     linear_backend: str = "auto"
     hf_overrides: Any = None
     limit_mm_per_prompt: dict[str, Any] | None = None
+    mm_encoder_tp_mode: str | None = None
     # MiniCPM interleaved AV packing and media decode knobs (Daily-Omni).
     interleave_mm_strings: bool | None = None
     renderer_num_workers: int | None = None
@@ -715,6 +717,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     requires_full_payload_input: bool = False
     scheduling_metadata_adapter: str | None = None
     scheduler_window_policy: str | None = None
+    supports_local_pd_rotation: bool = False
     # Upstream ModelConfig inputs that users pass as global CLI flags.
     served_model_name: str | list[str] | None = None
     allowed_local_media_path: str | None = None
@@ -1506,7 +1509,7 @@ _DIFFUSION_MOVED_SHARED_FIELDS = frozenset(
 )
 # Runtime-populated OmniDiffusionConfig state (init=False) that is never
 # user-configurable and therefore not part of the projection.
-_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env", "weight_sharing"})
+_DIFFUSION_INTERNAL_FIELDS = frozenset({"execution_device", "ray_worker_env", "weight_sharing"})
 
 
 _STAGE_DEPLOY_ENGINE_FIELDS: tuple[str, ...] = tuple(_STAGE_DEPLOY_FIELDS)
@@ -1729,6 +1732,7 @@ _DIFFUSION_ENGINE_ADAPTER_METADATA_FIELDS = frozenset(
         "sampling_extra_args_keys",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
+        "supports_local_pd_rotation",
         "session_mode",
     }
 )
@@ -2425,6 +2429,7 @@ def _build_model_config(
     kwargs["model"] = _first_defined(kwargs.get("model"), model)
     kwargs["scheduling_metadata_adapter"] = topology.scheduling_metadata_adapter
     kwargs["scheduler_window_policy"] = topology.scheduler_window_policy
+    kwargs["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(topology)
     if "model_arch" not in kwargs:
         kwargs["model_arch"] = topology.model_arch or pipeline.model_arch or None
     if "trust_remote_code" not in kwargs and deploy.trust_remote_code is not None:
