@@ -104,6 +104,7 @@ def _default_subtalker_sampling_params() -> dict[str, object]:
 class _FakeModelConfig:
     async_chunk: bool = False
     session_mode: str = "turn"
+    recompute_preemption: str = "fail"
     max_model_len: int = 64
     subtalker_sampling_params: dict[str, object] | None = field(default_factory=_default_subtalker_sampling_params)
     stage_connector_config: dict[str, object] | None = None
@@ -1200,6 +1201,7 @@ def test_t7_ngram_frame_proposer_end_to_end_and_runner_handoff():
         (lambda c: setattr(c.speculative_config, "method", "dflash"), "Unsupported Qwen3-Omni Talker"),
         (lambda c: setattr(c.speculative_config, "num_speculative_tokens", 0), "positive num_speculative_tokens"),
         (lambda c: setattr(c.model_config, "async_chunk", True), "async_chunk=False"),
+        (lambda c: setattr(c.model_config, "recompute_preemption", "allow"), "recompute_preemption"),
         (lambda c: setattr(c.model_config, "session_mode", "duplex"), "turn mode only"),
         (lambda c: setattr(c.scheduler_config, "async_scheduling", True), "async_scheduling=False"),
         (lambda c: setattr(c.cache_config, "enable_prefix_caching", True), "enable_prefix_caching=False"),
@@ -1218,6 +1220,14 @@ def test_t8_stage_support_matrix_fail_fast(mutator, match: str):
     mutator(cfg)
     with pytest.raises(ValueError, match=match):
         validate_talker_spec_stage_config(cfg)
+
+
+def test_t8_non_speculative_stage_skips_recompute_preemption_guard():
+    cfg = _FakeVllmConfig(
+        model_config=_FakeModelConfig(recompute_preemption="allow"),
+        speculative_config=None,
+    )
+    validate_talker_spec_stage_config(cfg)
 
 
 @pytest.mark.parametrize(
@@ -1514,6 +1524,7 @@ def test_t10b_talker_spec_deploy_yaml_merges_and_validates(platform: str | None)
 
     assert thinker.yaml_engine_args.get("speculative_config") is None
     assert talker.yaml_engine_args["async_chunk"] is False
+    assert talker.yaml_engine_args["recompute_preemption"] == "fail"
     assert talker.yaml_engine_args["async_scheduling"] is False
     assert talker.yaml_engine_args["enable_prefix_caching"] is False
     assert talker.yaml_engine_args["subtalker_sampling_params"] == {"do_sample": False}
@@ -1528,6 +1539,7 @@ def test_t10b_talker_spec_deploy_yaml_merges_and_validates(platform: str | None)
     vllm_cfg = _FakeVllmConfig(
         model_config=_FakeModelConfig(
             async_chunk=bool(talker.yaml_engine_args["async_chunk"]),
+            recompute_preemption=str(talker.yaml_engine_args["recompute_preemption"]),
             session_mode=talker.session_mode,
             subtalker_sampling_params=talker.yaml_engine_args["subtalker_sampling_params"],
             stage_connector_config=connector_cfg,
@@ -1556,7 +1568,7 @@ def test_t10b_talker_spec_deploy_yaml_merges_and_validates(platform: str | None)
 def test_t10b_real_speculative_config_from_yaml_constructs_talker_speculator():
     from vllm.config import SpeculativeConfig
 
-    import vllm_omni.engine.arg_utils  # noqa: F401 - registers custom speculator config
+    register_speculative_method(QWEN3_OMNI_TALKER_SPEC_METHOD, Qwen3OmniTalkerSpeculatorConfig)
 
     deploy_path = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy" / "qwen3_omni_moe_talker_spec.yaml"
     stages = merge_pipeline_deploy(QWEN3_OMNI_PIPELINE, load_deploy_config(deploy_path))
@@ -1569,6 +1581,7 @@ def test_t10b_real_speculative_config_from_yaml_constructs_talker_speculator():
     vllm_cfg = _FakeVllmConfig(
         model_config=_FakeModelConfig(
             async_chunk=bool(talker.yaml_engine_args["async_chunk"]),
+            recompute_preemption=str(talker.yaml_engine_args["recompute_preemption"]),
             session_mode=talker.session_mode,
             subtalker_sampling_params=talker.yaml_engine_args["subtalker_sampling_params"],
             stage_connector_config=talker.yaml_engine_args.get("stage_connector_config"),

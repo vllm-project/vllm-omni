@@ -246,6 +246,9 @@ def validate_talker_spec_stage_config(vllm_config: VllmConfig) -> None:
         )
 
     model_cfg = vllm_config.model_config
+    # The token stream contains CB0 only; recompute cannot restore residual frames.
+    if getattr(model_cfg, "recompute_preemption", "allow") != "fail":
+        raise ValueError("Qwen3-Omni Talker speculative decoding requires recompute_preemption='fail'.")
     if getattr(model_cfg, "async_chunk", False):
         raise ValueError(
             "Qwen3-Omni Talker speculative decoding currently supports full-payload mode only (async_chunk=False)."
