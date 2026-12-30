@@ -287,7 +287,6 @@ def draw_seeded_codec_ids(
     temperature: torch.Tensor,
     host_temperature: np.ndarray,
     generators: dict[int, torch.Generator],
-    has_topp_only_rows: bool = True,
     use_fp64_gumbel: bool = False,
 ) -> torch.Tensor:
     """Return one codec id per row using per-request seeded exponential draws.
@@ -316,7 +315,8 @@ def draw_seeded_codec_ids(
     # All-greedy steps must not advance the request generators.
     if host_greedy.all():
         return processed_logits.argmax(dim=-1)
-    filtered = apply_top_k_top_p(processed_logits.clone(), top_k, top_p, has_topp_only_rows=has_topp_only_rows)
+    # apply_top_k_top_p mutates logits in place; preserve processed_logits for greedy rows below.
+    filtered = apply_top_k_top_p(processed_logits.clone(), top_k, top_p)
     sampled = random_sample(filtered.softmax(dim=-1, dtype=torch.float32), generators, use_fp64_gumbel)
     if host_greedy.any():
         greedy = temperature.reshape(-1) < _SAMPLING_EPS

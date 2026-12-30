@@ -3,6 +3,7 @@
 """Tests for out of tree registration to OMNI_PIPELINES."""
 
 import json
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -10,9 +11,15 @@ from transformers import PretrainedConfig
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.config_factory import StageConfigFactory, _match_pipeline_key
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, register_pipeline, resolve_pipeline_config
+from vllm_omni.config.pipeline_registry import (
+    OMNI_PIPELINES,
+    legacy_pipeline_capabilities,
+    register_pipeline,
+    resolve_pipeline_config,
+)
 from vllm_omni.config.stage_config import (
     DiffusionStageRole,
+    PipelineCapabilities,
     PipelineConfig,
     StagePipelineConfig,
     load_deploy_config,
@@ -104,6 +111,15 @@ def custom_resolver():
         return build_fake_pipeline_config("resolved_type")
 
     return custom_resolver
+
+
+def test_legacy_capabilities_do_not_guess_between_pipelines(clean_pipeline_registry):
+    base = replace(build_fake_pipeline_config("first"), model_arch="SharedArch")
+    opted_in = replace(base, capabilities=PipelineCapabilities(local_pd_rotation=True))
+    register_pipeline(opted_in)
+    assert legacy_pipeline_capabilities(base.model_arch) == opted_in.capabilities
+    register_pipeline(base, "second")
+    assert legacy_pipeline_capabilities(base.model_arch) == PipelineCapabilities()
 
 
 def test_register_pipeline_config(clean_pipeline_registry):
@@ -216,6 +232,16 @@ def test_wan_egd_topology_and_deploy_wiring():
     assert deploy.stages[1].input_connectors == {"from_stage_0": "wan_encode_connector"}
     assert deploy.stages[1].output_connectors == {"to_stage_2": "wan_latent_connector"}
     assert deploy.stages[2].input_connectors == {"from_stage_1": "wan_latent_connector"}
+
+    eg_cpu = load_deploy_config("vllm_omni/deploy/wan2_2_eg_cpu_nixl.yaml")
+    assert eg_cpu.pipeline == "wan2_2_eg"
+    assert eg_cpu.connectors is not None
+    assert set(eg_cpu.connectors) == {"wan_encode_connector"}
+    assert [stage.devices for stage in eg_cpu.stages] == ["cpu", "0,1,2,3"]
+    assert eg_cpu.stages[0].num_replicas == 1
+    assert eg_cpu.stages[0].tensor_parallel_size == 1
+    assert eg_cpu.stages[1].num_replicas == 2
+    assert eg_cpu.stages[1].tensor_parallel_size == 4
 
 
 def test_omni_pipelines_sorted_alphabetically():

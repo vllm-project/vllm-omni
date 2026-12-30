@@ -48,6 +48,14 @@ class Magi2MoEConfig:
 
 
 @dataclass(frozen=True)
+class Magi2NpuOptions:
+    """Startup options for MAGI-2 Preview."""
+
+    rms_norm_bf16: bool = field(default=False, metadata={"env": "MAGI2_NPU_RMS_NORM_BF16"})
+    ulysses_overlap: bool = field(default=False, metadata={"env": "MAGI2_ULYSSES_OVERLAP"})
+
+
+@dataclass(frozen=True)
 class Magi2PreviewConfig:
     num_layers: int = 40
     hidden_size: int = 3072
@@ -64,6 +72,7 @@ class Magi2PreviewConfig:
     attention_gating: bool = True
     mhc: Magi2MHCConfig = field(default_factory=Magi2MHCConfig)
     moe: Magi2MoEConfig = field(default_factory=Magi2MoEConfig)
+    npu: Magi2NpuOptions = field(default_factory=Magi2NpuOptions)
 
     @property
     def num_attention_heads(self) -> int:

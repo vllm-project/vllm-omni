@@ -7,12 +7,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
+import numpy as np
 import torch
+from vllm.exceptions import VLLMValidationError
 
 if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 
 MM_RNG_ITEM_KEY = "mm_rng_item"
+
+
+def validate_vae_generator_seed(seed: object, model_name: str) -> int:
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or not -(2**63) <= seed < 2**63:
+        raise VLLMValidationError(f"{model_name} vae_generator_seed must be a signed 64-bit integer")
+    return int(seed)
 
 
 def tag_mm_rng_item(item: "MultiModalKwargsItem", modality: str, handle: int, mm_index: int) -> "MultiModalKwargsItem":

@@ -169,10 +169,13 @@ class AuraDuplexPlugin(DuplexModelPlugin):
 
     plugin_id = "aura"
     private_runtime_config_keys = _PRIVATE_KEYS
-    # A timed-out call stays in aura_tool_batch until something settles it.
-    # The shared notice is that settlement, so the calls that did return can
-    # still follow up. Cancel and epoch-change keep the default no-op.
-    abandoned_tool_call_reasons = frozenset({ToolCallAbandonReason.TIMEOUT})
+    abandoned_tool_call_reasons = frozenset(
+        {
+            ToolCallAbandonReason.TIMEOUT,
+            ToolCallAbandonReason.CLIENT_CANCELLED,
+            ToolCallAbandonReason.CLIENT_FAILED,
+        }
+    )
     stages: AuraStageLayout = AURA_STAGE_LAYOUT
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
