@@ -1389,6 +1389,12 @@ Non-empty `tools` on a `none` model is refused with `tools_unsupported`.
 `tool_choice` other than `auto` is refused with `unsupported_tool_choice`, because
 no duplex model honours it.
 
+Qwen3-Omni and Nemotron VoiceChat can emit a function name outside the
+declared `tools`. The server publishes the call so the client can settle
+it. Only register handlers you intend to run. If the client cannot handle
+a call, send `function_call.cancel` with its `call_id` and `reason: "failed"`.
+`DuplexToolRunner` does this automatically when no handler matches the name.
+
 **Client library.** `DuplexClientBase.send_function_call_output` and `cancel_function_call`
 send these events. `vllm_omni.clients.tool_calls.DuplexToolRunner` runs each tool
 in its own task, so audio keeps streaming. A handler must return a `str`: anything

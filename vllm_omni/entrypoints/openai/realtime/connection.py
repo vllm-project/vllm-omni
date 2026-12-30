@@ -148,6 +148,10 @@ def _is_prompt_limit_error(exc: VLLMValidationError) -> bool:
     return exc.parameter in {"input_text", "input_tokens"}
 
 
+class _UnmatchedToolResultsError(VLLMValidationError):
+    """This input has no renderable messages after matching tool results."""
+
+
 class _RealtimeRequestError(ValueError):
     """Realtime error carrying the OpenAI error-envelope fields."""
 
@@ -1200,18 +1204,25 @@ class OpenAIFullDuplexConnection:
 
         low = 1
         high = len(all_items)
-        feasible_index: int | None = None
+        feasible: list[types.ConversationItem] | None = None
         while low < high:
             middle = (low + high) // 2
-            items = all_items[middle:]
-            engine_input, total = await probe_prompt(items)
+            candidate = all_items[middle:]
+            try:
+                engine_input, total = await probe_prompt(candidate)
+            except _UnmatchedToolResultsError:
+                high = middle
+                continue
+            items = candidate
             if total <= target:
                 high = middle
-                feasible_index = middle
+                feasible = candidate
             else:
                 low = middle + 1
 
-        if feasible_index != low:
+        if feasible is not None:
+            return feasible
+        if low == len(all_items):
             items = all_items[low:]
             engine_input, total = await probe_prompt(items)
 
@@ -1620,9 +1631,10 @@ class OpenAIFullDuplexConnection:
                 entry = pending_tool_calls.get(tc.index)
                 if entry is None:
                     tool_call_seen = True
+                    reused = any(call["call_id"] == tc.id for call in pending_tool_calls.values())
                     entry = {
                         "item_id": _gen_id("item"),
-                        "call_id": tc.id or _gen_id("call"),
+                        "call_id": s.new_function_call_id(None if reused else tc.id),
                         "name": tc.function.name if tc.function else None,
                         "arguments": "",
                         "output_index": next_output_index,
@@ -2428,8 +2440,11 @@ class OpenAIFullDuplexConnection:
         if effective_instructions:
             messages.append({"role": "system", "content": effective_instructions})
 
+        pending_call_ids: set[str] = set()
         for item in effective_items:
             if item.type == "function_call":
+                if item.call_id:
+                    pending_call_ids.add(item.call_id)
                 # Some chat templates iterate message content unconditionally.
                 messages.append(
                     {
@@ -2446,6 +2461,9 @@ class OpenAIFullDuplexConnection:
                 )
                 continue
             if item.type == "function_call_output":
+                if item.call_id not in pending_call_ids:
+                    continue
+                pending_call_ids.remove(item.call_id)
                 messages.append({"role": "tool", "tool_call_id": item.call_id, "content": item.output})
                 continue
 
@@ -2481,6 +2499,12 @@ class OpenAIFullDuplexConnection:
                 text = "".join(part.text for part in item.content if part.type == "input_text" and part.text)
                 if text:
                     messages.append({"role": "system", "content": text})
+
+        if not messages and any(item.type == "function_call_output" for item in effective_items):
+            raise _UnmatchedToolResultsError(
+                "No matching function call for the supplied tool results. Include the call before its result.",
+                parameter="input",
+            )
 
         # Prompt-length probes reserve output tokens themselves. Pin
         # ChatCompletionRequest.build_tok_params leaves max_output_tokens

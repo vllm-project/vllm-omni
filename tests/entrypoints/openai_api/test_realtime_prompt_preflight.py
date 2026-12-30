@@ -1793,6 +1793,174 @@ def test_generated_calls_stay_visible_without_reviving_a_hidden_prefix(prefix_id
     assert [item.id for item in session.model_context_items()] == ["first", "second", prefix_id, "third"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["paired", "orphan", "truncated_pending"])
+async def test_parser_reuses_an_id_only_after_a_completed_exchange(monkeypatch, prior) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+    stale = types.RealtimeConversationItemFunctionCallOutput(
+        id="old", type="function_call_output", call_id="call_1", output="stale"
+    )
+    if prior != "orphan":
+        connection.session.insert_item(
+            types.RealtimeConversationItemFunctionCall(
+                type="function_call", name="get_time", call_id="call_1", arguments="{}"
+            )
+        )
+    if prior != "truncated_pending":
+        connection.session.insert_item(stale)
+    question = _message_item("question")
+    connection.session.insert_item(question)
+    if prior == "truncated_pending":
+        connection.session.commit_model_context_items([question])
+    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+
+    [call_id] = [
+        e["call_id"] for e in _websocket_events(websocket) if e["type"] == "response.function_call_arguments.done"
+    ]
+    assert (call_id == stale.call_id) is (prior == "paired")
+    if prior == "truncated_pending":
+        connection.session.insert_item(stale)
+    connection.session.insert_item(stale.model_copy(update={"id": "new", "call_id": call_id, "output": "fresh"}))
+    await connection._build_full_prompt(items=connection.session.model_context_items())
+    messages = connection.chat_handler.renderer.conversations[-1]
+    expected = ["stale", "fresh"] if prior == "paired" else ["fresh"]
+    assert [m["content"] for m in messages if m["role"] == "tool"] == expected
+
+
+@pytest.mark.asyncio
+async def test_calls_sharing_a_parser_id_in_one_response_get_distinct_ids(monkeypatch) -> None:
+    class RepeatingParser(_ToolCallResponseParser):
+        def parse_delta(self, *args, **kwargs):
+            delta = super().parse_delta(*args, **kwargs)
+            delta.tool_calls.append(SimpleNamespace(index=1, id="call_1", function=delta.tool_calls[0].function))
+            return delta
+
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(RepeatingParser()))
+    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+    ids = [
+        event["call_id"]
+        for event in _websocket_events(websocket)
+        if event["type"] == "response.function_call_arguments.done"
+    ]
+    assert len(ids) == 2 and ids[0] == "call_1" and ids[1] != ids[0]
+    assert [i.call_id for i in connection.session.items if i.type == "function_call"] == ids
+
+
+@pytest.mark.asyncio
+async def test_unmatched_outputs_stay_in_history_until_their_call_is_visible() -> None:
+    connection = _make_run_connection(_FakeWebSocket())
+    session = connection.session
+    session.insert_item(_message_item("user"))
+    for result in ("first", "duplicate"):
+        await connection._handle_item_create(
+            types.ConversationItemCreateEvent(
+                type="conversation.item.create",
+                item=types.RealtimeConversationItemFunctionCallOutput(
+                    type="function_call_output", id=result, call_id="clock", output=result
+                ),
+            )
+        )
+
+    async def rendered_results():
+        await connection._build_full_prompt(items=session.model_context_items())
+        return [m["content"] for m in connection.chat_handler.renderer.conversations[-1] if m["role"] == "tool"]
+
+    assert await rendered_results() == []
+    assert [item.id for item in session.items] == ["user", "first", "duplicate"]
+    call = types.RealtimeConversationItemFunctionCall(
+        id="fc", type="function_call", name="get_time", call_id="clock", arguments="{}"
+    )
+    session.insert_function_call(call, "duplicate")
+    assert await rendered_results() == ["first"]
+    session.remove_item("fc")
+    assert await rendered_results() == []
+
+
+@pytest.mark.asyncio
+async def test_imported_tool_results_match_once_per_call_in_the_selected_window() -> None:
+    connection, renderer = _make_connection()
+
+    def call(call_id):
+        return types.RealtimeConversationItemFunctionCall(
+            type="function_call", name="lookup", call_id=call_id, arguments="{}"
+        )
+
+    def result(call_id, output):
+        return types.RealtimeConversationItemFunctionCallOutput(
+            type="function_call_output", call_id=call_id, output=output
+        )
+
+    items = [
+        call("a"),
+        call("b"),
+        result("b", "B"),
+        result("a", "A"),
+        result("a", "extra"),
+        call("a"),
+        result("a", "A2"),
+    ]
+    for start, expected in [(0, [("b", "B"), ("a", "A"), ("a", "A2")]), (1, [("b", "B"), ("a", "A2")])]:
+        await connection._build_full_prompt(items=items[start:])
+        assert [
+            (m["tool_call_id"], m["content"]) for m in renderer.conversations[-1] if m["role"] == "tool"
+        ] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_message", [False, True])
+async def test_prompt_truncation_does_not_render_a_result_without_its_call(earlier_message) -> None:
+    connection, renderer = _make_connection()
+    if earlier_message:
+        connection.session.insert_item(_message_item("older"))
+    call = types.RealtimeConversationItemFunctionCall(type="function_call", name="lookup", call_id="x", arguments="{}")
+    result = types.RealtimeConversationItemFunctionCallOutput(type="function_call_output", call_id="x", output="old")
+    user = _message_item("latest")
+    for item in (call, result, user):
+        connection.session.insert_item(item)
+    selected = await connection._truncate_prompt_items(connection._resolve_response(None))
+    assert selected == [result, user]
+    await connection._build_full_prompt(items=selected)
+    assert [m["role"] for m in renderer.conversations[-1]] == ["user"]
+
+
+@pytest.mark.asyncio
+async def test_result_only_input_without_a_matching_call_returns_a_client_error() -> None:
+    websocket = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=websocket)
+    connection.session.insert_item(
+        types.RealtimeConversationItemFunctionCallOutput(type="function_call_output", call_id="clock", output="12:00")
+    )
+    assert await _create_response(connection) == []
+    assert renderer.conversations == []
+    error = _websocket_events(websocket)[-1]["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "No matching function call" in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pair_tokens", [45, 90, 110])
+async def test_truncation_search_reaches_the_call_before_a_result_only_suffix(pair_tokens) -> None:
+    connection, renderer = _make_connection()
+    renderer.token_counts = {3: 120, 2: pair_tokens}
+    renderer.errors[0] = VLLMValidationError("Cannot render an empty conversation", parameter="messages")
+    session = connection.session
+    session.insert_item(_message_item("older"))
+    session.insert_item(
+        types.RealtimeConversationItemFunctionCall(type="function_call", name="lookup", call_id="x", arguments="{}")
+    )
+    session.insert_item(
+        types.RealtimeConversationItemFunctionCallOutput(type="function_call_output", call_id="x", output="42")
+    )
+    selected = await connection._truncate_prompt_items(connection._resolve_response(None))
+    assert selected == (session.items[1:] if pair_tokens <= connection.engine.model_config.max_model_len else None)
+    assert renderer.message_counts == [3, 2]
+    assert [m["role"] for m in renderer.conversations[-1]] == ["assistant", "tool"]
+
+
 def test_early_tool_result_follows_its_call_even_with_a_live_predecessor() -> None:
     session = AudioFullDuplexSessionState()
     session.insert_item(_message_item("msg_1"))

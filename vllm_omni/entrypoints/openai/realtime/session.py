@@ -219,6 +219,30 @@ class AudioFullDuplexSessionState:
             self.model_context_first_item_id = item.id
         return pos
 
+    def _unpaired_tool_item(self, call_id: str | None, start: int, stop: int) -> int | None:
+        """Find a result without an earlier call, or a call still waiting for its result."""
+        pending = None
+        for i in range(start, stop):
+            existing = self.items[i]
+            if existing.type == "function_call" and existing.call_id == call_id:
+                pending = i
+            elif existing.type == "function_call_output" and existing.call_id == call_id:
+                if pending is None:
+                    return i
+                pending = None
+        return pending
+
+    def new_function_call_id(self, proposed: str | None) -> str:
+        """Keep a parser ID unless it would bind a new call to an earlier unmatched item."""
+        if not proposed:
+            return _gen_id("call")
+        start = self._model_context_start_index()
+        if self._unpaired_tool_item(proposed, 0, start) is not None:
+            return _gen_id("call")
+        if self._unpaired_tool_item(proposed, start, len(self.items)) is not None:
+            return _gen_id("call")
+        return proposed
+
     def insert_function_call(
         self, item: types.RealtimeConversationItemFunctionCall, previous_item_id: str | None
     ) -> str | None:
@@ -226,16 +250,9 @@ class AudioFullDuplexSessionState:
         previous = self.find_item_index(previous_item_id) if previous_item_id is not None else -1
         start = self._model_context_start_index()
         pos = len(self.items) if previous is None else max(start, previous + 1)
-        awaiting_result = False
-        for i in range(start, pos):
-            existing = self.items[i]
-            if existing.type == "function_call" and existing.call_id == item.call_id:
-                awaiting_result = True
-            elif existing.type == "function_call_output" and existing.call_id == item.call_id:
-                if not awaiting_result:
-                    pos = i
-                    break
-                awaiting_result = False
+        unpaired = self._unpaired_tool_item(item.call_id, start, pos)
+        if unpaired is not None and self.items[unpaired].type == "function_call_output":
+            pos = unpaired
         predecessor = self.items[pos - 1].id if pos else None
         self._insert_item_at(item, pos)
         if pos == start:
