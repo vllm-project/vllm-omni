@@ -41,6 +41,7 @@ CUDA_BOOTSTRAP_STEPS = Path(".buildkite/cuda/bootstrap-upload-steps.yml")
 NPU_BOOTSTRAP_STEPS = Path(".buildkite/npu/bootstrap-upload-steps.yml")
 CUDA_READY_YAML = Path(".buildkite/cuda/test-ready.yml")
 NIGHTLY_YAML = Path(".buildkite/cuda/test-nightly.yml")
+NPU_SEED_TTS_KEY = "nightly-omni-qwen3-omni-npu-async-prefix-seed-tts"
 BOOTSTRAP_STEPS_TEMPLATE = """steps:
   - key: image-build
   - key: upload-ready-pipeline
@@ -83,14 +84,10 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-minicpmo-4-5-a5", "ready-minicpmo-4-5-a5", "image-build-a5"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-npu-ipc-weight-sharing", "ready-npu-ipc-weight-sharing", "image-build-a2"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test-310p", "ready-platforms-test-310p", "image-build-310p"),
-        (
-            NPU_BOOTSTRAP_STEPS,
-            "/ci-npu nightly-omni-performance-async-chunk",
-            "nightly-omni-performance-async-chunk",
-            "image-build-a3",
-        ),
+        (NPU_BOOTSTRAP_STEPS, f"/ci-npu {NPU_SEED_TTS_KEY}", NPU_SEED_TTS_KEY, "image-build-a3"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu lingbot-npu-nightly-accuracy", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-cuda ready-platforms-test", None, None),
     ],
@@ -392,8 +389,8 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
                 [
                     ("selected", "ready-platforms-test | ready/ready-npu-ipc-weight-sharing"),
                     ("old-head", "ready-platforms-test"),
-                    ("invalid-job", "nightly/nightly-omni-performance-async-chunk"),
-                    ("missing", "nightly-omni-performance-async-chunk"),
+                    ("invalid-job", f"nightly/{NPU_SEED_TTS_KEY}"),
+                    ("missing", NPU_SEED_TTS_KEY),
                     ("review-missing", "ready-platforms-test | ready/renamed-job"),
                 ],
             ),
@@ -780,6 +777,7 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
 
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     sources = (
+        "vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py",
         "vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py",
         "vllm_omni/platforms/npu/models/minicpmo_worker.py",
         "vllm_omni/platforms/npu/models/minicpmo_runner.py",
@@ -792,6 +790,7 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     jobs = {
         "ready": {
             "Omni · MiniCPM-o 4.5 Test",
+            "Omni · MiniCPM-o 4.5 Online Test (A5)",
             "Omni · MiniCPM-o 4.5 Duplex Test",
             "Omni · MiniCPM-o 4.5 Perf Test",
         },

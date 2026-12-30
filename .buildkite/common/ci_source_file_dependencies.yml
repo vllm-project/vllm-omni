@@ -344,6 +344,7 @@ x-minicpmo-4-5-perf: &minicpmo_perf
 
 x-minicpmo-4-5-ascend: &minicpmo_4_5_ascend
   - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
+  - vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py
   - vllm_omni/platforms/npu/minicpmo_shared_kv.py
   - vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py
   - vllm_omni/platforms/npu/models/minicpmo_worker.py
@@ -974,11 +975,7 @@ source_file_dependencies:
     - tests/e2e/accuracy/qwen3_omni/
     - vllm_omni/benchmarks/validation.py
     - .buildkite/amd/scripts/assert-pytest-collection.sh
-    - .buildkite/amd/scripts/run-qwen3-omni-rocm-nightly.sh
-    - vllm_omni/benchmarks/data_modules/random_multi_modal_dataset.py
     - tests/dfx/perf/scripts/run_benchmark.py
-    - tests/dfx/perf/tests/test_qwen3_omni_async_chunk.json
-    - tests/dfx/perf/tests/test_qwen3_omni_no_async_chunk.json
     - tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json
 
   omni_qwen3_omni_duplex_perf:
@@ -1026,7 +1023,6 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/native_rejection_sampler.py
     - docker/Dockerfile.npu.ci
     - docker/check_npu_vllm.py
-    - docker/install_npu_vllm.sh
     - requirements/npu.txt
     - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh
@@ -1035,7 +1031,6 @@ source_file_dependencies:
     - docker/Dockerfile.npu
     - docker/Dockerfile.npu.ci
     - docker/check_npu_vllm.py
-    - docker/install_npu_vllm.sh
     - requirements/npu.txt
     - requirements/npu-test.txt
     - vllm_omni/diffusion/attention/parallel/
