@@ -375,7 +375,7 @@ async def test_omni_run_server_worker_disables_ws_deflate_by_default_for_duplex(
 
     monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
     monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: app)
-    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args, engine_tasks: asyncio.sleep(0))
     monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda *, on_expire: asyncio.sleep(0))
     monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
