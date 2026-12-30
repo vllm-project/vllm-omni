@@ -160,11 +160,14 @@ def tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[
         positions: dict[int, int] = {}
         position = max(start, left)
         for answer in range(position, min(end, right)):
-            for exchange in snapshot.tool_exchanges[answer]:
+            exchanges = snapshot.tool_exchanges[answer]
+            for exchange in exchanges:
                 source = exchange.source_id
                 origin = positions.get(source, answer) if source is not None else answer
                 position = max(position, origin)
                 steps.setdefault(min(position + 1, answer), []).append((position, exchange))
+            if exchanges:
+                position = answer
             positions[snapshot.source_ids[answer]] = answer
     return steps
 

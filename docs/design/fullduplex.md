@@ -3321,8 +3321,9 @@ assistant message, followed by their results in delivery order, even if
 another response delivered a result in between. A result from an
 earlier turn stays with the answer that consumed it. When results
 trigger separate answers, each new batch follows the previously
-committed results, even if it came from an earlier question. Playback
-and compression preserve that order.
+committed answer, even if it came from an earlier question or shares
+a response ID with a call used by that answer. Playback and compression
+preserve that order.
 Deleting the answer or originating item removes the corresponding steps
 and invalidates affected summaries.
 

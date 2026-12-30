@@ -39,8 +39,9 @@ an answer has used it. After that, a result longer than 256 characters is cut
 to its first 64 and marked, so put what later questions need first, for example
 an order number. A tool that only looks something up can also be called again.
 Say in each tool's description what its result contains. Otherwise the model
-may call the tool again just to find out. The server doesn't hold back a
-repeated call, so ask the user before the same order or message goes out twice.
+may call the tool again just to find out. The server allows a repeat after
+a call succeeds, so ask the user before the same order or message goes out
+twice.
 Playback acknowledgement, interruption handling and explicit deletion still
 determine which source records are effective.
 
