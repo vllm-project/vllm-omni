@@ -98,6 +98,21 @@ def test_o55_turn_handoff_uses_only_current_reply(prompt_ids, stop):
     torch.testing.assert_close(hidden, latent[len(prompt_ids) : -1])
 
 
+@pytest.mark.parametrize(
+    "prompt_ids,spoken_from",
+    [([101, 151703, 102, 103], 2), ([151703, 101, 151703, 102], 3), ([101, 102, 151703], 3), ([101, 102], 2)],
+    ids=["prefilled", "last_marker", "opens_at_prompt_end", "no_marker"],
+)
+def test_turn_handoff_speaks_the_text_prefilled_after_tts_bos(prompt_ids, spoken_from) -> None:
+    full_ids = [*prompt_ids, 11, 12, 151645]
+    latent = torch.arange(len(full_ids), dtype=torch.float32).reshape(-1, 1)
+    source = _output(prompt_ids=prompt_ids, output_ids=[11, 12, 151645], latent=latent)
+    info = llm2tts([source], prompt=[{}])[0]["model_intermediate_buffer"]
+    assert info["ids"]["tts"] == full_ids[spoken_from:-1]
+    hidden = torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"]))
+    torch.testing.assert_close(hidden, latent[spoken_from:-1])
+
+
 def test_plain_chat_handoff_uses_full_text_and_latent_after_streaming() -> None:
     latent = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     source = _output(prompt_ids=[101, 102], output_ids=[12], latent=latent)

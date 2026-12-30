@@ -1314,7 +1314,11 @@ def llm2tts(
             tts_end_ids.update(turn_tts_end_ids)
 
         tts_bos_idx = None
-        search_start = max(0, prompt_token_ids_len - 1)
+        # A 4.5 turn template may put the start of the reply after <|tts_bos|>,
+        # and that text is spoken too. Duplex prompts hold earlier units, and
+        # 5.5 speaks only the generated reply.
+        whole_prompt = not is_native_duplex_handoff and not unit_aligned
+        search_start = 0 if whole_prompt else max(0, prompt_token_ids_len - 1)
         for idx_t in range(search_start, len(full_token_ids)):
             if full_token_ids[idx_t] == tts_bos_id:
                 tts_bos_idx = idx_t + 1
