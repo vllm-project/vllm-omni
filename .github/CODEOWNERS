@@ -3,10 +3,13 @@
 # see docs/community/governance.md#reviewer-routing.
 #
 # Routing rules:
-# 1. Keep at most 2 active reviewers per rule to avoid broadcast fatigue and bystander diffusion.
-# 2. Do not add repository-wide catch-all rules (*, /tests/, /docs/, /recipes).
+# 1. Keep at most 2 active reviewers per module rule to avoid broadcast fatigue and bystander diffusion.
+# 2. Unmatched paths fall back to the default owners (*); avoid broad catch-all rules on /tests/, /docs/, or /recipes.
 # 3. Last-match-wins: more specific sub-paths must stay AFTER broader parent paths.
 # 4. Review assignments rotate every 30 days based on actual in-module review activity.
+
+# Default owners (fallback reviewers for all files)
+* @Gaohan123 @hsliuustc0106 @ywang96
 
 # Repository operations & agent skills
 /.github/ @hsliuustc0106
@@ -34,7 +37,7 @@
 /vllm_omni/entrypoints/ @linyueqian @natureofnature
 /vllm_omni/protocol/ @linyueqian @SamitHuang
 /vllm_omni/errors.py @linyueqian
-/vllm_omni/benchmarks/ @yenuo26 @psv666
+/vllm_omni/benchmarks/ @yenuo26 @amy-why-3459
 
 # OmniConnector (inter-stage transport)
 /vllm_omni/distributed/ @natureofnature
