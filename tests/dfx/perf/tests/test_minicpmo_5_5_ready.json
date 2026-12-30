@@ -1,0 +1,42 @@
+[
+  {
+    "test_name": "test_minicpmo_5_5_ready",
+    "description": "Seed-TTS turn serving on two H100s or two Ascend A3 NPUs using minicpmo_5_5.yaml with VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn. Require valid audio duration, TTFP and RTF for every prompt at each concurrency. Latency and throughput thresholds await hardware calibration.",
+    "mark": [
+      {"hardware_marks": {"res": {"cuda": "H100", "npu": "A3"}, "num_cards": 2}},
+      "core_model",
+      "omni"
+    ],
+    "server_params": {
+      "model": "openbmb/MiniCPM-o-5_5",
+      "stage_config_name": "minicpmo_5_5.yaml",
+      "extra_cli_args": [
+        "--trust-remote-code",
+        "--stage-init-timeout", "1800",
+        "--init-timeout", "1800"
+      ]
+    },
+    "benchmark_params": [
+      {
+        "dataset_name": "seed-tts",
+        "dataset_path": "zhaochenyang20/seed-tts-eval@8f5e1aa2a35d42f42e940074c1983358b9491f89",
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "num_prompts": [10, 80, 160],
+        "max_concurrency": [1, 8, 16],
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "seed_tts_locale": "en",
+        "omni_fail_fast_on_timeout": true,
+        "require_audio_coverage": true,
+        "extra_body": {
+          "modalities": ["text", "audio"],
+          "chat_template_kwargs": {"enable_thinking": false, "use_tts_template": true}
+        },
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "baseline": {}
+      }
+    ]
+  }
+]

@@ -545,7 +545,8 @@ confirmed fix for recognition errors or post-commit drain timeouts.
 
 ### MiniCPM-o 5.5
 
-Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
+On vLLM 0.36.0, vLLM-Omni registers MiniCPM-o 5.5 support at import time.
+If vLLM already provides `MiniCPMO5_5`, vLLM-Omni uses that implementation.
 Set `MODEL_PATH` to a checkpoint with
 `text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
 starts three-stage realtime speech with CUDA graphs and pipelined
@@ -595,6 +596,56 @@ For FP32, set `tts_flow_fp16` and `tts_hift_fp16` to `false`.
 To reduce startup memory, set `tts_warmup_variable_chunks: false`.
 To disable graph capture entirely for the vocoder, set
 `tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
+
+For the TP1 launch below, use a fresh Linux x86-64 environment with Python
+3.12 and a driver that supports CUDA 13.2. On supported hardware with an
+older driver, activate NVIDIA’s CUDA 13.2 forward-compatibility libraries
+for this shell before starting the server. For example, when the matching
+`cuda-compat-13-2` package is installed, prepend
+`/usr/local/cuda-13.2/compat` to `LD_LIBRARY_PATH`.
+
+The stock vLLM 0.36.0 wheel lacks the 5.5 model.
+Backport the Python changes from [vLLM #76852](https://github.com/vllm-project/vllm/pull/76852)
+to that wheel to keep the scheduler metrics imports and dummy-run arguments
+compatible with this Omni checkout. Importing `MiniCPMO5_5` alone does not
+check those interfaces.
+
+Run from the repository root. The following commands patch only a disposable
+environment. The filter drops three lines of unchanged diff context for a
+function absent from 0.36.0. Check the resulting patch before applying it.
+
+```bash
+set -euo pipefail
+work=$(mktemp -d)
+uv venv --managed-python --python 3.12.14 "$work/env"
+source "$work/env/bin/activate"
+VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --link-mode copy --torch-backend cu132 \
+    vllm==0.36.0 transformers==5.22.0 .
+rev=d3e0270018e5f77054b3de951855007238176cd9
+curl -fsSL "https://github.com/vllm-project/vllm/commit/$rev.diff" \
+    | sed '/^ def _select_joint_schema_head(/,/^ ) -> bool:$/d' > "$work/model.diff"
+echo "6b2e8fa6fdb2b8c2ddf2bd15841eb380c5f3d151d22b2657ffa44657b5994fca  $work/model.diff" | sha256sum -c -
+site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+git -C "$site" apply --include='vllm/*' --recount --unidiff-zero "$work/model.diff"
+python -c 'from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5; from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler'
+```
+
+Set `MODEL_PATH` to a local snapshot of `openbmb/MiniCPM-o-5_5` (revision
+`b2edea784972888c43d42ce5c76d97ea5814d4b9`). For text and tool calls on a
+single 96 GB NVIDIA RTX PRO 6000, launch the BF16 Thinker with a
+32,768-token context.
+
+```bash
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker_tp1 \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --host 127.0.0.1 --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800
+```
+
+This profile captures a CUDA graph for single-request decode. Prefill and
+audio encoding stay eager. It retains eight session slots, but only a single
+active session was tested. For a custom YAML, set `cudagraph_mode` to
+`FULL_DECODE_ONLY` explicitly. Setting `enforce_eager: false` alone can
+select a graph mode that the duplex Thinker rejects.
 
 For the previous eight-session, text-only TP2 deployment, set
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`. This runs the BF16 Thinker
