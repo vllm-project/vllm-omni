@@ -198,6 +198,41 @@ async def test_replacement_serves_after_old_client_queues_death(stage_type, orch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+async def test_abort_failure_evicts_only_the_client_that_handled_it(replace, orchestrator_factory, monkeypatch) -> None:
+    old = FakeStageClient(final_output=True)
+    new = FakeStageClient(final_output=True)
+    processor = FakeOutputProcessor()
+    pools = _build_stage_pools([[old]], output_processors=[processor])
+    pool = pools[0]
+    dispatched = threading.Event()
+
+    async def fail_abort(request_ids):
+        assert request_ids == ["abort-me"]
+        await asyncio.sleep(0)
+        if replace:
+            pool.add_client("new", new, replica_id=0)
+        asyncio.get_running_loop().call_soon(dispatched.set)
+        raise EngineDeadError("abort failed")
+
+    monkeypatch.setattr(old, "abort_requests_async", fail_abort)
+    monkeypatch.setattr(
+        processor,
+        "process_outputs",
+        lambda *args, **kwargs: SimpleNamespace(request_outputs=[], reqs_to_abort=["abort-me"]),
+    )
+    fixture = orchestrator_factory([old], stage_pools=pools)
+    try:
+        old.push_engine_core_outputs(_engine_core_outputs("abort-me", 1.0))
+        await _wait_for(dispatched.is_set)
+        assert pool.clients[0] is (new if replace else None)
+        assert new.shutdown_calls == 0
+        assert old.shutdown_calls == (0 if replace else 1)
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
 async def test_replica_attached_at_runtime_is_read_without_waiting_for_reconcile_tick(
     orchestrator_factory, monkeypatch
 ) -> None:

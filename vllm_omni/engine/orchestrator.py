@@ -1881,10 +1881,11 @@ class OrchestratorBase:
                     )
                     raise error
 
+                pool = self.stage_pools[stage_id]
+                processing_client = pool.clients[replica_id]
                 raw_terminal_request_ids: set[str] = set()
                 try:
                     if kind == "diffusion":
-                        pool = self.stage_pools[stage_id]
                         if self._absorb_diffusion_metrics(stage_id, replica_id, payload):
                             self._orch_monitor.note_loop(idle=False)
                             continue
@@ -1899,7 +1900,7 @@ class OrchestratorBase:
                 except asyncio.CancelledError:
                     raise
                 except EngineDeadError as e:
-                    if replica_id in self.stage_pools[stage_id].live_replica_ids():
+                    if processing_client is not None and pool.clients[replica_id] is processing_client:
                         await self._handle_dead_replica(stage_id, replica_id, e)
                     _reconcile_readers()
                     continue
