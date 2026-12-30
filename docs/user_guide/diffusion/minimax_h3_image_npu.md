@@ -34,6 +34,21 @@ To keep AdaLN weights resident, pass
 does not disable the projection cache. Explicitly enabling it with quantization,
 DiT offload or HSDP remains an error.
 
+## Optional long-sequence packed attention
+
+For the four-device command above on Ascend 910B3, pass
+`--diffusion-attention-backend TORCH_SDPA` and
+add `"npu_h3_long_bsnd": true` to the `--additional-config` JSON to enable
+packed BSND attention for a padded Q/K/V shape of `[1, 16768, 14, 128]`.
+This is a post-Ulysses shape. The local sequence has 4,192 rows.
+The kernel keeps all query rows and uses only the valid key and value rows.
+The path requires BF16, packed padding metadata, non-causal attention,
+no explicit mask and no Ulysses overlap chunks.
+
+The existing 4,096 through 8,192 token dispatch is unchanged. Other lengths
+outside that range use the standard SDPA fallback. Omit the option to
+keep the original dispatch for every length.
+
 ## VAE options
 
 Pass these options through `--additional-config`:

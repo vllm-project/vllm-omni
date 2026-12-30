@@ -15,6 +15,27 @@ _FRACTAL_NZ = 29
 
 
 class _MiniMaxH3ImageNPUSDPA(SDPAImpl):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
+
+        config = get_current_diffusion_config_or_none()
+        self._long_bsnd = False
+        if config is None or (config.additional_config or {}).get("npu_h3_long_bsnd") is not True:
+            return
+        import torch_npu
+
+        parallel = config.parallel_config
+        self._long_bsnd = (
+            config.model_class_name == "MiniMaxH3ImagePipeline"
+            and config.num_gpus == 4
+            and parallel.tensor_parallel_size == 1
+            and parallel.ulysses_degree == 4
+            and parallel.sequence_parallel_size == 4
+            and parallel.ulysses_overlap_chunks == 0
+            and torch_npu.npu.get_device_name(torch_npu.npu.current_device()) == "Ascend910B3"
+        )
+
     def forward_npu(
         self,
         query: torch.Tensor,
@@ -39,11 +60,16 @@ class _MiniMaxH3ImageNPUSDPA(SDPAImpl):
             or not 0 < padding.kv_length <= key.shape[1]
             or query.shape[2:] != key.shape[2:]
             or key.shape != value.shape
-            or not 4096 <= query.shape[1] <= 8192
+            or not (
+                4096 <= query.shape[1] <= 8192
+                or (self._long_bsnd and query.shape[1:] == (16768, 14, 128) and key.shape == query.shape)
+            )
         ):
             return super().forward_npu(query, key, value, attn_metadata)
         import torch_npu
 
+        if query.shape[1] == 16768:
+            logger.info_once("Using MiniMax H3 Image packed BSND at 16768 tokens")
         return torch_npu.npu_fusion_attention(
             query,
             key[:, : padding.kv_length],
