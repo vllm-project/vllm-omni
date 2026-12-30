@@ -30,7 +30,6 @@ steps:
       - label: "Simple · Diffusion"
         timeout_in_minutes: 25
         automatic_shard: true
-        # Four xdist workers share the L4 pod's CPU allocation.
         env: &simple_cpu_threads
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
