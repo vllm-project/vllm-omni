@@ -33,9 +33,12 @@ request includes the effective original Session history and retained input audio
 and images. It does not discard old turns or substitute transcripts for their
 media. The newest finished tool calls and their results stay with the answer
 that used them, up to 8,192 characters of JSON text. A result stays whole until
-an answer has used it. After that, a result longer than 64 characters is cut
-and marked, so put what later questions need first, for example an order number.
-A tool that only looks something up can also be called again.
+an answer has used it. After that, a result longer than 256 characters is cut
+to its first 64 and marked, so put what later questions need first, for example
+an order number. A tool that only looks something up can also be called again.
+Say in each tool's description what its result contains. Otherwise the model
+may call the tool again just to find out. The server doesn't hold back a
+repeated call, so ask the user before the same order or message goes out twice.
 Playback acknowledgement, interruption handling and explicit deletion still
 determine which source records are effective.
 
