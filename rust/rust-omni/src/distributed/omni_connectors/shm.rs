@@ -227,7 +227,6 @@ impl ShmPool {
         let shm_name = sanitize_shm_name(&cfg.shm_name)?;
         let pool_id = random_pool_id()?;
         let fd = unsafe {
-            libc::shm_unlink(shm_name.as_ptr());
             libc::shm_open(shm_name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
         };
         if fd < 0 { return Err(ConnectorError::Io(last_errno())); }
@@ -660,6 +659,10 @@ mod tests {
         assert!(compute_layout(1, usize::MAX, 64).is_err());
         let name = uname("bounds");
         let w = ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 1, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true }).unwrap();
+        assert!(matches!(
+            ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 1, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: false }),
+            Err(ConnectorError::Io(libc::EEXIST))
+        ));
         let r = ShmPool::attach(&name, true).unwrap();
         assert!(matches!(w.put_slices(b"big", b"", &[&[0u8; 512]], 0, 0, 1), Err(ConnectorError::PayloadTooLarge { .. })));
         w.put_slices(b"k1", b"m1", &[b"hello"], 0, 0, 1).unwrap();

@@ -9,20 +9,41 @@ import array
 import gc
 import multiprocessing as mp
 import os
+import struct
 import threading
 import time
 import uuid
 from typing import Any
 
+import msgspec
 import pytest
 import torch
 
 from vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector import (
+    _TENSOR_EXT_CODE,
     RustShmConnector,
+    _decode_structured,
     _decode_tensor_table,
+    _encode_structured,
     _encode_tensor_table,
     _tensor_raw_view,
 )
+from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
+from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
+    KVCacheTransferData,
+    OmniKVCacheConfig,
+    OmniKVTransferManager,
+)
+from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+from vllm_omni.distributed.omni_connectors.utils.initialization import (
+    compute_rust_shm_name,
+    create_connectors_from_config,
+    load_omni_transfer_config,
+    resolve_connector_spec,
+    resolve_omni_kv_config_for_stage,
+)
+from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerde
+from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -80,6 +101,23 @@ def _deadline_reader_proc(shm_name: str, key: str, out_q: mp.Queue) -> None:
         out_q.put((size, float(tensor.sum(dtype=torch.float32).item()), elapsed))
     finally:
         reader.close()
+
+
+def _dead_marker_reader_proc(shm_name: str, scope: str, conn: Any) -> None:
+    reader = RustShmConnector({"role": "receiver", "shm_name": shm_name, "stage_id": 1, "wakeup_scope": scope})
+    conn.send(reader._marker_path)
+    conn.close()
+    os._exit(0)
+
+
+def _crashing_writer_proc(shm_name: str, scope: str, ready_conn: Any, kill_conn: Any) -> None:
+    writer = RustShmConnector(
+        {"role": "sender", "stage_id": 0, "wakeup_scope": scope, "shm_name": shm_name, "slot_payload_bytes": 16 * 1024}
+    )
+    ready_conn.send(writer._marker_path)
+    ready_conn.close()
+    kill_conn.recv()
+    os._exit(0)
 
 
 def test_pure_python_codec_and_init_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,3 +333,597 @@ def test_multiprocess_fanout_and_futex_deadline() -> None:
         assert p_wait.exitcode == 0 and r_size == 512 and r_sum == 128.0 and elapsed < 2.0
     finally:
         writer.close()
+
+
+def test_factory_and_stage_kv_resolution() -> None:
+    assert "RustShmConnector" in OmniConnectorFactory.list_registered_connectors()
+    scope = f"dep_{uuid.uuid4().hex[:12]}"
+    cfg = load_omni_transfer_config(
+        config_dict={
+            "connectors": {"rshm": {"name": "RustShmConnector", "extra": {"num_slots": 4}}},
+            "stages": [
+                {"stage_id": 0, "output_connectors": {"to_stage_1": "rshm"}},
+                {"stage_id": 1, "input_connectors": {"from_stage_0": "rshm"}},
+            ],
+        },
+        deployment_scope=scope,
+    )
+    assert cfg is not None
+    assert cfg.connectors[("0", "1")].extra["wakeup_scope"] == scope
+
+    auto_cfg = load_omni_transfer_config(
+        config_dict={"stages": [{"stage_id": 0}, {"stage_id": 1, "engine_input_source": [0]}]},
+        deployment_scope=scope,
+    )
+    assert auto_cfg is not None and auto_cfg.connectors[("0", "1")].name == "SharedMemoryConnector"
+
+    s0_spec = get_stage_connector_spec(cfg, 0, async_chunk=True)
+    s1_spec = get_stage_connector_spec(cfg, 1, async_chunk=True)
+    assert s0_spec["extra"]["from_stage"] == 0 and s0_spec["extra"]["to_stage"] == 1
+    assert s1_spec["extra"]["from_stage"] == 0 and s1_spec["extra"]["to_stage"] == 1
+
+    r0 = resolve_connector_spec(ConnectorSpec(**s0_spec), stage_id=0, role="sender", local_rank=0, replica_id=0)
+    r1 = resolve_connector_spec(ConnectorSpec(**s1_spec), stage_id=1, role="receiver", local_rank=0, replica_id=0)
+    assert r0.extra["role"] == "writer" and r1.extra["role"] == "reader"
+    assert (
+        r0.extra["shm_name"]
+        == r1.extra["shm_name"]
+        == compute_rust_shm_name(wakeup_scope=scope, from_stage=0, to_stage=1, channel="stage", replica_id=0, rank=0)
+    )
+    for empty_name in ("", None):
+        r_empty = resolve_connector_spec(
+            ConnectorSpec(name="RustShmConnector", extra={**s0_spec["extra"], "shm_name": empty_name}),
+            stage_id=0,
+            role="sender",
+            local_rank=0,
+            replica_id=0,
+        )
+        assert r_empty.extra["shm_name"] == r0.extra["shm_name"]
+
+    kv0 = resolve_connector_spec(
+        ConnectorSpec(**s0_spec), stage_id=0, role="sender", purpose="kv_transfer", local_rank=0, replica_id=0
+    )
+    kv1 = resolve_connector_spec(
+        ConnectorSpec(**s0_spec), stage_id=0, role="sender", purpose="kv_transfer", local_rank=1, replica_id=0
+    )
+    kv_rep1 = resolve_connector_spec(
+        ConnectorSpec(**s0_spec), stage_id=0, role="sender", purpose="kv_transfer", local_rank=0, replica_id=1
+    )
+    assert len({r0.extra["shm_name"], kv0.extra["shm_name"], kv1.extra["shm_name"], kv_rep1.extra["shm_name"]}) == 4
+
+    with pytest.raises(ValueError, match="leader rank 0"):
+        resolve_connector_spec(ConnectorSpec(**s0_spec), stage_id=0, role="sender", local_rank=1)
+    with pytest.raises(ValueError, match="equal TP"):
+        resolve_connector_spec(
+            ConnectorSpec(name="RustShmConnector", extra={**s0_spec["extra"], "from_tp": 2, "to_tp": 1}),
+            stage_id=0,
+            role="sender",
+            purpose="kv_transfer",
+        )
+
+    middle_cfg = load_omni_transfer_config(
+        config_dict={
+            "connectors": {"rshm": {"name": "RustShmConnector"}},
+            "stages": [
+                {"stage_id": 0, "output_connectors": {"to_stage_1": "rshm"}},
+                {
+                    "stage_id": 1,
+                    "input_connectors": {"from_stage_0": "rshm"},
+                    "output_connectors": {"to_stage_2": "rshm"},
+                },
+                {"stage_id": 2, "input_connectors": {"from_stage_1": "rshm"}},
+            ],
+        },
+        deployment_scope=scope,
+    )
+    with pytest.raises(ValueError, match="middle stage"):
+        get_stage_connector_spec(middle_cfg, 1, async_chunk=True)
+    with pytest.raises(ValueError, match="middle stage"):
+        resolve_omni_kv_config_for_stage(middle_cfg, 1)
+
+    branch_cfg = load_omni_transfer_config(
+        config_dict={
+            "connectors": {"rshm": {"name": "RustShmConnector"}},
+            "stages": [
+                {"stage_id": 0, "output_connectors": {"to_stage_1": "rshm", "to_stage_2": "rshm"}},
+                {"stage_id": 1, "input_connectors": {"from_stage_0": "rshm"}},
+                {"stage_id": 2, "input_connectors": {"from_stage_0": "rshm"}},
+            ],
+        },
+        deployment_scope=scope,
+    )
+    with pytest.raises(ValueError, match="branched"):
+        get_stage_connector_spec(branch_cfg, 0, async_chunk=True)
+    with pytest.raises(ValueError, match="branched"):
+        resolve_omni_kv_config_for_stage(branch_cfg, 0)
+
+
+@skip_without_native
+def test_visibility_lazy_attach_duplicate_writer_and_epoch_loss() -> None:
+    scope = f"vis_{uuid.uuid4().hex[:12]}"
+    shm_stage = compute_rust_shm_name(wakeup_scope=scope, from_stage=0, to_stage=1, channel="stage", rank=0)
+    shm_kv0 = compute_rust_shm_name(wakeup_scope=scope, from_stage=0, to_stage=1, channel="kv", rank=0)
+    shm_kv1 = compute_rust_shm_name(wakeup_scope=scope, from_stage=0, to_stage=1, channel="kv", rank=1)
+
+    reader = OmniConnectorFactory.create_connector(
+        ConnectorSpec(
+            name="RustShmConnector",
+            extra={"role": "receiver", "stage_id": 1, "wakeup_scope": scope, "shm_name": shm_stage},
+        )
+    )
+    writer: RustShmConnector | None = None
+    kv_writer0: RustShmConnector | None = None
+    kv_reader0: RustShmConnector | None = None
+    kv_writer1: RustShmConnector | None = None
+    try:
+        assert reader.get_wakeup_generation() == -1
+        assert reader.get("0", "1", "early") is None
+        assert reader.wait_for_change(-1, timeout=0.02) is False
+
+        conns = create_connectors_from_config(
+            {("0", "1"): ConnectorSpec(name="RustShmConnector", extra={"wakeup_scope": scope, "num_slots": 4})},
+            purpose="request_forwarding",
+            caller_stage_id=0,
+            is_sender=True,
+        )
+        writer = conns[("0", "1")]
+        assert writer.shm_name == shm_stage
+
+        with pytest.raises(RuntimeError):
+            RustShmConnector({"role": "sender", "stage_id": 0, "wakeup_scope": scope, "shm_name": shm_stage})
+
+        ok, _, _ = writer.put("0", "1", "hello", torch.arange(4, dtype=torch.float32))
+        assert ok is True
+        assert reader.wait_for_change(-1, timeout=1.0) is True
+        got = reader.get("0", "1", "hello")
+        assert got is not None and torch.equal(got[0], torch.arange(4, dtype=torch.float32))
+
+        kv_writer0 = RustShmConnector({"role": "sender", "stage_id": 0, "wakeup_scope": scope, "shm_name": shm_kv0})
+        assert kv_writer0.put("0", "1", "cross_ch", torch.ones(2)) == (False, 0, None)
+
+        kv_reader0 = RustShmConnector({"role": "receiver", "stage_id": 1, "wakeup_scope": scope, "shm_name": shm_kv0})
+        kv_writer1 = RustShmConnector({"role": "sender", "stage_id": 0, "wakeup_scope": scope, "shm_name": shm_kv1})
+        assert kv_writer0.put("0", "1", "kv0_ok", torch.ones(2))[0] is True
+        assert kv_writer1.put("0", "1", "cross_rk", torch.ones(2)) == (False, 0, None)
+
+        writer.close()
+        assert reader.is_closed() is True
+        assert reader.get_wakeup_generation() is None
+        assert reader.get("0", "1", "after_close") is None
+        t_dead0 = time.monotonic()
+        assert _wait_get(reader, "never", 2.0) is None
+        assert time.monotonic() - t_dead0 < 0.2
+        writer2 = RustShmConnector({"role": "sender", "stage_id": 0, "wakeup_scope": scope, "shm_name": shm_stage})
+        try:
+            assert reader.get("0", "1", "new_epoch") is None
+            assert reader.health()["status"] == "epoch_lost"
+        finally:
+            writer2.close()
+    finally:
+        for c in (reader, writer, kv_writer0, kv_reader0, kv_writer1):
+            if c is not None:
+                c.close()
+
+    dead_scope = f"dead_{uuid.uuid4().hex[:12]}"
+    dead_shm = compute_rust_shm_name(wakeup_scope=dead_scope, from_stage=0, to_stage=1, channel="stage", rank=0)
+    ctx = mp.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_dead_marker_reader_proc, args=(dead_shm, dead_scope, child_conn))
+    proc.start()
+    child_conn.close()
+    assert parent_conn.poll(30)
+    marker_path = parent_conn.recv()
+    parent_conn.close()
+    proc.join(timeout=30)
+    assert proc.exitcode == 0 and os.path.exists(marker_path)
+    w_dead = RustShmConnector({"role": "sender", "stage_id": 0, "wakeup_scope": dead_scope, "shm_name": dead_shm})
+    try:
+        assert w_dead.put("0", "1", "stale_peer", torch.ones(4)) == (False, 0, None)
+    finally:
+        w_dead.close()
+        if os.path.exists(marker_path):
+            os.unlink(marker_path)
+
+    crash_scope = f"crash_{uuid.uuid4().hex[:12]}"
+    crash_shm = compute_rust_shm_name(wakeup_scope=crash_scope, from_stage=0, to_stage=1, channel="kv", rank=0)
+    r_parent, r_child = ctx.Pipe(duplex=False)
+    k_child, k_parent = ctx.Pipe(duplex=False)
+    w_proc = ctx.Process(target=_crashing_writer_proc, args=(crash_shm, crash_scope, r_child, k_child))
+    w_proc.start()
+    r_child.close()
+    k_child.close()
+    w_marker: str | None = None
+    crash_mgr: OmniKVTransferManager | None = None
+    try:
+        assert r_parent.poll(30)
+        w_marker = r_parent.recv()
+        r_parent.close()
+        crash_mgr = OmniKVTransferManager(
+            OmniKVCacheConfig(
+                connector_config={
+                    "type": "RustShmConnector",
+                    "wakeup_scope": crash_scope,
+                    "slot_payload_bytes": 16 * 1024,
+                },
+                from_stage="0",
+                to_stage="1",
+                stage_id=1,
+                need_recv_cache=True,
+                recv_timeout=5.0,
+            )
+        )
+        assert crash_mgr.connector is not None
+        assert crash_mgr.connector.get_wakeup_generation() == 0
+        k_parent.send(True)
+        k_parent.close()
+        w_proc.join(timeout=30)
+        assert w_proc.exitcode == 0
+        assert crash_mgr.connector.is_closed() is True
+        assert crash_mgr.connector.get_wakeup_generation() is None
+        calls = 0
+        orig_gen = crash_mgr.connector.get_wakeup_generation
+
+        def _counting_gen() -> int | None:
+            nonlocal calls
+            calls += 1
+            return orig_gen()
+
+        crash_mgr.connector.get_wakeup_generation = _counting_gen
+        t_crash = time.monotonic()
+        assert crash_mgr.receive_kv_cache_for_request("missing_after_crash") == (None, 0)
+        assert time.monotonic() - t_crash < 0.5 and calls <= 5
+    finally:
+        if crash_mgr is not None:
+            crash_mgr.close()
+        if w_proc.is_alive():
+            w_proc.kill()
+            w_proc.join(timeout=5)
+        for pth in (w_marker, f"/dev/shm{crash_shm}"):
+            if pth and os.path.exists(pth):
+                os.unlink(pth)
+
+
+@skip_without_native
+def test_nested_omni_payload_and_kv_fast_path_bypass_serde(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _forbid(*args: object, **kwargs: object) -> None:
+        raise AssertionError("forbidden legacy serialization path called")
+
+    monkeypatch.setattr(OmniSerde, "serialize", _forbid)
+    monkeypatch.setattr(KVCacheTransferData, "to_bytes", _forbid)
+    monkeypatch.setattr(KVCacheTransferData, "to_gpu_tensor", _forbid)
+
+    scope = f"fast_{uuid.uuid4().hex[:12]}"
+    shm = compute_rust_shm_name(wakeup_scope=scope, from_stage=0, to_stage=1, channel="stage", rank=0)
+    reader = RustShmConnector({"role": "receiver", "stage_id": 1, "wakeup_scope": scope, "shm_name": shm})
+    writer = RustShmConnector(
+        {"role": "sender", "stage_id": 0, "wakeup_scope": scope, "shm_name": shm, "slot_payload_bytes": 64 * 1024}
+    )
+    try:
+        non_contig = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
+        assert not non_contig.is_contiguous()
+        omni_payload = {
+            "embed": {
+                "decode": torch.randn(8, 16, dtype=torch.bfloat16),
+                "non_contig": non_contig,
+                "decode_token_end": 8,
+            },
+            "codes": {"audio": torch.arange(24, dtype=torch.int64).reshape(4, 6)},
+            "meta": {"finished": True, "override_keys": ["embed.decode"], "empty": None},
+        }
+        ok, size, _ = writer.put("0", "1", "omni_1", omni_payload)
+        assert ok and size > 0
+        got = reader.get("0", "1", "omni_1")
+        assert got is not None
+        out, got_size = got
+        assert got_size == size
+        assert torch.equal(out["embed"]["decode"], omni_payload["embed"]["decode"])
+        assert torch.equal(out["embed"]["non_contig"], non_contig)
+        assert torch.equal(out["codes"]["audio"], omni_payload["codes"]["audio"])
+        assert out["embed"]["decode_token_end"] == 8 and out["meta"] == omni_payload["meta"]
+    finally:
+        reader.close()
+        writer.close()
+
+    kv_scope = f"kv_{uuid.uuid4().hex[:12]}"
+    recv_mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={"type": "RustShmConnector", "wakeup_scope": kv_scope, "slot_payload_bytes": 64 * 1024},
+            from_stage="0",
+            to_stage="1",
+            stage_id=1,
+            need_recv_cache=True,
+            recv_timeout=2.0,
+        )
+    )
+    send_mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={"type": "RustShmConnector", "wakeup_scope": kv_scope, "slot_payload_bytes": 64 * 1024},
+            from_stage="0",
+            to_stage="1",
+            stage_id=0,
+            need_send_cache=True,
+        )
+    )
+    try:
+        assert recv_mgr._connector is not None and recv_mgr._connector is not False
+        k0 = torch.randn(4, 2, 8, dtype=torch.bfloat16)
+        v0 = torch.randn(4, 2, 8, dtype=torch.bfloat16)
+        k2 = torch.randn(4, 2, 8, dtype=torch.bfloat16)
+        v2 = torch.randn(4, 2, 8, dtype=torch.bfloat16)
+        kv_in = KVCacheTransferData(
+            request_id="req_kv_1",
+            layer_blocks={"key_cache": [k0, None, k2, None], "value_cache": [v0, None, v2, None]},
+            block_ids=[0, 1],
+            metadata={"seq_len": 4, "num_layers": 4},
+        )
+        send_mgr._transfer_kv_cache(kv_in, "req_kv_1")
+        kv_out, kv_bytes = recv_mgr.receive_kv_cache_for_request("req_kv_1")
+        assert kv_out is not None and kv_bytes > 0
+        assert kv_out["request_id"] == "req_kv_1" and kv_out["block_ids"] == [0, 1]
+        assert kv_out["metadata"] == {"seq_len": 4, "num_layers": 4}
+        assert kv_out["layer_blocks"]["key_cache"][1] is None and kv_out["layer_blocks"]["value_cache"][3] is None
+        assert torch.equal(kv_out["layer_blocks"]["key_cache"][0], k0)
+        assert torch.equal(kv_out["layer_blocks"]["value_cache"][2], v2)
+
+        async_out: list[tuple[dict[str, Any] | None, int]] = []
+        recv_thread = threading.Thread(
+            target=lambda: async_out.append(recv_mgr.receive_kv_cache_for_request("req_kv_async"))
+        )
+        recv_thread.start()
+        time.sleep(0.05)
+        send_mgr._transfer_kv_cache(kv_in, "req_kv_async")
+        recv_thread.join(timeout=5.0)
+        assert not recv_thread.is_alive() and len(async_out) == 1
+        assert async_out[0][0] is not None and async_out[0][1] > 0
+        assert torch.equal(async_out[0][0]["layer_blocks"]["key_cache"][0], k0)
+    finally:
+        recv_mgr.close()
+        send_mgr.close()
+
+    with pytest.raises(ValueError, match="equal TP"):
+        OmniKVTransferManager(
+            OmniKVCacheConfig(
+                connector_config={"type": "RustShmConnector", "wakeup_scope": kv_scope},
+                from_stage="0",
+                to_stage="1",
+                stage_id=0,
+                need_send_cache=True,
+                from_tp=2,
+                to_tp=1,
+            )
+        )
+
+
+@skip_without_native
+def test_structured_malformed_ext_and_cancel_retention() -> None:
+    sample = {"a": torch.arange(4, dtype=torch.float32)}
+    enc = _encode_structured(sample)
+    assert enc is not None
+    meta, _, pay_len = enc
+    (skel_len,) = struct.unpack_from("<I", meta, 0)
+    table = meta[4 + skel_len :]
+
+    class _DummyLease:
+        def __init__(self, buf: bytes) -> None:
+            self._buf = buf
+
+        def slice_exporter(self, offset: int, nbytes: int) -> memoryview:
+            return memoryview(self._buf)[offset : offset + nbytes]
+
+    dummy_lease = _DummyLease(bytes(pay_len))
+    for bad_skel in (
+        msgspec.msgpack.encode({"a": msgspec.msgpack.Ext(_TENSOR_EXT_CODE, struct.pack("<I", 99))}),
+        msgspec.msgpack.encode({"a": msgspec.msgpack.Ext(_TENSOR_EXT_CODE, b"\x00\x00")}),
+        msgspec.msgpack.encode({"a": msgspec.msgpack.Ext(0x55, struct.pack("<I", 0))}),
+        msgspec.msgpack.encode(
+            [
+                msgspec.msgpack.Ext(_TENSOR_EXT_CODE, struct.pack("<I", 0)),
+                msgspec.msgpack.Ext(_TENSOR_EXT_CODE, struct.pack("<I", 0)),
+            ]
+        ),
+        msgspec.msgpack.encode({"empty": True}),
+    ):
+        bad_meta = struct.pack("<I", len(bad_skel)) + bad_skel + table
+        with pytest.raises(ValueError):
+            _decode_structured(bad_meta, dummy_lease, pay_len, copy_on_read=True)
+
+    shm = _unique_shm("struct_retain")
+    writer = RustShmConnector({"role": "writer", "shm_name": shm, "num_slots": 2, "slot_payload_bytes": 16 * 1024})
+    reader = RustShmConnector({"role": "reader", "shm_name": shm, "reader_id": 0})
+    try:
+        t0 = torch.full((128,), 3.0, dtype=torch.float32)
+        t1 = torch.full((128,), 5.0, dtype=torch.float32)
+        writer.put("0", "1", "s0", {"embed": {"decode": t0}, "meta": {"id": 0}})
+        writer.put("0", "1", "s1", {"embed": {"decode": t1}, "meta": {"id": 1}})
+        got0 = reader.get("0", "1", "s0")
+        assert got0 is not None
+        view0 = got0[0]["embed"]["decode"][8:24]
+        del got0
+        gc.collect()
+        assert writer.cleanup("s0") is False
+        with pytest.raises(MemoryError):
+            writer.put("0", "1", "s2", {"embed": {"decode": t0}})
+        assert writer.cleanup("s1") is True
+        c_tensor = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64)
+        ok_fb, _, _ = writer.put("0", "1", "s_complex", {"nested": {"c": c_tensor}})
+        assert ok_fb is True
+        got_fb = reader.get("0", "1", "s_complex")
+        assert got_fb is not None and torch.equal(got_fb[0]["nested"]["c"], c_tensor)
+        reader.close()
+        writer.close()
+        assert torch.equal(view0, torch.full((16,), 3.0, dtype=torch.float32))
+        del view0
+        gc.collect()
+    finally:
+        reader.close()
+        writer.close()
+
+
+@skip_without_native
+def test_tp2_init_and_full_payload_recv_loop_nonblocking_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_runtime as rt
+    from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
+        _OmniConnectorPayloadTransportMixin,
+    )
+
+    class _Runner(_OmniConnectorPayloadTransportMixin):
+        def _get_local_tp_group(self) -> Any:
+            return None
+
+    scope = f"tp2_{uuid.uuid4().hex[:12]}"
+    s_cfg = SimpleNamespace(
+        stage_id=0,
+        async_chunk=False,
+        worker_type="ar",
+        custom_process_next_stage_input_func="dummy.hook",
+        stage_connector_config={
+            "name": "RustShmConnector",
+            "extra": {
+                "role": "sender",
+                "from_stage": 0,
+                "to_stage": 1,
+                "wakeup_scope": scope,
+                "num_slots": 4,
+                "slot_payload_bytes": 64 * 1024,
+            },
+        },
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    r_cfg = SimpleNamespace(
+        stage_id=1,
+        async_chunk=False,
+        worker_type="ar",
+        stage_connector_config={
+            "name": "RustShmConnector",
+            "extra": {
+                "role": "receiver",
+                "from_stage": 0,
+                "to_stage": 1,
+                "wakeup_scope": scope,
+                "num_slots": 4,
+                "slot_payload_bytes": 64 * 1024,
+            },
+        },
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    sender0, sender1, recv0, recv1 = _Runner(), _Runner(), _Runner(), _Runner()
+    try:
+        monkeypatch.setattr(rt, "get_local_tp_rank", lambda: 0)
+        recv0.init_omni_connectors(r_cfg)
+        sender0.init_omni_connectors(s_cfg)
+        assert isinstance(recv0._omni_connector, RustShmConnector)
+        assert isinstance(sender0._omni_connector, RustShmConnector)
+
+        monkeypatch.setattr(rt, "get_local_tp_rank", lambda: 1)
+        recv1.init_omni_connectors(r_cfg)
+        sender1.init_omni_connectors(s_cfg)
+        assert recv1._omni_connector is None and recv1._recv_thread is None
+        assert sender1._omni_connector is None and sender1._save_thread is None
+        sender1._local_rank = 1
+        assert sender1.send_full_payload_outputs(None, {"r1": {"x": 1}}) == ["r1"]
+        assert sender1.send_chunk(SimpleNamespace(request_id="r1"), {}) is True
+        assert sender1.send_chunks([(SimpleNamespace(request_id="r1"), {})]) == 1
+
+        bad_cfg = SimpleNamespace(
+            stage_id=0,
+            stage_connector_config={"name": "RustShmConnector", "extra": {"role": "sender"}},
+        )
+        with pytest.raises(ValueError, match="from_stage"):
+            _Runner._create_connector(bad_cfg)
+
+        req_a = SimpleNamespace(request_id="req_A", external_req_id="req_A", payload_sender_info=None)
+        req_b = SimpleNamespace(request_id="req_B", external_req_id="req_B", payload_sender_info=None)
+        recv0.register_chunk_recv(req_a)
+        recv0.register_chunk_recv(req_b)
+        time.sleep(0.05)
+        payload_b = {"embed": {"decode": torch.full((4, 8), 3.0, dtype=torch.float32)}}
+        assert sender0._omni_connector.put("0", "1", "req_B_0_0", payload_b)[0] is True
+        deadline = time.monotonic() + 1.5
+        got = None
+        while time.monotonic() < deadline and got is None:
+            got = recv0.recv_full_payload_inputs(scheduler_output=None)
+            if got is None:
+                time.sleep(0.01)
+        assert got is not None and "req_B" in got and "req_A" not in got
+        assert torch.equal(got["req_B"]["embed"]["decode"], payload_b["embed"]["decode"])
+
+        t_stop = time.monotonic()
+        recv0.shutdown_omni_connectors()
+        assert time.monotonic() - t_stop < 1.0
+        assert recv0._recv_thread is not None and not recv0._recv_thread.is_alive()
+    finally:
+        for r in (recv0, recv1, sender0, sender1):
+            if getattr(r, "_omni_connector_initialized", False):
+                r.shutdown_omni_connectors()
+
+
+@skip_without_native
+def test_diffusion_model_runner_eager_rust_shm_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from vllm.config import VllmConfig
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+    scope = f"diff_eager_{uuid.uuid4().hex[:12]}"
+    base_cfg = {
+        "type": "RustShmConnector",
+        "wakeup_scope": scope,
+        "num_slots": 4,
+        "slot_payload_bytes": 64 * 1024,
+    }
+
+    def _make_runner(stage_id: int, *, send: bool) -> DiffusionModelRunner:
+        return DiffusionModelRunner(
+            Mock(spec=VllmConfig),
+            OmniDiffusionConfig(
+                stage_id=stage_id,
+                omni_kv_config={
+                    "stage_id": stage_id,
+                    "omni_from_stage": "0",
+                    "omni_to_stage": "1",
+                    "connector_config": {
+                        **base_cfg,
+                        "role": "sender" if send else "receiver",
+                        "from_stage": 0,
+                        "to_stage": 1,
+                    },
+                },
+            ),
+            torch.device("cpu"),
+        )
+
+    sender_runner = _make_runner(0, send=True)
+    recv_runner = _make_runner(1, send=False)
+    kv_tp = "vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank"
+    rt_tp = "vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime.get_local_tp_rank"
+    monkeypatch.setattr(kv_tp, lambda: 1)
+    monkeypatch.setattr(rt_tp, lambda: 1)
+    non_leader_runner = _make_runner(1, send=False)
+    try:
+        assert sender_runner.kv_transfer_manager is not None
+        assert recv_runner.kv_transfer_manager is not None
+        assert non_leader_runner.kv_transfer_manager is not None
+        assert isinstance(sender_runner.kv_transfer_manager._connector, RustShmConnector)
+        assert isinstance(recv_runner.kv_transfer_manager._connector, RustShmConnector)
+        assert non_leader_runner.kv_transfer_manager._connector is None
+        t = torch.arange(8, dtype=torch.float32)
+        ok, _, meta = sender_runner.kv_transfer_manager._connector.put("0", "1", "req1", {"x": t})
+        assert ok is True
+        got = recv_runner.kv_transfer_manager._connector.get("0", "1", "req1", meta)
+        assert got is not None and torch.equal(got[0]["x"], t)
+        del got
+        gc.collect()
+    finally:
+        for runner in (non_leader_runner, recv_runner, sender_runner):
+            if runner.kv_transfer_manager is not None:
+                runner.kv_transfer_manager.close()
+
+    monkeypatch.setattr(kv_tp, lambda: 0)
+    monkeypatch.setattr(rt_tp, lambda: 0)
+    monkeypatch.setattr(OmniConnectorFactory, "create_connector", Mock(side_effect=OSError("boom")))
+    with pytest.raises(RuntimeError, match="Failed to initialize RustShmConnector for diffusion stage 1"):
+        _make_runner(1, send=False)
