@@ -2475,6 +2475,10 @@ def _image_json_response(response: Any) -> Any:
         try:
             import meteorjson as orjson
         except ImportError:
+            logger.warning_once(
+                "Neither orjson nor meteorjson is available; image responses will "
+                "use FastAPI's default JSON serialization."
+            )
             return response
     return Response(content=orjson.dumps(response.model_dump(mode="json")), media_type="application/json")
 

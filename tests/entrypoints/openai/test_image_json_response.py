@@ -82,8 +82,12 @@ def test_image_json_response_uses_real_meteorjson(
 
 
 def test_image_json_response_returns_response_without_fast_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(api_server.logger, "warning_once", warnings.append)
     monkeypatch.setitem(sys.modules, "orjson", None)
     monkeypatch.setitem(sys.modules, "meteorjson", None)
     response = _response()
 
     assert api_server._image_json_response(response) is response
+    assert len(warnings) == 1
+    assert "image responses" in warnings[0]
