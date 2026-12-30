@@ -579,10 +579,10 @@ hardware_overrides:
 hardware_notes:
   rtx_5090:
     title: "One RTX 5090 · W4A16 with layerwise offload"
-    body: "Use Text with 65 frames at 12.5 fps. Plan for 128 GiB of host RAM and a fast local SSD. The second step read 188 GiB and took 78.57 s. Only two denoising steps were measured."
+    body: "Use Text with 65 frames at 12.5 fps. Plan for 128 GiB of host RAM including a 54 GiB expert cache. Use a fast local NVMe SSD. Step two read 188.16 GiB over 78.57 s, averaging 2.4 GiB/s including compute time."
   rtx_pro_6000:
     title: "One RTX PRO 6000 · W4A4 with all experts cached"
-    body: "Use Text with 65 frames at 12.5 fps. Allow 320 GiB of host RAM. With 32 expert pairs in VRAM and 256 in RAM, the second step took 23.77 s with no expert reads from storage. Only two denoising steps were measured."
+    body: "Use Text with 65 frames at 12.5 fps. Plan for 320 GiB of host RAM including a 217 GiB expert cache. Preloading 32 pairs in VRAM and 256 in RAM eliminated expert reads from storage on step two."
   intel_d_series_8x:
     title: "Intel GPU D-series · one VAE decoder"
     body: "BF16 uses 384 GiB of pinned host cache plus staging space. Online MXFP8 uses DeepSymm with Ring 2 and keeps the DiT on the GPUs. Only text requests have been tested."
@@ -649,10 +649,17 @@ guide: |
   for requirements, precision comparisons, packing and launch commands.
   Select **Text** for 5.2 seconds at 1280×720, 65 frames and 12.5 fps.
 
-  | GPU | Recommended setup | Host RAM | Step 1 | Step 2 | Estimated prompt to MP4 |
+  | GPU | Recommended setup | Recommended host RAM | Step 1 | Step 2 | Estimated prompt to MP4 |
   | --- | --- | ---: | ---: | ---: | ---: |
   | RTX 5090 32 GB | W4A16, layerwise DiT offload | 128 GiB | 109.41 s | 78.57 s | ~23 min |
   | RTX PRO 6000 96 GB | W4A4, resident DiT | 320 GiB | 43.29 s | 23.77 s | ~7 min |
+
+  Allow 955 GiB for the checkpoint and 278 GiB for the packed cache
+  (about 1,233 GiB plus overhead on one drive). Use the same FlashInfer
+  version and commit for packing and serving. Repack unversioned caches.
+  With less host memory, lower `magi2_nvfp4_ram_gib` and expect more
+  SSD reads. The 5090 streams 223 pairs per step from local NVMe.
+  The PRO 6000 caches all 288 pairs at startup.
 
   We measured two steps with fixed text features on a development checkpoint.
   The 16-step estimates assume a loaded model. Full generation and HTTP

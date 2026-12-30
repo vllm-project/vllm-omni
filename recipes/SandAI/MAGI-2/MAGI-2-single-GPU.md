@@ -5,19 +5,21 @@ Both cards use FlashInfer NVFP4 experts packed once from the original BF16 weigh
 
 ## Requirements
 
-| GPU | VRAM | Recommended host RAM | Storage during inference |
-| --- | ---: | ---: | --- |
-| RTX 5090 | 32 GB | 128 GiB | Fast local NVMe SSD for streaming |
-| RTX PRO 6000 Blackwell Server Edition | 96 GB | 320 GiB | All expert pairs fit in VRAM and RAM |
+| GPU | VRAM | Recommended host RAM | Expert cache in RAM | SSD usage during inference |
+| --- | ---: | ---: | ---: | --- |
+| RTX 5090 | 32 GB | 128 GiB | 54 GiB | Stream 223 of 288 expert pairs per step from local NVMe |
+| RTX PRO 6000 Blackwell Server Edition | 96 GB | 320 GiB | 217 GiB | Preload all pairs into VRAM and RAM at startup |
 
 - Use Linux and a [source build](MAGI-2-CUDA.md#install-from-source) of vLLM-Omni with `magi2_nvfp4_path` support.
   [Check FlashInfer](MAGI-2-CUDA.md#start-a-server) before packing. We used PyTorch 2.14.0+cu132, vLLM 0.36.0, FlashInfer 0.7.6.post1 and CuTe DSL 4.8.0.
-- Allow about 955 GiB for the [original checkpoint](README.md#prepare-the-checkpoint) and another 278 GiB on a local SSD for packed weights.
-  On the 5090, keep Qwen on a filesystem that supports memory mapping.
-
-These RAM figures include the expert caches. With less RAM, lower `magi2_nvfp4_ram_gib`.
-Uncached pairs stream from SSD every step. The 5090 read 188.16 GiB in 78.57 s on step two,
-averaging 2.4 GiB/s over the whole step. The PRO 6000 needed no further expert reads after preload.
+- **Disk space.** Allow about 955 GiB for the [original checkpoint](README.md#prepare-the-checkpoint)
+  plus 278 GiB for packed weights. On a single drive, budget 1,233 GiB plus filesystem overhead.
+  Only packing needs `base/`. Keep the other four model directories and the packed cache for inference.
+- **Host memory.** The totals include the expert cache. With less RAM, lower `magi2_nvfp4_ram_gib`.
+  Each uncached pair adds about 864 MiB of reads per step. Keep Qwen on a filesystem that supports memory mapping.
+- **SSD speed.** The 5090 read 188.16 GiB in 78.57 s on step two. The 2.4 GiB/s average includes compute time.
+  Use a fast local NVMe drive with headroom for bursts. We did not measure a minimum drive speed.
+  The PRO 6000 needed no further expert reads after preload.
 
 ## Benchmarks
 
@@ -42,7 +44,7 @@ Both PRO 6000 runs used the same card and cache budgets.
 | [RTX 5090](#rtx-5090) | W4A16 | Layerwise offload | 1.75 / 54 GiB | ~23 min |
 | [RTX PRO 6000](#rtx-pro-6000) | W4A4 | GPU resident | 27.1 / 217 GiB | ~7 min |
 
-The 5090 keeps BF16 activations for lower error and streams 223 of 288 expert pairs per step.
+The 5090 keeps BF16 activations for lower error at similar step times.
 On the PRO 6000, W4A4 took 12% less time than W4A16 on step two.
 
 With the model loaded, we estimate `text encoding + step 1 + 15 × step 2 + 25 s`.
@@ -112,7 +114,7 @@ Use the `id` in `t2va.job.json` to [poll and download the MP4](MAGI-2-requests.m
 
 The packer writes `dense/` and `experts/`. Keep both directories together.
 Serving also needs `text_encoder/`, `ear_vae/`, `turbo_vae/` and `vae/` under the model root.
-Only packing needs `base/`. The packer stages both directories beside the destination and publishes them in one rename.
+The packer stages both directories beside the destination and publishes them in one rename.
 Before staging any experts, the reader checks each shard's format, FlashInfer build, layout and scale metadata.
 
 Cache budgets round down to whole pairs of 864 MiB plus four bytes.
