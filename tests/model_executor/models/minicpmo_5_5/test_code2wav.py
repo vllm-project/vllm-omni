@@ -281,9 +281,16 @@ def test_batched_turn_stage_uses_original_hift(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "variable,block,silence_prefix", [(False, 25, True), (True, 25, True), (False, 13, True), (False, 13, False)]
+    "variable,block,silence_prefix",
+    [(False, 25, True), (True, 25, True), (False, 13, True), (False, 13, False), (True, 13, True)],
 )
-def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block, silence_prefix):
+@pytest.mark.parametrize(("is_npu", "reps"), [(True, 1), (False, 3)])
+def test_causal_warmup_covers_partial_chunks_and_discards_prompt(
+    monkeypatch, variable, block, silence_prefix, is_npu, reps
+):
+    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav
+
+    monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
     turns: list[list[tuple[int, bool]]] = []
 
     class Decoder(_Decoder):
@@ -300,10 +307,14 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block
     backend.silence_prefix = silence_prefix
     backend._stream_block_frames = block
     backend._warmup("ref", variable_chunks=variable)
+    count = reps * (25 if variable else 1)
+    assert len(turns) == count * (2 if block == 13 else 1)
     if block == 13:
         expected_first = 16 if silence_prefix else 13
-        assert turns[3:] == [[(expected_first, False), (15, False)]] * 3
-        turns = turns[:3]
+        for i, turn in enumerate(turns[count:]):
+            assert turn[:2] == [(expected_first, False), (15, False)]
+            assert turn[2:] == ([(28, False), (28, False), (3 + i // reps, True)] if variable else [])
+        turns = turns[:count]
     assert backend.decoder.cache == {} and backend._setup is None
     assert {t[0][0] for t in turns} == (set(range(10, 29)) if variable else {28})
     assert {t[-1][0] for t in turns} == (set(range(3, 28)) if variable else {3})
