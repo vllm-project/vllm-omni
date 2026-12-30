@@ -62,10 +62,11 @@ def test_spec_decode_bookkeeping_keeps_per_request_accepted_counts() -> None:
         _runner_output([[10, 11, 12, 13], [20, 21]]),
     )
 
-    assert [(item["request_id"], item["num_accepted_tokens"]) for item in stats] == [
-        ("r0", 3),
-        ("r1", 1),
-    ]
+    # Pinned upstream (eff4de9be3) retired the ``request_id`` kwarg of
+    # ``make_spec_decoding_stats``; per-request bookkeeping is preserved by
+    # calling it once per request inside the update loop, so assert the
+    # per-request accepted-count sequence instead.
+    assert [item["num_accepted_tokens"] for item in stats] == [3, 1]
     assert [output.new_token_ids for output in outputs[0].outputs] == [[10, 11, 12, 13], [20, 21]]
 
 

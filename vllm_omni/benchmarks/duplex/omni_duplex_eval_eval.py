@@ -62,6 +62,7 @@ def _write(path: Path, value: Any) -> None:
 # with pixel count, so 4K frames overflow a 64K-token judge after ~10 frames
 # (#7375). 1920 keeps 1080p and smaller frames unchanged.
 DEFAULT_JUDGE_FRAME_MAX_SIDE = 1920
+_PR_SCORE_VERSION = 1
 
 
 def _text(items: list[dict[str, Any]]) -> str:
@@ -259,37 +260,25 @@ def evaluate_sample(
         if sample.task_type is None:
             raise ValueError(f"missing proactive-reminder task type for split {sample.split!r}")
         task = sample.task_type
-        times = _reminder_times(sample)
-        chunks = normalize_response_chunks(raw)
-        # Chunks keep their own boundary whitespace; legacy sentence items are stripped.
-        separator = "" if has_response_chunks(raw) else " "
         event_rows = []
-        if task == "correction" or not times:
-            response = separator.join(chunk["text"] for chunk in chunks).strip()
-            parsed = judge_result(
-                lambda **kw: judge.chat(
-                    build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
-                ),
-                ("success_score",),
-            )
-            event_rows.append({"response_segment": response, **parsed})
-        else:
-            for start in times:
-                lo, hi = reminder_window(start, window_size)
-                response = separator.join(
-                    chunk["text"] for chunk in chunks if lo <= chunk["current_time"] <= hi
-                ).strip()
-                if not response:
-                    event_rows.append({"start_time": start, "response_segment": "", "success_score": 0})
-                else:
-                    parsed = judge_result(
-                        lambda **kw: judge.chat(
-                            build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
-                        ),
-                        ("success_score",),
-                    )
-                    event_rows.append({"start_time": start, "response_segment": response, **parsed})
+        for start, response in _pr_segments(sample, raw, window_size):
+            if response:
+                row = judge_result(
+                    lambda **kw: judge.chat(
+                        build_reminder_prompt(sample.question_text, response, task, sample.answer1), **kw
+                    ),
+                    ("success_score",),
+                )
+            else:
+                row = {"success_score": 0}
+            row["response_segment"] = response
+            if start is None:
+                row.pop("start_time", None)
+            else:
+                row["start_time"] = start
+            event_rows.append(row)
         scores = [int(row.get("success_score", 0)) for row in event_rows]
+        result["pr_score_version"] = _PR_SCORE_VERSION
         result["pr"] = {
             "events": event_rows,
             "all_success": bool(scores) and all(score == 1 for score in scores),
@@ -366,11 +355,60 @@ def _reminder_times(sample: DuplexSample) -> list[float]:
     return values
 
 
+def _pr_segments(sample: DuplexSample, raw: Any, window_size: float) -> list[tuple[float | None, str]]:
+    times = _reminder_times(sample)
+    chunks = normalize_response_chunks(raw)
+    separator = "" if has_response_chunks(raw) else " "
+    if sample.task_type == "correction" or not times:
+        return [(None, separator.join(chunk["text"] for chunk in chunks).strip())]
+    segments: list[tuple[float | None, str]] = []
+    for start in times:
+        lo, hi = reminder_window(start, window_size)
+        text = separator.join(chunk["text"] for chunk in chunks if lo <= chunk["current_time"] <= hi)
+        segments.append((start, text.strip()))
+    return segments
+
+
+def pr_score_needs_validation(score: dict[str, Any]) -> bool:
+    pr = score.get("pr", {})
+    if "events" not in pr:
+        return False
+    version = score.get("pr_score_version")
+    if version is None:
+        return True
+    if version != _PR_SCORE_VERSION:
+        raise ValueError(f"Unsupported PR score version {version!r}. Use a compatible evaluator or --overwrite.")
+    return any(
+        isinstance(segment := event.get("response_segment"), str)
+        and not segment.strip()
+        and event.get("success_score") == 1
+        for event in pr["events"]
+    )
+
+
+def reuse_pr_score_if_inputs_match(
+    sample: DuplexSample, response_path: Path, score_path: Path, cached: dict[str, Any], window_size: float
+) -> bool:
+    segments = _pr_segments(sample, _read(response_path), window_size)
+    events = cached["pr"]["events"]
+    if len(events) != len(segments):
+        return False
+    for event, (start, text) in zip(events, segments, strict=True):
+        if event.get("response_segment") != text or (not text and event.get("success_score") != 0):
+            return False
+        if event.get("start_time") != start or ("start_time" in event) != (start is not None):
+            return False
+    _write(score_path, {**cached, "pr_score_version": _PR_SCORE_VERSION})
+    return True
+
+
 def summarize_scores(score_root: str | Path) -> dict[str, Any]:
     rows = []
     for path in sorted(Path(score_root).rglob("*.json")):
         if not path.name.endswith("_summary.json"):
             row = _read(path)
+            if pr_score_needs_validation(row):
+                raise ValueError(f"{path} has unverified PR response segments. Rerun evaluate for this sample.")
             row.setdefault("split", path.parent.name)
             rows.append(row)
     rtd_rows = [row for row in rows if "temporal" in row]

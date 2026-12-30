@@ -63,7 +63,7 @@ def normalize_diffusion_postprocess_output(
 
     if isinstance(outputs, dict):
         payload = {key: value for key, value in outputs.items() if key not in {"audio_sample_rate", "fps"}}
-        metadata = _metadata_from_legacy_payload(outputs)
+        metadata = _metadata_from_legacy_payload(cast(DiffusionPayload, outputs))
         if "text" in payload and "text" not in metadata:
             metadata["text"] = {}
         if metadata:
@@ -92,7 +92,9 @@ def _metadata_from_legacy_payload(payload: dict[str, DiffusionPayloadValue]) -> 
 
 
 # Structured (non-media) payloads travel in ``multimodal_output`` under their own key.
-STRUCTURED_PAYLOAD_KEYS = frozenset({"actions", "trajectory", "segmentation", "video_segmentation", "video_depth"})
+STRUCTURED_PAYLOAD_KEYS = frozenset(
+    {"actions", "trajectory", "segmentation", "video_segmentation", "video_depth", "video_bodies"}
+)
 
 
 def _infer_primary_payload_key(payload: DiffusionPayload) -> str | None:
@@ -137,7 +139,7 @@ def format_diffusion_outputs(
 
     primary_payload = _primary_payload(postprocess_output)
     outputs = _ensure_list(primary_payload)
-    metrics = {
+    metrics: dict[str, object] = {
         "image_num": int(request.sampling_params.num_outputs_per_prompt),
         "resolution": (
             int(request.sampling_params.resolution) if request.sampling_params.resolution is not None else None
@@ -151,7 +153,7 @@ def format_diffusion_outputs(
     # include reasoning text in metadata, but their final output is still an image.
     is_text_output = postprocess_output.primary_key == "text"
 
-    is_audio_output = supports_audio_output(od_config.model_class_name)
+    is_audio_output = od_config.model_class_name is not None and supports_audio_output(od_config.model_class_name)
     final_output_type = (
         postprocess_output.primary_key
         if postprocess_output.primary_key in {"image", "video"}
@@ -186,7 +188,8 @@ def format_diffusion_outputs(
 
 def _stream_metadata_from_diffusion_output(diffusion_output: DiffusionOutput) -> DiffusionMetadata | None:
     has_stream_data = (
-        diffusion_output.total_chunks > 1
+        diffusion_output.total_chunks is None
+        or diffusion_output.total_chunks > 1
         or not diffusion_output.finished
         or bool(diffusion_output.started_event_ids)
         or bool(diffusion_output.active_event_ids)
@@ -375,7 +378,7 @@ def _trajectory_payload(
     postprocess_output: DiffusionPostprocessOutput,
     diffusion_output: DiffusionOutput,
 ) -> DiffusionTrajectoryPayload:
-    trajectory: DiffusionTrajectoryPayload = {}
+    trajectory: dict[str, object] = {}
     payload = postprocess_output.outputs.get("trajectory")
     if isinstance(payload, Mapping):
         for source_key, target_key in (
@@ -397,4 +400,4 @@ def _trajectory_payload(
     for key, value in fallback_fields:
         if key not in trajectory and value is not None:
             trajectory[key] = value
-    return trajectory
+    return cast(DiffusionTrajectoryPayload, trajectory)

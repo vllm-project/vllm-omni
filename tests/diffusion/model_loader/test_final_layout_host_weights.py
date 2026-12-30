@@ -301,6 +301,7 @@ class _FakeH3Attention(nn.Module):
     def __init__(self, **kwargs: object) -> None:
         del kwargs
         super().__init__()
+        self.attn_backend = SimpleNamespace(get_name=lambda: "FLASH_ATTN")
 
     def add_schedule_candidate_check(self, check: object) -> None:
         del check
@@ -409,7 +410,7 @@ def _small_h3_config() -> SimpleNamespace:
             "final_adaln_out_features": 2 * 8,
             "rope_inv_freq_len": 2,
         },
-        parallel_config=SimpleNamespace(ulysses_degree=1),
+        parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
     )
 
 
@@ -1251,7 +1252,7 @@ def test_reduced_minimax_h3_satisfies_real_tensor_ownership_contract(
     monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _FakeH3Linear)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeH3Linear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeH3Linear)
-    monkeypatch.setattr(blocks, "Attention", _FakeH3Attention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeH3Attention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
     transformer = h3.MiniMaxH3DiTModel(_small_h3_config(), quant_config=None)

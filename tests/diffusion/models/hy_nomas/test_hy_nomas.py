@@ -24,9 +24,10 @@ from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecut
 from vllm_omni.diffusion.media import VideoValueRange
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
-from vllm_omni.diffusion.models.hy_nomas import pipeline_hy_nomas
+from vllm_omni.diffusion.models.hy_nomas import hy_nomas_transformer, pipeline_hy_nomas
 from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import MODEL_ID, REQUIRED_FILES
 from vllm_omni.diffusion.models.hy_nomas.hy_nomas_transformer import build_transformer, load_transformer_weights
+from vllm_omni.diffusion.models.hy_nomas.layers import rotary_tables
 from vllm_omni.diffusion.models.hy_nomas.pipeline_hy_nomas import (
     HyNomasPipeline,
     build_model_config,
@@ -219,11 +220,11 @@ def test_public_defaults(architecture):
 
 @pytest.mark.parametrize("text_encoder_override", [None, "local-text-encoder"])
 @pytest.mark.parametrize(
-    ("decoder_parallel_mode", "sp_size"),
-    [("none", 1), ("window", 2)],
+    ("decoder_parallel_mode", "sp_size", "fp8"),
+    [("none", 1, False), ("window", 2, False), ("none", 1, True)],
 )
 def test_pipeline_loads_diffusers_components(
-    checkpoint, monkeypatch, mocker, text_encoder_override, decoder_parallel_mode, sp_size
+    checkpoint, monkeypatch, mocker, text_encoder_override, decoder_parallel_mode, sp_size, fp8
 ):
     download = Mock(return_value=str(checkpoint))
     transformer = nn.Linear(2, 2, bias=False)
@@ -268,6 +269,13 @@ def test_pipeline_loads_diffusers_components(
         ),
     )
     monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", False)
+    fp8_path = checkpoint / "weights[1]" / "external.safetensors"
+    if fp8:
+        fp8_path.parent.mkdir()
+        save_file({"decoder.example": torch.zeros(1), "encoder.example": torch.ones(1)}, str(fp8_path))
+        sibling = checkpoint / "weights1" / fp8_path.name
+        sibling.parent.mkdir()
+        save_file({"decoder.example": torch.ones(1)}, str(sibling))
     config = OmniDiffusionConfig(
         model=MODEL_ID,
         revision="test-revision",
@@ -276,6 +284,7 @@ def test_pipeline_loads_diffusers_components(
         parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
         custom_pipeline_args={
             "decoder_parallel_mode": decoder_parallel_mode,
+            **({"pixelumm_fp8_checkpoint": str(fp8_path)} if fp8 else {}),
             **({} if text_encoder_override is None else {"text_encoder": text_encoder_override}),
         },
     )
@@ -283,17 +292,26 @@ def test_pipeline_loads_diffusers_components(
     assert pipeline.od_config is config
     assert pipeline.transformer is transformer and pipeline.text_encoder is text_encoder and pipeline.vae is vae
     if decoder_parallel_mode == "window":
-        vae.configure_distributed_decode.assert_called_once_with(group, output_rank=0)
+        vae.configure_distributed_decode.assert_called_once_with(
+            group, output_rank=0, mode="window", validate_inputs=False
+        )
     else:
         vae.configure_distributed_decode.assert_not_called()
-    assert [(source.subfolder, source.prefix) for source in pipeline.weights_sources] == [
-        ("transformer", "transformer."),
-        ("decoder", "vae."),
-    ]
-    assert all(
-        source.model_or_path == MODEL_ID and source.revision == "test-revision" for source in pipeline.weights_sources
-    )
-    assert all(source.allow_patterns_overrides is None for source in pipeline.weights_sources)
+    transformer_source, decoder_source = pipeline.weights_sources
+    assert (transformer_source.subfolder, transformer_source.prefix) == ("transformer", "transformer.")
+    assert (transformer_source.model_or_path, transformer_source.revision) == (MODEL_ID, "test-revision")
+    assert decoder_source.prefix == "vae."
+    if fp8:
+        assert decoder_source.subfolder is None and decoder_source.revision is None
+        assert decoder_source.model_or_path == str(fp8_path.parent)
+        loader = DiffusersPipelineLoader(LoadConfig(), config)
+        entries = list(loader._get_weights_iterator(decoder_source))
+        [(key, tensor)] = entries
+        assert key == "vae.decoder.example" and torch.equal(tensor, torch.zeros(1))
+    else:
+        assert (decoder_source.model_or_path, decoder_source.revision) == (MODEL_ID, "test-revision")
+        assert decoder_source.subfolder == "decoder" and decoder_source.allow_patterns_overrides is None
+    assert pipeline_hy_nomas.build_decoder.call_args.kwargs["fp8_checkpoint"] == (fp8_path if fp8 else None)
     assert load_text.call_args.kwargs["text_encoder_path"] == (
         text_encoder_override or str(checkpoint / "text_encoder")
     )
@@ -655,13 +673,17 @@ def test_module_offload_rejects_unsupported_components(components, mocker):
         ({"parallel_config": DiffusionParallelConfig(allgather_degree=2)}, "only supports Ulysses"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_degree=3)}, "16 attention heads"),
         ({"parallel_config": DiffusionParallelConfig(ulysses_mode="advanced_uaa")}, "strict Ulysses"),
-        ({"parallel_config": DiffusionParallelConfig(ulysses_a2a_backend="copy_engine")}, "ulysses_a2a_backend='nccl'"),
+        (
+            {"parallel_config": DiffusionParallelConfig(ulysses_degree=2, ulysses_overlap_chunks=2)},
+            "ulysses_overlap_chunks",
+        ),
         ({"parallel_config": DiffusionParallelConfig(vae_patch_parallel_size=2)}, "VAE"),
         ({"dtype": torch.float32}, "bfloat16"),
         ({"cache_backend": "cache_dit"}, "cache backend"),
         ({"quantization_config": "int8"}, "unquantized"),
         ({"lora_path": "adapter"}, "LoRA"),
         ({"custom_pipeline_args": {"arbitrary": True}}, "custom_pipeline_args"),
+        ({"custom_pipeline_args": {"pixelumm_fp8_checkpoint": False}}, "pixelumm_fp8_checkpoint"),
         ({"custom_pipeline_args": {"decoder_parallel_mode": "unknown"}}, "decoder_parallel_mode"),
         ({"custom_pipeline_args": {"decoder_parallel_mode": "window"}}, "requires more than one Ulysses rank"),
         ({"custom_pipeline_args": {"decoder_backend": "reference"}}, "Unsupported Hy-Nomas custom_pipeline_args"),
@@ -695,15 +717,15 @@ def test_unsupported_engine_features(overrides, match):
 
 
 @pytest.mark.parametrize("sp_size", [1, 2, 4, 8, 16])
-def test_supported_ulysses_config(sp_size):
+@pytest.mark.parametrize("backend, resolved", [("auto", "nccl"), ("nccl", "nccl"), ("copy_engine", "copy_engine")])
+def test_supported_ulysses_config(sp_size, backend, resolved):
     config = OmniDiffusionConfig(
         distributed_executor_backend="mp",
-        parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size),
+        parallel_config=DiffusionParallelConfig(ulysses_degree=sp_size, ulysses_a2a_backend=backend),
         dtype=torch.bfloat16,
     )
     validate_config(config)
-    # The default "auto" transport is pinned to NCCL before any Attention layer is built.
-    assert config.parallel_config.ulysses_a2a_backend == "nccl"
+    assert config.parallel_config.ulysses_a2a_backend == resolved
 
 
 @pytest.mark.parametrize("sp_size", [2, 4, 8, 16])
@@ -952,3 +974,158 @@ def test_setup_compile_regional_and_eager_gates(pipeline, mocker):
         c1.enforce_eager, c1.diffusion_compile_granularity = False, g
         with pytest.raises(ValueError, match=match):
             pipeline.setup_compile()
+
+
+@pytest.mark.parametrize("sp_size", [2, 4])
+@pytest.mark.parametrize("time_offset", [0, 7])
+def test_rank_rotary_rows_match_full_table(sp_size, time_offset):
+    sizes, axes = (3, 4, 6), [16, 56, 56]
+    full = rotary_tables(sizes, axes, 256.0, time_offset=time_offset)
+    rows = sizes[0] * sizes[1] * sizes[2] // sp_size
+    for rank in range(sp_size):
+        local = rotary_tables(sizes, axes, 256.0, time_offset=time_offset, token_range=(rank * rows, (rank + 1) * rows))
+        for value, expected in zip(local, full):
+            assert torch.equal(value, torch.chunk(expected, sp_size, 0)[rank])
+
+
+def test_cpu_rotary_tables_use_one_thread_and_restore_the_pool(mocker):
+    transformer = _small_transformer(sp_size=2)
+    seen = []
+    original = hy_nomas_transformer.rotary_tables
+
+    def record(*args, **kwargs):
+        seen.append(torch.get_num_threads())
+        return original(*args, **kwargs)
+
+    mocker.patch.object(hy_nomas_transformer, "rotary_tables", side_effect=record)
+    threads = torch.get_num_threads()
+    cos, _ = transformer._resolve_step_rope_tables(3, 4, 6, 7, 1, None, torch.device("cpu"))
+    assert seen == [1]
+    assert torch.get_num_threads() == threads
+    assert cos.shape[0] == 3 * 4 * 6 // 2
+
+
+def test_rank_rotary_rows_reject_uneven_token_split():
+    transformer = _small_transformer(sp_size=4)
+    with pytest.raises(ValueError, match="divide evenly"):
+        transformer._resolve_step_rope_tables(3, 1, 2, 0, 0, None, torch.device("cpu"))
+    assert not transformer._step_rope_cache
+
+
+def test_sp_local_patch_embed_matches_full_projection(monkeypatch):
+    torch.manual_seed(0)
+    sp1 = _small_transformer(sp_size=1)
+    sp2 = _small_transformer(sp_size=2)
+    sp2.load_state_dict(sp1.state_dict())
+
+    hidden_states = torch.randn(1, sp1.in_channels, 2, 2, 2, dtype=torch.float32)
+    timestep = torch.tensor([500.0], dtype=torch.float32)
+    text_states = torch.randn(1, 3, sp1.config.text_embed_dim, dtype=torch.float32)
+    text_mask = torch.ones(1, 3, dtype=torch.bool)
+    total_tokens = 2 * 2 * 2
+
+    expected_embed = sp1.img_in(hidden_states)
+
+    for block in sp2.double_blocks:
+        monkeypatch.setattr(block, "forward", lambda img, txt, *args, **kwargs: (img, txt))
+    sp2.action_modules = nn.ModuleList()
+
+    seen_patch_tokens: list[int] = []
+    orig_img_in = sp2.img_in.forward
+
+    def record_img_in(x):
+        seen_patch_tokens.append(x.shape[2] * x.shape[3] * x.shape[4])
+        return orig_img_in(x)
+
+    monkeypatch.setattr(sp2.img_in, "forward", record_img_in)
+
+    gathered_widths: list[int] = []
+    local_outputs: list[torch.Tensor] = []
+
+    def run_rank(rank: int):
+        class FakeSPGroup:
+            rank_in_group = rank
+            ulysses_world_size = 2
+            world_size = 2
+            ulysses_group = object()
+
+            def all_gather(self, tensor, dim=1, group=None):
+                gathered_widths.append(tensor.shape[-1])
+                local_outputs.append(tensor.clone())
+                return torch.cat([tensor, tensor], dim=dim)
+
+        fake_group = FakeSPGroup()
+        monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: fake_group)
+        monkeypatch.setattr(sp2, "_get_parallel_attention_strategy", lambda: sp2._no_parallel_strategy)
+        kv_cache = [
+            {
+                "k": torch.empty(1, 16, sp2.heads_num // 2, sp2.hidden_size // sp2.heads_num, dtype=torch.float32),
+                "v": torch.empty(1, 16, sp2.heads_num // 2, sp2.hidden_size // sp2.heads_num, dtype=torch.float32),
+            }
+            for _ in sp2.double_blocks
+        ]
+        cache_masks = [torch.zeros(1, 16, dtype=torch.bool) for _ in sp2.double_blocks]
+        with torch.no_grad():
+            sp2.forward_with_cache(
+                hidden_states,
+                timestep,
+                text_states,
+                text_mask,
+                kv_cache_list=kv_cache,
+                cache_mask_list=cache_masks,
+            )
+
+    run_rank(0)
+    run_rank(1)
+
+    assert seen_patch_tokens == [total_tokens // 2, total_tokens // 2]
+    assert gathered_widths == [sp2.hidden_size, sp2.hidden_size]
+    reconstructed = torch.cat(local_outputs, dim=1)
+    torch.testing.assert_close(reconstructed, expected_embed, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("transport", ["nccl", "copy_engine"])
+def test_parallel_attention_strategy_is_built_once_per_sp_group(monkeypatch, transport):
+    model = _small_transformer(sp_size=2)
+    model.ulysses_a2a_backend = transport
+    created: list[dict] = []
+    selections: list[tuple] = []
+
+    class FakeUlysses:
+        def __init__(self, sp_group, *, scatter_idx, gather_idx, use_sync, ulysses_a2a_permute):
+            created.append(
+                {
+                    "sp_group": sp_group,
+                    "scatter_idx": scatter_idx,
+                    "gather_idx": gather_idx,
+                    "use_sync": use_sync,
+                    "ulysses_a2a_permute": ulysses_a2a_permute,
+                }
+            )
+
+    def fake_select_transport(requested, group, world_size, *, cuda_graphs, strict_pure):
+        selections.append((requested, group, world_size, cuda_graphs, strict_pure))
+        return requested
+
+    class FakeSPGroup:
+        ulysses_world_size = 2
+        world_size = 2
+        rank_in_group = 0
+        ulysses_group = object()
+
+    group = FakeSPGroup()
+    monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: group)
+    monkeypatch.setattr(hy_nomas_transformer, "UlyssesParallelAttention", FakeUlysses)
+    monkeypatch.setattr(hy_nomas_transformer, "select_transport", fake_select_transport)
+
+    first = model._get_parallel_attention_strategy()
+    second = model._get_parallel_attention_strategy()
+    assert first is second
+    assert selections == [(transport, group.ulysses_group, 2, False, True)]
+    expected = {"sp_group": group, "scatter_idx": 2, "gather_idx": 1, "use_sync": False}
+    assert created == [expected | {"ulysses_a2a_permute": transport == "copy_engine"}]
+
+    other = FakeSPGroup()
+    monkeypatch.setattr(hy_nomas_transformer, "get_sp_group", lambda: other)
+    assert model._get_parallel_attention_strategy() is not first
+    assert len(created) == 2

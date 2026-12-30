@@ -21,9 +21,9 @@ sweep-aligned lists):
 reduces each metric to the value for this sweep step; a non-hardware-nested
 baseline raises. Keep list lengths aligned with the sweep.
 
-Use the result field names of the runner that would read them. The example above
-uses the legacy runner's names (`throughput_qps`, `latency_mean`,
-`peak_memory_mb_mean`); a unified-runner row should use `request_throughput`,
+Use the result field names `run_benchmark.py` reads. The example above
+uses older names (`throughput_qps`, `latency_mean`,
+`peak_memory_mb_mean`); a current row should use `request_throughput`,
 `mean_e2el_ms`, and `mean_peak_memory_mb`. With `--assert-baseline`, every
 finite metric in the matching hardware bucket is compared (see below).
 `mean_tpot_ms` is also checked for a finite sample even when the flag is off.
@@ -34,12 +34,11 @@ baseline check logs a warning and skips comparison.
 
 ## What a baseline does
 
-With the unified runner, `run_benchmark()` writes the sweep-resolved `baseline`
-into the result JSON (`result["baseline"]`). The legacy diffusion runner stores
-the same resolved map on the metrics it returns.
+`run_benchmark()` writes the sweep-resolved `baseline` into the result JSON
+(`result["baseline"]`).
 
 `--assert-baseline` (registered in `tests/dfx/conftest.py`, default off) makes
-both runners call `assert_baseline_within_tolerance()` in
+`run_benchmark.py` call `assert_baseline_within_tolerance()` in
 `tests/dfx/conftest.py`:
 
 - Compare the bucket whose key is the runtime `Hardware` value. Missing or
@@ -55,18 +54,13 @@ both runners call `assert_baseline_within_tolerance()` in
   threshold assertion. The existing TPOT finiteness check still runs whenever
   `mean_tpot_ms` is configured, even without the flag.
 
-CUDA and NPU perf jobs pass `--assert-baseline`, except for the Qwen3-Omni NPU
-jobs described below. AMD jobs do not, until that
-hardware has its own bucket. A run without the flag records the baseline and
-does not apply this gate. Do not call a row gated unless the command includes
-the flag and the result hardware matches a bucket.
+Check the job command and hardware bucket before calling a row gated.
+The Qwen3-Omni A3 nightly jobs for Seed-TTS and Omni-DuplexEval pass
+`--assert-baseline`. The AMD Qwen3-Omni dataset jobs also use this flag.
 
 CUDA/NPU ready performance jobs and the MiniCPM-o 4.5 A3 two-card nightly
 job currently have no configured baseline, so the flag only enables the check
 entry point and those cases skip threshold validation until baselines are added.
-The two Qwen3-Omni NPU nightly performance jobs intentionally omit
-`--assert-baseline` while the known performance issue
-[#10055](https://github.com/vllm-project/vllm-omni/issues/10055) is evaluated.
 
 ## Nightly report chain
 

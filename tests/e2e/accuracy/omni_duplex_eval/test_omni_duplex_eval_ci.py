@@ -42,7 +42,9 @@ def _soundtrack_accuracy_guard_params() -> dict:
 
 def _minicpmo_accuracy_guard_dfx_config() -> dict:
     dfx = json.loads(_MINICPMO_DFX.read_text())[0]
-    dfx["benchmark_params"][0].update(_soundtrack_accuracy_guard_params())
+    _, workload = dfx["benchmark_params"]
+    workload.update(_soundtrack_accuracy_guard_params())
+    dfx["benchmark_params"] = [workload]
     return dfx
 
 
@@ -95,7 +97,6 @@ def result(tmp_path, config):
         "duplex_metric_aggregation": "response",
         "duplex_session_metrics": [
             {
-                "client_ttft_ms": {"count": 1, "mean": 3.0},
                 "client_ttfp_ms": {"count": 1, "mean": 4.0},
             }
             for _ in range(expected)
@@ -115,7 +116,6 @@ def result(tmp_path, config):
     for metric in (
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio",
     ):
@@ -319,8 +319,10 @@ def test_soundtrack_accuracy_config_accepts_matching_guard_params():
 
 
 def test_minicpmo_nightly_records_pr_correction_without_accuracy_config():
-    minicpm = json.loads(_MINICPMO_DFX.read_text())[0]["benchmark_params"][0]
-    qwen3 = json.loads(_QWEN3_DFX.read_text())[0]["benchmark_params"][0]
+    minicpm_cases = json.loads(_MINICPMO_DFX.read_text())[0]["benchmark_params"]
+    minicpm = next(p for p in minicpm_cases if p["max_concurrency"] == [8])
+    qwen3_cases = json.loads(_QWEN3_DFX.read_text())[0]["benchmark_params"]
+    qwen3 = next(p for p in qwen3_cases if p["name"] == "c8_accuracy_response_stats")
     assert "duplex_eval_accuracy_config" not in minicpm
     assert minicpm["duplex_eval_split"] == "PR_correction"
     assert minicpm["duplex_eval_mix"] == qwen3["duplex_eval_mix"] == "question"
@@ -421,7 +423,6 @@ def test_dfx_writes_both_artifacts_before_quality_gate(
         result["omni_duplex_eval"]["artifact_errors"] = ["Cannot publish duplex metrics: disk full"]
     elif failure == "silence":
         result["duplex_session_metrics"][0] = {
-            "client_ttft_ms": {"count": 0, "mean": None},
             "client_ttfp_ms": {"count": 0, "mean": None},
         }
     elif failure == "audio_outage":
@@ -505,7 +506,7 @@ def test_qwen3_record_only_accuracy_publication(tmp_path, monkeypatch, evaluate)
     from tests.dfx import conftest as dfx
 
     config = json.loads(_QWEN3_DFX.read_text())[0]
-    params = config["benchmark_params"][0]
+    params = next(p for p in config["benchmark_params"] if p["name"] == "c8_accuracy_response_stats")
     assert params["duplex_eval_evaluate"] is True
     assert "duplex_eval_accuracy_config" not in params
     monkeypatch.chdir(tmp_path)
@@ -534,7 +535,7 @@ def test_qwen3_record_only_accuracy_publication(tmp_path, monkeypatch, evaluate)
         "duration": 732.204,
         "mean_ttft_ms": 130.5,
         "mean_audio_rtf": 0.8,
-        "duplex_session_metrics": [{"client_ttft_ms": {"count": 1, "mean": 130.5}}],
+        "duplex_session_metrics": [{"client_ttfp_ms": {"count": 1, "mean": 130.5}}],
         "omni_duplex_eval": summary,
     }
     commands = []

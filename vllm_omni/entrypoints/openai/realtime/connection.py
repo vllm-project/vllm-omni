@@ -10,7 +10,7 @@ import json
 import warnings
 import wave
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, get_args
 
 import numpy as np
 import pybase64 as base64
@@ -33,7 +33,7 @@ from openai.types.realtime.realtime_response_create_mcp_tool import RealtimeResp
 from openai.types.realtime.realtime_tools_config_union import Mcp
 from openai.types.responses.tool_choice_mcp import ToolChoiceMcp
 from opentelemetry import context, trace
-from pydantic import TypeAdapter
+from pydantic import Field, StrictBool, TypeAdapter, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -65,19 +65,65 @@ from vllm_omni.entrypoints.openai.realtime.session import (
     _gen_id,
     merge_session_config,
 )
-from vllm_omni.protocol.realtime.session import input_audio_transcription_config
 from vllm_omni.tracing import SessionTrace, capture_trace_headers
 from vllm_omni.utils.audio import audio_chunk_sample_rate
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 from vllm_omni.utils.speakers import (
-    get_supported_speakers_from_hf_config,
+    get_supported_speakers,
     set_prompt_speaker,
     validate_requested_speaker,
 )
 
 logger = init_logger(__name__)
 
-_CLIENT_EVENT_ADAPTER: TypeAdapter[types.RealtimeClientEvent] = TypeAdapter(types.RealtimeClientEvent)
+
+class _RealtimeSessionCreateRequest(types.RealtimeSessionCreateRequest):
+    """Realtime session request with the vLLM-Omni-only watermarking option."""
+
+    watermarking: StrictBool = True
+
+
+class _SessionUpdateEvent(types.SessionUpdateEvent):
+    session: Annotated[
+        _RealtimeSessionCreateRequest | types.RealtimeTranscriptionSessionCreateRequest,
+        Field(discriminator="type"),
+    ]
+
+
+_SESSION_UPDATE_ADAPTER: TypeAdapter[_SessionUpdateEvent] = TypeAdapter(_SessionUpdateEvent)
+
+
+def _route_client_event(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
+    """Use the local SDK-derived event model for session.update frames."""
+    if isinstance(value, dict) and value.get("type") == "session.update":
+        return _SESSION_UPDATE_ADAPTER.validate_python(value, extra="ignore")
+    return handler(value)
+
+
+_CLIENT_EVENT_ADAPTER: TypeAdapter[types.RealtimeClientEvent] = TypeAdapter(
+    Annotated[
+        get_args(types.RealtimeClientEvent)[0],
+        Field(discriminator="type"),
+        WrapValidator(_route_client_event),
+    ]
+)
+
+
+def _parse_client_event(text: str) -> types.RealtimeClientEvent:
+    return _CLIENT_EVENT_ADAPTER.validate_json(text, extra="ignore")
+
+
+def _client_event_id(text: str) -> str | None:
+    """Recover a client event id from a frame that failed validation."""
+    try:
+        raw = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    event_id = raw.get("event_id")
+    return event_id if isinstance(event_id, str) else None
+
 
 _MCP_UNSUPPORTED_MESSAGE = "Remote MCP tools are not supported"
 
@@ -158,6 +204,8 @@ class _ResolvedResponse:
     metadata: Any
     reasoning_effort: str | None = None
     voice: str | None = None
+    watermarking: bool | None = None
+    output_speed: float = 1.0
 
 
 class OpenAIFullDuplexConnection:
@@ -188,14 +236,18 @@ class OpenAIFullDuplexConnection:
 
         self._connected = True
         self._response_task: asyncio.Task | None = None
+        self._active_resolved_response: _ResolvedResponse | None = None
+        # A closing turn's events must finish before a replacement response
+        # starts (see _cancel_active_response); a send stuck on a client
+        # that stopped reading bounds how long the dispatcher waits for
+        # them, so the receive loop is never blocked indefinitely.
+        self._closing_drain_timeout: float = 60.0
         # #11074: transcription-mode sessions replace responses with
         # per-turn ASR; the committed audio is the only model input.
         self._transcription_mode = False
-        self._transcription_language: str | None = None
-        self._transcription_prompt: str | None = None
         # Staged by the raw absorber, committed only when the update is
         # accepted: a rejected session.update must not change the live mode.
-        self._pending_transcription_session: dict[str, object] | None = None
+        self._pending_transcription_mode: bool | None = None
         # ASR runs off the read loop so the connection keeps receiving frames
         # while a turn transcribes; the single worker drains the queue in
         # order, so turns serialize and item order is preserved.
@@ -239,11 +291,21 @@ class OpenAIFullDuplexConnection:
                     # Absorb it — and the ``input_audio_transcription`` knobs —
                     # from the raw JSON before validating the rest.
                     text = self._absorb_transcription_session(text)
-                    event = _CLIENT_EVENT_ADAPTER.validate_json(text, extra="ignore")
+                    event = _parse_client_event(text)
+                except ValidationError as exc:
+                    error = exc.errors(include_url=False)[0]
+                    await self._send_error(
+                        error["msg"],
+                        "invalid_event",
+                        event_id=_client_event_id(text),
+                        param=".".join(map(str, error["loc"])) or None,
+                    )
+                    continue
                 except Exception:
                     await self._send_error(
                         "Invalid or unrecognized client event",
                         "invalid_event",
+                        event_id=_client_event_id(text),
                     )
                     continue
                 await self._dispatch_event(event)
@@ -320,13 +382,21 @@ class OpenAIFullDuplexConnection:
     async def _handle_session_update(self, event: types.SessionUpdateEvent):
         s = self.session
         candidate_config = merge_session_config(s.config, event.session)
-        # For watermarking, the OpenAI session model keeps it as an extra field for now
-        session_extra = event.session.model_extra or {}
-        if "watermarking" in session_extra and not isinstance(session_extra["watermarking"], bool):
-            await self._send_error(
-                "session.watermarking must be a boolean", "invalid_request_error", event_id=event.event_id
-            )
-            return
+        if (
+            self._transcription_mode
+            and self._pending_transcription_mode is False
+            and isinstance(event.session, types.RealtimeSessionCreateRequest)
+        ):
+            # Switching from a transcription session back to realtime is a
+            # mode change, not a partial audio update. Clear the old ASR
+            # settings unless this update explicitly replaces them.
+            update_audio = event.session.audio
+            update_input = update_audio.input if update_audio is not None else None
+            if update_input is None or "transcription" not in update_input.model_fields_set:
+                audio = candidate_config.audio
+                audio_input = audio.input if audio is not None else None
+                if audio_input is not None:
+                    audio_input.transcription = None
         try:
             candidate_config = self._sanitize_session_config(candidate_config)
         except _RealtimeRequestError as exc:
@@ -386,6 +456,10 @@ class OpenAIFullDuplexConnection:
         # session.update cannot change model; like OpenAI, echo the connection's model.
         sanitized.model = self.model_name
 
+        # Input transcription logprobs are not implemented; do not echo a
+        # request for them as if it took effect.
+        sanitized.include = None
+
         self._reject_mcp(sanitized, prefix="session")
 
         audio = sanitized.audio
@@ -394,8 +468,14 @@ class OpenAIFullDuplexConnection:
 
         audio_input = audio.input
         if audio_input is not None:
-            # These options are accepted for compatibility but are not implemented.
-            audio_input.transcription = None
+            # Only language and prompt affect transcription; clear the
+            # unsupported transcription options before echoing the session.
+            transcription = audio_input.transcription
+            if transcription is not None:
+                transcription.model = self.model_name
+                transcription.delay = None
+                transcription.keywords = None
+                transcription.languages = None
             audio_input.noise_reduction = None
             if not self._is_pcm16_24khz_format(audio_input.format):
                 raise _UnsupportedAudioFormatError("Only 24 kHz PCM16 input audio is supported")
@@ -439,7 +519,7 @@ class OpenAIFullDuplexConnection:
     def _load_supported_speakers(self) -> set[str]:
         """Read the checkpoint's speaker list, falling back to no validation."""
         try:
-            return get_supported_speakers_from_hf_config(self.engine.model_config.hf_config)
+            return get_supported_speakers(self.engine.model_config)
         except Exception:
             logger.warning("Could not read the checkpoint's speaker list", exc_info=True)
             return set()
@@ -630,12 +710,11 @@ class OpenAIFullDuplexConnection:
         item = await self._commit_audio_buffer(item_id=item_id)
         if item is None:
             return
+        self._maybe_enqueue_transcription(item)
         if self._transcription_mode:
-            # #11074: a committed turn always transcribes — create_response
-            # only gates the conversation response a transcription session
-            # never creates, so a VAD turn committed under
-            # create_response=false must still reach ASR.
-            self._enqueue_transcription(item)
+            # #11074: create_response only gates the conversation response a
+            # transcription session never creates, so VAD turns committed
+            # under create_response=false must still reach ASR.
             return
         if result.create_response:
             if self.session.active_response is not None and not detector.config.interrupt_response:
@@ -729,23 +808,23 @@ class OpenAIFullDuplexConnection:
             return
 
         item = await self._commit_audio_buffer(event.event_id, item_id=self._speech_item_id)
-        if item is not None and self._transcription_mode:
-            self._enqueue_transcription(item)
+        if item is not None:
+            self._maybe_enqueue_transcription(item)
 
     def _absorb_transcription_session(self, text: str) -> str:
-        """Absorb the #11074 transcription-session fields, then re-validate.
+        """Normalize the #11074 transcription-session fields, then re-validate.
 
         ``session.type: "transcription"`` switches the session to
         transcription-only, but the client-event adapter rejects it — the
         session's ``type`` is a ``Literal["realtime"]``.
-        ``input_audio_transcription.language`` / ``.prompt`` carry the
-        per-session ASR knobs ``/v1/audio/transcriptions`` accepts. Both are
-        read from the raw JSON here (``extra="ignore"`` strips unknown
-        session fields otherwise); the session type is then normalized so the
-        adapter validates the remaining fields of the update unchanged.
-        The parsed mode and knobs are staged as a candidate and committed
-        only when the update is accepted, so a rejected update — at the
-        adapter or at session-level validation — never changes the live mode.
+        Validate the update with the SDK's transcription-session model, then
+        re-emit it as the realtime session shape the adapter accepts. The flat
+        ``input_audio_transcription`` key that #11194 also accepts is folded
+        onto the SDK's ``audio.input.transcription`` field, so the session
+        config stays the single source of truth. The parsed mode is staged and
+        committed only when the update is accepted, so a rejected update — at
+        the adapter or at session-level validation — never changes the live
+        mode.
         """
         try:
             raw = json.loads(text)
@@ -756,35 +835,52 @@ class OpenAIFullDuplexConnection:
         session = raw.get("session")
         if not isinstance(session, dict):
             return text
-        candidate: dict[str, object] = {}
-        if isinstance(session.get("type"), str):
-            candidate["mode"] = session["type"] == "transcription"
-        # Both shapes carry the knobs: the flat ``input_audio_transcription``
-        # key and the GA session shape's ``audio.input.transcription``.
-        transcription_cfg = input_audio_transcription_config(session)
-        if transcription_cfg is not None:
-            candidate["language"] = transcription_cfg.get("language") or None
-            candidate["prompt"] = transcription_cfg.get("prompt") or None
-        self._pending_transcription_session = candidate or None
-        if session.get("type") == "transcription":
-            session["type"] = "realtime"
-            return json.dumps(raw)
-        return text
+        session_type = session.get("type")
+        if session_type != "transcription":
+            self._pending_transcription_mode = False if isinstance(session_type, str) else None
+            return text
+
+        transcription_session = types.RealtimeTranscriptionSessionCreateRequest.model_validate(session)
+        flat = (transcription_session.model_extra or {}).pop("input_audio_transcription", None)
+        if flat is not None:
+            audio = transcription_session.audio or types.RealtimeTranscriptionSessionAudio()
+            audio.input = audio.input or types.RealtimeTranscriptionSessionAudioInput()
+            audio.input.transcription = types.AudioTranscription.model_validate(flat)
+            transcription_session.audio = audio
+        # Keep only fields the client set, including explicit nulls such as
+        # ``turn_detection: null``; the merge applies them over the current
+        # session config.
+        normalized = transcription_session.model_dump(exclude_unset=True)
+        normalized["type"] = "realtime"
+        raw["session"] = normalized
+        self._pending_transcription_mode = True
+        return json.dumps(raw)
 
     def _commit_transcription_session(self) -> None:
-        """Apply the staged transcription candidate of an accepted update."""
-        candidate = self._pending_transcription_session
-        self._pending_transcription_session = None
-        if candidate is None:
-            return
-        if "mode" in candidate:
-            self._transcription_mode = bool(candidate["mode"])
-        if "language" in candidate:
-            self._transcription_language = candidate["language"]  # type: ignore[assignment]
-        if "prompt" in candidate:
-            self._transcription_prompt = candidate["prompt"]  # type: ignore[assignment]
+        """Apply the staged transcription mode of an accepted update."""
+        mode = self._pending_transcription_mode
+        self._pending_transcription_mode = None
+        if mode is not None:
+            self._transcription_mode = mode
 
-    def _enqueue_transcription(self, item: types.RealtimeConversationItemUserMessage) -> None:
+    def _maybe_enqueue_transcription(self, item: types.RealtimeConversationItemUserMessage) -> None:
+        """Transcribe a committed turn when the session requested it."""
+        audio = self.session.config.audio
+        audio_input = audio.input if audio is not None else None
+        transcription = audio_input.transcription if audio_input is not None else None
+        if self._transcription_mode or transcription is not None:
+            self._enqueue_transcription(
+                item,
+                transcription.language if transcription is not None else None,
+                transcription.prompt if transcription is not None else None,
+            )
+
+    def _enqueue_transcription(
+        self,
+        item: types.RealtimeConversationItemUserMessage,
+        language: str | None,
+        prompt: str | None,
+    ) -> None:
         """Queue one committed turn for ASR and make sure the worker runs.
 
         The transcription runs off the read loop so the connection keeps
@@ -794,7 +890,7 @@ class OpenAIFullDuplexConnection:
         ``session.update`` accepted after the commit must not change how an
         already-committed turn transcribes.
         """
-        self._transcription_queue.put_nowait((item, self._transcription_language, self._transcription_prompt))
+        self._transcription_queue.put_nowait((item, language, prompt))
         if self._transcription_task is None or self._transcription_task.done():
             self._transcription_task = asyncio.create_task(self._transcription_worker())
 
@@ -837,6 +933,15 @@ class OpenAIFullDuplexConnection:
             audio = getattr(audio_content, "audio", None)
         if not audio:
             return
+
+        # Base64 stores three bytes per four characters; derive the duration
+        # without decoding the payload a second time.
+        padding = 2 if audio.endswith("==") else int(audio.endswith("="))
+        audio_size = len(audio) // 4 * 3 - padding
+        usage = {
+            "type": "duration",
+            "seconds": audio_size / (BYTES_PER_SAMPLE_PCM16 * SAMPLE_RATE_HZ),
+        }
 
         # Build the transcription system prompt from the snapshotted knobs.
         parts = ["Transcribe the spoken audio exactly."]
@@ -932,6 +1037,7 @@ class OpenAIFullDuplexConnection:
                 "item_id": item_id,
                 "content_index": 0,
                 "transcript": full_transcript,
+                "usage": usage,
             }
         )
 
@@ -1021,6 +1127,8 @@ class OpenAIFullDuplexConnection:
             metadata=metadata,
             reasoning_effort=reasoning_effort,
             voice=response_voice,
+            watermarking=s.watermarking,
+            output_speed=s.output_speed,
         )
 
     async def _truncate_prompt_items(self, response: _ResolvedResponse) -> list[types.ConversationItem] | None:
@@ -1154,7 +1262,27 @@ class OpenAIFullDuplexConnection:
 
         if had_active_response:
             if s.active_response is not None:
-                await self._cancel_active_response()
+                if not await self._cancel_active_response(wait_for_closing=True):
+                    # The previous turn's closing events are stuck (a client
+                    # that stopped reading): starting now would build the new
+                    # prompt before the finished turn is committed, so reject
+                    # without touching the closing task. The receive loop keeps
+                    # reading, so a queued disconnect still reaches _cleanup,
+                    # whose teardown cancels the stuck send. The error itself
+                    # must not be awaited inline -- it would block on the same
+                    # stuck send -- so it is delivered from a task.
+                    async def _tell_client_still_finishing() -> None:
+                        try:
+                            await self._send_error(
+                                "The previous response is still finishing; retry the request once it completes",
+                                "server_error",
+                                event_id=event.event_id,
+                            )
+                        except Exception:
+                            logger.debug("[realtime] could not deliver still-finishing error", exc_info=True)
+
+                    asyncio.create_task(_tell_client_still_finishing())
+                    return
             try:
                 preflight_items = await self._truncate_prompt_items(response)
             except VLLMValidationError as exc:
@@ -1192,6 +1320,7 @@ class OpenAIFullDuplexConnection:
         )
 
         s.active_response = ActiveResponse(response_id=response_id, request_id=f"rt-{response_id}")
+        self._active_resolved_response = response
 
         self._response_cancel_event.clear()
         self._response_task = asyncio.create_task(self._run_response(response_id, response, engine_input))
@@ -1256,6 +1385,7 @@ class OpenAIFullDuplexConnection:
                 if not completed:
                     await self._fail_response(s, response_id, response, active.item_id)
                 s.active_response = None
+                self._active_resolved_response = None
             finally:
                 if self._session_trace is not None:
                     self._session_trace.finish_turn(response_id, outcome)
@@ -1326,12 +1456,11 @@ class OpenAIFullDuplexConnection:
             logger.debug("Failed to send failure response.done for %s", response_id, exc_info=True)
 
     @staticmethod
-    def _build_opt_kwargs_from_model_extras(model_extra: dict[str, Any] | None) -> dict[str, Any]:
-        """build any optional kwargs to generate from the passed model_extra."""
-        opt_kwargs = {}
-        if model_extra and "watermarking" in model_extra:
-            opt_kwargs["watermarking"] = model_extra["watermarking"]
-        return opt_kwargs
+    def _build_generate_opt_kwargs(response: _ResolvedResponse) -> dict[str, Any]:
+        """Build optional engine.generate kwargs from a resolved response."""
+        if response.watermarking is None:
+            return {}
+        return {"watermarking": response.watermarking}
 
     def _build_response_parser(self, request: ChatCompletionRequest):
         """Build one combined reasoning/tool parser for this response.
@@ -1350,7 +1479,6 @@ class OpenAIFullDuplexConnection:
         )
 
     async def _run_response_inner(self, response_id, response, s, active, engine_input: EngineInput):
-        previous_item_id = s.items[-1].id if s.items else None
         modalities = response.modalities
         is_audio = "audio" in modalities
         tools, tool_choice = response.tools, response.tool_choice
@@ -1386,15 +1514,8 @@ class OpenAIFullDuplexConnection:
             content=[],
         )
 
-        try:
-            s.insert_item(item_obj, previous_item_id=previous_item_id or "root")
-        except ValueError:
-            logger.warning(
-                "[realtime] previous item '%s' vanished while starting response %s; appending instead",
-                previous_item_id,
-                response_id,
-            )
-            s.insert_item(item_obj)
+        previous_item_id = s.items[-1].id if s.items else None
+        s.insert_item(item_obj)
         s.item_in_progress[item_id] = True
 
         await self._send_event(
@@ -1560,8 +1681,7 @@ class OpenAIFullDuplexConnection:
                     thinker_params_configured = True
 
         sampling_params_list = self.chat_handler._fix_audio_stream_output_kinds(sampling_params_list, modalities)
-        opt_kwargs = self._build_opt_kwargs_from_model_extras(s.config.model_extra)
-        output_speed = self.session.output_speed
+        opt_kwargs = self._build_generate_opt_kwargs(response)
         gen = self.engine.generate(
             prompt=engine_input,
             request_id=active.request_id,
@@ -1587,7 +1707,7 @@ class OpenAIFullDuplexConnection:
                                 SAMPLE_RATE_HZ,
                             )
                         for chunk in audio_chunks:
-                            stretched = self._stretch_audio_delta(chunk, output_speed)
+                            stretched = self._stretch_audio_delta(chunk, response.output_speed)
                             await emit_audio_delta(audio_resampler.process(stretched))
                     continue
 
@@ -1626,6 +1746,14 @@ class OpenAIFullDuplexConnection:
         except asyncio.CancelledError:
             cancelled = True
         finally:
+            # Generation is over; only generator cleanup and the closing
+            # events remain. Mark the response as closing *before* awaiting
+            # generator cleanup: aclose() may suspend, and a response.cancel
+            # landing in that window must not cancel the task and drop the
+            # finished item from the conversation (#12880). A genuine
+            # mid-generation cancel has already raised (cancelled=True), so
+            # it still takes the normal cancelled-response teardown.
+            active.closing = True
             aclose = getattr(gen, "aclose", None)
             if aclose is not None:
                 try:
@@ -1777,8 +1905,9 @@ class OpenAIFullDuplexConnection:
             and bool(pending_tool_calls)
         )
 
-        chain_after = previous_item_id
-        if s.find_item_index(item_id) is not None:
+        item_idx = s.find_item_index(item_id)
+        if item_idx is not None:
+            chain_after = s.items[item_idx - 1].id if item_idx > 0 else None
             # Captured before remove_item below, whose own cleanup pops
             # pending_truncations_ms as part of deleting the item -- reading
             # it only after (as the item_in_progress.pop block used to)
@@ -1806,7 +1935,7 @@ class OpenAIFullDuplexConnection:
                     # than splice raw tool markup into it.
                     if not pending_tool_calls:
                         s.item_token_ids[item_obj.id] = full_token_ids
-                await self._send_conversation_item_added_and_done(history_item, previous_item_id)
+                await self._send_conversation_item_added_and_done(history_item, chain_after)
                 chain_after = history_item.id
 
             # Only now -- after item_duration_ms/item_token_ids are finally
@@ -1819,11 +1948,9 @@ class OpenAIFullDuplexConnection:
             s.item_in_progress.pop(item_id, None)
             if not drop_message_item and pending_event is not None:
                 await self._do_item_truncate(pending_event)
+        else:
+            chain_after = previous_item_id
 
-        # Function calls aren't subject to the truncate-race protection the
-        # message item needed above -- per spec only assistant message items
-        # can ever be truncated, so there's no client action that could race
-        # ahead and remove one of these before we get here.
         function_call_items: list[types.RealtimeConversationItemFunctionCall] = []
         for entry in pending_tool_calls.values():
             await self._send_event(
@@ -1855,7 +1982,7 @@ class OpenAIFullDuplexConnection:
                     item=fc_item,  # type: ignore[arg-type]
                 )
             )
-            s.insert_item(fc_item, previous_item_id=chain_after or "root")
+            chain_after = s.insert_function_call(fc_item, chain_after)
             await self._send_conversation_item_added_and_done(fc_item, chain_after)
             chain_after = fc_item.id
             function_call_items.append(fc_item)
@@ -1923,28 +2050,61 @@ class OpenAIFullDuplexConnection:
             return
         await self._cancel_active_response()
 
-    async def _cancel_active_response(self) -> None:
+    async def _cancel_active_response(self, *, wait_for_closing: bool = False) -> bool:
+        """Tear down the active response, or step aside during its closing phase.
+
+        Returns False only when ``wait_for_closing`` was requested and the
+        closing events did not finish within ``_closing_drain_timeout`` (a
+        send stuck on a client that stopped reading): the finished turn is
+        not committed yet, so a replacement response must not start on top
+        of it. Without ``wait_for_closing`` the call never parks the caller
+        behind a closing send.
+        """
         active = self.session.active_response
         if active is None:
-            return
-        self._response_cancel_event.set()
-        # engine.abort() tears down orchestrator/stage-pool bookkeeping for
-        # the request, but never pushes a completion sentinel through the
-        # per-request output queue -- so it does NOT by itself unblock
-        # _run_response_inner's `async for output in gen:` loop, which would
-        # otherwise wait on that queue forever. Cancelling the task is what
-        # actually stops it (injects CancelledError at the current await),
-        # which _run_response_inner catches to still emit response.done.
-        try:
-            await self.engine.abort(active.request_id)
-        except Exception:
-            logger.exception("Failed to abort request %s", active.request_id)
+            return True
+        if not active.closing or not self._connected:
+            self._response_cancel_event.set()
+            try:
+                await self.engine.abort(active.request_id)
+            except Exception:
+                logger.exception("Failed to abort request %s", active.request_id)
+
+        if active.closing and self._connected:
+            if not wait_for_closing:
+                return True
+            task = self._response_task
+            if task is not None and not task.done() and task is not asyncio.current_task():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=self._closing_drain_timeout)
+                except asyncio.TimeoutError:
+                    return False
+                except Exception:
+                    # _run_response already logged its own failure; a
+                    # failed closing task must not take the new response
+                    # down with it.
+                    pass
+            return True
         if self._response_task and not self._response_task.done():
             self._response_task.cancel()
             try:
                 await self._response_task
             except asyncio.CancelledError:
                 pass
+        # #12987: a cancel that lands before the response task first runs
+        # cancels it before _run_response enters its try block, so no
+        # response.done is emitted there. Emit the terminal event here,
+        # and clear the active fields even if sending it fails.
+        resolved = self._active_resolved_response
+        if not active.terminal_event_sent and resolved is not None:
+            try:
+                await self._finish_cancelled_response(self.session, active.response_id, resolved, active)
+            finally:
+                if self.session.active_response is active:
+                    self.session.active_response = None
+                if self._active_resolved_response is resolved:
+                    self._active_resolved_response = None
+        return True
 
     async def _cancel_active_transcription(self) -> None:
         """Abort the in-flight ASR request and stop the transcription worker.
@@ -2540,13 +2700,8 @@ class OpenAIFullDuplexConnection:
         if self._transcription_mode:
             # #11074: acknowledge the effective transcription session, so a
             # client echoing the acknowledged settings back keeps the mode
-            # instead of switching the session off.
+            # instead of switching the session off. The GA session shape
+            # carries the ASR options under audio.input.transcription.
             obj["type"] = "transcription"
-            settings = {
-                key: value
-                for key, value in (("language", self._transcription_language), ("prompt", self._transcription_prompt))
-                if value is not None
-            }
-            if settings:
-                obj["input_audio_transcription"] = settings
+            obj["object"] = "realtime.transcription_session"
         return obj

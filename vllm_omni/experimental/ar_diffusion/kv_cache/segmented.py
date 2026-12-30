@@ -9,7 +9,7 @@ This path does not change the frame-window attention contract.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -127,25 +127,57 @@ class ARDiffusionSegmentedKVState:
         self._prepared = (int(media_tokens), int(condition_tokens))
         self._assembled.clear()
 
+    def retained_layer_views(self) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        """Borrow prepared history rows for models that position cached keys in attention."""
+        self._check_open()
+        staging = self._staging()
+        if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
+            raise RuntimeError("prepare_layer_views() must precede reading segmented history")
+        count = self.history_tokens
+        return tuple((key[:count], value[:count]) for key, value in staging.layers)
+
+    def condition_views(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Borrow this layer's staged condition rows for the prepared shape.
+
+        A model that keeps condition K/V elsewhere writes them here before
+        ``assemble`` and passes ``None`` for them; the rows stay valid until
+        the next forward assembles this layer.
+        """
+        self._check_open()
+        self._validate_layer(layer_idx)
+        staging = self._staging()
+        if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
+            raise RuntimeError("prepare_layer_views() must precede reading condition views")
+        media_tokens, condition_tokens = self._prepared
+        start = self.history_tokens + media_tokens
+        key, value = staging.layers[layer_idx]
+        return key[start : start + condition_tokens], value[start : start + condition_tokens]
+
     def assemble(
         self,
         layer_idx: int,
-        k_condition: torch.Tensor,
-        v_condition: torch.Tensor,
+        k_condition: torch.Tensor | None,
+        v_condition: torch.Tensor | None,
         k_media: torch.Tensor,
         v_media: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the exact initialized ``[history | media | condition]`` rows."""
+        """Return the exact initialized ``[history | media | condition]`` rows.
+
+        ``None`` condition K/V keep the rows already written through
+        ``condition_views``.
+        """
         self._check_open()
         self._validate_layer(layer_idx)
         staging = self._staging()
         if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
             raise RuntimeError("prepare_layer_views() must precede segmented attention")
+        if (k_condition is None) != (v_condition is None):
+            raise ValueError("Pass both condition key and value, or neither")
         media_tokens, condition_tokens = self._prepared
-        for key, value, count in (
-            (k_media, v_media, media_tokens),
-            (k_condition, v_condition, condition_tokens),
-        ):
+        checked = [(k_media, v_media, media_tokens)]
+        if k_condition is not None:
+            checked.append((k_condition, v_condition, condition_tokens))
+        for key, value, count in checked:
             expected = (count, self.cache.num_kv_heads, self.cache.head_size)
             if tuple(key.shape) != expected or tuple(value.shape) != expected:
                 raise ValueError(f"Segmented KV expected key/value shape {expected}")
@@ -160,8 +192,9 @@ class ARDiffusionSegmentedKVState:
         end = media_end + condition_tokens
         key[start:media_end].copy_(k_media)
         value[start:media_end].copy_(v_media)
-        key[media_end:end].copy_(k_condition)
-        value[media_end:end].copy_(v_condition)
+        if k_condition is not None:
+            key[media_end:end].copy_(k_condition)
+            value[media_end:end].copy_(v_condition)
         self._assembled.add(layer_idx)
         return key[:end], value[:end]
 
@@ -174,11 +207,20 @@ class ARDiffusionSegmentedKVState:
         staging = self._staging()
         if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
             raise RuntimeError("prepare_layer_views() must precede begin_commit()")
-        if not lengths or len(lengths) > self.spec.max_pending_segments or any(length <= 0 for length in lengths):
-            raise ValueError("Invalid segmented KV pending segment lengths")
         if sum(lengths) != self._prepared[0]:
             raise ValueError("Pending segment lengths must exactly cover current media rows")
+        return self._reserve_pending(lengths)
+
+    def _reserve_pending(self, lengths: tuple[int, ...]) -> tuple[SegmentHandle, ...]:
+        if (
+            not lengths
+            or len(lengths) > self.spec.max_pending_segments
+            or any(length <= 0 for length in lengths)
+            or sum(lengths) > self.spec.max_pending_tokens
+        ):
+            raise ValueError("Invalid segmented KV pending segment lengths")
         handles: list[SegmentHandle] = []
+        empty_slots = torch.empty(0, dtype=torch.long, device=self.cache.device)
         try:
             for length in lengths:
                 handle = SegmentHandle(length)
@@ -186,7 +228,7 @@ class ARDiffusionSegmentedKVState:
                 self._next_id += 1
                 adapter = self.cache.begin_segment(request_id, length)
                 handles.append(handle)
-                self._allocations[handle] = _Allocation(adapter, torch.empty(0, device=self.cache.device))
+                self._allocations[handle] = _Allocation(adapter, empty_slots)
                 slots = compute_slot_mapping(self.cache.block_table(adapter), range(length), self.cache.block_size)
                 self._allocations[handle].slots = slots.to(device=self.cache.device)
             pending_slots = torch.cat([self._allocations[handle].slots for handle in handles])
@@ -197,6 +239,50 @@ class ARDiffusionSegmentedKVState:
         self._pending = _Pending(tuple(handles), pending_slots)
         self._assembled.clear()
         return tuple(handles)
+
+    def stage_replacement(
+        self,
+        segment_lengths: Sequence[int],
+        layers: Iterable[tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[SegmentHandle, ...]:
+        """Stage archived rows in new pages, leaving committed handles available.
+
+        Each local layer supplies a CPU K/V pair in cache dtype, each shaped
+        ``(sum(segment_lengths), num_kv_heads, head_size)`` in segment order.
+        After rank agreement, commit can interleave these handles with survivors
+        in checkpoint order. A failed copy or rollback preserves the old pages.
+        """
+        self._check_open()
+        if self._pending is not None:
+            raise RuntimeError("Finish the active commit before staging a replacement")
+        lengths = tuple(segment_lengths)
+        staging = self._staging()
+        handles = self._reserve_pending(lengths)
+        staging.owner, staging.revision = None, -1
+        self._prepared = None
+        count = sum(lengths)
+        expected = (count, self.cache.num_kv_heads, self.cache.head_size)
+        try:
+            assert self._pending is not None
+            for layer, (key, value) in enumerate(layers):
+                self._validate_layer(layer)
+                for source, buffer, pool in zip(
+                    (key, value), staging.layers[layer], (self.cache._k_pools[layer], self.cache._v_pools[layer])
+                ):
+                    if (
+                        source.device.type != "cpu"
+                        or tuple(source.shape) != expected
+                        or source.dtype != self.cache.dtype
+                    ):
+                        raise ValueError("Replacement requires matching CPU KV rows in the cache dtype")
+                    buffer[:count].copy_(source, non_blocking=False)
+                    pool.index_copy_(0, self._pending.slots, buffer[:count])
+                self._pending.written_layers.add(layer)
+            self.validate_commit(retain=handles)
+        except BaseException:
+            self.rollback()
+            raise
+        return handles
 
     def stage(self, layer_idx: int) -> None:
         """Write this clean layer's assembled media into unpublished pages."""
@@ -215,8 +301,11 @@ class ARDiffusionSegmentedKVState:
         key, value = staging.layers[layer_idx]
         start = self.history_tokens
         end = start + pending.slots.numel()
-        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key[start:end])
-        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value[start:end])
+        key_rows, value_rows = key[start:end], value[start:end]
+        if start and key.device.type == "npu":
+            key_rows, value_rows = key_rows.clone(), value_rows.clone()
+        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
+        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
         pending.written_layers.add(layer_idx)
 
     def _validate_retention(self, handles: Sequence[SegmentHandle]) -> tuple[SegmentHandle, ...]:

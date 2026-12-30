@@ -9,7 +9,7 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [
     pytest.mark.core_model,
-    *hardware_marks(res={"cuda": ["L4", "H100", "H200"]}),
+    *hardware_marks(res={"cuda": ["L4", "H200"]}),
     pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires CUDA"),
 ]
 

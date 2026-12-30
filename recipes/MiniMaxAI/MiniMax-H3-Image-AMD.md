@@ -188,12 +188,9 @@ Important settings for this profile:
 - `VLLM_ROCM_USE_SKINNY_GEMM=0` avoids an incompatible precompiled skinny
   GEMM selected by the small DiT conditioning projections. The same shape
   passed through the supported AITER/PyTorch dispatch with this setting.
-- VAE tile decode uses CUDA graphs. On ROCm the pipeline replays a single
-  graph replica: concurrent replay of several replicas could leave a request
-  in VAE decode at 100% GPU utilization. With one replica, 4 × MI350X served
-  84 of 84 requests (about 60 at 4K, including concurrent clients), with
-  outputs bit-identical to eager decode and faster than eager (0.78 s vs
-  0.87 s at 2048², 3.09 s vs 3.36 s at 4736 × 3552).
+- VAE tile decode runs eagerly on ROCm whatever `--enable-cuda-graph-decode`
+  says (#12161): replaying the tile graph could stall a resident one-GPU
+  server in `CUDAGraph.replay` (#12022). No extra flag is needed.
 - `text_encoder_cudnn_sdp=false` records the selected encoder reproducibility
   policy. This is separate from the kernel compatibility fixes.
 - Precision is BF16, without quantization or offload. The image pipeline
@@ -201,12 +198,10 @@ Important settings for this profile:
 
 ### Per-architecture settings and other layouts
 
-- `--no-enable-cuda-graph-decode` is not needed on AMD GPUs. Earlier
-  revisions replayed several VAE graph replicas, which could hang on both
-  `gfx950` and `gfx942`; the pipeline now uses one replica on ROCm. Keep the
-  flag only as a fallback if a request stays in VAE decode; eager decode is
-  slower (at 4736 × 3552 on one GPU, 1.0 s with graphs on MI325X and 4.9 s
-  eager on MI350X).
+- `--no-enable-cuda-graph-decode` is not needed on AMD GPUs, because the VAE
+  tile decode is already eager there. Earlier revisions replayed VAE graphs on
+  ROCm (1.0 s at 4736 × 3552 on one MI325X against 4.9 s eager on MI350X), but
+  replay could hang, so main disabled it.
 - For other GPU counts, set `--num-gpus N --usp N --ring 1` (Ulysses; the 56
   attention heads allow N = 2, 4 or 8) or `--num-gpus N
   --tensor-parallel-size N` (TP). Ulysses had the lowest measured latency

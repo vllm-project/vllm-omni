@@ -1002,6 +1002,7 @@ class Wan22Pipeline(
         batch: DiffusionRequestBatch,
         latents: torch.Tensor,
         num_outputs_per_prompt: int,
+        execution_facts: dict[str, Any] | None = None,
     ) -> list[DiffusionOutput]:
         if latents.ndim != 5:
             raise ValueError(f"Wan denoise expects 5-D BCTHW latents, got shape {tuple(latents.shape)}.")
@@ -1016,6 +1017,7 @@ class Wan22Pipeline(
                 output=None,
                 custom_output={"latents": latents[idx * num_outputs_per_prompt : (idx + 1) * num_outputs_per_prompt]},
                 to_cpu=True,
+                execution_facts=execution_facts,
             )
             for idx in range(batch.num_reqs)
         ]
@@ -1397,6 +1399,7 @@ class Wan22Pipeline(
             current_omni_platform.synchronize()
             _t_text_enc_ms = (time.perf_counter() - _t_text_enc_start) * 1000
 
+        flow_shift = self._flow_shift
         if self.is_dmd:
             timesteps = torch.tensor(FASTWAN_DMD_TIMESTEPS, device=device, dtype=torch.float32)
         else:
@@ -1412,6 +1415,7 @@ class Wan22Pipeline(
                 self.scheduler.set_timesteps(num_steps, device=device, shift=flow_shift)
             else:
                 self.scheduler.set_timesteps(num_steps, device=device)
+                flow_shift = self._flow_shift
             timesteps = self.scheduler.timesteps
             # Bound sigma windows read these sigmas at every step; reject unusable ones before the first forward.
             check_scheduler_sigmas(self.scheduler.sigmas)
@@ -1531,8 +1535,9 @@ class Wan22Pipeline(
         if self.expand_timesteps and latent_condition is not None:
             latents = (1 - first_frame_mask) * latent_condition + first_frame_mask * latents
 
+        execution_facts = {"flow_shift": flow_shift}
         if self.stage_role == DiffusionStageRole.DENOISE:
-            return self._denoise_outputs(req, latents, num_outputs_per_prompt)
+            return self._denoise_outputs(req, latents, num_outputs_per_prompt, execution_facts=execution_facts)
 
         if DEBUG_PERF:
             _t_decode_start = time.perf_counter()
@@ -1609,6 +1614,7 @@ class Wan22Pipeline(
                 output=output,
                 media=media,
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+                execution_facts=execution_facts,
             ),
             req,
             num_outputs_per_prompt=num_outputs_per_prompt,

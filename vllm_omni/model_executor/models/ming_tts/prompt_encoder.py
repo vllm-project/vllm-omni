@@ -135,6 +135,7 @@ def _encode_prompt_waveform_to_latents(
         waveform,
         patch_size=wrapper.ming_config.patch_size,
         sample_rate=wrapper.ming_config.sample_rate,
+        model_variant=getattr(wrapper.ming_config, "model_variant", None),
     )
     # Lengths stay on the host: the encoder only validates them and derives
     # frame counts, so a device copy would add a sync per prompt.

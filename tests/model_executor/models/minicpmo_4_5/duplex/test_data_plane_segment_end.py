@@ -413,3 +413,19 @@ def test_closing_the_stream_drops_a_pending_eos():
     drained.multimodal_output["meta.tts_is_last_chunk"] = False
     drained.outputs[0].cumulative_token_ids = [7, 151645]
     assert _project(plane, drained) == []
+
+
+def test_talker_turn_end_closes_the_response_once_after_the_speech_drains():
+    """A yield unit's resumed speech drains over its chunks; the flagged chunk ends the turn exactly once."""
+    plane = _audio_plane()
+    for seq in (0, 1):
+        chunk = _boundary(seq, samples=(seq + 1) * 24000)
+        chunk.multimodal_output["meta.tts_is_last_chunk"] = False
+        assert [item["end_of_turn"] for item in _project(plane, chunk)] == [False]
+    end = _boundary(2, samples=3 * 24000)
+    end.multimodal_output["meta.turn_end"] = True
+    assert [item["end_of_turn"] for item in _project(plane, end)] == [True]
+    assert _project(plane, end) == []
+    again = _boundary(3, samples=4 * 24000)
+    again.multimodal_output["meta.turn_end"] = True
+    assert [item["end_of_turn"] for item in _project(plane, again)] == [False]

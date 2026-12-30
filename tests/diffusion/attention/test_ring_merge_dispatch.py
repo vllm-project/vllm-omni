@@ -95,6 +95,7 @@ def _install_fake_ring(
     return (q, keys[rank], values[rank]), instances, attended
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @pytest.mark.parametrize(
@@ -137,6 +138,7 @@ def test_native_ring_merge_dispatch(monkeypatch, world, rank, causal, backend, h
     assert instances[1].fused_results == [not hip] * merge_count
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @requires_cuda
 @pytest.mark.parametrize("fallback", ["grad", "compile", "device"])

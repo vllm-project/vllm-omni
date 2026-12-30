@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Contract tests for the weight-stack data types and protocols (RFC 9536 01-1)."""
+"""Contract tests for the weight management data types and protocols (RFC 9536 01-1)."""
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     RankFingerprints,
     StartupContext,
     Topology,
+    storage_span,
+    valid_layout,
 )
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
@@ -334,7 +336,6 @@ def test_startup_context_fields_and_frozen():
         memory_pools=_FakeMemoryPools(),
         policy=None,
         compile_enabled=False,
-        faults=None,
     )
     assert [field.name for field in dataclasses.fields(StartupContext)] == [
         "od_config",
@@ -348,7 +349,6 @@ def test_startup_context_fields_and_frozen():
         "memory_pools",
         "policy",
         "compile_enabled",
-        "faults",
     ]
     with pytest.raises(dataclasses.FrozenInstanceError):
         context.rank = 1
@@ -411,3 +411,17 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result_path.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(
+    "shape,stride,span",
+    [((), (), 1), ((0, 3), (3, 1), 0), ((2, 3), (5, 1), 8), ((5, 3), (0, 1), 3)],
+)
+def test_strided_storage_span(shape, stride, span):
+    assert valid_layout(shape, stride)
+    assert storage_span(shape, torch.float16, stride) == span * 2
+
+
+@pytest.mark.parametrize("shape,stride", [((1,), ()), ((-1,), (1,)), ((1,), (-1,))])
+def test_invalid_layout(shape, stride):
+    assert not valid_layout(shape, stride)

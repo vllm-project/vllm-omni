@@ -64,6 +64,25 @@ def test_streaming_releases_packed_frames():
     assert [chunk.tolist() for chunk in chunks] == [[0, 1, 10, 11], [2, 3, 12, 13], [4, 5, 14, 15]]
 
 
+@pytest.mark.parametrize("with_tail", [False, True])
+def test_resumed_segment_restarts_after_releasing_frames(with_tail):
+    tm = _tm(chunk_frames=4, initial_chunk_frames=1)
+    request = _req("r", finished=False)
+    frame = {"codes": {"audio": torch.tensor(_FRAME)}}
+    first = talker2code2wav_async_chunk(tm, frame, request)
+    assert first.codes.audio.tolist() == _FRAME
+
+    request.is_segment_finished = True
+    terminal = talker2code2wav_async_chunk(tm, frame if with_tail else None, request)
+    assert terminal.meta.finished.item()
+    assert terminal.codes.audio.tolist() == (_FRAME if with_tail else [])
+    assert tm.code_prompt_token_ids["r"] == []
+
+    request.is_segment_finished = False
+    resumed = talker2code2wav_async_chunk(tm, frame, request)
+    assert resumed.codes.audio.tolist() == _FRAME
+
+
 def test_empty_finished_preserves_finish_on_next_stop_stamp():
     from vllm_omni.data_entry_keys import JOYAI_FINISH_ON_NEXT_STOP_KEY
 

@@ -2,22 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Chatterbox's public speech request and conditioning contracts.
 
-The adapters run inside a real ``OmniOpenAIServingSpeech``, built from the
-deploy file's stage configs, and condition on references with the real
-reference encoders, loaded from a model directory in the released files'
-layout. Only the engine client is not the engine: ``AsyncOmni`` runs its
-stages in other processes, so the client here carries the real configs it
-exposes and nothing else.
+The adapters run inside a real ``OmniOpenAIServingSpeech`` with the deploy
+file's stage configs. Queue tests control encoder completion on the event
+loop. Separate synchronous tests exercise the real reference encoders.
 """
 
 import asyncio
 import base64
 import io
-import json
-import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -25,7 +22,6 @@ import soundfile
 import torch
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from torch import nn
 from vllm import SamplingParams
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -43,13 +39,14 @@ from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy, resolve_deploy_yaml
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
-from vllm_omni.entrypoints.openai.tts_adapters import detect_tts_model_type
+from vllm_omni.entrypoints.openai.tts_adapters import chatterbox, detect_tts_model_type
 from vllm_omni.entrypoints.openai.tts_adapters.chatterbox import ChatterboxAdapter, ChatterboxOriginalAdapter
-from vllm_omni.model_executor.models.chatterbox.conditioning import VoiceConditioner, VoiceConditioning
-from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_TURBO_PIPELINE
+from vllm_omni.model_executor.models.chatterbox.conditioning import VoiceConditioning
+from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_ORIGINAL_PIPELINE
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+# The real reference encoders share the CI host's CPU cores with other xdist workers.
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.usefixtures("single_threaded_cpu")]
 
 BUILTIN = {
     "t3": {"cond_prompt_speech_tokens": torch.tensor([[1, 2, 3]]), "speaker_emb": torch.ones(1, 256)},
@@ -63,21 +60,12 @@ BUILTIN = {
 
 @pytest.fixture(scope="module")
 def model_dir(tmp_path_factory: pytest.TempPathFactory) -> str:
-    """A Chatterbox model directory with every file the serving adapters read.
-
-    The built-in voice (``conds.pt``), Turbo's GPT-2 BPE text tokenizer files
-    with a vocabulary of a few pieces, and the reference encoders' weights in
-    both checkpoints' S3Gen files, from the module definitions with seeded
-    initial weights.
-    """
+    """A Chatterbox Original model directory with every file the serving adapter reads."""
     directory = write_model_dir(tmp_path_factory.mktemp("chatterbox"))
     torch.save(BUILTIN, Path(directory) / "conds.pt")
-    vocab = {"H": 0, "e": 1, "l": 2, "o": 3, "He": 4, "ll": 5, "llo": 6, "Hello": 42, ".": 43, "<|endoftext|>": 44}
-    (Path(directory) / "vocab.json").write_text(json.dumps(vocab))
-    (Path(directory) / "merges.txt").write_text("#version: 0.2\nH e\nl l\nll o\nHe llo\n")
+    Tokenizer(WordLevel({"[UNK]": 0, "Hello.": 7}, unk_token="[UNK]")).save(str(Path(directory) / "tokenizer.json"))
     write_voice_encoder(directory, seed=0)
-    for variant in ("turbo", "original"):
-        write_s3gen_checkpoint(directory, ChatterboxConfig(variant), seed=1, encoders_only=True)
+    write_s3gen_checkpoint(directory, ChatterboxConfig("original"), seed=1, encoders_only=True)
     return directory
 
 
@@ -89,7 +77,10 @@ def engine_client(model_dir: str, deploy: str, legacy: bool = False) -> SimpleNa
     vllm_config = stage_vllm_config(model_dir, deploy, 0)
     path = deploy if Path(deploy).is_absolute() else get_deploy_config_path(deploy)
     stage_configs = (
-        [stage.to_omegaconf() for stage in merge_pipeline_deploy(CHATTERBOX_TURBO_PIPELINE, load_deploy_config(path))]
+        [
+            stage.to_omegaconf()
+            for stage in merge_pipeline_deploy(CHATTERBOX_ORIGINAL_PIPELINE, load_deploy_config(path))
+        ]
         if legacy
         else list(
             resolve_omni_config(
@@ -127,13 +118,13 @@ def serving(client: SimpleNamespace, speech_cache: SpeechCacheConfig | None = No
 def server(
     model_dir: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_speaker_cache: None
 ) -> Iterator[OmniOpenAIServingSpeech]:
-    """The speech server for Turbo's deploy file; uploaded voices are kept under the test's directory.
+    """The speech server for Original's deploy file; uploaded voices are kept under the test's directory.
 
     Every server shares the process-wide speaker cache, which the repository's
     ``clean_speaker_cache`` fixture resets around the test.
     """
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
-    speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["turbo"])))
+    speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["original"])))
     yield speech
     speech.shutdown()
 
@@ -145,7 +136,7 @@ def adapter(server: OmniOpenAIServingSpeech) -> ChatterboxAdapter:
 
 @pytest.fixture(scope="module")
 def validator(model_dir: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[ChatterboxAdapter]:
-    """One Turbo adapter shared by the tests that only check requests, which change none of its state.
+    """One Original adapter shared by the tests that only check requests, which change none of its state.
 
     Building a server loads the reference encoders; the CPU job has no time for one per case.
     It leaves the process-wide speaker cache alone, so the tests that count its entries do
@@ -155,7 +146,7 @@ def validator(model_dir: str, tmp_path_factory: pytest.TempPathFactory) -> Itera
     with pytest.MonkeyPatch.context() as patch:
         # The server reads the uploaded voices' directory once, when it is built.
         patch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path_factory.mktemp("speakers")))
-        speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["turbo"])))
+        speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["original"])))
     yield speech._adapter
     speech.shutdown()
 
@@ -211,51 +202,42 @@ def deploy_on_cpu(name: str, max_num_seqs: int | None = None) -> str:
     return modify_stage_config(get_deploy_config_path(name), updates={"stages": {0: stage}})
 
 
-def encoder(adapter: ChatterboxAdapter) -> VoiceConditioner:
-    """The adapter's reference encoders."""
-    return adapter.conditioner
+class HeldEncoderBatches:
+    """Event-loop gates and per-batch sizes the tests read after releasing.
 
-
-class EncoderBatches:
-    """Each encoder batch's size, and how many ran at once, from the S3 tokenizer's encoder.
-
-    Every batch quantizes its conditioning tokens and then its prompt
-    tokens, one encoder call each. ``hold`` keeps a batch from finishing
-    until ``release``.
+    ``drain_conditioning`` runs ``condition_batch_async`` on the caller's loop,
+    so a held batch parks a whole admission of waiters without an executor
+    thread, and no wall-clock budget depends on a shared CI CPU. The batch
+    sizes are recorded per batch, in call order.
     """
 
-    def __init__(self, conditioner: VoiceConditioner, hold: bool = False) -> None:
-        self.sizes: list[int] = []
-        self.active = 0
-        self.most_active = 0
-        self.lock = threading.Lock()
-        self.started = threading.Event()
-        self.released = threading.Event()
-        if not hold:
-            self.released.set()
-        module = conditioner.tokenizer.encoder
-        self.hooks = [module.register_forward_pre_hook(self.enter), module.register_forward_hook(self.leave)]
+    def __init__(self, adapter: ChatterboxAdapter) -> None:
+        self.started = asyncio.Event()
+        self.released = asyncio.Event()
+        self.batches: list[int] = []
+        self._builtin = adapter.builtin_voice
 
-    def enter(self, module: nn.Module, inputs: tuple) -> None:
-        with self.lock:
-            self.sizes.append(inputs[0].shape[0])
-            self.active += 1
-            self.most_active = max(self.most_active, self.active)
-        self.started.set()
-        self.released.wait(timeout=30)
+        async def encode(references: list[tuple[np.ndarray, int]]) -> list[VoiceConditioning]:
+            self.started.set()
+            self.batches.append(len(references))
+            await self.released.wait()
+            return [replace(self._builtin, prompt_token=torch.tensor([[len(wav)]])) for wav, _ in references]
 
-    def leave(self, module: nn.Module, inputs: tuple, output: object) -> None:
-        with self.lock:
-            self.active -= 1
+        self.encode = encode
 
-    @property
-    def batches(self) -> list[int]:
-        return self.sizes[::2]
-
-    def remove(self) -> None:
+    def release(self) -> None:
+        """Let held batches and every later batch through; later ones record sizes."""
         self.released.set()
-        for hook in self.hooks:
-            hook.remove()
+
+    def counts(self) -> list[int]:
+        return list(self.batches)
+
+
+async def hold_encoder_batches(adapter: ChatterboxAdapter, monkeypatch: pytest.MonkeyPatch) -> HeldEncoderBatches:
+    """Hold every encoder batch on the event loop until the test releases it."""
+    gate = HeldEncoderBatches(adapter)
+    monkeypatch.setattr(adapter, "condition_batch_async", gate.encode)
+    return gate
 
 
 async def wait_for_admission(adapter: ChatterboxAdapter, requests: list[asyncio.Task]) -> None:
@@ -277,8 +259,33 @@ async def wait_for_admission(adapter: ChatterboxAdapter, requests: list[asyncio.
     await asyncio.wait_for(admitted(), 30)
 
 
+def decoded_reference(data_url: str) -> tuple[np.ndarray, int]:
+    """Decode a ``reference()`` data URL, as ``_resolve_ref_audio_array`` would for the queue."""
+    payload = data_url.partition(",")[2]
+    wav, rate = soundfile.read(io.BytesIO(base64.b64decode(payload)), dtype="float32")
+    return wav, rate
+
+
+def test_original_preserves_short_references_in_a_batch(original):
+    """Original encodes both clips at 25 tokens per second without repeating the shorter one."""
+    clips = [decoded_reference(reference(2, seed=2)), decoded_reference(reference(6, seed=3))]
+    short, long = original.prepare_voices(clips)
+    assert isinstance(short, VoiceConditioning) and isinstance(long, VoiceConditioning)
+    assert short.prompt_token.shape == (1, 50)
+    assert long.prompt_token.shape == (1, 150)
+    assert short.prompt_feat.shape[1] == 2 * short.prompt_token.shape[1]
+    assert not torch.equal(short.speaker_emb, long.speaker_emb)
+
+
+def test_original_encoder_lengths_grow_with_the_clip(original):
+    """Original encodes one additional prompt token per 40 ms of reference audio."""
+    clips = [decoded_reference(reference(seconds, seed=i)) for i, seconds in enumerate((1.00, 1.04, 1.08))]
+    voices = original.prepare_voices(clips)
+    assert [voice.prompt_token.shape[1] for voice in voices] == [25, 26, 27]
+
+
 def test_entry_stage_selects_chatterbox():
-    assert detect_tts_model_type("chatterbox_t3", None) == "chatterbox"
+    assert detect_tts_model_type("chatterbox_original_t3", None) == "chatterbox_original"
 
 
 @pytest.mark.parametrize(
@@ -289,7 +296,6 @@ def test_entry_stage_selects_chatterbox():
         ({"instructions": "Whisper"}, "instructions"),
         ({"task_type": "VoiceDesign"}, "VoiceDesign"),
         ({"x_vector_only_mode": True}, "full reference"),
-        ({"extra_params": {"cfg_weight": 0.5}}, "Original"),
         ({"voice": "alloy"}, "default"),
         ({"ref_audio": ["data:a", "data:b"]}, "one reference"),
         ({"ref_audio_2": "data:a"}, "one reference"),
@@ -322,10 +328,10 @@ async def test_builtin_request_uses_shared_prompt_builder_without_reference_enco
     """The model directory's built-in voice and tokenizer, loaded by the adapter itself."""
     request = OpenAICreateSpeechRequest(input="hello")
     prepared = await adapter.build(request, [SamplingParams()], False)
-    assert prepared.prompt["prompt_token_ids"] == [6561] * 7
-    assert prepared.prompt["additional_information"]["ids"] == {"prompt": [42, 43], "speech_token": [1, 2, 3]}
+    assert prepared.prompt["prompt_token_ids"] == [6561] * 39
+    assert prepared.prompt["additional_information"]["ids"]["prompt"] == [7]
     assert adapter.conditioning_queue.empty() and not adapter.conditioning_pending
-    assert prepared.model_type == "chatterbox"
+    assert prepared.model_type == "chatterbox_original"
 
 
 def test_request_token_cap_does_not_mutate_deploy_defaults(validator):
@@ -360,7 +366,7 @@ async def test_original_controls_default_to_the_deploy_files(original, extra_par
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("variant", "adapter_cls", "seconds", "max_num_seqs"),
-    [("turbo", ChatterboxAdapter, 5.04, ADMISSION), ("original", ChatterboxOriginalAdapter, 1.0, 2 * ADMISSION)],
+    [("original", ChatterboxOriginalAdapter, 1.0, 2 * ADMISSION)],
 )
 async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     request, tmp_path, monkeypatch, clean_speaker_cache, variant, adapter_cls, seconds, max_num_seqs
@@ -368,12 +374,8 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     """Everything queued while the encoders are busy goes through them as one batch, with no cap of its own.
 
     Stage 0 admits ``ADMISSION`` requests (Original's twice as many sequences
-    are that many guided pairs), so that many references arriving together
-    are one admission. The first batch is held so that the other references queue
-    behind it; the batch after it is all of them. Each clip is 40 ms (one
-    prompt token) longer than the one before, so the prompt lengths show
-    every voice is its own reference's. A second wave of the same references
-    is served from the cache.
+    are that many guided pairs). Hold the drain until the whole admission
+    is queued, then check that the cache returns each reference's own result.
     """
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
     model_dir = request.getfixturevalue("original_model_dir" if variant == "original" else "model_dir")
@@ -381,95 +383,115 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     concurrent = speech._adapter
     assert isinstance(concurrent, adapter_cls)
     assert concurrent.conditioning_capacity == ADMISSION
-    batches = EncoderBatches(encoder(concurrent), hold=True)
+    gate = await hold_encoder_batches(concurrent, monkeypatch)
+    drain = concurrent.drain_conditioning
+
+    async def drain_after_admission():
+        await gate.released.wait()
+        await drain()
+
+    monkeypatch.setattr(concurrent, "drain_conditioning", drain_after_admission)
     sources = [reference(seconds + 0.04 * index, seed=index) for index in range(ADMISSION)]
     try:
         requests = [asyncio.create_task(concurrent.resolve_voice(source)) for source in sources]
-        assert await asyncio.to_thread(batches.started.wait, 30)
         await wait_for_admission(concurrent, requests)
-        batches.released.set()
-        voices = await asyncio.wait_for(asyncio.gather(*requests), 120)
-        encoded = list(batches.batches)
+        gate.release()
+        voices = await asyncio.gather(*requests)
+        assert gate.counts() == [ADMISSION]
         cached = await asyncio.gather(*(concurrent.resolve_voice(source) for source in sources))
     finally:
-        batches.remove()
+        gate.release()
         speech.shutdown()
 
-    lengths = [voice.prompt_token.shape[1] for voice in voices]
-    assert lengths == list(range(lengths[0], lengths[0] + ADMISSION))
-    assert encoded == [encoded[0], ADMISSION - encoded[0]]
-    assert batches.most_active == 1
+    assert [voice.prompt_token.item() for voice in voices] == [len(decoded_reference(src)[0]) for src in sources]
     # Served from the speaker cache: the same tensors, and no further encoder batch.
-    assert all(left.prompt_feat is right.prompt_feat for left, right in zip(voices, cached, strict=True))
-    assert batches.batches == encoded
+    assert all(left.prompt_token is right.prompt_token for left, right in zip(voices, cached, strict=True))
+    assert gate.counts() == [ADMISSION]
     assert not concurrent.conditioning_pending
 
 
+def test_prompt_and_encoder_use_separate_executors(request):
+    """Check executor wiring before the queue tests replace condition_batch_async."""
+    with patch.object(chatterbox, "make_async", wraps=chatterbox.make_async) as make_async:
+        server = request.getfixturevalue("server")
+
+    adapter = server._adapter
+    assert adapter.encoder_executor is not server._tts_executor
+    make_async.assert_any_call(adapter.prepare_prompt, executor=server._tts_executor)
+    make_async.assert_any_call(adapter.prepare_voices, executor=adapter.encoder_executor)
+
+
 @pytest.mark.asyncio
-async def test_a_prompt_build_does_not_wait_behind_an_encoder_batch(adapter):
+async def test_a_prompt_build_does_not_wait_behind_an_encoder_batch(adapter, monkeypatch):
     """A built-in-voice request is prepared while a reference is still in the encoders."""
-    batches = EncoderBatches(encoder(adapter), hold=True)
+    gate = await hold_encoder_batches(adapter, monkeypatch)
     try:
         reference_request = asyncio.create_task(adapter.resolve_voice(reference(6, seed=7)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         prepared = await asyncio.wait_for(adapter.build(OpenAICreateSpeechRequest(input="hello"), [], False), 30)
         assert not reference_request.done()
-        batches.released.set()
+        gate.release()
         await reference_request
     finally:
-        batches.remove()
+        gate.release()
 
-    assert prepared.prompt["additional_information"]["ids"]["prompt"] == [42, 43]
+    assert prepared.prompt["additional_information"]["ids"]["prompt"] == [7]
 
 
 @pytest.mark.asyncio
-async def test_reference_singleflight_survives_waiter_cancellation(adapter):
+async def test_reference_singleflight_survives_waiter_cancellation(adapter, monkeypatch):
     """Two locators of one waveform share one encoding, which outlives the waiter that started it."""
-    batches = EncoderBatches(encoder(adapter), hold=True)
+    gate = await hold_encoder_batches(adapter, monkeypatch)
     try:
         first = asyncio.create_task(adapter.resolve_voice(reference(6, seed=1)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
+        second_lookup = asyncio.Event()
+        cache = adapter.ctx.server._speaker_cache
+        lookup = cache.get
+
+        def observe_miss(key):
+            cached = lookup(key)
+            assert cached is None
+            second_lookup.set()
+            return cached
+
+        monkeypatch.setattr(cache, "get", observe_miss)
         second = asyncio.create_task(adapter.resolve_voice(reference(6, seed=1, mime="audio/x-wav")))
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(second_lookup.wait(), 30)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
-        batches.released.set()
+        gate.release()
         voice = await second
     finally:
-        batches.remove()
+        gate.release()
 
     assert isinstance(voice, VoiceConditioning)
-    assert batches.batches == [1]
+    assert gate.counts() == [1]
     assert adapter.ctx.server._speaker_cache.stats()["entries"] == 1
 
 
 @pytest.mark.asyncio
-async def test_short_reference_is_repeated_and_encoded_with_its_batch(adapter):
-    """A two-second clip, which upstream Turbo refuses, is repeated past five seconds and encoded with the rest.
-
-    A held first batch lets the short and the long clip queue together, so
-    the second batch holds both.
-    """
-    batches = EncoderBatches(encoder(adapter), hold=True)
+async def test_short_reference_is_encoded_with_its_batch(adapter, monkeypatch):
+    """A short and a long reference queued behind a busy encoder share the next batch."""
+    gate = await hold_encoder_batches(adapter, monkeypatch)
     try:
         blocker = asyncio.create_task(adapter.resolve_voice(reference(6, seed=9)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         pair = [
             asyncio.create_task(adapter.resolve_voice(reference(2, seed=2))),
             asyncio.create_task(adapter.resolve_voice(reference(6, seed=3))),
         ]
-        await asyncio.sleep(0.1)
-        batches.released.set()
+        await wait_for_admission(adapter, [blocker, *pair])
+        gate.release()
         await blocker
-        short, long = await asyncio.wait_for(asyncio.gather(*pair), 60)
+        short, long = await asyncio.gather(*pair)
     finally:
-        batches.remove()
+        gate.release()
 
     assert isinstance(short, VoiceConditioning) and isinstance(long, VoiceConditioning)
-    # Three repeats of two seconds give six seconds: 150 decoder prompt tokens at 25 per second.
-    assert short.prompt_token.shape == (1, 150) == long.prompt_token.shape
-    assert batches.batches == [1, 2]
+    assert [short.prompt_token.item(), long.prompt_token.item()] == [2 * 24000, 6 * 24000]
+    assert gate.counts() == [1, 2]
     assert adapter.ctx.server._speaker_cache.stats()["entries"] == 3
     assert not adapter.conditioning_pending
 
@@ -480,17 +502,19 @@ async def test_a_zero_speaker_cache_budget_encodes_every_request(
 ) -> None:
     """The deploy file's ``speech_cache.speaker_max_bytes`` bounds the conditioning cache; zero disables it."""
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
-    speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["turbo"])), SpeechCacheConfig(speaker_max_bytes=0))
-    batches = EncoderBatches(encoder(speech._adapter))
+    speech = serving(
+        engine_client(model_dir, deploy_on_cpu(DEPLOY["original"])), SpeechCacheConfig(speaker_max_bytes=0)
+    )
+    gate = await hold_encoder_batches(speech._adapter, monkeypatch)
+    gate.release()
     source = reference(6, seed=6)
     try:
         for _ in range(2):
             await speech._adapter.resolve_voice(source)
     finally:
-        batches.remove()
         speech.shutdown()
 
-    assert batches.batches == [1, 1]
+    assert gate.counts() == [1, 1]
 
 
 @pytest.mark.asyncio
@@ -503,27 +527,37 @@ async def test_cancelled_wave_cannot_overfill_encoder_queue(
     original = speech._adapter
     assert isinstance(original, ChatterboxOriginalAdapter)
     admission = original.conditioning_capacity
-    batches = EncoderBatches(encoder(original), hold=True)
+    encoder_started = asyncio.Event()
+    release_encoder = asyncio.Event()
+
+    async def encode_batch(references: list[tuple[np.ndarray, int]]) -> list[VoiceConditioning]:
+        encoder_started.set()
+        await release_encoder.wait()
+        return [original.builtin_voice for _ in references]
+
+    monkeypatch.setattr(original, "condition_batch_async", encode_batch)
     try:
         first = [asyncio.create_task(original.resolve_voice(reference(1, seed=index))) for index in range(admission)]
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(encoder_started.wait(), 30)
         # Every first-wave request holds a slot before the wave is cancelled.
         await wait_for_admission(original, first)
         for request in first:
             request.cancel()
         await asyncio.gather(*first, return_exceptions=True)
+        assert all(request.cancelled() for request in first)
+        assert original.conditioning_slots.locked()
         second = [
             asyncio.create_task(original.resolve_voice(reference(1, seed=index)))
             for index in range(admission, 2 * admission)
         ]
-        await asyncio.sleep(0.1)
+        # Let each second-wave request reach the admission semaphore.
+        await asyncio.sleep(0)
         assert len(original.conditioning_pending) == admission
         assert original.conditioning_queue.qsize() <= admission
         assert not any(request.done() for request in second)
-        batches.released.set()
+        release_encoder.set()
         voices = await asyncio.wait_for(asyncio.gather(*second), 60)
     finally:
-        batches.remove()
         speech.shutdown()
 
     assert all(isinstance(voice, VoiceConditioning) for voice in voices)
@@ -531,11 +565,11 @@ async def test_cancelled_wave_cannot_overfill_encoder_queue(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_cancels_encoder_waiters(adapter):
-    batches = EncoderBatches(encoder(adapter), hold=True)
+async def test_shutdown_cancels_encoder_waiters(adapter, monkeypatch):
+    gate = await hold_encoder_batches(adapter, monkeypatch)
     try:
         request = asyncio.create_task(adapter.resolve_voice(reference(6, seed=4)))
-        assert await asyncio.to_thread(batches.started.wait, 30)
+        await asyncio.wait_for(gate.started.wait(), 30)
         adapter.shutdown()
         adapter.shutdown()
         with pytest.raises(asyncio.CancelledError):
@@ -543,7 +577,7 @@ async def test_shutdown_cancels_encoder_waiters(adapter):
         with pytest.raises(RuntimeError, match="shut down"):
             await adapter.resolve_voice(reference(6, seed=5))
     finally:
-        batches.remove()
+        gate.release()
     assert not adapter.conditioning_pending
     assert adapter.conditioning_queue.empty()
 
@@ -573,7 +607,7 @@ def test_conditioning_device_comes_from_either_stage_config_form(
 ) -> None:
     """The deploy file's device reaches the adapter whether the stage config is typed or legacy."""
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
-    speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["turbo"]), legacy))
+    speech = serving(engine_client(model_dir, deploy_on_cpu(DEPLOY["original"]), legacy))
     try:
         assert speech._adapter.conditioning_device == torch.device("cpu")
     finally:
@@ -596,7 +630,7 @@ def test_the_conditioning_device_must_be_a_supported_one_and_set(
     """No device is assumed: a deploy file without one fails at startup."""
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
     deploy = modify_stage_config(
-        get_deploy_config_path(DEPLOY["turbo"]),
+        get_deploy_config_path(DEPLOY["original"]),
         updates={"stages": {0: {"additional_config.conditioning_device": device}}} if device is not None else None,
         deletes={"stages": {0: ["additional_config"]}} if device is None else None,
     )

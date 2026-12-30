@@ -284,6 +284,191 @@ def test_component_selective_model_offload_requires_swap_counterpart(component, 
         backend.enable(pipeline)
 
 
+@pytest.mark.parametrize("component", ["dit", "text_encoder", "both"])
+@torch.inference_mode()
+def test_immutable_offload_reuses_selected_cpu_storage(accelerator_device, component):
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4)
+    pipeline.text_encoder = nn.Linear(4, 4)
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+    selected = frozenset({"dit", "text_encoder"} if component == "both" else {component})
+    backend = ModelLevelOffloadBackend(
+        OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, components=selected), accelerator_device
+    )
+    backend.enable(pipeline)
+    x = torch.ones(1, 4, device=accelerator_device)
+    try:
+        for name, module, other in (
+            ("dit", pipeline.transformer, pipeline.text_encoder),
+            ("text_encoder", pipeline.text_encoder, pipeline.transformer),
+        ):
+            stager = SequentialOffloadHook._module_stager(module)
+            if name not in selected:
+                assert stager is None and module.weight.device == accelerator_device
+                continue
+            assert stager is not None and not stager.retain_device_storage
+            other(x)
+            master = module.weight.data_ptr()
+            expected = module(x)
+            for _ in range(2):
+                other(x)
+                assert module.weight.device.type == "cpu" and module.weight.data_ptr() == master
+                assert not stager._device_storages
+                torch.testing.assert_close(module(x), expected)
+    finally:
+        backend.disable()
+    assert SequentialOffloadHook._module_stager(pipeline.transformer) is None
+    assert SequentialOffloadHook._module_stager(pipeline.text_encoder) is None
+
+
+@torch.inference_mode()
+def test_undeclared_components_preserve_device_updates(accelerator_device):
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4)
+    pipeline.text_encoder = nn.Linear(4, 4)
+    pipeline.text_encoder.register_buffer("counter", torch.zeros(1))
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer"}))
+    backend = ModelLevelOffloadBackend(OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL), accelerator_device)
+    backend.enable(pipeline)
+    try:
+        assert SequentialOffloadHook._module_stager(pipeline.transformer) is not None
+        encoder = pipeline.text_encoder
+        assert SequentialOffloadHook._module_stager(encoder) is None
+        x = torch.ones(1, 4, device=accelerator_device)
+        encoder(x)
+        encoder.weight.fill_(2)
+        encoder.counter.add_(1)
+        pipeline.transformer(x)
+        assert encoder.weight.device.type == "cpu"
+        encoder(x)
+        assert torch.all(encoder.weight == 2) and encoder.counter.item() == 1
+    finally:
+        backend.disable()
+
+
+@pytest.mark.parametrize(
+    ("pin_memory", "pin_available", "hsdp"), [(False, True, False), (True, False, False), (True, True, True)]
+)
+def test_immutable_offload_falls_back_without_pinning_or_with_hsdp(monkeypatch, pin_memory, pin_available, hsdp):
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: pin_available)
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4)
+    pipeline.text_encoder = nn.Linear(4, 4)
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+    config = OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, pin_cpu_memory=pin_memory, use_hsdp=hsdp)
+    backend = ModelLevelOffloadBackend(config, torch.device("cpu"))
+    backend.enable(pipeline)
+    try:
+        assert SequentialOffloadHook._module_stager(pipeline.transformer) is None
+        assert SequentialOffloadHook._module_stager(pipeline.text_encoder) is None
+    finally:
+        backend.disable()
+
+
+@pytest.mark.parametrize(
+    ("pin_memory", "pin_available", "hsdp", "xpu", "non_blocking"),
+    [
+        (False, True, False, False, True),
+        (True, False, False, False, True),
+        (False, True, True, False, False),
+        (False, True, False, True, False),
+    ],
+    ids=["pin-disabled", "pin-unavailable", "hsdp", "xpu"],
+)
+def test_unpinned_swaps_preserve_transfer_policy(
+    monkeypatch, mocker, pin_memory, pin_available, hsdp, xpu, non_blocking
+):
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    dit = nn.Linear(4, 4, bias=False, device="meta")
+    encoder = nn.Linear(4, 4)
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: pin_available)
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: xpu)
+    monkeypatch.setattr(current_omni_platform, "empty_cache", lambda: None)
+    transfer = mocker.patch.object(torch.Tensor, "to", return_value=dit.weight.data)
+    apply_sequential_offload(
+        [dit], [encoder], torch.device("cpu"), pin_memory=pin_memory, use_hsdp=hsdp, offload_initial_dits=True
+    )
+    try:
+        transfer.assert_called_once_with(torch.device("cpu"), non_blocking=non_blocking)
+    finally:
+        remove_sequential_offload([dit, encoder])
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "error"),
+    [(1, torch.OutOfMemoryError("out of memory")), (2, RuntimeError("aclrtMallocHost failed"))],
+)
+@torch.inference_mode()
+def test_immutable_pin_failure_falls_back_for_all_swaps(monkeypatch, accelerator_device, fail_at, error):
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    pipeline = nn.Module()
+    pipeline.transformer = nn.Linear(4, 4, bias=False)
+    pipeline.text_encoder = nn.Linear(4, 4, bias=False).to(accelerator_device)
+    modules = (pipeline.transformer, pipeline.text_encoder)
+    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+    config = OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL)
+    backend = ModelLevelOffloadBackend(config, accelerator_device)
+    original = [module.weight.data_ptr() for module in modules]
+    x = torch.ones(1, 4, device=accelerator_device)
+    expected = [x @ module.weight.to(accelerator_device).T for module in modules]
+    calls = 0
+
+    def fail_pin(tensor):
+        nonlocal calls
+        calls += 1
+        if calls >= fail_at:
+            raise error
+        return tensor.clone()
+
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fail_pin)
+    backend.enable(pipeline)
+    try:
+        assert config.pin_cpu_memory
+        assert [module.weight.data_ptr() for module in modules] == original
+        for module in modules:
+            hook = module._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME)
+            assert hook._stager is None and not hook.pin_memory
+            assert hook.force_blocking_d2h
+        for _ in range(2):
+            torch.testing.assert_close(pipeline.transformer(x), expected[0])
+            assert pipeline.text_encoder.weight.device.type == "cpu"
+            assert not pipeline.text_encoder.weight.is_pinned()
+            torch.testing.assert_close(pipeline.text_encoder(x), expected[1])
+            assert pipeline.transformer.weight.device.type == "cpu"
+            assert not pipeline.transformer.weight.is_pinned()
+        assert calls == fail_at
+    finally:
+        backend.disable()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_immutable_fallback_propagates_other_failures(monkeypatch, persistent):
+    from tests.diffusion.offloader.helpers import patch_offload_runtime
+    from vllm_omni.diffusion.offloader import sequential_backend
+
+    patch_offload_runtime(monkeypatch, current_omni_platform)
+    monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    dit = nn.Linear(4, 4)
+    encoder = nn.Linear(4, 4)
+    error = torch.OutOfMemoryError("out of memory") if persistent else RuntimeError("unexpected pin error")
+
+    def fail_pin(tensor):
+        raise error
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fail_pin)
+    with pytest.raises(type(error), match=str(error)):
+        apply_sequential_offload(
+            [dit], [encoder], torch.device("cpu"), immutable_modules=[dit, encoder], persistent_dit_staging=persistent
+        )
+    assert SequentialOffloadHook._module_stager(dit) is None
+
+
 def test_persistent_dit_staging_reuses_fixed_device_storage(accelerator_device) -> None:
     dit = _create_simple_module().to(accelerator_device)
     encoder = _create_simple_module().to(accelerator_device)
