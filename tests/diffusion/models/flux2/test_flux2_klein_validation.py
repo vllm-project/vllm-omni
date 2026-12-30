@@ -30,17 +30,20 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
         ({"is_distilled": False}, {}, True),
         ({}, {}, True),
         (None, {}, True),
+        pytest.param(ValueError("invalid model index"), {}, True, id="index-read-error"),
         ({"is_distilled": True}, {"is_distilled": False}, True),
         ({"is_distilled": False}, {"is_distilled": True}, False),
     ],
 )
 def test_guidance_respects_checkpoint_and_explicit_override(tmp_path, mocker, metadata, overrides, use_cfg):
     config = OmniDiffusionConfig(model=str(tmp_path), revision="release")
-    if metadata is None:
-        read_file = mocker.patch("vllm_omni.diffusion.utils.hf_utils.get_hf_file_to_dict", return_value=None)
-    else:
+    if isinstance(metadata, dict):
         index = {"_class_name": "Flux2KleinPipeline", **metadata}
         (tmp_path / "model_index.json").write_text(json.dumps(index), encoding="utf-8")
+    else:
+        read_file = mocker.patch(
+            "vllm_omni.diffusion.utils.hf_utils.get_hf_file_to_dict", return_value=None, side_effect=metadata
+        )
 
     mocker.patch.object(klein, "get_local_device", return_value=torch.device("cpu"))
     mocker.patch.object(klein, "prefetch_subfolders")
@@ -51,7 +54,7 @@ def test_guidance_respects_checkpoint_and_explicit_override(tmp_path, mocker, me
     load.return_value.to.return_value.config.block_out_channels = (1, 1, 1, 1)
     pipe = Flux2KleinPipeline(od_config=config, **overrides)
 
-    if metadata is None:
+    if not isinstance(metadata, dict):
         read_file.assert_any_call("model_index.json", str(tmp_path), revision="release")
     pipe._guidance_scale = 3.5
     assert pipe.do_classifier_free_guidance is use_cfg

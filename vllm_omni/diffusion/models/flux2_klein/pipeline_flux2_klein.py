@@ -223,7 +223,11 @@ class Flux2KleinPipeline(
         local_files_only = os.path.exists(model)
 
         if is_distilled is None:
-            model_index = get_diffusion_model_index(model, revision=od_config.revision) or {}
+            try:
+                model_index = get_diffusion_model_index(model, revision=od_config.revision) or {}
+            except (OSError, ValueError):
+                logger.debug("Could not read the optional FLUX.2 Klein model index.", exc_info=True)
+                model_index = {}
             is_distilled = model_index.get("is_distilled") is True
         self.is_distilled = is_distilled
 
@@ -728,7 +732,9 @@ class Flux2KleinPipeline(
             raise ValueError(f"`prompt` has to be of type `str` or `list` but is {type(prompt)}")
 
         if guidance_scale is not None and guidance_scale > 1.0 and self.is_distilled:
-            logger.warning_once("Guidance scales above 1 are ignored for step-distilled FLUX.2 Klein checkpoints.")
+            logger.warning_once(
+                "Guidance scale %s is ignored for step-distilled FLUX.2 Klein checkpoints.", guidance_scale
+            )
 
     @property
     def guidance_scale(self):
