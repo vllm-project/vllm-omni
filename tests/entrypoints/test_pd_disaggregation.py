@@ -28,8 +28,6 @@ from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-pytestmark = pytest.mark.skip(reason="Temporarily skip PD entrypoint tests while PD config is being removed.")
-
 # Suppress noisy DeprecationWarnings from optional Swig bindings imported by vLLM dependencies.
 warnings.filterwarnings(
     "ignore",
@@ -329,12 +327,9 @@ def mock_get_config(monkeypatch):
     monkeypatch.setattr(
         "vllm.utils.length_from_prompt_token_ids_or_embeds", _mock_length_from_prompt_token_ids_or_embeds, raising=False
     )
-    monkeypatch.setattr(
-        "vllm_omni.engine.input_processor.length_from_prompt_token_ids_or_embeds",
-        _mock_length_from_prompt_token_ids_or_embeds,
-        raising=False,
-    )
-
+    # vLLM 0.34 dropped vllm_omni.engine.input_processor; the tokenizer mock
+    # is only meaningful when that module exists (footgun: raising=False does
+    # not cover import errors, only attribute errors).
     processor_module_path = "vllm_omni.engine.input_processor"
     if processor_module_path in sys.modules:
         setattr(
@@ -626,7 +621,7 @@ class TestGetPDConnectorInfo:
         )
         info = omni._pd_connector_info
         assert "prefill_bootstrap_addr" in info
-        assert info["prefill_bootstrap_addr"] == "127.0.0.1:25201"
+        assert info["prefill_bootstrap_addr"] == "http://127.0.0.1:25201"
 
     def test_none_for_non_pd_pipeline(self, monkeypatch):
         omni = _make_pd_omni(
@@ -1006,7 +1001,7 @@ class TestPDRouting:
         assert kv_params["do_remote_prefill"] is True
         assert kv_params["do_remote_decode"] is False
         assert kv_params["transfer_id"] == f"xfer-{expected_rid}"
-        assert kv_params["remote_bootstrap_addr"] == "127.0.0.1:25201"
+        assert kv_params["remote_bootstrap_addr"] == "http://127.0.0.1:25201"
 
 
 # ===================================================================
@@ -1072,40 +1067,57 @@ class TestKVParamsCleanup:
 
 class TestPDYAMLConfig:
     def test_pd_yaml_loads(self):
-        """The PD separation YAML config should load without errors."""
-        import os
+        """The shipped HunyuanImage-3.0 PD YAMLs encode the two-hop topology and
+        carry continuation defaults on Decode, not Prefill."""
+        from pathlib import Path
 
-        yaml_path = os.path.join(
-            os.path.dirname(__file__),
-            "../../vllm_omni/model_executor/stage_configs/qwen3_omni_moe_pd_separation.yaml",
-        )
-        yaml_path = os.path.abspath(yaml_path)
-        if not os.path.exists(yaml_path):
-            pytest.skip("PD separation YAML not found")
+        import yaml
 
-        from omegaconf import OmegaConf
+        from vllm_omni.engine.pd_continuation import PDContinuation
+        from vllm_omni.request import OmniRequest
 
-        cfg = OmegaConf.load(yaml_path)
-        stages = cfg.stage_args
-        assert len(stages) == 4
+        base = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy"
 
-        # Prefill stage
-        assert stages[0].is_prefill_only is True
-        assert stages[0].final_output is False
-        assert stages[0].is_comprehension is True
+        # Shipped PD configs carry the two-hop topology:
+        # P -> D over the Mooncake store connector, D -> DiT over shared memory.
+        for name, exp_temp, exp_seed in (
+            ("pd_greedy_mc.yaml", 0.0, 42),
+            ("pd_random_mc.yaml", 1.0, 43),
+            ("pd_perf_c32.yaml", 0.0, 42),
+        ):
+            cfg = yaml.safe_load((base / name).read_text())
+            assert cfg["pipeline"] == "hunyuan_image3_pd"
+            p_stage, d_stage, dit_stage = cfg["stages"]
+            assert (p_stage["stage_id"], d_stage["stage_id"], dit_stage["stage_id"]) == (0, 1, 2)
+            assert p_stage["omni_kv_config"]["omni_to_stage"] == 1
+            assert p_stage["omni_kv_config"]["connector_config"]["type"] == "MooncakeStoreConnector"
+            assert p_stage["default_sampling_params"]["seed"] == exp_seed
+            assert p_stage["default_sampling_params"]["temperature"] == exp_temp
+            assert "pd_resume_from_prefill" not in p_stage["default_sampling_params"].get("extra_args", {})
+            assert d_stage["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
+            assert d_stage["output_connectors"]["to_stage_2"] == "shared_memory_connector"
+            assert dit_stage["input_connectors"]["from_stage_1"] == "shared_memory_connector"
+            assert p_stage["env"]["VLLM_MOONCAKE_BOOTSTRAP_PORT"] == "8998"
+            assert "mooncake_bootstrap_port" not in p_stage["omni_kv_config"]
 
-        # Decode stage
-        assert stages[1].is_decode_only is True
-        assert stages[1].final_output is True
-        assert stages[1].final_output_type == "text"
-        assert stages[1].is_comprehension is True
-        assert 0 in stages[1].engine_input_source
-
-        # KV transfer configs
-        assert stages[0].engine_args.kv_transfer_config.kv_role == "kv_producer"
-        assert stages[1].engine_args.kv_transfer_config.kv_role == "kv_consumer"
-        assert stages[0].engine_args.kv_transfer_config.kv_connector == "MooncakeConnector"
-        assert stages[1].engine_args.kv_transfer_config.kv_connector == "MooncakeConnector"
+            decode_args = dict(d_stage["default_sampling_params"])
+            decode_args["extra_args"] = dict(decode_args.get("extra_args", {}))
+            decode_args["extra_args"]["kv_transfer_params"] = {"do_remote_prefill": True}
+            decode_params = SamplingParams(**decode_args)
+            prefill_output = SimpleNamespace(
+                outputs=[SimpleNamespace(finish_reason="length", cumulative_token_ids=[791])],
+                kv_transfer_params={},
+            )
+            continuation = PDContinuation.from_output(prefill_output, [101, 102, 103])
+            decode_request = OmniRequest(
+                request_id=f"req-{name}",
+                prompt_token_ids=[101, 102, 103],
+                sampling_params=decode_params,
+                pooling_params=None,
+                pd_continuation=continuation,
+            )
+            assert list(decode_request.output_token_ids) == [791]
+            assert list(decode_request.all_token_ids) == [101, 102, 103, 791]
 
 
 class TestPrefillStopNeutralization:
@@ -1199,3 +1211,336 @@ class TestTPSizeValidation:
         decode_cfg["engine_args"]["tensor_parallel_size"] = 4
         with pytest.raises(ValueError, match="tensor_parallel_size"):
             _make_pd_omni(monkeypatch, [prefill_cfg, decode_cfg])
+
+
+def _omni_stage_cfg(stage_id, *, prefill, omni):
+    omni = dict(omni)
+    if prefill:
+        omni.setdefault("omni_from_stage", stage_id)
+        omni.setdefault("omni_to_stage", stage_id + 1)
+    cfg = {
+        "stage_id": stage_id,
+        "engine_args": {"model_stage": "thinker"},
+        "is_prefill_only": prefill,
+        "is_decode_only": not prefill,
+        "final_output": not prefill,
+        "final_output_type": "text",
+        "is_comprehension": True,
+        "omni_kv_config": omni,
+    }
+    if not prefill:
+        cfg["engine_input_source"] = [0]
+    return cfg
+
+
+def _dit_stage_cfg(stage_id=2, *, omni):
+    return {
+        "stage_id": stage_id,
+        "engine_args": {"model_stage": "dit"},
+        "final_output": True,
+        "final_output_type": "image",
+        "engine_input_source": [1],
+        "omni_kv_config": dict(omni),
+    }
+
+
+class TestValidatePDOmniPlane:
+    def test_valid_omni_plane_passes(self, monkeypatch):
+        p_cfg = _omni_stage_cfg(
+            0,
+            prefill=True,
+            omni={
+                "need_send_cache": True,
+                "omni_to_stage": 1,
+                "connector_config": {"type": "MooncakeStoreConnector"},
+            },
+        )
+        d_cfg = _omni_stage_cfg(
+            1,
+            prefill=False,
+            omni={
+                "need_recv_cache": True,
+                "omni_from_stage": 0,
+                "connector_config": {"type": "MooncakeStoreConnector"},
+            },
+        )
+        omni = _make_pd_omni(monkeypatch, [p_cfg, d_cfg])
+        assert omni._pd_separation_pair == (0, 1)
+
+    def test_omni_connector_mismatch_raises(self, monkeypatch):
+        p_cfg = _omni_stage_cfg(
+            0,
+            prefill=True,
+            omni={
+                "need_send_cache": True,
+                "omni_to_stage": 1,
+                "connector_config": {"type": "MooncakeStoreConnector"},
+            },
+        )
+        d_cfg = _omni_stage_cfg(
+            1,
+            prefill=False,
+            omni={
+                "need_recv_cache": True,
+                "omni_from_stage": 0,
+                "connector_config": {"type": "SharedMemoryConnector"},
+            },
+        )
+        with pytest.raises(ValueError, match="PD connector mismatch"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg])
+
+    def test_omni_missing_receive_raises(self, monkeypatch):
+        p_cfg = _omni_stage_cfg(
+            0,
+            prefill=True,
+            omni={
+                "need_send_cache": True,
+                "omni_to_stage": 1,
+                "connector_config": {"type": "MooncakeStoreConnector"},
+            },
+        )
+        d_cfg = _omni_stage_cfg(
+            1,
+            prefill=False,
+            omni={"need_recv_cache": False, "connector_config": {"type": "MooncakeStoreConnector"}},
+        )
+        with pytest.raises(ValueError, match="need_recv_cache"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg])
+
+    def test_omni_wrong_target_raises(self, monkeypatch):
+        p_cfg = _omni_stage_cfg(
+            0,
+            prefill=True,
+            omni={
+                "need_send_cache": True,
+                "omni_to_stage": 2,
+                "connector_config": {"type": "MooncakeStoreConnector"},
+            },
+        )
+        d_cfg = _omni_stage_cfg(
+            1,
+            prefill=False,
+            omni={
+                "need_recv_cache": True,
+                "omni_from_stage": 0,
+                "connector_config": {"type": "MooncakeStoreConnector"},
+            },
+        )
+        with pytest.raises(ValueError, match="omni_to_stage"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg])
+
+    def test_dit_only_decode_omni_plane_does_not_satisfy_missing_prefill(self, monkeypatch):
+        p_cfg = _omni_stage_cfg(0, prefill=True, omni={})
+        p_cfg["omni_kv_config"] = {}
+        d_cfg = _omni_stage_cfg(
+            1,
+            prefill=False,
+            omni={
+                "need_send_cache": True,
+                "omni_from_stage": 1,
+                "omni_to_stage": 2,
+                "connector_config": {"type": "SharedMemoryConnector"},
+            },
+        )
+        with pytest.raises(ValueError, match="Prefill stage-0.*omni_kv_config"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg])
+
+
+class TestValidatePDOmniDownstreamPlane:
+    def _stages(self, *, d_omni=None, dit_omni=None):
+        p_cfg = _omni_stage_cfg(
+            0,
+            prefill=True,
+            omni={
+                "need_send_cache": True,
+                "omni_to_stage": 1,
+                "connector_config": {"type": "MooncakeStoreConnector"},
+            },
+        )
+        d_config = {
+            "need_recv_cache": True,
+            "need_send_cache": True,
+            "omni_from_stage": 1,
+            "omni_to_stage": 2,
+            "connector_config": {"type": "MooncakeStoreConnector"},
+            "send_connector_config": {"type": "SharedMemoryConnector"},
+        }
+        if d_omni is not None:
+            d_config = d_omni
+        d_cfg = _omni_stage_cfg(1, prefill=False, omni=d_config)
+        dit_config = {
+            "need_recv_cache": True,
+            "connector_config": {"type": "SharedMemoryConnector"},
+        }
+        if dit_omni is not None:
+            dit_config = dit_omni
+        dit_cfg = _dit_stage_cfg(2, omni=dit_config)
+        return p_cfg, d_cfg, dit_cfg
+
+    def test_valid_downstream_plane_passes(self, monkeypatch):
+        p_cfg, d_cfg, dit_cfg = self._stages()
+        omni = _make_pd_omni(monkeypatch, [p_cfg, d_cfg, dit_cfg])
+        assert omni._pd_separation_pair == (0, 1)
+
+    def test_missing_dit_receive_raises(self, monkeypatch):
+        p_cfg, d_cfg, dit_cfg = self._stages(
+            dit_omni={"need_recv_cache": False, "connector_config": {"type": "SharedMemoryConnector"}}
+        )
+        with pytest.raises(ValueError, match="Downstream stage-2.*need_recv_cache"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg, dit_cfg])
+
+    def test_missing_decode_send_flag_raises(self, monkeypatch):
+        d_omni = {
+            "need_recv_cache": True,
+            "need_send_cache": False,
+            "omni_from_stage": 1,
+            "omni_to_stage": 2,
+            "connector_config": {"type": "MooncakeStoreConnector"},
+            "send_connector_config": {"type": "SharedMemoryConnector"},
+        }
+        p_cfg, d_cfg, dit_cfg = self._stages(d_omni=d_omni)
+        with pytest.raises(ValueError, match="must set need_send_cache=true"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg, dit_cfg])
+
+    def test_missing_decode_target_raises(self, monkeypatch):
+        d_omni = {
+            "need_recv_cache": True,
+            "need_send_cache": True,
+            "omni_from_stage": 1,
+            "connector_config": {"type": "MooncakeStoreConnector"},
+            "send_connector_config": {"type": "SharedMemoryConnector"},
+        }
+        p_cfg, d_cfg, dit_cfg = self._stages(d_omni=d_omni)
+        with pytest.raises(ValueError, match="has no omni_to_stage"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg, dit_cfg])
+
+    def test_missing_decode_send_connector_raises(self, monkeypatch):
+        d_omni = {
+            "need_recv_cache": True,
+            "need_send_cache": True,
+            "omni_from_stage": 1,
+            "omni_to_stage": 2,
+            "connector_config": {"type": "MooncakeStoreConnector"},
+        }
+        p_cfg, d_cfg, dit_cfg = self._stages(d_omni=d_omni)
+        with pytest.raises(ValueError, match="send_connector_config.type"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg, dit_cfg])
+
+    def test_downstream_connector_mismatch_raises(self, monkeypatch):
+        p_cfg, d_cfg, dit_cfg = self._stages(
+            dit_omni={"need_recv_cache": True, "connector_config": {"type": "MooncakeStoreConnector"}}
+        )
+        with pytest.raises(ValueError, match="does not match downstream"):
+            _make_pd_omni(monkeypatch, [p_cfg, d_cfg, dit_cfg])
+
+
+def test_decode_contract_clone_keeps_request_controls_and_decode_defaults():
+    decode_default = SamplingParams(
+        seed=42,
+        skip_special_tokens=False,
+        include_stop_str_in_output=True,
+        stop=["STOP"],
+        stop_token_ids=[7],
+        spaces_between_special_tokens=False,
+        extra_args={"pd_resume_from_prefill": True, "decode_only": True},
+    )
+    user_params = SamplingParams(
+        max_tokens=64,
+        temperature=0.2,
+        extra_args={"request_only": "yes"},
+    )
+
+    merged = PDDisaggregationMixin._clone_sampling_params_with_decode_contract(user_params, decode_default)
+
+    assert merged is not user_params
+    assert merged.max_tokens == 64
+    assert merged.temperature == 0.2
+    assert merged.seed == 42
+    assert merged.skip_special_tokens is False
+    assert merged.include_stop_str_in_output is True
+    assert merged.stop == ["STOP"]
+    assert merged.stop_token_ids == [7]
+    assert merged._stop_token_ids_set == frozenset({7})
+    assert merged.spaces_between_special_tokens is False
+    assert merged.extra_args == {
+        "pd_resume_from_prefill": True,
+        "decode_only": True,
+        "request_only": "yes",
+    }
+    assert user_params.extra_args == {"request_only": "yes"}
+
+
+def test_decode_contract_clone_keeps_detokenize_false():
+    decode_default = SamplingParams(seed=42, detokenize=False)
+    user_params = SamplingParams(max_tokens=64, temperature=0.2)
+
+    merged = PDDisaggregationMixin._clone_sampling_params_with_decode_contract(user_params, decode_default)
+
+    assert merged.seed == 42
+    assert merged.detokenize is False
+    assert merged.max_tokens == 64
+    assert merged.temperature == 0.2
+
+
+def test_decode_contract_clone_keeps_user_stop_strings_when_decode_detokenize_is_off():
+    decode_default = SamplingParams(seed=42, detokenize=False)
+    user_params = SamplingParams(stop=["END"])
+
+    merged = PDDisaggregationMixin._clone_sampling_params_with_decode_contract(user_params, decode_default)
+
+    assert merged.seed == 42
+    assert merged.stop == ["END"]
+    assert merged.detokenize is True
+
+
+def test_decode_contract_clone_does_not_inherit_stop_strings_without_detokenize():
+    decode_default = SamplingParams(seed=42, detokenize=True, stop=["DEFAULT"])
+    user_params = SamplingParams(detokenize=False)
+
+    merged = PDDisaggregationMixin._clone_sampling_params_with_decode_contract(user_params, decode_default)
+
+    assert merged.seed == 42
+    assert merged.detokenize is False
+    assert merged.stop == []
+
+
+def test_n_minus_one_pd_params_expand_with_decode_contract():
+    decode_default = SamplingParams(
+        seed=42,
+        temperature=0.9,
+        skip_special_tokens=False,
+        include_stop_str_in_output=True,
+        extra_args={"pd_resume_from_prefill": True},
+    )
+    user_params = SamplingParams(max_tokens=64, temperature=0.2)
+    diffusion_params = SimpleNamespace(num_inference_steps=50)
+
+    omni = object.__new__(PDDisaggregationMixin)
+    omni.stage_configs = [SimpleNamespace(stage_id=0), SimpleNamespace(stage_id=1), SimpleNamespace(stage_id=2)]
+    omni._pd_separation_pair = (0, 1)
+    omni.default_sampling_params_list = [
+        SamplingParams(max_tokens=8192),
+        decode_default,
+        diffusion_params,
+    ]
+
+    expanded = omni._maybe_expand_sampling_params([user_params, diffusion_params])
+
+    assert len(expanded) == 3
+    assert expanded[0] is user_params
+    assert expanded[2] is diffusion_params
+    decode_params = expanded[1]
+    assert decode_params is not user_params
+    assert decode_params.max_tokens == 64
+    assert decode_params.temperature == 0.2
+    assert decode_params.seed == 42
+    assert decode_params.skip_special_tokens is False
+    assert decode_params.include_stop_str_in_output is True
+    assert decode_params.extra_args["pd_resume_from_prefill"] is True
+
+    resolved = PDDisaggregationMixin._resolve_pd_sampling_params(expanded, (0, 1))
+    assert resolved[0] is not expanded[0]
+    assert resolved[0].seed == 42
+    assert resolved[0].max_tokens == 64
+    assert resolved[0].temperature == 0.2
+    assert resolved[0].extra_args["pd_resume_from_prefill"] is True

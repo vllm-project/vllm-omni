@@ -93,6 +93,7 @@ from vllm_omni.engine.orchestrator_monitor import (
     create_orch_monitor,
     replica_key,
 )
+from vllm_omni.engine.pd_continuation import apply_pd_sampling_intent
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.engine.shared_request_queue import SharedRequestQueue
 from vllm_omni.engine.stage_client import DiffusionSubmitKwargs
@@ -259,10 +260,11 @@ def build_engine_core_request_from_tokens(
         sampling_params=sampling_params,
         pooling_params=pooling_params,
         arrival_time=arrival_time,
-        lora_request=getattr(params, "lora_request", None),
+        lora_request=prompt.get("lora_request", getattr(params, "lora_request", None)),
         cache_salt=prompt.get("cache_salt"),
         data_parallel_rank=None,
         prompt_embeds=prompt_embeds,
+        prompt_is_token_ids=prompt.get("prompt_is_token_ids"),
         resumable=resumable,
         additional_information=additional_info_payload,
         model_intermediate_buffer=model_intermediate_buffer if isinstance(model_intermediate_buffer, dict) else None,
@@ -320,6 +322,31 @@ def _update_stale_request_metadata(
             request.additional_information = AdditionalInformationPayload(entries={})
         # Written raw so the request's other tensors are not decoded.
         request.additional_information.entries[RETURN_STAGE_PAYLOAD_KEY] = return_stage_payload_entry
+
+
+def _pd_decode_input_from_prefill_prompt(prefill_prompt: Any) -> tuple[dict[str, Any], list | None]:
+    """Extract the processed stage-0 request fields needed by a PD decode."""
+    if isinstance(prefill_prompt, dict):
+        get_field = prefill_prompt.get
+    else:
+
+        def get_field(key: str, default: Any = None) -> Any:
+            return getattr(prefill_prompt, key, default)
+
+    prompt_token_ids = get_field("prompt_token_ids")
+    if prompt_token_ids is None:
+        raise RuntimeError("[Orchestrator][PD] Prefill request has no prompt_token_ids")
+
+    decode_input = {
+        "prompt_token_ids": list(prompt_token_ids),
+        "prompt_embeds": get_field("prompt_embeds"),
+        "prompt_is_token_ids": get_field("prompt_is_token_ids"),
+        "additional_information": get_field("additional_information"),
+        "model_intermediate_buffer": get_field("model_intermediate_buffer"),
+        "cache_salt": get_field("cache_salt"),
+        "lora_request": get_field("lora_request"),
+    }
+    return decode_input, get_field("mm_features")
 
 
 def stamp_stage_submit(req_state: OrchestratorRequestState, stage_id: int, *, refresh: bool) -> float:
@@ -387,6 +414,10 @@ class OrchestratorRequestState:
     stage_submit_perf: dict[int, float] = field(default_factory=dict)
     mm_processor_kwargs: dict | None = None
     mm_features: list | None = None
+    # The processed stage-0 request is retained only for the P->D handoff.
+    # ``prompt`` deliberately remains the original user input for downstream
+    # bridges such as HunyuanImage3 AR->DiT.
+    pd_prefill_prompt: Any | None = None
     pd_prefill_multimodal_output: dict[str, Any] | None = None
 
     streaming: StreamingInputState = field(default_factory=lambda: StreamingInputState())
@@ -500,6 +531,8 @@ class OrchestratorBase:
     collect_stage_metrics: bool = True
     tracer: Tracer | None = None
     _dit_load_state: DitLoadState | None = None
+    # Tests that bypass __init__ via object.__new__ use the non-PD default.
+    _pd_pair: tuple[int, int] | None = None
     _dit_load_aware: bool = False
     _dit_load_fail_count: dict[tuple[int, int], int] | None = None
     _DIT_LOAD_POLL_INTERVAL_S: float = 0.01
@@ -3339,22 +3372,41 @@ class OrchestratorBase:
             else:
                 await self._forward_to_next_stage(req_id, stage_id, raw_output, req_state)
 
-    def _build_pd_decode_params(self, req_id: str, sp: Any) -> Any:
+    def _build_pd_decode_params(self, req_id: str, sp: Any, prefill_prompt: Any | None = None) -> Any:
         """Build decode-side sampling params with KV transfer params for PD routing.
 
         Clones the sampling params and injects kv_transfer_params that tell the
         decode engine where to pull the KV cache from (prefill engine's bootstrap addr).
         """
         sp = sp.clone()
+        from vllm_omni.engine.pd_continuation import PD_RESUME_KEY
+
+        resume_from_prefill = bool((sp.extra_args or {}).get(PD_RESUME_KEY))
+        processed_params = (
+            prefill_prompt.get("sampling_params")
+            if isinstance(prefill_prompt, dict)
+            else getattr(prefill_prompt, "sampling_params", None)
+        )
+        if isinstance(processed_params, SamplingParams):
+            # Decode bypasses InputProcessor, which resolves the model EOS and
+            # generation-config stop IDs on the producer's cloned parameters.
+            # Inherit only that stop metadata: P also changes detokenization,
+            # stop strings and transport settings that must remain D-owned.
+            if not sp.ignore_eos:
+                sp._eos_token_id = processed_params.eos_token_id
+                sp.stop_token_ids = list(dict.fromkeys([*sp.stop_token_ids, *processed_params.stop_token_ids]))
+                # vLLM 0.35 caches this set on SamplingParams at construction time.
+                if hasattr(sp, "_stop_token_ids_set"):
+                    sp._stop_token_ids_set = frozenset(sp.stop_token_ids)
+            # Even ignore_eos requests need model EOS IDs in the min_tokens mask.
+            sp._all_stop_token_ids.update(processed_params.all_stop_token_ids)
         if sp.extra_args is None:
             sp.extra_args = {}
 
-        # Get KV params captured from the prefill output (must include remote_request_id).
-        kv_prefill_params = self._pd_kv_params.pop(req_id, None)
-        if not kv_prefill_params or "remote_request_id" not in kv_prefill_params:
-            raise RuntimeError(
-                f"[Orchestrator][PD] Missing prefill kv_transfer_params.remote_request_id for req={req_id}"
-            )
+        # Mooncake keys the transfer by transfer_id and returns no request
+        # metadata from request_finished(). Treat connector output as an
+        # optional compatibility overlay for versions that do return it.
+        kv_prefill_params = self._pd_kv_params.pop(req_id, None) or {}
 
         decode_kv_params: dict[str, Any] = {
             "transfer_id": f"xfer-{req_id}",
@@ -3366,7 +3418,7 @@ class OrchestratorBase:
         if self._pd_prefill_engine_id:
             decode_kv_params["remote_engine_id"] = self._pd_prefill_engine_id
 
-        # Overlay params from prefill side (includes remote_request_id set by monkey patch).
+        # Preserve all metadata returned by the prefill-side connector.
         decode_kv_params.update(kv_prefill_params)
 
         # Ensure these flags are set correctly after any overlay.
@@ -3374,6 +3426,17 @@ class OrchestratorBase:
         decode_kv_params["do_remote_decode"] = False
         if not decode_kv_params.get("transfer_id"):
             decode_kv_params["transfer_id"] = f"xfer-{req_id}"
+
+        # Omni KV channels key the handoff by transfer_id. Native vLLM KV
+        # connectors still require remote_request_id from prefill metadata.
+        if resume_from_prefill:
+            missing = [key for key in ("transfer_id",) if not decode_kv_params.get(key)]
+        else:
+            missing = ["remote_request_id"] if "remote_request_id" not in kv_prefill_params else []
+        if missing:
+            raise RuntimeError(
+                f"[Orchestrator][PD] Missing decode kv_transfer_params fields for req={req_id}: {', '.join(missing)}"
+            )
 
         sp.extra_args["kv_transfer_params"] = decode_kv_params
 
@@ -3646,39 +3709,73 @@ class OrchestratorBase:
             )
             return
 
-        # PD disaggregation: prefill → decode routing uses original prompt + KV transfer params
+        # PD disaggregation: Hunyuan continuation rebuilds decode from the
+        # processed prefill request; legacy Qwen PD keeps its original prompt.
         if self._pd_pair is not None and (src_stage_id, next_logical) == self._pd_pair:
-            params = self._build_pd_decode_params(req_id, params)
+            from vllm_omni.engine.pd_continuation import PD_RESUME_KEY, PDContinuation, validate_pd_sampling
 
-            # Use the original user prompt for the decode stage (not processed embeddings)
-            original_prompt = req_state.prompt
-            raw_decode_inputs = [original_prompt] if not isinstance(original_prompt, list) else original_prompt
-
-            decode_inputs: list[dict[str, Any]] = []
-            for decode_input in raw_decode_inputs:
-                if isinstance(decode_input, dict):
-                    decode_inputs.append(decode_input)
-                    continue
-                prompt_token_ids = getattr(decode_input, "prompt_token_ids", None)
-                if prompt_token_ids is None:
-                    raise TypeError(
-                        "[Orchestrator][PD] decode input must be dict or have prompt_token_ids, "
-                        f"got {type(decode_input).__name__} for req={req_id}"
-                    )
-                decode_inputs.append({"prompt_token_ids": list(prompt_token_ids)})
-
-            decode_requests: list[EngineCoreRequest] = []
-            for decode_input in decode_inputs:
+            if (params.extra_args or {}).get(PD_RESUME_KEY):
+                if req_state.pd_prefill_prompt is None:
+                    raise RuntimeError(f"[Orchestrator][PD] Missing processed prefill prompt for req={req_id}")
+                apply_pd_sampling_intent(params, (params.extra_args or {}))
+                params = self._build_pd_decode_params(req_id, params, req_state.pd_prefill_prompt)
+                pd_decode_prompt, pd_decode_mm_features = _pd_decode_input_from_prefill_prompt(
+                    req_state.pd_prefill_prompt
+                )
                 request = build_engine_core_request_from_tokens(
                     request_id=req_id,
-                    prompt=decode_input,
+                    prompt=pd_decode_prompt,
                     params=params,
                     model_config=next_pool.stage_vllm_config.model_config,
-                    mm_features=req_state.mm_features,
+                    mm_features=pd_decode_mm_features,
                     resumable=next_stage_resumable,
                 )
                 request.external_req_id = request.request_id
-                decode_requests.append(request)
+                validate_pd_sampling(params)
+                request.pd_continuation = PDContinuation.from_output(output, request.prompt_token_ids)
+                decode_requests = [request]
+            else:
+                params = self._build_pd_decode_params(req_id, params, req_state.pd_prefill_prompt)
+                original_prompt = req_state.prompt
+                raw_decode_inputs = [original_prompt] if not isinstance(original_prompt, list) else original_prompt
+                decode_inputs: list[dict[str, Any]] = []
+                for decode_input in raw_decode_inputs:
+                    if isinstance(decode_input, dict):
+                        decode_inputs.append(decode_input)
+                        continue
+                    prompt_token_ids = getattr(decode_input, "prompt_token_ids", None)
+                    if prompt_token_ids is None:
+                        raise TypeError(
+                            "[Orchestrator][PD] decode input must be dict or have prompt_token_ids, "
+                            f"got {type(decode_input).__name__} for req={req_id}"
+                        )
+                    decode_inputs.append({"prompt_token_ids": list(prompt_token_ids)})
+
+                decode_requests = []
+                for decode_input in decode_inputs:
+                    request = build_engine_core_request_from_tokens(
+                        request_id=req_id,
+                        prompt=decode_input,
+                        params=params,
+                        model_config=next_pool.stage_vllm_config.model_config,
+                        mm_features=req_state.mm_features,
+                        resumable=next_stage_resumable,
+                    )
+                    request.external_req_id = request.request_id
+                    decode_requests.append(request)
+
+                await self._submit_to_stage(
+                    req_id,
+                    req_state,
+                    decode_requests,
+                    source_stage_id=src_stage_id,
+                    source_replica_id=src_replica_id,
+                    receiver_stage_id=next_logical,
+                    already_submitted=already_submitted,
+                    t_submit_start=_t_submit_start,
+                    pinned_replica_id=pinned_replica_id,
+                )
+                return
 
             await self._submit_to_stage(
                 req_id,
@@ -3689,6 +3786,7 @@ class OrchestratorBase:
                 receiver_stage_id=next_logical,
                 already_submitted=already_submitted,
                 t_submit_start=_t_submit_start,
+                params_override=params,
                 pinned_replica_id=pinned_replica_id,
             )
             return
@@ -4713,6 +4811,7 @@ class Orchestrator(OrchestratorBase):
             yield_stage_id=msg.yield_stage_id,
             request_timestamp=float(msg.request_timestamp or _time.time()),
             mm_features=getattr(prompt, "mm_features", None),
+            pd_prefill_prompt=(prompt if self._pd_pair is not None and self._pd_pair[0] == stage_id else None),
             request_artifact_dirs=set(msg.request_artifact_dirs or ()),
             trace=RequestTrace(self.tracer, request_id, msg.trace_headers) if self.tracer is not None else None,
         )
