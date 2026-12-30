@@ -871,8 +871,24 @@ class DiffusionCacheConfig:
     enable_taylorseer: bool = False
     # Default: 1st order TaylorSeer polynomial
     taylorseer_order: int = 1
+    # Optional calibrator selector ("taylorseer", "foca", "hicache", "brace", "plain").
+    # When None, falls back to enable_taylorseer / taylorseer_order for backward compatibility.
+    calibrator_type: str | None = None
+    # HiCache damped-Hermite calibrator parameters (when calibrator_type="hicache")
+    hicache_order: int = 2
+    hicache_sigma: float = 0.5
+    # BRACE barycentric rational calibrator parameters (when calibrator_type="brace")
+    brace_capacity: int = 3
+    brace_gamma: float = 0.7
+    # Optional per-modality calibrator overrides for joint multimodal DiTs (e.g. MAGI-2)
+    modality_audio_calibrator: str | None = None
+    modality_text_calibrator: str | None = None
     # Default: None SCM mask policy (disabled by default)
     scm_steps_mask_policy: str | None = None
+    # Optional explicit SCM bins or binary mask (overrides scm_steps_mask_policy when provided)
+    scm_compute_bins: list[int] | None = None
+    scm_cache_bins: list[int] | None = None
+    scm_steps_mask: list[int] | None = None
     # Default: "dynamic" steps policy for adaptive caching
     scm_steps_policy: str = "dynamic"
     # Used by cache-dit for scm mask generation. If this value changes during inference,

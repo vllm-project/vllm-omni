@@ -75,36 +75,85 @@ def resolve_has_separate_cfg(has_separate_cfg: bool) -> bool:
     return False
 
 
-def _set_cfg_parallel_cache_isolation(transformer: nn.Module, cfg_world_size: int) -> None:
-    """Keep Cache-DiT cache decisions local to each CFG-parallel branch.
+def _supports_native_comm_group() -> bool:
+    """Return whether installed cache-dit supports ``DBCacheConfig.comm_group``."""
+    fields = getattr(DBCacheConfig, "__dataclass_fields__", None)
+    return isinstance(fields, dict) and "comm_group" in fields
 
-    Cache-DiT's v1 block wrappers all-reduce residual statistics over the default
-    world group once distributed is initialized. Under CFG parallelism those ranks
-    hold different conditioning branches, so the reduction can let a branch reuse
-    cache even when its own residual exceeds the threshold. Cache-DiT's own
-    CFG-parallel integration marks the cache context manager with
-    ``_cfg_parallel_only`` to take the local decision path; mirror that marker on
-    the manager installed by vLLM-Omni's CFG groups.
 
-    Combining CFG parallelism with model-parallel sharding is rejected before the
-    cache is enabled by ``_raise_if_unsupported_cfg_parallel_cache``: this marker
-    makes each rank decide locally, but Cache-DiT does not synchronize those
-    decisions across shards of the same branch.
+def _dp_parallel_world_size() -> int:
+    """Return the data-parallel world size, or 1 when parallel state is not initialized."""
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        get_dp_group,
+        model_parallel_is_initialized,
+    )
+
+    if not model_parallel_is_initialized():
+        return 1
+    try:
+        return int(get_dp_group().world_size)
+    except Exception:
+        return 1
+
+
+def _resolve_replica_comm_group() -> Any:
+    """Return the replica-local SP or TP ProcessGroup for cache-dit ``similarity()``.
+
+    Returns ``None`` when only one model-parallel rank belongs to this replica or
+    when both SP and TP are > 1 (no single combined subgroup exists yet).
+    """
+    from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        get_sequence_parallel_world_size,
+        get_sp_group,
+        model_parallel_is_initialized,
+    )
+
+    if not model_parallel_is_initialized():
+        return None
+    sp_size = get_sequence_parallel_world_size()
+    tp_size = get_tensor_model_parallel_world_size()
+    if sp_size > 1 and tp_size == 1:
+        grp = get_sp_group()
+        return getattr(grp, "device_group", grp)
+    if tp_size > 1 and sp_size == 1:
+        grp = get_tp_group()
+        return getattr(grp, "device_group", grp)
+    return None
+
+
+def _set_cfg_parallel_cache_isolation(
+    transformer: nn.Module,
+    cfg_world_size: int,
+    *,
+    has_scoped_comm_group: bool = False,
+) -> None:
+    """Keep Cache-DiT cache decisions scoped to each CFG-parallel branch or DP replica.
+
+    When a replica/branch-local ``comm_group`` is attached on ``DBCacheConfig``,
+    ``cache-dit`` reduces residual statistics strictly within that subgroup, so
+    ``_cfg_parallel_only`` must stay ``False`` to preserve synchronization across
+    SP/TP shards of the same branch. When no subgroup is needed (single-rank
+    branches under CFG parallel or DP > 1), ``_cfg_parallel_only = True`` avoids
+    reducing across independent branches or replicas over ``WORLD``.
     """
     context_manager = getattr(transformer, "_context_manager", None)
     if context_manager is None:
         return
-    context_manager._cfg_parallel_only = cfg_world_size > 1
+    if has_scoped_comm_group:
+        context_manager._cfg_parallel_only = False
+    else:
+        context_manager._cfg_parallel_only = cfg_world_size > 1 or _dp_parallel_world_size() > 1
 
 
 def _raise_if_unsupported_cfg_parallel_cache() -> None:
-    """Reject CFG parallelism combined with sequence or tensor parallelism.
+    """Reject CFG parallelism combined with SP/TP when cache-dit cannot scope reductions.
 
-    Cache-DiT keeps CFG-parallel cache decisions local to each branch and does not
-    synchronize them across shards of the same branch. With CFG and SP/TP active
-    together, shards of one branch can choose different middle-block skips, leaving
-    their model-parallel collectives unbalanced. Fail at enable time rather than
-    risking a distributed hang.
+    With ``cache-dit`` supporting ``DBCacheConfig.comm_group`` (vipshop/cache-dit#1587),
+    pure SP or pure TP inside each CFG branch synchronizes cleanly over the branch-local
+    process group. Combinations without a single subgroup (SP > 1 and TP > 1 together) or
+    older ``cache-dit`` releases without ``comm_group`` are rejected at enable time.
     """
     cfg_world_size = _cfg_parallel_world_size()
     if cfg_world_size <= 1:
@@ -118,6 +167,8 @@ def _raise_if_unsupported_cfg_parallel_cache() -> None:
     sequence_parallel_world_size = get_sequence_parallel_world_size()
     tensor_parallel_world_size = get_tensor_model_parallel_world_size()
     if sequence_parallel_world_size <= 1 and tensor_parallel_world_size <= 1:
+        return
+    if _supports_native_comm_group() and _resolve_replica_comm_group() is not None:
         return
     raise ValueError(
         "Cache-DiT does not support CFG parallelism combined with sequence or tensor parallelism "
@@ -214,12 +265,20 @@ def set_separate_cfg(transformer: nn.Module, do_true_cfg: bool) -> None:
     if not BlockAdapter.is_cached(transformer):
         return
     cfg_world_size = _cfg_parallel_world_size()
-    _set_cfg_parallel_cache_isolation(transformer, cfg_world_size)
+    comm_group = _resolve_replica_comm_group() if _supports_native_comm_group() else None
+    _set_cfg_parallel_cache_isolation(
+        transformer,
+        cfg_world_size,
+        has_scoped_comm_group=comm_group is not None,
+    )
     # Same rule as resolve_has_separate_cfg, without its log line: this runs once per request.
     enable_separate_cfg = do_true_cfg and cfg_world_size == 1
+    refresh_cfg = DBCacheConfig().reset(enable_separate_cfg=enable_separate_cfg)
+    if comm_group is not None:
+        refresh_cfg.comm_group = comm_group
     cache_dit.refresh_context(
         transformer,
-        cache_config=DBCacheConfig().reset(enable_separate_cfg=enable_separate_cfg),
+        cache_config=refresh_cfg,
     )
 
 
@@ -282,23 +341,60 @@ def _build_cache_context_refresh(
         pipeline: SupportsComponentDiscovery, num_inference_steps: int, verbose: bool = True
     ) -> None:
         transformer = get_pipeline_transformer(pipeline)
+        comm_group = _resolve_replica_comm_group() if _supports_native_comm_group() else None
+
+        explicit_mask: list[int] | None = None
+        if projected_config.scm_steps_mask is not None:
+            if len(projected_config.scm_steps_mask) == num_inference_steps:
+                explicit_mask = list(projected_config.scm_steps_mask)
+            else:
+                logger.warning(
+                    "Ignoring scm_steps_mask of length %d for num_inference_steps=%d",
+                    len(projected_config.scm_steps_mask),
+                    num_inference_steps,
+                )
+        elif projected_config.scm_compute_bins is not None and projected_config.scm_cache_bins is not None:
+            candidate = cache_dit.steps_mask(
+                compute_bins=list(projected_config.scm_compute_bins),
+                cache_bins=list(projected_config.scm_cache_bins),
+            )
+            if len(candidate) == num_inference_steps:
+                explicit_mask = candidate
+            else:
+                logger.warning(
+                    "Ignoring custom SCM bins producing length %d for num_inference_steps=%d",
+                    len(candidate),
+                    num_inference_steps,
+                )
+
+        if explicit_mask is not None:
+            refresh_config = DBCacheConfig().reset(
+                num_inference_steps=num_inference_steps,
+                steps_computation_mask=explicit_mask,
+                steps_computation_policy=projected_config.scm_steps_policy,
+            )
+            if comm_group is not None:
+                refresh_config.comm_group = comm_group
+            if projected_config.force_refresh_step_hint is not None:
+                refresh_config.force_refresh_step_hint = projected_config.force_refresh_step_hint
+                refresh_config.force_refresh_step_policy = projected_config.force_refresh_step_policy
+            cache_dit.refresh_context(transformer, cache_config=refresh_config, verbose=verbose)
+            return
 
         # Cache-DiT has no predefined SCM mask for these small step counts.
         scm_supported_steps = num_inference_steps >= 8 or num_inference_steps in (4, 6)
         if projected_config.scm_steps_mask_policy is None or not scm_supported_steps:
-            if projected_config.force_refresh_step_hint is not None:
-                # Cache-DiT's ``once`` policy clears the hint after it fires.
-                # Reapply it at every request boundary so a repeated request
-                # with the same configured policy receives the same behavior.
-                cache_dit.refresh_context(
-                    transformer,
-                    cache_config=DBCacheConfig().reset(
-                        num_inference_steps=num_inference_steps,
-                        force_refresh_step_hint=projected_config.force_refresh_step_hint,
-                        force_refresh_step_policy=projected_config.force_refresh_step_policy,
-                    ),
-                    verbose=verbose,
-                )
+            if projected_config.force_refresh_step_hint is not None or comm_group is not None:
+                refresh_config = DBCacheConfig().reset(num_inference_steps=num_inference_steps)
+                if comm_group is not None:
+                    refresh_config.comm_group = comm_group
+                if projected_config.force_refresh_step_hint is not None:
+                    # Cache-DiT's ``once`` policy clears the hint after it fires.
+                    # Reapply it at every request boundary so a repeated request
+                    # with the same configured policy receives the same behavior.
+                    refresh_config.force_refresh_step_hint = projected_config.force_refresh_step_hint
+                    refresh_config.force_refresh_step_policy = projected_config.force_refresh_step_policy
+                cache_dit.refresh_context(transformer, cache_config=refresh_config, verbose=verbose)
             else:
                 cache_dit.refresh_context(transformer, num_inference_steps=num_inference_steps, verbose=verbose)
             _clear_steps_computation_mask(transformer)
@@ -312,6 +408,8 @@ def _build_cache_context_refresh(
             ),
             steps_computation_policy=projected_config.scm_steps_policy,
         )
+        if comm_group is not None:
+            refresh_config.comm_group = comm_group
         if projected_config.force_refresh_step_hint is not None:
             refresh_config.force_refresh_step_hint = projected_config.force_refresh_step_hint
             refresh_config.force_refresh_step_policy = projected_config.force_refresh_step_policy
@@ -336,6 +434,9 @@ def enable_cache_for_dit(
     _raise_if_unsupported_cfg_parallel_cache()
     projected_config = CacheDiTConfig.from_diffusion_config(cache_config)
     db_cache_config = projected_config.to_db_cache_config()
+    comm_group = _resolve_replica_comm_group() if _supports_native_comm_group() else None
+    if comm_group is not None:
+        db_cache_config.comm_group = comm_group
     calibrator_config = projected_config.to_calibrator_config()
 
     logger.info(
@@ -381,7 +482,11 @@ def enable_cache_for_dit(
             calibrator_config=calibrator_config,
         )
 
-    _set_cfg_parallel_cache_isolation(transformer, _cfg_parallel_world_size())
+    _set_cfg_parallel_cache_isolation(
+        transformer,
+        _cfg_parallel_world_size(),
+        has_scoped_comm_group=comm_group is not None,
+    )
     return _build_cache_context_refresh(cache_config, get_pipeline_transformer)
 
 

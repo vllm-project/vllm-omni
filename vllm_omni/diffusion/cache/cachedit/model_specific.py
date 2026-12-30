@@ -979,8 +979,171 @@ def enable_cache_for_krea2(pipeline: Any, cache_config: Any) -> RefreshCacheCont
     return enable_cache_for_dit(pipeline, cache_config, block_adapter)
 
 
+# 16-step safe SCM presets for MAGI-2 (480B) that protect early speech-onset steps.
+MAGI2_16STEP_SCM_PRESETS: dict[str, tuple[int, ...]] = {
+    "magi2_s4": (1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 1),
+    "magi2_s5": (1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1),
+    "magi2_s6": (1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1),
+    "magi2_s7": (1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 1),
+}
+
+_VALID_MAGI2_MODALITY_CALIBRATORS = frozenset(
+    {"plain", "taylorseer", "ts_o1", "ts_o2", "foca", "hicache", "brace"}
+)
+
+
+class _Magi2ModalitySplitCalibrator:
+    """Zero-host-sync modality-split residual calibrator for MAGI-2.
+
+    Reads ``ctx.sizes = [n_video, n_audio, n_text]`` via a forward pre-hook on
+    ``Magi2TransformerBlock`` so video tokens extrapolate in native dtype while
+    tiny audio/text slices keep FP32 state with independent calibrator policies.
+    """
+
+    def __init__(
+        self,
+        *,
+        video_mode: str,
+        audio_mode: str,
+        text_mode: str,
+        video_order: int = 2,
+        hicache_order: int = 2,
+        hicache_sigma: float = 0.5,
+        brace_capacity: int = 3,
+        brace_gamma: float = 0.7,
+    ) -> None:
+        for label, mode in (("video", video_mode), ("audio", audio_mode), ("text", text_mode)):
+            norm = (mode or "plain").strip().lower()
+            if norm not in _VALID_MAGI2_MODALITY_CALIBRATORS:
+                raise ValueError(
+                    f"Unsupported MAGI-2 {label} calibrator {mode!r}; "
+                    f"expected one of {sorted(_VALID_MAGI2_MODALITY_CALIBRATORS)}."
+                )
+        self.video_mode = (video_mode or "plain").strip().lower()
+        self.audio_mode = (audio_mode or "plain").strip().lower()
+        self.text_mode = (text_mode or "plain").strip().lower()
+        self.video_order = video_order
+        self.hicache_order = hicache_order
+        self.hicache_sigma = hicache_sigma
+        self.brace_capacity = brace_capacity
+        self.brace_gamma = brace_gamma
+        self._sizes: tuple[int, int, int] | None = None
+        self._out_dtype: torch.dtype = torch.bfloat16
+        self._steps_seen: int = 0
+        self._trackers: dict[str, tuple[tuple[str, bool, Any], ...]] = {}
+
+    def set_sizes(self, sizes: list[int] | tuple[int, ...]) -> None:
+        if len(sizes) >= 3:
+            self._sizes = (int(sizes[0]), int(sizes[1]), int(sizes[2]))
+
+    def _make_state(self, mode: str, *, fp32: bool) -> tuple[str, bool, Any]:
+        if mode == "plain":
+            return ("plain", fp32, None)
+        if mode == "foca":
+            from cache_dit.caching.cache_contexts.calibrators.foca import FoCaState
+
+            state: Any = FoCaState()
+        elif mode == "hicache":
+            from cache_dit.caching.cache_contexts.calibrators.hicache import HiCacheState
+
+            state = HiCacheState(n_derivatives=self.hicache_order, sigma=self.hicache_sigma)
+        elif mode == "brace":
+            from cache_dit.caching.cache_contexts.calibrators.brace import BRACEState
+
+            state = BRACEState(capacity=self.brace_capacity, gamma=self.brace_gamma)
+        else:
+            from cache_dit.caching.cache_contexts.calibrators.taylorseer import TaylorSeerState
+
+            order = 1 if mode == "ts_o1" else 2 if mode == "ts_o2" else self.video_order
+            state = TaylorSeerState(n_derivatives=order)
+        for _ in range(self._steps_seen):
+            state.mark_step_begin()
+        return ("ext", fp32, state)
+
+    def _get(self, name: str) -> tuple[tuple[str, bool, Any], ...]:
+        if name not in self._trackers:
+            self._trackers[name] = (
+                self._make_state(self.video_mode, fp32=False),
+                self._make_state(self.audio_mode, fp32=True),
+                self._make_state(self.text_mode, fp32=True),
+            )
+        return self._trackers[name]
+
+    def reset_cache(self) -> None:
+        self._steps_seen = 0
+        self._sizes = None
+        self._trackers.clear()
+
+    def mark_step_begin(self, *args: Any, **kwargs: Any) -> None:
+        self._steps_seen += 1
+        for group in self._trackers.values():
+            for kind, _fp32, state in group:
+                if kind == "ext" and state is not None:
+                    state.mark_step_begin()
+
+    def _slices(self, total: int) -> list[tuple[int, int, int]]:
+        if self._sizes is None or sum(self._sizes) != total:
+            return [(0, total, 0)]
+        nv, na, _nt = self._sizes
+        spans = ((0, nv, 0), (nv, nv + na, 1), (nv + na, total, 2))
+        return [(lo, hi, idx) for lo, hi, idx in spans if hi > lo]
+
+    def update(self, Y: torch.Tensor, name: str = "default") -> None:
+        self._out_dtype = Y.dtype
+        group = list(self._get(name))
+        for lo, hi, idx in self._slices(Y.shape[0]):
+            kind, fp32, state = group[idx]
+            sl = Y[lo:hi].float() if fp32 else Y[lo:hi]
+            if kind == "plain":
+                group[idx] = ("plain", fp32, sl)
+            else:
+                state.update(sl)
+        self._trackers[name] = tuple(group)
+
+    def approximate(self, name: str = "default") -> torch.Tensor:
+        group = self._get(name)
+        total = sum(self._sizes) if self._sizes is not None else 0
+        if total == 0:
+            # Fallback when update() ran without ctx.sizes populated.
+            kind, _fp32, state = group[0]
+            return state.to(self._out_dtype) if kind == "plain" else state.approximate().to(self._out_dtype)
+        parts = []
+        for lo, hi, idx in self._slices(total):
+            kind, _fp32, state = group[idx]
+            if kind == "plain":
+                parts.append(state.to(self._out_dtype))
+            else:
+                parts.append(state.approximate().to(self._out_dtype))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+    def __repr__(self) -> str:
+        return f"Magi2ModalitySplitCalibrator(video={self.video_mode}, audio={self.audio_mode}, text={self.text_mode})"
+
+
 def _get_magi2_transformer_block(pipeline: Any) -> torch.nn.Module:
     return pipeline.transformer.block
+
+
+def _bind_magi2_modality_split(
+    transformer_block: torch.nn.Module,
+    split_cal: _Magi2ModalitySplitCalibrator,
+) -> None:
+    """Bind ``split_cal`` to the active context manager's step & calibrator hooks."""
+    cm = getattr(transformer_block, "_context_manager", None)
+    if cm is None or not hasattr(cm, "get_calibrator"):
+        return
+    orig_get_cal = getattr(cm, "_vllm_omni_orig_get_calibrator", None) or cm.get_calibrator
+    orig_mark_step = getattr(cm, "_vllm_omni_orig_mark_step_begin", None) or cm.mark_step_begin
+    cm._vllm_omni_orig_get_calibrator = orig_get_cal
+    cm._vllm_omni_orig_mark_step_begin = orig_mark_step
+    cm.get_calibrator = lambda *a, _orig=orig_get_cal, **kw: (split_cal, _orig(*a, **kw)[1])
+
+    def _synced_mark_step_begin(*a: Any, _orig=orig_mark_step, **kw: Any) -> Any:
+        res = _orig(*a, **kw)
+        split_cal.mark_step_begin()
+        return res
+
+    cm.mark_step_begin = _synced_mark_step_begin
 
 
 def enable_cache_for_magi2(pipeline: Any, cache_config: Any) -> CacheDiTEnableResult:
@@ -990,7 +1153,38 @@ def enable_cache_for_magi2(pipeline: Any, cache_config: Any) -> CacheDiTEnableRe
     packs both CFG branches into one transformer call or assigns one branch to
     each CFG-parallel rank. In both layouts each rank invokes this stack once
     per denoising step, so it remains a non-separate-CFG Pattern-3 stack.
+
+    Supports 16-step safe SCM presets (``magi2_s4`` .. ``magi2_s7``) via
+    ``scm_steps_mask_policy`` and optional per-modality FP32 audio/text residual
+    calibration via ``modality_audio_calibrator`` / ``modality_text_calibrator``.
     """
+    import dataclasses
+
+    effective_config = cache_config
+    preset_key = (getattr(cache_config, "scm_steps_mask_policy", None) or "").strip().lower()
+    if preset_key in MAGI2_16STEP_SCM_PRESETS and getattr(cache_config, "scm_steps_mask", None) is None:
+        effective_config = dataclasses.replace(
+            cache_config,
+            scm_steps_mask=list(MAGI2_16STEP_SCM_PRESETS[preset_key]),
+            scm_steps_mask_policy=None,
+            scm_steps_policy="static",
+        )
+
+    audio_cal = getattr(effective_config, "modality_audio_calibrator", None)
+    text_cal = getattr(effective_config, "modality_text_calibrator", None)
+    wants_modality_split = audio_cal is not None or text_cal is not None
+    video_cal = (
+        getattr(effective_config, "calibrator_type", None)
+        or ("taylorseer" if getattr(effective_config, "enable_taylorseer", False) else "plain")
+    )
+    if (
+        wants_modality_split
+        and not getattr(effective_config, "enable_taylorseer", False)
+        and (getattr(effective_config, "calibrator_type", None) or "").strip().lower() in ("", "plain")
+    ):
+        # Ensure cache-dit enables the calibrator hook path; _Magi2ModalitySplitCalibrator
+        # still honors video_mode="plain" when video_cal == "plain".
+        effective_config = dataclasses.replace(effective_config, enable_taylorseer=True)
 
     transformer_block = _get_magi2_transformer_block(pipeline)
     block_adapter = BlockAdapter(
@@ -1002,10 +1196,44 @@ def enable_cache_for_magi2(pipeline: Any, cache_config: Any) -> CacheDiTEnableRe
     )
     refresh = enable_cache_for_dit(
         pipeline,
-        cache_config,
+        effective_config,
         block_adapter,
         get_pipeline_transformer=_get_magi2_transformer_block,
     )
+
+    if wants_modality_split:
+        split_cal = _Magi2ModalitySplitCalibrator(
+            video_mode=video_cal,
+            audio_mode=audio_cal or video_cal,
+            text_mode=text_cal or "plain",
+            video_order=getattr(effective_config, "taylorseer_order", 2),
+            hicache_order=getattr(effective_config, "hicache_order", 2),
+            hicache_sigma=getattr(effective_config, "hicache_sigma", 0.5),
+            brace_capacity=getattr(effective_config, "brace_capacity", 3),
+            brace_gamma=getattr(effective_config, "brace_gamma", 0.7),
+        )
+        old_hook = getattr(transformer_block, "_vllm_omni_magi2_modality_hook", None)
+        if old_hook is not None:
+            old_hook.remove()
+
+        def _pre_hook(_mod: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+            ctx = kwargs.get("ctx") if "ctx" in kwargs else (args[2] if len(args) >= 3 else None)
+            if ctx is not None and hasattr(ctx, "sizes"):
+                split_cal.set_sizes(ctx.sizes)
+
+        transformer_block._vllm_omni_magi2_modality_hook = transformer_block.register_forward_pre_hook(
+            _pre_hook, with_kwargs=True
+        )
+        _bind_magi2_modality_split(transformer_block, split_cal)
+        orig_refresh = refresh
+
+        def _refresh_with_split(pipe: Any, steps: int, verbose: bool = True) -> None:
+            orig_refresh(pipe, steps, verbose=verbose)
+            split_cal.reset_cache()
+            _bind_magi2_modality_split(_get_magi2_transformer_block(pipe), split_cal)
+
+        refresh = _refresh_with_split
+
     return CacheDiTEnableResult(refresh=refresh, targets=(block_adapter,))
 
 

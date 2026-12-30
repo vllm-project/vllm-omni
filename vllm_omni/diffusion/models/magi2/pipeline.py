@@ -266,8 +266,15 @@ def _validate_base_topology(od_config: OmniDiffusionConfig) -> tuple[int, RainFu
             raise ValueError("MAGI-2 RainFusion requires eager execution on Ascend NPUs")
         if (rainfusion.precision == "mix") != is_a5():
             raise ValueError("MAGI-2 RainFusion requires mix on Ascend 950 or bf16 on A2/A3")
-    if hsdp_dp and getattr(od_config, "cache_backend", None) not in (None, "none"):
-        raise ValueError("MAGI-2 HSDP-DP does not share request cache decisions")
+    raw_cache_backend = getattr(od_config, "cache_backend", None)
+    if hsdp_dp and raw_cache_backend not in (None, "none"):
+        allow_scoped_cache_dit = False
+        if str(raw_cache_backend).strip().lower() == "cache_dit":
+            from vllm_omni.diffusion.cache.cachedit.backend import _supports_native_comm_group
+
+            allow_scoped_cache_dit = _supports_native_comm_group()
+        if not allow_scoped_cache_dit:
+            raise ValueError("MAGI-2 HSDP-DP does not share request cache decisions")
     return sp, rainfusion
 
 
