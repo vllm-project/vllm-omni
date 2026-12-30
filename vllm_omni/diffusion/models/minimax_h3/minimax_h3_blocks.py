@@ -53,6 +53,7 @@ from .vdnh3 import VDNConfig, VDNH3HybridAttention
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from ...attention.backends.route10 import StepRoutes
     from .npu.sp_input_exchange import InputExchange
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
@@ -431,6 +432,7 @@ class MiniMaxH3Attention(nn.Module):
         max_seqlen: int,
         packed_total: int,
         pending_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+        step_routes: StepRoutes | None = None,
         num_requests: int = 1,
         video_layout: VideoTokenLayout | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
@@ -608,11 +610,16 @@ class MiniMaxH3Attention(nn.Module):
             from ...attention.backends.route10 import try_dense
 
             raw, table = pending_rope
-            result = try_dense(self, metadata, raw, table, packed_total)
+            result = try_dense(self, metadata, raw, table, packed_total, step_routes=step_routes)
             if result is not None:
                 return result
-            q, k = self._normalize_projection(q.squeeze(0), k.squeeze(0), table)
-            q, k = q.unsqueeze(0), k.unsqueeze(0)
+            if step_routes is not None and step_routes.sparse(self):
+                # The first layer voted after projection. Reuse that projection for Eagle.
+                q, k, v, _, _ = self._split_projection(raw, table)
+                q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+            else:
+                q, k = self._normalize_projection(q.squeeze(0), k.squeeze(0), table)
+                q, k = q.unsqueeze(0), k.unsqueeze(0)
         run = attention._run_local_attention if local_heads else attention
         return run(q, k, v, metadata).squeeze(0)
 
@@ -671,6 +678,9 @@ class MiniMaxH3Attention(nn.Module):
         qkv, _ = self.qkv_proj(x)
         if self.vdn is not None and vdn_window is None:
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
+        return self._split_projection(qkv, rope_table)
+
+    def _split_projection(self, qkv, rope_table):
         head_counts = [self.num_heads, self.num_kv_heads, self.num_kv_heads]
         if rope_table is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
@@ -714,6 +724,7 @@ class MiniMaxH3Attention(nn.Module):
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
         input_exchange: InputExchange | None = None,
+        step_routes: StepRoutes | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -756,7 +767,7 @@ class MiniMaxH3Attention(nn.Module):
         ):
             from ...attention.backends.route10 import requested
 
-            if requested(self):
+            if requested(self) and not (step_routes is not None and step_routes.sparse(self)):
                 raw, q_raw, k_raw, v = self._project_raw(x, vdn_window)
                 q, k = q_raw, k_raw
                 pending_rope = raw, rope_table
@@ -790,6 +801,7 @@ class MiniMaxH3Attention(nn.Module):
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             pending_rope=pending_rope,
+            step_routes=step_routes,
             # Before Ulysses, q contains only this rank's row shard. The
             # backend receives the global sequence after all-to-all, so carry
             # its Python length explicitly instead of inferring it from q.
@@ -1102,6 +1114,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
         input_exchange: InputExchange | None = None,
+        step_routes: StepRoutes | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -1157,6 +1170,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             **({"input_exchange": input_exchange} if input_exchange is not None else {}),
+            **({"step_routes": step_routes} if step_routes is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,

@@ -68,12 +68,15 @@ def _all_to_all(send, group):
     return received
 
 
-def exchange(codes, scales, vscale, spec, group, *, floating=None):
+def exchange(codes, scales, vscale, spec, group, *, floating=None, row_major=False):
     """Send each dtype separately. The first shard of a split block owns its scale."""
     w, h, s = spec.world, spec.local_heads, spec.rows
     qk8, pv8 = scales is not None, vscale is not None
     parts = 2 * int(qk8) + int(pv8)
-    if not parts or codes.shape != (w, parts, s, h, 128) or codes.dtype != torch.int8 or not codes.is_contiguous():
+    if row_major and parts != 3:
+        raise ContractError("ulysses_row_mode")
+    axes = (s, parts) if row_major else (parts, s)
+    if not parts or codes.shape != (w, *axes, h, 128) or codes.dtype != torch.int8 or not codes.is_contiguous():
         raise ContractError("ulysses_payload")
     if parts < 3:
         if (
@@ -104,6 +107,10 @@ def exchange(codes, scales, vscale, spec, group, *, floating=None):
 
     def receive(buf):
         gathered = _all_to_all(buf, group)
+        if row_major:
+            # Source and token axes are adjacent. Keep the role slices strided
+            # until Laser packs them, avoiding a second full-sized QKV buffer.
+            return gathered.view(w * s, parts, h, 128)[: spec.length].transpose(0, 1)
         return gathered.transpose(0, 1).reshape(buf.size(1), w * s, h, 128)[:, : spec.length]
 
     low = receive(codes)
@@ -141,7 +148,9 @@ def exchange(codes, scales, vscale, spec, group, *, floating=None):
     return item("q", q, qs, Granularity.BLOCK), item("k", k, ks, Granularity.BLOCK), item("v", v, vs, Granularity.HEAD)
 
 
-def transport(projection, wq, wk, table, eps, length, group, *, mode="both", normalize=None, kernels=None):
+def transport(
+    projection, wq, wk, table, eps, length, group, *, mode="both", normalize=None, kernels=None, row_major=False
+):
     if kernels is None:
         from mindiesd import laser_ulysses as encoder
 
@@ -150,8 +159,13 @@ def transport(projection, wq, wk, table, eps, length, group, *, mode="both", nor
     if mode not in ("qk8_all", "pv8", "both") or (mode == "pv8" and normalize is None):
         raise ContractError("ulysses_mode")
     qk8, pv8 = mode != "pv8", mode != "qk8_all"
+    if row_major and mode != "both":
+        raise ContractError("ulysses_row_mode")
     stats = kernels.statistics(projection, wq, wk, table, eps, spec, qk8=qk8, pv8=pv8)
     dist.all_reduce(stats, op=dist.ReduceOp.MAX, group=group)
+    if row_major:
+        codes, scales, vscale = kernels.encode_rows(projection, wq, wk, table, eps, spec, stats)
+        return exchange(codes, scales, vscale, spec, group, row_major=True)
     codes, scales, vscale = kernels.encode_shards(
         projection,
         wq,

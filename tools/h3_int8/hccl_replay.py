@@ -60,7 +60,12 @@ def main():
     torch.npu.synchronize()
     agree(group, data.device, extra, None, rows, total)
     items = transport(data, wq, wk, t, eps, n, group)
-    encoded = pack_received(items)
+    original = pack_received(items)
+    rows_first = transport(data, wq, wk, t, eps, n, group, row_major=True)
+    encoded = pack_received(rows_first)
+    for old, new in zip((original.q, original.k, original.v), (encoded.q, encoded.k, encoded.v)):
+        assert torch.equal(old.data, new.data) and torch.equal(old.scale, new.scale)
+    assert len({t.data.untyped_storage().data_ptr() for t in rows_first}) == 1
     print("received", rank, [list(y.data.shape) for y in items], [list(y.scale.shape) for y in items], flush=True)
     s = c.abs().view(n, 7 * 128).amax(0).view(7, 128).amax(1).float().clamp_min(1e-9) / 127
     op = torch.ops.mindiesd

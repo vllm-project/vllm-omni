@@ -32,6 +32,11 @@ def project(x, wq, wk, table, eps):
 
 class CPU:
     @staticmethod
+    def encode_rows(*args):
+        codes, scales, vscale = CPU.encode_shards(*args, qk8=True, pv8=True)
+        return codes.transpose(1, 2).contiguous(), scales, vscale
+
+    @staticmethod
     def statistics(x, wq, wk, table, eps, spec, *, qk8, pv8):
         n, h, w = spec.valid, spec.heads, spec.world
         all_stats = x.new_zeros((1 + 2 * (w - 1), h), dtype=torch.float32)
@@ -121,7 +126,7 @@ def assert_agreement(rank, group):
     from unittest.mock import patch
 
     from backends.quant_abi import ContractError
-    from backends.route10 import agree, verify_switches
+    from backends.route10 import agree, agree_step, verify_switches
 
     strategy = SimpleNamespace(name="ulysses", enabled=True, _ulysses_pg=group)
     attn = SimpleNamespace(use_ring=False, _get_active_parallel_strategy=lambda: strategy)
@@ -149,6 +154,34 @@ def assert_agreement(rank, group):
             assert str(exc) == "ulysses_rank_disagreement"
         else:
             raise AssertionError("inconsistent route was accepted")
+    extra["dense07_mode"] = "both"
+    routes = ("dense", "sparse", "dynamic") + ("dense",) * 47
+    agree_step(group, "cpu", extra, 137, 1096, routes)
+    for field in ("route", "length", "step", "mode", "layout", "legacy", "deferred"):
+        peer = dict(extra)
+        altered = list(routes)
+        if rank == 1:
+            if field == "route":
+                altered[-1] = "sparse"
+            elif field == "deferred":
+                altered[2] = "deferred"
+            elif field == "length":
+                peer["max_seqlen_q"] -= 1
+            elif field == "step":
+                peer["dense07_step"] += 1
+            elif field == "mode":
+                peer["dense07_mode"] = "pv8"
+        try:
+            if field == "legacy" and rank == 1:
+                agree(group, "cpu", peer, None, 137, 1096)
+            else:
+                agree_step(group, "cpu", peer, 137, 1096, altered, row_major=field == "layout" and rank == 1)
+        except ContractError as exc:
+            assert str(exc) == "ulysses_rank_disagreement"
+        else:
+            raise AssertionError(f"inconsistent step accepted: {field}")
+    if rank == 0:
+        print("PASS mixed step, mismatched late layer, length, step and mode")
     extra["dense07_mode"] = "pv8" if rank else "qk8_all"
     try:
         agree(group, "cpu", extra, None, 137, 1096)
@@ -179,7 +212,12 @@ def worker(rank, world, url):
             for i, item in enumerate(received):
                 torch.testing.assert_close(item.data, expected[i], rtol=0, atol=0)
                 torch.testing.assert_close(item.scale, scales[i], rtol=0, atol=0)
-            inputs = pack_received(received, layout=cpu_layout)
+            interleaved = transport(x, wq, wk, table, 1e-5, n, group, kernels=CPU, row_major=True)
+            assert len({item.data.untyped_storage().data_ptr() for item in interleaved}) == 1
+            for a, b in zip(received, interleaved):
+                assert b.data.stride(1) == 3 * 2 * 128
+                assert torch.equal(a.data, b.data) and torch.equal(a.scale, b.scale)
+            inputs = pack_received(interleaved, layout=cpu_layout)
             assert inputs.kernel == "LaserPvFuse"
             for tensor, expected_values in zip((inputs.q, inputs.k, inputs.v), expected):
                 assert torch.equal(tensor.data, cpu_layout(expected_values, tensor.role == "v"))

@@ -55,7 +55,14 @@ def methods():
     path = ROOT.parents[1] / "vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     model = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MiniMaxH3Attention")
-    fields = {"_project_raw", "_normalize_projection", "_project_qkv", "_run_packed_attention", "forward"}
+    fields = {
+        "_project_raw",
+        "_split_projection",
+        "_normalize_projection",
+        "_project_qkv",
+        "_run_packed_attention",
+        "forward",
+    }
     methods = [n for n in model.body if isinstance(n, ast.FunctionDef) and n.name in fields]
     assert len(methods) == len(fields)
     for method in methods:
@@ -115,7 +122,7 @@ def project(x):
     return torch.zeros((len(x), 56 * 384), dtype=torch.bfloat16), None
 
 
-def dense_standin(module, meta, x, table, total):
+def dense_standin(module, meta, x, table, total, *, step_routes=None):
     impl, why = route._route(module.attention, meta)
     if why == "sparse":
         return None
@@ -384,6 +391,76 @@ def test_route():
         impl.sparse = True
         assert route.try_dense(module, md, x, table, 1024) is None
         impl.sparse = False
+        layers = []
+        for i in range(50):
+            attn = Impl()
+            attn.sparse = i % 2 == 1
+            attn._get_active_parallel_strategy = lambda: strategy
+            attn.dense_fallback = FakeDense()
+            layers.append(
+                SimpleNamespace(
+                    **dict(
+                        vars(module),
+                        attention=attn,
+                        dense07_layer=i,
+                        vdn=None,
+                        to_gate_compress=None,
+                        enrc_partitions=1,
+                    )
+                )
+            )
+        layers[5].attention.effective_attention = lambda: (None, None, None)
+        plan = route.StepRoutes(layers)
+        with (
+            patch.object(route, "agree_step") as vote,
+            patch.object(route, "agree") as dynamic,
+            patch.object(route, "_packed_views", wraps=route._packed_views) as views,
+        ):
+            for i in (0, 1, 2, 49, 5):
+                extra["dense07_layer"] = i
+                if not plan.sparse(layers[i]):
+                    plan.check(layers[i], md, x, table, 1024, "local", "backend" if i == 5 else None)
+            vote.assert_called_once()
+            views.assert_called_once()
+            dynamic.assert_called_once()
+            assert plan.sparse(layers[49]) and not plan.sparse(layers[0])
+            assert vote.call_args.args[-1][5] == "dynamic"
+            extra["dense07_step"] += 1
+            try:
+                plan.check(layers[5], md, x, table, 1024, "local", "backend")
+            except ContractError as exc:
+                assert str(exc) == "ulysses_step_changed"
+            else:
+                raise AssertionError("stale plan reused")
+        print("PASS one vote for mixed routes, dynamic guard and fresh-step requirement")
+        for front, back in ((2, 1), (1, 0), (3, 2)):
+            edge = (*range(front), *range(50 - back, 50))
+            middle = tuple(range(front, 50 - back))
+            for hit in (True, False):
+                plan = route.StepRoutes(layers, cache_edges=(front, back))
+                with (
+                    patch.object(route, "agree_step") as vote,
+                    patch.object(route, "agree") as dynamic,
+                    patch.object(plan, "_resolve", wraps=plan._resolve) as resolve,
+                ):
+                    order = edge if hit else range(50)
+                    for i in order:
+                        extra["dense07_layer"] = i
+                        if not plan.sparse(layers[i]):
+                            why = "backend" if i == 5 else "sparse" if i % 2 else None
+                            plan.check(layers[i], md, x, table, 1024, "local", why)
+                        assert plan.sparse(layers[i]) == (i % 2 == 1 and i != 5)
+                    assert vote.call_count == (1 if hit else 2)
+                    assert dynamic.call_count == (0 if hit else 1)
+                    assert [c.args[0].dense07_layer for c in resolve.call_args_list] == list(
+                        edge if hit else edge + middle
+                    )
+                    for i in middle:
+                        assert vote.call_args_list[0].args[-1][i] == "deferred"
+                    if not hit:
+                        assert "deferred" not in plan.routes
+        print("PASS Cache-DiT edge-only hits and lazy misses including no tail and dynamic fallback")
+        extra["dense07_layer"] = 3
         extra["dense07_block"] = "vdn"
         try:
             route.try_dense(module, md, x, table, 1024)

@@ -4,6 +4,9 @@
 
 import os
 import warnings
+from collections.abc import Sequence
+from copy import copy
+from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -40,7 +43,13 @@ def _route(layer, metadata):
     return impl, None
 
 
-def candidate(layer, metadata, x, table, total):
+def _packed_views(x, total, n):
+    view = x[:, : 7 * 128].view(1, -1, 7, 128)
+    logical = view[:, :1].expand(1, total, 7, 128)
+    return logical, logical[:, :n]
+
+
+def candidate(layer, metadata, x, table, total, *, packed_views=None):
     from ..parallel.ulysses import UlyssesParallelAttention, get_ulysses_mode
 
     extra = metadata.extra
@@ -86,11 +95,10 @@ def candidate(layer, metadata, x, table, total):
         or table.shape != (x.size(0), 96)
     ):
         return None, "geometry"
-    view = x[:, : 7 * 128].view(1, -1, 7, 128)
-    logical = view[:, :1].expand(1, total, 7, 128)
+    logical, valid = packed_views() if packed_views is not None else _packed_views(x, total, n)
     if impl._resolve_packed_seq_npu(logical, logical, extra) is None:
         return None, "packed_metadata"
-    why = reason(extra["dense07_layer"], logical, logical[:, :n], logical[:, :n], n, impl.softmax_scale, extra)
+    why = reason(extra["dense07_layer"], logical, valid, valid, n, impl.softmax_scale, extra)
     if why:
         return None, why
     if x.device.type != "npu" or table.dtype != torch.bfloat16 or table.device != x.device:
@@ -153,7 +161,137 @@ def agree(group, device, extra, reason_code, rows, length):
     _check_ranks(group, status)
 
 
-def try_dense(module, metadata, x, table, total):
+def agree_step(group, device, extra, rows, total, routes, *, row_major=False):
+    """One fixed-width vote, including layers Cache-DiT may skip on this step."""
+    if len(routes) != 50:
+        raise ContractError("ulysses_step_layers")
+    step = extra.get("dense07_step")
+    # Match the legacy vote width even if a rank cannot build the plan.
+    # The first field tags a step vote (legacy sends a boolean here).
+    status = [
+        -1 if step is None else -2 - step,
+        extra["dense07_layer"],
+        rows,
+        total,
+        extra["max_seqlen_q"],
+        _WIRE_MODES.index(extra["dense07_mode"]),
+        int(row_major) | (int(os.getenv("H3_ABI_STRICT") == "1") << 1),
+    ]
+    # Include the deferred positions in the vote. Four 26-bit words keep
+    # this message the same width as the per-layer fallback.
+    for start in range(0, len(routes), 13):
+        word = 0
+        for route in routes[start : start + 13]:
+            word = (word << 2) | ("dynamic", "dense", "sparse", "deferred").index(route)
+        status.append(word)
+    _check_ranks(group, torch.tensor(status, dtype=torch.int32, device=device))
+
+
+class StepRoutes:
+    """One transformer invocation only. Never reuse decisions across requests or steps."""
+
+    def __init__(self, layers, *, cache_edges=None):
+        self.layers = tuple(layers)
+        self.middle = range(0)
+        if cache_edges is not None:
+            front, back = cache_edges
+            if 0 < front < len(self.layers) - back <= len(self.layers):
+                self.middle = range(front, len(self.layers) - back)
+        self.routes = None
+        self.row_major = False
+
+    @staticmethod
+    def _resolve(module, metadata, x, table, total, group, packed_views):
+        # Only ordinary H3 self-attention layers share the packed request geometry.
+        if (
+            module.vdn is not None
+            or module.to_gate_compress is not None
+            or module.enrc_partitions != 1
+            or getattr(module, "sla_module", None) is not None
+            or (module.num_heads, module.num_kv_heads, module.head_dim) != (56, 56, 128)
+        ):
+            return "dynamic"
+        layer = module.attention
+        strategy = layer._get_active_parallel_strategy()
+        if not strategy.enabled or getattr(strategy, "_ulysses_pg", None) is not group or layer.use_ring:
+            return "dynamic"
+        local = copy(metadata)
+        local.extra = dict(metadata.extra, dense07_layer=module.dense07_layer)
+        _, why = candidate(layer, local, x, table, total, packed_views=packed_views)
+        if why == "sparse":
+            return "sparse"
+        return "dense" if why is None else "dynamic"
+
+    def check(self, module, metadata, x, table, total, group, why):
+        extra = metadata.extra
+        index = extra["dense07_layer"]
+        key = (group, x.device, len(x), total, extra["max_seqlen_q"], extra.get("dense07_step"), extra["dense07_mode"])
+        if self.layers[index] is not module or (self.routes is not None and self.key != key):
+            raise ContractError("ulysses_step_changed")
+        if self.routes is None or self.routes[index] == "deferred":
+            # The first real projection supplies the shape and the real packed metadata.
+            # Only metadata is read from the other blocks: DLO may not have loaded weights.
+            # Share metadata-only views within this vote. A sparse-only vote
+            # never needs them. Do not pin the first projection on the plan.
+            @cache
+            def packed_views():
+                return _packed_views(x, total, extra["max_seqlen_q"])
+
+            # Cache-DiT decides after the front blocks. Plan the tail now
+            # and resolve the middle only if a middle block actually runs.
+            if self.routes is None:
+                pending: Sequence[int] = range(len(self.layers))
+                if self.middle and index not in self.middle:
+                    pending = (*range(self.middle.start), *range(self.middle.stop, len(self.layers)))
+                updated = ["deferred"] * len(self.layers)
+            else:
+                pending = self.middle
+                updated = list(self.routes)
+            for i in pending:
+                updated[i] = self._resolve(self.layers[i], metadata, x, table, total, group, packed_views)
+            routes = tuple(updated)
+            encoder = _encoder()
+            self.row_major = extra["dense07_mode"] == "both" and callable(getattr(encoder, "encode_rows", None))
+            if encoder is None:
+                routes = tuple("dynamic" if route == "dense" else route for route in routes)
+            if why == "projection_contract":
+                routes = ("dynamic",) * len(routes)
+            agree_step(group, x.device, extra, len(x), total, routes, row_major=self.row_major)
+            self.key = key
+            self.routes = routes
+            log(
+                "ulysses_step",
+                step=extra.get("dense07_step"),
+                dense=routes.count("dense"),
+                sparse=routes.count("sparse"),
+                deferred=routes.count("deferred"),
+                row_major=self.row_major,
+            )
+        route = self.routes[index]
+        if route == "dynamic":
+            agree(group, x.device, extra, why, len(x), total)
+        elif route != ("dense" if why is None else why):
+            # Never silently select a different collective after the group vote.
+            raise ContractError("ulysses_route_changed")
+
+    def sparse(self, module):
+        if self.routes is None:
+            return False
+        index = module.dense07_layer
+        if self.layers[index] is not module:
+            raise ContractError("ulysses_step_changed")
+        return self.routes[index] == "sparse"
+
+
+def _encoder():
+    try:
+        from mindiesd import laser_ulysses
+    except ImportError:
+        return None
+    return laser_ulysses if hasattr(laser_ulysses, "encode_shards") else None
+
+
+def try_dense(module, metadata, x, table, total, *, step_routes=None):
     extra = metadata.extra
     layer = extra["dense07_layer"]
     step = extra.get("dense07_step")
@@ -164,13 +302,8 @@ def try_dense(module, metadata, x, table, total):
     strategy, why = (None, "disabled")
     if ready:
         strategy, why = candidate(module.attention, metadata, x, table, total)
-        if not why:
-            try:
-                from mindiesd import laser_ulysses
-            except ImportError:
-                laser_ulysses = None
-            if not hasattr(laser_ulysses, "encode_shards"):
-                why = "missing_ulysses_encoder"
+        if not why and _encoder() is None:
+            why = "missing_ulysses_encoder"
 
     wq, wk = module.q_norm.weight, module.k_norm.weight
     eps = module.q_norm.variance_epsilon
@@ -185,7 +318,10 @@ def try_dense(module, metadata, x, table, total):
         why = why or "projection_contract"
     active = module.attention._get_active_parallel_strategy()
     if active.name == "ulysses" and active.enabled and not module.attention.use_ring:
-        agree(active._ulysses_pg, x.device, extra, why, len(x), total)
+        if step_routes is None:
+            agree(active._ulysses_pg, x.device, extra, why, len(x), total)
+        else:
+            step_routes.check(module, metadata, x, table, total, active._ulysses_pg, why)
     if why:
         _defer(extra, why, strict=why not in ("sparse", "disabled"))
         return None
@@ -201,6 +337,7 @@ def try_dense(module, metadata, x, table, total):
         extra["max_seqlen_q"],
         pg,
         mode=mode,
+        row_major=step_routes is not None and step_routes.row_major,
         normalize=module._normalize_projection if mode == "pv8" else None,
     )
     payload_types = [str(t.dtype) for t in items]

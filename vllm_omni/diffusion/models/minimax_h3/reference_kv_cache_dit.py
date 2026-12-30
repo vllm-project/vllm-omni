@@ -29,6 +29,25 @@ def iter_minimax_h3_blocks(blocks: nn.ModuleList) -> Iterator[nn.Module]:
             raise TypeError(f"Unsupported MiniMax-H3 block wrapper: {type(block).__name__}")
 
 
+def cache_dit_edges(blocks: nn.ModuleList) -> tuple[int, int] | None:
+    """Read the wrapper's own request configuration without activating a context."""
+    if len(blocks) != 1 or not isinstance(blocks[0], CachedBlocks_Pattern_3_4_5):
+        return None
+    from cache_dit.caching.cache_contexts.cache_manager import ContextNotExistError
+
+    wrapper = blocks[0]
+    context = wrapper.cache_context
+    if isinstance(context, str):
+        try:
+            context = wrapper.context_manager.get_context(context)
+        except ContextNotExistError:
+            return None
+    config = getattr(context, "cache_config", None)
+    if config is None:
+        return None
+    return config.Fn_compute_blocks, config.Bn_compute_blocks
+
+
 class _ReferenceCacheManager:
     """Delegate bookkeeping; veto hits on a reference refresh/layout change."""
 
