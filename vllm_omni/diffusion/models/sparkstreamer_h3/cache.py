@@ -27,7 +27,10 @@ class RawKVWindow:
         self._staged: set[int] = set()
 
     def _check_chunk(self, chunk_index: int) -> None:
-        committed = self.state.adapter(self.branch).completed_chunks
+        adapter = self.state.adapter(self.branch)
+        if self._contexts is not None and self._contexts[0].forward_ctx.adapter is not adapter:
+            raise RuntimeError("Raw KV window has a stale context after reset")
+        committed = adapter.completed_chunks
         if committed != chunk_index * self.frames_per_chunk:
             raise ValueError(f"Raw KV chunk {chunk_index} differs from committed frame count {committed}")
 
