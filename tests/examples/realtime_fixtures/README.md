@@ -34,5 +34,11 @@ because the Web UI's player always renders 128 at a time.
 | --- | --- |
 | `rendered_frames` | Frames of reply audio the player has rendered since the start. |
 | `queued_frames` | Frames that wait in the player and have not been rendered. |
-| `acknowledged` | Every `playback.ack` sent so far, in order. Compare the whole list, but only `response_id` and `played_ms`. Milliseconds round to the nearest one, so 256 frames at 24 kHz (10.67 ms) are 11 ms. A client may also acknowledge at intervals while audio plays, so check this only after a short `render`. |
+| `acknowledged` | Every `playback.ack` sent so far, in order. Compare the whole list, but only `response_id` and `played_ms`. Milliseconds round to the nearest one, so 256 frames at 24 kHz (10.67 ms) are 11 ms. Check it only while `rendered_frames` is at most 256, as explained below. |
 | `microphone_open` | Whether captured audio would be uploaded now. |
+
+A client may acknowledge at intervals while audio plays, but not before more than
+256 frames (10.67 ms) of a reply have been rendered. Up to that point only an
+interruption or the end of playback may send a `playback.ack`, so every client
+has the same list. This is a rule for replaying these files, not a limit in the
+realtime API.
