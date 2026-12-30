@@ -23,9 +23,10 @@ Select **Hardware**, keep the recommended **Variant** and choose **Text**.
 
 ## Prepare the checkpoint
 
-Install the Hugging Face CLI on the host and download all five components.
-Allow about **955 GiB** for the full checkpoint. All expert formats use
-the same BF16 weights.
+Install the Hugging Face CLI on the host. The full checkpoint takes about **955 GiB**.
+If you [reuse a single-GPU NVFP4 cache](MAGI-2-single-GPU.md#pack-once), skip the
+`sand-ai/MAGI-2` download for `base/` and download the other four components.
+Otherwise, download all five.
 
 ```console
 pip install huggingface_hub
@@ -36,9 +37,8 @@ hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir /models/MAGI-2/vae
 hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /models/MAGI-2/ear_vae
 ```
 
-The transformer repository stores all 41 shards at its root, so download
-it into `base/`. Pass the parent directory `/models/MAGI-2` to the server.
-Every worker needs access to all five directories.
+Pass the parent directory `/models/MAGI-2` to the server.
+Make the required directories accessible to every worker.
 
 | Directory | Required files |
 | --- | --- |

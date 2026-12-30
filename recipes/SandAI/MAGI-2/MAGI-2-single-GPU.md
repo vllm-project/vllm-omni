@@ -14,7 +14,7 @@ Both cards use FlashInfer NVFP4 experts packed once from the original BF16 weigh
   [Check FlashInfer](MAGI-2-CUDA.md#start-a-server) before packing. We used PyTorch 2.14.0+cu132, vLLM 0.36.0, FlashInfer 0.7.6.post1 and CuTe DSL 4.8.0.
 - **Disk space.** Allow about 955 GiB for the [original checkpoint](README.md#prepare-the-checkpoint)
   plus 278 GiB for packed weights. On a single drive, budget 1,233 GiB plus filesystem overhead.
-  Only packing needs `base/`. Keep the other four model directories and the packed cache for inference.
+  If you [reuse a packed cache](#pack-once), you can skip the `base/` download.
 - **Host memory.** The totals include the expert cache. With less RAM, lower `magi2_nvfp4_ram_gib`.
   Each uncached pair adds about 864 MiB of reads per step. Keep Qwen on a filesystem that supports memory mapping.
 - **SSD speed.** The 5090 read 188.16 GiB in 78.57 s on step two. The 2.4 GiB/s average includes compute time.
@@ -66,16 +66,30 @@ which preloaded directly from shared storage. Startup depends on storage through
 
 ## Quick start
 
+### Check FlashInfer
+
+Run this check in the packing and serving environments. It verifies the
+FlashInfer streaming API and prints `version@commit`.
+Use the same FlashInfer version and Git commit in both environments.
+
+```console
+python -c "from vllm_omni.diffusion.models.magi2.layers.cuda.nvfp4_stream import expert_metadata; print(expert_metadata()['flashinfer_build'])"
+```
+
 ### Pack once
 
-Skip this step if you already have a compatible cache and the four runtime components.
-Otherwise, [download the components](README.md#prepare-the-checkpoint) and use the same FlashInfer version and Git commit for packing and serving.
-Choose a new or empty output directory. Repack older caches that lack versioned expert headers.
-Run only the server command for your GPU. Leave online quantization disabled.
+If you already have compatible `dense/` and `experts/` directories in `/ssd/magi2-nvfp4`,
+skip the `base/` download and the packing command. Keep `text_encoder/`, `turbo_vae/`,
+`vae/` and `ear_vae/` under `/models/MAGI-2`.
+
+To create a cache, [download all five components](README.md#prepare-the-checkpoint)
+and pack into a new or empty directory. Repack caches that lack versioned expert headers.
 
 ```bash
 python -m vllm_omni.diffusion.models.magi2.pack_nvfp4 /models/MAGI-2 /ssd/magi2-nvfp4
 ```
+
+Run only the server command for your GPU. Leave online quantization disabled.
 
 ### RTX 5090
 
@@ -120,14 +134,13 @@ curl -sS -X POST http://localhost:8000/v1/videos \
   -F 'num_inference_steps=16' -F 'seed=42' -o t2va.job.json
 ```
 
-Use the `id` in `t2va.job.json` to [poll and download the MP4](MAGI-2-requests.md#poll-and-download).
+Use the `id` in `t2va.job.json` to [poll and download the MP4](MAGI-2-requests.md#poll-and-download),
+then [check the output](MAGI-2-requests.md#check-the-output).
 
 <details>
 <summary>Packed weights and memory use</summary>
 
-The packer writes `dense/` and `experts/`. Keep both directories together.
-Serving also needs `text_encoder/`, `ear_vae/`, `turbo_vae/` and `vae/` under the model root.
-The packer stages both directories beside the destination and publishes them in one rename.
+The packer stages `dense/` and `experts/` beside the destination and publishes them in one rename.
 Before staging any experts, the reader checks each shard's format, FlashInfer build, layout and scale metadata.
 
 Cache budgets round down to whole pairs of 864 MiB plus four bytes.

@@ -264,7 +264,7 @@ omni:
       benchmark: *job_status
 
 dependencies:
-  - note: "Download all five components on the host. Allow about 955 GiB of disk space and make /models/MAGI-2 accessible to every worker."
+  - note: "The full checkpoint takes about 955 GiB. Skip the base/ download if you have a compatible single-GPU NVFP4 cache. Make /models/MAGI-2 accessible to every worker."
     command: |
       pip install huggingface_hub
       hf download sand-ai/MAGI-2 --local-dir /models/MAGI-2/base
@@ -512,7 +512,7 @@ variants:
       docker: false
       pip:
         command: "uv pip install -e ."
-        note: "Use a vLLM-Omni checkout with magi2_nvfp4_path support and the matching vLLM and FlashInfer builds. After downloading the weights, run the one-time packing command in the Single GPU guide."
+        note: "Use a vLLM-Omni checkout with magi2_nvfp4_path support and the matching vLLM and FlashInfer builds. Follow the Single GPU guide to pack once or reuse a compatible cache."
     extra_env:
       PYTORCH_ALLOC_CONF: "expandable_segments:True,pinned_use_cuda_host_register:True,pinned_num_register_threads:8,pinned_max_round_threshold_mb:1"
     extra_args:
@@ -716,12 +716,22 @@ guide: |
   is `False`, [install FlashInfer from source](https://docs.flashinfer.ai/installation.html#install-from-source)
   and repeat the check.
 
+  For single-GPU NVFP4, run this additional check in both the packing and
+  serving environments. It verifies the FlashInfer streaming API and prints
+  `version@commit`. Both environments must print the same build.
+
+  ```console
+  python -c "from vllm_omni.diffusion.models.magi2.layers.cuda.nvfp4_stream import expert_metadata; print(expert_metadata()['flashinfer_build'])"
+  ```
+
   On eight GPUs, each FlashInfer worker stages about 108 GiB of BF16
   expert weights in host RAM before packing (864 GiB across eight workers).
   Allow additional memory for buffers and layer offloading.
 
-  Download all five components using the install panel. Check the
-  [checkpoint layout](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/README.md#prepare-the-checkpoint)
+  Use the install panel to download all five components. If you already have a
+  compatible single-GPU cache with `dense/` and `experts/`, skip the `base/` download
+  and packing. You still need `text_encoder/`, `turbo_vae/`, `vae/` and `ear_vae/`.
+  Check the [checkpoint layout](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/README.md#prepare-the-checkpoint)
   and start the server with the parent directory `/models/MAGI-2`.
 
   ## Client usage
@@ -758,12 +768,17 @@ guide: |
 
   ### Check the output
 
-  For a four-second request, expect 102 frames at 25 fps (4.08 seconds).
-  The MP4 should contain 1280×720 video and 44.1 kHz stereo audio.
+  Expect 1280×720 video and 44.1 kHz stereo audio. Check the frame count,
+  frame rate and duration on the video stream.
+
+  | Request | Frames | Frame rate | Video duration |
+  | --- | ---: | ---: | ---: |
+  | Single-GPU text | 65 | 12.5 fps (`25/2`) | 5.20 s |
+  | Four-second request | 102 | 25 fps (`25/1`) | 4.08 s |
 
   ```console
   ffprobe -v error -count_frames \
-    -show_entries stream=codec_name,width,height,r_frame_rate,nb_read_frames,sample_rate,channels \
+    -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,duration,sample_rate,channels \
     -of json output.mp4
   ```
 
