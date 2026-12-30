@@ -2109,7 +2109,13 @@ completed calls participate in Qwen dialogue.
 
 Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel
 event. Its `runtime_config_for_function_output` places the result on a later
-frame of the request that is still open.
+frame of the request that is still open. If two calls were pending at the
+same time, each result includes its original function name and arguments
+alongside the output, for example
+`<TOOL_RESPONSE>[{"name":"temperature","arguments":{"city":"Tokyo"},"output":29}]</TOOL_RESPONSE>`.
+A result can therefore reach the next frame before an earlier call returns.
+The session remembers the overlap until each call settles, including a timeout
+or cancellation. A call that never overlapped keeps the original value-only list.
 
 The application-side `DuplexToolRunner` must consume events before generation
 starts. It delivers tool output independently of generation, but only requests
@@ -3232,7 +3238,10 @@ repeat suppression and interruption policy. MiniCPM-o 4.5 advertises
 `tool_mode: none`.
 
 Accepted Venus results are tokenized as `<backend>result</backend>` into a
-bounded private runtime queue. The delimiters are encoded separately; reserved
+bounded private runtime queue. When delegations overlap across turns, the
+frame carries the original question from the session ledger and the answer,
+for example `<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>`.
+Both fields count toward the existing token budget. The delimiters are encoded separately; reserved
 token spellings inside the result body are encoded as ordinary text, preserving
 their readable content without adding model control tokens.
 Results wait for a projected turn-end or genuine model-listen boundary;

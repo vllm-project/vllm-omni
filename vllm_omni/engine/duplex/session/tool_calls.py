@@ -142,6 +142,7 @@ class ToolCallSettlement:
     settled_epoch: int
     #: ``None`` only for an accepted call.
     reason: ToolCallAbandonReason | None = None
+    overlapped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +151,7 @@ class ToolCallAbandonment:
 
     origin: ToolCallOrigin
     reason: ToolCallAbandonReason
+    overlapped: bool = False
 
 
 @dataclass(slots=True)
@@ -169,6 +171,7 @@ class ToolCall:
     #: Epoch a result may be admitted in. It only differs from ``origin.epoch``
     #: when the owner keeps pending calls across an epoch advance.
     admission_epoch: int = field(init=False)
+    overlapped: bool = False
 
     def __post_init__(self) -> None:
         self.admission_epoch = self.origin.epoch
@@ -324,6 +327,11 @@ class ToolCallLedger:
         call = ToolCall(origin=origin, deadline=None if self._timeout_s is None else now + self._timeout_s)
         self._calls[origin.call_id] = call
         if origin.name is not None:
+            if self._pending:
+                call.overlapped = True
+                if len(self._pending) == 1:
+                    first_id = next(iter(self._pending.values()))
+                    self._calls[first_id].overlapped = True
             self._pending[tool_call_fingerprint(origin.name, origin.arguments)] = origin.call_id
         self._arm(call, now=now)
         return call
@@ -502,7 +510,9 @@ class ToolCallLedger:
         if timer is not None:
             timer.cancel()
         if self._on_settle is not None:
-            self._on_settle(ToolCallSettlement(call.origin, state, call.settled_epoch, reason))
+            self._on_settle(
+                ToolCallSettlement(call.origin, state, call.settled_epoch, reason, overlapped=call.overlapped)
+            )
 
     def close(self) -> None:
         """Drop every record and timer: the session is gone, nothing can settle.

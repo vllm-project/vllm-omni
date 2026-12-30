@@ -34,12 +34,14 @@ async def test_plugin_gets_trusted_context_without_changing_native_candidate_or_
         assert origin.name and isinstance(origin.arguments, str)
         hints = {"name": "forged_name", "arguments": '{"forged":true}'} if forged_hints else {}
         submitted = output_item(call_id, **hints)
+        if forged_hints:
+            submitted["overlapped"] = True
         seen = []
         real_convert = h.runner.plugin.runtime_config_for_function_output
 
         def convert(config, current, prepared, **kwargs):
             seen.append(deepcopy(prepared))
-            expected_native_candidate = real_convert(config, deepcopy(current), submitted, **kwargs)
+            expected_native_candidate = real_convert(config, deepcopy(current), output_item(call_id, **hints), **kwargs)
             candidate = real_convert(config, current, prepared, **kwargs)
             assert candidate == expected_native_candidate
             # A plugin's writes to its preparation copy must not rewrite the
@@ -51,6 +53,7 @@ async def test_plugin_gets_trusted_context_without_changing_native_candidate_or_
         monkeypatch.setattr(h.runner.plugin, "runtime_config_for_function_output", convert)
         events = await h.run(commands.CreateItem(item=submitted))
         assert error_codes(events) == []
+        assert "overlapped" not in seen[0]
         assert seen[0].get("name") == origin.name
         assert seen[0].get("arguments") == origin.arguments
         assert seen[0]["call_id"] == call_id

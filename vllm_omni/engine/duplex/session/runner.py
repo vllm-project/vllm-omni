@@ -1939,7 +1939,7 @@ class DuplexSessionRunner:
             candidate = self.plugin.runtime_config_for_abandoned_tool_call(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
-                ToolCallAbandonment(settlement.origin, reason),
+                ToolCallAbandonment(settlement.origin, reason, overlapped=settlement.overlapped),
                 history_len=len(session.history),
             )
             if candidate is not None:

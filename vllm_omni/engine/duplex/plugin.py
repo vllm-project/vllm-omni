@@ -1385,6 +1385,8 @@ class DuplexModelPlugin(ABC):
             "output": abandoned_tool_call_notice(abandonment.reason),
             "response_id": origin.response_id,
         }
+        if abandonment.overlapped:
+            item["overlapped"] = True
         if origin.name is not None:
             item["name"] = origin.name
         if origin.arguments is not None:

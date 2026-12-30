@@ -160,3 +160,34 @@ async def test_rejected_result_can_be_corrected():
         await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
         await h.run(append_audio())
         assert submitted_results(h).count(list(b"<backend>42</backend>")) == 1
+
+
+@pytest.mark.asyncio
+async def test_overlapping_delegations_keep_their_questions_across_turns():
+    async with venus_session(encode_audio=lambda *args: "AA==") as h:
+        call_ids = []
+        for question in ("Paris temperature?", "Tokyo temperature?"):
+            turn_id = h.session.turn_id
+            call_ids.append(await delegate(h, question))
+            events = await h.deliver_and_settle(
+                tts_output(
+                    h.stage0_request_id(), text="", samples=0, tts_is_last_chunk=True, turn_end=True, turn_id=turn_id
+                )
+            )
+            assert not error_codes(events)
+        paris, tokyo = call_ids
+        assert not error_codes(await answer(h, tokyo, "29"))
+        await h.run(append_audio(is_speech=False))
+        assert (
+            b"".join(map(bytes, submitted_results(h)))
+            == b'<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>'
+        )
+        assert not error_codes(await answer(h, paris, "18"))
+        await h.run(append_audio(is_speech=False))
+        await h.run(append_audio(is_speech=False))
+        frames = [bytes(tokens).decode() for tokens in submitted_results(h) if tokens]
+        assert "".join(frames) == (
+            '<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>'
+            '<backend>{"question":"Paris temperature?","answer":"18"}</backend>'
+        )
+        assert error_codes(await answer(h, tokyo, "again")) == ["invalid_function_call_output"]

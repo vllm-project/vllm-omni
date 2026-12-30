@@ -179,6 +179,9 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         tokenizer = self._tokenizers.get(str(current.get(TOKENIZER_KEY, "")))
         if tokenizer is None:
             raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_function_call_output")
+        if item.get("overlapped"):
+            question = json.loads(str(item["arguments"]))["question"]
+            output = json.dumps({"question": question, "answer": output}, ensure_ascii=False, separators=(",", ":"))
         # Quoted protocol tags in tool data must remain ordinary text. Encode
         # the trusted frame separately so only its delimiters are control IDs.
         token_ids = [
