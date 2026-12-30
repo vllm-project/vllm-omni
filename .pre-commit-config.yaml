@@ -38,6 +38,12 @@ repos:
     - id: ruff-check
       args: [--output-format, github, --fix]
     - id: ruff-check
+      alias: ruff-correctness
+      name: Ruff (new async, exception, ContextVar and logging issues)
+      entry: python tools/pre_commit/check_ruff_baseline.py
+      args: [--select, "ASYNC210,ASYNC251,B012,B014,B025,B030,B039,PLE1205,PLE1206"]
+      types_or: [python, pyi]
+    - id: ruff-check
       alias: ruff-bugbear
       name: Ruff (mutable defaults and loop captures)
       args: [--output-format, github, --select, "B006,B023"]

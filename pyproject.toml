@@ -254,9 +254,6 @@ select = [
     "I",      # isort (handled separately, but included for compatibility)
     "N",      # pep8-naming
     "UP",     # pyupgrade
-    "ASYNC210", "ASYNC251",
-    "B012", "B014", "B025", "B030", "B039",
-    "PLE1205", "PLE1206",
     "TID251", # flake8-tidy-imports.banned-api
     "TC004",  # flake8-type-checking: runtime-used imports
 ]
