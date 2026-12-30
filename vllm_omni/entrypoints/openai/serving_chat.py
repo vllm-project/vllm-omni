@@ -2136,6 +2136,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 delta_message = None
                         # handle streaming deltas for tools with named tool_choice
                         elif tool_choice_function_name:
+                            named_arguments: str | None = None
                             if (
                                 choice_reasoning_parser is not None
                                 and not reasoning_end_arr[i]
@@ -2153,7 +2154,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 # or think end id in prompt_token_ids
                                 # i.e {"enable_thinking": False},
                                 # set reasoning status to end.
-                                # Only keep 'content', remove 'reasoning'.
                                 is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
                                 ended_now = (
                                     choice_reasoning_parser.has_engine_confirmed_reasoning_end()
@@ -2173,21 +2173,22 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                         and hasattr(choice_reasoning_parser, "finish_streaming")
                                         else None
                                     )
-                                    carried = ((delta_message.content if delta_message else None) or "") + (
+                                    current_text = ((delta_message.content if delta_message else None) or "") + (
                                         (flush_delta.content if flush_delta else None) or ""
                                     )
-                                    current_text = carried
                                     if delta_message:
                                         delta_message.content = None
+                                    if output.finish_reason is not None and current_text:
+                                        named_arguments = current_text
                             else:
-                                # Just to add remaining `content`
-                                if choice_reasoning_parser is not None:
-                                    delta_text = previous_text + delta_text
-                                    current_text = ""
+                                delta_message = None
+                                named_arguments = current_text if choice_reasoning_parser is not None else delta_text
 
+                            if named_arguments is not None:
+                                current_text = ""
                                 if function_name_returned[i]:
                                     delta_tool_call = DeltaToolCall(
-                                        function=DeltaFunctionCall(arguments=delta_text),
+                                        function=DeltaFunctionCall(arguments=named_arguments),
                                         index=0,
                                     )
                                 else:
@@ -2196,17 +2197,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                         type="function",
                                         function=DeltaFunctionCall(
                                             name=tool_choice_function_name,
-                                            arguments=delta_text,
+                                            arguments=named_arguments,
                                         ),
                                         index=0,
                                     )
                                     function_name_returned[i] = True
 
-                                delta_message = DeltaMessage(
-                                    tool_calls=[
-                                        delta_tool_call,
-                                    ]
-                                )
+                                delta_message = delta_message or DeltaMessage()
+                                delta_message.tool_calls = [delta_tool_call]
                                 tools_streamed[i] = True
 
                         elif required_tool_call_scanners is not None:

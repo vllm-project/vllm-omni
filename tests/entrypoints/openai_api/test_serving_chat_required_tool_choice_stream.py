@@ -370,11 +370,21 @@ async def test_required_tool_choice_after_reasoning_keeps_text_from_the_closing_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "payload", "finish_reason"),
+    [
+        ("required", '[{"name":"get_weather","parameters":{"city":"Paris"}}]', "tool_calls"),
+        (_NAMED_TOOL_CHOICE, '{"city":"Paris"}', "stop"),
+    ],
+    ids=["required", "named"],
+)
 @pytest.mark.parametrize("include_reasoning", [True, False])
-async def test_required_tool_choice_reasoning_closing_final_chunk_emits_tool_calls(include_reasoning: bool):
+async def test_forced_tool_choice_reasoning_closing_final_chunk_emits_tool_calls(
+    tool_choice, payload: str, finish_reason: str, include_reasoning: bool
+):
     outputs = [
         make_text_omni_output(
-            text='check weather</think>[{"name": "get_weather", "parameters": {"city": "Paris"}}]',
+            text=f"check weather</think>{payload}",
             token_ids=[7, 0, 8],
             finish_reason="stop",
             num_prompt_tokens=0,
@@ -382,19 +392,23 @@ async def test_required_tool_choice_reasoning_closing_final_chunk_emits_tool_cal
     ]
     chunks = await _stream(
         outputs,
+        tool_choice=tool_choice,
+        parser_cls=_JSON_PARSER,
         reasoning_parser=_ThinkReasoningParser(),
         include_reasoning=include_reasoning,
     )
 
     (call,) = _assemble_tool_calls(chunks)
     assert call["names"] == ["get_weather"]
-    assert call["arguments"] == '{"city": "Paris"}'
+    assert len(call["ids"]) == 1
+    assert call["arguments"] == '{"city":"Paris"}'
+    assert not any(choice["delta"].get("content") for choice in _choices(chunks))
     reasoning_parts = [choice["delta"].get("reasoning") for choice in _choices(chunks)]
     if include_reasoning:
         assert "".join(part or "" for part in reasoning_parts) == "check weather"
     else:
         assert all("reasoning" not in choice["delta"] for choice in _choices(chunks))
-    assert _finish_reasons(chunks) == ["tool_calls"]
+    assert _finish_reasons(chunks) == [finish_reason]
 
 
 @pytest.mark.asyncio
