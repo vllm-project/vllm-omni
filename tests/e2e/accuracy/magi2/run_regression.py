@@ -29,7 +29,8 @@ def submit(session: requests.Session, url: str, model: str, case: str) -> str:
     prompt, image = CASES[case]
     extra: dict[str, str | int] = {"resolution": "720p", "aspect_ratio": "16:9"}
     fields: dict[str, tuple[None, str | bytes] | tuple[str, bytes, str]] = {
-        "prompt": (None, (INPUTS / prompt).read_bytes()),
+        # Match Bash command substitution in the original sample recipe.
+        "prompt": (None, (INPUTS / prompt).read_bytes().rstrip(b"\n")),
         "model": (None, model),
         "size": (None, "1280x720"),
         "seconds": (None, "10"),
@@ -70,9 +71,9 @@ def check_video(path: Path) -> None:
             "ffprobe",
             "-v",
             "error",
-            "-count_frames",
+            "-show_frames",
             "-show_entries",
-            "stream=codec_type,width,height,avg_frame_rate,nb_read_frames,sample_rate,channels",
+            "stream=codec_type,width,height,avg_frame_rate,sample_rate,channels:frame=media_type,nb_samples",
             "-of",
             "json",
             str(path),
@@ -84,16 +85,24 @@ def check_video(path: Path) -> None:
     )
     if result.returncode or result.stderr:
         raise ValueError(f"ffprobe could not decode the MP4: {result.stderr.strip()}")
-    streams = json.loads(result.stdout)["streams"]
+    probe = json.loads(result.stdout)
+    streams = probe["streams"]
     video = [stream for stream in streams if stream["codec_type"] == "video"]
     audio = [stream for stream in streams if stream["codec_type"] == "audio"]
     if len(video) != 1 or len(audio) != 1:
         raise ValueError("Expected one video stream and one audio stream")
-    width, height, fps, frames = (video[0].get(key) for key in ("width", "height", "avg_frame_rate", "nb_read_frames"))
-    if (width, height, frames) != (1280, 720, "250") or Fraction(fps or "0") != 25:
-        raise ValueError(f"Expected 250 frames at 1280x720 and 25 fps, got {video[0]}")
-    if audio[0].get("sample_rate") != "44100" or audio[0].get("channels") != 2 or "nb_read_frames" not in audio[0]:
-        raise ValueError(f"Expected decoded 44.1 kHz stereo audio, got {audio[0]}")
+    frames = probe.get("frames", [])
+    video_frames = sum(frame["media_type"] == "video" for frame in frames)
+    width, height, fps = (video[0].get(key) for key in ("width", "height", "avg_frame_rate"))
+    if (width, height, video_frames) != (1280, 720, 250) or Fraction(fps or "0") != 25:
+        raise ValueError(f"Expected 250 frames at 1280x720 and 25 fps, got {video_frames} frames with {video[0]}")
+    if audio[0].get("sample_rate") != "44100" or audio[0].get("channels") != 2:
+        raise ValueError(f"Expected 44.1 kHz stereo audio, got {audio[0]}")
+
+    audio_samples = sum(int(frame["nb_samples"]) for frame in frames if frame["media_type"] == "audio")
+    # Allow 100 ms for encoder padding and muxer trimming.
+    if abs(audio_samples - 441_000) > 4_410:
+        raise ValueError(f"Expected about 10 seconds of decoded audio, got {audio_samples / 44_100:.3f} seconds")
 
 
 def run_case(session: requests.Session, args: argparse.Namespace, case: str) -> None:

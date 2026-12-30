@@ -40,7 +40,8 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --revision 5950873f
 
 With Python, `requests` and `ffprobe` installed, run from the repository root.
 The runner checks that each MP4 decodes to 250 frames at 1280x720 and 25 fps
-and contains 44.1 kHz stereo audio. The output directory must be new.
+and contains 10 seconds of decoded 44.1 kHz stereo audio within 100 ms.
+The output directory must be new.
 
 ```bash
 python tests/e2e/accuracy/magi2/run_regression.py /tmp/magi2-baseline
