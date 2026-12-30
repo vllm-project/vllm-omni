@@ -16,7 +16,6 @@ from tests.helpers.mark import hardware_test
 from tests.helpers.minicpmo_4_5 import TEXT_PROMPT, mix_to_audio_request
 from tests.helpers.stage_config import get_deploy_config_path
 
-# CUDA Ready runs the same requests in tests/model_tests/omni.
 test_params = [
     pytest.param(
         ("openbmb/MiniCPM-o-4_5", get_deploy_config_path("minicpmo_4_5.yaml"), {"trust_remote_code": True}),

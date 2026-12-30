@@ -211,8 +211,6 @@ class OmniServerParams(NamedTuple):
     init_timeout: int | None = None
     stage_init_timeout: int | None = None  # None: fixture supplies default (600 s)
     startup_timeout: int = SERVER_STARTUP_TIMEOUT_S
-    # Explicit Ready profile, including its weight format. Client assertions
-    # still follow --run-level, independently of how the server loads weights.
     core_model_deploy_config: str | None = None
 
 

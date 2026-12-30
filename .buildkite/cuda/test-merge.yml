@@ -149,7 +149,6 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_minicpmo_4_5_duplex.py tests/e2e/online_serving/test_minicpmo_4_5_window.py -m 'advanced_model and cuda' --run-level 'advanced_model'
         mirror_hardwares: h100_1
 
-      # Speech decisions, interrupted recall and image answers require trained weights.
       - label: "Omni · MiniCPM-o 4.5 Duplex Concurrency & Recognition Test"
         source_file_dependencies:
           - omni_minicpmo_4_5_duplex_function

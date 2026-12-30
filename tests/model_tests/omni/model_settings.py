@@ -32,8 +32,6 @@ def build_tiny_minicpmo() -> str:
         )
 
     config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    # Keep both sides of the Thinker -> Talker projection in sync. The encoder
-    # widths, special token ids and codec vocabulary still match the processor.
     config.update(
         hidden_size=512,
         intermediate_size=1536,
@@ -46,8 +44,6 @@ def build_tiny_minicpmo() -> str:
     config["vision_config"]["num_hidden_layers"] = 2
     config["audio_config"].update(encoder_layers=2, num_hidden_layers=2)
 
-    # The fixture owns only this directory. Never rewrite or clean up the mirror.
-    # OmniRunner selects the multimodal prompt placeholders by model name.
     target = Path(tempfile.mkdtemp(prefix="tiny-MiniCPM-o-4_5-"))
     for path in source.iterdir():
         if path.name == "config.json" or path.name.endswith(".index.json"):

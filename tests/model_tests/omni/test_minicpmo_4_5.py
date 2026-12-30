@@ -23,8 +23,6 @@ _CHAT_TEMPLATE = (
 
 
 def _deploy(session_mode: str, run_level: str) -> str:
-    # The production profile reserves 12 GiB of KV cache and two vocoders.
-    # Keep the same pipeline and async handoff on a single L4.
     updates = {
         "session_mode": session_mode,
         "duplex_session.max_sessions": 4,
@@ -66,8 +64,6 @@ def test_offline(model_name, tiny_model_paths, run_level, subtests):
 
 
 async def _overlap(server, sessions):
-    # Force LISTEN to exercise both turns on random weights without requiring
-    # the model to decide to speak or generate a particular transcript.
     async with AsyncExitStack() as stack:
         clients = [
             await stack.enter_async_context(

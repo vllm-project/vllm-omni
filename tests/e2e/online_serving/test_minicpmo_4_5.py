@@ -73,8 +73,6 @@ test_params = [
         OmniServerParams(
             model=_MODEL,
             stage_config_path=_CI_DEPLOY,
-            # Only the mixed-input smoke uses this profile on CUDA Ready.
-            # Skip graph capture and keep the real checkpoint without running ASR.
             core_model_deploy_config=modify_stage_config(
                 _CI_DEPLOY,
                 updates={"stages": {0: {"enforce_eager": True}, 1: {"enforce_eager": True}}},
@@ -470,8 +468,6 @@ def test_text_to_audio_long_form_001(omni_server, openai_client) -> None:
     openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
-# CUDA Ready exercises both modes with the tiny model. Merge keeps the
-# real-weight Duplex keyword check, and other platforms keep both modes.
 text_to_text_params = (
     test_params
     if current_platform.is_cuda()
