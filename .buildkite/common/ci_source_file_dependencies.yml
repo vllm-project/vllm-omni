@@ -1024,7 +1024,6 @@ source_file_dependencies:
     - vllm_omni/platforms/cuda/platform.py
     - docker/Dockerfile.ci
     - docker/Dockerfile.ci.dockerignore
-    - docker/backport_minicpmo_5_5.py
     - requirements/cuda.txt
     - requirements/cuda-runtime.txt
     - requirements/cuda-telemetry-overrides.txt
@@ -1040,7 +1039,6 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/attention/
     - vllm_omni/platforms/npu/native_rejection_sampler.py
     - docker/Dockerfile.npu.ci
-    - docker/backport_minicpmo_5_5.py
     - docker/check_npu_vllm.py
     - requirements/npu.txt
     - requirements/npu-test.txt

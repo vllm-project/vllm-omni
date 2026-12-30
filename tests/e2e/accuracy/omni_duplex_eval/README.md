@@ -62,9 +62,9 @@ pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
   --run-level full_model
 ```
 
-The CUDA and NPU CI images backport the four MiniCPM-o 5.5 model files from
-[vLLM #76852](https://github.com/vllm-project/vllm/pull/76852) directly into
-vLLM 0.36.0. The CUDA CI image additionally installs `minicpmo-utils==2.0.2`
+CUDA and NPU CI use the [runtime compatibility patch](../../../../vllm_omni/model_executor/models/minicpmo_5_5/vllm_compat.py)
+that `vllm_omni` registers on import with vLLM 0.36.0. Both images leave the
+installed vLLM files unchanged. The CUDA CI image installs `minicpmo-utils==2.0.2`
 under `/opt/minicpmo-5-5` (removing its bundled `s3tokenizer` so Omni's
 `s3tokenizer==0.3.0` stays unshadowed), and only CUDA 5.5 duplex jobs put that
 directory on `PYTHONPATH`, so 4.5 keeps its own Step-Audio2 implementation.

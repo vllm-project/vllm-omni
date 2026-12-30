@@ -797,10 +797,11 @@ def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
     pipeline = Path(f".buildkite/cuda/test-{lane}.yml")
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/model_executor/models/minicpmo_5_5/vllm_compat.py",
+        "vllm_omni/patch.py",
         "vllm_omni/deploy/minicpmo_5_5.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.ci",
-        "docker/backport_minicpmo_5_5.py",
     ):
         assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == (
@@ -825,12 +826,13 @@ def test_minicpmo_5_5_npu_job_selection():
     duplex_job = "Duplex Test"
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/model_executor/models/minicpmo_5_5/vllm_compat.py",
+        "vllm_omni/patch.py",
         "vllm_omni/platforms/npu/models/minicpmo_5_5_model_state.py",
         "vllm_omni/platforms/npu/models/minicpmo_worker.py",
         "vllm_omni/deploy/minicpmo_5_5.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.npu.ci",
-        "docker/backport_minicpmo_5_5.py",
     ):
         assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == {

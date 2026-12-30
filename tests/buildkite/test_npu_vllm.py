@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import hashlib
 import runpy
 from pathlib import Path
 
@@ -42,53 +41,3 @@ def test_npu_base_matches_expected_vllm_version(dockerfile: str):
     lines = (ROOT / "docker" / dockerfile).read_text().splitlines()
     assert "ARG VLLM_ASCEND_VERSION=v0.36.0" in lines
     assert "ARG NPU_EXPECTED_VLLM_VERSION=0.36.0" in lines
-
-
-def test_minicpmo_5_5_backport_script_verifies_checksums_and_noop(tmp_path: Path, monkeypatch):
-    backport = runpy.run_path(str(ROOT / "docker/backport_minicpmo_5_5.py"))["backport_minicpmo_5_5"]
-    vllm_root = tmp_path / "vllm"
-    models = vllm_root / "model_executor" / "models"
-    models.mkdir(parents=True)
-    norm_dir = vllm_root / "model_executor" / "layers" / "fusion"
-    norm_dir.mkdir(parents=True)
-    (norm_dir / "mm_input_norm.py").write_text("def build_mm_input_norm(cfg, layout='pcl'):\n    return None\n")
-    mm_dir = vllm_root / "multimodal"
-    mm_dir.mkdir(parents=True)
-    (mm_dir / "inputs.py").write_text(
-        "class MultiModalFieldConfig:\n    @staticmethod\n    def batched(modality, *, keep_on_cpu=False):\n        pass\n"
-    )
-
-    payloads = {
-        "minicpmo.py": b"class MiniCPMO:\n    pass\n",
-        "minicpmo5_5.py": (
-            b"class MiniCPMO5_5:\n    pass\n"
-            b"class MiniCPMO5_5ProcessingInfo:\n    pass\n"
-            b"class MiniCPMO5_5MultiModalProcessor:\n    pass\n"
-        ),
-        "minicpmv4_6.py": b"class MiniCPMV4_6:\n    pass\n",
-        "minicpmv4_7.py": b"class MiniCPMV4_7:\n    pass\n",
-    }
-    monkeypatch.setitem(
-        backport.__globals__,
-        "PINNED_FILES",
-        {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()},
-    )
-    with pytest.raises(SystemExit, match="SHA-256 mismatch"):
-        backport(vllm_root, fetch=lambda _url: b"corrupted")
-    assert not (models / "minicpmo5_5.py").exists()
-
-    fetched: list[str] = []
-
-    def fake_fetch(url: str) -> bytes:
-        fetched.append(url)
-        return payloads[url.rsplit("/", 1)[-1]]
-
-    assert backport(vllm_root, fetch=fake_fetch) is True
-    assert len(fetched) == len(payloads)
-    assert (models / "minicpmo5_5.py").read_bytes() == payloads["minicpmo5_5.py"]
-
-    assert backport(vllm_root, fetch=lambda _url: (_ for _ in ()).throw(AssertionError("should not fetch"))) is False
-
-    (norm_dir / "mm_input_norm.py").write_text("def other():\n    pass\n")
-    with pytest.raises(SystemExit, match="build_mm_input_norm"):
-        backport(vllm_root, fetch=fake_fetch)

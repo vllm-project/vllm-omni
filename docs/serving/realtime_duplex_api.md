@@ -545,7 +545,8 @@ confirmed fix for recognition errors or post-commit drain timeouts.
 
 ### MiniCPM-o 5.5
 
-Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
+On vLLM 0.36.0, vLLM-Omni registers MiniCPM-o 5.5 support at import time.
+If vLLM already provides `MiniCPMO5_5`, vLLM-Omni uses that implementation.
 Set `MODEL_PATH` to a checkpoint with
 `text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
 starts three-stage realtime speech with CUDA graphs and pipelined

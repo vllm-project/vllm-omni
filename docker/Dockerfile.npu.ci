@@ -67,9 +67,6 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 ENV VLLM_TARGET_DEVICE=npu
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 
-RUN --mount=type=bind,source=docker/backport_minicpmo_5_5.py,target=/tmp/backport_minicpmo_5_5.py \
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /tmp/backport_minicpmo_5_5.py
-
 FROM deps
 ARG APP_DIR=/vllm-workspace/vllm-omni
 WORKDIR ${APP_DIR}
