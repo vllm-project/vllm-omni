@@ -2958,6 +2958,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         # of appending duplicate-index choices (#7376).
         pending_audio_choices: list[OmniChatCompletionResponseChoice] = []
         skipped_audio_indexes: set[int] = set()
+        missing_audio_indexes: set[int] = set()
 
         # Build requested modalities set for filtering
         requested_modalities = (
@@ -3039,6 +3040,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 audio_data, _ = self._create_audio_choice(omni_outputs, role, request, stream=False)
                 if isinstance(audio_data, ErrorResponse):
                     return audio_data
+                if len(audio_data) != len(active_audio):
+                    encoded = {choice.index for choice in audio_data}
+                    missing_audio_indexes.update(output.index for output in active_audio if output.index not in encoded)
+                    active_audio = [output for output in active_audio if output.index in encoded]
                 if audio_only:
                     for audio_choice, output in zip(audio_data, active_audio, strict=True):
                         audio_choice.finish_reason = _audio_only_finish_reason(
@@ -3064,6 +3069,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     response_metrics.update(extra)
             choices.extend(choices_data)
 
+        if missing_audio_indexes and missing_audio_indexes.difference(
+            choice.index for choice in choices if choice.message.tool_calls
+        ):
+            return self._create_error_response("Audio generation completed but no audio was produced.")
         if skipped_audio_indexes and skipped_audio_indexes.difference(
             choice.index
             for choice in choices
@@ -3459,7 +3468,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         list[ChatCompletionResponseChoice] | list[ChatCompletionResponseStreamChoice] | ErrorResponse,
         set[int],
     ]:
-        """Encode each audio choice and report the indices whose WAV header was emitted."""
+        """Encode audio and report WAV headers. Full responses validate empty choices after tool parsing."""
         choices: list[ChatCompletionResponseChoice] = []
         stream_choices: list[ChatCompletionResponseStreamChoice] = []
         header_emitted_indices: set[int] = set()
@@ -3467,9 +3476,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             wav_header_sent = set()
         # OMNI: Access multimodal_output from each CompletionOutput, not from RequestOutput
         # Reference: examples/offline_inference/qwen3_omni/end2end.py line 421
-        # The attribute is attached dynamically when stage audio arrives; fall
-        # back to the no-audio error response instead of an AttributeError 500
-        # when the pipeline produced no audio for this request.
         for output in omni_outputs.outputs:
             mm_output = getattr(output, "multimodal_output", None) or {}
             # Waveform producers use (..., channels, samples). A producer using
@@ -3491,7 +3497,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 audio_tensor = audio_data
             if audio_tensor is None or audio_tensor.numel() == 0:
                 if not stream:
-                    return self._create_error_response("Audio generation completed but no audio was produced."), set()
+                    if output.finish_reason == "abort":
+                        return self._create_error_response(
+                            "Audio generation completed but no audio was produced."
+                        ), set()
+                    continue
                 # Metadata-only and zero-size waveforms must not consume this
                 # choice's WAV header, but still participate in finish handling.
                 stream_choices.append(
