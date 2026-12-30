@@ -18,6 +18,7 @@ import torch
 from pytest_mock import MockerFixture
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
+from tests.helpers.distributed import collective_context
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import get_open_port
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -819,8 +820,12 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
 def test_grouped_chunk_failure_and_recovery_with_gloo(tmp_path: Path):
     if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
         pytest.skip("Test requires Gloo")
-    workers = torch.multiprocessing.spawn(
-        _grouped_chunk_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=False
+    workers = torch.multiprocessing.start_processes(
+        _grouped_chunk_worker,
+        args=(f"file://{tmp_path / 'rendezvous'}",),
+        nprocs=2,
+        join=False,
+        start_method=collective_context("cpu").get_start_method(),
     )
     deadline = monotonic() + 30
     try:
