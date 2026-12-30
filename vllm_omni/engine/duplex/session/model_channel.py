@@ -1815,7 +1815,11 @@ class ModelChannel:
             updated_runtime = self._ctx.plugin.runtime_config_for_abandoned_tool_call(
                 session.config,
                 copy.deepcopy(dict(session.runtime_config)),
-                ToolCallAbandonment(origin, ToolCallAbandonReason.SUPPRESSED),
+                ToolCallAbandonment(
+                    origin,
+                    ToolCallAbandonReason.SUPPRESSED,
+                    overlapped=blocker is not None and blocker.overlapped,
+                ),
                 history_len=len(session.history),
             )
         except Exception:

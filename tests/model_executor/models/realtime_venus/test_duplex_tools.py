@@ -286,3 +286,23 @@ def test_voice_audit_digits(text, expected):
     from tests.e2e.online_serving.test_realtime_venus_tool_recall import _matches_audit
 
     assert _matches_audit(text, 461234, 46) is expected
+
+
+def test_overlap_does_not_truncate_the_answer_or_evict_existing_results(plugin):
+    config = DuplexSessionConfig(model="venus")
+    item = {
+        "name": "delegate",
+        "call_id": "call_long",
+        "arguments": json.dumps({"question": "What is the temperature in Paris?"}),
+        "overlapped": True,
+    }
+    current = result(plugin, {}, "x" * 4000)
+    with pytest.raises(DuplexRuntimeConfigError, match="pending token budget"):
+        plugin.runtime_config_for_function_output(config, current, {**item, "output": "y" * 4000})
+    assert len(current["venus_function_results"]) == 1
+    with pytest.raises(DuplexRuntimeConfigError, match="pending token budget"):
+        plugin.runtime_config_for_function_output(config, {}, {**item, "output": "界" * 4000})
+    retried = plugin.runtime_config_for_function_output(config, {}, {**item, "output": "y" * 4000})
+    (result_frame,) = retried["venus_function_results"]
+    frame = bytes(result_frame["token_ids"]).decode()
+    assert json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))["answer"] == "y" * 4000

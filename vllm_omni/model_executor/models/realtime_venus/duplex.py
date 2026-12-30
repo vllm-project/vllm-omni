@@ -19,6 +19,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TE
 from vllm_omni.model_executor.models.realtime_venus.delegation import DelegateParser
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
 
 _RESULTS = "venus_function_results"
@@ -36,6 +37,30 @@ class _FunctionResult(TypedDict):
 def _records(runtime: Mapping[str, object]) -> list[_FunctionResult]:
     # This private runtime key is written only by this plugin.
     return cast(list[_FunctionResult], runtime.get(_RESULTS, []))
+
+
+def _encode_result(tokenizer: PreTrainedTokenizerBase, item: Mapping[str, object], output: str) -> list[int]:
+    """Preserve the answer and shorten only a label that would overflow an empty queue."""
+    start = tokenizer.encode("<backend>", add_special_tokens=False)
+    end = tokenizer.encode("</backend>", add_special_tokens=False)
+
+    def frame(body: str) -> list[int]:
+        # Quoted protocol tags in tool data must remain ordinary text.
+        return [*start, *tokenizer.encode(body, add_special_tokens=False, split_special_tokens=True), *end]
+
+    if not item.get("overlapped"):
+        return frame(output)
+
+    question = json.loads(str(item["arguments"]))["question"]
+    payload = {"question": question, "answer": output}
+    edge = len(question) // 2
+    while True:
+        ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        if len(ids) <= _MAX_QUEUED_TOKENS or edge <= 1:
+            return ids
+        edge //= 2
+        payload["question"] = question[:edge] + "…" + question[-edge:]
+        payload["call_id"] = item["call_id"]
 
 
 class VenusDataPlane(MiniCPMO45DataPlaneSession):
@@ -179,16 +204,7 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         tokenizer = self._tokenizers.get(str(current.get(TOKENIZER_KEY, "")))
         if tokenizer is None:
             raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_function_call_output")
-        if item.get("overlapped"):
-            question = json.loads(str(item["arguments"]))["question"]
-            output = json.dumps({"question": question, "answer": output}, ensure_ascii=False, separators=(",", ":"))
-        # Quoted protocol tags in tool data must remain ordinary text. Encode
-        # the trusted frame separately so only its delimiters are control IDs.
-        token_ids = [
-            *tokenizer.encode("<backend>", add_special_tokens=False),
-            *tokenizer.encode(output, add_special_tokens=False, split_special_tokens=True),
-            *tokenizer.encode("</backend>", add_special_tokens=False),
-        ]
+        token_ids = _encode_result(tokenizer, item, output)
         records = _records(current)
         if (
             len(records) >= 8

@@ -1353,16 +1353,21 @@ async def test_delayed_fast_audio_preserves_response_completion_and_prior_speech
         assert state.pending_speech_end_frames == []
 
 
+async def expose_temperature_calls(h):
+    await h.run(append_audio(samples=1280))
+    calls = [{"name": "temperature", "arguments": {"city": city}} for city in ("Paris", "Tokyo")]
+    h.tokenizer.decode = lambda *_args, **_kwargs: json.dumps(calls)
+    h.tokenizer.encode = lambda text, **_kwargs: list(text.encode())
+    _, events = await expose_function_call(h)
+    paris, tokyo = [e.call_id for e in events if e.type == "response.function_call_arguments.done"]
+    return calls, paris, tokyo
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("paris_result", ["answer", "cancel", "timeout"])
 async def test_overlapping_function_results_identify_the_call_on_each_append(monkeypatch, paris_result):
     async with open_timed_harness(monkeypatch) as h:
-        await h.run(append_audio(samples=1280))
-        calls = [{"name": "temperature", "arguments": {"city": city}} for city in ("Paris", "Tokyo")]
-        h.tokenizer.decode = lambda *_args, **_kwargs: json.dumps(calls)
-        h.tokenizer.encode = lambda text, **_kwargs: list(text.encode())
-        _, events = await expose_function_call(h)
-        paris, tokyo = [e.call_id for e in events if e.type == "response.function_call_arguments.done"]
+        calls, paris, tokyo = await expose_temperature_calls(h)
 
         async def take_result():
             await h.run(append_audio(samples=1280))
@@ -1392,3 +1397,29 @@ async def test_overlapping_function_results_identify_the_call_on_each_append(mon
             assert result["output"]["status"] == "abandoned"
         assert error_codes(await answer(h, tokyo, "again")) == ["invalid_function_call_output"]
         assert not batches(h)
+
+
+@pytest.mark.asyncio
+async def test_suppressed_retry_keeps_the_overlapping_call_context(monkeypatch):
+    async with open_timed_harness(monkeypatch) as h:
+        calls, paris, tokyo = await expose_temperature_calls(h)
+        await h.run(commands.CancelFunctionCall(call_id=paris, reason="cancelled"))
+
+        h.tokenizer.decode = lambda *_args, **_kwargs: json.dumps(calls[:1])
+        events = []
+        for token in (20, 7, 21):
+            events.extend(await deliver(h, nvc_function_token=[token]))
+        assert "duplex.function_call.suppressed" in types(events)
+        assert not error_codes(await answer(h, tokyo, "29"))
+        await h.run(append_audio(samples=1280))
+        config = h.port.submissions[-1].context.runtime_config
+        results = []
+        for batch in config["nvc_function_response_batches"]:
+            frame = bytes(batch["token_ids"]).decode()
+            results.extend(json.loads(frame.removeprefix("<TOOL_RESPONSE>").removesuffix("</TOOL_RESPONSE>")))
+        cancelled, suppressed, accepted = results
+        assert cancelled["output"]["reason"] == "client_cancelled"
+        assert suppressed["output"]["reason"] == "suppressed"
+        assert suppressed["name"] == cancelled["name"] == "temperature"
+        assert suppressed["arguments"] == cancelled["arguments"] == {"city": "Paris"}
+        assert accepted == {**calls[1], "output": 29}

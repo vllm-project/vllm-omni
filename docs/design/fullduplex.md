@@ -2109,8 +2109,8 @@ completed calls participate in Qwen dialogue.
 
 Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel
 event. Its `runtime_config_for_function_output` places the result on a later
-frame of the request that is still open. If two calls were pending at the
-same time, each result includes its original function name and arguments
+frame of the request that is still open. If two or more calls were pending
+at the same time, each result includes its original function name and arguments
 alongside the output, for example
 `<TOOL_RESPONSE>[{"name":"temperature","arguments":{"city":"Tokyo"},"output":29}]</TOOL_RESPONSE>`.
 A result can therefore reach the next frame before an earlier call returns.
@@ -3241,9 +3241,11 @@ Accepted Venus results are tokenized as `<backend>result</backend>` into a
 bounded private runtime queue. When delegations overlap across turns, the
 frame carries the original question from the session ledger and the answer,
 for example `<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>`.
-Both fields count toward the existing token budget. The delimiters are encoded separately; reserved
-token spellings inside the result body are encoded as ordinary text, preserving
-their readable content without adding model control tokens.
+Both fields count toward the existing token budget. If the frame would exceed
+the entire queue budget, Venus shortens the middle of the question and adds
+the call ID to distinguish similar questions. It never truncates the answer.
+A full queue still applies backpressure. The delimiters are encoded separately.
+Reserved token spellings in the body remain ordinary text.
 Results wait for a projected turn-end or genuine model-listen boundary;
 synthetic segment-complete listen events only schedule another unit and leave
 the result queued. Closing a delegate span alone does not end the foreground turn.

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Venus delegation through the real mailbox, ledger, and recording stage port."""
 
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -20,7 +21,7 @@ from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import TEXT_WITHOUT_AUDIO_KEY
-from vllm_omni.model_executor.models.realtime_venus.duplex import RealtimeVenusDuplexPlugin
+from vllm_omni.model_executor.models.realtime_venus.duplex import _MAX_QUEUED_TOKENS, RealtimeVenusDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -162,20 +163,21 @@ async def test_rejected_result_can_be_corrected():
         assert submitted_results(h).count(list(b"<backend>42</backend>")) == 1
 
 
+async def delegate_turn(h, question):
+    turn_id = h.session.turn_id
+    call_id = await delegate(h, question)
+    events = await h.deliver_and_settle(
+        tts_output(h.stage0_request_id(), text="", samples=0, tts_is_last_chunk=True, turn_end=True, turn_id=turn_id)
+    )
+    assert not error_codes(events)
+    return call_id
+
+
 @pytest.mark.asyncio
 async def test_overlapping_delegations_keep_their_questions_across_turns():
     async with venus_session(encode_audio=lambda *args: "AA==") as h:
-        call_ids = []
-        for question in ("Paris temperature?", "Tokyo temperature?"):
-            turn_id = h.session.turn_id
-            call_ids.append(await delegate(h, question))
-            events = await h.deliver_and_settle(
-                tts_output(
-                    h.stage0_request_id(), text="", samples=0, tts_is_last_chunk=True, turn_end=True, turn_id=turn_id
-                )
-            )
-            assert not error_codes(events)
-        paris, tokyo = call_ids
+        paris = await delegate_turn(h, "Paris temperature?")
+        tokyo = await delegate_turn(h, "Tokyo temperature?")
         assert not error_codes(await answer(h, tokyo, "29"))
         await h.run(append_audio(is_speech=False))
         assert (
@@ -191,3 +193,31 @@ async def test_overlapping_delegations_keep_their_questions_across_turns():
             '<backend>{"question":"Paris temperature?","answer":"18"}</backend>'
         )
         assert error_codes(await answer(h, tokyo, "again")) == ["invalid_function_call_output"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_oversized_overlapping_question_can_still_settle(cancel):
+    async with venus_session(encode_audio=lambda *args: "AA==") as h:
+        question = "explain " + '"' * (_MAX_QUEUED_TOKENS // 2) + " in Paris"
+        first = await delegate_turn(h, question)
+        second = await delegate_turn(h, "Tokyo temperature?")
+        if cancel:
+            events = await h.run(commands.CancelFunctionCall(call_id=first, reason="cancelled"))
+        else:
+            events = await answer(h, first, "0")
+        assert not error_codes(events)
+        assert not h.runner.tool_calls.record(first).is_pending
+        assert h.runner.tool_calls.record(second).is_pending
+        await h.run(append_audio(is_speech=False))
+        (ids,) = [ids for ids in submitted_results(h) if ids]
+        assert len(ids) <= _MAX_QUEUED_TOKENS
+        frame = bytes(ids).decode()
+        body = json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))
+        assert body["question"].startswith("explain ")
+        assert body["question"].endswith(" in Paris")
+        assert body["call_id"] == first
+        if cancel:
+            assert json.loads(body["answer"])["reason"] == "client_cancelled"
+        else:
+            assert body["answer"] == "0"
