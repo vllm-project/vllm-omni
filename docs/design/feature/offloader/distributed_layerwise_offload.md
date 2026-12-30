@@ -213,21 +213,25 @@ This mode means:
 
 ### Denoise-scoped block cache
 
-Rank-local DLO can keep streamed BF16 DiT blocks in RAM and GPU memory
-during full-request denoising. Native MiniMax-H3 and MiniMax-H3-Image
+With a single global rank, rank-local DLO can keep streamed BF16 DiT blocks
+in RAM and GPU memory during full-request denoising. Multi-rank runs keep
+streaming without this dynamic cache. Native MiniMax-H3 and MiniMax-H3-Image
 advance the cache on each sampling step when the loader supplies a direct
-`checkpoint_mmap` plan. The configured leading resident blocks stay outside
-the dynamic budget. Pipelines without step callbacks, AllGather, Host
-Weight Runtime and ordinary-loader weights keep their existing placement.
+`checkpoint_mmap` plan. In combined H3, only the selected DiT uses its
+cache. A fully resident DiT needs no step callback. The configured leading
+resident blocks stay outside the dynamic budget. Pipelines without step
+callbacks, AllGather, Host Weight Runtime and ordinary-loader weights keep
+their existing placement.
 
 To stream Qwen on a single GPU, explicitly select both `dit` and
 `text_encoder` with rank-local transfers. The video pipeline uses the
 existing one-shot encoder plan. The encoder reuses the mapped CPU weights
 for embeddings and other non-block modules across device transfers.
 Selecting only `dit` leaves text encoder and VAE loading unchanged.
-If only the text encoder fails mmap preflight,
-the loader rebuilds that encoder on CPU and keeps the DiT mapped. The
-explicit H3 file-backed switch still requires valid bindings.
+If only the text encoder fails mmap preflight, the loader rebuilds that
+encoder on CPU and keeps the DiT mapped. The replacement encoder reuses
+the pipeline's bounded allocator cache. The explicit H3 file-backed switch
+still requires valid bindings.
 
 DLO infers the block layout on meta. On a miss it packs the runtime layout
 from checkpoint views. A RAM hit skips packing. A device hit also skips

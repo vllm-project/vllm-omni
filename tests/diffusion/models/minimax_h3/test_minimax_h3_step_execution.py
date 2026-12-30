@@ -320,7 +320,7 @@ def test_file_backed_dlo_dispatch_uses_the_controller_step_cache(mocker, cached)
 
     _run_file_backed_pass(pipeline, request_context=context)
 
-    controller.load_resident_layers.assert_called_once()
+    controller.load_resident_layers.assert_called_once_with("transformer")
     controller.offload_resident_layers.assert_called_once()
     if cached:
         assert cache.begin_step.call_args_list == [mocker.call(i, 3 - i, workspace=None) for i in range(3)]

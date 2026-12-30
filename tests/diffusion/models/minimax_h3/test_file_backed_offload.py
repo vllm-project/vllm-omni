@@ -688,7 +688,11 @@ def test_rank_local_dlo_partial_plan_keeps_mapped_dit(
     )
     pipeline = MiniMaxH3Pipeline(od_config=config)
     dit = pipeline.transformer
-    assert all(p.is_meta for p in pipeline.text_encoder.parameters())
+    encoder = pipeline.text_encoder
+    cache = pipeline._dlo_component_cache
+    assert cache is not None
+    encoder.set_omni_component_cache.assert_called_once_with(cache)
+    assert all(p.is_meta for p in encoder.parameters())
     loader = diffusers_loader.DiffusersPipelineLoader(LoadConfig(), config)
     plan = HostWeightPlan(
         backing_kind="checkpoint_mmap", bindings={}, planned_source_prefixes=frozenset({"transformer."})
@@ -715,6 +719,8 @@ def test_rank_local_dlo_partial_plan_keeps_mapped_dit(
     model = loader.load_model(load_device="cpu")
     assert loader.take_host_weight_plan() is plan
     assert model.transformer is dit and all(p.is_meta for p in dit.parameters())
+    assert model.text_encoder is not encoder
+    model.text_encoder.set_omni_component_cache.assert_called_once_with(cache)
     for param in model.text_encoder.parameters():
         torch.testing.assert_close(param, torch.full(param.shape, 7.0, dtype=torch.bfloat16))
 

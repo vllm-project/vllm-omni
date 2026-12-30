@@ -2140,6 +2140,16 @@ class MiniMaxH3Pipeline(
             self.tokenizer = None
             self.processor = None
 
+        legacy_manual_components = (
+            not stage_components and od_config.diffusion_offload_config is None and offload_streams_blocks(od_config)
+        )
+        component_cache = None
+        if resolved_offload.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE) and (
+            legacy_manual_components or resolved_offload.offloads(TEXT_ENCODER_COMPONENT)
+        ):
+            component_cache = BoundedAllocatorCache(self.device)
+        self._dlo_component_cache = component_cache
+
         _, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
         if self.load_text_encoder:
@@ -2159,7 +2169,7 @@ class MiniMaxH3Pipeline(
                 )
             self.text_encoder_tp_size = text_encoder_tp_size
             self.text_encoder_group = self._build_text_encoder_group(text_encoder_tp_size)
-            encoder_factory = partial(
+            build_encoder = partial(
                 MiniMaxH3Qwen3VLEncoder,
                 os.path.join(encoder_model_path, "text_encoder"),
                 device=self.device,
@@ -2169,6 +2179,13 @@ class MiniMaxH3Pipeline(
                     "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                 ),
             )
+
+            def encoder_factory() -> MiniMaxH3Qwen3VLEncoder:
+                encoder = build_encoder()
+                if component_cache is not None:
+                    encoder.set_omni_component_cache(component_cache)
+                return encoder
+
             with torch.device("meta") if stage_components else nullcontext():
                 self.text_encoder = encoder_factory()
             if rank < text_encoder_tp_size:
@@ -2187,12 +2204,7 @@ class MiniMaxH3Pipeline(
             self.text_encoder_group = None
             self.text_encoder = None
             self._encoder_modules = []
-        legacy_manual_components = (
-            not stage_components and od_config.diffusion_offload_config is None and offload_streams_blocks(od_config)
-        )
-        # Preserve the legacy MiniMax-H3 low-residency path. The compact API
-        # deliberately limits explicit component selection to dit/text_encoder,
-        # so VAEs stay resident for new configurations.
+
         component_load_device = torch.device("cpu") if stage_components or legacy_manual_components else self.device
         self.video_vae = None
         self.audio_vae = None
@@ -2247,6 +2259,8 @@ class MiniMaxH3Pipeline(
             else:
                 self.video_vae = video_vae_factory()
                 self.audio_vae = audio_vae_factory()
+        if legacy_manual_components and component_cache is not None:
+            _register_dlo_component_cache(component_cache, self.video_vae, self.audio_vae)
         # Registry-side VAE patch-parallel discovery uses ``pipeline.vae``.
         self.vae = self.video_vae
 
@@ -2265,24 +2279,6 @@ class MiniMaxH3Pipeline(
             latent_stats=_upscaler_latent_stats,
             default_path=self._regenerate.upscaler_path if self._regenerate is not None else None,
         )
-
-        self._dlo_component_cache = None
-        offloads_text_encoder = should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
-        needs_component_cache = legacy_manual_components or offloads_text_encoder
-        if (
-            resolve_offload_strategy(od_config) in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
-            and needs_component_cache
-        ):
-            self._dlo_component_cache = BoundedAllocatorCache(self.device)
-            if legacy_manual_components:
-                _register_dlo_component_cache(
-                    self._dlo_component_cache,
-                    self.text_encoder,
-                    self.video_vae,
-                    self.audio_vae,
-                )
-            elif offloads_text_encoder:
-                _register_dlo_component_cache(self._dlo_component_cache, self.text_encoder)
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
@@ -3718,7 +3714,7 @@ class MiniMaxH3Pipeline(
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
         primary = transformer is self.transformer
         with self._resident_dit_layers_on_device(
-            enabled=primary or self._requires_checkpoint_mmap, dit_path=None if primary else "transformers_ref"
+            enabled=primary or self._requires_checkpoint_mmap, dit_path="transformer" if primary else "transformers_ref"
         ) as offloader:
             workspaces = None
             if offloader is not None and request_context is not None:

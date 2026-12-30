@@ -2025,7 +2025,7 @@ class TestMmapWeightLoading:
         finally:
             backend.shutdown()
 
-    @pytest.mark.parametrize("resident_layers", [0, 1])
+    @pytest.mark.parametrize("resident_layers", [0, 1, 3])
     def test_direct_mmap_cache_follows_selected_dit(self, tiered_dit, tmp_path, monkeypatch, resident_layers):
         pipeline, backend, weights = tiered_dit
         pipeline._dit_modules = ["transformer", "transformers_ref"]
@@ -2041,12 +2041,18 @@ class TestMmapWeightLoading:
         backend.config = replace(backend.config, dlo_resident_layers=resident_layers)
         backend.enable(pipeline)
         try:
-            assert set(backend._cache_groups) == set(pipeline._dit_modules)
+            cached_paths = {"transformers_ref"}
+            if resident_layers < len(pipeline.transformer.blocks):
+                cached_paths.add("transformer")
+            assert set(backend._cache_groups) == cached_paths
             for path in reversed(pipeline._dit_modules):
                 controller = backend.load_resident_layers(path)
                 if resident_layers:
                     assert backend._resident_layer_group.loaded == (path == "transformer")
-                controller.begin_step(0, 1)
+                if path in cached_paths:
+                    controller.begin_step(0, 1)
+                else:
+                    assert controller is None
                 for name, hooks in backend._cache_groups.items():
                     assert all((hook.block_cache is not None) == (name == path) for hook in hooks)
                 x = torch.ones(1, 2, dtype=torch.bfloat16)
@@ -2054,7 +2060,7 @@ class TestMmapWeightLoading:
                 for i, block in enumerate(getattr(pipeline, path).blocks):
                     torch.testing.assert_close(block(x), x @ source[f"{path}.blocks.{i}.weight"].T)
                 backend.offload_resident_layers()
-                assert all(h.block_cache is None for h in backend._cache_groups[path])
+                assert all(h.block_cache is None for hooks in backend._cache_groups.values() for h in hooks)
         finally:
             backend.shutdown()
 
