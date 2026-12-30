@@ -21,11 +21,14 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _FakeStatus:
+    def __init__(self, *, error: str = "") -> None:
+        self._error = error
+
     def is_error(self) -> bool:
-        return False
+        return bool(self._error)
 
     def to_string(self) -> str:
-        return "OK"
+        return self._error or "OK"
 
 
 class _FakeTransferEngine:
@@ -265,6 +268,7 @@ def yuanrong_pair(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReques
         "allow_read_finish": threading.Event(),
         "pause_read": False,
         "read_calls": 0,
+        "read_outcomes": [],
     }
 
     class _LoopbackTransferEngine:
@@ -298,6 +302,14 @@ def yuanrong_pair(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReques
                 assert isinstance(allow_finish, threading.Event)
                 read_started.set()
                 assert allow_finish.wait(timeout=5)
+            outcomes = state["read_outcomes"]
+            assert isinstance(outcomes, list)
+            if outcomes:
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                if outcome == "error_status":
+                    return _FakeStatus(error="fftsplus sdma error")
             sender_conn: yuanrong.YuanrongTransferEngineConnector = state["sender"]  # type: ignore[assignment]
             recv_conn: yuanrong.YuanrongTransferEngineConnector = state["receiver"]  # type: ignore[assignment]
             for dst_addr, src_addr, length in zip(dst_addrs, source_addrs, lengths):
@@ -440,7 +452,6 @@ def test_full_metadata_read_with_unread_sibling_prevents_source_overwrite(
         read_fut = executor.submit(receiver.get, "0", "1", "a_0_0", meta0)
         try:
             assert read_started.wait(timeout=5)
-            # Only unread chunk a_0_1 is reclaimed; active chunk a_0_0 stays pinned at offset 0.
             assert plane.release_shm_resources(["a"]) == 1
             assert [off for off, _ in free_calls] == [4096]
             ok_b, _, meta_b = sender.put("0", "1", "b_0_0", payload_b)
@@ -475,3 +486,122 @@ def test_release_before_late_full_metadata_get_skips_reused_slot(yuanrong_pair):
 
     assert receiver.get("0", "1", "a_0_0", meta_a) is None
     assert state["read_calls"] == 0
+
+
+@pytest.mark.parametrize("failure_mode", ["read_error", "read_exception", "receiver_oom"])
+@pytest.mark.parametrize("use_metadata", [True, False])
+def test_failed_get_after_claim_restores_unread_for_cleanup_prefix(
+    yuanrong_pair, failure_mode: str, use_metadata: bool
+):
+    plane, sender, receiver, state = yuanrong_pair
+    payload_a = torch.arange(128, dtype=torch.uint8)
+    ok, _, meta_a = sender.put("0", "1", "a_0_0", payload_a)
+    assert ok and meta_a is not None
+    if not use_metadata:
+        receiver.update_sender_info(sender.host, sender.zmq_port)
+
+    pinned_offset: int | None = None
+    if failure_mode == "receiver_oom":
+        pinned_offset = receiver.allocator.alloc(4096)
+    elif failure_mode == "read_error":
+        state["read_outcomes"].append("error_status")
+    else:
+        state["read_outcomes"].append(RuntimeError("fftsplus sdma error"))
+
+    try:
+        assert receiver.get("0", "1", "a_0_0", meta_a if use_metadata else None) is None
+    finally:
+        if pinned_offset is not None:
+            receiver.allocator.free(pinned_offset, 4096)
+
+    assert not sender._claimed_buffers
+    assert not sender._deferred_cleanup_buffers
+    assert "a_0_0@0_1" in sender._unread_chunks.get("a_0_", set())
+    assert plane.release_shm_resources(["a"]) == 1
+    assert not sender._local_buffers
+    assert not sender._unread_chunks
+    assert sender.allocator.free_blocks == [(0, 4096)]
+    assert sender.put("0", "1", "b_0_0", payload_a)[0]
+
+
+def test_failed_get_after_claim_allows_live_retry(yuanrong_pair, monkeypatch: pytest.MonkeyPatch):
+    plane, sender, receiver, state = yuanrong_pair
+    free_calls: list[tuple[int, int]] = []
+    orig_free = sender.allocator.free
+
+    def _spy_free(offset: int, size: int) -> None:
+        free_calls.append((offset, size))
+        orig_free(offset, size)
+
+    monkeypatch.setattr(sender.allocator, "free", _spy_free)
+    payload_a = torch.arange(128, dtype=torch.uint8)
+    ok, size, meta_a = sender.put("0", "1", "a_0_0", payload_a)
+    assert ok and meta_a is not None
+
+    state["read_outcomes"].append(RuntimeError("fftsplus sdma error"))
+    assert receiver.get("0", "1", "a_0_0", meta_a) is None
+    assert not sender._claimed_buffers
+    assert free_calls == []
+    assert "a_0_0@0_1" in sender._unread_chunks.get("a_0_", set())
+
+    result = receiver.get("0", "1", "a_0_0", meta_a)
+    assert result is not None
+    recv_buf, recv_size = result
+    try:
+        assert recv_size == size
+        assert torch.equal(recv_buf.tensor[: len(payload_a)], payload_a)
+    finally:
+        recv_buf.release()
+
+    assert len(free_calls) == 1
+    assert not sender._local_buffers
+    assert not sender._unread_chunks
+    assert not sender._claimed_buffers
+    assert sender.allocator.free_blocks == [(0, 4096)]
+    assert plane.release_shm_resources(["a"]) == 0
+
+
+@pytest.mark.parametrize("failure_mode", ["read_error", "read_exception"])
+def test_release_during_failed_get_defers_and_reclaims_after_read_ends(
+    yuanrong_pair, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+):
+    plane, sender, receiver, state = yuanrong_pair
+    free_calls: list[tuple[int, int]] = []
+    orig_free = sender.allocator.free
+
+    def _spy_free(offset: int, size: int) -> None:
+        free_calls.append((offset, size))
+        orig_free(offset, size)
+
+    monkeypatch.setattr(sender.allocator, "free", _spy_free)
+    payload_a = torch.arange(128, dtype=torch.uint8)
+    ok, _, meta_a = sender.put("0", "1", "a_0_0", payload_a)
+    assert ok and meta_a is not None
+
+    state["pause_read"] = True
+    state["read_outcomes"].append(
+        "error_status" if failure_mode == "read_error" else RuntimeError("fftsplus sdma error")
+    )
+    read_started: threading.Event = state["read_started"]
+    allow_finish: threading.Event = state["allow_read_finish"]
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        read_fut = executor.submit(receiver.get, "0", "1", "a_0_0", meta_a)
+        try:
+            assert read_started.wait(timeout=5)
+            assert plane.release_shm_resources(["a"]) == 0
+            assert not free_calls
+            assert "a_0_0@0_1" in sender._local_buffers
+            assert "a_0_0@0_1" in sender._deferred_cleanup_buffers
+            assert sender._query_metadata_at("a_0_0@0_1", sender.host, sender.zmq_port) is None
+        finally:
+            allow_finish.set()
+        assert read_fut.result(timeout=5) is None
+
+    assert len(free_calls) == 1
+    assert not sender._local_buffers
+    assert not sender._unread_chunks
+    assert not sender._claimed_buffers
+    assert not sender._deferred_cleanup_buffers
+    assert sender.allocator.free_blocks == [(0, 4096)]
+    assert plane.release_shm_resources(["a"]) == 0

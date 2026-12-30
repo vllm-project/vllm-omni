@@ -36,6 +36,7 @@ _BUFFER_TTL_SECONDS = 300
 
 QUERY_INFO = b"query_info"
 CLEANUP_KEY = b"cleanup_key"
+RELEASE_CLAIM = b"release_claim"
 ACK_OK = b"ack_ok"
 ACK_ERROR = b"ack_error"
 INFO_NOT_FOUND = b"info_not_found"
@@ -51,6 +52,13 @@ class QueryRequest:
 @dataclass
 class CleanupRequest:
     """Response containing metadata for a request."""
+
+    request_id: str
+
+
+@dataclass
+class ReleaseClaimRequest:
+    """Request to release an unsuccessful sender-side claim."""
 
     request_id: str
 
@@ -103,6 +111,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
         self._local_buffers: dict[str, Any] = {}
         self._unread_chunks: dict[str, set[str]] = {}
         self._claimed_buffers: set[str] = set()
+        self._deferred_cleanup_buffers: set[str] = set()
         self._local_buffers_lock = threading.Lock()
         self._req_local = threading.local()
         self._worker_local = threading.local()
@@ -400,9 +409,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                     is_fast_path,
                     _time_mod.monotonic(),
                 )
-                prefix = self._chunk_prefix(put_key)
-                if prefix is not None:
-                    self._unread_chunks.setdefault(prefix, set()).add(put_key)
+                self._remember_unread_locked(put_key)
 
             metadata = {
                 "source_host": self.host,
@@ -472,6 +479,21 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             logger.warning("Failed to cleanup sender buffer for %s: %s", request_id, exc)
             return False
 
+    def _release_sender_claim(self, request_id: str, source_host: str | None, source_port: int | None) -> bool:
+        if not source_host or not source_port:
+            return False
+
+        zmq_addr = f"tcp://{source_host}:{source_port}"
+        try:
+            req_socket = self._get_req_socket(zmq_addr, timeout_ms=3000)
+            payload = ReleaseClaimRequest(request_id=request_id)
+            req_socket.send(RELEASE_CLAIM + msgspec.msgpack.encode(payload))
+            return req_socket.recv() == ACK_OK
+        except Exception as exc:
+            self._invalidate_req_socket(zmq_addr)
+            logger.warning("Failed to release sender claim for %s: %s", request_id, exc)
+            return False
+
     def get(
         self,
         from_stage: str,
@@ -484,6 +506,9 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
 
         get_key = self._make_key(get_key, from_stage, to_stage)
         t0 = _time_mod.perf_counter()
+        claim_host: str | None = None
+        claim_port: int | None = None
+        claim_active = False
 
         if not metadata:
             if not self.sender_host or self.sender_zmq_port is None or str(self.sender_host).lower() == "auto":
@@ -492,21 +517,23 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                     "get(metadata=None) requires sender_host and sender_zmq_port to be resolved. "
                     "Call update_sender_info(host, port) before polling."
                 )
-            metadata = self._query_metadata_at(get_key, str(self.sender_host), int(self.sender_zmq_port))
+            claim_host = str(self.sender_host)
+            claim_port = int(self.sender_zmq_port)
+            metadata = self._query_metadata_at(get_key, claim_host, claim_port)
             if not metadata:
                 return None
+            claim_active = True
         else:
             source_host = metadata.get("source_host")
             source_port = metadata.get("source_port")
             if source_host and source_port and str(source_host).lower() != "auto":
-                # Connector-managed metadata (including full put() metadata) must
-                # claim the sender buffer via QUERY_INFO before reading so
-                # concurrent cleanup_prefix() cannot reclaim or reuse the source
-                # pool slot while batch_transfer_sync_read() is in flight.
-                queried = self._query_metadata_at(get_key, str(source_host), int(source_port))
+                claim_host = str(source_host)
+                claim_port = int(source_port)
+                queried = self._query_metadata_at(get_key, claim_host, claim_port)
                 if not queried:
                     return None
                 metadata = queried
+                claim_active = True
             elif not (source_host and metadata.get("source_rpc_port") and metadata.get("source_addrs")):
                 self._metrics["errors"] += 1
                 logger.warning(
@@ -516,132 +543,139 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                 )
                 return None
 
-        t1 = _time_mod.perf_counter()
-        query_ms = (t1 - t0) * 1000
-
-        source_host = metadata.get("source_host")
-        source_port = metadata.get("source_port")
-        source_rpc_port = metadata.get("source_rpc_port")
-        source_addrs = list(metadata.get("source_addrs") or [])
-        lengths = list(metadata.get("lengths") or [])
-        data_size = int(metadata.get("data_size", 0))
-        is_fast_path = bool(metadata.get("is_fast_path", False))
-
-        if not source_host or not source_rpc_port or str(source_host).lower() == "auto":
-            self._metrics["errors"] += 1
-            logger.error(
-                "Invalid metadata for %s: source_host=%r, source_rpc_port=%r",
-                get_key,
-                source_host,
-                source_rpc_port,
-            )
-            return None
-        if not source_addrs:
-            self._metrics["errors"] += 1
-            logger.error("Invalid metadata for %s: missing source_addrs", get_key)
-            return None
-        if not lengths:
-            lengths = [data_size]
-        if len(source_addrs) != len(lengths):
-            self._metrics["errors"] += 1
-            logger.error(
-                "Invalid metadata for %s: source_addrs/lengths mismatch (%s vs %s)",
-                get_key,
-                len(source_addrs),
-                len(lengths),
-            )
-            return None
-
-        total_size = sum(int(length) for length in lengths)
-        if data_size <= 0:
-            data_size = total_size
-        if data_size <= 0:
-            self._metrics["errors"] += 1
-            logger.warning("Skipping get for %s: data_size is 0", get_key)
-            return None
-
         try:
-            offset = self.allocator.alloc(data_size)
-            recv_buffer = ManagedBuffer(self.allocator, offset, data_size, self.pool)
-            base_dst_ptr = self.base_ptr + offset
-        except MemoryError:
-            self._metrics["errors"] += 1
-            logger.error("Failed to allocate %s bytes in receive pool", data_size)
-            return None
+            t1 = _time_mod.perf_counter()
+            query_ms = (t1 - t0) * 1000
 
-        dst_addrs: list[int] = []
-        cursor = 0
-        for length in lengths:
-            dst_addrs.append(base_dst_ptr + cursor)
-            cursor += int(length)
-        if cursor != data_size:
-            recv_buffer.release()
-            self._metrics["errors"] += 1
-            logger.error("Length sum mismatch for %s: lengths_sum=%s, data_size=%s", get_key, cursor, data_size)
-            return None
+            source_host = metadata.get("source_host")
+            source_port = metadata.get("source_port")
+            source_rpc_port = metadata.get("source_rpc_port")
+            source_addrs = list(metadata.get("source_addrs") or [])
+            lengths = list(metadata.get("lengths") or [])
+            data_size = int(metadata.get("data_size", 0))
+            is_fast_path = bool(metadata.get("is_fast_path", False))
 
-        t2 = _time_mod.perf_counter()
-        alloc_ms = (t2 - t1) * 1000
-        target_hostname = f"{source_host}:{int(source_rpc_port)}"
-
-        try:
-            result = self.engine.batch_transfer_sync_read(target_hostname, dst_addrs, source_addrs, lengths)
-            self._ensure_result_ok(result, f"read from {target_hostname}")
-            self._sync_tensor_device(recv_buffer.tensor)
-
-            t3 = _time_mod.perf_counter()
-            read_ms = (t3 - t2) * 1000
-
-            cleanup_ok = self._request_sender_cleanup(get_key, source_host, int(source_port) if source_port else None)
-            if not cleanup_ok:
-                logger.warning("Sender-side cleanup not confirmed for %s", get_key)
-
-            if is_fast_path:
-                total_ms = (_time_mod.perf_counter() - t0) * 1000
-                mbps = (data_size / 1024 / 1024) / (total_ms / 1000) if total_ms > 0 else 0
-                logger.info(
-                    "[YR GET] %s: query=%.1fms, alloc=%.1fms, read=%.1fms, total=%.1fms, %.1f MB/s "
-                    "(fast_path, zero-copy)",
+            if not source_host or not source_rpc_port or str(source_host).lower() == "auto":
+                self._metrics["errors"] += 1
+                logger.error(
+                    "Invalid metadata for %s: source_host=%r, source_rpc_port=%r",
                     get_key,
-                    query_ms,
-                    alloc_ms,
-                    read_ms,
-                    total_ms,
-                    mbps,
+                    source_host,
+                    source_rpc_port,
                 )
-                self._metrics["gets"] += 1
-                self._metrics["bytes_transferred"] += data_size
-                return recv_buffer, data_size
+                return None
+            if not source_addrs:
+                self._metrics["errors"] += 1
+                logger.error("Invalid metadata for %s: missing source_addrs", get_key)
+                return None
+            if not lengths:
+                lengths = [data_size]
+            if len(source_addrs) != len(lengths):
+                self._metrics["errors"] += 1
+                logger.error(
+                    "Invalid metadata for %s: source_addrs/lengths mismatch (%s vs %s)",
+                    get_key,
+                    len(source_addrs),
+                    len(lengths),
+                )
+                return None
+
+            total_size = sum(int(length) for length in lengths)
+            if data_size <= 0:
+                data_size = total_size
+            if data_size <= 0:
+                self._metrics["errors"] += 1
+                logger.warning("Skipping get for %s: data_size is 0", get_key)
+                return None
 
             try:
-                copy_start = _time_mod.perf_counter()
-                raw_bytes = self._buffer_to_bytes(recv_buffer)
-                copy_end = _time_mod.perf_counter()
-                value = OmniSerializer.deserialize(raw_bytes)
-                end = _time_mod.perf_counter()
-                total_ms = (end - t0) * 1000
-                mbps = (data_size / 1024 / 1024) / (total_ms / 1000) if total_ms > 0 else 0
-                logger.info(
-                    "[YR GET] %s: query=%.1fms, alloc=%.1fms, read=%.1fms, copy=%.1fms, total=%.1fms, %.1f MB/s",
-                    get_key,
-                    query_ms,
-                    alloc_ms,
-                    read_ms,
-                    (copy_end - copy_start) * 1000,
-                    total_ms,
-                    mbps,
-                )
-                self._metrics["gets"] += 1
-                self._metrics["bytes_transferred"] += data_size
-                return value, data_size
-            finally:
+                offset = self.allocator.alloc(data_size)
+                recv_buffer = ManagedBuffer(self.allocator, offset, data_size, self.pool)
+                base_dst_ptr = self.base_ptr + offset
+            except MemoryError:
+                self._metrics["errors"] += 1
+                logger.error("Failed to allocate %s bytes in receive pool", data_size)
+                return None
+
+            dst_addrs: list[int] = []
+            cursor = 0
+            for length in lengths:
+                dst_addrs.append(base_dst_ptr + cursor)
+                cursor += int(length)
+            if cursor != data_size:
                 recv_buffer.release()
-        except Exception as exc:
-            self._metrics["errors"] += 1
-            self._metrics["timeouts"] += 1
-            logger.error("transfer_engine get failed for %s: %s", get_key, exc, exc_info=True)
-            recv_buffer.release()
-            return None
+                self._metrics["errors"] += 1
+                logger.error("Length sum mismatch for %s: lengths_sum=%s, data_size=%s", get_key, cursor, data_size)
+                return None
+
+            t2 = _time_mod.perf_counter()
+            alloc_ms = (t2 - t1) * 1000
+            target_hostname = f"{source_host}:{int(source_rpc_port)}"
+
+            try:
+                result = self.engine.batch_transfer_sync_read(target_hostname, dst_addrs, source_addrs, lengths)
+                self._ensure_result_ok(result, f"read from {target_hostname}")
+                self._sync_tensor_device(recv_buffer.tensor)
+
+                t3 = _time_mod.perf_counter()
+                read_ms = (t3 - t2) * 1000
+
+                claim_active = False
+                cleanup_ok = self._request_sender_cleanup(
+                    get_key, source_host, int(source_port) if source_port else None
+                )
+                if not cleanup_ok:
+                    logger.warning("Sender-side cleanup not confirmed for %s", get_key)
+
+                if is_fast_path:
+                    total_ms = (_time_mod.perf_counter() - t0) * 1000
+                    mbps = (data_size / 1024 / 1024) / (total_ms / 1000) if total_ms > 0 else 0
+                    logger.info(
+                        "[YR GET] %s: query=%.1fms, alloc=%.1fms, read=%.1fms, total=%.1fms, %.1f MB/s "
+                        "(fast_path, zero-copy)",
+                        get_key,
+                        query_ms,
+                        alloc_ms,
+                        read_ms,
+                        total_ms,
+                        mbps,
+                    )
+                    self._metrics["gets"] += 1
+                    self._metrics["bytes_transferred"] += data_size
+                    return recv_buffer, data_size
+
+                try:
+                    copy_start = _time_mod.perf_counter()
+                    raw_bytes = self._buffer_to_bytes(recv_buffer)
+                    copy_end = _time_mod.perf_counter()
+                    value = OmniSerializer.deserialize(raw_bytes)
+                    end = _time_mod.perf_counter()
+                    total_ms = (end - t0) * 1000
+                    mbps = (data_size / 1024 / 1024) / (total_ms / 1000) if total_ms > 0 else 0
+                    logger.info(
+                        "[YR GET] %s: query=%.1fms, alloc=%.1fms, read=%.1fms, copy=%.1fms, total=%.1fms, %.1f MB/s",
+                        get_key,
+                        query_ms,
+                        alloc_ms,
+                        read_ms,
+                        (copy_end - copy_start) * 1000,
+                        total_ms,
+                        mbps,
+                    )
+                    self._metrics["gets"] += 1
+                    self._metrics["bytes_transferred"] += data_size
+                    return value, data_size
+                finally:
+                    recv_buffer.release()
+            except Exception as exc:
+                self._metrics["errors"] += 1
+                self._metrics["timeouts"] += 1
+                logger.error("transfer_engine get failed for %s: %s", get_key, exc, exc_info=True)
+                recv_buffer.release()
+                return None
+        finally:
+            if claim_active:
+                self._release_sender_claim(get_key, claim_host, claim_port)
 
     @staticmethod
     def _chunk_prefix(key: str) -> str | None:
@@ -653,6 +687,11 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             return None
         return f"{prefix}_"
 
+    def _remember_unread_locked(self, key: str) -> None:
+        prefix = self._chunk_prefix(key)
+        if prefix is not None:
+            self._unread_chunks.setdefault(prefix, set()).add(key)
+
     def _forget_unread_locked(self, key: str) -> None:
         prefix = self._chunk_prefix(key)
         if prefix is not None and (keys := self._unread_chunks.get(prefix)):
@@ -663,8 +702,22 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
     def _release_buffer_locked(self, key: str) -> None:
         _, _, holder, should_release, _, _ = self._local_buffers.pop(key)
         self._claimed_buffers.discard(key)
+        self._deferred_cleanup_buffers.discard(key)
         if should_release and isinstance(holder, ManagedBuffer):
             holder.release()
+
+    def _release_claim(self, request_id: str) -> None:
+        with self._local_buffers_lock:
+            if request_id not in self._claimed_buffers:
+                return
+            self._claimed_buffers.discard(request_id)
+            deferred = request_id in self._deferred_cleanup_buffers
+            self._deferred_cleanup_buffers.discard(request_id)
+            if request_id in self._local_buffers:
+                if deferred:
+                    self._release_buffer_locked(request_id)
+                else:
+                    self._remember_unread_locked(request_id)
 
     def cleanup_prefix(self, key_prefix: str) -> int:
         """Retire unread chunks for one request and source stage, atomically with query claim."""
@@ -672,6 +725,9 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             keys = self._unread_chunks.pop(key_prefix, ())
             for key in keys:
                 self._release_buffer_locked(key)
+            for key in self._claimed_buffers:
+                if self._chunk_prefix(key) == key_prefix:
+                    self._deferred_cleanup_buffers.add(key)
             return len(keys)
 
     def cleanup(self, request_id: str, from_stage: str | None = None, to_stage: str | None = None) -> None:
@@ -721,6 +777,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                 self._release_buffer_locked(key)
             self._unread_chunks.clear()
             self._claimed_buffers.clear()
+            self._deferred_cleanup_buffers.clear()
 
         cache: dict[str, zmq.Socket] = getattr(self._req_local, "cache", None)  # type: ignore[assignment]
         if cache:
@@ -840,6 +897,9 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             if payload.startswith(CLEANUP_KEY):
                 self._handle_cleanup_request(response_queue, notify_addr, identity, payload[len(CLEANUP_KEY) :])
                 return
+            if payload.startswith(RELEASE_CLAIM):
+                self._handle_release_claim_request(response_queue, notify_addr, identity, payload[len(RELEASE_CLAIM) :])
+                return
 
             response_queue.put((identity, ACK_ERROR))
         except Exception as exc:
@@ -852,7 +912,11 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
         try:
             query: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
             with self._local_buffers_lock:
-                item = self._local_buffers.get(query.request_id)
+                item = (
+                    None
+                    if query.request_id in self._deferred_cleanup_buffers
+                    else self._local_buffers.get(query.request_id)
+                )
                 if item:
                     self._forget_unread_locked(query.request_id)
                     self._claimed_buffers.add(query.request_id)
@@ -883,6 +947,19 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             response_queue.put((identity, ACK_OK))
         except Exception as exc:
             logger.error("Cleanup request failed: %s", exc)
+            response_queue.put((identity, ACK_ERROR))
+
+        self._notify_listener(notify_addr)
+
+    def _handle_release_claim_request(
+        self, response_queue: queue.Queue, notify_addr: str, identity, payload: bytes
+    ) -> None:
+        try:
+            request: ReleaseClaimRequest = msgspec.msgpack.decode(payload, type=ReleaseClaimRequest)
+            self._release_claim(request.request_id)
+            response_queue.put((identity, ACK_OK))
+        except Exception as exc:
+            logger.error("Release claim request failed: %s", exc)
             response_queue.put((identity, ACK_ERROR))
 
         self._notify_listener(notify_addr)

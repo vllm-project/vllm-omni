@@ -206,11 +206,16 @@ so concurrent `cleanup_prefix()` calls and replacement `put()` calls cannot
 reclaim or overwrite source memory while a receiver is performing its P2P read.
 Legacy out-of-band metadata that omits `source_port` has no sender handshake
 endpoint and must only be paired with `cleanup_prefix()` when no consumer can
-still read the chunk. Explicit receiver cleanup (`CLEANUP_KEY`) releases
-claimed entries once the read finishes; periodic TTL expiration remains a
-fallback that reclaims entries older than 300 s since `put()`, including
-claimed ones. For a borrowed `ManagedBuffer`, retiring the publication leaves
-the caller responsible for releasing the underlying memory.
+still read the chunk. Explicit receiver cleanup (`CLEANUP_KEY`) releases claimed entries once the
+read finishes. If `get()` fails after claiming via `QUERY_INFO` (for example,
+receiver pool OOM, metadata mismatch, or a failed `batch_transfer_sync_read()`
+call), the receiver sends `RELEASE_CLAIM` so the sender restores unread
+tracking for live retries and subsequent `cleanup_prefix()` calls — or releases
+the buffer immediately if `cleanup_prefix()` already arrived while the read was
+in flight. Periodic TTL expiration remains a fallback that reclaims entries
+older than 300 s since `put()`, including claimed ones. For a borrowed
+`ManagedBuffer`, retiring the publication leaves the caller responsible for
+releasing the underlying memory.
 
 ## Troubleshooting
 
