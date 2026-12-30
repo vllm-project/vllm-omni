@@ -161,6 +161,7 @@ class OmniEngineBase:
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
+    _stage0_sender_in_orchestrator: bool = False
 
     def __init__(
         self,
@@ -235,7 +236,10 @@ class OmniEngineBase:
         # Concurrent same-device stage init (admission + SH/EX phase locks).
         # Sourced from the parallel_stage_init orchestrator/CLI arg (config,
         # not an env var); default False preserves serial init.
-        self._parallel_stage_init: bool = bool(kwargs.get("parallel_stage_init") or False)
+        self._parallel_stage_init: bool = self._resolve_parallel_stage_init(
+            bool(kwargs.get("parallel_stage_init") or False),
+            single_stage_mode or self._single_stage_id_filter is not None,
+        )
 
         if single_stage_mode:
             logger.info(
@@ -494,7 +498,9 @@ class OmniEngineBase:
             build_stage0_input_processor(
                 self.stage_vllm_configs[0],
                 # Distributed frontends can gain replicas after initialization.
-                replicated=self.single_stage_mode or self.stage_pools[0].live_num_replicas > 1,
+                replicated=self.single_stage_mode
+                or self.stage_pools[0].live_num_replicas > 1
+                or self._stage0_sender_in_orchestrator,
             )
             if self.stage_vllm_configs and self.stage_vllm_configs[0] is not None
             else None
@@ -715,6 +721,21 @@ class OmniEngineBase:
                 self._omni_lb_policy,
             )
             self._omni_lb_policy = str(derived)
+
+    @staticmethod
+    def _resolve_parallel_stage_init(requested: bool, single_stage_mode: bool) -> bool:
+        """Parallel init overlaps the stages that one process launches. A
+        single-stage process (``--stage-id``, including ``--headless``) has
+        nothing to overlap, and admission and the extensible-KV guard only see
+        this process's stages, so it keeps serial init, whose device lock also
+        orders it against stages that other processes launch on the same GPU."""
+        if requested and single_stage_mode:
+            logger.warning(
+                "parallel_stage_init has no effect in single-stage mode (--stage-id, --headless): "
+                "this process launches one stage, which initializes under the serial device lock."
+            )
+            return False
+        return requested
 
     @staticmethod
     def _create_default_diffusion_stage_cfg(kwargs: dict[str, Any]) -> list[dict[str, Any]]:

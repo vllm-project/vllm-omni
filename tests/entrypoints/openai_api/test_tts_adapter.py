@@ -90,7 +90,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 # Every dedicated TTS model-type must have an adapter so the orchestrator's
 # uniform ``self._adapter.build(...)`` dispatch covers it.
 EXPECTED_MODEL_TYPES = {
-    "chatterbox",
     "chatterbox_original",
     "phonon",
     "qwen3_tts",
@@ -113,7 +112,6 @@ EXPECTED_MODEL_TYPES = {
     "indextts2_5",
     "auk",
     "gepard",
-    "kimi_audio",
 }
 
 
@@ -1278,6 +1276,12 @@ def test_step_audio2_base_encodes_upstream_segments():
         call("hello<tts_start>", add_special_tokens=False),
     ]
     assert prepared.model_type == "step_audio2"
+
+
+def test_step_audio2_rejects_think_variant():
+    adapter = StepAudio2Adapter(SimpleNamespace(engine_client=_step_audio2_engine("think")))
+    with pytest.raises(ValueError, match=r"think.*chat/completions"):
+        asyncio.run(adapter.build(OpenAICreateSpeechRequest(input="hello"), [], False))
 
 
 def test_step_audio2_rejects_unknown_variant():

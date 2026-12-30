@@ -207,8 +207,9 @@ def test_native_constructor_enables_cache_by_default(monkeypatch, tp_size):
         monkeypatch.setattr(h3, name, _FakeLinear)
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(blocks, name, _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
     config = _small_od_config()
     model = h3.MiniMaxH3DiTModel(config, diffusers_weights=False)
     assert model.adaln_cache.max_bytes > 0
@@ -232,7 +233,7 @@ def offload_model_config(monkeypatch):
         monkeypatch.setattr(h3, name, _FakeLinear)
     for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
         monkeypatch.setattr(blocks, name, _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     # These constructor-only placement tests do not need vendor activation kernels.
     monkeypatch.setattr(blocks, "SiluAndMul", torch.nn.Identity)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -243,6 +244,50 @@ def offload_model_config(monkeypatch):
     config.enforce_eager = True
     config.cache_config = {"minimax_h3_adaln_offload": True}
     return config
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, True),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, True),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}}, False),
+        (
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["dit"],
+                    "layer_options": {"dit": {"weight_transfer": "allgather"}},
+                }
+            },
+            False,
+        ),
+        ({"additional_config": {"minimax_h3_file_backed_offload": True}}, False),
+        ({"use_hsdp": True}, False),
+    ],
+    ids=["resident", "text-only", "dit-and-text", "dit-allgather", "file-backed", "hsdp"],
+)
+def test_input_exchange_requires_resident_dit(offload_model_config, monkeypatch, options, expected):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    config = offload_model_config
+    config.model_class_name = "MiniMaxH3Pipeline"
+    config.cache_config = {}
+    config.lora_path = None
+    config.additional_config = options.get("additional_config", {})
+    config.diffusion_offload_config = options.get("diffusion_offload_config")
+    config.parallel_config = DiffusionParallelConfig(ulysses_degree=2, data_parallel_size=1)
+    config.parallel_config.use_hsdp = options.get("use_hsdp", False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    device = Mock()
+    device.get_device_name.return_value = "Ascend910_9392"
+    monkeypatch.setattr(torch, "npu", device, raising=False)
+    model = h3.MiniMaxH3DiTModel(config, quant_config=SimpleNamespace(get_name=lambda: "int8"))
+    assert model._use_input_exchange is expected
+    assert device.current_device.called is expected
 
 
 @pytest.fixture
@@ -954,6 +999,23 @@ def test_denoise_branch_names_the_timestep_values_for_the_cache():
     )
     assert getattr(unique, "_h3_host_key") == repr(torch.tensor([0.25, 0.5, 0.999, 1.0], dtype=torch.float32).tolist())
     assert inverse.tolist() == [0, 0, 0, 2, 1]
+
+
+@torch.inference_mode()
+def test_compiled_host_key_falls_back_for_unversioned_weights():
+    model = object.__new__(h3.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.adaln_cache = MiniMaxH3RuntimeAdalnCache(max_bytes=1 << 20, offload_weights=False)
+    model.time_embedder = torch.nn.Linear(4, 4)
+    unique = torch.zeros(2)
+    unique._h3_host_key = ("host",)
+    embedding = torch.zeros(2, 4)
+
+    def uses_host_key(unique, embedding):
+        return embedding.new_tensor(model._adaln_cache_key(unique, embedding) is not None)
+
+    assert not uses_host_key(unique, embedding).item()
+    assert not torch.compile(uses_host_key, backend="eager")(unique, embedding).item()
 
 
 def test_host_key_falls_back_to_the_digest_under_time_embedder_hooks():

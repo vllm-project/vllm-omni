@@ -826,6 +826,10 @@ class _MiniMaxH3FakeAttention(nn.Module):
     class FakeBackend:
         supports_prefix_kv_slicing = False
 
+        @staticmethod
+        def get_name() -> str:
+            return "FLASH_ATTN"
+
         # Mirror AttentionBackend.supports_packed_mask_free: H3's packed
         # attention path calls attn_backend.supports_packed_mask_free() to decide
         # whether to build the padding mask. Return False so the fake exercises
@@ -872,6 +876,7 @@ def _minimax_h3_small_od_config():
     }
     return SimpleNamespace(
         tf_model_config=arch,
+        cache_config={"minimax_h3_adaln_offload": False},
         parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
     )
 
@@ -937,7 +942,7 @@ class TestMiniMaxH3Extractor(BaseExtractorTest):
         monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _MiniMaxH3FakeMergedLinear)
         monkeypatch.setattr(blocks, "QKVParallelLinear", _MiniMaxH3FakeQKVLinear)
         monkeypatch.setattr(blocks, "RowParallelLinear", _MiniMaxH3FakeLinear)
-        monkeypatch.setattr(blocks, "Attention", _MiniMaxH3FakeAttention)
+        monkeypatch.setattr(blocks, "build_attention", _MiniMaxH3FakeAttention)
         monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
         model = h3.MiniMaxH3DiTModel(_minimax_h3_small_od_config(), quant_config=None)

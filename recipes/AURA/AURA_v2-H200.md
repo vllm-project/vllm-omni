@@ -20,10 +20,10 @@
 ## When to use this recipe
 
 Use this recipe to serve AURA_v2 behind a live camera and microphone. The
-client pushes speech and video frames over the Realtime API and commits each
-utterance (push-to-talk), or commits frames alone so the model can speak up
-when something it was asked to watch for appears. Every commit is one
-four-stage request:
+client streams audio and video over the Realtime API. Push-to-talk commits
+on release. With voice activity detection (VAD), the server commits each
+utterance. The client can also commit frames alone for proactive replies.
+The pipeline processes each committed turn through these stages:
 
 ```text
 Qwen3-ASR -> AURA_v2 thinker -> Qwen3-TTS Talker -> Qwen3-TTS Code2Wav
@@ -43,7 +43,7 @@ The thinker starts each reply with `<|silent|>` (no speech for this turn) or
 | Input | Contract |
 | --- | --- |
 | Video | JPEG frames on `input_audio_buffer.append` (`video_frames`); required on every commit |
-| Audio | PCM16 mono, 16 kHz, `is_speech: true` for user speech; optional (frames-only commits are vision turns) |
+| Audio | Optional PCM16 mono, 16 kHz. Set `is_speech: true` for push-to-talk and omit `is_speech` for VAD microphone input |
 | Text | Not a turn input. `instructions` sets the system prompt |
 | Tools | Realtime `session.tools`; results come back as `function_call_output` |
 
@@ -99,6 +99,19 @@ vllm serve aurateam/AURA_2 --omni --trust-remote-code \
   --host 0.0.0.0 --port 8091
 ```
 
+### 2-GPU with DFlash (experimental)
+
+To evaluate speculative decoding on the Stage1 thinker, replace the
+`--deploy-config` path above with
+`vllm_omni/deploy/aura_omni_v2_2gpu_dflash.yaml`. This loads the
+[pinned Qwen3.5-9B DFlash checkpoint](https://huggingface.co/z-lab/Qwen3.5-9B-DFlash/tree/5fc3b3d474760f18c516db87d84c37edbfd3ede6)
+on GPU 1 and proposes up to three tokens per step. Leave space for the
+additional draft weights and KV cache.
+
+Compare first-audio latency, silent turns and playback completion on your
+workload. The qualification figures below apply to the original profiles.
+Switch back to `aura_omni_v2_2gpu.yaml` to disable DFlash.
+
 ### 1-GPU
 
 ```bash
@@ -107,20 +120,39 @@ vllm serve aurateam/AURA_2 --omni --trust-remote-code \
   --host 0.0.0.0 --port 8091
 ```
 
-For local checkpoints, copy the deploy file and edit each stage's `model`.
+For local checkpoints, copy the one- or two-GPU base profile and set each
+stage's `model` to its local checkpoint path. For DFlash, copy
+`aura_omni_v2_2gpu_dflash.yaml` alongside `aura_omni_v2_2gpu.yaml` so
+`base_config` resolves. Set Stage 1's `speculative_config.model` in the
+DFlash file to the local draft checkpoint and pass that file to
+`--deploy-config`.
 
 The server is ready when the log prints `Duplex warmup finished`. Startup runs
 one spoken warmup turn through all four stages.
 
-### Web demo (push-to-talk, tools)
+### Web demo (push-to-talk, VAD and tools)
 
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \
   --ws-backend ws://127.0.0.1:8091 --model aurateam/AURA_2 --port 7863
 ```
 
-Open `http://<host>:7863/`. Hold the button to talk; release to commit. The
-demo proxy runs the vision tool set (`VisionToolExecutor`) in
+Open `http://<host>:7863/` and start a session. Allow microphone and camera
+access. The demo streams audio with camera frames and uses Silero VAD by
+default. Keep the camera on during the call.
+
+- `--vad` explicitly selects Silero, which commits after about 500 ms of silence.
+- `--semantic-vad` adds Smart Turn to check whether a pause ends the utterance.
+- `--manual` restores push-to-talk. Enable the camera, hold the button while
+  speaking and release it to commit. This mode works without Silero.
+
+For hands-free use, prepare the [VAD models](../../examples/online_serving/realtime_web/README.md#aura-duplex-realtime)
+on the backend before starting a call. The smoke client below commits manually.
+To verify VAD, ask a question in the browser without pressing a talk button
+and check for `input_audio_buffer.speech_started`, `speech_stopped` and one
+`input_audio_buffer.committed` for the utterance.
+
+The demo proxy runs the vision tool set (`VisionToolExecutor`) in
 `examples/online_serving/realtime_web/tools.py`; its search tools need
 `DEEPSEEK_API_KEY`. Set `AURA_DEMO_TOOLS=safe` for the allowlisted set, or
 `AURA_DEMO_TOOLS=0` to serve without function calling.
@@ -139,8 +171,8 @@ Expected: `session.created`, then for the spoken question a
 ## Qualification evidence
 
 2-GPU latency matches the technical report
-([arXiv:2611.17048](https://arxiv.org/abs/2611.17048) §7.6) with the shipped
-profile (`enable_prefix_caching: true`, `mamba_cache_mode: align`). OmniInteract
+([arXiv:2611.17048](https://arxiv.org/abs/2611.17048) §7.6). Those runs used
+`enable_prefix_caching: true` and the historical `mamba_cache_mode: align` setting. OmniInteract
 `1q1a` videos `0002`–`0004`, after a full `0001` warmup that is not scored;
 three rounds pooled; spoken turns only; TTFT / TTFP / TPOT in ms, p50 / p90.
 
@@ -171,11 +203,10 @@ Peak memory is the `nvidia-smi` reservation set by `gpu_memory_utilization`.
 - Sizing: with Stage1 prefix caching on, c=16 keeps median TTFP ~601 ms
   (p90 ~946 ms). Lower `max_sessions` for a tighter latency target.
 - Key flags: Stage1 `async_scheduling: false` (kept as a conservative setting;
-  the MRV2 two-token processor does not read the output list), `enable_prefix_caching: true` and
-  `mamba_cache_mode: align`. `async_chunk: true` is required for Talker to
+  the MRV2 two-token processor does not read the output list) and `enable_prefix_caching: true`. `async_chunk: true` is required for Talker to
   Code2Wav audio.
-- Known limitations: no server VAD (the client commits each utterance); no
-  typed text turns; `response.cancel` is not used by the reference client.
+- Typed text turns are unsupported. The reference client does not send
+  `response.cancel`.
 
 ## Supported features
 
@@ -186,7 +217,7 @@ Peak memory is the `nvidia-smi` reservation set by `gpu_memory_utilization`.
 | Next turn while the prior reply drains | supported (`supports_concurrent_turn_requests`) |
 | CUDA graphs | supported on all stages (2-GPU profile) |
 | [Async chunk](../../docs/design/feature/async_chunk.md) | required (Talker to Code2Wav) |
-| [Prefix caching](../../docs/design/feature/prefix_caching.md) | Stage0 on; Stage1 on via native hybrid KV (`mamba_cache_mode: align`) |
+| [Prefix caching](../../docs/design/feature/prefix_caching.md) | Stage0 on; Stage1 on via native hybrid KV and GDN state |
 | Tool calls | supported (client-executed, spoken follow-up) |
 | Chat completions / offline | not supported |
 | AMD, Ascend, Intel | not qualified |

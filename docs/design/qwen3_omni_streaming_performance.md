@@ -4,12 +4,12 @@
 
 `vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
 `qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
-blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
+blocks for shared prompts. Code2Wav shares GPU 0 with the Thinker through MPS. The Talker runs on GPU 1.
 The Talker caches static text projections and fuses seeded residual-codebook
 draws. Audio starts with four codec frames and continues in 25-frame chunks.
-The default Thinker retains its 0.90 GPU memory utilization target. Earlier throughput comparisons used 0.78.
+The CUDA Thinker uses a 0.92 memory fraction to leave room for a full-context KV cache on H100 80 GB.
 
-Code2Wav retains transformer and convolution history in 32 request-owned slots.
+Code2Wav retains transformer and convolution history in 64 request-owned slots.
 A request that misses slot admission uses the windowed decoder throughout
 its stream. A sequence gap also switches the request to that decoder, which
 reconstructs history from the transmitted left-context frames. Deployments
@@ -42,6 +42,30 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 108.87 ms. Each setting completed 1,088 requests after 64 warmups.
 [Timings and paired outputs](https://github.com/psv666/vllm-omni/tree/975637d165354859ca69ba8b1396eb17430ff04a/review-3502835/seedtts)
 
+## CUDA turn serving at high concurrency
+
+The default launch captures prefill graphs through 1,024 tokens for the
+Thinker and 224 for the Talker. Deployments using `qwen3_omni_moe.yaml` as
+their `base_config` inherit these defaults. A child can replace the Talker
+compilation block or Code2Wav placement and memory budget under `stages`.
+Explicit `platforms.cuda.stages` overrides still take precedence.
+The CUDA chunk boundaries and left context stay the same.
+
+Once a non-resumable stream has finished, emitted EOS and drained its text
+queue, the Talker reuses the pad embedding. The Talker selects the final
+codec row of each request from the completed CPU snapshot and keeps only
+valid frames. Interior frames accumulate locally until a packet boundary or
+the final flush.
+
+The stages publish complete packets using the [single-consumer shared memory path](feature/omni_connectors/shared_memory_connector.md). They must share the same Linux `/dev/shm` namespace.
+
+The default CUDA deployment sets `inline_short_text` for at most three user or system messages
+of up to 2,048 characters each. Each message must be a string or one text
+part. Tools, documents, request templates and deferred multimodal inputs
+use the asynchronous path. Inline rendering preserves the cache salt and
+trades event-loop time for fewer dispatches. Check first
+audio and tail latency as well as throughput for your workload.
+
 ## Ramped streaming profiles
 
 The H200, duplex and non-CUDA deployments use the codec chunk ramp
@@ -57,12 +81,23 @@ The shared predictor keeps the upstream re-prefill helper and its default
 sampling behavior; short KV is explicitly selected by the deployment profile.
 
 Use `vllm_omni/deploy/qwen3_omni_moe_h200.yaml` for the experimental H200
-profile. Preserve a control with `code_predictor_fused_sampling=false` and
+profile. All three stages share GPU 0 under an external MPS daemon. The
+effective CUDA memory fractions are 0.60, 0.22 and 0.06. The inherited
+stage 2 CUDA budget takes precedence over the top-level 0.10. This profile
+keeps the first-frame decoder and disables incremental codec state.
+Preserve a control with `code_predictor_fused_sampling=false` and
 `codec_cudnn_benchmark=false` when C64 P99 is the primary requirement.
-cuDNN search restores process settings on exit and has startup cost. Kernel
-arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
+cuDNN search restores process settings on exit and has startup cost. Code2Wav
+skips it under `VLLM_BATCH_INVARIANT=1`: autotuning picks algorithms by
+measured time, so separate processes could decode the same codes into
+different audio, and with vLLM's per-operator TF32 settings `cudnn.flags()`
+fails on PyTorch 2.14. Kernel arithmetic is not bitwise-equivalent; the
+first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex.yaml` runs these MRv2
-stages for duplex. Qwen duplex submits each committed utterance as a new
+stages for duplex. It keeps Code2Wav on GPU 1 with the Talker for first-frame
+delivery and uses a 0.10 decoder budget. It opts out of the added prefill
+graph sizes, atomic chunk publication, compact frames and inline rendering.
+Qwen duplex submits each committed utterance as a new
 request, so it uses the turn-mode data plane. Turn-mode measurements do not
 establish duplex latency or interruption behavior.
 
@@ -103,7 +138,8 @@ Other deployments retain the regular Code2Wav path.
 
 To keep the four-frame first packet and 25-frame continuations but use the
 windowed decoder for every request, set `codec_state_slots: 0` under
-`platforms.cuda.connectors.connector_of_shared_memory.extra`.
+`platforms.cuda.connectors.connector_of_shared_memory.extra`
+in the default file or in a custom overlay.
 
 To restore the upstream ramp and direct first-frame delivery on eligible CUDA
 Talkers, place this overlay alongside `qwen3_omni_moe.yaml` or set
@@ -125,6 +161,10 @@ platforms:
           codec_state_slots: 0
           codec_chunk_ramp: [1, 2, 4, 8, 16, 25]
           talker_first_audio: true
+    stages:
+      - stage_id: 2
+        devices: "1"
+        gpu_memory_utilization: 0.1
 ```
 
 For a two-step ramp, use `codec_chunk_ramp: [1, 25]` at the same CUDA path.

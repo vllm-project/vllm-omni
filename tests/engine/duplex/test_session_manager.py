@@ -16,7 +16,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import messages as duplex_messages_module
-from vllm_omni.engine.duplex.commands import AppendAudio, CloseSession, Commit, DuplexCommand, Heartbeat
+from vllm_omni.engine.duplex.commands import AppendAudio, CloseSession, Commit, DuplexCommand, Heartbeat, UpdateSession
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig, DuplexSessionState
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
@@ -38,6 +38,8 @@ from vllm_omni.engine.duplex.events import (
     SessionCreated,
     SessionExpired,
     SessionHeartbeatAck,
+    SessionResumed,
+    SessionUpdated,
     TranscriptDelta,
 )
 from vllm_omni.engine.duplex.messages import (
@@ -384,7 +386,9 @@ class Harness:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.manager.shutdown()
 
-    async def open(self, session_id: str, config: DuplexSessionConfig | None = None) -> DuplexControlResultMessage:
+    async def open(
+        self, session_id: str, config: DuplexSessionConfig | None = None, *, wait_for_closing_slot: bool = True
+    ) -> DuplexControlResultMessage:
         limits = self.manager.runtime_config
         output_buffer = self.outputs.setdefault(
             session_id,
@@ -399,6 +403,7 @@ class Harness:
                 session_id=session_id,
                 session_config=config or DuplexSessionConfig(model="fake-model"),
                 output_buffer=output_buffer,
+                wait_for_closing_slot=wait_for_closing_slot,
             )
         )
         return await self.result()
@@ -1034,6 +1039,25 @@ async def test_resume_requires_the_expected_lease_generation() -> None:
         assert unknown.ok is False
         assert unknown.error_code == "unknown_session"
         assert unknown.lease_generation is None
+
+
+async def test_resume_reports_the_effective_pcm16_output_rate() -> None:
+    async with Harness.create() as harness:
+        sid = "sid-resume-rate"
+        assert (await harness.open(sid)).ok
+        await harness.events(sid)
+        output = {"format": {"type": "audio/pcm", "rate": 16_000}, "sample_rate_hz": 24_000}
+        harness.command(sid, UpdateSession(patch={"output_audio_format": "pcm16", "audio": {"output": output}}))
+        updated = await asyncio.wait_for(harness.outputs[sid].get(), timeout=2.0)
+        assert isinstance(updated, SessionUpdated)
+        accepted = updated.to_realtime()["session"]["audio"]["output"]
+        assert accepted["format"]["rate"] == accepted["sample_rate_hz"] == 16_000
+
+        assert (await harness.touch(sid, DuplexLeaseActivity.DETACH.value)).ok
+        result = await harness.resume(sid, expected_lease_generation=0)
+        assert result.ok and result.public_session is not None
+        resumed = SessionResumed(session_id=sid, session=result.public_session).to_realtime()
+        assert resumed["session"]["audio"]["output"] == accepted
 
 
 async def test_touch_records_activity_and_detach_marks_the_lease_detached() -> None:

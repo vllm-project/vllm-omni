@@ -63,11 +63,12 @@ def test_model_prepares_factors_once_for_all_local_layers(monkeypatch):
     HunyuanImage3ForConditionalGeneration._replace_rotary_embeddings(wrapper)
     rope = model.shared_rotary_emb
     assert all(layer.self_attn.rotary_emb is rope for layer in layers)
-    prepare = Mock(wraps=rope.cos_sin)
-    monkeypatch.setattr(rope, "cos_sin", prepare)
+    prepare = Mock(wraps=rope.prepare_factors)
+    monkeypatch.setattr(rope, "prepare_factors", prepare)
     monkeypatch.setattr(vendored, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     vendored.HunYuanModel.forward(model, None, positions, None, inputs_embeds=hidden)
-    prepare.assert_called_once_with(positions)
+    prepare.assert_called_once_with(positions, hidden.dtype)
     factors = layers[0].call_args.args[0]
-    assert isinstance(factors, tuple)
+    assert factors.positions is positions
+    assert factors.cos.dtype == hidden.dtype
     assert layers[1].call_args.args[0] is factors

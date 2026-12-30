@@ -293,7 +293,7 @@ def test_moe_adapter_fails_before_dense_layers_are_wrapped_without_token_capacit
     )()
     with pytest.raises(
         RuntimeError,
-        match="request-time MoE adapters cannot use the native path",
+        match="MoE LoRA is unavailable because its token capacity was not configured",
     ):
         manager._replace_layers_with_lora(peft_helper)
 
@@ -372,7 +372,7 @@ def test_rejected_moe_adapter_preserves_cache_active_adapter_and_rank(monkeypatc
     for _ in range(2):
         with pytest.raises(
             RuntimeError,
-            match="request-time MoE adapters cannot use the native path",
+            match="MoE LoRA is unavailable because its token capacity was not configured",
         ):
             manager.set_active_adapter(moe_request, lora_scale=1.0)
         assert _state() == state_before_rejection
@@ -418,16 +418,19 @@ def test_dense_only_adapter_still_wraps_without_moe_token_capacity(monkeypatch):
         dtype=torch.bfloat16,
     )
 
-    peft_helper = type(
-        "_PH",
-        (),
-        {"r": 1, "target_modules": ["foo"]},
-    )()
-    manager._replace_layers_with_lora(peft_helper)
+    dense = LoRAModel(1, rank=2, loras=_DummyLM(rank=2).loras)
+    helper = SimpleNamespace(r=2, target_modules=["foo"])
+    monkeypatch.setattr(manager, "_load_adapter", lambda request: (dense, helper))
+    manager.set_active_adapter(_dummy_lora_request(1), lora_scale=0.5)
 
+    assert manager._active_adapter_id == 1
+    assert manager._moe_punica_wrapper is None
     assert wrapped_names == ["FakeLinearBase"]
     assert isinstance(pipeline.transformer.foo, _DummyBaseLayerWithLoRA)
     assert isinstance(pipeline.transformer.experts, _TargetMoERunner)
+    (weights,) = pipeline.transformer.foo.set_calls
+    assert torch.all(weights[0] == 1)
+    assert torch.all(weights[1] == 0.5)
 
 
 def test_moe_punica_initializes_public_mapping_metadata(monkeypatch):
