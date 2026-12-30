@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import math
-import os
 from collections.abc import Iterable
 from typing import Any
 
@@ -1197,8 +1196,6 @@ class WanTransformer3DModel(nn.Module):
         WanTransformerBlocks run as one stage with no cache backend: cache hooks may keep block
         inputs, which the deferred path updates in place. Otherwise the original block path runs.
         """
-        if os.environ.get("VLLM_OMNI_WAN_DEFER_FFN_RESIDUAL", "1").strip().lower() in ("0", "false", "off"):
-            return False
         blocks = self.blocks[self.start_layer : self.end_layer]
         if len(blocks) == 0 or self.start_layer != 0 or self.end_layer != len(self.blocks):
             return False

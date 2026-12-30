@@ -33,7 +33,6 @@ def forward_context(monkeypatch):
     ctx = SimpleNamespace(omni_diffusion_config=SimpleNamespace(cache_backend=None))
     monkeypatch.setattr(wan, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(wan, "get_forward_context", lambda: ctx)
-    monkeypatch.delenv("VLLM_OMNI_WAN_DEFER_FFN_RESIDUAL", raising=False)
 
 
 def test_original_block_path_without_fused_consumer(monkeypatch, forward_context):
@@ -44,10 +43,7 @@ def test_original_block_path_without_fused_consumer(monkeypatch, forward_context
 
 def test_deferral_with_fused_consumer(monkeypatch, forward_context):
     monkeypatch.setattr(wan, "has_fused_add_layernorm_consumer", lambda linear: True)
-    model = _model()
-    assert model._defer_ffn_residual()
-    monkeypatch.setenv("VLLM_OMNI_WAN_DEFER_FFN_RESIDUAL", "0")
-    assert not model._defer_ffn_residual()
+    assert _model()._defer_ffn_residual()
 
 
 def test_no_fused_consumer_on_this_build_unless_xpu_kernel_present():
