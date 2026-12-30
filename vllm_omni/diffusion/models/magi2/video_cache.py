@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""Reuse MAGI-2 video KV while recomputing audio and text on Cache-DiT hits."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from vllm.logger import init_logger
+
+from .parallel import gather_sequence
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    from .modeling import Magi2Transformer
+
+logger = init_logger(__name__)
+
+
+class VideoCachePlan:
+    """Keep the original middle blocks available when Cache-DiT wraps the stack."""
+
+    def __init__(self, model: Magi2Transformer, config: DiffusionCacheConfig) -> None:
+        layout = model.layout
+        if layout.tp.world_size != 1 or layout.outer.world_size != 1 or layout.overlap or layout.advanced:
+            raise ValueError("magi2_audio_never_skip requires TP1 and pure Ulysses without overlap chunks")
+        if (
+            not config.scm_steps_mask
+            or config.scm_steps_policy != "static"
+            or config.force_refresh_step_hint is not None
+        ):
+            raise ValueError("magi2_audio_never_skip requires a static scm_steps_mask without forced refresh")
+        self.mask = tuple(config.scm_steps_mask)
+        self.first = config.Fn_compute_blocks
+        self.end = len(model.layers) - config.Bn_compute_blocks
+        if not 0 < self.first < self.end < len(model.layers):
+            raise ValueError("magi2_audio_never_skip requires nonempty front, middle and back blocks")
+        self.layers = tuple(model.layers)[self.first : self.end]
+        model.layers[self.end].register_forward_pre_hook(self._before_back)
+
+    def _before_back(self, module: torch.nn.Module, args: tuple) -> None:
+        """Replay in layer order before the back block's offload wrapper waits for its weights."""
+        hidden, _, ctx = args
+        cache = ctx.video_cache
+        if cache is not None and cache.plan is self and not self.mask[ctx.step_index]:
+            cache.replay(hidden, ctx.step_index)
+
+
+class VideoCache:
+    """Cache video KV per Ulysses head and shard the last rank's audio/text suffix for replay."""
+
+    def __init__(
+        self,
+        model: Magi2Transformer,
+        plan: VideoCachePlan,
+        coords: torch.Tensor,
+        modality: torch.Tensor,
+        valid: int,
+        video_rows: int,
+    ) -> None:
+        from .modeling import TEXT, VIDEO, ForwardContext
+
+        self.plan = plan
+        self.group = group = model.layout.sp
+        self.video_rows = video_rows
+        self.rows = valid - video_rows
+        self.offset = video_rows - (group.world_size - 1) * (len(modality) // group.world_size)
+        if self.offset < 0 or self.rows <= 0:
+            raise ValueError("magi2_audio_never_skip requires the audio/text suffix to fit on the last rank")
+        ids = modality[video_rows:valid]
+        if (ids == VIDEO).any() or (ids[1:] < ids[:-1]).any():
+            raise ValueError("magi2_audio_never_skip requires video followed by audio and text without references")
+        self.pad = -self.rows % group.world_size
+        share = (self.rows + self.pad) // group.world_size
+        local = slice(group.rank * share, (group.rank + 1) * share)
+        self.ctx = ForwardContext(F.pad(ids, (0, self.pad), value=TEXT)[local], self.rows, [share] * group.world_size)
+        self.rope = model.pre_adapter.rope(F.pad(coords[video_rows:valid], (0, 0, 0, self.pad))[local])
+        self.kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.suffix: torch.Tensor | None = None
+
+    def before_layer(self, index: int, step: int) -> tuple[VideoCache, int] | None:
+        """Capture the last full step before each run of cache hits."""
+        plan = self.plan
+        if not plan.mask[step]:
+            if index == plan.first:
+                raise RuntimeError(f"MAGI-2 expected a Cache-DiT hit at step {step}")
+        elif plan.first <= index < plan.end and step + 1 < len(plan.mask) and not plan.mask[step + 1]:
+            return self, index
+        return None
+
+    def capture(self, index: int, k: torch.Tensor, v: torch.Tensor) -> None:
+        """Own the post-RoPE prefix before the copy engine reuses its temporary buffers."""
+        self.kv[index] = (k[: self.video_rows].clone(), v[: self.video_rows].clone())
+
+    def save_suffix(self, hidden: torch.Tensor) -> None:
+        if self.group.rank == self.group.world_size - 1:
+            self.suffix = hidden[self.offset : self.offset + self.rows].clone()
+
+    def replay(self, hidden: torch.Tensor, step: int) -> None:
+        """Replace the predicted non-video rows before the first back block."""
+        group = self.group
+        owner = group.world_size - 1
+        suffix = self.suffix
+        self.suffix = None
+        if group.world_size > 1:
+            assert group.group is not None
+            if suffix is None:
+                suffix = hidden.new_empty((self.rows, hidden.shape[1]))
+            dist.broadcast(suffix, src=dist.get_global_rank(group.group, owner), group=group.group)
+        assert suffix is not None
+        local = F.pad(suffix, (0, 0, 0, self.pad)).chunk(group.world_size)[group.rank]
+        for index, layer in enumerate(self.plan.layers, self.plan.first):
+            self.ctx.replay_kv = self.kv[index]
+            local = layer(local, self.rope, self.ctx)
+        self.ctx.replay_kv = None
+        updated = gather_sequence(local, self.ctx.split_sizes, group)
+        if group.rank == owner:
+            hidden[self.offset : self.offset + self.rows].copy_(updated[: self.rows])
+        if group.rank == 0:
+            logger.info("MAGI-2 recomputed %d audio/text rows against cached video KV at step %d", self.rows, step)
+        if step + 1 == len(self.plan.mask) or self.plan.mask[step + 1]:
+            self.kv.clear()

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Configuration types and conversion helpers for Cache-DiT."""
 
@@ -50,10 +50,22 @@ class CacheDiTConfig:
     scm_steps_policy: str = "dynamic"
     force_refresh_step_hint: int | None = None
     force_refresh_step_policy: str = "once"
+    scm_steps_mask: tuple[int, ...] | None = None
 
     @classmethod
     def from_diffusion_config(cls, config: DiffusionCacheConfig) -> CacheDiTConfig:
         """Project the shared config onto fields consumed by Cache-DiT."""
+
+        mask = config.scm_steps_mask
+        if mask is not None:
+            if config.scm_steps_mask_policy is not None:
+                raise ValueError("Specify only one of scm_steps_mask and scm_steps_mask_policy")
+            if config.scm_steps_policy not in ("static", "dynamic"):
+                raise ValueError("scm_steps_mask requires scm_steps_policy to be static or dynamic")
+            if not isinstance(mask, list) or not mask or any(type(bit) is not int or bit not in (0, 1) for bit in mask):
+                raise ValueError("scm_steps_mask must be a non-empty list of integers 0 or 1")
+            if mask[0] != 1:
+                raise ValueError("scm_steps_mask must start with 1 to populate the cache")
 
         return cls(
             Fn_compute_blocks=config.Fn_compute_blocks,
@@ -65,6 +77,7 @@ class CacheDiTConfig:
             enable_taylorseer=config.enable_taylorseer,
             taylorseer_order=config.taylorseer_order,
             scm_steps_mask_policy=config.scm_steps_mask_policy,
+            scm_steps_mask=tuple(mask) if mask is not None else None,
             scm_steps_policy=config.scm_steps_policy,
             force_refresh_step_hint=config.force_refresh_step_hint,
             force_refresh_step_policy=config.force_refresh_step_policy,

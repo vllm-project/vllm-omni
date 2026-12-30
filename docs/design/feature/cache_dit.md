@@ -340,6 +340,16 @@ Complete examples in the codebase:
 | **MammothModa2** | `cachedit.model_specific::enable_cache_for_mammothmoda2` | Sub-stack + paired CFG | Generation-runner pipeline; lifecycle owned by `pipeline_mammothmoda2_dit.py` |
 | **Stable Diffusion 3.5** | `cachedit.backend::set_separate_cfg` | Per-request CFG flag | Default enabler; `pipeline_sd3.py` sets the flag for every request |
 
+For MAGI-2 Base text-to-video, `magi2_audio_never_skip` requires an explicit
+static [step mask](../../user_guide/diffusion/cache_acceleration/cache_dit.md#3-scm-step-computation-masking)
+and nonempty front, middle and back blocks. Before a run of cache hits,
+each Ulysses rank saves its video KV heads after RoPE and head exchange.
+On a hit, the last rank broadcasts the audio and text rows from the front
+blocks. All ranks run the middle blocks on these rows against the saved
+video KV. The last rank replaces the predicted audio and text rows before
+the back blocks. The packed request metadata owns the KV buffers and
+releases them after each run of hits or when the request is discarded.
+
 ---
 
 ## Summary

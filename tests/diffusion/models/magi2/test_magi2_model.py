@@ -84,12 +84,20 @@ def _oracle(config: Magi2Config | None = None) -> Magi2Transformer:
 
 
 def _inputs(
-    padding: int = 3, *, width: int = 64, video_rows: int = 20, audio_rows: int = 8, text_rows: int = 6
+    padding: int = 3,
+    *,
+    width: int = 64,
+    video_rows: int = 20,
+    audio_rows: int = 8,
+    text_rows: int = 6,
+    references: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Rows in pipeline order: video, audio, text, reference audio, reference video, then TEXT padding."""
 
     generator = torch.Generator(device="cpu").manual_seed(113)
-    kinds = [VIDEO] * video_rows + [AUDIO] * audio_rows + [TEXT] * text_rows + [AUDIO, AUDIO, VIDEO]
+    kinds = [VIDEO] * video_rows + [AUDIO] * audio_rows + [TEXT] * text_rows
+    if references:
+        kinds += [AUDIO, AUDIO, VIDEO]
     valid = len(kinds)
     modality = torch.tensor(kinds + [TEXT] * padding)
     # The token rows are drawn first, so they are the same for every amount of padding.
@@ -196,6 +204,85 @@ def test_padding_rows_leave_the_tokens_unchanged():
     assert torch.equal(actual[:valid], expected[:valid])
 
 
+@torch.no_grad()
+def _check_video_cache(model: Magi2Transformer, oracle: Magi2Transformer) -> None:
+    """Compare suffix replay with a dense pass that freezes the video input to each middle layer."""
+    import cache_dit
+
+    from vllm_omni.diffusion.cache.cachedit.model_specific import enable_cache_for_magi2
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+    from vllm_omni.diffusion.models.magi2.video_cache import VideoCachePlan
+
+    video = 48
+    x, text, coords, ids, times, valid = _inputs(padding=2, video_rows=video, references=False)
+    config = DiffusionCacheConfig(
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+        max_warmup_steps=1,
+        scm_steps_mask=[1, 0, 0, 1],
+        scm_steps_policy="static",
+    )
+    model.video_cache_plan = VideoCachePlan(model, config)
+    pipe = type("Magi2VideoTestPipeline", (), {"transformer": model})()
+    result = enable_cache_for_magi2(pipe, config)
+    rows = []
+    hook = model.layers[1].register_forward_hook(lambda _, args, out: rows.append(len(out)))
+    before_back = []
+    back_hook = model.layers[-1].register_forward_pre_hook(lambda *_: before_back.append(len(rows)))
+    try:
+        result.refresh(pipe, 4, verbose=False)
+        metadata = model.prepare_metadata(coords, ids, valid, video)
+        ctx, rope, _, _ = oracle.prepare_metadata(coords, ids, valid, video)
+        for step in range(4):
+            x[ids == AUDIO] += 0.25
+            actual = model(x, text, coords, ids, times, valid, video_rows=video, packed_metadata=metadata)
+
+            hidden = oracle.pre_adapter(x, text, ctx)
+            hidden[:, :_TIME_CHANNELS] = times
+            front = oracle.layers[0](hidden, rope, ctx)
+            hidden = front
+            if step == 0:
+                frozen = []
+            for i, layer in enumerate(oracle.layers[1:-1]):
+                if step == 0:
+                    frozen.append(hidden[:video])
+                elif step in (1, 2):
+                    hidden = torch.cat((frozen[i], hidden[video:]))
+                hidden = layer(hidden, rope, ctx)
+            if step == 0:
+                residual = hidden[:video] - front[:video]
+            elif step in (1, 2):
+                hidden = torch.cat((front[:video] + residual, hidden[video:]))
+            expected = oracle.post_adapter(oracle.layers[-1](hidden, rope, ctx), ctx)
+            torch.testing.assert_close(actual[:valid], expected[:valid], atol=2e-5, rtol=2e-4)
+        degree = model.layout.sp.world_size
+        suffix = (valid - video + degree - 1) // degree
+        assert rows == [len(ids) // degree, suffix, suffix, len(ids) // degree]
+        assert before_back == [1, 2, 3, 4]
+    finally:
+        back_hook.remove()
+        hook.remove()
+        cache_dit.disable_cache(result.targets[0])
+
+
+def test_video_cache_recomputes_audio_and_text():
+    _check_video_cache(_oracle(), _oracle())
+
+
+def test_video_cache_rejects_adaptive_schedule_and_missing_back_blocks():
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+    from vllm_omni.diffusion.models.magi2.video_cache import VideoCachePlan
+
+    model = _oracle()
+    config = DiffusionCacheConfig(scm_steps_mask=[1, 0], Bn_compute_blocks=1)
+    with pytest.raises(ValueError, match="static"):
+        VideoCachePlan(model, config)
+    config.scm_steps_policy = "static"
+    config.Bn_compute_blocks = 0
+    with pytest.raises(ValueError, match="back blocks"):
+        VideoCachePlan(model, config)
+
+
 def _distributed_worker(rank: int, rendezvous: str, checkpoint_dir: str) -> None:
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=_WORLD_SIZE)
@@ -228,6 +315,8 @@ def _distributed_worker(rank: int, rendezvous: str, checkpoint_dir: str) -> None
                 assert model.load_weights(dense, expert_checkpoint_dir=checkpoint_dir) == set(model.state_dict())
                 with torch.no_grad():
                     actual = model(*inputs)
+                if layout_name == "sp4":
+                    _check_video_cache(model, oracle)
 
             max_abs_error = (actual - expected).abs().max()
             dist.all_reduce(max_abs_error, op=dist.ReduceOp.MAX)

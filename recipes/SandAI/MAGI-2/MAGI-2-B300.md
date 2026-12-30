@@ -49,6 +49,79 @@ curl -sS --noproxy localhost --fail-with-body -X DELETE \
   http://localhost:8000/v1/videos/VIDEO_ID
 ```
 
+## Ten-second clips with Sol-Attn and Cache-DiT
+
+For text-to-video with audio, this optional configuration keeps all 40
+DiT layers on eight B300 GPUs. FlashInfer packs the routed experts into
+NVFP4 at load time. The other weights remain in BF16. Stop the previous
+server, [check FlashInfer and host RAM](MAGI-2-CUDA.md#start-a-server)
+and [install Sol-Attn and CuTe DSL](MAGI-2-CUDA.md#sol-serving-results).
+
+```console
+CACHE_CONFIG='{
+  "Fn_compute_blocks":2, "Bn_compute_blocks":2,
+  "max_warmup_steps":8, "max_continuous_cached_steps":2,
+  "residual_diff_threshold":0.08,
+  "enable_taylorseer":true, "taylorseer_order":2,
+  "scm_steps_mask":[1,1,1,1,1,1,1,1,0,1,0,0,1,0,0,1],
+  "scm_steps_policy":"static"
+}'
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  PYTORCH_ALLOC_CONF=expandable_segments:True,pinned_use_cuda_host_register:True,pinned_num_register_threads:4 \
+  vllm serve /models/MAGI-2 --omni --model-class-name Magi2VideoPipeline \
+  --host 127.0.0.1 --port 8000 \
+  --num-gpus 8 --tensor-parallel-size 1 --ulysses-degree 8 --ulysses-a2a-backend auto \
+  --text-encoder-tp-size 8 --vae-patch-parallel-size 8 --vae-parallel-mode tile --vae-use-tiling \
+  --dtype bfloat16 --enforce-eager --max-num-seqs 1 \
+  --moe-backend flashinfer_cutedsl --diffusion-quantization-config '{"moe":"nvfp4_per_token"}' \
+  --diffusion-attention-config.per_role.self.backend SOL_ATTN \
+  --custom-pipeline-args '{"magi2_sol_dense_steps":3,"magi2_audio_never_skip":true}' \
+  --cache-backend cache_dit --cache-config "$CACHE_CONFIG" \
+  --enable-cache-dit-summary --enable-execution-summary \
+  --init-timeout 3200 --stage-init-timeout 2800
+```
+
+After the [health check](MAGI-2-CUDA.md#check-the-server) returns 200,
+send exactly 16 steps to match the mask.
+
+```console
+curl -sS --noproxy 127.0.0.1 --fail-with-body http://127.0.0.1:8000/v1/videos \
+  --form-string 'prompt=Wind moves the branches in a blue forest. Leaves rustle and a bird calls.' \
+  -F seconds=10 -F size=1280x720 -F fps=25 -F num_inference_steps=16 -F seed=42 \
+  -o t2va.job.json
+```
+
+[Poll and download](MAGI-2-requests.md#poll-and-download), then
+[check the MP4](MAGI-2-requests.md#check-the-output) for 250 frames at
+25 fps and 44.1 kHz stereo audio. Repeat the request after it finishes
+and compare `inference_time_s` separately from the first request.
+
+### Check the cache schedule
+
+The [SGLang MAGI-2 Fast recipe](https://github.com/sgl-project/sglang/blob/e19fb0f1ff3da9553346485c6c81dddc386a5d10/docs/cookbook/diffusion/SandAI/MAGI-2.mdx#L290-L354)
+uses `magi2_s5` (W8-S5). Its `fast` cache alias selects six skips.
+The table compares the 16-step settings. Step indices start at zero.
+
+| Setting | SGLang Fast on B300 | vLLM-Omni command above |
+| --- | --- | --- |
+| GPUs and routed experts | 4 GPUs, FP8 | 8 GPUs, NVFP4 |
+| Self-attention | Dense steps 0–2, then Sol with tau 1 | Same dense prefix and tau |
+| Video cache hits | 8, 10, 11, 13, 14 | Same five zeros in the static mask |
+| Video prediction | TaylorSeer order 2 | TaylorSeer order 2 |
+| Audio and text | Recompute with cached video KV when memory permits | Recompute with GPU-resident video KV |
+
+Check for `"cached_steps": 5` in the `OmniExecution` summary and a
+`MAGI-2 recomputed` log entry at each of the five steps. The first and last
+two layers still process every token. The middle 36 layers update audio
+and text using the most recent full step's video keys and values. For
+this clip the keys and values alone require about 3.9 GiB per GPU.
+
+Use pure Ulysses without overlap chunks. The audio and text rows must
+fit on the last rank. This mode accepts text only. For references, or
+to check motion, speech and timing against a same-seed reference, use
+the [dense BF16 server](#online-serving). Matching the cache schedule
+does not guarantee identical output across kernels or precisions.
+
 ## Offline generation
 
 Stop the server to free the GPUs. Run this command from the repository root.

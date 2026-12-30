@@ -64,6 +64,69 @@ def test_incompatible_sol_interface_fails_at_selection(monkeypatch):
         resolve({"per_role": {"self": "SOL_ATTN"}})
 
 
+def test_sol_dense_steps_require_sol_and_a_nonnegative_integer():
+    from vllm_omni.diffusion.models.magi2.pipeline import _sol_dense_steps
+
+    config = SimpleNamespace(custom_pipeline_args={}, additional_config={})
+    assert _sol_dense_steps(config, None) == 0
+    for invalid in (-1, True, 1.5, "3"):
+        config.custom_pipeline_args["magi2_sol_dense_steps"] = invalid
+        with pytest.raises(ValueError, match="non-negative integer"):
+            _sol_dense_steps(config, approx_attention.sol_attention)
+    config.custom_pipeline_args["magi2_sol_dense_steps"] = 3
+    with pytest.raises(ValueError, match="SOL_ATTN"):
+        _sol_dense_steps(config, None)
+    assert _sol_dense_steps(config, approx_attention.sol_attention) == 3
+
+
+def test_sol_dense_prefix_restarts_at_step_zero():
+    layer = Magi2AttentionKernel(BaseParallel(_SINGLE, _SINGLE))
+    layer.sol_dense_steps = 3
+    q = torch.zeros(3, 2, 8)
+    k = q[:, :1]
+    v = torch.ones_like(k)
+    layer.approximate = Mock(__name__="sol_attention", return_value=(torch.zeros_like(q[:2]), torch.zeros(2, 2)))
+    metadata = AttentionMetadata(extra={"magi2_valid": 2, "magi2_video_rows": 1, "magi2_sinks": torch.zeros(2)})
+    for step in (0, 1, 2, 3, 5, 0):
+        metadata.extra["magi2_step_index"] = step
+        result = layer(q, k, v, metadata)
+        torch.testing.assert_close(result[:2], torch.full_like(q[:2], 2 / 3 if step < 3 else 0))
+        assert not result[2:].count_nonzero()
+    assert layer.approximate.call_count == 2
+
+
+def test_musa_fused_ulysses_respects_video_kv_capture_and_replay(monkeypatch):
+    from vllm_omni.diffusion.models.magi2 import modeling
+    from vllm_omni.diffusion.models.magi2.layers.musa import sage_attention_ops, sage_ulysses_ops
+
+    group = replace(_SINGLE, world_size=2)
+    layer = Magi2AttentionKernel(BaseParallel(group, group), sage_attention=True)
+    q = torch.zeros(2, 2, 8)
+    k = torch.zeros_like(q)
+    v = torch.ones_like(q)
+    fused = Mock(return_value=q)
+    monkeypatch.setattr(current_omni_platform, "is_musa", lambda: True)
+    monkeypatch.setattr(sage_attention_ops, "is_musa_sage_attention_enabled", lambda query: False)
+    monkeypatch.setattr(sage_ulysses_ops, "is_musa_sage_ulysses_enabled", lambda query: True)
+    monkeypatch.setattr(sage_ulysses_ops, "ulysses_fp8_sage_attention_with_sink", fused)
+
+    def local(q, k, v, sinks, valid, layout, attend, block, **kwargs):
+        return attend(q, k, v, sinks, valid)
+
+    monkeypatch.setattr(modeling, "distributed_attention", local)
+    metadata = AttentionMetadata(extra={"magi2_valid": 2, "magi2_sinks": torch.zeros(2)})
+    layer(q, k, v, metadata)
+    fused.assert_called_once()
+    cache = Mock()
+    metadata.extra["magi2_capture_kv"] = (cache, 3)
+    layer(q, k, v, metadata)
+    cache.capture.assert_called_once_with(3, k, v)
+    del metadata.extra["magi2_capture_kv"]
+    metadata.extra["magi2_replay_kv"] = (k[:1], v[:1])
+    torch.testing.assert_close(layer(q, k, v, metadata), torch.full_like(q, 0.75))
+    fused.assert_called_once()
+
+
 def fake_gpu(monkeypatch, major):
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda: SimpleNamespace(major=major, minor=0))

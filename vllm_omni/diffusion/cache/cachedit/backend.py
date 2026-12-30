@@ -283,9 +283,23 @@ def _build_cache_context_refresh(
     ) -> None:
         transformer = get_pipeline_transformer(pipeline)
 
-        # Cache-DiT has no predefined SCM mask for these small step counts.
-        scm_supported_steps = num_inference_steps >= 8 or num_inference_steps in (4, 6)
-        if projected_config.scm_steps_mask_policy is None or not scm_supported_steps:
+        mask = projected_config.scm_steps_mask
+        if mask is not None and len(mask) == num_inference_steps:
+            steps_mask = list(mask)
+        elif projected_config.scm_steps_mask_policy is not None and (
+            num_inference_steps >= 8 or num_inference_steps in (4, 6)
+        ):
+            steps_mask = cache_dit.steps_mask(
+                mask_policy=projected_config.scm_steps_mask_policy,
+                total_steps=num_inference_steps,
+            )
+        else:
+            if mask is not None:
+                logger.warning(
+                    "Ignoring %d-entry scm_steps_mask for %d steps. Using dynamic caching.",
+                    len(mask),
+                    num_inference_steps,
+                )
             if projected_config.force_refresh_step_hint is not None:
                 # Cache-DiT's ``once`` policy clears the hint after it fires.
                 # Reapply it at every request boundary so a repeated request
@@ -306,10 +320,7 @@ def _build_cache_context_refresh(
 
         refresh_config = DBCacheConfig().reset(
             num_inference_steps=num_inference_steps,
-            steps_computation_mask=cache_dit.steps_mask(
-                mask_policy=projected_config.scm_steps_mask_policy,
-                total_steps=num_inference_steps,
-            ),
+            steps_computation_mask=steps_mask,
             steps_computation_policy=projected_config.scm_steps_policy,
         )
         if projected_config.force_refresh_step_hint is not None:

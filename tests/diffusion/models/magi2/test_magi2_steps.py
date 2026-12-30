@@ -498,6 +498,19 @@ def test_admission_rejects_inconsistent_schedule(overrides, step):
         prepare(request)
 
 
+def test_video_cache_requires_a_matching_schedule_and_text_input(pipeline):
+    config = SimpleNamespace(cache_backend="cache_dit", cache_config=SimpleNamespace(scm_steps_mask=[1, 0, 1]))
+    prepare = get_magi2_video_pre_process_func(config)
+    request = OmniDiffusionRequest(request_id="mask", prompt="snow", sampling_params=_state().sampling)
+    assert prepare(request) is request
+    request.sampling_params.num_inference_steps = 4
+    with pytest.raises(OmniClientError, match="scm_steps_mask"):
+        prepare(request)
+    pipeline._audio_never_skip = True
+    with pytest.raises(OmniClientError, match="text-to-video"):
+        pipeline(_batch(_state(image=True)))
+
+
 @pytest.mark.parametrize("component", ["transformer", "_decode_video", "_decode_audio"])
 def test_request_error_releases_residuals_before_recovery(pipeline, monkeypatch, component):
     import cache_dit
