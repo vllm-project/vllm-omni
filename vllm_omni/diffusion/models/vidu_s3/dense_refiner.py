@@ -378,7 +378,6 @@ class RefinerAttention(nn.Module):
         if fused is not None:
             q, k = fused
         else:
-            # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
             q = apply_rotary(
                 q,
                 video_rope,

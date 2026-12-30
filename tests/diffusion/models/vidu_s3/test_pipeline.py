@@ -161,6 +161,41 @@ def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
         ViduS3Pipeline(od_config=od_config)
 
 
+def test_refiner_video_qk_dispatch_and_fallback(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+
+    monkeypatch.setattr(dense_refiner, "build_vidu_attention", lambda *args, **kwargs: None)
+    layer = dense_refiner.RefinerAttention(128, 1, avatar=True, quantized=False)
+    packed = torch.randn(5, 1, 1, 3, 128, dtype=torch.bfloat16)
+    phases = RotaryPhases(torch.ones(5, 64), torch.zeros(5, 64), (32, 48, 48))
+    monkeypatch.setattr(layer, "project_qkv", lambda *args: packed)
+    monkeypatch.setattr(layer, "attend", lambda q, k, v: (q, k, v))
+    monkeypatch.setattr(layer, "project_output", lambda out, *_: out)
+    monkeypatch.setattr(dense_refiner, "apply_rotary", lambda x, *args, **kwargs: x + 1)
+    calls = []
+
+    def fused(qkv, qw, kw, rope):
+        assert qkv is packed and rope is phases
+        assert qw is layer.q_layernorm.weight and kw is layer.k_layernorm.weight
+        calls.append(True)
+        return outputs
+
+    module = SimpleNamespace(try_refiner_video_qk=fused)
+    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu.models.vidu_s3_refiner", module)
+    baseline, _ = layer(None, None, phases, None)
+    assert not calls
+    layer.fuse_video_qk = True
+    outputs = None
+    fallback, _ = layer(None, None, phases, None)
+    torch.testing.assert_close(fallback, baseline)
+    outputs = (torch.zeros_like(baseline[0]), torch.ones_like(baseline[1]))
+    actual, _ = layer(None, None, phases, None)
+    assert len(calls) == 2
+    assert actual[0] is outputs[0] and actual[1] is outputs[1]
+    assert actual[2].data_ptr() == baseline[2].data_ptr()
+
+
 @pytest.mark.parametrize("value", ["yes", True])
 def test_refiner_video_qk_option_rejects_invalid_config(tmp_path, value):
     cfg = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig())

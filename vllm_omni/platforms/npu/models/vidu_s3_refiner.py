@@ -180,7 +180,6 @@ def try_refiner_video_qk(qkv: Tensor, q_weight: Tensor, k_weight: Tensor, phases
     q, k = (qkv.new_empty((1, heads, tokens, 128)) for _ in range(2))
     block = 32
     tiles = triton.cdiv(tokens, block)
-    # Keep normalization and both split-half products in FP32 until the final BF16 store.
     _refiner_video_qk[(min(40, heads * tiles),)](
         qkv,
         q_weight,
