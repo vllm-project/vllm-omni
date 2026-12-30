@@ -75,3 +75,46 @@ def test_demand_plans_keep_each_peers_native_head_and_block_order(monkeypatch):
     assert send[1].numel() == 0
     assert receive[0].tolist() == [[0], [1]]
     assert receive[1].tolist() == [[1], [0]]
+
+
+def test_backend_owned_ring_dispatch_reaches_sparsp_only_in_pure_ring(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+    from vllm_omni.diffusion.attention.backends.sparsp_attn import SparSPAttentionBackend, SparSPAttentionImpl
+    from vllm_omni.diffusion.attention.layer import Attention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+
+    config = OmniDiffusionConfig(
+        model="test/model",
+        enforce_eager=True,
+        diffusion_attention_config={"per_role": {"ltx.video_self": {"backend": "SPARSP_ATTN"}}},
+        parallel_config=DiffusionParallelConfig(),
+    )
+    monkeypatch.setattr(SparSPAttentionBackend, "validate_available", classmethod(lambda cls: None))
+    with set_current_diffusion_config(config):
+        layer = Attention(
+            num_heads=2, head_size=64, softmax_scale=64**-0.5, causal=False, role="ltx.video_self", role_category="self"
+        )
+    seen = []
+
+    def forward(self, query, key, value, attn_metadata=None):
+        seen.append(attn_metadata)
+        return query
+
+    monkeypatch.setattr(SparSPAttentionImpl, "forward", forward)
+    strategy = SimpleNamespace(enabled=True, name="ring")
+    monkeypatch.setattr(Attention, "_get_active_parallel_strategy", lambda self: strategy)
+    query = torch.zeros(1, 64, 2, 64, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(extra={"sparsp_sharded_text_tokens": 16})
+
+    assert layer(query, query, query, metadata) is query
+    assert seen[0].extra["sparsp_sharded_text_tokens"] == 16
+
+    for strategy in (SimpleNamespace(enabled=True, name="ulysses"), SimpleNamespace(enabled=False, name="none")):
+        with pytest.raises(ValueError, match="requires an active pure Ring region"):
+            layer(query, query, query, metadata)
+    assert len(seen) == 1

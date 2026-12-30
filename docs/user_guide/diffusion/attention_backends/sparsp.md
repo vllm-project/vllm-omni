@@ -68,6 +68,13 @@ fully valid caption token budget. Video and caption lengths must each divide
 evenly across ranks, with a combined shard length divisible by 64. The optional
 padded geometry from the standalone SparSP runner is outside this adapter’s scope.
 
+For `ltx.video_self` and `hunyuan_video.video_joint`, set the Ring degree to 2
+or 4. Engine startup runs a 512×512 single-frame warmup through the adapter,
+and other degrees cannot split it into complete 64-token blocks, so the
+pipeline rejects them at load. With `ltx.video_self` and
+`placement: interval_periodic`, only degree 2 fits the warmup. Native LTX-2
+skips the warmup and has no such limit.
+
 ### Failure handling
 
 All ranks agree on buffer allocation before any K/V exchange. If one rank runs

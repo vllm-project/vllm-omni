@@ -169,6 +169,33 @@ class TestPipelineArgumentsHandling:
         prompt = call.call_args.kwargs["prompt"]
         assert (prompt.split() == ["dummy"] * 256) if warmup else (prompt == "dummy run")
 
+    @pytest.mark.parametrize(
+        "role, placement, degree, accepted",
+        [
+            ("ltx.video_self", "none", 2, True),
+            ("ltx.video_self", "auto", 4, True),
+            ("ltx.video_self", "none", 3, False),
+            ("ltx.video_self", "interval_periodic", 2, True),
+            ("ltx.video_self", "interval_periodic", 4, False),
+            ("hunyuan_video.video_joint", "interval_periodic", 4, True),
+            ("hunyuan_video.video_joint", "none", 3, False),
+            ("hunyuan_video.video_joint", "none", 8, False),
+        ],
+    )
+    def test_sparsp_ring_degree_must_fit_the_startup_warmup(self, role, placement, degree, accepted):
+        od_config = _make_od_config(
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(ring_degree=degree),
+            diffusion_attention_config=AttentionConfig(
+                per_role={role: AttentionSpec(backend="SPARSP_ATTN", sparsp={"placement": placement})}
+            ),
+        )
+        if accepted:
+            assert DiffusersAdapterPipeline(od_config=od_config)._sparsp_role == role
+        else:
+            with pytest.raises(ValueError, match="startup warmup cannot be sharded"):
+                DiffusersAdapterPipeline(od_config=od_config)
+
     @pytest.mark.parametrize("owner", ["pipeline", "vae"])
     def test_adapter_load_weights_enables_vae_slicing_and_tiling(self, mocker, owner):
         calls: list[str] = []

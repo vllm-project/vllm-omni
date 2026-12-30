@@ -310,6 +310,16 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                 or self.od_config.diffusion_attention_schedule is not None
             ):
                 raise ValueError("SparSP requires eager pure Ring inference without attention scheduling")
+            sparsp = attention_config.per_role[self._sparsp_role].sparsp
+            periodic_ltx = (
+                self._sparsp_role == "ltx.video_self" and sparsp is not None and sparsp.placement == "interval_periodic"
+            )
+            degrees = (2,) if periodic_ltx else (2, 4)
+            if pc.ring_degree not in degrees:
+                raise ValueError(
+                    f"SparSP for {self._sparsp_role} supports Ring degree {' or '.join(map(str, degrees))}: "
+                    "the 512x512 single-frame startup warmup cannot be sharded at other degrees"
+                )
         elif pc.sequence_parallel_size is not None and pc.sequence_parallel_size > 1:
             raise NotImplementedError(
                 "Sequence parallel is not supported with the diffusers backend. "
