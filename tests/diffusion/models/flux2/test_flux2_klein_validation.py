@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
+
 import pytest
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.image_processor import VaeImageProcessor
 from PIL import Image
 
+from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.flux2_klein import pipeline_flux2_klein as klein
 from vllm_omni.diffusion.models.flux2_klein.pipeline_flux2_klein import (
     Flux2ImageProcessor,
     Flux2KleinPipeline,
@@ -17,6 +21,36 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "overrides", "use_cfg"),
+    [
+        ({"is_distilled": True}, {}, False),
+        ({"is_distilled": False}, {}, True),
+        ({}, {}, True),
+        ({"is_distilled": True}, {"is_distilled": False}, True),
+        ({"is_distilled": False}, {"is_distilled": True}, False),
+    ],
+)
+def test_guidance_respects_checkpoint_and_explicit_override(tmp_path, mocker, metadata, overrides, use_cfg):
+    index = {"_class_name": "Flux2KleinPipeline", **metadata}
+    (tmp_path / "model_index.json").write_text(json.dumps(index), encoding="utf-8")
+    config = OmniDiffusionConfig(model=str(tmp_path))
+
+    mocker.patch.object(klein, "get_local_device", return_value=torch.device("cpu"))
+    mocker.patch.object(klein, "prefetch_subfolders")
+    mocker.patch.object(klein.FlowMatchEulerDiscreteScheduler, "from_pretrained")
+    mocker.patch.object(klein.Qwen2TokenizerFast, "from_pretrained")
+    mocker.patch.object(klein, "Flux2Transformer2DModel")
+    load = mocker.patch.object(klein, "from_pretrained_with_prefetch")
+    load.return_value.to.return_value.config.block_out_channels = (1, 1, 1, 1)
+    pipe = Flux2KleinPipeline(od_config=config, **overrides)
+
+    pipe._guidance_scale = 3.5
+    assert pipe.do_classifier_free_guidance is use_cfg
+    pipe._guidance_scale = 1.0
+    assert not pipe.do_classifier_free_guidance
 
 
 def _make_pipeline():
@@ -214,7 +248,12 @@ def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
     req = OmniDiffusionRequest(
         prompt={"prompt": "paint", "multi_modal_data": media},
         sampling_params=OmniDiffusionSamplingParams(
-            height=64, width=64, num_inference_steps=1, latents=torch.zeros(1, 8, 4, 4), output_type="latent"
+            height=64,
+            width=64,
+            num_inference_steps=1,
+            output_type="latent",
+            latents=torch.zeros(1, 8, 4, 4),
+            guidance_scale=3.5,
         ),
         request_id="inpaint-reference",
     )
@@ -223,6 +262,9 @@ def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
     assert [call.kwargs["image"].shape[-1] for call in pipe._encode_vae_image.call_args_list] == [64, 32]
     prediction = pipe.predict_noise_maybe_with_cfg.call_args.kwargs
     assert prediction["output_slice"] == 16
+    pipe.encode_prompt.assert_called_once()
+    assert not prediction["do_true_cfg"]
+    assert prediction["negative_kwargs"] is None
     inputs = prediction["positive_kwargs"]
     torch.testing.assert_close(inputs["img_ids"][0, :, 0], torch.tensor([0] * 16 + [10] * 16 + [20] * 8))
     torch.testing.assert_close(inputs["hidden_states"][:, 16:32], torch.ones(1, 16, 8))

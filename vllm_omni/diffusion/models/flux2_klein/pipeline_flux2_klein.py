@@ -47,6 +47,7 @@ from vllm_omni.diffusion.models.flux2_klein.flux2_klein_transformer import (
 )
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.utils.hf_utils import get_diffusion_model_index
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -203,11 +204,10 @@ class Flux2KleinPipeline(
         *,
         od_config: OmniDiffusionConfig,
         prefix: str = "",
-        is_distilled: bool = False,
+        is_distilled: bool | None = None,
     ):
         super().__init__()
         self.od_config = od_config
-        self.is_distilled = is_distilled
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=od_config.model,
@@ -221,6 +221,11 @@ class Flux2KleinPipeline(
         self._execution_device = get_local_device()
         model = od_config.model
         local_files_only = os.path.exists(model)
+
+        if is_distilled is None:
+            model_index = get_diffusion_model_index(model, revision=od_config.revision) or {}
+            is_distilled = model_index.get("is_distilled") is True
+        self.is_distilled = is_distilled
 
         # Avoid the transformers v5 multi-worker subfolder race (see
         # ``vllm_omni/diffusion/model_loader/hub_prefetch.py`` for the full
@@ -723,7 +728,7 @@ class Flux2KleinPipeline(
             raise ValueError(f"`prompt` has to be of type `str` or `list` but is {type(prompt)}")
 
         if guidance_scale is not None and guidance_scale > 1.0 and self.is_distilled:
-            logger.warning(f"Guidance scale {guidance_scale} is ignored for step-wise distilled models.")
+            logger.warning_once("Guidance scales above 1 are ignored for step-distilled FLUX.2 Klein checkpoints.")
 
     @property
     def guidance_scale(self):
