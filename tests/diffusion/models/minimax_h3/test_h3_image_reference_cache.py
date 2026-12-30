@@ -1,17 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import hashlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 from PIL import Image
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.minimax_h3 import image_reference_cache as ref
 from vllm_omni.diffusion.models.minimax_h3.image_vae import MiniMaxH3ImageVAE
+from vllm_omni.errors import OmniClientError
+from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
+@pytest.mark.cpu
+def test_large_image_key_covers_all_source_pixels():
+    image = Image.new("RGB", (1600, 1200))
+    image.putpixel((1599, 1199), (1, 2, 3))
+    digest = hashlib.sha256(image.width.to_bytes(8, "big") + image.height.to_bytes(8, "big"))
+    digest.update(image.tobytes())
+    assert ref.image_key(image, None) == digest.digest()
+
+
+@pytest.mark.cpu
+def test_invalid_cache_salt():
+    with pytest.raises(OmniClientError, match="cache_salt"):
+        ref.image_key(Image.new("RGB", (32, 32)), 123)
+
+
+@pytest.mark.cpu
 def test_cache_eviction_and_partial_miss(monkeypatch):
     im = Image.new("RGB", (32, 64))
     a = ref.image_key(im, None)
@@ -37,6 +57,7 @@ def test_cache_eviction_and_partial_miss(monkeypatch):
     assert not c.entries and c.used == 0
 
 
+@pytest.mark.cpu
 def test_sample_replays_original_rng():
     m = torch.linspace(-40, 30, 192).view(1, 48, 1, 2, 2)
     original = m.clone()
@@ -56,6 +77,7 @@ def test_sample_replays_original_rng():
     assert torch.equal(out[0], out[2]) and not torch.equal(out[0], out[1])
 
 
+@pytest.mark.cpu
 def test_text_uses_grid_and_all_deepstack_levels_without_rerunning_vision(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3 import encoder as qwen
 
@@ -103,29 +125,45 @@ def test_text_uses_grid_and_all_deepstack_levels_without_rerunning_vision(monkey
         model.encode_ids(ids, image_features=(values, []), image_grid_thw=grid)
 
 
+@pytest.mark.cpu
 def test_shared_storage_charged_once():
     merged, level = torch.ones((2, 4, 8)).unbind()
     entry = ref.ImageReference(torch.ones(2), torch.ones(3), (merged, [level]))
     assert entry.nbytes == (2 + 3 + 64) * 4
 
 
-def test_hit_does_not_reuse_the_prompt_or_noise(monkeypatch):
+@pytest.mark.parametrize(
+    "generator_device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu),
+        pytest.param(
+            "npu",
+            marks=[
+                *hardware_marks(res={"npu": "A3"}, num_cards=1),
+                pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU"),
+            ],
+        ),
+    ],
+)
+def test_reference_reuse_across_canvases(monkeypatch, generator_device):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3
 
     model = object.__new__(h3.MiniMaxH3ImagePipeline)
     torch.nn.Module.__init__(model)
     model.device = torch.device("cpu")
     model.tokenizer = object()
-    model._reference_cache = ref.ReferenceCache(1024**2)
     image = Image.new("RGB", (1024, 1024))
     request = SimpleNamespace(
         prompts=[{}], is_dummy_run=lambda: False, sampling_params=SimpleNamespace(lora_request=None)
     )
-    state = dict(canvas=(64, 64), references=[image], generator_device="cpu", seed=1, prompt="p", steps=6)
+    state = dict(references=[image], generator_device=generator_device, steps=6)
     model._parse_request = lambda req: state
-    model.vae = SimpleNamespace(
-        sample_image_moments=MiniMaxH3ImageVAE.sample_image_moments, normalize_latent=lambda x: x
-    )
+    moments = torch.zeros(1, 48, 1, 64, 64)
+    model.vae = object.__new__(MiniMaxH3ImageVAE)
+    torch.nn.Module.__init__(model.vae)
+    model.vae.encode_image_moments = lambda image, group: moments
+    model.vae.normalize_latent = lambda x: x
+    model._vae_group = None
     monkeypatch.setattr(ref.dist, "all_reduce", lambda *args, **kwargs: None)
     monkeypatch.setattr(h3, "_dit_cpu_rank_world", lambda: (None, 0, 4))
     monkeypatch.setattr(h3, "check_request_cancellation", lambda: None)
@@ -135,40 +173,61 @@ def test_hit_does_not_reuse_the_prompt_or_noise(monkeypatch):
         lambda tokenizer, *, prompt, image_token_counts: (torch.tensor([ord(prompt)]), torch.tensor([1]), 1),
     )
     computes = []
-    samples = []
+    rng_states = []
+    rows = []
 
     def compute(prompt, original, bounded):
         computes.append(prompt)
-        entry = ref.ImageReference(torch.zeros(1, 48, 1, 64, 64), torch.tensor([[1, 2, 2]]), (torch.zeros(1, 8), []))
+        entry = ref.ImageReference(moments, torch.tensor([[1, 2, 2]]), (torch.zeros(1, 8), []))
         return entry, (torch.tensor([ord(prompt)]), torch.tensor([1]), 1, {})
 
-    model._compute_reference = compute
+    def sample(params, *, generator):
+        latent = MiniMaxH3ImageVAE.sample_image_moments(params, generator=generator)
+        rng_states.append(generator.get_state().clone())
+        return latent
+
+    def capture(latent, grid):
+        packed = h3.MiniMaxH3ImagePipeline._reference_rows(model, latent, grid)
+        rows.append(packed)
+        return packed
 
     class StopBeforeDenoiseError(Exception):
         pass
 
-    def encode(prompt, refs, *, prepared, reference):
-        assert prepared[0].item() == ord(prompt)
+    def encode(prompt, refs, *, prepared=None, reference=None):
+        if model._reference_cache is not None:
+            assert prepared[0].item() == ord(prompt)
         raise StopBeforeDenoiseError
 
-    model._encode_text = encode
-
-    def capture(latent, grid):
-        samples.append(latent)
-        return torch.zeros(1024, 96)
-
+    model._compute_reference = compute
+    model.vae.sample_image_moments = sample
     model._reference_rows = capture
-    for seed, prompt, salt in [(1, "p", "u"), (2, "q", "u"), (1, "r", "u"), (1, "s", "v")]:
-        state.update(seed=seed, prompt=prompt)
-        request.prompts[0]["cache_salt"] = salt
-        with pytest.raises(StopBeforeDenoiseError):
-            model.forward(request)
-    assert computes == ["p", "s"]
-    assert not torch.equal(samples[0], samples[1])
-    assert torch.equal(samples[0], samples[2])
+    model._encode_text = encode
+    requests = [
+        (64, 1, "p", "u"),
+        (96, 1, "q", "u"),
+        (64, 1, "r", "u"),
+        (64, 2, "s", "u"),
+        (64, 1, "t", "v"),
+    ]
+    for cache in (None, ref.ReferenceCache(1024**2)):
+        model._reference_cache = cache
+        for width, seed, prompt, salt in requests:
+            state.update(canvas=(width, 64), seed=seed, prompt=prompt)
+            request.prompts[0]["cache_salt"] = salt
+            with pytest.raises(StopBeforeDenoiseError):
+                model.forward(request)
+    assert computes == ["p", "t"]
+    assert torch.equal(rows[0], rows[2]) and not torch.equal(rows[0], rows[3])
+    n = len(requests)
+    for values in (rows, rng_states):
+        assert len(values) == 2 * n
+        for off, on in zip(values[:n], values[n:], strict=True):
+            assert torch.equal(off, on)
 
 
 @pytest.mark.parametrize("mode", ["disabled", "dummy", "adapter", "multiple", "text"])
+@pytest.mark.cpu
 def test_ineligible_requests_keep_original_reference_path(monkeypatch, mode):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3
 
@@ -201,6 +260,7 @@ def test_ineligible_requests_keep_original_reference_path(monkeypatch, mode):
         model.forward(request)
 
 
+@pytest.mark.cpu
 def test_weight_reload_clears_entries_before_loading():
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3
 

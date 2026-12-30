@@ -12,6 +12,8 @@ import torch
 import torch.distributed as dist
 from PIL import Image
 
+from vllm_omni.errors import OmniClientError
+
 
 @dataclass(frozen=True)
 class ImageReference:
@@ -28,10 +30,19 @@ class ImageReference:
 
 def image_key(image: Image.Image, salt: str | None) -> bytes:
     """The caller has already applied EXIF orientation and converted to RGB."""
+    if salt is not None and not isinstance(salt, str):
+        raise OmniClientError("cache_salt must be a string")
     digest = hashlib.sha256()
     digest.update(image.width.to_bytes(8, "big"))
     digest.update(image.height.to_bytes(8, "big"))
-    digest.update(image.tobytes())
+    # VAE and vision resize independently. Hash the source RGB in strips to bound temporary storage.
+    rows = max(1, (4 * 1024**2) // (3 * image.width))
+    if image.height <= rows:
+        digest.update(image.tobytes())
+    else:
+        for top in range(0, image.height, rows):
+            strip = image.crop((0, top, image.width, min(top + rows, image.height)))
+            digest.update(strip.tobytes())
     if salt is not None:
         digest.update(b"\x01" + salt.encode())
     return digest.digest()
