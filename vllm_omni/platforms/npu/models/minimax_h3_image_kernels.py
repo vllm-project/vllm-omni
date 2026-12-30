@@ -86,9 +86,9 @@ def _internal_format_enabled() -> bool | None:
 
 @cache
 def _mindiesd_ffn() -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor | None] | None:
-    """Resolve the optional full FFN only when MindIE SD can report kernel eligibility."""
+    """Let the optional MindIE SD kernel decline without running its generic fallback."""
     try:
-        from mindiesd.layers.eagle_ffn_linear import _supports_910b3_swiglu, eagle_ffn_linear
+        from mindiesd.layers import try_eagle_swiglu_ffn
     except ImportError:
         return None
 
@@ -97,9 +97,8 @@ def _mindiesd_ffn() -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torc
         if x.ndim < 2 or not x.is_contiguous():
             return None
         flat = x.flatten(0, -2)
-        if not _supports_910b3_swiglu(flat, up, down):
-            return None
-        return eagle_ffn_linear(flat, up, down, activation="swiglu", fused=True).view_as(x)
+        out = try_eagle_swiglu_ffn(flat, up, down)
+        return None if out is None else out.view_as(x)
 
     return run
 

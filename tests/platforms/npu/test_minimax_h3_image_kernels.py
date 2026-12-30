@@ -130,7 +130,7 @@ def test_image_ffn_rejects_missing_capability(monkeypatch):
 
     from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _mindiesd_ffn
 
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.eagle_ffn_linear", None)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers", None)
     assert _mindiesd_ffn.__wrapped__() is None
 
 
@@ -140,23 +140,40 @@ def test_image_ffn_uses_only_supported_inputs(monkeypatch):
 
     from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _mindiesd_ffn
 
-    layer = ModuleType("mindiesd.layers.eagle_ffn_linear")
+    layer = ModuleType("mindiesd.layers")
     up = torch.zeros(8, 4)
     down = torch.zeros(4, 4)
     x = torch.zeros(2, 3, 4)
 
-    def supports(value, w1, w2):
-        return value.shape == (6, 4) and w1 is up and w2 is down
-
-    def fused(value, w1, w2, *, activation, fused):
-        assert supports(value, w1, w2) and activation == "swiglu" and fused
+    def try_fused(value, w1, w2):
+        assert value.is_contiguous() and w1 is up and w2 is down
+        if value.shape != (6, 4):
+            return None
         return value + 1
 
-    monkeypatch.setattr(layer, "_supports_910b3_swiglu", supports, raising=False)
-    monkeypatch.setattr(layer, "eagle_ffn_linear", fused, raising=False)
+    monkeypatch.setattr(layer, "try_eagle_swiglu_ffn", try_fused, raising=False)
     monkeypatch.setitem(sys.modules, layer.__name__, layer)
     run = _mindiesd_ffn.__wrapped__()
     assert run is not None
     assert run(x[0], up, down) is None
     assert run(x.transpose(0, 1), up, down) is None
     assert torch.equal(run(x, up, down), x + 1)
+
+
+def test_image_ffn_selected_kernel_error_propagates(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _mindiesd_ffn
+
+    layer = ModuleType("mindiesd.layers")
+
+    def fail(*args):
+        raise RuntimeError("native FFN failure")
+
+    monkeypatch.setattr(layer, "try_eagle_swiglu_ffn", fail, raising=False)
+    monkeypatch.setitem(sys.modules, layer.__name__, layer)
+    run = _mindiesd_ffn.__wrapped__()
+    assert run is not None
+    with pytest.raises(RuntimeError, match="native FFN failure"):
+        run(torch.zeros(2, 4), torch.zeros(8, 4), torch.zeros(4, 4))

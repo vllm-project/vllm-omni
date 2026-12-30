@@ -121,7 +121,7 @@ def test_ffn_rejects_unsupported_plugin(monkeypatch: pytest.MonkeyPatch) -> None
 
     from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _mindiesd_ffn
 
-    layer = ModuleType("mindiesd.layers.eagle_ffn_linear")
+    layer = ModuleType("mindiesd.layers")
     monkeypatch.setattr(layer, "eagle_ffn_linear", lambda *args: None, raising=False)
     monkeypatch.setitem(sys.modules, layer.__name__, layer)
     assert _mindiesd_ffn.__wrapped__() is None
