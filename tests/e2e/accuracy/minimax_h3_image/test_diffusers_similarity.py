@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Calibrate H3-Image output similarity against the official Diffusers pipeline."""
+"""Check H3-Image output similarity against the official Diffusers pipeline."""
 
 import base64
 import io
@@ -19,7 +19,6 @@ from PIL import Image
 from tests.e2e.accuracy.helpers import (
     SimilarityThresholds,
     assert_similarity_metrics,
-    baseline_from_similarity_thresholds,
     compute_image_ssim_psnr,
     resolve_similarity_thresholds,
     write_accuracy_result,
@@ -109,23 +108,12 @@ def diffusers_reference(accuracy_artifact_root):
     cases = CASES.copy()
     if device_type == "npu":
         cases.pop("edit")
-    calibration = os.environ.get("H3_IMAGE_CALIBRATE", "1")
-    assert calibration in {"0", "1"}, "H3_IMAGE_CALIBRATE must be 0 or 1"
     policy = json.loads(Path(__file__).with_name("thresholds.json").read_text(encoding="utf-8"))
-    tables = {}
+    assert policy["status"] == "selected", "Select device-specific accuracy floors in thresholds.json"
     thresholds = {}
-    if calibration == "0":
-        assert policy["status"] == "selected", (
-            "Select device-specific bounds in thresholds.json after calibration before setting H3_IMAGE_CALIBRATE=0"
-        )
-        for task in cases:
-            tables[task] = {profile: SimilarityThresholds(**row) for profile, row in policy[task].items()}
-            floors = resolve_similarity_thresholds(tables[task])
-            assert type(floors.ssim) in (float, int) and -1 <= floors.ssim <= 1, f"Invalid SSIM floor for {task}"
-            assert type(floors.psnr) in (float, int) and math.isfinite(floors.psnr) and floors.psnr >= 0, (
-                f"Invalid PSNR floor for {task}"
-            )
-            thresholds[task] = floors
+    for task in cases:
+        table = {name: SimilarityThresholds(**row) for name, row in policy[task].items()}
+        thresholds[task] = resolve_similarity_thresholds(table)
     python = os.environ.get("H3_IMAGE_REFERENCE_PYTHON")
     assert python and Path(python).is_file(), "Source setup_reference.sh first"
     allow_patterns = [
@@ -200,9 +188,7 @@ def diffusers_reference(accuracy_artifact_root):
     return {
         "device_type": device_type,
         "cases": cases,
-        "calibration": calibration,
         "policy": policy,
-        "tables": tables,
         "thresholds": thresholds,
         "model": model,
         "revision": revision,
@@ -218,9 +204,7 @@ def diffusers_reference(accuracy_artifact_root):
 def test_diffusers_similarity(diffusers_reference, profile, profile_args):
     device_type = diffusers_reference["device_type"]
     cases = diffusers_reference["cases"]
-    calibration = diffusers_reference["calibration"]
     policy = diffusers_reference["policy"]
-    tables = diffusers_reference["tables"]
     thresholds = diffusers_reference["thresholds"]
     model = diffusers_reference["model"]
     revision = diffusers_reference["revision"]
@@ -280,7 +264,7 @@ def test_diffusers_similarity(diffusers_reference, profile, profile_args):
             model_id=MODEL_ID,
             dataset=f"image_similarity_{task}",
             metrics={"ssim": float(scores["ssim"]), "psnr": float(scores["psnr_db"])},
-            baseline=baseline_from_similarity_thresholds(tables[task]) if task in tables else None,
+            baseline=policy[task],
             result_dir=output,
             extra={
                 "profile": profile,
@@ -289,15 +273,12 @@ def test_diffusers_similarity(diffusers_reference, profile, profile_args):
                 "seed": cases[task]["seed"],
                 "revision": revision,
                 "device_type": device_type,
-                "calibration_only": calibration == "1",
                 "threshold_status": policy["status"],
             },
         )
-    if calibration == "1":
-        pytest.skip(f"Diffusers calibration collected at {output}; accuracy thresholds were not enforced.")
 
-    for task, floors in thresholds.items():
-        scores = metrics[task]
+    for task, scores in metrics.items():
+        floors = thresholds[task]
         assert_similarity_metrics(
             model_name=f"MiniMax-H3-Image {profile} {task}",
             ssim_score=float(scores["ssim"]),
