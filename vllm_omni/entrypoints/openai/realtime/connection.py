@@ -161,6 +161,10 @@ def _new_mm_hashes(engine_input: EngineInput) -> list[str]:
     ]
 
 
+class _UnmatchedToolResultsError(VLLMValidationError):
+    """This input has no renderable messages after matching tool results."""
+
+
 class _RealtimeRequestError(ValueError):
     """Realtime error carrying the OpenAI error-envelope fields."""
 
@@ -1257,18 +1261,25 @@ class OpenAIFullDuplexConnection:
 
         low = 1
         high = len(all_items)
-        feasible_index: int | None = None
+        feasible: list[types.ConversationItem] | None = None
         while low < high:
             middle = (low + high) // 2
-            items = all_items[middle:]
-            engine_input, total = await probe_prompt(items)
+            candidate = all_items[middle:]
+            try:
+                engine_input, total = await probe_prompt(candidate)
+            except _UnmatchedToolResultsError:
+                high = middle
+                continue
+            items = candidate
             if total <= target:
                 high = middle
-                feasible_index = middle
+                feasible = candidate
             else:
                 low = middle + 1
 
-        if feasible_index != low:
+        if feasible is not None:
+            return feasible
+        if low == len(all_items):
             items = all_items[low:]
             engine_input, total = await probe_prompt(items)
 
@@ -1303,21 +1314,25 @@ class OpenAIFullDuplexConnection:
             await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
             return
 
-        had_active_response = s.active_response is not None
-        try:
-            preflight_items = await self._truncate_prompt_items(response)
-        except VLLMValidationError as exc:
-            await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
-            return
-        if preflight_items is None:
-            await self._send_error(
-                "The response input exceeds the model's input token limit",
-                "invalid_request_error",
-                event_id=event.event_id,
-            )
-            return
+        active = s.active_response
+        if active is not None:
+            try:
+                initial_items = await self._truncate_prompt_items(response)
+            except VLLMValidationError as exc:
+                # A closing turn can announce a call before inserting it into
+                # history. Recheck its early result after the bounded wait below.
+                if not (isinstance(exc, _UnmatchedToolResultsError) and response.input is None and active.closing):
+                    await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
+                    return
+            else:
+                if initial_items is None:
+                    await self._send_error(
+                        "The response input exceeds the model's input token limit",
+                        "invalid_request_error",
+                        event_id=event.event_id,
+                    )
+                    return
 
-        if had_active_response:
             if s.active_response is not None:
                 if not await self._cancel_active_response(wait_for_closing=True):
                     # The previous turn's closing events are stuck (a client
@@ -1340,18 +1355,19 @@ class OpenAIFullDuplexConnection:
 
                     asyncio.create_task(_tell_client_still_finishing())
                     return
-            try:
-                preflight_items = await self._truncate_prompt_items(response)
-            except VLLMValidationError as exc:
-                await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
-                return
-            if preflight_items is None:
-                await self._send_error(
-                    "The response input exceeds the model's input token limit",
-                    "invalid_request_error",
-                    event_id=event.event_id,
-                )
-                return
+
+        try:
+            preflight_items = await self._truncate_prompt_items(response)
+        except VLLMValidationError as exc:
+            await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
+            return
+        if preflight_items is None:
+            await self._send_error(
+                "The response input exceeds the model's input token limit",
+                "invalid_request_error",
+                event_id=event.event_id,
+            )
+            return
 
         try:
             prompt = self._build_full_prompt(
@@ -1367,6 +1383,9 @@ class OpenAIFullDuplexConnection:
             return
         if response.input is None:
             s.commit_model_context_items(preflight_items)
+        else:
+            for item in response.input:
+                s.reserve_item_call_id(item)
 
         response_id = _gen_id("resp")
         submitted, invalidate_unsent = self._track_mm_submission(engine_input)
@@ -1697,7 +1716,7 @@ class OpenAIFullDuplexConnection:
                     tool_call_seen = True
                     entry = {
                         "item_id": _gen_id("item"),
-                        "call_id": tc.id or _gen_id("call"),
+                        "call_id": s.new_function_call_id(tc.id),
                         "name": tc.function.name if tc.function else None,
                         "arguments": "",
                         "output_index": next_output_index,
@@ -2509,8 +2528,11 @@ class OpenAIFullDuplexConnection:
         if effective_instructions:
             messages.append({"role": "system", "content": effective_instructions})
 
+        pending_call_ids: set[str] = set()
         for item in effective_items:
             if item.type == "function_call":
+                if item.call_id:
+                    pending_call_ids.add(item.call_id)
                 # Some chat templates iterate message content unconditionally.
                 messages.append(
                     {
@@ -2527,6 +2549,9 @@ class OpenAIFullDuplexConnection:
                 )
                 continue
             if item.type == "function_call_output":
+                if item.call_id not in pending_call_ids:
+                    continue
+                pending_call_ids.remove(item.call_id)
                 messages.append({"role": "tool", "tool_call_id": item.call_id, "content": item.output})
                 continue
 
@@ -2562,6 +2587,12 @@ class OpenAIFullDuplexConnection:
                 text = "".join(part.text for part in item.content if part.type == "input_text" and part.text)
                 if text:
                     messages.append({"role": "system", "content": text})
+
+        if not messages and any(item.type == "function_call_output" for item in effective_items):
+            raise _UnmatchedToolResultsError(
+                "No matching function call for the supplied tool results. Include the call before its result.",
+                parameter="input",
+            )
 
         # Prompt-length probes reserve output tokens themselves. Pin
         # ChatCompletionRequest.build_tok_params leaves max_output_tokens
