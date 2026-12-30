@@ -49,7 +49,9 @@ With `align_prefill_graphs`, the runner separates multiples of 16 from
 shorter rows in each tile. Rounding an unaligned batch up to an aligned
 shape can change BF16 projections and leave different KV values in
 the prefix cache. This profile limits prefill graphs to 256 scheduled
-tokens per batch, without reducing the 40960-token context. Longer
+tokens per batch, without reducing the 40960-token context. With a
+sparse or separate prefill grid, a batch that would cross an alignment
+boundary falls back instead of adding more capture sizes. Longer
 prefills use the regular forward path. A long prompt sharing a batch with
 decode uses eager execution even for a short final chunk. All-visual
 prefills with `minicpmo_visual_a16_prefill` also bypass graph replay.

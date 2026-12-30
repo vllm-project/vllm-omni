@@ -20,7 +20,7 @@ from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("sizes", [[1, 2, 4, *range(8, 100, 8), 101], [16, 48], [*range(8, 1025, 8)]])
+@pytest.mark.parametrize("sizes", [[1, 2, 4, *range(8, 100, 8), 101], [*range(8, 1025, 8)]])
 def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
     compilation = SimpleNamespace(
         cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
@@ -30,14 +30,54 @@ def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
     minicpmo_runner._align_prefill_graphs(SimpleNamespace(compilation_config=compilation))
     buckets = compilation.prefill_cudagraph_capture_token_sizes
     assert buckets == compilation.cudagraph_capture_sizes
-    if sizes == [16, 48]:
-        assert buckets == sizes
-        return
     assert buckets[-1] == compilation.max_prefill_cudagraph_capture_tokens == min(sizes[-1], 256)
     for length in range(1, buckets[-1] + 1):
         padded = next(n for n in buckets if n >= length)
         assert (length % 16 == 0) == (padded % 16 == 0)
         assert padded - length < 16
+
+
+@pytest.mark.parametrize("shared", [[16, 48], [8, 16, 32, 48]])
+def test_sparse_prefill_dispatch_preserves_alignment(monkeypatch, shared):
+    import torch
+    from vllm.v1.worker.gpu import cudagraph_utils as cg
+
+    monkeypatch.setattr(cg, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(cg.current_platform, "get_global_graph_pool", lambda: None)
+    monkeypatch.setattr(cg, "is_breakable_cudagraph_enabled", lambda _: False)
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage="llm", max_model_len=40960)
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1, data_parallel_rank=0, tensor_parallel_size=1)
+    runner.decode_query_len = 16
+    runner._visual_a16_prefill = False
+    mode = minicpmo_runner.CUDAGraphMode.FULL
+    config = SimpleNamespace(
+        model_config=runner.model_config,
+        parallel_config=runner.parallel_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=mode,
+            prefill_cudagraph_capture_token_sizes=[16, 48],
+            cudagraph_capture_sizes=shared,
+            decode_cudagraph_capture_request_sizes=[1, 3],
+        ),
+    )
+    runner._eager_prefill_sizes = minicpmo_runner._align_prefill_graphs(config)
+    manager = runner.cudagraph_manager = cg.CudaGraphManager(config, torch.device("cpu"), mode, {16: 16})
+    manager._graphs_captured = True
+    assert manager.dispatch(1, 17, None, 0).num_tokens == 48
+    for n in (16, 17, 32, 47, 48):
+        batch = SimpleNamespace(has_prefill=True, req_ids=["text"], num_tokens=n)
+        desc, _ = runner._dispatch_batch_descriptor(
+            num_reqs=1,
+            num_toks=n,
+            uniform_tok_count=None,
+            num_active_loras=0,
+            use_eager=runner._requires_eager_prefill(batch),
+            max_query_len=None,
+        )
+        assert desc.cg_mode == (mode if n in (16, 48) else minicpmo_runner.CUDAGraphMode.NONE)
+        assert desc.num_tokens == n
 
 
 @pytest.mark.parametrize(

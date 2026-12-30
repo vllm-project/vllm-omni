@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib
 import os
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -104,13 +105,13 @@ def _install_talker_static_kernel_blacklist() -> None:
     logger.info(prefix)
 
 
-def _align_prefill_graphs(config: VllmConfig) -> None:
+def _align_prefill_graphs(config: VllmConfig) -> frozenset[int]:
     compilation = config.compilation_config
     if compilation.cudagraph_mode != CUDAGraphMode.FULL:
-        return
+        return frozenset()
     sizes = compilation.prefill_cudagraph_capture_token_sizes
     if not sizes:
-        return
+        return frozenset()
     shared = sizes == compilation.cudagraph_capture_sizes
     buckets = {n for n in sizes if n <= _MAX_ALIGNED_PREFILL_TOKENS}
     limit = max(buckets, default=0)
@@ -123,10 +124,18 @@ def _align_prefill_graphs(config: VllmConfig) -> None:
     if shared:
         compilation.cudagraph_capture_sizes = compilation.prefill_cudagraph_capture_token_sizes.copy()
         compilation.max_cudagraph_capture_size = limit
+    return frozenset(
+        n
+        for prev, end in pairwise([0, *compilation.prefill_cudagraph_capture_token_sizes])
+        for n in range(prev + 1, end)
+        if n % 16 == 0 or n // 16 != end // 16
+    )
 
 
 class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     """Ascend Thinker and Talker execution policy."""
+
+    _eager_prefill_sizes: frozenset[int] = frozenset()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         cfg = kwargs.get("vllm_config") or (args[0] if args else None)
@@ -135,7 +144,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             if (cfg.additional_config or {}).get(
                 "align_prefill_graphs"
             ) is True and cfg.model_config.model_stage == "llm":
-                _align_prefill_graphs(cfg)
+                self._eager_prefill_sizes = _align_prefill_graphs(cfg)
         architectures = getattr(getattr(cfg, "model_config", None), "architectures", None) or []
         if cfg is not None and is_minicpmo_talker(cfg):
             _install_talker_static_kernel_blacklist()
@@ -245,11 +254,12 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     def _requires_eager_prefill(self, batch: BatchReqState) -> bool:
         if not batch.has_prefill or self.model_config.model_stage != "llm":
             return False
+        if self._eager_prefill_sizes and batch.num_tokens in self._eager_prefill_sizes:
+            return True
         if self._visual_a16_prefill and self._visual_a16_reqs.issuperset(batch.req_ids):
             return True
         if len(batch.req_ids) < 2:
             return False
-        # A mixed long prefill can change the stop token near the context limit.
         prefill = batch.is_prefilling_np
         return not prefill.all() and bool(
             (batch.prefill_len_np[prefill] > self.vllm_config.scheduler_config.max_num_batched_tokens).any()
