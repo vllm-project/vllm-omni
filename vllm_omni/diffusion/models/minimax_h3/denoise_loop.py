@@ -336,15 +336,20 @@ class MiniMaxH3DenoiseBranch:
         The unique tensor carries ``_h3_host_key`` so the AdaLN projection cache
         can name the step without hashing the embedding on the host.
         """
-        audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
-        sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
-        values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
-        unique = sorted({values[group] for group in self.timestep_groups_present})
+        values, unique = self.timestep_values(t_video, t_audio, imgvid_cond_timestep, audio_ref_cond_timestep)
         lookup = [unique.index(value) if value in unique else 0 for value in values]
         unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
         lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
         setattr(unique_dev, "_h3_host_key", repr(unique))
         return unique_dev, lookup_dev[self.timestep_group_dev]
+
+    def timestep_values(
+        self, t_video: float, t_audio: float, imgvid_cond_timestep: float, audio_ref_cond_timestep: float
+    ) -> tuple[list[float], list[float]]:
+        audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
+        sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
+        values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
+        return values, sorted({values[group] for group in self.timestep_groups_present})
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:
         if torch.device(self.device).type == "cuda":
@@ -654,6 +659,24 @@ def minimax_h3_denoise_loop(
             return step_profiler(step) if step_profiler is not None else nullcontext()
 
         with torch.inference_mode():
+            if (
+                num_steps > 1
+                and base is None
+                and video_edit is None
+                and audio_edit is None
+                and reference_isolation is None
+                and reference_kv_state is None
+                and getattr(model, "_hook_registry", None) is not None
+            ):
+                from vllm_omni.diffusion.cache.teacache.extractors import MiniMaxH3TeaCacheModulation
+
+                if MiniMaxH3TeaCacheModulation.supported(model):
+                    groups = {}
+                    for sigmas in zip(*(stream[1:-1] for stream in state.sigmas), strict=True):
+                        times, cond = adapter.timesteps(sigmas)
+                        _, unique = positive.timestep_values(times[0], times[1], cond[0], cond[1])
+                        groups[repr(unique)] = unique
+                    positive.static_kwargs["teacache_modulation"] = MiniMaxH3TeaCacheModulation(groups)
             sampler_object(sampler).sample(
                 MiniMaxH3ModelBatch({state: adapter}),
                 [state],
@@ -662,6 +685,7 @@ def minimax_h3_denoise_loop(
             )
     finally:
         minimax_h3_publish_denoise_progress(None, None, None)
+        positive.static_kwargs.pop("teacache_modulation", None)
         positive.static_kwargs.pop("reference_kv_state", None)
         positive.static_kwargs.pop(REFERENCE_ISOLATION_STATE, None)
         try:

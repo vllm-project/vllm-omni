@@ -1017,6 +1017,14 @@ class DistributedLayerwiseOffloadHook(ModelHook):
     #  ModelHook interface                                                #
     # ------------------------------------------------------------------ #
 
+    def any_rank_needs_weights(self, local: bool) -> bool:
+        """Agree on entering a weight transfer before any rank can bypass the block."""
+        if self.dp_size <= 1:
+            return local
+        vote = torch.tensor([int(local)], dtype=torch.int32, device=self.device)
+        torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MAX, group=self.dp_group)
+        return bool(vote.item())
+
     def _ensure_current_weights(self, *, direct_read: bool = False) -> None:
         prev = self._prev_hook
         if prev is None:
@@ -1038,10 +1046,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             )
         )
 
-        if direct_read and self.dp_size > 1:
-            vote = torch.tensor([int(needs_prefetch)], dtype=torch.int32, device=self.device)
-            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MAX, group=self.dp_group)
-            needs_prefetch = bool(vote.item())
+        if direct_read:
+            needs_prefetch = self.any_rank_needs_weights(needs_prefetch)
         if needs_prefetch:
             prev.prefetch_layer(slot, non_blocking=False)
         if needs_prefetch or direct_read or self._is_group_first or self._wait_on_consumer:

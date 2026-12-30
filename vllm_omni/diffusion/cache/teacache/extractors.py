@@ -28,6 +28,8 @@ from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MultiviewLayout
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+    from vllm_omni.diffusion.offloader import DistributedLayerwiseOffloadHook
 
 logger = init_logger(__name__)
 
@@ -153,16 +155,23 @@ class CacheContext:
             )
 
 
-def _first_block(blocks: nn.ModuleList) -> nn.Module:
-    """Prepare the first block for modulation, which bypasses its forward hooks."""
-    block = blocks[0]
+def _dlo_hook(block: nn.Module) -> "DistributedLayerwiseOffloadHook | None":
     registry = getattr(block, "_hook_registry", None)
     if registry is not None:
         from vllm_omni.diffusion.offloader import DistributedLayerwiseOffloadHook
 
         hook = registry.get_hook(DistributedLayerwiseOffloadHook._HOOK_NAME)
         if isinstance(hook, DistributedLayerwiseOffloadHook):
-            hook.prepare_for_direct_read()
+            return hook
+    return None
+
+
+def _first_block(blocks: nn.ModuleList) -> nn.Module:
+    """Prepare the first block for modulation, which bypasses its forward hooks."""
+    block = blocks[0]
+    hook = _dlo_hook(block)
+    if hook is not None:
+        hook.prepare_for_direct_read()
     return block
 
 
@@ -1521,8 +1530,60 @@ def extract_sensenova_u1_context(
     )
 
 
+class MiniMaxH3TeaCacheModulation:
+    """Own the first norm and compact attention modulation rows for one denoise pass."""
+
+    def __init__(self, groups: dict[str, list[float]]) -> None:
+        self.groups = groups
+        self.norm: nn.Module | None = None
+        self.rows: dict[str, torch.Tensor] = {}
+
+    @staticmethod
+    def supported(model: "MiniMaxH3DiTModel") -> bool:
+        from vllm.lora.layers import BaseLayerWithLoRA
+
+        from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
+
+        registry = getattr(model, "_hook_registry", None)
+        if registry is None or not isinstance(registry.get_hook(TeaCacheHook._HOOK_NAME), TeaCacheHook):
+            return False
+        first = model.blocks[0]
+        hook = _dlo_hook(first)
+        if hook is None or getattr(model.od_config.parallel_config, "tensor_parallel_size", 1) != 1:
+            return False
+        modules = (model.time_embedder, first.adaln_proj, first.norm1)
+        needs_live_weights = (
+            model.training
+            or torch.compiler.is_compiling()
+            or hasattr(model, "hyperflow_endpoint")
+            or not model.adaln_cache.max_bytes
+            or any(model.adaln_cache._has_forward_hooks(m) for m in modules)
+            or any(isinstance(layer, BaseLayerWithLoRA) for m in modules for layer in m.modules())
+        )
+        return not hook.any_rank_needs_weights(needs_live_weights)
+
+    def prefill(self, model: "MiniMaxH3DiTModel", device: torch.device) -> None:
+        """Read the live first block once, retaining no views into the rotating DLO slots."""
+        from copy import deepcopy
+
+        first = model.blocks[0]
+        self.norm = deepcopy(first.norm1)
+        values = torch.tensor([t for group in self.groups.values() for t in group], dtype=torch.float32, device=device)
+        groups = values.split([len(group) for group in self.groups.values()])
+        remaining = model.adaln_cache.max_bytes
+        for key, timesteps in zip(self.groups, groups, strict=True):
+            embedding = model.time_embedder(timesteps)
+            shift, scale, *_ = first.adaln_proj(embedding)
+            remaining -= 2 * shift.numel() * shift.element_size()
+            if remaining < 0:
+                break
+            self.rows[key] = torch.stack((shift, scale))
+
+
 def extract_minimax_h3_context(
     module: nn.Module,
+    *,
+    teacache_modulation: MiniMaxH3TeaCacheModulation | None = None,
     **kwargs: Any,
 ) -> CacheContext:
     """Extract cache context for MiniMaxH3DiTModel.
@@ -1636,9 +1697,20 @@ def extract_minimax_h3_context(
     if local_len == seq_len:
         state_combined_indices = combined_indices
 
-    first_block = _first_block(module.blocks)
-    shift_msa, scale_msa, *_ = first_block.adaln_proj(t_emb)
-    modulated_input = first_block.norm1(decoder_input)
+    host_key = getattr(unique_timesteps, "_h3_host_key", None)
+    modulation = (
+        teacache_modulation.rows.get(host_key) if teacache_modulation is not None and host_key is not None else None
+    )
+    if modulation is None:
+        first_block = _first_block(module.blocks)
+        shift_msa, scale_msa, *_ = first_block.adaln_proj(t_emb)
+        modulated_input = first_block.norm1(decoder_input)
+        if teacache_modulation is not None and teacache_modulation.norm is None:
+            teacache_modulation.prefill(module, device)
+    else:
+        assert teacache_modulation is not None and teacache_modulation.norm is not None
+        shift_msa, scale_msa = modulation.unbind()
+        modulated_input = teacache_modulation.norm(decoder_input)
     modulated_input = indexed_scale_shift_(
         modulated_input,
         shift_msa,
@@ -1661,6 +1733,8 @@ def extract_minimax_h3_context(
         return bool(decision.item())
 
     def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
+        if modulation is not None:
+            _first_block(module.blocks)
         if local_len == seq_len:
             hidden, block_rope, block_combined = module.sp_prepare(
                 decoder_input,

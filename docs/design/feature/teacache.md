@@ -112,6 +112,21 @@ reloads them if their shared slot was reused or released. Ranks that shard
 weights agree on the reload before entering AllGather. Only a full block
 forward starts the next block's transfer.
 
+For MiniMax H3 video with DLO and DiT TP size 1, the first full evaluation
+can prepare the attention shift and scale for the remaining schedule. The
+extractor keeps compact copies of these rows and the first RMSNorm for one
+denoising pass. Each lookup uses the exact sorted FP32 timesteps for the
+packed video, audio and condition rows. The extractor still normalizes the
+current input and TeaCache makes its usual decision at every evaluation.
+A hit with prepared rows needs no first-block read. A full evaluation still
+prepares the block before executing it. DLO's existing tail prefetch is unchanged.
+
+The projection table uses the H3 AdaLN byte limit as its upper bound.
+Disabling the AdaLN cache, applying forward hooks or LoRA to the conditioning
+modules, or using per-row edits or a changing branch layout keeps the direct
+read path. Sharded ranks agree on eligibility once per pass. An unplanned
+timestep group or a group outside the budget also uses the direct read path.
+
 **Example (Qwen-Image):**
 
 ```python

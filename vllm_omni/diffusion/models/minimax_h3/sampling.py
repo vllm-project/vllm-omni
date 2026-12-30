@@ -132,16 +132,20 @@ class MiniMaxH3Model:
             self._indices_branch = self.branch
         return self._indices
 
+    def timesteps(self, sigmas: tuple[float, ...]) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        times = tuple(1.0 - sigma for sigma in sigmas)
+        if isinstance(getattr(self.transformer, "hyperflow_gate", None), float):
+            times = (times[0], 1.0)
+        cond = tuple(max(t, anchor) for t, anchor in zip(times, self.cond_timesteps, strict=True))
+        return times, cond
+
     def prepare(self, evaluation: ModelEvaluation):
         """Write ``evaluation``'s latents into the reusable model rows and derive each stream's timesteps.
 
         Returns a :class:`_PreparedEvaluation`; its buffers stay valid until this request's next prediction.
         """
         rows = self.rows_for(evaluation.latents)
-        times = tuple(1.0 - sigma for sigma in evaluation.sigmas)
-        if isinstance(getattr(self.transformer, "hyperflow_gate", None), float):
-            times = (times[0], 1.0)
-        cond = tuple(max(t, anchor) for t, anchor in zip(times, self.cond_timesteps, strict=True))
+        times, cond = self.timesteps(evaluation.sigmas)
         prepared = []
         for row, mask, edit, t, c, sigma in zip(
             rows, self.masks, self.edits, times, cond, evaluation.sigmas, strict=True
