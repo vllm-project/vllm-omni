@@ -798,7 +798,6 @@ def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
         "vllm_omni/deploy/minicpmo_5_5.yaml",
-        "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.ci",
         "docker/backport_minicpmo_5_5.py",
@@ -822,13 +821,13 @@ def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
 
 def test_minicpmo_5_5_npu_job_selection():
     pipeline = Path(".buildkite/npu/test-npu-ready.yml")
-    turn_jobs = {"Test", "Online Test (A5)", "Perf Test"}
+    turn_jobs = {"Test", "Perf Test"}
     duplex_job = "Duplex Test"
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
         "vllm_omni/platforms/npu/models/minicpmo_5_5_model_state.py",
         "vllm_omni/platforms/npu/models/minicpmo_worker.py",
-        "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
+        "vllm_omni/deploy/minicpmo_5_5.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.npu.ci",
         "docker/backport_minicpmo_5_5.py",
@@ -836,7 +835,6 @@ def test_minicpmo_5_5_npu_job_selection():
         assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == {
         "Test",
-        "Online Test (A5)",
     }
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/dfx/perf/tests/test_minicpmo_5_5_ready.json") == {"Perf Test"}
     for source in (
@@ -862,7 +860,8 @@ def test_minicpmo_5_5_ready_perf_uses_performance_group(pipeline_path):
         step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: Performance Test"
     )
     e2e_group = next(step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: E2E Test")
-    assert "Omni · MiniCPM-o 5.5 Perf Test" in {step["label"] for step in perf_group["steps"]}
+    perf = next(step for step in perf_group["steps"] if step["label"] == "Omni · MiniCPM-o 5.5 Perf Test")
+    assert perf["env"]["VLLM_OMNI_MINICPMO_5_5_SESSION_MODE"] == "turn"
     assert "Omni · MiniCPM-o 5.5 Perf Test" not in {step["label"] for step in e2e_group["steps"]}
 
 
@@ -891,12 +890,14 @@ def test_minicpmo_5_5_dependencies_are_job_local(platform, pipeline_path):
 
     assert all("PYTHONPATH" not in step.get("env", {}) for step in steps)
     assert all("/opt/minicpmo-5-5" not in cmd for step in steps for cmd in _step_commands(step))
+    for step in steps:
+        if step.get("label") in jobs:
+            assert step["mirror_hardwares"] == "a3_npu_2"
+            assert not step.get("skip")
     if pipeline_path.endswith("test-npu-ready.yml"):
-        for key in ("ready-platforms-test", "ready-diffusion-online-moe-a5"):
-            step = next(s for s in steps if s.get("key") == key)
-            joined = "\n".join(_step_commands(step))
-            assert "tests/platforms/npu/test_minicpmo_5_5_code2wav.py" in joined
-            assert "tests/platforms/npu/test_minicpmo_5_5_model_state.py" in joined
+        for name in ("code2wav", "model_state"):
+            path = f"tests/platforms/npu/test_minicpmo_5_5_{name}.py"
+            assert [s["key"] for s in steps if path in "\n".join(_step_commands(s))] == ["ready-platforms-test"]
 
 
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:

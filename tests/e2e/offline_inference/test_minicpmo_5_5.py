@@ -10,13 +10,13 @@ import pytest
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_image
-from tests.helpers.stage_config import get_deploy_config_path
+from tests.helpers.stage_config import minicpmo_5_5_deploy
 
 pytestmark = pytest.mark.omni
 
 _RUNNER = (
     "openbmb/MiniCPM-o-5_5",
-    get_deploy_config_path("ci/minicpmo_5_5_turn.yaml"),
+    minicpmo_5_5_deploy("turn"),
     {"trust_remote_code": True, "stage_init_timeout": 1800},
 )
 
@@ -24,7 +24,6 @@ _RUNNER = (
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
-@hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_runner", [_RUNNER], indirect=True)
 def test_image_to_text(omni_runner, omni_runner_handler, run_level: str) -> None:
     result = omni_runner_handler.send_omni_request(

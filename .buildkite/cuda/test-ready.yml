@@ -282,6 +282,8 @@ steps:
         timeout_in_minutes: 90
         artifact_paths:
           - tests/dfx/perf/results/*.json
+        env:
+          VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: turn
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_5_5_ready.json -m 'core_model and cuda'

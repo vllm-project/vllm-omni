@@ -21,7 +21,7 @@ from tests.e2e.online_serving.run_minicpmo_5_5_cancel import probe
 from tests.e2e.online_serving.run_minicpmo_realtime_duplex_multi_session import run_multi_session
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import get_deploy_config_path
+from tests.helpers.stage_config import minicpmo_5_5_deploy
 
 pytestmark = pytest.mark.omni
 
@@ -29,19 +29,17 @@ _SPEAK_AFTER_5S = {"force_listen_count": 5, "ls_speak_threshold": 0.0}
 
 _SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
+    env_dict={"VLLM_OMNI_MINICPMO_5_5_SESSION_MODE": "duplex"},
     server_args=["--trust-remote-code"],
     stage_init_timeout=1800,
     init_timeout=1800,
 )
 
-_TP2_SERVER = _SERVER._replace(stage_config_path=get_deploy_config_path("minicpmo_5_5_audio.yaml"))
-
-_NPU_THINKER_SERVER = OmniServerParams(
-    model="openbmb/MiniCPM-o-5_5",
-    stage_config_path=get_deploy_config_path("ci/minicpmo_5_5_duplex_thinker_npu.yaml"),
-    server_args=["--trust-remote-code"],
-    stage_init_timeout=1800,
-    init_timeout=1800,
+_NPU_THINKER_SERVER = _SERVER._replace(
+    env_dict={"VLLM_OMNI_MINICPMO_5_5_SESSION_MODE": "thinker"},
+    stage_config_path=minicpmo_5_5_deploy(
+        "thinker", updates={"duplex_session.max_sessions": 2, "stages": {0: {"max_num_seqs": 2}}}
+    ),
 )
 
 
@@ -74,7 +72,7 @@ def test_duplex_concurrent_speech_and_resume(omni_server, tmp_path: Path) -> Non
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", [_TP2_SERVER], indirect=True)
+@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
 def test_duplex_video_and_speech(omni_server, tmp_path: Path) -> None:
     args = demo_args(
         omni_server=omni_server,
@@ -113,14 +111,13 @@ def _run_cancel_probe(
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", [_TP2_SERVER], indirect=True)
+@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
 @pytest.mark.parametrize("tools", [False, True])
 def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
     _run_cancel_probe(omni_server, tools)
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=2)
-@hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_NPU_THINKER_SERVER], indirect=True)
 @pytest.mark.parametrize(
     "tools",

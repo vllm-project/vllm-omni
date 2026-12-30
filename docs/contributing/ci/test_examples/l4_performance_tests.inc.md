@@ -220,7 +220,10 @@ You can add any benchmark running parameters you need here. For all optional par
 
 MiniCPM-o 4.5 and 5.5 use separate Ready Seed-TTS configurations. Each
 sweeps concurrency 1, 8 and 16 with 10, 80 and 160 prompts. The 5.5 job
-uses two devices and an eager TP2 turn profile. Setting the optional
+uses the packaged `minicpmo_5_5.yaml` on two devices. Set
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn` when running it locally, as
+both Ready jobs do. The Thinker uses TP1 on CUDA and eager TP2 on Ascend A3.
+Setting the optional
 `require_audio_coverage` flag to `true` requires positive, finite audio
 duration, time to first packet and real-time factor for every request
 at each point while hardware-specific thresholds are uncalibrated.

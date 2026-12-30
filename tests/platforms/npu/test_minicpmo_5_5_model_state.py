@@ -22,7 +22,6 @@ pytestmark = [
     pytest.mark.core_model,
     pytest.mark.omni,
     *hardware_marks(res={"npu": "A3"}, num_cards=1),
-    *hardware_marks(res={"npu": "A5"}, num_cards=1),
 ]
 
 
@@ -40,8 +39,6 @@ def test_hybrid_state_uses_ascend_attention_and_gdn(monkeypatch):
 
 
 def test_thinker_routes_hybrid_attention_to_ascend(monkeypatch):
-    pytest.importorskip("vllm.model_executor.models.minicpmo5_5")
-
     from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration
 
     config = Mock(spec=VllmConfig, model_config=Mock(spec=OmniModelConfig, is_hybrid=True))

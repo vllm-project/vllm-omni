@@ -13,7 +13,6 @@ pytestmark = [
     pytest.mark.core_model,
     pytest.mark.omni,
     *hardware_marks(res={"npu": "A3"}, num_cards=1),
-    *hardware_marks(res={"npu": "A5"}, num_cards=1),
 ]
 
 

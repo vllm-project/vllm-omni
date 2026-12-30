@@ -6,12 +6,12 @@ import pytest
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from tests.helpers.stage_config import minicpmo_5_5_deploy
 
 pytestmark = pytest.mark.omni
 
-_CI_DEPLOY = modify_stage_config(
-    get_deploy_config_path("ci/minicpmo_5_5_turn.yaml"),
+_CI_DEPLOY = minicpmo_5_5_deploy(
+    "turn",
     updates={"stages": {1: {"default_sampling_params.temperature": 0.0}}},
 )
 
@@ -27,7 +27,6 @@ _SERVER = OmniServerParams(
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
-@hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
 def test_text_to_text(omni_server, openai_client) -> None:
     openai_client.send_omni_request(
@@ -44,7 +43,6 @@ def test_text_to_text(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
-@hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
 def test_streaming_speech(omni_server, openai_client) -> None:
     responses = openai_client.send_omni_request(

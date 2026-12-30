@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_minicpmo_5_5_ready",
-    "description": "Seed-TTS turn serving on two H100s or two Ascend A3 NPUs using the shared TP2 eager ci/minicpmo_5_5_turn.yaml CI deploy (distinct from the TP1 CUDA-graph modes.turn production profile). Require valid audio duration, TTFP and RTF for every prompt at each concurrency. Latency and throughput thresholds await hardware calibration.",
+    "description": "Seed-TTS turn serving on two H100s or two Ascend A3 NPUs using minicpmo_5_5.yaml with VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn. Require valid audio duration, TTFP and RTF for every prompt at each concurrency. Latency and throughput thresholds await hardware calibration.",
     "mark": [
       {"hardware_marks": {"res": {"cuda": "H100", "npu": "A3"}, "num_cards": 2}},
       "core_model",
@@ -9,7 +9,7 @@
     ],
     "server_params": {
       "model": "openbmb/MiniCPM-o-5_5",
-      "stage_config_name": "ci/minicpmo_5_5_turn.yaml",
+      "stage_config_name": "minicpmo_5_5.yaml",
       "extra_cli_args": [
         "--trust-remote-code",
         "--stage-init-timeout", "1800",

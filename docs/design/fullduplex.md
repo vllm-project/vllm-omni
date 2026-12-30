@@ -2914,7 +2914,8 @@ for the eager TP2 Thinker with up to eight text-only sessions or
 `turn` for turn-based speech with FP16 Flow and HiFT.
 On Ascend, `turn` and `thinker` select an eager TP2 Thinker from the
 same file. The Thinker-only profile uses an 8,192-token context and
-does not require the speech decoder.
+does not require the speech decoder. The Ascend A3 cancellation test
+limits admission and scheduling to two sessions.
 
 The separate `minicpmo_5_5_audio.yaml` runs TP2 speech with an eight-session
 limit shared by all three stages. On CUDA, only the Talker enables
