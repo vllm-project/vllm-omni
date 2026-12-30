@@ -4,6 +4,14 @@ SparkStreamer-H3 turns the 33B MiniMax-H3 audio-video DiT into a 4-step
 chunk-causal streaming generator with RoLA block-sparse attention and MXFP8
 quantization-aware training (QAT).
 
+## Validation status
+
+Both profiles are experimental. Only CPU contract tests have run. Real-checkpoint
+video generation, audio output and audio-video alignment remain unverified.
+GPU memory use is unmeasured for both four-GPU Ulysses and single-card
+streaming. The AR profile sets `gpu_memory_fraction: 0.6` for KV allocation.
+This setting does not establish that a given GPU can run the model.
+
 ## Checkpoints
 
 - **Base backbone**: convert `MiniMaxAI/MiniMax-H3` to the Diffusers layout
@@ -15,7 +23,7 @@ quantization-aware training (QAT).
 - **Single-card packed merged export**: the `merged/` subfolder of
   `alibabagroup/SparkStreamer-H3-33B-158F-4Step-FP8` merges the student into
   packed MXFP8 transformer shards for block streaming from host
-  memory. GPU memory requirements have not been measured.
+  memory.
 
 ## Deploy Profiles
 
