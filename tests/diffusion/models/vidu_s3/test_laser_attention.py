@@ -11,6 +11,7 @@ import torch
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.distributed import utils
 from vllm_omni.diffusion.models.vidu_s3 import layers
+from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
 from vllm_omni.platforms.npu.models import vidu_s3
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -42,23 +43,29 @@ def test_refiner_opt_in_only(setup_laser):
     assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
 
 
-@pytest.mark.parametrize("npu", [True, False])
-def test_model_config_wiring(setup_laser, monkeypatch, npu):
-    fallback, config, _ = setup_laser
-    config.model_config["enable_refiner_laser_attention"] = True
-    monkeypatch.setattr(layers, "current_omni_platform", SimpleNamespace(is_npu=lambda: npu))
-    monkeypatch.setattr(layers, "Attention", Mock(return_value=fallback))
-    with set_current_diffusion_config(config):
-        layer = layers.select_vidu_refiner_attention(layers.build_vidu_attention(32, 128, role="vidu_s3.refiner"))
-    assert (layer is not fallback) == npu
-
-
-def test_non_a2_keeps_default(setup_laser, monkeypatch):
+@pytest.mark.parametrize(
+    "npu,a2,enabled", [(True, True, True), (True, True, False), (True, False, True), (False, False, True)]
+)
+def test_refiner_caller(setup_laser, monkeypatch, npu, a2, enabled):
     fallback, config, kernel = setup_laser
-    monkeypatch.setattr(vidu_s3, "_is_910b", lambda device: False)
-    config.model_config["enable_refiner_laser_attention"] = True
-    assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
-    kernel.assert_not_called()
+    config.model_config["enable_refiner_laser_attention"] = enabled
+    monkeypatch.setattr(vidu_s3, "_is_910b", lambda device: a2)
+    monkeypatch.setattr(layers, "current_omni_platform", SimpleNamespace(is_npu=lambda: npu))
+    factory = Mock(return_value=fallback)
+    monkeypatch.setattr(layers, "Attention", factory)
+    with torch.device("meta"), set_current_diffusion_config(config):
+        layer = RefinerAttention(4096, 32, avatar=True, quantized=False)
+        q = torch.empty(1, 32, 16539, 128, dtype=torch.bfloat16)
+    assert factory.call_args.kwargs["role"] == "vidu_s3.refiner"
+    fallback.side_effect = lambda q, k, v: q
+    out = layer.attend(q, q, q)
+    assert out.shape == (16539, 32, 1, 128)
+    if npu and a2 and enabled:
+        kernel.assert_called_once()
+        fallback.assert_not_called()
+    else:
+        fallback.assert_called_once()
+        kernel.assert_not_called()
 
 
 @pytest.mark.parametrize("soc", ["Ascend910B2C", "Ascend910B4", "Ascend910_9391", "Ascend950", "Ascend310P3"])
