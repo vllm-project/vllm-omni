@@ -153,6 +153,19 @@ class CacheContext:
             )
 
 
+def _first_block(blocks: nn.ModuleList) -> nn.Module:
+    """Prepare the first block for modulation, which bypasses its forward hooks."""
+    block = blocks[0]
+    registry = getattr(block, "_hook_registry", None)
+    if registry is not None:
+        from vllm_omni.diffusion.offloader import DistributedLayerwiseOffloadHook
+
+        hook = registry.get_hook(DistributedLayerwiseOffloadHook._HOOK_NAME)
+        if isinstance(hook, DistributedLayerwiseOffloadHook):
+            hook.prepare_for_direct_read()
+    return block
+
+
 def extract_qwen_context(
     module: nn.Module,
     hidden_states: torch.Tensor,
@@ -227,7 +240,7 @@ def extract_qwen_context(
     # ============================================================================
     # EXTRACT MODULATED INPUT (for cache decision)
     # ============================================================================
-    block = module.transformer_blocks[0]
+    block = _first_block(module.transformer_blocks)
     img_mod_params = block.img_mod(temb)
     img_mod1, _ = img_mod_params.chunk(2, dim=-1)
     img_scale1, img_shift1, _ = block._modulate(img_mod1)
@@ -534,7 +547,7 @@ def extract_zimage_context(
     # ============================================================================
     # Use the first main transformer block's modulation
     # The main layers have modulation=True and process the unified sequence
-    block = module.layers[0]
+    block = _first_block(module.layers)
     # Get modulation parameters: scale_msa, gate_msa, scale_mlp, gate_mlp
     mod_params = block.adaLN_modulation(adaln_input).unsqueeze(1).chunk(4, dim=2)
     scale_msa = 1.0 + mod_params[0]
@@ -691,7 +704,7 @@ def extract_ming_image_context(
         x_attn_mask,
         cap_attn_mask,
     )
-    block = module.layers[0]
+    block = _first_block(module.layers)
     scale_msa = 1.0 + block.adaLN_modulation(adaln_input).unsqueeze(1).chunk(4, dim=2)[0]
     modulated_input = block.attention_norm1(unified) * scale_msa
 
@@ -916,7 +929,7 @@ def extract_longcat_context(
     )
 
     # 2. Extract the modulated output from the first mm-DiT block
-    first_block = module.transformer_blocks[0]
+    first_block = _first_block(module.transformer_blocks)
     img_modulated = first_block.norm1(hidden_states, emb=temb)[0]
 
     # 3. Define the transformer execution
@@ -1028,7 +1041,7 @@ def extract_mammoth_moda2_context(
         joint_hidden_states[i, :encoder_seq_len] = text_hidden_states[i, :encoder_seq_len]
         joint_hidden_states[i, encoder_seq_len : encoder_seq_len + img_len] = img_tokens[i, :img_len]
 
-    modulated_input = module.layers[0].norm1(joint_hidden_states, temb)[0]
+    modulated_input = _first_block(module.layers).norm1(joint_hidden_states, temb)[0]
 
     def run_transformer_blocks() -> tuple[torch.Tensor]:
         h = module._apply_transformer_layers(joint_hidden_states, attention_mask, rotary_emb, temb)
@@ -1123,7 +1136,7 @@ def extract_stable_audio_context(
     # Stable Audio prepends the combined global+time embedding (`temb`) to the sequence.
     # Therefore, the standard LayerNorm applied here still captures the timestep signal
     # within the first token of the output, giving the cache discriminator the info it needs.
-    first_block = module.transformer_blocks[0]
+    first_block = _first_block(module.transformer_blocks)
     modulated_input = first_block.norm1(hidden_states)
 
     def run_transformer_blocks() -> tuple[torch.Tensor]:
@@ -1381,7 +1394,7 @@ def extract_flux_context(
     # ============================================================================
     # EXTRACT MODULATED INPUT (for cache decision)
     # ============================================================================
-    first_block = module.transformer_blocks[0]
+    first_block = _first_block(module.transformer_blocks)
     modulated_input, *_ = first_block.norm1(hidden_states, emb=temb)
 
     # ============================================================================
@@ -1463,7 +1476,7 @@ def extract_sensenova_u1_context(
         exist_gen = image_gen_indicators.any().item()
     causal_mask_mapping = attention_mask
 
-    first_layer = module.model.layers[0]
+    first_layer = _first_block(module.model.layers)
     modulated_input = first_layer.input_layernorm_mot_gen(inputs_embeds)
 
     def run_transformer_blocks():
@@ -1623,8 +1636,9 @@ def extract_minimax_h3_context(
     if local_len == seq_len:
         state_combined_indices = combined_indices
 
-    shift_msa, scale_msa, *_ = module.blocks[0].adaln_proj(t_emb)
-    modulated_input = module.blocks[0].norm1(decoder_input)
+    first_block = _first_block(module.blocks)
+    shift_msa, scale_msa, *_ = first_block.adaln_proj(t_emb)
+    modulated_input = first_block.norm1(decoder_input)
     modulated_input = indexed_scale_shift_(
         modulated_input,
         shift_msa,
@@ -1898,7 +1912,8 @@ def register_extractor(transformer_cls_name: str, extractor_fn: Callable) -> Non
         ...     # Preprocessing
         ...     temb = module.time_text_embed(timestep, guidance)
         ...     # Extract modulated input
-        ...     modulated = module.transformer_blocks[0].norm1(hidden_states, emb=temb)
+        ...     first_block = _first_block(module.transformer_blocks)
+        ...     modulated = first_block.norm1(hidden_states, emb=temb)[0]
         ...     # Define execution
         ...     def run_blocks():
         ...         h = hidden_states

@@ -1017,49 +1017,44 @@ class DistributedLayerwiseOffloadHook(ModelHook):
     #  ModelHook interface                                                #
     # ------------------------------------------------------------------ #
 
-    def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
+    def _ensure_current_weights(self, *, direct_read: bool = False) -> None:
+        prev = self._prev_hook
+        if prev is None:
+            return
         # Dynamic slot tracking: read current_slot from the previous hook's
         # _prefetched_slot (the slot where this block's data was actually
         # loaded).  This corrects the initial i%2 assignment for odd block
         # counts, where the circular tail→head prefetch would otherwise
         # collide with the head's read slot.
-        if self._prev_hook is not None and self._prev_hook._prefetched_slot is not None:
-            self.current_slot = self._prev_hook._prefetched_slot
-        weights_overwritten = (
-            self._shared_slot_owner is not None
-            and self._prev_hook is not None
-            and self._shared_slot_owner[self.current_slot] != id(self._prev_hook)
+        if prev._prefetched_slot is not None:
+            self.current_slot = prev._prefetched_slot
+        slot = self.current_slot
+        needs_prefetch = (
+            not self.is_materialized
+            or (self._shared_slot_owner is not None and self._shared_slot_owner[slot] != id(prev))
+            or (
+                self._is_group_first
+                and (self._shared_slot_group is None or self._shared_slot_group[slot] != self._group_id)
+            )
         )
 
-        # Group-first hook: check whether the shared buffer slot was
-        # overwritten by another group since our last forward.  If the
-        # slot still contains our own data (from the tail hook's async
-        # prefetch), skip the sync-prefetch and just wait for the event.
-        # A later offload_layer() can release that prefetch without clearing
-        # the group stamp, so an unmaterialized block must re-fetch.
-        if self._is_group_first and self._prev_hook is not None:
-            slot_contaminated = True
-            if self._shared_slot_group is not None:
-                slot_contaminated = weights_overwritten or self._shared_slot_group[self.current_slot] != self._group_id
-            if slot_contaminated or not self.is_materialized:
-                # Another group wrote this slot, or the stamped weights were released.
-                self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
-            elif not self.is_materialized:
-                # Component offload can clear the bindings while the tail's
-                # prefetch still owns this slot (e.g. a retry before denoise).
-                weights = self._prev_hook.gpu_buffers[self.current_slot]
-                assert weights is not None
-                self._prev_hook._bind_next_block(weights)
-            # Always wait for data to be ready (handles both sync and async paths)
-            self._prev_hook._wait_for_weights(self.current_slot)
-        elif (not self.is_materialized or weights_overwritten) and self._prev_hook is not None:
-            # A predecessor was skipped, or this block's retained view points
-            # at a slot overwritten since its previous prefetch.
-            self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
-            self._prev_hook._wait_for_weights(self.current_slot)
-        elif self._wait_on_consumer and self._prev_hook is not None:
-            self._prev_hook._wait_for_weights(self.current_slot)
+        if direct_read and self.dp_size > 1:
+            vote = torch.tensor([int(needs_prefetch)], dtype=torch.int32, device=self.device)
+            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MAX, group=self.dp_group)
+            needs_prefetch = bool(vote.item())
+        if needs_prefetch:
+            prev.prefetch_layer(slot, non_blocking=False)
+        if needs_prefetch or direct_read or self._is_group_first or self._wait_on_consumer:
+            prev._wait_for_weights(slot)
 
+    def prepare_for_direct_read(self) -> None:
+        """Make this block readable without starting the next block's transfer."""
+        self._ensure_current_weights(direct_read=True)
+        if not self.is_materialized:
+            raise RuntimeError("DLO could not materialize block weights for a direct read before forward")
+
+    def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
+        self._ensure_current_weights()
         next_slot = 1 - self.current_slot
         self.prefetch_layer(next_slot, non_blocking=True)
 

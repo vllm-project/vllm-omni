@@ -628,6 +628,29 @@ class TestFlux2Extractor(BaseExtractorTest):
             )
 
 
+@pytest.fixture
+def enable_cpu_dlo(monkeypatch):
+    from tests.diffusion.offloader.helpers import patch_offload_runtime
+    from vllm_omni.diffusion.offloader import DistributedLayerwiseOffloadBackend, OffloadConfig, OffloadStrategy
+    from vllm_omni.platforms import current_omni_platform
+
+    patch_offload_runtime(monkeypatch, current_omni_platform, synchronize=True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE, pin_cpu_memory=False),
+        torch.device("cpu"),
+    )
+
+    def enable(transformer: nn.Module) -> DistributedLayerwiseOffloadBackend:
+        pipeline = nn.Module()
+        pipeline.transformer = transformer
+        backend.enable(pipeline)
+        return backend
+
+    yield enable
+    backend.disable()
+
+
 @pytest.mark.cpu
 class TestFluxExtractor(BaseExtractorTest):
     """Test extract_flux_context function."""
@@ -713,6 +736,19 @@ class TestFluxExtractor(BaseExtractorTest):
 
         batch_size, img_seq_len, _ = sample_inputs["hidden_states"].shape
         assert context.modulated_input.shape == (batch_size, img_seq_len, flux_module.inner_dim)
+
+    @torch.no_grad()
+    def test_modulated_input_with_distributed_layerwise_offload(self, flux_module, sample_inputs, enable_cpu_dlo):
+        first, second = flux_module.transformer_blocks
+        first.norm1.linear.weight.fill_(0.02)
+        first.norm1.linear.bias.zero_()
+        expected = extract_flux_context(flux_module, **sample_inputs).modulated_input
+
+        enable_cpu_dlo(flux_module)
+        assert first.norm1.linear.weight.numel() == 0
+        actual = extract_flux_context(flux_module, **sample_inputs).modulated_input
+        torch.testing.assert_close(actual, expected)
+        assert second.norm1.linear.weight.numel() == 0
 
     def test_run_transformer_blocks_callable(self, flux_module, sample_inputs):
         """Test that run_transformer_blocks is callable."""
@@ -971,6 +1007,40 @@ class TestMiniMaxH3Extractor(BaseExtractorTest):
 
         seq_len = sample_inputs["x"].shape[1]
         assert context.modulated_input.shape == (seq_len, minimax_h3_module.hidden_size)
+
+    @torch.no_grad()
+    def test_teacache_with_distributed_layerwise_offload(
+        self, minimax_h3_module, sample_inputs, enable_cpu_dlo, mocker
+    ):
+        """The statistic needs both AdaLN and RMSNorm before the first block runs."""
+        from copy import deepcopy
+
+        from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
+        from vllm_omni.diffusion.offloader.tensor_utils import is_materialized_tensor
+
+        first = minimax_h3_module.blocks[0]
+        minimax_h3_module.blocks.append(deepcopy(first))
+        expected = extract_minimax_h3_context(minimax_h3_module, **sample_inputs)
+        expected_output = expected.postprocess(expected.run_transformer_blocks()[0])
+
+        backend = enable_cpu_dlo(minimax_h3_module)
+        assert not is_materialized_tensor(first.norm1.weight)
+        assert not is_materialized_tensor(first.adaln_proj.linear.weight)
+        hook = TeaCacheHook(TeaCacheConfig(transformer_type="MiniMaxH3DiTModel", coefficients=[0.0] * 5))
+        hook.initialize_hook(minimax_h3_module)
+        output = hook.new_forward(minimax_h3_module, **sample_inputs)
+        torch.testing.assert_close(output, expected_output)
+        state = hook.state_manager.get_state()
+        torch.testing.assert_close(state.previous_modulated_input, expected.modulated_input)
+
+        for group in backend._all_hook_groups:
+            for offload_hook in group:
+                offload_hook.offload_layer()
+        forward = mocker.spy(first, "forward")
+        hook.new_forward(minimax_h3_module, **sample_inputs)
+        forward.assert_not_called()
+        torch.testing.assert_close(state.previous_modulated_input, expected.modulated_input)
+        assert not is_materialized_tensor(minimax_h3_module.blocks[1].norm1.weight)
 
     def test_run_transformer_blocks_callable(self, minimax_h3_module, sample_inputs):
         """Test that run_transformer_blocks is callable."""

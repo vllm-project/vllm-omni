@@ -2402,6 +2402,63 @@ class TestCrossGroupSharedBuffer:
     entry, because another group may have overwritten the shared slot.
     """
 
+    @torch.no_grad()
+    def test_direct_read_recovers_overwritten_slot(self, patched_offload_runtime):
+        pipeline = _independent_projection_pipeline()
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE, pin_cpu_memory=False, dlo_use_allgather=False
+            ),
+            torch.device("cpu"),
+        )
+        first = pipeline.transformer.blocks[0]
+        first.core.weight.fill_(2.0)
+        for block in pipeline.transformer.token_refiner.blocks:
+            block.weight.zero_()
+        expected = first.core.weight.detach().clone()
+        backend.enable(pipeline)
+        try:
+            hook = first._hook_registry.get_hook(DistributedLayerwiseOffloadHook._HOOK_NAME)
+            hook.prepare_for_direct_read()
+            torch.testing.assert_close(first.core.weight, expected)
+            pipeline.transformer.token_refiner(torch.ones(1, 2))
+            assert hook.is_materialized
+            assert not torch.equal(first.core.weight, expected)
+            hook.prepare_for_direct_read()
+            torch.testing.assert_close(first.core.weight, expected)
+        finally:
+            backend.disable()
+
+    @pytest.mark.parametrize("peer_needs_prefetch", [False, True])
+    def test_direct_read_votes_before_allgather(self, patched_offload_runtime, mocker, peer_needs_prefetch):
+        """A rank with a valid slot must still join a peer's required transfer."""
+        group = object()
+        hook = DistributedLayerwiseOffloadHook(
+            next_block=nn.Linear(2, 2),
+            device=torch.device("cpu"),
+            dp_group=group,
+            dp_size=2,
+            rank=0,
+            pin_memory=False,
+            materialization_probe_tensor=torch.ones(1),
+        )
+        prev = mocker.Mock(_prefetched_slot=1)
+        hook._prev_hook = prev
+
+        def vote(tensor, *, op, group):
+            assert group is hook.dp_group and op == dist.ReduceOp.MAX
+            assert tensor.item() == 0
+            tensor.fill_(int(peer_needs_prefetch))
+
+        reduce = mocker.patch.object(dist, "all_reduce", side_effect=vote)
+        hook.prepare_for_direct_read()
+        reduce.assert_called_once()
+        if peer_needs_prefetch:
+            prev.prefetch_layer.assert_called_once_with(1, non_blocking=False)
+        else:
+            prev.prefetch_layer.assert_not_called()
+        prev._wait_for_weights.assert_called_once_with(1)
+
     def test_reenter_streamed_group_after_explicit_offload(self, patched_offload_runtime):
         pipeline = _independent_projection_pipeline()
         backend = DistributedLayerwiseOffloadBackend(
