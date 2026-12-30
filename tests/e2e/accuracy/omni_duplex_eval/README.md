@@ -35,12 +35,12 @@ to select the [duplex profile](../../../../vllm_omni/deploy/minicpmo_5_5.yaml).
 The Thinker runs on GPU 0, the Talker and vocoder share GPU 1, and the judge
 runs on GPU 2.
 
-Both workloads share a temporary deployment with `max_sessions` and all three
-`max_num_seqs` values set to 16. The Thinker uses `gpu_memory_utilization=0.94`,
-`max_num_batched_tokens=2048` and `max_model_len=32768`. The test sets
-`skip_mm_profiling=true` on the Thinker to leave room for the KV cache on
-80 GB GPUs. This skips the startup estimate for multimodal activations, so
-larger inputs can still exhaust GPU memory. The serving defaults are unchanged.
+Both workloads share the default `minicpmo_5_5.yaml` `duplex` profile with
+`max_sessions` and all three `max_num_seqs` values set to 16, TP1 Thinker
+`gpu_memory_utilization=0.94`, `max_num_batched_tokens=2048`,
+`max_model_len=32768`, and `skip_mm_profiling=true` to leave more room for
+the KV cache. Skipping multimodal profiling omits the startup estimate for
+multimodal activations, so larger inputs can still exhaust GPU memory.
 
 ```bash
 export BENCHMARK_DIR=tests/dfx/perf/results

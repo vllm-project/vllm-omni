@@ -1321,10 +1321,10 @@ def test_minicpmo_5_5_duplex_eval_session_capacity(monkeypatch):
     config = json.loads(Path(__file__).with_name("test_minicpmo_5_5_omni_duplex_eval.json").read_text())[0]
     _, replay = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
     _, _, deploy_path, overrides, extra_args, _ = replay.values[0]
-    assert deploy_path and overrides is None
+    assert deploy_path is None and overrides is None
     assert _cli_flag_names(extra_args).isdisjoint({"--deploy-config", "--stage-overrides"})
 
-    deploy = load_deploy_config(deploy_path)
+    deploy = load_deploy_config(DEPLOY_CONFIGS_DIR / "minicpmo_5_5.yaml")
     stages = merge_pipeline_deploy(MINICPMO_5_5_AUDIO_PIPELINE, deploy)
     assert deploy.duplex_session.collect_stats
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "1", "1"]
@@ -1338,6 +1338,7 @@ def test_minicpmo_5_5_duplex_eval_session_capacity(monkeypatch):
     assert thinker["max_num_batched_tokens"] == 2048
     assert thinker["max_model_len"] == 32768
     assert thinker["skip_mm_profiling"] is True
+    assert max(thinker["compilation_config"]["cudagraph_capture_sizes"]) == 16
     assert stages[2].yaml_engine_args["additional_config"]["tts_flow_steps"] == 10
 
 

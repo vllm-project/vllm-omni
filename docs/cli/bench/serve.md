@@ -746,7 +746,7 @@ model progress explicitly. Keep the clock and packet size fixed across runs.
 
 The CUDA MiniCPM-o 5.5 Omni-DuplexEval nightly
 (`tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json`)
-uses a 16-session copy of the [duplex profile](../../serving/realtime_duplex_api.md#minicpm-o-55).
+uses the default 16-session [duplex profile](../../serving/realtime_duplex_api.md#minicpm-o-55).
 The Thinker runs on GPU 0, the Talker and vocoder share GPU 1, and the VL judge
 runs on GPU 2. The NPU and AMD nightlies keep MiniCPM-o 4.5.
 Both versions measure 15 samples at concurrency 1 without judging, then replay

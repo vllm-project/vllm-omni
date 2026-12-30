@@ -27,9 +27,10 @@ pytestmark = pytest.mark.omni
 
 _SPEAK_AFTER_5S = {"force_listen_count": 5, "ls_speak_threshold": 0.0}
 
+# CUDA duplex uses the default checkpoint-discovered minicpmo_5_5.yaml duplex
+# profile (TP1 Thinker on GPU 0, Talker + vocoder on GPU 1, 16 sessions).
 _SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
-    stage_config_path=get_deploy_config_path("minicpmo_5_5_audio.yaml"),
     server_args=["--trust-remote-code"],
     stage_init_timeout=1800,
     init_timeout=1800,

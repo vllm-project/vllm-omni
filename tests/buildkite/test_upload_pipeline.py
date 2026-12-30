@@ -797,6 +797,7 @@ def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
     pipeline = Path(f".buildkite/cuda/test-{lane}.yml")
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/deploy/minicpmo_5_5.yaml",
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.ci",

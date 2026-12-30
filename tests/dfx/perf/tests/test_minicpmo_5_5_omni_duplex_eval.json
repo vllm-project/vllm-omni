@@ -11,21 +11,6 @@
     ],
     "server_params": {
       "model": "openbmb/MiniCPM-o-5_5",
-      "stage_config_name": "minicpmo_5_5.yaml",
-      "update": {
-        "duplex_session.max_sessions": 16,
-        "stages": {
-          "0": {
-            "max_num_seqs": 16,
-            "gpu_memory_utilization": 0.94,
-            "max_num_batched_tokens": 2048,
-            "max_model_len": 32768,
-            "skip_mm_profiling": true
-          },
-          "1": {"max_num_seqs": 16},
-          "2": {"max_num_seqs": 16}
-        }
-      },
       "extra_cli_args": [
         "--trust-remote-code",
         "--stage-init-timeout",
