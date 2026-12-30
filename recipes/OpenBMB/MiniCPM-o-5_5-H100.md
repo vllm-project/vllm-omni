@@ -65,6 +65,10 @@ The Talker uses CUDA graphs for decode while the Thinker and FP32 vocoder
 run in eager mode. When running multiple instances, assign each instance
 a separate pair of visible GPUs.
 
+The current TP2 speech profile has not been verified on two 80 GB H100s.
+The earlier run predates Talker ngram decoding, CUDA decode graphs, the
+4 GiB KV cache and the 13-frame opening block.
+
 On two 80 GB H100s, the speech profile at `133588dc5` completed five
 two-turn audio sessions with the bundled voice. In each of two batches
 of eight concurrent tool-enabled sessions, seven function names matched,
