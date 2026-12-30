@@ -1320,6 +1320,9 @@ class OpenAIFullDuplexConnection:
             return
         if response.input is None:
             s.commit_model_context_items(preflight_items)
+        else:
+            for item in response.input:
+                s.reserve_item_call_id(item)
 
         response_id = _gen_id("resp")
         await self._send_event(

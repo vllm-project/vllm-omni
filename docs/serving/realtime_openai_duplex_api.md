@@ -160,11 +160,11 @@ from the prompt. If nothing remains to render after omitting unmatched
 results, `response.create` returns an `invalid_request_error`.
 
 A result can arrive after the server announces a call but before it finishes
-inserting the call. Always echo the ID from the event. If a parser repeats an ID
-already issued in the session, the server assigns a fresh ID before publication.
-This holds after completion, deletion, or truncation. The server also avoids
-IDs from calls and results still in saved history, including imported items.
-This keeps late retries from answering a new call.
+inserting the call. Always echo the ID from the event. The server assigns a
+fresh ID if the parser proposes one already announced or seen in an accepted
+call or result, including explicit `response.input`. This holds after
+completion, deletion, or truncation so late replies cannot answer a new call.
+This reservation applies only to server-generated calls.
 
 Remote MCP tools are not supported. An MCP entry in `tools` or an MCP
 `tool_choice` is rejected in both `session.update` and `response.create` with

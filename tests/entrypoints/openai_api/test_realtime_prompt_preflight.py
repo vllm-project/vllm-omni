@@ -1822,6 +1822,56 @@ async def test_late_retry_cannot_answer_a_new_call_with_the_same_parser_id(monke
         session.remove_item("answer")
 
     clock = await generate(_ToolCallResponseParser())
+    expected = ["12:00"] if delete_pair else ["rain", "12:00"]
+    await _check_late_retry(connection, clock, answer, retry_first, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["deleted_call", "deleted_pair", "deleted_result", "inline"])
+@pytest.mark.parametrize("retry_first", [True, False])
+async def test_late_retry_of_import_cannot_answer_a_new_call(monkeypatch, prior, retry_first) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+    weather = types.RealtimeConversationItemFunctionCall(
+        type="function_call", id="weather", name="get_weather", arguments="{}", call_id="call_1"
+    )
+    answer = types.RealtimeConversationItemFunctionCallOutput(
+        type="function_call_output", id="answer", call_id="call_1", output="rain"
+    )
+
+    if prior == "inline":
+
+        async def generate(**kwargs):
+            yield _text_output("", [1], finish_reason="stop")
+
+        connection.engine.generate = generate
+        await connection._handle_response_create(
+            types.ResponseCreateEvent(
+                type="response.create",
+                response=types.RealtimeResponseCreateParams(input=[weather, answer], output_modalities=["text"]),
+            )
+        )
+        assert connection._response_task is not None
+        await connection._response_task
+    else:
+        items = {"deleted_call": [weather], "deleted_pair": [weather, answer], "deleted_result": [answer]}[prior]
+        for item in items:
+            await connection._handle_item_create(
+                types.ConversationItemCreateEvent(type="conversation.item.create", item=item)
+            )
+        for item in items:
+            await connection._handle_item_delete(
+                types.ConversationItemDeleteEvent(type="conversation.item.delete", item_id=item.id)
+            )
+        await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+
+    [clock] = [e for e in _websocket_events(websocket) if e["type"] == "response.function_call_arguments.done"]
+    await _check_late_retry(connection, clock, answer, retry_first, ["12:00"])
+
+
+async def _check_late_retry(connection, clock, answer, retry_first, expected):
+    session = connection.session
     retry = answer.model_copy(update={"id": "retry"})
     fresh = answer.model_copy(update={"id": "fresh", "call_id": clock["call_id"], "output": "12:00"})
     for item in [retry, fresh] if retry_first else [fresh, retry]:
@@ -1829,9 +1879,34 @@ async def test_late_retry_cannot_answer_a_new_call_with_the_same_parser_id(monke
 
     await connection._build_full_prompt(items=session.model_context_items())
     messages = connection.chat_handler.renderer.conversations[-1]
-    expected = ["12:00"] if delete_pair else ["rain", "12:00"]
     assert [m["content"] for m in messages if m["role"] == "tool"] == expected
-    assert clock["call_id"] != weather["call_id"]
+    assert clock["call_id"] != answer.call_id
+
+
+def test_rejected_import_does_not_reserve_call_id() -> None:
+    session = AudioFullDuplexSessionState()
+    session.insert_item(_message_item("duplicate"))
+    with pytest.raises(ValueError, match="already exists"):
+        session.insert_item(
+            types.RealtimeConversationItemFunctionCallOutput(
+                type="function_call_output", id="duplicate", call_id="clock", output="12:00"
+            )
+        )
+    assert session.new_function_call_id("clock") == "clock"
+
+
+@pytest.mark.asyncio
+async def test_rejected_inline_input_does_not_reserve_call_id() -> None:
+    websocket = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=websocket)
+    output = types.RealtimeConversationItemFunctionCallOutput(
+        type="function_call_output", call_id="clock", output="12:00"
+    )
+    await connection._handle_response_create(
+        types.ResponseCreateEvent(type="response.create", response=types.RealtimeResponseCreateParams(input=[output]))
+    )
+    assert _websocket_events(websocket)[-1]["type"] == "error"
+    assert connection.session.new_function_call_id("clock") == "clock"
 
 
 def test_call_id_reservation_limit_switches_to_fresh_ids(monkeypatch) -> None:
@@ -1954,8 +2029,10 @@ async def test_imported_tool_results_match_once_per_call_in_the_selected_window(
         call("a"),
         result("a", "A2"),
     ]
+    for item in items:
+        connection.session.insert_item(item)
     for start, expected in [(0, [("b", "B"), ("a", "A"), ("a", "A2")]), (1, [("b", "B"), ("a", "A2")])]:
-        await connection._build_full_prompt(items=items[start:])
+        await connection._build_full_prompt(items=connection.session.model_context_items()[start:])
         assert [
             (m["tool_call_id"], m["content"]) for m in renderer.conversations[-1] if m["role"] == "tool"
         ] == expected

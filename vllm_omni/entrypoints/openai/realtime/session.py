@@ -95,8 +95,8 @@ class AudioFullDuplexSessionState:
 
     conversation_id: str = field(default_factory=lambda: _gen_id("conv"))
     items: list[types.ConversationItem] = field(default_factory=list)
-    _issued_call_ids: set[str] | None = field(default_factory=set, init=False, repr=False)
-    _issued_call_id_bytes: int = field(default=0, init=False, repr=False)
+    _reserved_call_ids: set[str] | None = field(default_factory=set, init=False, repr=False)
+    _reserved_call_id_bytes: int = field(default=0, init=False, repr=False)
     # Valid model-context cursor states are:
     # - (None, False): include from the first retained item.
     # - (first item ID, False): include from that item onward.
@@ -113,6 +113,10 @@ class AudioFullDuplexSessionState:
 
     input_audio_buffer: bytearray = field(default_factory=bytearray)
     active_response: ActiveResponse | None = None
+
+    def __post_init__(self) -> None:
+        for item in self.items:
+            self.reserve_item_call_id(item)
 
     @property
     def output_voice(self) -> str | None:
@@ -213,6 +217,7 @@ class AudioFullDuplexSessionState:
         candidate.insert(pos, item)
         self._ensure_history_capacity(candidate)
         self.items.insert(pos, item)
+        self.reserve_item_call_id(item)
         # A past-the-end cursor only advances for an item appended after it.
         # Inserting before the end leaves the cursor past every included item.
         if self.model_context_cursor_at_end and pos == len(self.items) - 1:
@@ -222,30 +227,30 @@ class AudioFullDuplexSessionState:
             self.model_context_first_item_id = item.id
         return pos
 
-    def new_function_call_id(self, proposed: str | None) -> str:
-        """Reserve a wire ID before publication, even if the call is later deleted.
+    def reserve_item_call_id(self, item: types.ConversationItem) -> None:
+        """Exclude accepted imports from future server allocations, even after deletion."""
+        if item.type in ("function_call", "function_call_output"):
+            self._reserve_call_id(item.call_id)
 
-        The set and string sizes give a conservative estimate per session.
-        When it exceeds the history budget, release the set and use fresh IDs
-        for the rest of the session. Evicting individual IDs would let late
-        replies match newer calls.
+    def _reserve_call_id(self, call_id: str | None) -> None:
+        """Retain each ID once, including those from unsaved explicit input.
+
+        If estimated string and set sizes exceed the history budget, switch
+        permanently to fresh IDs. Eviction could let late replies answer new calls.
         """
-        issued = self._issued_call_ids
-        if issued is None:
-            return _gen_id("call")
-        if (
-            not proposed
-            or proposed in issued
-            or any(
-                item.type in ("function_call", "function_call_output") and item.call_id == proposed
-                for item in self.items
-            )
-        ):
+        reserved = self._reserved_call_ids
+        if not call_id or reserved is None or call_id in reserved:
+            return
+        reserved.add(call_id)
+        self._reserved_call_id_bytes += sys.getsizeof(call_id)
+        if self._reserved_call_id_bytes + sys.getsizeof(reserved) > MAX_HISTORY_BYTES:
+            self._reserved_call_ids = None
+
+    def new_function_call_id(self, proposed: str | None) -> str:
+        """Reserve the wire ID before the client can send an early result."""
+        if not proposed or self._reserved_call_ids is None or proposed in self._reserved_call_ids:
             proposed = _gen_id("call")
-        issued.add(proposed)
-        self._issued_call_id_bytes += sys.getsizeof(proposed)
-        if self._issued_call_id_bytes + sys.getsizeof(issued) > MAX_HISTORY_BYTES:
-            self._issued_call_ids = None
+        self._reserve_call_id(proposed)
         return proposed
 
     def insert_function_call(
@@ -286,6 +291,7 @@ class AudioFullDuplexSessionState:
         candidate[idx] = item
         self._ensure_history_capacity(candidate)
         self.items[idx] = item
+        self.reserve_item_call_id(item)
         return idx
 
     def _clear_item_metadata(self, item_id: str) -> None:
