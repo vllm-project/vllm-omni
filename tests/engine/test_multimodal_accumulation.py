@@ -190,16 +190,23 @@ def test_drain_segment_latent_ledger_preserves_non_ledger_latents():
     assert payload["latent"].shape == (3, 8)
 
 
-def test_replace_snapshot_keys_replaces_meta_token_ids_without_draining():
-    accumulated = MultimodalPayload.from_dict({"meta.listen_token_id": torch.tensor([151705])})
-    incoming = MultimodalPayload.from_dict({"meta.listen_token_id": torch.tensor([151705])})
+@pytest.mark.parametrize(
+    ("key", "initial", "updated"),
+    [
+        ("meta.listen_token_id", 151705, 151705),
+        ("meta.duplex_tools_enabled", 0, 1),
+    ],
+)
+def test_replace_snapshot_keys_replaces_persistent_snapshots_without_draining(key, initial, updated):
+    accumulated = MultimodalPayload.from_dict({key: torch.tensor([initial])})
+    incoming = MultimodalPayload.from_dict({key: torch.tensor([updated])})
     assert accumulated is not None
     assert incoming is not None
 
     replace_snapshot_keys(accumulated, incoming)
     merged = accumulated.merged_with(incoming)
 
-    assert isinstance(merged["meta.listen_token_id"], torch.Tensor)
-    assert merged["meta.listen_token_id"].tolist() == [151705]
+    assert isinstance(merged[key], torch.Tensor)
+    assert merged[key].tolist() == [updated]
     drain_delta_payload(merged)
-    assert merged["meta.listen_token_id"].tolist() == [151705]
+    assert merged[key].tolist() == [updated]
