@@ -611,8 +611,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         call_id: str,
         history_len: int,
         source_id: int | None = None,
+        name: str | None = None,
     ) -> dict[str, object]:
         """Remember the originating history position and stable source for this call."""
+        del name
         updated = dict(runtime_config)
         anchors = updated.get("qwen_call_anchors")
         copied = dict(anchors) if isinstance(anchors, Mapping) else {}

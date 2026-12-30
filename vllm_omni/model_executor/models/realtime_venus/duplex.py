@@ -249,7 +249,11 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         return {**current, _RESULTS: [record for record in _records(current) if record["generation"] > generation]}
 
     def retire_pending_function_output(
-        self, config: DuplexSessionConfig, current: Mapping[str, object]
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object]:
-        del config
+        del config, pending_call_ids
         return {**current, _RESULTS: []}

@@ -284,6 +284,8 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         "nvc_function_token",
         "nvc_function_response_consumed_generation",
         "nvc_function_fast_path",
+        "nvc_ack_continuation",
+        "nvc_ack_progress",
     )
 
     @classmethod
@@ -564,6 +566,47 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 fast_path.append(torch.tensor([flag], dtype=torch.int64))
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
+            ack_continuations = []
+            ack_progress = []
+            for info, fast_flag in zip(info_dicts, fast_path):
+                session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
+                queues = session.get("nvc_tool_ack_queues")
+                order = session.get("nvc_tool_ack_order")
+                remaining = 0
+                if isinstance(queues, dict) and isinstance(order, list):
+                    remaining = sum(
+                        len(queue)
+                        for call_id in order
+                        if isinstance(call_id, str) and isinstance(queue := queues.get(call_id), list)
+                    )
+                # This metadata is assembled immediately before sample() consumes
+                # one token. More than one token means the ACK needs another
+                # paced frame even if the client's microphone is paused. While
+                # publication is pending, sample() cannot consume the final ACK
+                # token yet, so a single remaining token also needs a paced
+                # frame. A function fast-path frame cannot consume that ACK
+                # token, so it must not charge the ACK budget or request a paced
+                # continuation.
+                pad_id = session.get("nvc_text_pad_id")
+                has_ack_words = (
+                    isinstance(queues, dict)
+                    and isinstance(order, list)
+                    and isinstance(pad_id, int)
+                    and any(
+                        isinstance(queue := queues.get(call_id), list) and any(token != pad_id for token in queue)
+                        for call_id in order
+                        if isinstance(call_id, str)
+                    )
+                )
+                awaiting_publication = bool(session.get("nvc_awaiting_publication", False))
+                needs_more = remaining > 0 if awaiting_publication else remaining > 1
+                owns_frame = bool(fast_flag.item())
+                progresses_ack = bool(has_ack_words and not awaiting_publication and not owns_frame)
+                ack_continuations.append(torch.tensor([int(needs_more and not owns_frame)], dtype=torch.int64))
+                ack_progress.append(torch.tensor([int(progresses_ack)], dtype=torch.int64))
+            if any(bool(flag.item()) for flag in ack_continuations):
+                multimodal_outputs["nvc_ack_continuation"] = ack_continuations
+                multimodal_outputs["nvc_ack_progress"] = ack_progress
             if len(info_dicts) == 1:
                 if function_tokens[0] is not None:
                     multimodal_outputs["nvc_function_token"] = function_tokens[0]
@@ -629,6 +672,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 continue
             pad_id = int(session["nvc_text_pad_id"])
             active = self._use_function_head and bool(session.get("function_call_active", False))
+            span_was_active = active
             forced = self._use_function_head and isinstance(session.get("forced_function_token"), int)
             if function_tokens is not None and not forced:
                 function_token = function_tokens[row_idx]
@@ -640,12 +684,82 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 queue = session["forced_function_tokens"]
                 if not queue or queue[0] != session["forced_function_token"]:
                     raise RuntimeError("Nemotron VoiceChat forced function-token queue lost alignment")
-            decisions.append((row_idx, request_id, session, active, forced, pad_id))
+            awaiting_publication = bool(session.get("nvc_awaiting_publication", False))
+            ends_function_call = (
+                function_tokens is not None
+                and not forced
+                and span_was_active
+                and function_tokens[row_idx] == int(session["nvc_function_eotc_id"])
+            )
+            decisions.append(
+                (row_idx, request_id, session, active, forced, awaiting_publication, ends_function_call, pad_id)
+            )
         # All rows are validated before committing any request's policy state.
         sampled = logits.argmax(dim=-1).to(dtype=torch.int32)
-        for row_idx, request_id, session, active, forced, pad_id in decisions:
-            if active or forced:
+        for (
+            row_idx,
+            request_id,
+            session,
+            active,
+            forced,
+            awaiting_publication,
+            ends_function_call,
+            pad_id,
+        ) in decisions:
+            queues = session.get("nvc_tool_ack_queues")
+            order = session.get("nvc_tool_ack_order")
+            outstanding = session.get("nvc_outstanding_tool_calls")
+            queue_valid = isinstance(queues, dict) and isinstance(order, list)
+            outstanding_valid = isinstance(outstanding, list)
+            spoken_ack = False
+            if forced:
+                # A queued tool result is authoritative.  A fast tool may
+                # return while the fixed on-hold token tail is still draining.
                 sampled[row_idx] = pad_id
+            elif awaiting_publication:
+                # The EOTC output may not have reached session publication yet,
+                # and a FIFO-queued frame can still carry the old snapshot.
+                sampled[row_idx] = pad_id
+            elif active:
+                # A new function-call span mutes this frame in the data plane.
+                # Preserve the ack queue so its unconsumed token is not lost.
+                sampled[row_idx] = pad_id
+            else:
+                if queue_valid:
+                    for call_id in order:
+                        queue = queues.get(call_id)
+                        if isinstance(queue, list) and any(token != pad_id for token in queue):
+                            # A completed phrase leaves its trailing PADs queued.
+                            # Advance to the next call's words instead of making
+                            # one call's silence block another acknowledgement.
+                            sampled[row_idx] = queue.pop(0)
+                            spoken_ack = True
+                            break
+                    if not spoken_ack:
+                        for call_id in order:
+                            queue = queues.get(call_id)
+                            if isinstance(queue, list) and queue:
+                                # Once no queue contains words, drain one PAD per
+                                # paced frame so the continuation flag can clear.
+                                sampled[row_idx] = queue.pop(0)
+                                spoken_ack = True
+                                break
+                if not spoken_ack and outstanding_valid and outstanding:
+                    # Keep the text channel silent after an ack clip drains while
+                    # a published call is still waiting for its client result.
+                    sampled[row_idx] = pad_id
+                if ends_function_call and not spoken_ack and "nvc_function_publication_generation" in session:
+                    # The first EOTC precedes publication, so the worker cannot
+                    # yet know whether this call has an ACK. Do not let an
+                    # ordinary text token leak before that decision arrives.
+                    sampled[row_idx] = pad_id
+            if ends_function_call:
+                # Frame N can speak its ACK token while EOTC is being sampled.
+                # Arm the fence only after that decision, so FIFO-queued N+1
+                # stays muted until a newer snapshot carries the publication
+                # decision for N.
+                session["nvc_publication_fence"] = int(session.get("nvc_function_publication_generation", 0))
+                session["nvc_awaiting_publication"] = True
             session["function_call_active"] = active
             # PAD must also reach the next frame's text fusion, not just the wire.
             self._duplex_previous_text_tokens[request_id] = int(sampled[row_idx].item())
@@ -714,6 +828,9 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             "nvc_function_sotc_id": sotc_id,
             "nvc_function_eotc_id": eotc_id,
             "function_call_active": False,
+            "nvc_function_publication_generation": 0,
+            "nvc_publication_fence": 0,
+            "nvc_awaiting_publication": False,
             "function_response_generation": 0,
             "forced_function_tokens": [],
         }
@@ -998,6 +1115,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             session["prefill_embeds"] = self._fuse(pad_ids, timeline, pad_ids)
             del session["prompt_ids"]
         self._sessions[request_id] = session
+        self._sync_tool_ack(session, runtime_config)
         if self._use_function_head:
             self._sync_forced_function_response(session, runtime_config)
 
@@ -1044,6 +1162,85 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 "nvc_text_pad_id": pad_id,
             },
         )
+
+    @staticmethod
+    def _sync_tool_ack(session: dict[str, Any], runtime_config: dict[str, Any]) -> None:
+        """Reconcile per-call on-hold speech with the outstanding-call ledger.
+
+        The session publishes client-declared phrases as ordered runtime batches
+        keyed by ``call_id``. The thinker adopts every generation above its
+        watermark into a per-call queue, preserving publish order. Calls removed
+        from ``nvc_outstanding_tool_calls`` by a result, cancellation, or timeout
+        also lose their queued ack here; another still-pending call keeps its
+        speech.
+        """
+        try:
+            publication_generation = int(runtime_config.get("nvc_function_publication_generation", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Nemotron VoiceChat function publication generation must be an integer") from exc
+        session["nvc_function_publication_generation"] = publication_generation
+        if session.get("nvc_awaiting_publication", False):
+            try:
+                publication_fence = int(session.get("nvc_publication_fence", publication_generation))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Nemotron VoiceChat function publication fence must be an integer") from exc
+            if publication_generation > publication_fence:
+                session["nvc_awaiting_publication"] = False
+                session["nvc_publication_fence"] = publication_generation
+
+        raw_outstanding = runtime_config.get("nvc_outstanding_tool_calls")
+        outstanding = (
+            [call for call in raw_outstanding if isinstance(call, str)] if isinstance(raw_outstanding, list) else []
+        )
+        session["nvc_outstanding_tool_calls"] = outstanding
+
+        raw_queues = session.get("nvc_tool_ack_queues")
+        queues = dict(raw_queues) if isinstance(raw_queues, dict) else {}
+        raw_order = session.get("nvc_tool_ack_order")
+        order = [call for call in raw_order if isinstance(call, str)] if isinstance(raw_order, list) else []
+        for call_id in list(queues):
+            if call_id not in outstanding:
+                queues.pop(call_id, None)
+        order = [call_id for call_id in order if call_id in outstanding and call_id in queues]
+
+        raw_batches = runtime_config.get("nvc_tool_ack_batches")
+        if isinstance(raw_batches, list):
+            batches = raw_batches
+        else:
+            batch = runtime_config.get("nvc_tool_ack_batch")
+            batches = [batch] if isinstance(batch, dict) else []
+        try:
+            watermark = int(session.get("nvc_tool_ack_generation", 0))
+        except (TypeError, ValueError):
+            return
+        new_watermark = watermark
+        for batch in batches:
+            if not isinstance(batch, dict):
+                continue
+            try:
+                generation = int(batch.get("generation", 0))
+            except (TypeError, ValueError):
+                continue
+            if generation <= watermark:
+                continue
+            call_id = batch.get("call_id")
+            if not isinstance(call_id, str) or call_id not in outstanding:
+                continue
+            tokens = batch.get("tokens")
+            if not isinstance(tokens, list) or not tokens:
+                continue
+            queue = queues.setdefault(call_id, [])
+            if not isinstance(queue, list):
+                queue = []
+                queues[call_id] = queue
+            queue.extend(int(token) for token in tokens)
+            if call_id not in order:
+                order.append(call_id)
+            new_watermark = max(new_watermark, generation)
+
+        session["nvc_tool_ack_generation"] = new_watermark
+        session["nvc_tool_ack_queues"] = queues
+        session["nvc_tool_ack_order"] = order
 
     @staticmethod
     def _sync_forced_function_response(

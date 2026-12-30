@@ -110,6 +110,10 @@ def test_function_end_releases_text_and_restart_keeps_it_padded():
         assert functions == [raw]
         assert model._duplex_previous_text_tokens["one"] == expected_text
         assert model._sessions["one"]["function_call_active"] is active
+        if raw == EOTC:
+            # Model-channel publication happens after this frame. Release the
+            # publication fence before the next frame samples normal text.
+            Thinker._sync_tool_ack(model._sessions["one"], {"nvc_function_publication_generation": 1})
 
 
 @pytest.mark.parametrize("already_active", [False, True])

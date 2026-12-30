@@ -278,6 +278,10 @@ class ToolCallLedger:
         """Immutable identities for final plugin disposal when the session closes."""
         return tuple(call.origin for call in self._calls.values())
 
+    def pending_call_ids(self) -> frozenset[str]:
+        """IDs of calls that are still pending, after any epoch reconciliation."""
+        return frozenset(call.origin.call_id for call in self._calls.values() if call.is_pending)
+
     def blocked_by(self, name: str, arguments: str | None) -> str | None:
         """The pending or abandoned call this one repeats, if a block applies."""
         fingerprint = tool_call_fingerprint(name, arguments)

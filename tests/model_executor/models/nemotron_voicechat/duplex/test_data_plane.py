@@ -14,6 +14,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.duplex.data_plane import
     NemotronVoiceChatDataPlaneContext,
     NemotronVoiceChatDataPlaneSession,
 )
+from vllm_omni.model_executor.models.nemotron_voicechat.duplex.plugin import _ack_token_sequence
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -79,7 +80,10 @@ def test_function_channel_projects_completed_call_without_ending_speech() -> Non
     bad_events = []
     for function_token in (20, 98, 21):
         bad_events.extend(projector.project_output(_stage0_output(function_token=function_token)))
-    assert any(event.get("error_code") == "nemotron_function_call_parse_error" for event in bad_events)
+    assert any(
+        event.get("error_code") == "nemotron_function_call_parse_error" and event.get("function_call_rejected") is True
+        for event in bad_events
+    )
 
 
 def test_new_epoch_request_does_not_inherit_partial_function_or_frame_state() -> None:
@@ -132,6 +136,32 @@ def test_tool_response_injection_frames_are_suppressed():
     events = list(projector.project_output(output))
     assert events[-1]["end_of_turn"] is True
     assert encoded[-1].tolist() == [6] * 1764 + [9] * 1764
+
+
+def test_ack_tokens_do_not_end_turn_while_tool_call_is_pending():
+    tokenizer = SimpleNamespace(encode=lambda *_args, **_kwargs: [42])
+    tokens = _ack_token_sequence(tokenizer, "One moment.", bos_id=0, pad_id=12)
+    projector = _projector(lambda *_: "audio")
+
+    events = []
+    for token in tokens:
+        events.extend(projector.project_output(_stage0_output(text_token=token)))
+
+    audio = SimpleNamespace(
+        stage_id=2,
+        request_id="req-0",
+        outputs=[
+            SimpleNamespace(
+                multimodal_output={
+                    "audio": np.repeat(np.asarray([1.0] * len(tokens), dtype=np.float32), 1764),
+                    "sr": 22050,
+                }
+            )
+        ],
+    )
+    events.extend(projector.project_output(audio))
+
+    assert not any(event.get("end_of_turn") is True for event in events)
 
 
 def test_delayed_tool_audio_counts_coverage_without_swallowing_speech_across_responses():
