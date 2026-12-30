@@ -541,3 +541,31 @@ def test_plain_visual_template_is_opt_in(tokenizer):
     assert tokenizer.apply_chat_template(messages, chat_template=template, tokenize=False) == "user: <|image_pad|>read"
     with pytest.raises(ValueError, match="one user message"):
         tokenizer.apply_chat_template(messages * 2, sensenova_plain=True, tokenize=False)
+
+
+@pytest.mark.parametrize(
+    "modality, size_args, expected",
+    [
+        ("img2dense", [], {}),
+        ("mixed", [], {}),
+        ("img2img", [], {}),
+        ("text2img", [], {"height": 1024, "width": 1024}),
+        ("img2dense", ["--height", "512", "--width", "672"], {"height": 512, "width": 672}),
+        ("mixed", ["--height", "688", "--width", "512"], {"height": 688, "width": 512}),
+    ],
+)
+def test_online_cli_image_size(modality, size_args, expected, mocker, tmp_path):
+    from examples.online_serving.sensenova_vision import openai_chat_client as client
+
+    argv = ["example", "--modality", modality, "--output", str(tmp_path / "result.png"), *size_args]
+    if modality != "text2img":
+        argv.extend(["--image-url", "https://example.org/view.jpg"])
+    mocker.patch("sys.argv", argv)
+    post = mocker.patch.object(client.requests, "post")
+    image = {"image_url": {"url": "data:image/png;base64,AA=="}}
+    post.return_value.json.return_value = {"choices": [{"message": {"content": [image]}}]}
+    client.main()
+    payload = post.call_args.kwargs["json"]
+    assert {k: payload[k] for k in ("height", "width") if k in payload} == expected
+    assert payload["seed"] == 42
+    assert payload["num_inference_steps"] == 50

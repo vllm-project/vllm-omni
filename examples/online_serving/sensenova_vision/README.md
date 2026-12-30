@@ -107,6 +107,8 @@ curl http://localhost:8092/v1/chat/completions \
 
 ### Caption-conditioned segmentation image (caption_generate)
 
+For dense predictions and grounded segmentation, omit `--height` and `--width` to keep the output aligned with the resized input. Forcing a square output on a rectangular input can distort the prediction.
+
 ```bash
 python openai_chat_client.py \
     --prompt "<image> Please briefly describe the contents of the image. Please respond with interleaved segmentation masks for the corresponding parts of the answer." \
@@ -146,10 +148,10 @@ python openai_chat_client.py \
 | `--prompt` / `-p` | per-mode default | Text prompt |
 | `--output` / `-o` | `sensenova_vision_output.png` | Output file path (image results) |
 | `--server` / `-s` | `http://localhost:8092` | Server URL |
-| `--image-url` / `-i` | `None` | Input image URL or local path (img2text/img2img/mixed) |
-| `--modality` / `-m` | `text2img` | `text2img`, `img2img`, `img2text`, `text2text`, `mixed` |
-| `--height` | `1024` | Image height (image-output modes) |
-| `--width` | `1024` | Image width (image-output modes) |
+| `--image-url` / `-i` | `None` | Input image URL or local path for image-conditioned tasks |
+| `--modality` / `-m` | `text2img` | `text2img`, `img2img`, `img2text`, `text2text`, `img2dense`, `dense_detection`, `dense_OCR`, `multi-img2text`, `mixed` |
+| `--height` | Automatic | Output height. Defaults to 1024 for text2img and follows the resized input for image-conditioned tasks. |
+| `--width` | Automatic | Output width. Defaults to 1024 for text2img and follows the resized input for image-conditioned tasks. |
 | `--num-steps` | `50` | Number of inference steps (image-output modes) |
 | `--seed` | `42` | Random seed |
 | `--cfg-text-scale` | `None` | Text CFG scale (forwarded to `extra_args`) |

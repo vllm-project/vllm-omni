@@ -229,8 +229,12 @@ def main():
         help="Dense prediction task (used with --modality img2dense).",
     )
     # Standard generation parameters
-    parser.add_argument("--height", type=int, default=1024, help="Image height")
-    parser.add_argument("--width", type=int, default=1024, help="Image width")
+    parser.add_argument(
+        "--height", type=int, help="Output height (defaults to 1024 for text2img, otherwise inferred from the input)"
+    )
+    parser.add_argument(
+        "--width", type=int, help="Output width (defaults to 1024 for text2img, otherwise inferred from the input)"
+    )
     parser.add_argument("--num-steps", type=int, default=50, help="Inference steps")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     # Model-specific parameters forwarded via extra_args.
@@ -274,9 +278,11 @@ def main():
         "seed": args.seed,
     }
     if args.modality in _IMAGE_TASKS:
+        # An explicit square canvas overrides the conditioning image's resized grid.
+        default_side = 1024 if args.modality == "text2img" else None
         extra.update(
-            height=args.height,
-            width=args.width,
+            height=args.height if args.height is not None else default_side,
+            width=args.width if args.width is not None else default_side,
             num_inference_steps=args.num_steps,
         )
     if args.cfg_text_scale is not None:
