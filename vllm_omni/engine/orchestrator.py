@@ -1210,7 +1210,7 @@ class OrchestratorBase:
 
         for eco in raw_outputs.outputs:
             mm_cache_miss_hashes = getattr(eco, "mm_cache_miss_hashes", None)
-            if mm_cache_miss_hashes and stage_id != 0:
+            if mm_cache_miss_hashes:
                 await asyncio.to_thread(self._invalidate_stage_mm_cache, stage_id, mm_cache_miss_hashes)
             # Emit kv_wait_s before _handle_kv_ready_raw_outputs'
             # async_chunk early-return so it lands in all modes.
@@ -4601,7 +4601,7 @@ class Orchestrator(OrchestratorBase):
                         self.async_chunk
                         and active_stage_id == stage_id
                         and getattr(model_config, "session_mode", "turn") == "turn"
-                        and (native_resume or not uses_native_mrv2_data_plane(model_config))
+                        and native_resume
                         and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
                         and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
                         and self._stage_receives_async_chunks(stage_id + 1)

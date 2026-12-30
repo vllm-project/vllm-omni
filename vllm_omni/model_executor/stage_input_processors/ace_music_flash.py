@@ -137,7 +137,6 @@ def ar2acoustic_async_chunk(
     return OmniPayloadStruct(codes=CodesStruct(audio=codes_tensor), meta=meta)
 
 
-ar2acoustic_async_chunk.requires_token_updates = True  # type: ignore[attr-defined]
 ar2acoustic_async_chunk._requires_full_token_history = True  # type: ignore[attr-defined]
 
 

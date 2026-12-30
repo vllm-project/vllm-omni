@@ -23,6 +23,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
         ({"enable_distributed_layerwise_offload": True}, True, True),
         ({"enable_cpu_offload": True}, True, False),
         ({}, True, False),
+        ({"additional_config": {"_h3_staged_components": ["vae"]}}, False, True),
+        ({"additional_config": {"_h3_staged_components": ["vae"]}, "pin_cpu_memory": False}, False, True),
         ({"enable_layerwise_offload": True}, False, False),
     ],
 )
@@ -44,18 +46,33 @@ def test_standalone_decoder_stages_mxfp8_for_layerwise_offload(
     mocker.patch.object(decoder, "get_local_device", return_value=device)
     video_vae = mocker.Mock(spec=decoder.MiniMaxH3VideoVAE)
     create_video_vae = mocker.patch.object(decoder, "MiniMaxH3VideoVAE", return_value=video_vae)
-    create_audio_vae = mocker.patch.object(decoder, "MiniMaxH3AudioVAE", return_value=nn.Module())
+    audio_vae = mocker.Mock(spec=decoder.MiniMaxH3AudioVAE)
+    create_audio_vae = mocker.patch.object(decoder, "MiniMaxH3AudioVAE", return_value=audio_vae)
     mocker.patch.object(decoder.MiniMaxH3DecoderPipeline, "setup_diffusion_pipeline_profiler")
 
     pipeline = decoder.MiniMaxH3DecoderPipeline(od_config=config)
 
     video_args = create_video_vae.call_args.kwargs
+    assert video_args["pin_memory"] is create_audio_vae.call_args.kwargs["pin_memory"] is config.pin_cpu_memory
     assert video_args["device"] is device
     assert (video_args.get("load_device") or video_args["device"]) == (torch.device("cpu") if stage_on_cpu else device)
     assert video_args["quantization_config"] is config.quantization_config
     assert create_audio_vae.call_args.kwargs["device"] is device
+    inherited = bool(offload_flags.get("additional_config"))
+    assert create_audio_vae.call_args.kwargs["load_device"] == (torch.device("cpu") if inherited else device)
+    if inherited:
+        for component in (pipeline.video_vae, pipeline.audio_vae):
+            with pipeline._component_on_device(component):
+                component.load_to_device.assert_called_once_with()
+                component.offload_to_cpu.assert_not_called()
+            component.offload_to_cpu.assert_called_once_with()
+            with pytest.raises(RuntimeError, match="decode failed"), pipeline._component_on_device(component):
+                raise RuntimeError("decode failed")
+            assert component.offload_to_cpu.call_count == 2
     plan = resolve_offload_plan(pipeline, OffloadConfig.from_od_config(config))
-    assert [component.path for component in plan.vaes if component.on_demand] == (["video_vae"] if stage_on_cpu else [])
+    assert [component.path for component in plan.vaes if component.on_demand] == (
+        ["video_vae"] if stage_on_cpu and quantized else []
+    )
 
 
 @pytest.mark.parametrize("device_type", ["cpu", "cuda", "npu"])
