@@ -294,7 +294,6 @@ def _grouped_gemm_bf16_sorted_kernel(
     GM: tl.constexpr,
     GATE: tl.constexpr,
 ):
-    """Grouped BF16 GEMM writing/reading a contiguous sorted-padded intermediate."""
     N: tl.constexpr = 2 * DE if GATE else D
     KK: tl.constexpr = D if GATE else DE
     EVEN_K: tl.constexpr = KK % BK == 0
@@ -366,7 +365,6 @@ def _grouped_gemm_bf16_sorted_kernel(
 
 @triton.jit
 def _reduce_bf16_routes_kernel(R, Y, T: tl.constexpr, K: tl.constexpr, D: tl.constexpr, B: tl.constexpr):
-    """Deterministically sum ``K`` weighted route outputs per ``[token, head]`` in FP32."""
     pos = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B).to(tl.int64)
     token, d = pos // D, pos % D
     acc = tl.zeros((B,), dtype=tl.float32)

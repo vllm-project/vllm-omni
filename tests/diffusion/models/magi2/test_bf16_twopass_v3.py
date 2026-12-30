@@ -287,7 +287,6 @@ def test_invoke_fused_moe_bf16_sorted_validates_inputs(monkeypatch):
             x, w, z, probs, routes, experts, torch.zeros((2,), dtype=torch.int32), out, **common
         )
 
-    # All dispatcher-selected block sizes (16, 32, 64, 128) must pass validation.
     launched_bms: list[int] = []
 
     class _NoopKernel:
@@ -452,3 +451,132 @@ def test_local_forward_threshold_and_v3_fallback_dispatch(monkeypatch):
         (128, (256, 2, 1)),
         (64, (2, 4, 1)),
     ]
+
+
+@pytest.mark.cpu
+def test_v3_fallback_cache_isolates_all_specialized_strides(monkeypatch):
+    monkeypatch.delenv("MAGI2_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(moe, "_FAILED_BF16_V3_SPECS", set())
+    cfg = moe.Magi2MultiHeadMoEConfig(
+        hidden_size=32,
+        num_heads=2,
+        num_experts=4,
+        top_k=2,
+        expert_intermediate_size=16,
+        params_dtype=torch.bfloat16,
+    )
+    layer = moe.Magi2MultiHeadMoE(cfg, ep_group=Magi2ParallelGroup(None, 1, 0))
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+        @property
+        def is_cuda(self):
+            return True
+
+    class _FakeOutOfResourcesError(Exception):
+        pass
+
+    x_contig = torch.zeros((64, 2, 16), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    x_strided = torch.zeros((64, 2, 32), dtype=torch.bfloat16)[..., :16].as_subclass(_FakeCudaTensor)
+    w13_contig = torch.zeros((8, 32, 16), dtype=torch.bfloat16)
+    w13_strided = torch.zeros((8, 16, 32), dtype=torch.bfloat16).transpose(1, 2)
+    w_down_contig = torch.nn.Parameter(torch.zeros((8, 16, 16), dtype=torch.bfloat16), requires_grad=False)
+    w_down_strided = torch.nn.Parameter(torch.zeros((8, 16, 32), dtype=torch.bfloat16)[..., :16], requires_grad=False)
+    probs_contig = torch.ones((2, 64, 2))
+    probs_strided = torch.ones((64, 2, 2)).transpose(0, 1)
+    idx_contig = torch.zeros((2, 64, 2), dtype=torch.long)
+    idx_strided = torch.zeros((64, 2, 2), dtype=torch.long).transpose(0, 1)
+
+    state: dict[str, Any] = {
+        "w13": w13_contig,
+        "probs": probs_contig,
+        "indices": idx_contig,
+    }
+    monkeypatch.setattr(layer, "W_down", w_down_contig)
+    monkeypatch.setattr(layer, "_get_bf16_packed_w13", lambda: state["w13"])
+    monkeypatch.setattr(layer, "_route", lambda _x: (state["probs"], state["indices"]))
+    monkeypatch.setattr(moe, "global_sort_routes", lambda *a, **kw: (None, None, None))
+    monkeypatch.setattr(moe, "HAS_TRITON", True)
+    monkeypatch.setattr(
+        moe,
+        "triton",
+        SimpleNamespace(
+            runtime=SimpleNamespace(errors=SimpleNamespace(OutOfResources=_FakeOutOfResourcesError)),
+            compiler=SimpleNamespace(errors=SimpleNamespace()),
+        ),
+    )
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_supported", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(moe, "_DEFAULT_BF16_FUSED_MOE_FORWARD", moe._bf16_fused_moe_forward)
+
+    calls: list[str] = []
+    attempts: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+
+    def _triton_fallback(x, *a, **kw):
+        calls.append("triton")
+        return x
+
+    def _v3_probe(x, probs, indices, packed_w13, w_down):
+        sig = (
+            tuple(x.stride()),
+            tuple(packed_w13.stride()),
+            tuple(w_down.stride()),
+            tuple(probs.stride()),
+            tuple(indices.stride()),
+        )
+        attempts.append(sig)
+        if sig in {
+            (
+                tuple(x_contig.stride()),
+                tuple(w13_contig.stride()),
+                tuple(w_down_contig.stride()),
+                tuple(probs_contig.stride()),
+                tuple(idx_contig.stride()),
+            ),
+            (
+                tuple(x_strided.stride()),
+                tuple(w13_contig.stride()),
+                tuple(w_down_contig.stride()),
+                tuple(probs_contig.stride()),
+                tuple(idx_contig.stride()),
+            ),
+        }:
+            raise _FakeOutOfResourcesError("shared memory")
+        calls.append("v3")
+        return x
+
+    monkeypatch.setattr(moe, "triton_mh_moe_forward", _triton_fallback)
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_forward", _v3_probe)
+
+    layer._local_forward(x_contig)
+    layer._local_forward(x_contig)
+    assert calls == ["triton", "triton"]
+    assert len(attempts) == 1
+
+    layer._local_forward(x_strided)
+    layer._local_forward(x_strided)
+    assert calls == ["triton", "triton", "triton", "triton"]
+    assert len(attempts) == 2
+
+    state["w13"] = w13_strided
+    layer._local_forward(x_contig)
+    state["w13"] = w13_contig
+
+    monkeypatch.setattr(layer, "W_down", w_down_strided)
+    layer._local_forward(x_contig)
+    monkeypatch.setattr(layer, "W_down", w_down_contig)
+
+    state["probs"] = probs_strided
+    layer._local_forward(x_contig)
+    state["probs"] = probs_contig
+
+    state["indices"] = idx_strided
+    layer._local_forward(x_contig)
+    state["indices"] = idx_contig
+
+    assert calls == ["triton", "triton", "triton", "triton", "v3", "v3", "v3", "v3"]
+    assert len(attempts) == 6
+    assert len(moe._FAILED_BF16_V3_SPECS) == 2

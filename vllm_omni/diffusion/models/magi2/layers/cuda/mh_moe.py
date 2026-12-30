@@ -559,7 +559,6 @@ def _bf16_v3_configuration(
     num_tokens: int,
     d_expert: int,
 ) -> tuple[int, tuple[int, int, int, int, int], tuple[int, int, int, int, int]]:
-    """Select adaptive (bm, gate_cfg, down_cfg) for contiguous sorted BF16."""
     if num_tokens <= 256:
         return 16, (128, 32, 4, 3, 16), (128, 64, 4, 2, 16)
     if num_tokens <= 1024:
@@ -604,7 +603,6 @@ def _allocate_bf16_v3_route_buffers(
     block_m: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, ...]:
-    """Allocate ephemeral int32 metadata views from one 128B-aligned workspace."""
     flat_experts = num_heads * num_experts
     num_chunks = triton.cdiv(num_tokens * top_k, _V3_ROUTE_CHUNK)
     capacity = triton.cdiv(num_tokens * num_heads * top_k + flat_experts * (block_m - 1), block_m) * block_m
@@ -639,7 +637,6 @@ def _align_bf16_routes_v3(
     use_lpt: bool,
     buffers: tuple[torch.Tensor, ...],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build padded-CSR route metadata entirely on GPU in 5 lightweight kernels."""
     hist, prefix, counts, bases, routes, experts, total = buffers
     flat_experts = num_heads * num_experts
     num_chunks = triton.cdiv(num_tokens * top_k, _V3_ROUTE_CHUNK)
@@ -710,7 +707,6 @@ def _bf16_twopass_v3_forward(
     w_down: torch.Tensor,
     route_buffers: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
-    """Two-pass BF16 grouped GEMM with contiguous sorted-padded intermediate."""
     num_tokens, num_heads, d_head = x_heads.shape
     top_k = probabilities.shape[-1]
     flat_experts = packed_w13.shape[0]
@@ -944,7 +940,22 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
 
 
 _BF16_MOE_LEGACY_MIN_TOKENS = 4096
-_FAILED_BF16_V3_SPECS: set[tuple[torch.device, int, int, int, int, int, int, int, tuple[int, ...]]] = set()
+_Bf16V3SpecKey = tuple[
+    torch.device,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+]
+_FAILED_BF16_V3_SPECS: set[_Bf16V3SpecKey] = set()
 
 
 def _is_deterministic_bf16_v3_failure(exc: BaseException) -> bool:
@@ -994,7 +1005,7 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                     num_experts = int(packed_w13.shape[0]) // num_heads
                     if _bf16_twopass_v3_supported(x_heads.shape[0], num_heads, num_experts, self.top_k):
                         block_m, _, _ = _bf16_v3_configuration(x_heads.shape[0], self.d_expert)
-                        v3_spec_key = (
+                        v3_spec_key: _Bf16V3SpecKey = (
                             x_heads.device,
                             int(x_heads.shape[0]),
                             num_heads,
@@ -1003,6 +1014,10 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                             self.d_head,
                             self.d_expert,
                             block_m,
+                            tuple(x_heads.stride()),
+                            tuple(packed_w13.stride()),
+                            tuple(self.W_down.stride()),
+                            tuple(probabilities.stride()),
                             tuple(indices.stride()),
                         )
                         if v3_spec_key not in _FAILED_BF16_V3_SPECS:
