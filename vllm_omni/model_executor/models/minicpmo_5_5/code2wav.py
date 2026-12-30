@@ -95,7 +95,6 @@ class _TurnState(BatchedToken2WavState):
     mel_floor: int = 0
     started: bool = True
     partial_frames: int = 0
-    early_first_pending: bool = False
 
 
 def _hift_batches(max_batch: int, *, dense: bool) -> tuple[int, ...]:
@@ -2146,7 +2145,6 @@ class _ActiveDecodeRow:
     mel_floor: int
     unit_frames: int = CODES_PER_SECOND
     partial_frames: int = 0
-    early_first_pending: bool = False
     final_done: bool = False
     parts: list[torch.Tensor] | None = None
 
@@ -2686,7 +2684,6 @@ class CausalVocoder:
         setup_cache_size: int = 32,
         max_graph_batch: int = 16,
         att_slots: int | None = None,
-        early_first_packet: bool = False,
         flow_cuda_relative_sdpa: bool = True,
         connector_config: dict[str, Any] | None = None,
     ):
@@ -2705,7 +2702,6 @@ class CausalVocoder:
             raise ImportError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2") from exc
 
         self.silence_prefix = silence_prefix
-        self.early_first_packet = bool(early_first_packet)
         self._flow_backend: BatchedToken2Wav | None = None
         self._max_graph_batch = max(1, int(max_graph_batch))
 
@@ -2803,9 +2799,6 @@ class CausalVocoder:
         prefix = SILENCE_PREFIX_TOKENS if self.silence_prefix else 0
         self._first_unit_width = CODES_PER_SECOND + prefix
         onsets = {11 + prefix, self._first_unit_width}
-        if self.early_first_packet:
-            configured = int(merged_connector.get("tts_early_first_packet_tokens", 0) or 0)
-            onsets.update((FIRST_FLUSH_MIN, FIRST_FLUSH_MIN + 1, configured + prefix))
         self._encoder_onsets = tuple(sorted(w for w in onsets if FIRST_FLUSH_MIN <= w < CODES_PER_SECOND + lookahead))
         # Exact unpadded B=1 onset widths (10..27) reuse the shared arena at ~0 MiB extra VRAM
         # and eliminate 6-28 ms eager FlowEncoder spikes on variable-length first chunks (0-ULP).
@@ -2813,8 +2806,8 @@ class CausalVocoder:
             w for w in range(FIRST_FLUSH_MIN, CODES_PER_SECOND + lookahead) if w not in self._encoder_onsets
         )
         # Two prompts, each with three full-block histories. A short onset adds
-        # its own key, two shifted histories and optionally one remainder.
-        per_prompt = 3 + len(self._encoder_onsets) * (4 if self.early_first_packet else 3)
+        # its own key and two shifted histories.
+        per_prompt = 3 + len(self._encoder_onsets) * 3
         b1_onset_budget = 2 * len(self._b1_encoder_onsets)
 
         # Initialize BatchedToken2Wav BEFORE optimizing CausalHiFT because
@@ -3014,7 +3007,6 @@ class CausalVocoder:
         # Keep setup_batch(features, 1) so cold distinct voices reuse the startup-captured
         # ('whole_euler', 1, 300, 0) graph with zero live Whole-Euler captures.
         rows: list[_ActiveDecodeRow] = []
-        early_first = bool(getattr(self, "early_first_packet", False))
         for item in items:
             prompt_key = (item.prompt_cache_id, item.prompt_wav)
             features = flow_backend.prepare_prompt(*prompt_key)
@@ -3024,7 +3016,6 @@ class CausalVocoder:
                 pending = [SILENCE_CODE] * SILENCE_PREFIX_TOKENS if self.silence_prefix else []
                 mel_floor = 2 if self.silence_prefix else 0
                 flushed = False
-                early_first_pending = False
             else:
                 previous = item.previous.token2wav
                 initial_flow = previous.flow_cache
@@ -3033,9 +3024,8 @@ class CausalVocoder:
                 pending = list(previous.pending)
                 mel_floor = previous.mel_floor
                 flushed = previous.flushed
-                early_first_pending = bool(getattr(previous, "early_first_pending", False))
             pending.extend(item.tokens.tolist())
-            unit_frames, partial = (CODES_PER_SECOND, 0) if early_first else self._unit_frames(item, pending)
+            unit_frames, partial = self._unit_frames(item, pending)
             rows.append(
                 _ActiveDecodeRow(
                     item=item,
@@ -3048,7 +3038,6 @@ class CausalVocoder:
                     mel_floor=mel_floor,
                     unit_frames=unit_frames,
                     partial_frames=partial,
-                    early_first_pending=early_first_pending,
                 )
             )
 
@@ -3086,17 +3075,6 @@ class CausalVocoder:
                     threshold = terminal_threshold if row_block == block else row_block
                 elif not row.flushed:
                     threshold = self._first_flush_min
-                elif (
-                    early_first
-                    and row.early_first_pending
-                    and (getattr(row.item, "segment_end", False) or getattr(row.item, "tts_is_last_chunk", False))
-                    and len(row.pending) > lookahead
-                ):
-                    # Flush the remainder of Unit 1 right after an early first packet
-                    # (e.g., 3 lookahead + 18 remaining = 21 codes -> 0.72s) so Unit 1
-                    # completes continuously with zero playback underrun, without affecting
-                    # full-block high-concurrency batches.
-                    threshold = min(block, len(row.pending))
                 else:
                     threshold = row_block
                 if len(row.pending) >= threshold:
@@ -3104,9 +3082,6 @@ class CausalVocoder:
                     del row.pending[: len(codes) - lookahead]
                     if not row.flushed:
                         row.flushed = True
-                        row.early_first_pending = early_first and len(codes) < block
-                    elif row.early_first_pending:
-                        row.early_first_pending = False
                     step_entries.append((row, codes, False))
                 elif row.item.last_chunk and not row.final_done:
                     if self.silence_prefix and not row.flushed and not row.parts and len(row.pending) < 8:
@@ -3323,7 +3298,7 @@ class CausalVocoder:
                 else torch.cat([part.to(dtype=torch.float32) for part in row.parts], dim=0)
             )
             target = row.unit_frames * (SAMPLE_RATE // CODES_PER_SECOND)
-            if not early_first and not row.item.last_chunk and 0 < audio.numel() < target:
+            if not row.item.last_chunk and 0 < audio.numel() < target:
                 audio = F.pad(audio, (target - audio.numel(), 0))
             assembled_gpu.append(audio)
             if audio.is_cuda and audio.numel() > 0:
@@ -3376,7 +3351,6 @@ class CausalVocoder:
                 flushed=row.flushed or bool(audio.numel()),
                 mel_floor=row.mel_floor,
                 partial_frames=row.partial_frames,
-                early_first_pending=row.early_first_pending,
             )
             results.append((audio, state))
         return results
@@ -3817,9 +3791,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             max_seqs = int(getattr(getattr(self.vllm_config, "scheduler_config", None), "max_num_seqs", 16) or 16)
             max_graph_batch = int(extra.get("cfm_max_graph_batch", min(_MAX_AUX_GRAPH_BATCH, max(1, max_seqs))))
             att_slots = int(extra.get("cfm_att_slots", max(max_seqs + 8, max_graph_batch + 2)))
-            early_first_tokens = int(
-                add_cfg.get("tts_early_first_packet_tokens", extra.get("tts_early_first_packet_tokens", 0)) or 0
-            )
             raw_cuda_graphs = add_cfg.get("tts_causal_cuda_graphs")
             self.backend = CausalVocoder(
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
@@ -3841,12 +3812,8 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 setup_cache_size=int(getattr(self, "_setup_cache_size", 32)),
                 max_graph_batch=max_graph_batch,
                 att_slots=att_slots,
-                early_first_packet=early_first_tokens > 0,
                 flow_cuda_relative_sdpa=read_bool_flag(extra, "flow_cuda_relative_sdpa", True),
-                connector_config={
-                    **(getattr(self, "_connector_config", None) or {}),
-                    "tts_early_first_packet_tokens": early_first_tokens,
-                },
+                connector_config=dict(getattr(self, "_connector_config", None) or {}),
             )
             if max_graphs > 0:
                 from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
@@ -3954,7 +3921,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                         setup_batch_limit=1,
                         extra_features=extra_features,
                         onset_token_widths=self.backend._encoder_onsets,
-                        onset_unit_width=self.backend._first_unit_width if self.backend.early_first_packet else None,
                         b1_onset_token_widths=self.backend._b1_encoder_onsets,
                         b1_tail_token_widths=tuple(range(1, min(18, max_term_tokens) + 1)),
                     )
@@ -4055,23 +4021,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                                 single_only = hift_graph._graphs.keys() - prior_keys
                             del short_cont
                         del short_result, short_st
-                        if self.backend.early_first_packet:
-                            # Warm early-onset B=1 (7 and 8 real -> 10/11 with silence prefix,
-                            # plus 18/17 remainder) so CausalHiFT graphs for partial Unit 1
-                            # packets are captured at startup with zero live capture stalls.
-                            for first_n in (7, 8):
-                                early_p1 = _warmup_item(f"__warmup_early_{first_n}__", dummy_tokens[:first_n])
-                                early_st = self.backend.decode_batch([early_p1])[0][1]
-                                early_p2 = replace(
-                                    early_p1,
-                                    tokens=dummy_tokens[: CODES_PER_SECOND - first_n],
-                                    previous=_RequestState(0, 0, prompt_id, prompt_wav, early_st),
-                                    tts_is_last_chunk=True,
-                                    chunk_seq=1,
-                                    segment_end=True,
-                                )
-                                self.backend.decode_batch([early_p2])
-                                del early_st, early_p2
                 if is_hift_graph and self.backend._max_graph_batch > 1:
                     hift_graph.precapture_batches(
                         next(hift_wrapper.parameters()).device, self.backend._max_graph_batch, single_only=single_only

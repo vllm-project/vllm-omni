@@ -2,30 +2,40 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Causal Flow graph adapters and CUDA HiFT replay for Step-Audio2."""
 
+from collections import OrderedDict
 from copy import copy, deepcopy
+from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch.nn.utils import parametrize
 
+from ..common.istft import overlap_add_istft
 from ..minicpmo_4_5.code2wav.token2wav import _timestep_frequencies, _undecorate_dynamo
 from .graphs import UnitGraphs
 
 
-def _istft(magnitude: torch.Tensor, phase: torch.Tensor, window: torch.Tensor, hop: int) -> torch.Tensor:
+def _istft(
+    magnitude: torch.Tensor,
+    phase: torch.Tensor,
+    window: torch.Tensor,
+    hop: int,
+    *,
+    envelopes: OrderedDict[tuple, Any] | None = None,
+) -> torch.Tensor:
     """Centered periodic Hann synthesis without torch.istft's device-to-host NOLA check."""
-    n = window.numel()
-    frames = magnitude.shape[-1]
-    length = (frames - 1) * hop + n
-
-    def overlap_add(x):
-        return F.fold(x, (1, length), (1, n), stride=(1, hop))[:, 0, 0, n // 2 : length - n // 2]
-
     magnitude = magnitude.clamp_max(1e2)
     spectrum = torch.complex(magnitude * phase.cos(), magnitude * phase.sin())
-    signal = torch.fft.irfft(spectrum, n=n, dim=1)
-    envelope = overlap_add(window.square()[None, :, None].expand(1, n, frames))
-    return overlap_add(signal * window[None, :, None]) / envelope
+    n_fft = window.numel()
+    return overlap_add_istft(
+        spectrum,
+        n_fft=n_fft,
+        hop_length=hop,
+        window=window,
+        win_length=n_fft,
+        padding="center",
+        check_nola=True,
+        envelopes=envelopes,
+    )
 
 
 class _Flow:
@@ -107,7 +117,10 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
     hop = model.istft_params["hop_len"]
     if (model.istft_params["n_fft"], hop) != (16, 4):
         raise ValueError("Expected MiniCPM-o 5.5 causal HiFT's 16-point transform and 4-sample hop")
-    model._istft = lambda magnitude, phase: _istft(magnitude.float(), phase.float(), model.stft_window, hop)
+    envelopes: OrderedDict[tuple, Any] = OrderedDict()
+    model._istft = lambda magnitude, phase: _istft(
+        magnitude.float(), phase.float(), model.stft_window, hop, envelopes=envelopes
+    )
     decode = model.decode
     graphs = UnitGraphs("causal HiFT", 64)
 

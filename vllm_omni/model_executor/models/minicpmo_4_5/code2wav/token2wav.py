@@ -1680,7 +1680,6 @@ class BatchedToken2Wav(nn.Module):
         setup_batch_limit: int | None = None,
         extra_features: Sequence[PromptFeatures | None] = (),
         onset_token_widths: Sequence[int] = (),
-        onset_unit_width: int | None = None,
         b1_onset_token_widths: Sequence[int] = (),
         b1_tail_token_widths: Sequence[int] = (),
     ) -> int:
@@ -1689,9 +1688,7 @@ class BatchedToken2Wav(nn.Module):
         CUDA and NPU use the same keys, storage layouts and startup admission.
         Requests replay startup shapes; optional exact-shape admission covers
         repeated tail and prompt shapes outside the shared arena.
-        Onset widths apply only at the initial history. If the first unit
-        can flush in two packets, its total width includes the silence prefix
-        once and the second packet reuses the first packet's lookahead.
+        Onset widths apply only at the initial history.
         """
         graph = self._chunk_encoder_graph
         if graph is None or not self._flow_supports_graphs() or torch.version.hip is not None or not graph.max_graphs:
@@ -1739,13 +1736,6 @@ class BatchedToken2Wav(nn.Module):
                 all_keys.update((rows, onset_w, start) for rows in graph.rows)
                 next_att = min(start + graph.output_frames(onset_w), steady)
                 all_keys.update(graph.keys_for(start=next_att, prompt_len=prompt_len, suffix=self._flow_cache_suffix))
-                if onset_unit_width is not None and onset_w < onset_unit_width:
-                    remainder = onset_unit_width - onset_w + lookahead
-                    all_keys.update((rows, remainder, next_att) for rows in graph.rows)
-                    after_unit = min(next_att + graph.output_frames(remainder), steady)
-                    all_keys.update(
-                        graph.keys_for(start=after_unit, prompt_len=prompt_len, suffix=self._flow_cache_suffix)
-                    )
             if 1 in graph.rows and b1_onset_widths:
                 all_keys.update((1, onset_w, start) for onset_w in b1_onset_widths)
 

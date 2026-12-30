@@ -93,7 +93,6 @@ def _make_ragged_backend(
 ) -> CausalVocoder:
     backend = CausalVocoder.__new__(CausalVocoder)
     backend.silence_prefix = silence_prefix
-    backend.early_first_packet = False
     backend._max_graph_batch = 16
     backend._flow_backend = flow_backend
     fake_cuda_dev = torch.device("cuda", 0)
