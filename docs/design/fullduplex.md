@@ -2896,12 +2896,21 @@ cancels its tasks and releases its recordings.
 The [default CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
 uses `minicpmo_5_5.yaml` for both session modes. Checkpoint discovery reads
 the selected pipeline from the same file as an explicit launch.
+The optional [H200 deployment profile](gh-file:vllm_omni/deploy/minicpmo_5_5_h200.yaml)
+restores the 32-session, 98,304-token duplex profile on larger GPUs.
 With `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`,
 the three-stage speech pipeline runs the full BF16 Thinker on GPU 0
 and shares GPU 1 between the Talker and vocoder. Set it to `thinker`
 for the eager TP2 Thinker with up to eight text-only sessions or
 `turn` for turn-based speech with FP16 Flow and HiFT.
-The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
+On Ascend, `turn` and `thinker` select an eager TP2 Thinker from the
+same file. The Thinker-only profile uses an 8,192-token context and
+does not require the speech decoder.
+
+The separate `minicpmo_5_5_audio.yaml` runs TP2 speech with an eight-session
+limit shared by all three stages. On CUDA, only the Talker enables
+decode graphs. Its 13-frame step matches the opening codec block described
+below. The eager FP32 vocoder caches one reference setup per worker.
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
 Thinker-only pipeline independently of the default profile.
 Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
@@ -3059,7 +3068,7 @@ into the fixed convolution filters before capture. With `tts_hift_fp16`
 enabled, it also casts the waveform decoder's filters once while keeping
 the pitch predictor in its native precision.
 The Thinker admits one new prefill per scheduling step to limit the cost
-of uncommon batch layouts. Up to 32 sessions can remain active and
+of uncommon batch layouts. Up to 16 sessions can remain active and
 share decode steps.
 
 With `duplex_cache_ref_audio` enabled and no LoRA, each Thinker worker
@@ -3123,9 +3132,9 @@ interval between packets. Compare playback deadlines and audio duration
 alongside packet latency.
 
 The default `duplex` profile uses the same speech and sampling settings for all
-sessions. All three stages share the 32-session limit. The
+sessions. All three stages share the 16-session limit. The
 Thinker captures decode graphs for batches of one through eight and
-for larger batches up to 32. For repeated sampling policies it replays
+for larger batches up to 16. For repeated sampling policies it replays
 temperature, top-k, top-p and softmax in a CUDA graph. Random draws and
 the check for the end of a chunk stay outside the graph.
 
