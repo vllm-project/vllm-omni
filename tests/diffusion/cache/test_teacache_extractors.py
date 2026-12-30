@@ -1043,7 +1043,8 @@ class TestMiniMaxH3Extractor(BaseExtractorTest):
         assert not is_materialized_tensor(minimax_h3_module.blocks[1].norm1.weight)
 
     @pytest.mark.parametrize(
-        ("case", "expected_reads"), [("schedule", 2), ("one_group", 3), ("hook", 4), ("peer", 4), ("disabled", 4)]
+        ("case", "expected_reads"),
+        [("schedule", 2), ("one_group", 3), ("hook", 4), ("lora", 4), ("peer", 4), ("disabled", 4)],
     )
     def test_h3_dlo_modulation_schedule(
         self, minimax_h3_module, sample_inputs, enable_cpu_dlo, mocker, case, expected_reads
@@ -1086,6 +1087,18 @@ class TestMiniMaxH3Extractor(BaseExtractorTest):
         tea = model._hook_registry.get_hook(TeaCacheHook._HOOK_NAME)
         if case == "hook":
             first.adaln_proj.register_forward_hook(lambda *_: None)
+        if case == "lora":
+            from vllm.lora.layers import BaseLayerWithLoRA
+
+            class WrappedProjection(BaseLayerWithLoRA):
+                def __init__(self, base_layer):
+                    nn.Module.__init__(self)
+                    self.base_layer = base_layer
+
+                def forward(self, x):
+                    return self.base_layer(x)
+
+            model.time_embedder.proj_in = WrappedProjection(model.time_embedder.proj_in)
         if case == "disabled":
             model.adaln_cache.max_bytes = 0
         if case == "one_group":
