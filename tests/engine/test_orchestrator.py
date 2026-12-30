@@ -3579,6 +3579,50 @@ def test_disabled_stage_metrics_preserve_native_usage_and_finish_reason(mocker) 
     assert metrics.stage_stats.total_token == 191
 
 
+def test_stage_metrics_count_prompt_tokens_at_entry_stage(mocker) -> None:
+    processor = mocker.Mock(spec=MultimodalOutputProcessor)
+    processor.pop_native_text_metrics.return_value = {}
+    pool = StagePool(1, [FakeStageClient(stage_type="llm", final_output=True)], output_processor=processor)
+    pool.collect_stage_metrics = False
+    output = OmniRequestOutput(
+        request_id="req-entry-stage",
+        prompt_token_ids=[1, 2],
+        outputs=[
+            CompletionOutput(
+                index=0, text="", token_ids=[3, 4], cumulative_logprob=None, logprobs=None, finish_reason="length"
+            ),
+        ],
+    )
+
+    metrics = pool.build_stage_metrics([output], submit_ts=1.0, request_timestamp=1.0, replica_id=0, entry_stage_id=1)
+
+    assert metrics.num_tokens_in == 2
+    assert metrics.finish_reason == "length"
+
+
+def test_attach_finished_stage_metrics_forwards_entry_stage_id(mocker) -> None:
+    orchestrator = Orchestrator.__new__(Orchestrator)
+    pool = mocker.Mock()
+    built = SimpleNamespace(scheduler_queue_wait_ms=None)
+    pool.build_stage_metrics.return_value = built
+    orchestrator.stage_pools = [None, pool]
+    orchestrator.collect_stage_metrics = False
+    req_state = SimpleNamespace(
+        stage_submit_ts={1: 1.0},
+        stage_submit_perf={},
+        request_timestamp=1.0,
+        sampling_params_list=[None, None],
+        entry_stage_id=1,
+        pipeline_timings={},
+        dispatch_batches={},
+    )
+
+    result = orchestrator._attach_finished_stage_metrics(1, 0, object(), req_state)
+
+    assert result is built
+    assert pool.build_stage_metrics.call_args.kwargs["entry_stage_id"] == 1
+
+
 def test_build_stage_metrics_subtracts_scheduler_queue_wait(mocker) -> None:
     processor = mocker.Mock(spec=MultimodalOutputProcessor)
     processor.pop_native_text_metrics.return_value = {}

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -130,14 +131,15 @@ def _stage_matmul_policy(tf32_mode: str) -> Iterator[None]:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
 
 
-def default_prompt_wav(model_path: str) -> str:
+def default_prompt_wav(model_path: str, prompt_names: tuple[str, ...] = ()) -> str:
     """Return the model-bundled MiniCPM / Sage-Interaction prompt WAV path."""
     base = Path(model_path)
-    for rel in _FALLBACK_PROMPT_WAVS:
+    candidates = tuple(Path("assets") / name for name in prompt_names) or _FALLBACK_PROMPT_WAVS
+    for rel in candidates:
         candidate = base / rel
         if candidate.is_file():
             return str(candidate)
-    return str(base / _DEFAULT_PROMPT_WAV)
+    return str(base / candidates[0])
 
 
 def _batch_error(reason: str, **details: Any) -> RuntimeError:
@@ -188,10 +190,12 @@ def _read_reference_wav(path: str) -> tuple[Any, int]:
     return waveform, int(sample_rate_hz)
 
 
-def load_default_prompt_audio(model_ref: str, revision: str | None = None) -> tuple[Any, int] | None:
+def load_default_prompt_audio(
+    model_ref: str, revision: str | None = None, *, prompt_names: tuple[str, ...] = ()
+) -> tuple[Any, int] | None:
     """Load the model-bundled prompt WAV, returning ``None`` when it is absent."""
     model_dir = _resolve_model_dir(model_ref, revision=revision)
-    prompt_path = Path(default_prompt_wav(model_dir))
+    prompt_path = Path(default_prompt_wav(model_dir, prompt_names))
     if not prompt_path.is_file():
         return None
     return _read_reference_wav(str(prompt_path))
@@ -382,6 +386,7 @@ def _slot_resident(item: _WorkItem) -> bool:
 class MiniCPMO45Code2Wav(nn.Module):
     """LLM_GENERATION model with request-owned state and compatible batching."""
 
+    default_prompt_names: tuple[str, ...] = ()
     input_modalities = "audio"
     have_multimodal_outputs = True
     enable_update_additional_information = True
@@ -607,7 +612,7 @@ class MiniCPMO45Code2Wav(nn.Module):
     def _default_prompt_wav(self) -> str:
         if self._prompt_wav_override is not None:
             return str(self._prompt_wav_override)
-        return default_prompt_wav(self.model_path)
+        return default_prompt_wav(self.model_path, self.default_prompt_names)
 
     def _normalized_default_prompt(self) -> tuple[str, str]:
         """Fold the shipped default prompt onto the request-reference grid.
@@ -664,6 +669,9 @@ class MiniCPMO45Code2Wav(nn.Module):
     def compute_logits(self, hidden_states: Any, sampling_metadata: Any = None) -> None:
         return None
 
+    def _prepare_reference(self, audio: Any, sample_rate: int) -> tuple[torch.Tensor, int]:
+        return _normalize_reference(audio, sample_rate, max_seconds=self._ref_max_seconds)
+
     def _materialize_runtime_prompt(
         self,
         ref_audio: Any,
@@ -672,11 +680,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         sample_rate_hz = int(_scalar(sample_rate, 0))
         if sample_rate_hz <= 0:
             raise _batch_error("invalid_ref_audio_sample_rate", sample_rate=sample_rate_hz)
-        waveform, sample_rate_hz = _normalize_reference(
-            ref_audio,
-            sample_rate_hz,
-            max_seconds=self._ref_max_seconds,
-        )
+        waveform, sample_rate_hz = self._prepare_reference(ref_audio, sample_rate_hz)
         if waveform.numel() == 0:
             raise _batch_error("empty_ref_audio")
         samples = np.ascontiguousarray(waveform.numpy())
@@ -1389,6 +1393,11 @@ class MiniCPMO45Code2Wav(nn.Module):
                 "codec_frames": [int(item.tokens.numel()) for item in items],
             },
         )
+        pending = self._synthesize(items, outputs)
+        return self._materialize_audio(items, outputs, pending, ids, sample_rate)
+
+    def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:
+        """Fill output slots and return the next streaming state for each request."""
         sentinels = [item for item in items if item.last_chunk and item.tokens.numel() == 0]
         segment_markers = [
             item for item in items if not item.last_chunk and item.tts_is_last_chunk and item.tokens.numel() == 0
@@ -1642,6 +1651,16 @@ class MiniCPMO45Code2Wav(nn.Module):
                     )
                 )
 
+        return pending
+
+    def _materialize_audio(
+        self,
+        items: list[_WorkItem],
+        outputs: list[torch.Tensor],
+        pending: dict[str, _RequestState | None],
+        ids: torch.Tensor,
+        sample_rate: torch.Tensor,
+    ) -> OmniOutput:
         self._watchdog.phase(
             "forward/output_materialization",
             {
@@ -1908,6 +1927,9 @@ class MiniCPMO45Code2Wav(nn.Module):
         # misclassify the independently loaded Stage-2 weights as missing.
         return {name for name, _ in self.named_parameters()}
 
+    _token2wav_asset_dir = "token2wav"
+    _original_hift = False
+
     def _build_backend(self) -> None:
         """Load the Token2wav assets that back this stage."""
         if self.backend is not None:
@@ -1939,7 +1961,7 @@ class MiniCPMO45Code2Wav(nn.Module):
                 "sessions must provide per-request ref_audio",
                 prompt_path,
             )
-        token2wav_path = Path(self.model_path) / "assets" / "token2wav"
+        token2wav_path = Path(self.model_path) / "assets" / self._token2wav_asset_dir
         if not token2wav_path.is_dir():
             raise FileNotFoundError(f"MiniCPM-o Code2Wav assets not found: {token2wav_path}")
         # Token2wav runs in fp32, so without TF32 every flow-DiT GEMM runs on
@@ -1958,6 +1980,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             token2wav = Token2wav(
                 str(token2wav_path),
                 float16=use_float16,
+                original_hift=self._original_hift,
                 n_timesteps=int(extra.get("token2wav_n_timesteps", 10)),
                 # The batched backend builds its estimator caches itself and
                 # never runs the upstream chunk path that owns these buffers.
@@ -1965,6 +1988,12 @@ class MiniCPMO45Code2Wav(nn.Module):
             )
         finally:
             torch.set_default_dtype(previous_dtype)
+
+        if "token2wav_cfg_rate" in extra:
+            rate = float(extra["token2wav_cfg_rate"])
+            if not math.isfinite(rate) or rate < 0:
+                raise ValueError("token2wav_cfg_rate must be finite and nonnegative")
+            token2wav.flow.decoder.inference_cfg_rate = rate
 
         trt_stepper = None
         # Parsed before the platform branches: a typo in a shared stage config

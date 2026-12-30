@@ -150,6 +150,22 @@ Function tools require both `--enable-auto-tool-choice` and a matching
 from output. Audio output stops once a function call is detected, but audio
 deltas already sent to the client cannot be retracted.
 
+When replaying history, include the `function_call` before its
+`function_call_output` and give them the same `call_id`. The prompt includes
+only the first matching result for each pending ID. Imported history can reuse
+an ID after the preceding pair is complete. Matching uses the selected input window,
+including explicit `response.input`. If a call is deleted or truncated out
+of that window, its result stays in conversation history but is omitted
+from the prompt. If nothing remains to render after omitting unmatched
+results, `response.create` returns an `invalid_request_error`.
+
+A result can arrive after the server announces a call but before it finishes
+inserting the call. Always echo the ID from the event. The server assigns a
+fresh ID if the parser proposes one already announced or seen in an accepted
+call or result, including explicit `response.input`. This holds after
+completion, deletion, or truncation so late replies cannot answer a new call.
+This reservation applies only to server-generated calls.
+
 Remote MCP tools are not supported. An MCP entry in `tools` or an MCP
 `tool_choice` is rejected in both `session.update` and `response.create` with
 `code: "unsupported_feature"` and `param: "session.tools"`,

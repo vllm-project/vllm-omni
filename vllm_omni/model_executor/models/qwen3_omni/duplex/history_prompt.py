@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import groupby
 
 from vllm_omni.engine.duplex.contracts import DuplexToolCall, DuplexToolExchange
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
@@ -50,14 +51,24 @@ def tool_turns(config: Mapping[str, object], key: str | None = None) -> list[dic
     return turns
 
 
-def tool_messages(exchange: DuplexToolExchange) -> list[dict]:
-    """Use the same template representation before and after playback commits."""
-    call = exchange.call
-    function = {"name": call.name, "arguments": call.arguments}
-    return [
-        {"role": "assistant", "tool_calls": [{"id": call.call_id, "type": "function", "function": function}]},
-        {"role": "tool", "tool_call_id": call.call_id, "content": exchange.output},
-    ]
+def tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
+    """Group calls at one history position by response, in first-delivery order."""
+    groups: dict[tuple[str | None, str | None], list[DuplexToolExchange]] = {}
+    for exchange in exchanges:
+        call = exchange.call
+        key = (call.response_id, None) if call.response_id else (None, call.call_id)
+        groups.setdefault(key, []).append(exchange)
+
+    messages: list[dict] = []
+    for group in groups.values():
+        calls, results = [], []
+        for exchange in group:
+            call = exchange.call
+            function = {"name": call.name, "arguments": call.arguments}
+            calls.append({"id": call.call_id, "type": "function", "function": function})
+            results.append({"role": "tool", "tool_call_id": call.call_id, "content": exchange.output})
+        messages += [{"role": "assistant", "tool_calls": calls}, *results]
+    return messages
 
 
 def ordered_tool_turns(turns: Sequence[dict]) -> list[dict]:
@@ -65,19 +76,38 @@ def ordered_tool_turns(turns: Sequence[dict]) -> list[dict]:
     return sorted(turns, key=lambda turn: turn["history_len"])
 
 
+def place_tool_turns(turns: Sequence[dict], source_ids: Sequence[int]) -> list[dict]:
+    """Move each exchange to its live source's position, dropping deleted sources.
+
+    Only an exchange without a source keeps its recorded position.
+    """
+    positions = {source: i for i, source in enumerate(source_ids, 1)}
+    placed = []
+    for turn in turns:
+        source = turn["exchange"].source_id
+        if source is None:
+            placed.append(turn)
+        elif source in positions:
+            placed.append(dict(turn, history_len=positions[source]))
+    return placed
+
+
 def splice_tool_turns(messages: Sequence[dict], waiting: Sequence[dict], *, earliest: int = 0) -> list[dict]:
     """Insert a sorted batch after any tool results already committed to history."""
-    pending = deque(ordered_tool_turns(waiting))
+    pending = deque(
+        (position, tool_messages(turn["exchange"] for turn in turns))
+        for position, turns in groupby(ordered_tool_turns(waiting), key=lambda turn: turn["history_len"])
+    )
     spliced = []
     for message in messages:
         src = message.get("_src")
         src_index = src if isinstance(src, int) else 10**9
-        while pending and src_index >= earliest and pending[0]["history_len"] <= src_index:
-            spliced.extend(tool_messages(pending.popleft()["exchange"]))
+        while pending and src_index >= earliest and pending[0][0] <= src_index:
+            spliced.extend(pending.popleft()[1])
         cleaned = {key: value for key, value in message.items() if key != "_src"}
         spliced.append(cleaned)
-    for turn in pending:
-        spliced.extend(tool_messages(turn["exchange"]))
+    for _, remaining in pending:
+        spliced.extend(remaining)
     return spliced
 
 
@@ -186,9 +216,10 @@ class PromptGroup:
         next_tool_position = 0
         steps = _tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
-            for position, exchange in steps.get(index, ()):
-                messages.extend(tool_messages(exchange))
-                positions.extend((position, position))
+            for position, group in groupby(steps.get(index, ()), key=lambda step: step[0]):
+                paired = tool_messages(exchange for _, exchange in group)
+                messages.extend(paired)
+                positions.extend([position] * len(paired))
                 next_tool_position = position + 1
             if not preserve_images and state.covered_camera(index):
                 continue
