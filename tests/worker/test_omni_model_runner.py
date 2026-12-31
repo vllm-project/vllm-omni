@@ -919,6 +919,21 @@ def test_finish_requests_notifies_model_and_cleans_only_known_slots(monkeypatch)
     assert sorted(c.args[0] for c in runner.model_state.remove_request.call_args_list) == [0]
 
 
+@pytest.mark.parametrize("inherits_omni_state", [False, True])
+def test_duplex_park_preserves_default_preemption_callback(mocker, monkeypatch, inherits_omni_state):
+    runner = _make_runner()
+    state = object.__new__(OmniModelState) if inherits_omni_state else SimpleNamespace()
+    state.on_request_preempted = mocker.Mock()
+    state.remove_request = mocker.Mock()
+    runner.model_state = state
+    monkeypatch.setattr(GPUModelRunner, "finish_requests", lambda *args: None)
+    runner.finish_requests(
+        SimpleNamespace(finished_req_ids=set(), preempted_req_ids={"r1"}, parked_duplex_req_ids={"r1"})
+    )
+    state.on_request_preempted.assert_called_once_with("r1", 0)
+    state.remove_request.assert_called_once_with(0)
+
+
 def test_finish_requests_passes_scheduler_decisions_before_freeing_finished_requests(monkeypatch):
     """The model reads the step's scheduler decisions while finished requests' state still exists."""
     from vllm_omni.core.sched.window_policy import WindowOperation
