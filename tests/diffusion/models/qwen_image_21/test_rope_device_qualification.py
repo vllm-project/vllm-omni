@@ -12,6 +12,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers import exact_bf16_pointwise as pointwise
 from vllm_omni.diffusion.layers import exact_bf16_qk_norm_rope as fused_qk
 from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer as transformer
+from vllm_omni.diffusion.models.qwen_image_21.cuda_fused_ops import prepare_decode_qkv
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -200,3 +201,48 @@ def test_compiled_cuda_bf16_rope(monkeypatch, per_request):
     compiled = torch.compile(transformer._apply_qwen_image21_rotary_emb, fullgraph=True, dynamic=True)
     # FMA contraction may vary by compiler and GPU. Allow a BF16 rounding step.
     torch.testing.assert_close(compiled(x, freqs), expected, rtol=torch.finfo(x.dtype).eps, atol=1e-6)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@torch.no_grad()
+def test_compiled_decode_qkv() -> None:
+    torch.manual_seed(42)
+    norm_q = RMSNorm(128, eps=1e-6).to(DEVICE_TYPE, torch.bfloat16)
+    norm_k = RMSNorm(128, eps=1e-6).to(DEVICE_TYPE, torch.bfloat16)
+    norm_q.weight.normal_()
+    norm_k.weight.normal_()
+
+    def reference(
+        qkv: torch.Tensor, freqs: torch.Tensor, prefix_k: torch.Tensor, prefix_v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q, k, v = qkv.unflatten(-1, (3, 32, 128)).unbind(2)
+        q = transformer._apply_qwen_image21_rotary_emb(norm_q(q), freqs)
+        k = transformer._apply_qwen_image21_rotary_emb(norm_k(k), freqs)
+        return q, torch.cat((prefix_k, k), dim=1), torch.cat((prefix_v, v), dim=1)
+
+    compiled = torch.compile(prepare_decode_qkv, fullgraph=True, dynamic=True)
+    expected = torch.compile(reference, fullgraph=True, dynamic=True)
+    for tokens, prefix in ((37, 7), (128, 17)):
+        qkv = torch.randn(1, tokens, 3 * 32 * 128, device=DEVICE_TYPE, dtype=torch.bfloat16)
+        positions = torch.randn(tokens, 64, device=DEVICE_TYPE)
+        freqs = torch.polar(torch.ones_like(positions), positions)
+        key, value = torch.randn(2, 1, prefix, 32, 128, device=DEVICE_TYPE, dtype=torch.bfloat16).unbind(0)
+        ref_q, ref_k, ref_v = expected(qkv, freqs, key, value)
+        q, k, v = compiled(qkv, norm_q.weight, norm_k.weight, freqs, key, value, 1e-6)
+        torch.testing.assert_close(q, ref_q, rtol=torch.finfo(q.dtype).eps, atol=1e-6)
+        torch.testing.assert_close(k[:, prefix:], ref_k[:, prefix:], rtol=torch.finfo(k.dtype).eps, atol=1e-6)
+        torch.testing.assert_close(k[:, :prefix], key, rtol=0, atol=0)
+        torch.testing.assert_close(v, ref_v, rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@torch.no_grad()
+def test_decode_qkv_declines_unsupported_layouts() -> None:
+    weight = torch.ones(128, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    freqs = torch.ones(5, 64, device=DEVICE_TYPE, dtype=torch.complex64)
+    for heads in (3, 8):
+        qkv = weight.new_zeros((1, 5, 3 * heads * 128))
+        key = weight.new_zeros((1, 2, heads, 128))
+        if heads == 8:
+            key = key.transpose(1, 2).contiguous().transpose(1, 2)
+        assert prepare_decode_qkv(qkv, weight, weight, freqs, key, key, 1e-6) is None
