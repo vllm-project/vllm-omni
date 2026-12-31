@@ -85,6 +85,7 @@ tests/diffusion/kernels/mot/test_mot_norm_npu.py
 tests/diffusion/layers/test_custom_op.py
 tests/diffusion/layers/test_fused_moe.py
 tests/diffusion/layers/test_fused_qk_norm_rope.py
+tests/diffusion/layers/test_fused_qk_norm_rope_half_split_gate.py
 tests/diffusion/layers/test_mhc.py
 tests/diffusion/layers/test_norm_cuda.py
 tests/diffusion/layers/test_qwen_select01_modulation.py

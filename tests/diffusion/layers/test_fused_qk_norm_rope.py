@@ -14,6 +14,8 @@ pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_ca
 _HEAD_DIM = 128
 _ROTARY_DIM = 96
 _EPS = 1e-5
+_ACCEL_DEVICE = "xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cuda"
+_HAS_CUDA_OR_XPU = torch.cuda.is_available() or _ACCEL_DEVICE == "xpu"
 
 
 @pytest.fixture
@@ -47,41 +49,42 @@ def _reference(q, k, q_weight, k_weight, rope_table):
 
 
 @pytest.mark.usefixtures("enable_fused_dispatch")
-@hardware_test(res={"rocm": "MI325"}, num_cards=1)
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@hardware_test(res={"rocm": "MI325", "xpu": "B60"}, num_cards=1)
+@pytest.mark.skipif(not _HAS_CUDA_OR_XPU, reason="CUDA or XPU required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
+@pytest.mark.parametrize(("q_heads", "kv_heads"), [(56, 56), (14, 7)])
 @pytest.mark.parametrize("seq_len", [1, 257, 1024])
-def test_fused_qk_norm_rope_matches_bf16_reference(seq_len):
+def test_fused_qk_norm_rope_matches_bf16_reference(seq_len, q_heads, kv_heads):
     from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+        _fused_cuda_supported,
+        _token_qk_norm_rope_supported,
         fused_qk_norm_rope,
     )
 
     torch.manual_seed(17)
-    heads = 14
     qkv = torch.randn(
         seq_len,
-        heads * _HEAD_DIM * 3,
-        device="cuda",
+        (q_heads + 2 * kv_heads) * _HEAD_DIM,
+        device=_ACCEL_DEVICE,
         dtype=torch.bfloat16,
     )
-    q = qkv[:, : heads * _HEAD_DIM].view(seq_len, heads, _HEAD_DIM)
-    k = qkv[:, heads * _HEAD_DIM : 2 * heads * _HEAD_DIM].view(
+    q = qkv[:, : q_heads * _HEAD_DIM].view(seq_len, q_heads, _HEAD_DIM)
+    k = qkv[:, q_heads * _HEAD_DIM : (q_heads + kv_heads) * _HEAD_DIM].view(
         seq_len,
-        heads,
+        kv_heads,
         _HEAD_DIM,
     )
-    q_weight = torch.randn(_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    k_weight = torch.randn(_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    freqs = torch.randn(seq_len, _ROTARY_DIM // 2, device="cuda")
-    rope_table = torch.cat((torch.cos(freqs), torch.sin(freqs)), dim=-1).to(torch.bfloat16)
+    q_weight = torch.randn(_HEAD_DIM, device=_ACCEL_DEVICE, dtype=torch.bfloat16)
+    k_weight = torch.randn(_HEAD_DIM, device=_ACCEL_DEVICE, dtype=torch.bfloat16)
+    freqs = torch.randn(seq_len, _ROTARY_DIM // 2, device=_ACCEL_DEVICE)
+    rope_table_fp32 = torch.cat((torch.cos(freqs), torch.sin(freqs)), dim=-1)
+    rope_table = rope_table_fp32.to(torch.bfloat16)
 
-    expected_q, expected_k = _reference(
-        q,
-        k,
-        q_weight,
-        k_weight,
-        rope_table,
-    )
+    assert _fused_cuda_supported(q, k, _HEAD_DIM, _ROTARY_DIM, interleaved=False)
+    assert _token_qk_norm_rope_supported(q, k) is (q_heads == kv_heads)
+
+    expected_q, expected_k = _reference(q, k, q_weight, k_weight, rope_table)
+    fp32_q, fp32_k = _reference(q.float(), k.float(), q_weight.float(), k_weight.float(), rope_table_fp32)
     actual_q, actual_k = fused_qk_norm_rope(
         q,
         k,
@@ -89,10 +92,14 @@ def test_fused_qk_norm_rope_matches_bf16_reference(seq_len):
         k_weight,
         rope_table,
         _EPS,
+        interleaved=False,
     )
 
+    assert torch.isfinite(actual_q).all() and torch.isfinite(actual_k).all()
     torch.testing.assert_close(actual_q, expected_q, atol=0.0625, rtol=0.02)
     torch.testing.assert_close(actual_k, expected_k, atol=0.0625, rtol=0.02)
+    torch.testing.assert_close(actual_q.float(), fp32_q, atol=0.0625, rtol=0.02)
+    torch.testing.assert_close(actual_k.float(), fp32_k, atol=0.0625, rtol=0.02)
 
 
 # ---------------------------------------------------------------------------
