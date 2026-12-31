@@ -194,7 +194,8 @@ class GroovaMusicForConditionalGeneration(nn.Module):
         return hidden
 
     def compute_prompt_logits(self, hidden_states):
-        # Prompt chunks have one row per token, independent of audio stop scores.
+        # KV cache sizing warmup can request prompt logprobs with an active audio batch.
+        # Project each prompt token here because compute_logits uses per-request stop scores.
         return self.abc_head(hidden_states)
 
     def compute_logits(self, hidden_states):

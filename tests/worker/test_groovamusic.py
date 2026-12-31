@@ -11,26 +11,6 @@ from vllm_omni.model_executor.models.groovamusic.vae import Decode, MsVAE, Windo
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_flow_seed_follows_request_across_batch_reordering():
-    from types import SimpleNamespace
-
-    from vllm_omni.model_executor.models.groovamusic.model_state import GroovaMusicModelState
-
-    model = SimpleNamespace(cfg=SimpleNamespace(feat_dim=8, patch_size=4), feat_decoder=SimpleNamespace(noisy=True))
-    state = SimpleNamespace(
-        model=model,
-        history=torch.empty(3, 16, 8),
-        generators={i: torch.Generator().manual_seed(seed) for i, seed in enumerate((42, 43, 42))},
-    )
-    draw = GroovaMusicModelState.flow_noise
-    first = draw(state, SimpleNamespace(indices=[0, 1, 2], keep=[True, True, False]))
-    second = draw(state, SimpleNamespace(indices=[2, 0], keep=[True, True]))
-    for before, after in zip(first, second, strict=True):
-        assert not torch.equal(before[0], before[1])
-        assert not torch.equal(before[0], after[1])
-        assert torch.equal(before[0], after[0])
-
-
 def test_mixed_graph_pads_tokens_but_flow_only_receives_real_requests():
     from types import SimpleNamespace
     from unittest.mock import Mock

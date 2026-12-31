@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Run against a local research checkpoint."""
+"""Run against the GroovaMusic Producer Hub repository or a local checkpoint."""
 
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -12,10 +12,9 @@ from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
 
-MODEL = os.environ.get("GROOVAMUSIC_MODEL_DIR")
+MODEL = os.environ.get("GROOVAMUSIC_MODEL_DIR") or "inclusionAI/GroovaMusic"
 
 
-@pytest.mark.skipif(not MODEL, reason="Set GROOVAMUSIC_MODEL_DIR to the local Producer checkpoint")
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
@@ -23,7 +22,7 @@ MODEL = os.environ.get("GROOVAMUSIC_MODEL_DIR")
     "omni_server",
     [
         OmniServerParams(
-            model=MODEL or "inclusionAI/GroovaMusic",
+            model=MODEL,
             stage_config_path=get_deploy_config_path("groovamusic.yaml"),
             server_args=["--disable-log-stats"],
         )
