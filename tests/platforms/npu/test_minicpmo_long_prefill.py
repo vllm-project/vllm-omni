@@ -46,12 +46,14 @@ def test_coordinated_padding_bypasses_aligned_prefill(dp, pcp):
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
-            prefill_cudagraph_capture_token_sizes=[16, 31, 32],
-            cudagraph_capture_sizes=[16, 31, 32],
+            prefill_cudagraph_capture_token_sizes=[16, 31, 32, 512],
+            cudagraph_capture_sizes=[16, 31, 32, 512],
         ),
         parallel_config=SimpleNamespace(data_parallel_size=dp, prefill_context_parallel_size=pcp),
     )
-    assert minicpmo_runner._align_prefill_graphs(config) == frozenset(range(1, 33))
+    assert minicpmo_runner._align_prefill_graphs(config) == range(1, 513)
+    assert config.compilation_config.prefill_cudagraph_capture_token_sizes == [16, 31, 32, 512]
+    assert config.compilation_config.cudagraph_capture_sizes == [16, 31, 32, 512]
 
 
 @pytest.mark.parametrize(

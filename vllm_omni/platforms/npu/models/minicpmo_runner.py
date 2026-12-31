@@ -113,7 +113,8 @@ def _align_prefill_graphs(config: VllmConfig) -> frozenset[int] | range:
     if not sizes:
         return frozenset()
     parallel = config.parallel_config
-    coordinated = parallel.data_parallel_size > 1 or parallel.prefill_context_parallel_size > 1
+    if parallel.data_parallel_size > 1 or parallel.prefill_context_parallel_size > 1:
+        return range(1, max(sizes) + 1)
     shared = sizes == compilation.cudagraph_capture_sizes
     buckets = {n for n in sizes if n <= _MAX_ALIGNED_PREFILL_TOKENS}
     if not buckets:
@@ -124,7 +125,7 @@ def _align_prefill_graphs(config: VllmConfig) -> frozenset[int] | range:
         return range(1, max(sizes) + 1)
     limit = max(buckets)
     boundaries = range(16, limit + 1, 16)
-    if shared and not coordinated and buckets.issuperset(range(8, limit + 1, 8)):
+    if shared and buckets.issuperset(range(8, limit + 1, 8)):
         keep_eight = len(buckets) < len(sizes)
         buckets.difference_update(end - 8 for end in boundaries if end > 16 or not keep_eight)
         buckets.update(end - 1 for end in boundaries)
@@ -133,8 +134,6 @@ def _align_prefill_graphs(config: VllmConfig) -> frozenset[int] | range:
     if shared:
         compilation.cudagraph_capture_sizes = compilation.prefill_cudagraph_capture_token_sizes.copy()
         compilation.max_cudagraph_capture_size = limit
-    if coordinated:
-        return frozenset(range(1, limit + 1))
     return frozenset(
         n
         for prev, end in pairwise([0, *compilation.prefill_cudagraph_capture_token_sizes])
