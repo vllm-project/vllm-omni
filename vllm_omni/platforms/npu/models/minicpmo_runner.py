@@ -107,7 +107,7 @@ def _install_talker_static_kernel_blacklist() -> None:
 
 def _configure_prefill_buckets(config: VllmConfig) -> frozenset[int] | range:
     compilation = config.compilation_config
-    if compilation.cudagraph_mode != CUDAGraphMode.FULL:
+    if compilation.cudagraph_mode != CUDAGraphMode.FULL or config.model_config.session_mode != "turn":
         return frozenset()
     sizes = compilation.prefill_cudagraph_capture_token_sizes
     if not sizes:

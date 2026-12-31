@@ -45,9 +45,12 @@ mappings. Shapes outside the configured graph capacities use the runner's
 regular fallback. Talker prefill retains its own KV and output checks.
 
 The two-device NPU Turn profile uses FULL graphs for the Thinker.
-The NPU Thinker automatically separates multiples of 16 from
-shorter rows in each tile when using FULL. Single-device and Duplex
-profiles retain FULL_DECODE_ONLY by default. Rounding an unaligned batch up to an aligned
+Single-device Turn defaults to FULL_DECODE_ONLY. Duplex keeps its own
+graph policy, including the FULL prefill buckets 80, 96, 160, 240, 320
+and 400 on eligible colocated 910B1 deployments.
+
+Only the Turn Thinker automatically separates multiples of 16 from
+shorter rows in each tile when using FULL. Rounding an unaligned batch up to an aligned
 shape can change BF16 projections and leave different KV values in
 the prefix cache. This profile limits prefill graphs to 256 scheduled
 tokens per batch, without reducing the 40960-token context. With a

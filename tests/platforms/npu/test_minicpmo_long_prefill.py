@@ -20,6 +20,31 @@ from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("custom_sizes", [None, [64, 128, 512]])
+def test_duplex_preserves_resolved_full_buckets(monkeypatch, custom_sizes):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import plugin
+
+    monkeypatch.setattr(plugin, "supports_colocated_npu_duplex_preparation", lambda device: True)
+    mode = minicpmo_runner.CUDAGraphMode
+    thinker = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex", enforce_eager=False),
+        compilation_config_overridden=custom_sizes is not None,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=mode.FULL if custom_sizes else mode.FULL_DECODE_ONLY,
+            prefill_cudagraph_capture_token_sizes=custom_sizes,
+            max_prefill_cudagraph_capture_tokens=None,
+            cudagraph_capture_sizes=[16, 32, 512],
+        ),
+    )
+    plugin.MiniCPMO45DuplexPlugin._configure_colocated_thinker_graphs(thinker, 0)
+    assert not minicpmo_runner._configure_prefill_buckets(thinker)
+    compilation = thinker.compilation_config
+    assert compilation.cudagraph_mode == mode.FULL
+    assert compilation.prefill_cudagraph_capture_token_sizes == (custom_sizes or [80, 96, 160, 240, 320, 400])
+    assert compilation.cudagraph_capture_sizes == [16, 32, 512]
+    assert compilation.max_prefill_cudagraph_capture_tokens is None
+
+
 @pytest.mark.parametrize("mode", [minicpmo_runner.CUDAGraphMode.NONE, minicpmo_runner.CUDAGraphMode.FULL_DECODE_ONLY])
 def test_non_full_modes_keep_capture_sizes(mode):
     compilation = SimpleNamespace(
@@ -42,7 +67,9 @@ def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
     )
     parallel = SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=1)
     minicpmo_runner._configure_prefill_buckets(
-        SimpleNamespace(compilation_config=compilation, parallel_config=parallel)
+        SimpleNamespace(
+            model_config=SimpleNamespace(session_mode="turn"), compilation_config=compilation, parallel_config=parallel
+        )
     )
     buckets = compilation.prefill_cudagraph_capture_token_sizes
     assert len(buckets) <= len(sizes)
@@ -57,6 +84,7 @@ def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
 @pytest.mark.parametrize(("dp", "pcp"), [(2, 1), (1, 2)])
 def test_coordinated_padding_bypasses_aligned_prefill(dp, pcp):
     config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="turn"),
         compilation_config=SimpleNamespace(
             cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
             prefill_cudagraph_capture_token_sizes=[16, 31, 32, 512],
@@ -88,7 +116,7 @@ def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, si
     monkeypatch.setattr(cg.current_platform, "get_global_graph_pool", lambda: None)
     monkeypatch.setattr(cg, "is_breakable_cudagraph_enabled", lambda _: False)
     runner = object.__new__(MiniCPMONPUARModelRunner)
-    runner.model_config = SimpleNamespace(model_stage="llm", max_model_len=40960)
+    runner.model_config = SimpleNamespace(model_stage="llm", session_mode="turn", max_model_len=40960)
     runner.parallel_config = SimpleNamespace(
         data_parallel_size=1, data_parallel_rank=0, tensor_parallel_size=1, prefill_context_parallel_size=1
     )
