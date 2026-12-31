@@ -797,23 +797,57 @@ def test_ascend_avatar_uses_request_streaming(tmp_path, monkeypatch):
     if current_omni_platform.device_control_env_var:
         monkeypatch.delenv(current_omni_platform.device_control_env_var, raising=False)
     monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 8)
+    deploy_path = str(get_deploy_config_path("vidu_s3_mini_realtime.yaml"))
+    default_resolution = resolve_omni_config(
+        model,
+        trust_remote_code=False,
+        deploy_config_path=deploy_path,
+        cli_overrides=None,
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    [default_stage] = default_resolution.stage_configs
+    default_metadata = extract_stage_metadata_from_omni_stage_config(default_stage)
+    default_config = build_diffusion_config(model, default_stage, default_metadata)
+    assert default_stage.runtime_config.devices == "0"
+    assert default_config.step_execution and default_config.streaming_output
+    assert default_config.engine_backend == pipeline_vidu_s3.AR_ENGINE
+    assert default_config.parallel_config.ulysses_degree == 1
+    assert not prefers_request_streaming(ViduS3Pipeline, default_config)
+
     resolution = resolve_omni_config(
         model,
         trust_remote_code=False,
-        deploy_config_path=str(get_deploy_config_path("vidu_s3_avatar_a2.yaml")),
-        cli_overrides=None,
-        stage_overrides=None,
+        deploy_config_path=deploy_path,
+        cli_overrides={"default_sampling_params": '{"0": {"streaming_max_output_bytes": 268435456}}'},
+        stage_overrides={
+            "0": {
+                "devices": "0,1,2,3,4,5,6,7",
+                "ulysses_degree": 8,
+                "engine_backend": "default",
+                "step_execution": False,
+                "model_config": {
+                    "stage_parallel": True,
+                    "text_encoder_device": "npu:0",
+                    "dac_device": "npu:0",
+                    "keep_models_resident": True,
+                },
+            }
+        },
         strategy_config_path=None,
     )
     [stage] = resolution.stage_configs
     metadata = extract_stage_metadata_from_omni_stage_config(stage)
     config = build_diffusion_config(model, stage, metadata)
+    assert stage.runtime_config.devices == "0,1,2,3,4,5,6,7"
     assert metadata.default_sampling_params.streaming_max_output_bytes == 256 * 1024**2
     assert config.model_class_name == "ViduS3Pipeline"
+    assert config.model_config["model_variant"] == "avatar-mini"
     assert config.model_config["stage_parallel"] is True
     assert config.model_config["dac_device"] == "npu:0"
     assert config.parallel_config.world_size == config.parallel_config.ulysses_degree == 8
     assert config.streaming_output and not config.step_execution
+    assert config.engine_backend == "default"
     validate_configuration(config, stage_parallel=True)
     validate_parallelism(config, "mini", stage_parallel=True)
     assert supports_step_execution(ViduS3Pipeline)
@@ -1428,6 +1462,11 @@ def test_precomputed_avatar_upscaler_matches_two_refiner_windows(tmp_path, monke
     else:
         save_file(tensors | {unrelated: torch.zeros(1)}, tmp_path / "model.safetensors")
     upscaler = LatentUpscaler.from_checkpoint(tmp_path, refiner.device)
+    assert not upscaler.training
+    assert all(
+        param.dtype == torch.float32 and param.device == refiner.device and not param.requires_grad
+        for param in upscaler.parameters()
+    )
     generator = torch.Generator().manual_seed(42)
     head = torch.randn(1, 2, 4, 2, 2, generator=generator)
     body = torch.randn(1, 2, 3, 2, 2, generator=generator)

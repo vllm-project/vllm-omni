@@ -328,7 +328,7 @@ The following tables show which models support each feature:
 > [B200 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-B200.md),
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md),
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
-> The experimental [eight-NPU Ascend Avatar Mini profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend-910B2C.md)
+> The experimental [eight-NPU Ascend Avatar Mini profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend.md#eight-npu-avatar-mini-streaming-experimental)
 > uses request-mode streaming with four Backbone ranks and four Refiner and LightVAE ranks.
 > Leave `vae_patch_parallel_size` at 1. Only the Refiner ranks share decoded tiles.
 
