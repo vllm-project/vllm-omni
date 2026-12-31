@@ -73,9 +73,11 @@ jobs:
           import sys
           sys.path.insert(0, ".")
           import _omni_connector as shm
-          assert shm.ABI_VERSION == 1
+          assert "torch" not in sys.modules
+          assert shm.ABI_VERSION == 2
           assert issubclass(shm.ClaimedError, OSError)
-          for name in ("locked_write", "locked_read", "publish_atomic", "consume_atomic"):
+          for name in ("locked_write", "locked_read", "publish_atomic", "consume_atomic",
+                       "encode_tensor", "decode_tensor", "merge_payload"):
               assert callable(getattr(shm, name))
           PY
           PYTHONPATH="$PWD" "$PYO3_PYTHON" -PS "$GITHUB_WORKSPACE/rust/check_shm_interop.py"

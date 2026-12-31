@@ -21,7 +21,7 @@ from typing import Any
 from vllm_omni.entrypoints.stage_utils import _create_shm_segment, shm_read_bytes, shm_write_bytes
 
 from ..utils.logging import get_connector_logger
-from ..utils.serialization import OmniSerde
+from ..utils.serialization import OmniMsgpackDecoder, OmniMsgpackEncoder, OmniSerde
 from .base import OmniConnectorBase, PermanentTransferError
 
 logger = get_connector_logger(__name__)
@@ -34,6 +34,18 @@ def _wakeup_enabled() -> bool:
 def _check_segment_name(name: str) -> None:
     if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\x00" in name:
         raise ValueError("Rust SHM requires a nonempty segment name without path components")
+
+
+class _RustPayloadSerde(OmniSerde):
+    def __init__(self, native: ModuleType):
+        class Encoder(OmniMsgpackEncoder):
+            _encode_tensor = staticmethod(native.encode_tensor)
+
+        class Decoder(OmniMsgpackDecoder):
+            _decode_tensor = staticmethod(native.decode_tensor)
+
+        self.encoder = Encoder()
+        self.decoder = Decoder()
 
 
 class SharedMemoryConnector(OmniConnectorBase):
@@ -54,6 +66,7 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     shm_directory = "/dev/shm"
     _rust: ModuleType | None
+    worker_payload_codec: ModuleType | None = None
 
     @classmethod
     def _load_shm_backend(cls, config: dict[str, Any]) -> ModuleType | None:
@@ -71,15 +84,23 @@ class SharedMemoryConnector(OmniConnectorBase):
             raise RuntimeError("shm_backend='rust' requires the _omni_connector extension") from exc
         version = getattr(module, "ABI_VERSION", None)
         claimed = getattr(module, "ClaimedError", None)
-        methods = ("locked_write", "locked_read", "publish_atomic", "consume_atomic")
+        methods = (
+            "locked_write",
+            "locked_read",
+            "publish_atomic",
+            "consume_atomic",
+            "encode_tensor",
+            "decode_tensor",
+            "merge_payload",
+        )
         if (
             type(version) is not int
-            or version != 1
+            or version != 2
             or not isinstance(claimed, type)
             or not issubclass(claimed, OSError)
             or not all(callable(getattr(module, name, None)) for name in methods)
         ):
-            raise RuntimeError("shm_backend='rust' requires _omni_connector ABI 1")
+            raise RuntimeError("shm_backend='rust' requires _omni_connector ABI 2")
         return module
 
     def _shm_name(self, key: str) -> str:
@@ -185,6 +206,12 @@ class SharedMemoryConnector(OmniConnectorBase):
                 if path != self._atomic_dir:
                     self._retire_chunk_scope(path)
             logger.info("Atomic SHM chunks enabled for stage %s", self.stage_id)
+
+    def enable_worker_payloads(self) -> None:
+        if self._rust is None:
+            raise RuntimeError("Rust worker payloads require shm_backend='rust'")
+        self._serde = _RustPayloadSerde(self._rust)
+        self.worker_payload_codec = self._rust
 
     @staticmethod
     def _join_chunk_scope(path: str) -> int:

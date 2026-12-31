@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 python-hooks = ["dep:pyo3", "pyo3/auto-initialize"]
-connectors = ["dep:pyo3"]
+connectors = ["dep:pyo3", "pyo3/macros"]
 
 [dependencies]
 pyo3 = { workspace = true, optional = true }

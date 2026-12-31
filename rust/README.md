@@ -64,19 +64,27 @@ cargo test --locked -p rust-omni --features connectors
   cp "$CARGO_TARGET_DIR/release/librust_omni.so" "$CARGO_TARGET_DIR/release/_omni_connector.so"
 )
 export PYTHONPATH="$PWD/target/connector/release${PYTHONPATH:+:$PYTHONPATH}"
-"$PYO3_PYTHON" -P -c 'import _omni_connector as m; assert m.ABI_VERSION == 1'
+"$PYO3_PYTHON" -P -c 'import _omni_connector as m; assert m.ABI_VERSION == 2'
 "$PYO3_PYTHON" -PS check_shm_interop.py
 ```
 
 Make this directory available to each worker and set `shm_backend: rust`
 in the `SharedMemoryConnector` extra options. Python remains the default.
+Build from the workers' checkout. An explicit Rust selection requires ABI 2
+and all entry points, even when a caller only uses the byte transport.
+
 The extension entry points live with the [transport](rust-omni/src/distributed/omni_connectors/)
-in `rust-omni` so the [PyO3 byte helpers](rust-native/src/connector.rs)
-need no reverse dependency. The Python caller copies the mutable encode
+in `rust-omni`. The Python caller copies the mutable encode
 buffer once into immutable bytes. Rust borrows them on write and fills
 the final Python bytes object directly on read. File I/O releases the GIL.
 
-Python still owns serialization, locks, scope lifetime and wakeups.
+MRv2 workers bind the [tensor hooks](rust-native/src/connector/tensor.rs)
+to their own serializer and use the [autoregressive merge](rust-native/src/connector/merge.rs).
+Python and msgspec retain MessagePack framing and the other hooks.
+Rust keeps the GIL when accessing mutable tensor data. Keep the source
+unchanged until packing finishes because other Torch threads can still write.
+
+Python manages locks, scope lifetime and wakeups.
 In locked mode Python creates and unlinks each segment to preserve
 `multiprocessing` resource tracking. Keep the producer alive through
 consumption and use unique keys. Independent resource trackers cannot
