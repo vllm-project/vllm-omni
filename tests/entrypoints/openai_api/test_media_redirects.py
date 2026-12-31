@@ -3,8 +3,6 @@
 """Unit tests verifying VLLM_MEDIA_URL_ALLOW_REDIRECTS across media URL loaders."""
 
 import os
-import sys
-import types
 from io import BytesIO
 
 import httpx
@@ -14,20 +12,9 @@ from vllm import envs
 
 from vllm_omni.entrypoints.openai import media_input, video_api_utils
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
+from vllm_omni.entrypoints.openai.images.helpers import _load_input_images
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-def _import_load_input_images(monkeypatch):
-    if "vllm_omni.entrypoints.openai.app_state" not in sys.modules:
-        monkeypatch.setitem(
-            sys.modules,
-            "vllm_omni.entrypoints.openai.app_state",
-            types.SimpleNamespace(_get_diffusion_od_config=lambda *args, **kwargs: None),
-        )
-    from vllm_omni.entrypoints.openai.images.helpers import _load_input_images
-
-    return _load_input_images
 
 
 def _png_bytes(size: tuple[int, int] = (2, 1)) -> bytes:
@@ -142,7 +129,6 @@ async def test_load_input_images_follows_redirect_when_enabled(monkeypatch):
             return httpx.Response(302, headers={"location": "/image.png"})
         return httpx.Response(200, content=_png_bytes(), headers={"content-type": "image/png"})
 
-    _load_input_images = _import_load_input_images(monkeypatch)
     monkeypatch.setattr(envs, "VLLM_MEDIA_URL_ALLOW_REDIRECTS", True)
     _install_http_transport(monkeypatch, _handler)
 
@@ -162,11 +148,10 @@ async def test_load_input_images_rejects_redirect_when_disabled(monkeypatch):
         requested_paths.append(request.url.path)
         return httpx.Response(302, headers={"location": "/image.png"})
 
-    _load_input_images = _import_load_input_images(monkeypatch)
     monkeypatch.setattr(envs, "VLLM_MEDIA_URL_ALLOW_REDIRECTS", False)
     _install_http_transport(monkeypatch, _handler)
 
-    with pytest.raises(ValueError, match="Failed to download image from URL"):
+    with pytest.raises(InvalidInputReferenceError, match="redirect.*VLLM_MEDIA_URL_ALLOW_REDIRECTS"):
         await _load_input_images(["https://93.184.216.34/redirect.png"])
 
     assert requested_paths == ["/redirect.png"]
