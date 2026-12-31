@@ -2321,6 +2321,7 @@ def test_async_chunk_reserves_parked_slots_during_ar_admission(monkeypatch) -> N
 def _native_talker_session(attention_type, prompt_len):
     sched = _make_scheduler(stage_id=1, session_mode="duplex")
     sched._native_data_plane = True
+    sched.reset_preempted_req_ids = set()
     sched.vllm_config.model_config.custom_process_next_stage_input_func = (
         "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni.tts2code2wav_async_chunk"
     )
@@ -2360,6 +2361,7 @@ def test_mrv2_talker_rejects_invalid_condition_without_advancing_session(conditi
     update = _make_talker_update(length, reserve=10, condition_seq=condition_seq)
     assert sched._update_request_as_session(session, update) is False
     sched.finish_requests.assert_called_once_with((session.request_id,), RequestStatus.FINISHED_ERROR)
+    assert not sched.reset_preempted_req_ids
     assert session.request_id in sched._streaming_context_overflow
     assert session.model_intermediate_buffer["meta"]["streaming_condition_seq"] == 0
     assert session.num_prompt_tokens == 20
@@ -2373,6 +2375,7 @@ def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, 
     sched, session = _native_talker_session(attention_type, prompt_len)
     update = _make_talker_update(20, reserve=10, condition_seq=1)
     sched._update_request_as_session(session, update)
+    assert sched.reset_preempted_req_ids == {session.request_id}
     assert session.num_computed_tokens == (0 if recompute else prompt_len + 3)
     assert session.num_prompt_tokens == 43
     assert update.model_intermediate_buffer["ids"]["streaming_prompt_previous_codes"] == [7, 8, 9]
@@ -2382,6 +2385,63 @@ def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, 
         sched._free_request_blocks.assert_called_once_with(session)
     else:
         sched._free_request_blocks.assert_not_called()
+
+
+@pytest.mark.parametrize("arrival", ["parked", "queued"])
+def test_duplex_talker_releases_row_before_readmission(tmp_path, arrival):
+    """A new turn may wait behind a peer while another session stays parked."""
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, max_num_seqs=2)
+    sched._native_data_plane = True
+    model = sched.vllm_config.model_config
+    model.stage_id = 1
+    model.model_stage = "tts"
+    model.hf_config_name = "tts_config"
+    model.hf_config.tts_config = SimpleNamespace(model_type="minicpmtts", attention_type="full_attention")
+    model.custom_process_next_stage_input_func = (
+        "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni.tts2code2wav_async_chunk"
+    )
+
+    for rid in ("idle", "speaker"):
+        request = duplex_append(rid, 4)
+        request.model_intermediate_buffer = _make_talker_update(4, condition_seq=0).model_intermediate_buffer
+        sched.add_request(request)
+    first = sched.schedule()
+    live = {r.req_id for r in first.scheduled_new_reqs}
+    assert live == {"idle", "speaker"}
+
+    peer = duplex_append("peer", 4)
+    peer.resumable = False
+    sched.add_request(peer)
+    update = duplex_append("speaker", 4)
+    update.model_intermediate_buffer = _make_talker_update(4, condition_seq=1).model_intermediate_buffer
+    update.model_intermediate_buffer["meta"]["replace_streaming_prompt"] = True
+    if arrival == "queued":
+        sched.add_request(update)
+    _complete_route_step(sched, first)
+    if arrival == "parked":
+        assert sched.num_waiting_for_streaming_input == 2
+        assert not sched.reset_preempted_req_ids
+        sched.add_request(update)
+
+    assert sched.num_waiting_for_streaming_input == 1
+    assert sched.requests["idle"].status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert sched.requests["speaker"].status == RequestStatus.WAITING
+    step = sched.schedule()
+    assert [r.req_id for r in step.scheduled_new_reqs] == ["peer"]
+    assert not step.finished_req_ids
+    # MRv2 releases rows before adding new IDs. The idle session still owns its row.
+    live.difference_update(step.preempted_req_ids)
+    assert len(live | {"peer"}) <= sched.max_num_running_reqs, "No free indices"
+    assert step.preempted_req_ids == {"speaker"}
+
+    _complete_route_step(sched, step)
+    resumed = sched.schedule()
+    assert resumed.finished_req_ids == {"peer"}
+    (speaker,) = resumed.scheduled_new_reqs
+    assert speaker.req_id == "speaker"
+    assert speaker.num_computed_tokens == 0
+    assert speaker.model_intermediate_buffer["meta"]["streaming_condition_seq"] == 1
+    assert sched.num_waiting_for_streaming_input == 1
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

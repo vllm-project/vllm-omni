@@ -276,6 +276,10 @@ def try_native_downstream_prompt_update(
                 )
             session.mm_features.extend(update.mm_features)
     scheduler._finish_streaming_session_update(session, update)
+    # A ready duplex session no longer reserves a parked row and can
+    # wait behind a peer before the runner adds it again.
+    if scheduler.vllm_config.model_config.session_mode == "duplex":
+        scheduler.reset_preempted_req_ids.add(fence.req_id)
     return True
 
 

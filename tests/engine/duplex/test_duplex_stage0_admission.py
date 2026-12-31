@@ -124,6 +124,78 @@ def test_runner_table_of_max_num_seqs_holds_a_larger_joining_wave(tmp_path: Path
     assert len(table) == 16
 
 
+@pytest.mark.parametrize("next_id", ["peer", "queued"])
+def test_queued_append_releases_stage0_row_before_readmission(tmp_path: Path, next_id: str) -> None:
+    """A queued append can resume immediately or yield the only runner row to an older session."""
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, max_num_seqs=1)
+    sched.add_request(duplex_append("peer", 4))
+    engine_step(sched)
+    assert sched.requests["peer"].status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    table = _RunnerTable(1)
+
+    def admit(req_id: str):
+        step = sched.schedule()
+        assert [r.req_id for r in step.scheduled_new_reqs] == [req_id]
+        assert not step.finished_req_ids
+        for released in step.preempted_req_ids:
+            table.finish(released)
+        table.add(req_id)
+        return step
+
+    def sample(step) -> None:
+        (req_id,) = step.num_scheduled_tokens
+        sched.update_from_output(
+            step,
+            ModelRunnerOutput(
+                req_ids=[req_id],
+                sampled_token_ids=[[3]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+
+    sched.add_request(duplex_append("queued", 4))
+    first = admit("queued")
+    blocks = first.scheduled_new_reqs[0].block_ids
+    assert any(blocks)
+    append = duplex_append("queued", 4)
+    append.model_intermediate_buffer = {"unit": 2}
+    sched.add_request(append)
+    sample(first)
+    assert sched.requests["queued"].status == RequestStatus.WAITING
+    assert sched.num_waiting_for_streaming_input == 1
+
+    # The older peer is ahead in the KV-holding queue if its input is ready.
+    if next_id == "peer":
+        sched.add_request(duplex_append("peer", 4))
+    step = admit(next_id)
+    assert step.preempted_req_ids == {"queued"}, "missing queued row release"
+    if next_id == "peer":
+        assert sched.requests["queued"].num_computed_tokens == 4
+        assert sched.kv_cache_manager.get_block_ids("queued") == blocks
+        sample(step)
+        step = admit("queued")
+        assert step.preempted_req_ids == {"peer"}
+
+    resumed = step.scheduled_new_reqs[0]
+    assert resumed.num_computed_tokens == 4
+    assert resumed.block_ids == blocks
+    assert list(resumed.prefill_token_ids) == [0] * 8
+    assert resumed.model_intermediate_buffer == {"unit": 2}
+    assert step.num_scheduled_tokens == {"queued": 4}
+
+    # A queued end-of-stream marker really finishes the resumed request.
+    end = duplex_append("queued", 1)
+    end.resumable = False
+    sched.add_request(end)
+    sample(step)
+    assert "queued" in sched.finished_req_ids
+    assert "queued" not in sched.reset_preempted_req_ids
+    assert "queued" not in sched.requests
+
+
 def _record_active_caps(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Capture ``max_num_active_reqs`` seen by upstream ``Scheduler.schedule``."""
     caps: list[int] = []
