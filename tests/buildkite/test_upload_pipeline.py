@@ -63,7 +63,13 @@ def _render(changed_files: list[str]) -> str:
 @pytest.mark.parametrize(
     ("bootstrap", "body", "expected", "image_key"),
     [
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test", "Simple Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple · Diffusion", "Simple · Diffusion", "image-build"),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda Diffusion · Distributed Test · Single-GPU",
+            "Diffusion · Distributed Test · Single-GPU",
+            "image-build",
+        ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Entrypoints Test", "Entrypoints Test", "image-build"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Distributed Test", "Distributed Test", "image-build"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
@@ -109,11 +115,11 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
     monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
     timings = None
-    if expected == "Simple Test":
+    if expected == "Diffusion · Distributed Test · Single-GPU":
         files = ["tests/test_first.py", "tests/test_second.py"]
         monkeypatch.setattr(runtime_shard, "discover_test_files", lambda command, root: files)
         monkeypatch.setattr(runtime_shard, "load_step_queues", dict)
-        timings = {"Simple Test": dict.fromkeys(files, 900.0)}
+        timings = {expected: dict.fromkeys(files, 900.0)}
     monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: timings)
     monkeypatch.setattr(upload_pipeline.subprocess, "check_output", read_webhook)
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
@@ -132,7 +138,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     assert image["key"] == job["depends_on"] == image_key
     assert "if" not in job
     assert "automatic_shard" not in job
-    if expected == "Simple Test":
+    if expected == "Diffusion · Distributed Test · Single-GPU":
         ready = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
         source = next(step for step in _leaf_steps(ready["steps"]) if step.get("label") == expected)
         ordinary = _render_test_pipeline({"steps": [source]}, None, pipeline_path=CUDA_READY_YAML)["steps"][0]
@@ -146,8 +152,8 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     [
         (
             CUDA_BOOTSTRAP_STEPS,
-            "/ci-cuda Simple Test | merge/Distributed Test",
-            ["image-build", "Simple Test", "Distributed Test"],
+            "/ci-cuda Simple · Diffusion | merge/Distributed Test",
+            ["image-build", "Simple · Diffusion", "Distributed Test"],
         ),
         (
             NPU_BOOTSTRAP_STEPS,
@@ -156,6 +162,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | unknown-job", []),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | ready/Simple Test", []),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | Simple · Diffusion", []),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready | Simple Test", []),
     ],
 )
@@ -208,6 +215,18 @@ def _comment_upload(
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
     code = upload_pipeline.main()
     return code, uploads, ""
+
+
+@pytest.mark.parametrize("selector", ["Simple Test", "ready/Simple Test"])
+def test_comment_selects_the_same_cpu_jobs_as_an_unmatched_diff(monkeypatch, selector):
+    code, uploads, _ = _comment_upload(monkeypatch, CUDA_BOOTSTRAP_STEPS, f"/ci-cuda {selector}")
+    assert code == 0
+    (upload,) = uploads
+    image, *jobs = yaml.safe_load(upload)["steps"]
+    ready = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    fallback = _render_test_pipeline(ready, ["unmapped/file.py"], pipeline_path=CUDA_READY_YAML)
+    assert len(jobs) > 1
+    assert jobs == [{**step, "depends_on": image["key"]} for step in _leaf_steps(fallback["steps"])]
 
 
 @pytest.mark.parametrize(
@@ -374,7 +393,7 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
                 CUDA_BOOTSTRAP_STEPS,
                 ["ready", "npu-test", "cuda-test", "/ci-cuda", "/ci-cuda ready"],
                 [
-                    ("selected", "Simple Test | ready/Diffusion · Cache Test"),
+                    ("selected", "Simple · Diffusion | ready/Diffusion · Cache Test"),
                     ("old-head", "Simple Test"),
                     ("missing", "unknown-job"),
                     ("review-missing", "Simple Test | Entrypoints Test | Omni · Qwen3-Omni Test"),
@@ -474,7 +493,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
         assert upload != "regular bootstrap"
         steps = yaml.safe_load(upload)["steps"]
         expected = (
-            ["image-build", "Simple Test", "Diffusion · Cache Test"]
+            ["image-build", "Simple · Diffusion", "Diffusion · Cache Test"]
             if platform == "cuda"
             else ["image-build-a3", "image-build-a2", "ready-platforms-test", "ready-npu-ipc-weight-sharing"]
         )
@@ -491,9 +510,13 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
 @pytest.mark.parametrize(
     ("bootstrap", "body", "expected"),
     [
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test", ["Simple Test"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple · Diffusion", ["Simple · Diffusion"]),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", ["ready-platforms-test"]),
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | merge/Distributed Test", ["Simple Test", "Distributed Test"]),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda Simple · Diffusion | merge/Distributed Test",
+            ["Simple · Diffusion", "Distributed Test"],
+        ),
         (
             NPU_BOOTSTRAP_STEPS,
             "/ci-npu ready-platforms-test | ready-npu-ipc-weight-sharing",

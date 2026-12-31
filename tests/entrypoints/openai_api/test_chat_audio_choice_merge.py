@@ -120,7 +120,7 @@ async def test_full_response_skipped_audio(mocker, audio_first, skipped, text_in
     response = await serving.chat_completion_full_generator(
         request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock()
     )
-    if not skipped or text_index != 0:
+    if not tool_call or text_index != 0:
         assert isinstance(response, ErrorResponse)
         assert "no audio was produced" in response.error.message
         return
@@ -192,6 +192,7 @@ async def _run_with_tools(
     *,
     stream,
     skipped=(),
+    audio_overrides=None,
     audio_first=False,
     interleaved=False,
     finish_reason="stop",
@@ -260,6 +261,8 @@ async def _run_with_tools(
         for index in range(len(texts)):
             output = make_text_omni_output(text="", token_ids=[], finish_reason=reason, index=index).outputs[0]
             output.multimodal_output = {"skip_generation": True} if index in skipped else {"audio": torch.ones(240)}
+            if audio_overrides is not None and index in audio_overrides:
+                output.multimodal_output = audio_overrides[index]
             audio.outputs.append(output)
         return audio
 
@@ -321,6 +324,60 @@ def _assert_weather_call(item):
     assert call_id
     assert name == "get_weather"
     assert json.loads(arguments) == {"city": "Paris"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("audio_first", [True, False])
+@pytest.mark.parametrize("waveform", [None, torch.empty(0), []], ids=["none", "empty-tensor", "empty-list"])
+@pytest.mark.parametrize("modalities", [["text", "audio"], ["audio"]])
+async def test_empty_waveform_preserves_the_tool_call(mocker, stream, audio_first, waveform, modalities):
+    _, summary = await _run_with_tools(
+        mocker,
+        [[_WEATHER_CALL]],
+        stream=stream,
+        modalities=modalities,
+        audio_first=audio_first,
+        audio_overrides={0: {"audio": waveform}},
+    )
+    assert summary is not None
+    _assert_weather_call(summary[0])
+    assert not summary[0]["audio"]
+    assert summary[0]["reasons"] == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_empty_aborted_audio_does_not_return_a_successful_tool_call(mocker):
+    response, _ = await _run_with_tools(
+        mocker,
+        [[_WEATHER_CALL]],
+        stream=False,
+        modalities=["text", "audio"],
+        audio_finish_reason="abort",
+        audio_overrides={0: {"audio": None}},
+    )
+    assert isinstance(response, ErrorResponse)
+    assert "no audio was produced" in response.error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_index", [0, 1])
+async def test_missing_waveform_requires_a_call_on_the_same_choice(mocker, empty_index):
+    response, summary = await _run_with_tools(
+        mocker,
+        [[_WEATHER_CALL], ["Hello"]],
+        stream=False,
+        modalities=["text", "audio"],
+        audio_overrides={empty_index: {"audio": None}},
+    )
+    if empty_index == 1:
+        assert isinstance(response, ErrorResponse)
+        assert "no audio was produced" in response.error.message
+        return
+    assert summary is not None
+    _assert_weather_call(summary[0])
+    assert not summary[0]["audio"]
+    assert summary[1]["audio"] and summary[1]["text"] == "Hello"
 
 
 @pytest.mark.asyncio
