@@ -24,7 +24,8 @@ class MatrixGraph:
     ):
         # Capture must own a non-default stream even when the caller uses the
         # default stream. Looking up the current stream does not create one.
-        self.stream = torch.Stream(device=torch.accelerator.current_stream().device)
+        device = torch.accelerator.current_stream().device
+        self.stream = torch.get_device_module(device).Stream(device=device)
         self.config = get_current_vllm_config()
         wrapper = current_omni_platform.get_graph_wrapper_cls()
         self.wrapper = wrapper(
@@ -42,7 +43,7 @@ class MatrixGraph:
         caller = torch.accelerator.current_stream()
         self.stream.wait_stream(caller)
         try:
-            with self.stream:
+            with torch.get_device_module(self.stream.device).stream(self.stream):
                 return self._call(*inputs)
         finally:
             caller.wait_stream(self.stream)
