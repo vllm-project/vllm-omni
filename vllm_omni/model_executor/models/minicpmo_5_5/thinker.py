@@ -404,6 +404,29 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             return [self._sample_unit(logits[i], sampling_metadata, i) for i in row_idxs]
         return self._sample_duplex_rows_npu_batch(logits, sampling_metadata, row_idxs)
 
+    def _fixed_unit_boundary_token(self, row: int, state, options) -> int | None:
+        sampler = self.unit_sampler
+        payload = self._minicpmo45_duplex_payload_for_row(row) or {}
+        if payload.get("force_listen"):
+            return sampler.listen
+        if not state.current_turn_ended:
+            return sampler.speak
+        if (
+            payload.get("is_speech") is False
+            and not state.tools_enabled
+            and not options.allow_proactive_speech
+            and not state.pending_speech_context
+            and not payload.get("open_assistant_turn")
+        ):
+            return sampler.listen
+        return None
+
+    def _record_spoken_token(self, history: SpokenHistory | list[int], options, token: int) -> None:
+        if token not in self.unit_sampler.controls and options.repetition_window_size:
+            history.append(token)
+            if isinstance(history, list):
+                del history[: -options.repetition_window_size]
+
     def _sample_duplex_rows_npu_batch(self, logits, metadata, row_idxs: list[int]) -> list[int]:
         sampler = self.unit_sampler
         vocab = int(logits.shape[-1])
@@ -418,19 +441,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             options = state.options
             generated = metadata.output_token_ids[row]
             if not generated:
-                payload = self._minicpmo45_duplex_payload_for_row(row) or {}
-                if payload.get("force_listen"):
-                    results[pos] = sampler.listen
-                elif not state.current_turn_ended:
-                    results[pos] = sampler.speak
-                elif (
-                    payload.get("is_speech") is False
-                    and not state.tools_enabled
-                    and not options.allow_proactive_speech
-                    and not state.pending_speech_context
-                    and not payload.get("open_assistant_turn")
-                ):
-                    results[pos] = sampler.listen
+                fixed = self._fixed_unit_boundary_token(row, state, options)
+                if fixed is not None:
+                    results[pos] = fixed
                 elif options.ls_decision_mode == "binary":
                     decision_entries.append((pos, row, options))
                 else:
@@ -443,10 +456,11 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if must_end_spoken(generated, sampler.turn_eos, options):
                 results[pos] = sampler.chunk_eos
                 continue
-            if options.temperature > 0.0 and 0 < int(options.top_k) < vocab:
+            k = int(options.top_k)
+            if options.temperature > 0.0 and 0 < k < vocab and not (options.sampling_dtype == "float32" and k == 1):
                 gkey = (
                     options.temperature,
-                    int(options.top_k),
+                    k,
                     options.top_p,
                     options.repetition_penalty,
                     options.repetition_window_size,
@@ -484,9 +498,11 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 if tok is None:
                     fallback_entries.append((pos, row))
                 else:
-                    if tok not in sampler.controls and opt.repetition_window_size:
-                        st.generated_tokens.append(tok)
-                        del st.generated_tokens[: -opt.repetition_window_size]
+                    # A previous single-row fallback may already own the device cache.
+                    history = st.generated_tokens
+                    if getattr(st, "spoken_history", None) is not None:
+                        history = SpokenHistory.for_session(st, logits)
+                    self._record_spoken_token(history, opt, tok)
                     results[pos] = tok
 
         for pos, row in fallback_entries:
@@ -516,19 +532,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         generated = metadata.output_token_ids[row]
         generator = metadata.generators.get(row)
         if not generated:
-            payload = self._minicpmo45_duplex_payload_for_row(row) or {}
-            if payload.get("force_listen"):
-                return sampler.listen
-            if not state.current_turn_ended:
-                return sampler.speak
-            if (
-                payload.get("is_speech") is False
-                and not state.tools_enabled
-                and not options.allow_proactive_speech
-                and not state.pending_speech_context
-                and not payload.get("open_assistant_turn")
-            ):
-                return sampler.listen
+            fixed = self._fixed_unit_boundary_token(row, state, options)
+            if fixed is not None:
+                return fixed
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
@@ -550,8 +556,5 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             history = SpokenHistory.for_session(state, logits)
             slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
             token = sampler.text(logits, options, history, slots, generator, self._sampling_graphs)
-        if token not in sampler.controls and options.repetition_window_size:
-            history.append(token)
-            if isinstance(history, list):
-                del history[: -options.repetition_window_size]
+        self._record_spoken_token(history, options, token)
         return token

@@ -210,6 +210,53 @@ class LocalPDRotator:
                 return self._waiting_prefill_fits(scheduler, request, chunk), hold_admission
         return False, hold_admission
 
+    def _select_phase(
+        self,
+        scheduler: OmniARScheduler,
+        throttle_prefills: bool,
+    ) -> tuple[list[Request], bool, bool | None, bool]:
+        """Return ``(deferred_running, admit_prefills, next_decode, counts_toward_budget)``."""
+        if scheduler._pause_state == PauseState.PAUSED_ALL:
+            return [], True, None, False
+        prefill: list[Request] = []
+        decode: list[Request] = []
+        for request in scheduler.running:
+            if not scheduler._uses_native_duplex_sampler(request):
+                return [], True, None, False
+            if request.next_decode_eligible_step > scheduler.current_step + 1:
+                continue
+            if request.num_computed_tokens >= request.num_tokens_with_spec + request.num_output_placeholders:
+                continue
+            if scheduler._needs_no_more_steps(request):
+                continue
+            if request.num_computed_tokens + scheduler.num_sampled_tokens_per_step >= scheduler.max_model_len:
+                continue
+            if request.num_computed_tokens < request.num_prompt_tokens or request.is_prefill_chunk:
+                prefill.append(request)
+            else:
+                decode.append(request)
+        queues = (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
+        if any(not scheduler._uses_native_duplex_sampler(request) for queue in queues for request in queue):
+            return [], True, None, False
+        if not decode:
+            if prefill or (self._has_free_slot(scheduler) and self._waiting_prefill_for_rotation(scheduler)[0]):
+                return [], True, True, False
+            return [], True, None, False
+        if not prefill:
+            if not self._has_free_slot(scheduler):
+                return [], True, False, False
+            ready, hold_admission = self._waiting_prefill_for_rotation(scheduler, allow_encoder_defer=True)
+            if not ready:
+                return [], not hold_admission, False, False
+        prefill_throttled = throttle_prefills and not scheduler.prefill_capacity_bound
+        serve_decode = self.decode_next or prefill_throttled
+        logger.info_once("MiniCPM-o duplex scheduling ready prefill and decode in separate steps")
+        if serve_decode:
+            # Only charge the decode budget when decode was chosen over a ready,
+            # unthrottled prefill; otherwise let prefill run as soon as ready.
+            return prefill, False, False, self.decode_next and not prefill_throttled
+        return decode, True, True, False
+
     def select_phase(
         self,
         scheduler: OmniARScheduler,
@@ -225,44 +272,8 @@ class LocalPDRotator:
         a pending grammar could finish during booking. Admission is shared, so
         any running or queued chat request bypasses rotation for this step.
         """
-        if scheduler._pause_state == PauseState.PAUSED_ALL:
-            return [], True, None
-        prefill: list[Request] = []
-        decode: list[Request] = []
-        for request in scheduler.running:
-            if not scheduler._uses_native_duplex_sampler(request):
-                return [], True, None
-            if request.next_decode_eligible_step > scheduler.current_step + 1:
-                continue
-            if request.num_computed_tokens >= request.num_tokens_with_spec + request.num_output_placeholders:
-                continue
-            if scheduler._needs_no_more_steps(request):
-                continue
-            if request.num_computed_tokens + scheduler.num_sampled_tokens_per_step >= scheduler.max_model_len:
-                continue
-            if request.num_computed_tokens < request.num_prompt_tokens or request.is_prefill_chunk:
-                prefill.append(request)
-            else:
-                decode.append(request)
-        queues = (scheduler.waiting, scheduler.kv_holding_waiting, scheduler.async_kv_waiting)
-        if any(not scheduler._uses_native_duplex_sampler(request) for queue in queues for request in queue):
-            return [], True, None
-        if not decode:
-            if prefill or (self._has_free_slot(scheduler) and self._waiting_prefill_for_rotation(scheduler)[0]):
-                return [], True, True
-            return [], True, None
-        if not prefill:
-            if not self._has_free_slot(scheduler):
-                return [], True, False
-            ready, hold_admission = self._waiting_prefill_for_rotation(scheduler, allow_encoder_defer=True)
-            if not ready:
-                return [], not hold_admission, False
-        prefill_throttled = throttle_prefills and not scheduler.prefill_capacity_bound
-        serve_decode = self.decode_next or prefill_throttled
-        logger.info_once("MiniCPM-o duplex scheduling ready prefill and decode in separate steps")
-        if serve_decode:
-            return prefill, False, False
-        return decode, True, True
+        deferred_running, admit_prefills, next_decode, _ = self._select_phase(scheduler, throttle_prefills)
+        return deferred_running, admit_prefills, next_decode
 
     @contextmanager
     def step(self, scheduler: OmniARScheduler, throttle_prefills: bool) -> Iterator[None]:
@@ -271,7 +282,9 @@ class LocalPDRotator:
         Restores request eligibility, admission limit, and ``prefill_capacity_bound``
         in ``finally``, and updates ``decode_next`` only if scheduling succeeds.
         """
-        deferred_running, admit_prefills, next_decode = self.select_phase(scheduler, throttle_prefills)
+        deferred_running, admit_prefills, next_decode, counts_toward_budget = self._select_phase(
+            scheduler, throttle_prefills
+        )
         held_steps: list[tuple[Request, int]] = []
         for request in deferred_running:
             held_steps.append((request, request.next_decode_eligible_step))
@@ -292,7 +305,7 @@ class LocalPDRotator:
         try:
             yield
             if next_decode is not None:
-                if next_decode is False and not admit_prefills and self.decode_budget > 1:
+                if counts_toward_budget and self.decode_budget > 1:
                     self._consecutive_decodes += 1
                     if self._consecutive_decodes < self.decode_budget:
                         self.decode_next = True

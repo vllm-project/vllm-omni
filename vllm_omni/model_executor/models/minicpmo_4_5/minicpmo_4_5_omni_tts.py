@@ -2097,12 +2097,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 return False
             sampled_ids.append(code.reshape(1))
         last = first + (len(spans) - 1) * width
+        if len(finished_rows) == len(spans):
+            inputs_embeds[first : last + 1 : width].zero_()
+            return True
         embedded = self.emb_code[0](torch.cat(sampled_ids))
         if finished_rows:
-            if len(finished_rows) == len(spans):
-                embedded.zero_()
-            else:
-                embedded[finished_rows] = 0
+            embedded[finished_rows] = 0
         inputs_embeds[first : last + 1 : width].copy_(embedded)
         return True
 
@@ -3924,11 +3924,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             params = existing.get("params") if isinstance(existing, dict) else None
             if params is None:
                 params = self._host_codec_params(state)
-            _, _, _, _, top_k, top_p, min_p, _, frequency_penalty, presence_penalty, _ = params
+            _, _, _, _, top_k, top_p, min_p, repetition_penalty, frequency_penalty, presence_penalty, _ = params
             if (
                 (0 < top_k < vocab_size)
-                or (0.0 < float(top_p) < 1.0)
+                or float(top_p) < 1.0
                 or min_p > 0.0
+                or repetition_penalty <= 0.0
                 or frequency_penalty
                 or presence_penalty
             ):
@@ -3950,28 +3951,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             validated.append((p_idx, index, request_id, state, params, step, min_tokens, max_tokens, eos_window_masked))
 
         for p_idx, index, request_id, state, params, step, min_tokens, max_tokens, eos_window_masked in validated:
-            hstate = states_map.get(request_id)
-            if hstate is None:
-                seed = _codec_int_param(state, "codec_seed", getattr(self, "_codec_seed", 42))
-                codes = state.get("codes")
-                if not isinstance(codes, torch.Tensor):
-                    codes = (infos[index].get("audio_codes", {}) or {}).get("accumulated")
-                window: list[int] = []
-                if isinstance(codes, torch.Tensor) and codes.numel() > 0:
-                    window = [int(t) for t in codes.detach().to(torch.long).reshape(-1).cpu().tolist()]
-                    window = window[-HISTORY_WINDOW:]
-                hstate = {
-                    "history": window,
-                    "step": int(step),
-                    "finished": False,
-                    "bins": {},
-                    "generator": random.Random(int(seed)),
-                    "condition_seq": state.get("host_condition_seq"),
-                    "params": params,
-                }
-                states_map[request_id] = hstate
-            elif hstate.get("params") is None:
-                hstate["params"] = params
+            codes = state.get("codes")
+            if not isinstance(codes, torch.Tensor):
+                codes = (infos[index].get("audio_codes", {}) or {}).get("accumulated")
+            hstate = self._get_or_init_host_codec_state(
+                states_map,
+                request_id,
+                state,
+                step,
+                history_tensor=codes,
+                params=params,
+            )
             stop_ids, _, _, temperature, _, _, _, repetition_penalty, _, _, _ = params
             if eos_window_masked or step < int(min_tokens):
                 eos_mask_entries.append((p_idx, stop_ids))
@@ -3982,9 +3972,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if repetition_penalty != 1.0 and hist:
                 counts: dict[int, int] = {}
                 for tid in hist:
-                    counts[tid] = counts.get(tid, 0) + 1
-                row_pen = [(tid, float(repetition_penalty**cnt)) for tid, cnt in counts.items()]
-                has_penalty = True
+                    if 0 <= tid < vocab_size:
+                        counts[tid] = counts.get(tid, 0) + 1
+                if counts:
+                    row_pen = [(tid, float(repetition_penalty**cnt)) for tid, cnt in counts.items()]
+                    has_penalty = True
             pen_rows.append(row_pen)
             temps.append(float(temperature))
             if temperature > 0.0:
@@ -4010,35 +4002,20 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 logits[r_t, c_t] = float("-inf")
 
         if has_penalty:
-            max_w = max(len(r) for r in pen_rows)
-            ids_grid: list[list[int]] = []
-            alpha_grid: list[list[float]] = []
-            inv_alpha_grid: list[list[float]] = []
-            for row_pen in pen_rows:
-                if row_pen:
-                    pad_tid, pad_alpha = row_pen[0]
-                    pad_inv = 1.0 / pad_alpha
-                    tids = [t for t, _ in row_pen]
-                    alphas = [a for _, a in row_pen]
-                    invs = [1.0 / a for a in alphas]
-                    rem = max_w - len(row_pen)
-                    if rem:
-                        tids.extend([pad_tid] * rem)
-                        alphas.extend([pad_alpha] * rem)
-                        invs.extend([pad_inv] * rem)
-                else:
-                    tids = [0] * max_w
-                    alphas = [1.0] * max_w
-                    invs = [1.0] * max_w
-                ids_grid.append(tids)
-                alpha_grid.append(alphas)
-                inv_alpha_grid.append(invs)
-            pen_ids = torch.tensor(ids_grid, dtype=torch.long, device=device)
-            pen_alphas = torch.tensor(alpha_grid, dtype=logits.dtype, device=device)
-            pen_invs = torch.tensor(inv_alpha_grid, dtype=logits.dtype, device=device)
-            vals = logits.gather(1, pen_ids)
-            penalized = torch.where(vals >= 0, vals * pen_invs, vals * pen_alphas)
-            logits.scatter_(1, pen_ids, penalized)
+            pen_r: list[int] = []
+            pen_c: list[int] = []
+            pen_a: list[float] = []
+            for p_idx, row_pen in enumerate(pen_rows):
+                for tid, alpha in row_pen:
+                    pen_r.append(p_idx)
+                    pen_c.append(tid)
+                    pen_a.append(alpha)
+            if pen_r:
+                r_t = torch.tensor(pen_r, dtype=torch.long, device=device)
+                c_t = torch.tensor(pen_c, dtype=torch.long, device=device)
+                a_t = torch.tensor(pen_a, dtype=logits.dtype, device=device)
+                vals = logits[r_t, c_t]
+                logits[r_t, c_t] = torch.where(vals >= 0, vals / a_t, vals * a_t)
 
         if has_stochastic:
             if all(t == temps[0] for t in temps):
@@ -4063,6 +4040,49 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             result = self._advance_host_codec_sample(hstate, int(sampled_ids[p_idx]), max_tokens)
             results[index] = (*result, sampled_dev.narrow(0, p_idx, 1).reshape(()))
         return results
+
+    def _get_or_init_host_codec_state(
+        self,
+        states: dict[str, dict[str, Any]],
+        request_id: str,
+        request_state: dict[str, Any],
+        step: int,
+        *,
+        history_tensor: torch.Tensor | None,
+        params: tuple[Any, ...] | None = None,
+        bins_device: torch.device | None = None,
+    ) -> dict[str, Any]:
+        hstate = states.get(request_id)
+        if hstate is None:
+            seed = _codec_int_param(request_state, "codec_seed", getattr(self, "_codec_seed", 42))
+            window: list[int] = []
+            if isinstance(history_tensor, torch.Tensor) and history_tensor.numel() > 0:
+                window = [int(t) for t in history_tensor.detach().to(torch.long).reshape(-1).cpu().tolist()]
+                window = window[-HISTORY_WINDOW:]
+            bins: dict[int, int] = {}
+            if bins_device is not None:
+                initial_bins = _codec_full_bins_input(request_state, bins_device)
+                if isinstance(initial_bins, torch.Tensor) and initial_bins.numel() > 0:
+                    for tid, count in zip(
+                        range(int(initial_bins.numel())),
+                        initial_bins.detach().to(torch.long).reshape(-1).cpu().tolist(),
+                    ):
+                        if count:
+                            bins[int(tid)] = int(count)
+            hstate = {
+                "history": window,
+                "step": int(step),
+                "finished": False,
+                "bins": bins,
+                "generator": random.Random(int(seed)),
+                "condition_seq": request_state.get("host_condition_seq"),
+            }
+            if params is not None:
+                hstate["params"] = params
+            states[request_id] = hstate
+        elif params is not None and hstate.get("params") is None:
+            hstate["params"] = params
+        return hstate
 
     def _sample_audio_code_host(
         self,
@@ -4102,34 +4122,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if states is None:
             states = {}
             self._request_host_codec_states = states
-        hstate = states.get(request_id)
-        if hstate is None:
-            # A fresh request seeds its own draw stream; hstate carries the
-            # generator for the rest of the request's lifetime.
-            seed = _codec_int_param(request_state, "codec_seed", self._codec_seed)
-            generator = random.Random(int(seed))
-            window: list[int] = []
-            if isinstance(history, torch.Tensor) and history.numel() > 0:
-                window = [int(t) for t in history.detach().to(torch.long).reshape(-1).cpu().tolist()]
-                window = window[-HISTORY_WINDOW:]
-            bins: dict[int, int] = {}
-            initial_bins = _codec_full_bins_input(request_state, hidden_state.device)
-            if isinstance(initial_bins, torch.Tensor) and initial_bins.numel() > 0:
-                for tid, count in zip(
-                    range(int(initial_bins.numel())),
-                    initial_bins.detach().to(torch.long).reshape(-1).cpu().tolist(),
-                ):
-                    if count:
-                        bins[int(tid)] = int(count)
-            hstate = {
-                "history": window,
-                "step": int(step),
-                "finished": False,
-                "bins": bins,
-                "generator": generator,
-                "condition_seq": request_state.get("host_condition_seq"),
-            }
-            states[request_id] = hstate
+        hstate = self._get_or_init_host_codec_state(
+            states,
+            request_id,
+            request_state,
+            step,
+            history_tensor=history,
+            bins_device=hidden_state.device,
+        )
         # Resolve knobs once per request, same sources as the device
         # samplers; the engine fixes sampling params when the request is
         # created, so re-reading request_state every frame is pure overhead.

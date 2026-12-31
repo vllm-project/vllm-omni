@@ -43,7 +43,7 @@ def _sinc_24k_to_16k(
 def _reference_constants(device):
     from s3tokenizer.utils import _mel_filters
 
-    resampler = torchaudio.transforms.Resample(24000, 16000)
+    resampler = torchaudio.transforms.Resample(24000, 16000, dtype=torch.float32)
     npu_resampler = resampler.to(device) if device.type == "npu" else None
     window = torch.hann_window(400, dtype=torch.float32).to(device)
     povey = torch.hann_window(400, periodic=False, dtype=torch.float32).pow(0.85).to(device)

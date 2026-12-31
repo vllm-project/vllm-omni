@@ -530,46 +530,20 @@ class StreamingAudioGraphEncoder:
     def _prepare_npu_packed_qkv(self) -> list[tuple[torch.Tensor, torch.Tensor | None]] | None:
         if not self._fia:
             return None
-        packed: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+        from vllm_omni.platforms.npu.models.minicpmo_fused import packed_qkv
+
+        proj_names = ("q_proj", "k_proj", "v_proj")
         for layer in self.encoder.layers:
             attn = getattr(layer, "self_attn", None)
             if attn is None:
                 return None
-            projs = (getattr(attn, "q_proj", None), getattr(attn, "k_proj", None), getattr(attn, "v_proj", None))
+            projs = tuple(getattr(attn, name, None) for name in proj_names)
             if not all(
                 type(p) is nn.Linear and p.weight.shape == (self.embed_dim, self.embed_dim) and not p.training
                 for p in projs
             ):
                 return None
-        with torch.no_grad():
-            for layer in self.encoder.layers:
-                attn = layer.self_attn
-                projs = (attn.q_proj, attn.k_proj, attn.v_proj)
-                cached = attn.__dict__.get("_npu_whisper_packed_qkv")
-                if cached is not None and all(
-                    p.weight.data_ptr() == cached[0][i * self.embed_dim].data_ptr() for i, p in enumerate(projs)
-                ):
-                    packed.append(cached)
-                    continue
-                weight = torch.cat([p.weight for p in projs], dim=0).contiguous()
-                for i, p in enumerate(projs):
-                    p.weight.data = weight[i * self.embed_dim : (i + 1) * self.embed_dim]
-                if any(p.bias is not None for p in projs):
-                    bias = torch.cat(
-                        [
-                            p.bias
-                            if p.bias is not None
-                            else torch.zeros(self.embed_dim, dtype=weight.dtype, device=weight.device)
-                            for p in projs
-                        ],
-                        dim=0,
-                    ).contiguous()
-                else:
-                    bias = None
-                entry = (weight, bias)
-                attn.__dict__["_npu_whisper_packed_qkv"] = entry
-                packed.append(entry)
-        return packed
+        return [packed_qkv(layer.self_attn, proj_names=proj_names) for layer in self.encoder.layers]
 
     def capture(self) -> None:
         api = self._device_api()
@@ -661,10 +635,11 @@ class StreamingAudioGraphEncoder:
         if self._fia:
             import torch_npu
 
+            from vllm_omni.platforms.npu.models.minicpmo_fused import _add_layer_norm
+
             total = cache_len + self.unit_length
             q_lens = [self.unit_length] * batch
             kv_lens = [total] * batch
-            add_ln = getattr(torch_npu, "npu_add_layer_norm", None)
             num_layers = len(encoder.layers)
             packed_qkv = self._packed_qkv
             normed = encoder.layers[0].self_attn_layer_norm(hidden)
@@ -679,6 +654,7 @@ class StreamingAudioGraphEncoder:
                 cache[layer_index, 0, :, cache_len : cache_len + self.unit_length, :].copy_(key)
                 cache[layer_index, 1, :, cache_len : cache_len + self.unit_length, :].copy_(value)
                 q = query.view(batch, self.unit_length, self.num_heads, head_dim)
+                # FIA BSND needs contiguous KV rows; actual_seq_lengths_kv bounds reads to ``total``.
                 k_full = self._cache[layer_index, 0, :batch].view(batch, -1, self.num_heads, head_dim)
                 v_full = self._cache[layer_index, 1, :batch].view(batch, -1, self.num_heads, head_dim)
                 attended, _ = torch_npu.npu_fused_infer_attention_score(
@@ -700,29 +676,21 @@ class StreamingAudioGraphEncoder:
                     if layer_index + 1 == num_layers
                     else encoder.layers[layer_index + 1].self_attn_layer_norm
                 )
-                if add_ln is not None:
-                    mlp_in, _, _, hidden = add_ln(
-                        hidden,
-                        attn_out,
-                        layer.final_layer_norm.weight,
-                        layer.final_layer_norm.bias,
-                        epsilon=float(layer.final_layer_norm.eps),
-                        additional_output=True,
-                    )
-                    mlp_out = layer.fc2(layer.activation_fn(layer.fc1(mlp_in)))
-                    normed, _, _, hidden = add_ln(
-                        hidden,
-                        mlp_out,
-                        next_norm.weight,
-                        next_norm.bias,
-                        epsilon=float(next_norm.eps),
-                        additional_output=True,
-                    )
-                else:
-                    hidden = hidden + attn_out
-                    mlp_out = layer.fc2(layer.activation_fn(layer.fc1(layer.final_layer_norm(hidden))))
-                    hidden = hidden + mlp_out
-                    normed = next_norm(hidden)
+                hidden, mlp_in = _add_layer_norm(
+                    hidden,
+                    attn_out,
+                    layer.final_layer_norm.weight,
+                    layer.final_layer_norm.bias,
+                    layer.final_layer_norm.eps,
+                )
+                mlp_out = layer.fc2(layer.activation_fn(layer.fc1(mlp_in)))
+                hidden, normed = _add_layer_norm(
+                    hidden,
+                    mlp_out,
+                    next_norm.weight,
+                    next_norm.bias,
+                    next_norm.eps,
+                )
             embeds = self.projection(normed)
             return self.pooler(embeds.transpose(1, 2)).transpose(1, 2)
         for layer_index, layer in enumerate(encoder.layers):

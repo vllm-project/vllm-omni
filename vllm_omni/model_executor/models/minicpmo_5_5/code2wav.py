@@ -293,6 +293,8 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 from vllm_omni.platforms.npu.models.minicpmo_4_5_code2wav import prepare_code2wav_graph_runtime
 
                 prepare_code2wav_graph_runtime()
+            hift_fp16 = read_bool_flag(options, "tts_hift_fp16", False)
+            warmup_variable_chunks = read_bool_flag(options, "tts_warmup_variable_chunks", False)
             self.backend = CausalVocoder(
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
                 silence_prefix=options.get("tts_silence_prefix", True),
@@ -300,8 +302,8 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 flow_fp16=read_bool_flag(options, "tts_flow_fp16", False),
                 cache_setup=options.get("tts_cache_setup", False),
                 cuda_graphs=not is_npu and options.get("tts_causal_cuda_graphs", False),
-                hift_fp16=options.get("tts_hift_fp16", False),
-                warmup_variable_chunks=options.get("tts_warmup_variable_chunks", False),
+                hift_fp16=hift_fp16,
+                warmup_variable_chunks=warmup_variable_chunks,
                 stream_block_frames=int(
                     connector.get("codec_first_chunk_frames", connector.get("codec_chunk_frames", CODES_PER_SECOND))
                 ),
@@ -310,14 +312,13 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             if max_graphs > 0:
                 from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
 
-                hift_fp16 = read_bool_flag(options, "tts_hift_fp16", False)
                 with set_default_torch_dtype(torch.float32):
                     enable_causal_flow_graphs(self.backend.decoder, max_graphs, hift_fp16=hift_fp16)
                     reference = Path(self.model_path) / "assets" / "ref_audio_en.wav"
                     if reference.is_file():
                         self.backend._warmup(
                             str(reference),
-                            variable_chunks=read_bool_flag(options, "tts_warmup_variable_chunks", False),
+                            variable_chunks=warmup_variable_chunks,
                         )
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:

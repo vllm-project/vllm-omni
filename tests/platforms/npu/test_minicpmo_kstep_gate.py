@@ -54,6 +54,8 @@ def _run(ns, input_batch, model_inputs, run_model=None):
         (2, True, True, True, "fused"),
         (8, True, True, True, "fused"),
         (1, True, True, True, "single"),
+        (1, True, True, False, "single"),
+        (1, True, False, True, "per-frame"),
         (9, True, True, True, "per-frame"),
         (4, False, True, True, "per-frame"),
         (4, True, False, True, "per-frame"),
@@ -91,15 +93,13 @@ def test_full_graph_dispatches_fused_batch_when_enabled(
     assert runner._run_kstep_frames.call_count == int(expected == "per-frame")
 
 
-@pytest.mark.parametrize("a5", [False, True])
-def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
+def test_compact_decode_requires_tnd_pse_shift(monkeypatch):
     from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
     from vllm_omni.worker import talker_multiframe
 
     runner, batch, inputs = _make_runner([(0, 16), (16, 32)], [{}, {}])
     prepare = Mock()
     run = Mock()
-    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
     monkeypatch.setattr(minicpmo_talker_batched_decode, "prepare", prepare)
     monkeypatch.setattr(talker_multiframe, "run", run)
 

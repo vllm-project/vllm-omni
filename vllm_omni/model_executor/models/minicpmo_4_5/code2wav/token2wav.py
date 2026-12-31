@@ -1038,7 +1038,7 @@ class BatchedToken2Wav(nn.Module):
                                 and self._prepare_normalized_cuda_references([cache_key])
                             )
                             or (
-                                self.speech_window.device.type == "npu"
+                                self._use_normalized_npu_references()
                                 and self._prepare_normalized_npu_references([cache_key])
                             )
                         )
@@ -1095,6 +1095,9 @@ class BatchedToken2Wav(nn.Module):
             spk = getattr(core, "_spk_model", None)
             if spk is None or not callable(getattr(spk, "encode_batch", None)):
                 return
+            self._normalized_npu_ref_enabled = True
+            core._max_s3_graphs = max(getattr(core, "_max_s3_graphs", getattr(core, "_MAX_S3_GRAPHS", 2)), 16)
+            spk._max_graph_buckets = max(getattr(spk, "_max_graph_buckets", getattr(spk, "_MAX_GRAPH_BUCKETS", 2)), 16)
             buckets = [b for b in (1, 2, 4, 8) if b <= max_rows]
             if max_rows > 8 and max_rows not in buckets:
                 buckets.append(max_rows)
@@ -1134,6 +1137,16 @@ class BatchedToken2Wav(nn.Module):
                         torch.cuda.current_stream(device).wait_stream(stream)
         logger.info("MiniCPM-o reference tokenizer warmup: %s", tokenizer.graph.get_cumulative_stats())
 
+    def _use_normalized_npu_references(self) -> bool:
+        device = self.speech_window.device
+        if device.type != "npu":
+            return False
+        if getattr(self, "_normalized_npu_ref_enabled", False):
+            return True
+        from vllm_omni.platforms.npu import is_a5
+
+        return bool(is_a5(device))
+
     def _prepare_normalized_npu_references(self, keys, waves=None):
         from .reference_dsp import read_normalized_references, reference_dsp_24k
 
@@ -1170,26 +1183,21 @@ class BatchedToken2Wav(nn.Module):
             spk = getattr(core, "_spk_model", None)
             if spk is None or not callable(getattr(spk, "encode_batch", None)):
                 return
-            previous_dtype = torch.get_default_dtype()
-            try:
-                torch.set_default_dtype(torch.float32)
-                with _autocast_disabled(device):
-                    by_length: dict[int, list[tuple[tuple[str, str], torch.Tensor]]] = {}
-                    for key in missing:
-                        if key in getattr(self, "_cpu_prompt_futures", {}):
-                            continue
-                        wave_tensor = read_normalized_reference(*key)
-                        if wave_tensor is not None:
-                            by_length.setdefault(int(wave_tensor.numel()), []).append((key, wave_tensor))
-                    for pairs in by_length.values():
-                        for start in range(0, len(pairs), maximum):
-                            chunk = pairs[start : start + maximum]
-                            self._prepare_normalized_npu_references(
-                                [key for key, _ in chunk],
-                                waves=[w for _, w in chunk],
-                            )
-            finally:
-                torch.set_default_dtype(previous_dtype)
+            with set_default_torch_dtype(torch.float32), _autocast_disabled(device):
+                by_length: dict[int, list[tuple[tuple[str, str], torch.Tensor]]] = {}
+                for key in missing:
+                    if key in getattr(self, "_cpu_prompt_futures", {}):
+                        continue
+                    wave_tensor = read_normalized_reference(*key)
+                    if wave_tensor is not None:
+                        by_length.setdefault(int(wave_tensor.numel()), []).append((key, wave_tensor))
+                for pairs in by_length.values():
+                    for start in range(0, len(pairs), maximum):
+                        chunk = pairs[start : start + maximum]
+                        self._prepare_normalized_npu_references(
+                            [key for key, _ in chunk],
+                            waves=[w for _, w in chunk],
+                        )
             return
         if core._s3_cuda_graph is None or not isinstance(core._spk_model, SpeakerCudaGraph):
             return
@@ -3296,6 +3304,26 @@ class BatchedToken2Wav(nn.Module):
 
         return BatchedToken2WavState(copy(state.flow_cache), copy(state.hift_cache))
 
+    def _load_host_setup(self, cache_key: tuple) -> tuple[BatchedToken2WavState, torch.device] | None:
+        if not self._setup_host_cache:
+            return None
+        host_entry = self._setup_host_cache.get(cache_key)
+        if host_entry is None:
+            return None
+        self._setup_host_cache.move_to_end(cache_key)
+        host_state, ready, device = host_entry
+        torch.npu.current_stream(device).wait_event(ready)
+        return self._copy_setup_state(host_state, device), device
+
+    def _save_host_setup(self, cache_key: tuple, state: BatchedToken2WavState, device: torch.device) -> None:
+        if not self._setup_host_cache_size or device.type != "npu":
+            return
+        pinned = self._copy_setup_state(state, torch.device("cpu"))
+        ready = torch.npu.current_stream(device).record_event()
+        self._setup_host_cache[cache_key] = (pinned, ready, device)
+        while len(self._setup_host_cache) > self._setup_host_cache_size:
+            self._setup_host_cache.popitem(last=False)
+
     def setup_batch(self, features: PromptFeatures, batch_size: int) -> list[BatchedToken2WavState]:
         """Initial states for ``batch_size`` requests sharing one prompt.
 
@@ -3318,21 +3346,12 @@ class BatchedToken2Wav(nn.Module):
                 state = updated_state
                 self._remember_setup(cache_key, state, features.mels.device)
         else:
-            host_entry = self._setup_host_cache.get(cache_key)
-            if host_entry is not None:
-                self._setup_host_cache.move_to_end(cache_key)
-                host_state, ready, device = host_entry
-                torch.npu.current_stream(device).wait_event(ready)
-                state = self._copy_setup_state(host_state, device)
+            loaded = self._load_host_setup(cache_key)
+            if loaded is not None:
+                state, _ = loaded
             else:
                 (state,) = self._create_initial_states(features, 1)
-                device = features.mels.device
-                if self._setup_host_cache_size and device.type == "npu":
-                    pinned = self._copy_setup_state(state, torch.device("cpu"))
-                    ready = torch.npu.current_stream(device).record_event()
-                    self._setup_host_cache[cache_key] = (pinned, ready, device)
-                    while len(self._setup_host_cache) > self._setup_host_cache_size:
-                        self._setup_host_cache.popitem(last=False)
+                self._save_host_setup(cache_key, state, features.mels.device)
             state = self._record_setup_state_prompt_att(features.cache_key, state)
             self._remember_setup(cache_key, state, features.mels.device)
         return [state] * batch_size
@@ -3346,13 +3365,10 @@ class BatchedToken2Wav(nn.Module):
         for row, feature in enumerate(features):
             key = self._setup_cache_key(feature)
             cached = self._ready_setup(key)
-            if cached is None and self._setup_host_cache:
-                host_entry = self._setup_host_cache.get(key)
-                if host_entry is not None:
-                    self._setup_host_cache.move_to_end(key)
-                    host_state, ready, host_device = host_entry
-                    torch.npu.current_stream(host_device).wait_event(ready)
-                    cached = self._copy_setup_state(host_state, host_device)
+            if cached is None:
+                loaded = self._load_host_setup(key)
+                if loaded is not None:
+                    cached, host_device = loaded
                     self._remember_setup(key, cached, host_device)
             if cached is not None:
                 updated_state = self._record_setup_state_prompt_att(feature.cache_key, cached)
@@ -3387,12 +3403,7 @@ class BatchedToken2Wav(nn.Module):
                     state = self._record_setup_state_prompt_att(features[row].cache_key, state)
                     states[row] = state
                     dev = features[row].mels.device
-                    if self._setup_host_cache_size and dev.type == "npu":
-                        pinned = self._copy_setup_state(state, torch.device("cpu"))
-                        ready = torch.npu.current_stream(dev).record_event()
-                        self._setup_host_cache[cache_key] = (pinned, ready, dev)
-                        while len(self._setup_host_cache) > self._setup_host_cache_size:
-                            self._setup_host_cache.popitem(last=False)
+                    self._save_host_setup(cache_key, state, dev)
                     self._remember_setup(cache_key, state, dev)
         assert all(state is not None for state in states)
         return cast(list[BatchedToken2WavState], states)
@@ -4045,7 +4056,7 @@ class BatchedToken2Wav(nn.Module):
                     if row_pad > 0 and row_source.shape[-1] >= row_pad * hop:
                         row_source = row_source[..., : row_source.shape[-1] - row_pad * hop]
                     row_chunk_mel = chunk_mel[row : row + 1, :, :row_len]
-                    if self._cfm_npu_float16:
+                    if row_chunk_mel.dtype != old_mel.dtype:
                         row_chunk_mel = row_chunk_mel.to(dtype=old_mel.dtype)
                     keep = min(self.mel_cache_len, row_total_mel) if self.mel_cache_len else row_total_mel
                     if keep <= row_len:

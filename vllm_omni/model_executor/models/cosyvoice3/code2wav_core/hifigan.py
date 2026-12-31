@@ -912,7 +912,7 @@ class HiFTGenerator(nn.Module):
         s_stft = torch.cat([s_stft_real, s_stft_imag], dim=1)
 
         if self.cuda_fp16_convolutions and x.device.type in {"cuda", "npu"} and not self.training:
-            with torch.autocast(x.device.type, dtype=torch.float16):
+            with torch.autocast(x.device.type, dtype=torch.float16, cache_enabled=False):
                 x = self._decode_convolutions(x, s_stft)
             x = x.float()
         else:

@@ -109,15 +109,16 @@ def apply_fast_gdn_state_index_patch() -> bool:
         mask = offsets < row_size
 
         has_init = tl.load(has_initial_state_ptr + batch_idx * stride_has_initial_state)
-        if has_init != 0:
-            state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+        state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+        out_base = batch_idx.to(tl.int64) * row_size + offsets
+        if has_init != 0 and state_idx >= 0:
             values = tl.load(state_ptr + state_idx * stride_state_batch + offsets, mask=mask).to(
                 output_ptr.dtype.element_ty
             )
-            tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
+            tl.store(output_ptr + out_base, values, mask=mask)
         else:
             zeros = tl.zeros((BLOCK_SIZE,), dtype=output_ptr.dtype.element_ty)
-            tl.store(output_ptr + batch_idx * row_size + offsets, zeros, mask=mask)
+            tl.store(output_ptr + out_base, zeros, mask=mask)
 
     @triton.jit
     def _fast_scatter_ssm_states_kernel(
@@ -135,10 +136,11 @@ def apply_fast_gdn_state_index_patch() -> bool:
         offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < row_size
         state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
-        values = tl.load(source_ptr + batch_idx * stride_source_batch + offsets, mask=mask).to(
-            state_ptr.dtype.element_ty
-        )
-        tl.store(state_ptr + state_idx * stride_state_batch + offsets, values, mask=mask)
+        if state_idx >= 0:
+            values = tl.load(source_ptr + batch_idx * stride_source_batch + offsets, mask=mask).to(
+                state_ptr.dtype.element_ty
+            )
+            tl.store(state_ptr + state_idx * stride_state_batch + offsets, values, mask=mask)
 
     def _block_size_for(row_size: int) -> int:
         return min(_FAST_STATE_IO_BLOCK_SIZE, max(1024, triton.next_power_of_2(max(row_size, 1))))

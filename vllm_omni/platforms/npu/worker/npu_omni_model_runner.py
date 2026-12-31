@@ -196,9 +196,12 @@ class NPUOmniV2RunnerMixin:
     kv_cache_config: KVCacheConfig
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from vllm_omni.platforms.npu.mamba_compat import apply_fast_gdn_state_index_patch
+
         _default_ascend_decode_graph_flag()
         _install_pcp_partition_stub()
         _install_v2_moe_comm_context()
+        apply_fast_gdn_state_index_patch()
         super().__init__(*args, **kwargs)
 
     def prepare_inputs(
@@ -333,6 +336,7 @@ def _install_sliced_prompt_logprobs(worker: Any) -> None:
 
         spans: list[tuple[str, int, int, bool, int]] = []
         slices: list[np.ndarray] = []
+        kept_nums: list[int] = []
         total_kept = 0
         for i, req_id in enumerate(input_batch.req_ids):
             if not needs[i]:
@@ -348,9 +352,12 @@ def _install_sliced_prompt_logprobs(worker: Any) -> None:
             spans.append((req_id, total_kept, total_kept + count, req_chunked, req_num))
             if count > 0:
                 slices.append(np.arange(start_idx, end_idx, dtype=np.int64))
+                kept_nums.append(req_num)
                 total_kept += count
 
-        if total_kept >= int(input_batch.num_tokens):
+        has_all_vocab = -1 in kept_nums
+        has_topk = any(n >= 0 for n in kept_nums)
+        if total_kept >= int(input_batch.num_tokens) or (has_all_vocab and has_topk):
             return original(
                 logits_fn,
                 hidden_states,
@@ -362,8 +369,7 @@ def _install_sliced_prompt_logprobs(worker: Any) -> None:
 
         prompt_token_ids = prompt_logprobs = prompt_ranks = None
         if total_kept > 0:
-            requested = num_plp[needs]
-            max_num = -1 if np.any(requested == -1) else int(requested.max())
+            max_num = -1 if has_all_vocab else max(kept_nums)
             plp_token_ids = get_prompt_logprobs_token_ids(
                 input_batch.num_tokens,
                 input_batch.query_start_loc,
@@ -371,7 +377,7 @@ def _install_sliced_prompt_logprobs(worker: Any) -> None:
                 num_computed_tokens,
                 all_token_ids,
             )
-            kept = torch.from_numpy(np.concatenate(slices)).to(hidden_states.device, non_blocking=True)
+            kept = torch.from_numpy(np.concatenate(slices)).to(hidden_states.device)
             prompt_token_ids, prompt_logprobs, prompt_ranks = compute_prompt_logprobs_with_chunking(
                 plp_token_ids[kept],
                 hidden_states[kept],
@@ -392,14 +398,15 @@ def _install_sliced_prompt_logprobs(worker: Any) -> None:
             else:
                 logprobs = None
 
-            in_progress = worker.in_progress_prompt_logprobs[req_id]
-            if logprobs is not None and (req_chunked or in_progress):
-                in_progress.append(logprobs)
             if req_chunked:
+                if logprobs is not None:
+                    worker.in_progress_prompt_logprobs[req_id].append(logprobs)
                 continue
+            in_progress = worker.in_progress_prompt_logprobs.pop(req_id, None)
             if in_progress:
+                if logprobs is not None:
+                    in_progress.append(logprobs)
                 logprobs = LogprobsTensors.cat(in_progress)
-                in_progress.clear()
             if logprobs is None:
                 continue
             prompt_logprobs_dict[req_id] = logprobs
@@ -532,7 +539,6 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         OmniGPUModelRunner.load_model(self, *args, **kwargs)
-        _install_sliced_prompt_logprobs(getattr(self, "prompt_logprobs_worker", None))
         if not getattr(self.model_state, "uses_ascend_attn_metadata", False):
             raise NotImplementedError(
                 "NPU Model Runner V2 needs a model state that builds Ascend attention "

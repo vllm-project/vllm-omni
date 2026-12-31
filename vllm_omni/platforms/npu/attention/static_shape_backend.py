@@ -51,7 +51,7 @@ logger = init_logger(__name__)
 
 def new_talker_frame_mask(embeds: torch.Tensor, rows: int, heads: int, capacity: int) -> torch.Tensor:
     """Allocate private mask storage for a fused or compact single-query graph."""
-    if is_a5():
+    if is_a5(embeds.device):
         return embeds.new_empty((rows, 1, 1, capacity), dtype=torch.bool)
     return embeds.new_empty((rows, heads, 1, capacity))
 
@@ -61,11 +61,14 @@ class OmniStaticShapeMetadataBuilder(AscendAttentionMetadataBuilder):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        capacity = static_shape_decode.capacity_for(
+            self.vllm_config.model_config.max_model_len,
+            self.vllm_config.cache_config.block_size,
+        )
+        if is_a5() and capacity and not is_minicpmo_talker(self.vllm_config):
+            capacity = 0
         self._omni_buckets = static_shape_decode.buckets_for(
-            static_shape_decode.capacity_for(
-                self.vllm_config.model_config.max_model_len,
-                self.vllm_config.cache_config.block_size,
-            ),
+            capacity,
             self.vllm_config.cache_config.block_size,
         )
         spec = getattr(self.vllm_config, "speculative_config", None)

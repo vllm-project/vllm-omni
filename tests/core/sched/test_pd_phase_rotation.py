@@ -441,3 +441,39 @@ def test_decode_budget_must_be_positive(budget):
     s.vllm_config.additional_config["minicpmo_duplex_pd_decode_budget"] = budget
     with pytest.raises(ValueError, match="positive integer"):
         LocalPDRotator.from_vllm_config(s.vllm_config)
+
+
+def test_decode_budget_does_not_starve_prefill_after_throttle_or_deferred_admission(monkeypatch):
+    # Case 1: upstream throttle_prefills=True when decode_next=False must NOT charge the
+    # decode budget or flip decode_next=True; once throttle clears, prefill runs immediately.
+    s = _rotation_scheduler()
+    s._pd_rotator = LocalPDRotator(decode_next=False, decode_budget=4)
+    _add_running_decode(s, max_tokens=8)
+    s._pd_rotator.decode_next = False
+    s.add_request(_duplex_request("ready", 8, 2))
+
+    with s._pd_rotator.step(s, throttle_prefills=True):
+        pass
+    assert s._pd_rotator.decode_next is False
+    assert s._pd_rotator._consecutive_decodes == 0
+    assert s.schedule().num_scheduled_tokens == {"ready": 8}
+
+    # Case 2: waiting prompt deferred on encoder (hold_admission=True, ready=False)
+    # must NOT charge the decode budget or flip decode_next=True.
+    s2 = _rotation_scheduler()
+    s2._pd_rotator = LocalPDRotator(decode_next=False, decode_budget=4)
+    decode2 = _add_running_decode(s2, max_tokens=8)
+    s2._pd_rotator.decode_next = False
+    s2.add_request(_duplex_request("enc_wait", 8, 2))
+    ready_flag = False
+    monkeypatch.setattr(s2, "_encoder_input_ready_for_admission", lambda req: ready_flag)
+
+    step1 = s2.schedule()
+    assert step1.num_scheduled_tokens == {decode2.request_id: 1}
+    assert s2._pd_rotator.decode_next is False
+    assert s2._pd_rotator._consecutive_decodes == 0
+    s2.update_from_output(step1, _output(decode2))
+
+    ready_flag = True
+    step2 = s2.schedule()
+    assert step2.num_scheduled_tokens == {"enc_wait": 8}

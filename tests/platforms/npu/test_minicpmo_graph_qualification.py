@@ -315,8 +315,10 @@ def test_prepare_request_allow_full_vocab_gate():
     eos = 1
     full_vocab_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
     talker = SimpleNamespace(
-        _request_audio_states={"r1": {"step": 2}},
-        _request_host_codec_states={"r1": {"step": 2, "history": [10, 20], "params": full_vocab_params}},
+        _request_audio_states={"r1": {"step": 2, "host_condition_seq": 3}},
+        _request_host_codec_states={
+            "r1": {"step": 2, "history": [10, 20], "params": full_vocab_params, "condition_seq": 3}
+        },
         _deferred_cleanup_ids=set(),
         _codec_eos_id=eos,
     )
@@ -325,6 +327,65 @@ def test_prepare_request_allow_full_vocab_gate():
     live = talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=True)
     assert live is not None
     assert live.request_id == "r1"
+
+    # Non-positive repetition_penalty must be rejected so full-vocab log(penalty) never crashes.
+    bad_pen_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 0.0, 0.0, 0.0, False)
+    talker._request_host_codec_states["r1"]["params"] = bad_pen_params
+    assert talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=True) is None
+    talker._request_host_codec_states["r1"]["params"] = full_vocab_params
+
+    # Native duplex rows require opt-in and matching condition_seq.
+    duplex_info = {"req_id": "r1", "native_duplex": True}
+    assert (
+        talker_fused_decode.prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=False)
+        is None
+    )
+    live_duplex = talker_fused_decode.prepare_request(
+        talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True
+    )
+    assert live_duplex is not None and live_duplex.request_id == "r1"
+
+    talker._request_host_codec_states["r1"]["condition_seq"] = 2
+    assert (
+        talker_fused_decode.prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True)
+        is None
+    )
+
+
+def test_commit_batch_rows_one_does_not_alias_persistent_hidden_frames():
+    import random
+
+    eos = 1
+    width = 4
+    params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    state = {"step": 0, "finished": False, "codes": torch.empty(0, dtype=torch.long)}
+    sampler = {"step": 0, "finished": False, "history": [2], "params": params, "generator": random.Random(0)}
+    live = talker_fused_decode.LiveRequest({"req_id": "r0"}, "r0", state, sampler)
+
+    talker = SimpleNamespace(
+        _codec_eos_id=eos,
+        _num_audio_tokens=16,
+        _step_constants=lambda hidden: (
+            torch.tensor([[1.0, 0.0]]),
+            torch.tensor([[0.0, 1.0]]),
+            torch.tensor(False),
+            torch.tensor(True),
+            None,
+        ),
+        set_batch_stop_logits=lambda logits: None,
+        _live_output_meta=lambda infos: {},
+    )
+    hidden_frames = torch.arange(width * 3, dtype=torch.float32).view(width, 1, 3)
+    packed_device = torch.zeros((width, 1, 4), dtype=torch.long)
+    packed_device[:, 0, 0] = torch.tensor([3, 4, 5, 6])
+    packed_device[:, 0, 1] = 1
+    packed = [[[3, 1, 0, 0], [4, 1, 0, 0], [5, 1, 0, 0], [6, 1, 0, 0]]]
+    samples = [talker_fused_decode.summarize(packed[0])]
+
+    out = talker_fused_batch.commit_batch(talker, [live], hidden_frames, packed_device, packed, samples, width=width)
+    snapshot = out.text_hidden_states.clone()
+    hidden_frames.fill_(-99.0)
+    assert torch.equal(out.text_hidden_states, snapshot)
 
 
 def test_a5_fused_batch_bounds_sampling_variants_and_reuses_hits(monkeypatch):

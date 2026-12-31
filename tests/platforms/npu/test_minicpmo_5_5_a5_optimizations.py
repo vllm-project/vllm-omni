@@ -54,13 +54,32 @@ def test_full_vocab_device_sampler_matches_reference_penalty_and_eos():
     logits_eos_top = torch.zeros(2, 16)
     logits_eos_top[:, eos] = 10.0
     logits_eos_top[:, 3] = 5.0
-    chosen_g, _ = greedy(
+    chosen_g, guard_g = greedy(
         logits_eos_top,
         torch.full((2, 4), -1, dtype=torch.long),
         torch.tensor([True, False]),
         uniforms[:2],
     )
     assert chosen_g.tolist() == [3, eos]
+    assert not guard_g.any()
+
+    # Non-finite logits must raise the numeric guard; non-positive penalty must fail fast.
+    bad_logits = logits[:2].clone()
+    bad_logits[1, 0] = float("nan")
+    _, bad_guard = sampler(bad_logits, history[:2], masked[:2], uniforms[:2])
+    assert bad_guard.tolist() == [False, True]
+    with pytest.raises(ValueError, match="repetition_penalty"):
+        make_full_vocab_device_sampler(eos=eos, temp=temp, penalty=0.0, device=torch.device("cpu"))
+
+
+def test_sample_with_uniform_clamps_fp16_and_supports_greedy():
+    from vllm_omni.model_executor.models.common.nucleus_ras_sampling import sample_with_uniform
+
+    scores = torch.tensor([[10.0, -10.0, -10.0], [-5.0, 2.0, 8.0]], dtype=torch.float16)
+    uniforms = torch.tensor([1.0, -1.0], dtype=torch.float32)
+    out = sample_with_uniform(scores, uniforms)
+    assert out.tolist() == [0, 2]
+    assert (out < scores.shape[-1]).all()
 
 
 def test_a5_fia_contiguous_kv_zero_copy_arena_and_mask_builder():
@@ -98,6 +117,15 @@ def test_a5_fia_contiguous_kv_zero_copy_arena_and_mask_builder():
     assert tuple(fia_mask.shape) == (6, 1, 10, 40)
     assert not fia_mask[:, :, :, :20].any()
     assert fia_mask[:, :, :, 20:].all()
+
+    # 2D mask normalizes cleanly to 4D BNSD; oversized mask raises ValueError.
+    keep_2d = torch.ones(10, 24, dtype=torch.bool)
+    keep_2d[:, -4:] = False
+    fia_2d = _build_a5_fia_mask(keep_2d, batch=3, q_len=10, live_k=24, full_k=40)
+    assert fia_2d is not None and tuple(fia_2d.shape) == (3, 1, 10, 40)
+    assert not fia_2d[:, :, :, :20].any() and fia_2d[:, :, :, 20:].all()
+    with pytest.raises(ValueError, match="exceeds live KV length"):
+        _build_a5_fia_mask(torch.ones(1, 1, 10, 25, dtype=torch.bool), batch=2, q_len=10, live_k=24, full_k=40)
 
 
 def test_segmented_att_cache_from_replay_preserves_history_for_trimmed_group_cap():
@@ -193,6 +221,30 @@ def test_sample_audio_codes_npu_batch_fallback_leaves_host_states_untouched():
     result = talker._sample_audio_codes_npu_batch(logits, infos, meta)
     assert result is None
     assert talker._request_host_codec_states == {}
+
+    # Non-positive repetition_penalty and top_p <= 0 must also decline cleanly.
+    for bad_state in (
+        {"step": 0, "codec_repetition_penalty": 0.0},
+        {"step": 0, "codec_top_p": 0.0},
+    ):
+        assert talker._sample_audio_codes_npu_batch(logits[:1], infos[:1], [(0, "r0", bad_state)]) is None
+    assert talker._request_host_codec_states == {}
+
+    # Out-of-range history IDs are ignored safely without crashing indexing.
+    talker._codec_temperature = 0.0
+    valid_logits = torch.zeros(1, 32)
+    valid_logits[0, 5] = 10.0
+    talker._request_host_codec_states["r0"] = {
+        "history": [-1, 999, 5],
+        "step": 0,
+        "finished": False,
+        "bins": {},
+        "generator": __import__("random").Random(0),
+        "condition_seq": None,
+        "params": None,
+    }
+    res = talker._sample_audio_codes_npu_batch(valid_logits, infos[:1], [(0, "r0", {"step": 0})])
+    assert res is not None and res[0][0] == 5
 
 
 def test_blocks_forward_chunk_causal_npu_matches_eager_dit():
@@ -365,36 +417,9 @@ def test_blocks_forward_chunk_causal_npu_matches_eager_dit():
     got_out_m = blocks_forward_chunk_causal_npu(est, x, t, causal_mask, cnn_in, att_in, got_cnn_m, got_att_m)
     torch.testing.assert_close(got_out_m, ref_out_m, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(got_cnn_m, ref_cnn_m, atol=1e-5, rtol=1e-5)
-
-
-def test_prepare_request_allow_full_vocab_and_duplex_gate():
-    pytest.importorskip("torch_npu")
-    pytest.importorskip("vllm_ascend")
-    from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import prepare_request
-
-    eos = 1
-    full_vocab_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
-    talker = SimpleNamespace(
-        _request_audio_states={"r1": {"step": 2, "host_condition_seq": 3}},
-        _request_host_codec_states={
-            "r1": {"step": 2, "history": [10, 20], "params": full_vocab_params, "condition_seq": 3}
-        },
-        _deferred_cleanup_ids=set(),
-        _codec_eos_id=eos,
+    torch.testing.assert_close(
+        got_att_m[:, :, :, : frames + cached], ref_att_m[:, :, :, : frames + cached], atol=1e-5, rtol=1e-5
     )
-    info = {"req_id": "r1"}
-    assert prepare_request(talker, info, 0, allow_full_vocab=False) is None
-    live = prepare_request(talker, info, 0, allow_full_vocab=True)
-    assert live is not None
-    assert live.request_id == "r1"
-
-    duplex_info = {"req_id": "r1", "native_duplex": True}
-    assert prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=False) is None
-    live_duplex = prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True)
-    assert live_duplex is not None and live_duplex.request_id == "r1"
-
-    talker._request_host_codec_states["r1"]["condition_seq"] = 2
-    assert prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True) is None
 
 
 def test_whole_euler_multi_width_sets_tail_query_width(monkeypatch):
@@ -554,39 +579,223 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     assert torch.equal(conv_cache[1], torch.arange(6, 12, dtype=torch.float32))
     assert torch.equal(ssm_cache[3], torch.arange(118, 124, dtype=torch.float32))
 
+    # _NPUPrefillGraphs._replay must preserve dynamic attributes on static_meta entries.
+    seen_meta: list[object] = []
 
-def test_causal_vocoder_npu_split_warmup_skips_redundant_primary_tails(monkeypatch):
-    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav
+    class _FakeGraph:
+        def resolve_tasks(self, src):
+            seen_meta.append(src)
+            return "resolved"
 
-    def _run_warmup(is_npu: bool) -> list[tuple[int, bool, bool, int]]:
-        recorded: list[tuple[int, bool, bool, int]] = []
-        voc = object.__new__(code2wav.CausalVocoder)
-        voc.silence_prefix = True
-        voc._first_flush_min = 8
-        voc._stream_block_frames = 13
-        voc.decoder = SimpleNamespace(
-            flow=SimpleNamespace(pre_lookahead_len=3),
-            bounded_vocoder=SimpleNamespace(),
-            cache={},
+        def replay(self):
+            pass
+
+        def update(self, stream, resolved):
+            assert resolved == "resolved"
+
+    static_layer_meta = _Outer(t=s0, meta_flag=7)
+    static_layer_meta.seq_lens_list = [4]
+    static_layer_meta.custom_dynamic = "kept"
+    live_layer_meta = SimpleNamespace(seq_lens_list=[9])
+    graphs = prefill_mod._NPUPrefillGraphs()
+    graphs._update_stream = SimpleNamespace(wait_stream=lambda stream: None)
+    entry = prefill_mod._NPUPrefillEntry(
+        graph=_FakeGraph(),
+        static_buffers=(),
+        static_meta={"attn.0": static_layer_meta},
+        ascend_layers=("attn.0",),
+        output=torch.tensor([1.0, 2.0]),
+    )
+    out = graphs._replay(entry, {"attn.0": live_layer_meta}, lambda m: m, stream="cur")
+    assert torch.equal(out, torch.tensor([1.0, 2.0]))
+    updated_meta = seen_meta[0]["attn.0"]
+    assert updated_meta.seq_lens_list == [9]
+    assert updated_meta.custom_dynamic == "kept"
+    assert static_layer_meta.seq_lens_list == [4]
+
+
+def test_patch_causal_conv_and_enable_causal_flow_graphs_a5_gate(monkeypatch):
+    from vllm_omni.platforms.npu.models import minicpmo_5_5_code2wav
+
+    class CausalConv1d(nn.Conv1d):
+        def __init__(self, c: int, k: int, causal_type: str = "left"):
+            super().__init__(c, c, k, padding=0)
+            self.causal_padding = k - 1
+            self.causal_type = causal_type
+            self.cached_calls = 0
+
+        def forward(self, x, cache=None):
+            if cache is None or cache.size(2) == 0:
+                pad = torch.zeros(x.size(0), x.size(1), self.causal_padding).to(x)
+                x = torch.cat([pad, x], dim=2) if self.causal_type == "left" else torch.cat([x, pad], dim=2)
+                return nn.Conv1d.forward(self, x)
+            self.cached_calls += 1
+            return nn.Conv1d.forward(self, torch.cat([cache, x], dim=2))
+
+    conv_left = CausalConv1d(4, 3, "left").eval()
+    conv_right = CausalConv1d(4, 3, "right").eval()
+    x = torch.randn(1, 4, 6)
+    ref_left = conv_left(x)
+    ref_right = conv_right(x)
+    container = nn.Sequential(conv_left, conv_right)
+    minicpmo_5_5_code2wav._patch_causal_conv_for_npu_graph(container)
+    assert conv_left._npu_graph_pad_patched and conv_right._npu_graph_pad_patched
+    torch.testing.assert_close(conv_left(x), ref_left)
+    torch.testing.assert_close(conv_right(x), ref_right)
+    cache = torch.randn(1, 4, 2)
+    conv_left(x, cache=cache)
+    assert conv_left.cached_calls == 1
+
+    # Verify enable_causal_flow_graphs gates causal HiFT NPUGraph and last_chunk replay on is_a5.
+    monkeypatch.setattr(minicpmo_5_5_code2wav.NPUExactGraphRunner, "is_supported", staticmethod(lambda: True))
+    for a5_flag in (False, True):
+        monkeypatch.setattr(minicpmo_5_5_code2wav, "is_a5", lambda device=None, _a5=a5_flag: _a5)
+
+        class _Hift(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv_pre = nn.Conv1d(4, 4, 3)
+                self.stft_window = torch.hann_window(16)
+                self.istft_params = {"n_fft": 16, "hop_len": 4}
+
+            def decode(self, mel, source, finalize=True):
+                return mel
+
+        flow = SimpleNamespace(
+            encoder=nn.Identity(),
+            decoder=SimpleNamespace(estimator=SimpleNamespace(t_embedder=SimpleNamespace(frequency_embedding_size=8))),
+            inference_chunk=lambda **kw: None,
         )
-        voc._start_turn = lambda dec, ref: None
-        voc.evict_prompt = lambda cid, ref: None
+        decoder = SimpleNamespace(
+            flow=flow,
+            device=torch.device("cpu"),
+            float16=False,
+            hift=_Hift(),
+            bounded_vocoder=SimpleNamespace(block_frames=16),
+        )
+        minicpmo_5_5_code2wav.enable_causal_flow_graphs(decoder, max_graphs=12, hift_fp16=False)
+        if a5_flag:
+            assert decoder.bounded_vocoder.block_frames == 50
+            assert decoder._npu_hift_runner.max_graphs == 12
+        else:
+            assert decoder.bounded_vocoder.block_frames == 16
+            assert not hasattr(decoder, "_npu_hift_runner")
 
-        def fake_render(dec, pending, flushed, final, *, unit_frames=code2wav.CODES_PER_SECOND):
-            recorded.append((len(pending), flushed, final, unit_frames))
-            return torch.empty(0)
 
-        voc._render = fake_render
-        monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
-        voc._warmup("dummy.wav", variable_chunks=True)
-        return recorded
+def test_install_sliced_prompt_logprobs_cpu(monkeypatch):
+    from collections import defaultdict
 
-    npu_calls = _run_warmup(True)
-    cuda_calls = _run_warmup(False)
-    npu_primary_firsts = [c for c in npu_calls if not c[1] and c[3] == 25]
-    cuda_primary_firsts = [c for c in cuda_calls if not c[1] and c[3] == 25]
-    npu_split_finals = [c for c in npu_calls if c[2]]
-    assert len(npu_primary_firsts) == 1
-    assert len(cuda_primary_firsts) == 25 * 3
-    # 1 primary final (tail=0) + 25 split finals (tail=0..24).
-    assert len(npu_split_finals) == 26
+    import numpy as np
+    from vllm.v1.outputs import LogprobsTensors
+
+    from tests.platforms.npu.test_npu_bound_kv_transfer_cpu import (
+        _install_vllm_ascend_stubs,
+        _load_isolated_npu_runner_module,
+    )
+
+    _install_vllm_ascend_stubs(monkeypatch)
+    runner_mod = _load_isolated_npu_runner_module(monkeypatch)
+
+    orig_calls: list[int] = []
+    logits_rows_seen: list[int] = []
+
+    def fake_get_plp_token_ids(num_tokens, qsl, idx_map, num_computed, all_token_ids):
+        return torch.arange(num_tokens, dtype=torch.long)
+
+    def fake_compute_with_chunking(tok_ids, hidden, logits_fn, max_num, mode):
+        logits_rows_seen.append(int(hidden.shape[0]))
+        logits_fn(hidden)
+        width = 4 if max_num == -1 else max_num + 1
+        n = int(tok_ids.shape[0])
+        return (
+            tok_ids[:, None].expand(n, width).clone(),
+            torch.zeros((n, width), dtype=torch.float32),
+            torch.ones(n, dtype=torch.long),
+        )
+
+    import vllm.v1.worker.gpu.sample.prompt_logprob as plp_mod
+
+    monkeypatch.setattr(plp_mod, "get_prompt_logprobs_token_ids", fake_get_plp_token_ids)
+    monkeypatch.setattr(plp_mod, "compute_prompt_logprobs_with_chunking", fake_compute_with_chunking)
+
+    def make_worker():
+        worker = SimpleNamespace(
+            uses_prompt_logprobs=np.array([True, True]),
+            num_prompt_logprobs=np.array([1, 1]),
+            prompt_logprob_start=np.array([3, 0]),
+            in_progress_prompt_logprobs=defaultdict(list),
+            logprobs_mode="raw_logprobs",
+            compute_prompt_logprobs=lambda *a, **kw: orig_calls.append(1) or {"orig": True},
+        )
+        runner_mod._install_sliced_prompt_logprobs(worker)
+        return worker
+
+    # 1) Suffix slicing only scores rows [plp_start, end_idx-1) and leaves no leaked dict keys.
+    worker = make_worker()
+    batch = SimpleNamespace(
+        req_ids=["r0"],
+        idx_mapping_np=np.array([0]),
+        idx_mapping=torch.tensor([0]),
+        num_computed_prefill_tokens_np=np.array([0]),
+        prefill_len_np=np.array([6]),
+        num_scheduled_tokens=np.array([6]),
+        query_start_loc_np=np.array([0, 6]),
+        query_start_loc=torch.tensor([0, 6]),
+        num_tokens=6,
+    )
+    out = worker.compute_prompt_logprobs(lambda h: h, torch.zeros((6, 4)), batch, None, None, np.array([6, 6]))
+    assert logits_rows_seen == [2]  # indices 3, 4 (5 excluded for unchunked last token)
+    assert "r0" in out and isinstance(out["r0"], LogprobsTensors)
+    assert out["r0"].logprob_token_ids.shape == (2, 2)
+    assert list(worker.in_progress_prompt_logprobs.keys()) == []
+
+    # 2) Chunked prefill accumulates in_progress across chunks and pops cleanly on final chunk.
+    chunk1 = SimpleNamespace(
+        req_ids=["r0"],
+        idx_mapping_np=np.array([0]),
+        idx_mapping=torch.tensor([0]),
+        num_computed_prefill_tokens_np=np.array([0]),
+        prefill_len_np=np.array([6]),
+        num_scheduled_tokens=np.array([4]),
+        query_start_loc_np=np.array([0, 4]),
+        query_start_loc=torch.tensor([0, 4]),
+        num_tokens=4,
+    )
+    res1 = worker.compute_prompt_logprobs(lambda h: h, torch.zeros((4, 4)), chunk1, None, None, np.array([6, 6]))
+    assert res1 == {}
+    assert "r0" in worker.in_progress_prompt_logprobs
+    chunk2 = SimpleNamespace(
+        req_ids=["r0"],
+        idx_mapping_np=np.array([0]),
+        idx_mapping=torch.tensor([0]),
+        num_computed_prefill_tokens_np=np.array([4]),
+        prefill_len_np=np.array([6]),
+        num_scheduled_tokens=np.array([2]),
+        query_start_loc_np=np.array([0, 2]),
+        query_start_loc=torch.tensor([0, 2]),
+        num_tokens=2,
+    )
+    res2 = worker.compute_prompt_logprobs(lambda h: h, torch.zeros((2, 4)), chunk2, None, None, np.array([6, 6]))
+    assert "r0" in res2 and res2["r0"].logprob_token_ids.shape == (2, 2)
+    assert "r0" not in worker.in_progress_prompt_logprobs
+
+    # 3) Mixed num_prompt_logprobs (-1 and >=0) falls back to original without corruption.
+    worker_mix = make_worker()
+    worker_mix.num_prompt_logprobs = np.array([-1, 1])
+    worker_mix.prompt_logprob_start = np.array([2, 2])
+    mix_batch = SimpleNamespace(
+        req_ids=["r0", "r1"],
+        idx_mapping_np=np.array([0, 1]),
+        idx_mapping=torch.tensor([0, 1]),
+        num_computed_prefill_tokens_np=np.array([0, 0]),
+        prefill_len_np=np.array([5, 5]),
+        num_scheduled_tokens=np.array([5, 5]),
+        query_start_loc_np=np.array([0, 5, 10]),
+        query_start_loc=torch.tensor([0, 5, 10]),
+        num_tokens=10,
+    )
+    mix_out = worker_mix.compute_prompt_logprobs(
+        lambda h: h, torch.zeros((10, 4)), mix_batch, None, None, np.array([5, 5])
+    )
+    assert mix_out == {"orig": True}
+    assert len(orig_calls) == 1

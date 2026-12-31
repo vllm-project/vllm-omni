@@ -36,6 +36,10 @@ class _FakeSamplingParams:
     ignore_eos: bool = False
     stop: str | list[str] | None = None
     stop_token_ids: list[int] | None = None
+    logits_processors: Any = None
+    bad_words_token_ids: Any = None
+    prompt_token_id_logprobs: Any = None
+    skip_special_tokens: bool = True
 
     def clone(self) -> _FakeSamplingParams:
         return _FakeSamplingParams(
@@ -55,6 +59,10 @@ class _FakeSamplingParams:
             ignore_eos=self.ignore_eos,
             stop=list(self.stop) if isinstance(self.stop, list) else self.stop,
             stop_token_ids=list(self.stop_token_ids) if self.stop_token_ids is not None else None,
+            logits_processors=self.logits_processors,
+            bad_words_token_ids=self.bad_words_token_ids,
+            prompt_token_id_logprobs=self.prompt_token_id_logprobs,
+            skip_special_tokens=self.skip_special_tokens,
         )
 
 
@@ -88,10 +96,17 @@ class _FakeTokenizer:
         return "".join(chr(i) for i in ids)
 
 
-def _engine_client(*, enabled: bool = True, max_model_len: int = 4096) -> Any:
+def _engine_client(
+    *,
+    enabled: bool = True,
+    max_model_len: int = 4096,
+    model_arch: str = "MiniCPMO55OmniForConditionalGeneration",
+    session_mode: str = "turn",
+) -> Any:
     stage0 = SimpleNamespace(
+        model_arch=model_arch,
         runtime_config=SimpleNamespace(additional_config={"minicpmo_turn_greedy_verbatim_verify": enabled}),
-        model_config=SimpleNamespace(max_model_len=max_model_len),
+        model_config=SimpleNamespace(max_model_len=max_model_len, session_mode=session_mode),
     )
     return SimpleNamespace(stage_configs=[stage0])
 
@@ -389,3 +404,157 @@ async def test_turn_verify_respects_max_tokens_budget_boundary(max_tokens: int):
         assert items[0].outputs[0].token_ids == draft + [TURN_TTS_STOP_IDS[0]]
         assert items[0].outputs[0].text == "hi"
         assert items[0].outputs[0].finish_reason == "stop"
+
+
+def test_turn_verify_model_session_and_sampling_guards():
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+
+    def noop(prompt, sp_list):
+        raise AssertionError("generate_fn should not be called")
+
+    # Non-MiniCPM-o-5.5 model_arch must be rejected even with per-request opt-in.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True, model_arch="Qwen2_5OmniForConditionalGeneration"),
+            request=_request("hi", ctk={"minicpmo_verify_draft": True}),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # Non-turn session_mode (duplex) must be rejected.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True, session_mode="duplex"),
+            request=_request("hi", ctk={"minicpmo_verify_draft": True}),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # Explicit per-request opt-out disables even when stage config is enabled.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=_request("hi", ctk={"minicpmo_verify_draft": False}),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # SamplingParams with logits_processors, bad_words_token_ids, prompt_token_id_logprobs, or skip_special_tokens=False.
+    for sp in (
+        _FakeSamplingParams(logits_processors=[object()]),
+        _FakeSamplingParams(bad_words_token_ids=[[1]]),
+        _FakeSamplingParams(prompt_token_id_logprobs=[1]),
+        _FakeSamplingParams(skip_special_tokens=False),
+    ):
+        assert (
+            maybe_create_turn_greedy_verify_generator(
+                engine_client=_engine_client(enabled=True),
+                request=_request("hi"),
+                tokenizer=_FakeTokenizer(),
+                engine_prompt={"prompt_token_ids": prefix},
+                sampling_params_list=[sp],
+                entry_stage_id=0,
+                generate_fn=noop,
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "non_stop_token",
+        "rank_not_one_single_entry",
+        "finish_reason_length",
+        "audio_before_text_hit",
+        "audio_before_text_miss",
+    ],
+)
+async def test_turn_verify_edge_outcomes_and_audio_buffering(case: str):
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    draft = [ord("h"), ord("i")]
+    early_audio = _FakeOutput(prompt_token_ids=[], outputs=[], final_output_type="audio", audio="early")
+    fallback_out = _FakeOutput(
+        prompt_token_ids=prefix,
+        outputs=[_FakeCompletion(token_ids=[99, TURN_TTS_STOP_IDS[0]], text="fallback")],
+    )
+    calls = 0
+
+    async def fake_generate(prompt, sp_list):
+        nonlocal calls
+        calls += 1
+        ids = list(prompt["prompt_token_ids"])
+        if calls == 1:
+            if case == "non_stop_token":
+                yield _FakeOutput(
+                    prompt_token_ids=ids,
+                    outputs=[_FakeCompletion(token_ids=[ord("!")])],
+                    prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+                )
+            elif case == "rank_not_one_single_entry":
+                yield _FakeOutput(
+                    prompt_token_ids=ids,
+                    outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]])],
+                    prompt_logprobs=[
+                        None,
+                        None,
+                        None,
+                        _lp_rank1(draft[0]),
+                        {draft[1]: SimpleNamespace(rank=2, logprob=-0.5)},
+                    ],
+                )
+            elif case == "finish_reason_length":
+                yield _FakeOutput(
+                    prompt_token_ids=ids,
+                    outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]], finish_reason="length")],
+                    prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+                )
+            elif case == "audio_before_text_hit":
+                yield early_audio
+                yield _FakeOutput(
+                    prompt_token_ids=ids,
+                    outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]])],
+                    prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+                )
+            else:
+                yield early_audio
+                yield _FakeOutput(
+                    prompt_token_ids=ids,
+                    outputs=[_FakeCompletion(token_ids=[ord("!")])],
+                    prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+                )
+        else:
+            yield fallback_out
+
+    gen = maybe_create_turn_greedy_verify_generator(
+        engine_client=_engine_client(enabled=True),
+        request=_request("hi"),
+        tokenizer=_FakeTokenizer(),
+        engine_prompt={"prompt_token_ids": list(prefix)},
+        sampling_params_list=[_FakeSamplingParams()],
+        entry_stage_id=0,
+        generate_fn=fake_generate,
+    )
+    assert gen is not None
+    items = [item async for item in gen]
+    if case == "audio_before_text_hit":
+        assert calls == 1
+        assert len(items) == 2
+        assert items[0].final_output_type == "text" and items[0].outputs[0].text == "hi"
+        assert items[1] is early_audio
+    else:
+        assert calls == 2
+        assert items == [fallback_out]

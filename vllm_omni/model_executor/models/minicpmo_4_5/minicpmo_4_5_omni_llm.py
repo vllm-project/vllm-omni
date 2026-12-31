@@ -4198,7 +4198,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             )
             wrapper.capture()
         except Exception:
-            logger.exception("MiniCPM-o streaming audio encoder CUDA graph capture failed; staying eager")
+            logger.exception(
+                "MiniCPM-o streaming audio encoder %s graph capture failed; staying eager", device.type.upper()
+            )
             return False
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(

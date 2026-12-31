@@ -54,17 +54,17 @@ def _prepare_speaker_embedding_graph_runtime() -> None:
 class CampplusTorch:
     """Callable wrapper matching the CampplusTRT contract: ``[T, 80]`` in, ``[1, 192]`` out."""
 
-    # One graph per distinct frame count, capped: Seed-TTS references span
-    # many lengths (179 distinct over 200 wavs), so only the first
-    # ``_MAX_GRAPH_BUCKETS`` frame counts seen get captured and every later
-    # distinct length runs eager — the cap guards against pathological
-    # callers capturing a graph per length.
-    _MAX_GRAPH_BUCKETS = 16
+    # One graph per distinct shape, capped: Seed-TTS references span many
+    # lengths, so keep the default small (2) for memory-sensitive callers and
+    # let callers that warm bucketed reference graphs raise ``_max_graph_buckets``.
+    _MAX_GRAPH_BUCKETS = 2
 
     def __init__(self, model: CAMPPlus, device: str | torch.device):
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
         self._graphs: dict[int | tuple[int, int], tuple] = {}
+        self._max_graph_buckets = self._MAX_GRAPH_BUCKETS
+        self._graph_pool = None
         # ``get_campplus_torch`` caches this wrapper process-wide, so several
         # Token2Wav replicas share one instance. Their private streams all
         # write the same static inputs, and capture + replay is not atomic
@@ -108,11 +108,8 @@ class CampplusTorch:
         with self._graph_lock:
             entry = self._graphs.get(key)
             if entry is None:
-                if (
-                    self.device.type != "npu"
-                    or key in self._graph_failed
-                    or len(self._graphs) >= self._MAX_GRAPH_BUCKETS
-                ):
+                max_buckets = getattr(self, "_max_graph_buckets", self._MAX_GRAPH_BUCKETS)
+                if self.device.type != "npu" or key in self._graph_failed or len(self._graphs) >= max_buckets:
                     # Eager on freshly allocated tensors: no shared static
                     # buffers are touched, so no event chaining is needed
                     # (chaining here would re-serialize replicas for nothing).
@@ -136,8 +133,12 @@ class CampplusTorch:
                     for _ in range(2):
                         self.model(static_in)
                     torch.npu.synchronize()
+                    pool = getattr(self, "_graph_pool", None)
+                    if pool is None and hasattr(torch.npu, "graph_pool_handle"):
+                        pool = self._graph_pool = torch.npu.graph_pool_handle()
                     graph = torch.npu.NPUGraph()
-                    with torch.npu.graph(graph):
+                    graph_kwargs = {"pool": pool} if pool is not None else {}
+                    with torch.npu.graph(graph, **graph_kwargs):
                         static_out = self.model(static_in)
                     torch.npu.synchronize()
                     entry = (graph, static_in, static_out)
@@ -156,8 +157,9 @@ class CampplusTorch:
                     self._replay_calls += 1
                     self._graph_done = stream.record_event() if stream is not None else None
                     logger.info(
-                        "CAM++ graph captured for %s frames (replays so far: %d, eager calls: %d)",
-                        key,
+                        "CAM++ graph captured for batch=%d frames=%d (replays so far: %d, eager calls: %d)",
+                        graph_batch,
+                        frames,
                         self._replay_calls,
                         self._eager_calls,
                     )
@@ -165,8 +167,9 @@ class CampplusTorch:
                 except Exception as exc:  # noqa: BLE001
                     self._graph_failed.add(key)
                     logger.warning(
-                        "CAM++ graph capture failed for %s frames (%s); falling back to eager for this bucket",
-                        key,
+                        "CAM++ graph capture failed for batch=%d frames=%d (%s); falling back to eager for this bucket",
+                        graph_batch,
+                        frames,
                         exc,
                     )
                     return self.model(batch)

@@ -93,6 +93,7 @@ def prepare_request(
     eos = talker._codec_eos_id
     params = sampler.get("params")
     if allow_full_vocab:
+        vocab_size = getattr(talker, "_num_audio_tokens", None)
         params_ok = (
             isinstance(params, tuple)
             and len(params) == 11
@@ -100,9 +101,10 @@ def prepare_request(
             and params[1] == eos
             and params[2] in ((), (eos,))
             and params[3] >= 0.0
-            and params[4] <= 0
+            and (params[4] <= 0 or (isinstance(vocab_size, int) and params[4] >= vocab_size))
             and float(params[5]) >= 1.0
             and params[6] == 0.0
+            and float(params[7]) > 0.0
             and params[8] == 0.0
             and params[9] == 0.0
             and params[10] is False
@@ -352,7 +354,26 @@ def summarize(packed):
     return codes, stops, guard, draws
 
 
-def commit_request(talker, live, packed, codes, finished, draws):
+def ensure_host_sample_state(talker, device: torch.device | None = None) -> torch.Tensor:
+    """Lazily initialize device ID table and codec history dict before mutating request state."""
+    ids = getattr(talker, "_host_sample_device_ids", None)
+    if not isinstance(ids, torch.Tensor) or (device is not None and ids.device != device):
+        vocab_size = getattr(talker, "_num_audio_tokens", None)
+        if not isinstance(vocab_size, int):
+            head = getattr(talker, "head_code", None)
+            vocab_size = (
+                int(head[0].out_features) if head is not None else int(getattr(talker, "_codec_eos_id", 6561)) + 1
+            )
+        target_device = device if device is not None else torch.device("cpu")
+        ids = torch.arange(vocab_size, dtype=torch.long, device=target_device)
+        talker._host_sample_device_ids = ids
+    if not isinstance(getattr(talker, "_request_codec_history", None), dict):
+        talker._request_codec_history = {}
+    return ids
+
+
+def commit_request(talker, live, packed, codes, finished, draws, *, device: torch.device | None = None):
+    ids = ensure_host_sample_state(talker, device)
     state, sampler = live.state, live.sampler
     if sampler["params"][3] > 0.0:
         for _ in range(draws):
@@ -369,7 +390,6 @@ def commit_request(talker, live, packed, codes, finished, draws):
     delta = torch.tensor(codes, dtype=torch.long).reshape(-1, 1)
     if codes:
         state["last_code"] = codes[-1]
-        ids = talker._host_sample_device_ids
         state["_kstep_last_code"] = ids.narrow(0, codes[-1], 1)
         talker._request_codec_history.setdefault(live.request_id, []).extend(codes)
         prior_codes = state.get("codes")
@@ -379,14 +399,14 @@ def commit_request(talker, live, packed, codes, finished, draws):
     live.info["audio_state"] = state
     token = packed[draws - 1][0]
     live.info["audio_codes"] = {
-        "current": talker._host_sample_device_ids.narrow(0, token, 1),
+        "current": ids.narrow(0, token, 1),
         "accumulated": state["codes"],
     }
     return delta
 
 
 def commit(talker, live, hidden, packed, codes, stops, draws):
-    delta = commit_request(talker, live, packed, codes, stops[-1], draws)
+    delta = commit_request(talker, live, packed, codes, stops[-1], draws, device=hidden.device)
     row_continue, row_stop, flag_false, flag_true, _ = talker._step_constants(hidden)
     talker.set_batch_stop_logits(torch.stack([row_stop if stop else row_continue for stop in stops]))
     return OmniOutput(

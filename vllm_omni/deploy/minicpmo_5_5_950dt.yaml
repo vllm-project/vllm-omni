@@ -41,6 +41,7 @@ talker_defaults: &talker
   enforce_eager: false
   max_num_batched_tokens: 8192
   max_model_len: 4096
+  gpu_memory_utilization: 0.22
   output_connectors:
     to_stage_2: connector_of_shared_memory
   async_scheduling: false
@@ -53,9 +54,24 @@ talker_defaults: &talker
     num_speculative_tokens: 15
     prompt_lookup_min: 1
     prompt_lookup_max: 1
-  compilation_config:
+  compilation_config: &talker_comp
     mode: 0
     cudagraph_mode: FULL_DECODE_ONLY
+  hf_overrides: &talker_hf
+    rope_parameters:
+      rope_type: default
+    text_config:
+      rope_parameters:
+        mrope_section: null
+  default_sampling_params: &talker_sampling
+    top_p: 1.0
+    top_k: -1
+    repetition_penalty: 1.05
+    min_tokens: 0
+    max_tokens: 4096
+    seed: 42
+    detokenize: false
+    stop_token_ids: [1]
 
 code2wav_defaults: &code2wav
   stage_id: 2
@@ -130,33 +146,20 @@ modes:
           duplex_audio_encoder_cuda_graph_cache_buckets: [500, 1000, 1500]
       - <<: *talker
         max_num_seqs: 16
-        gpu_memory_utilization: 0.22
         speculative_config:
           <<: *talker_spec
           num_speculative_tokens: 12
         compilation_config:
-          mode: 0
-          cudagraph_mode: FULL_DECODE_ONLY
+          <<: *talker_comp
           decode_cudagraph_capture_request_sizes: [1, 2, 4, 6, 8, 12, 16]
         hf_overrides:
-          rope_parameters:
-            rope_type: default
-          text_config:
-            rope_parameters:
-              mrope_section: null
+          <<: *talker_hf
           duplex_talker_nonterminal_graph: false
           duplex_talker_unit_graph: false
           duplex_talker_backbone_graph: false
         default_sampling_params:
+          <<: *talker_sampling
           temperature: 0.8
-          top_p: 1.0
-          top_k: -1
-          repetition_penalty: 1.05
-          min_tokens: 0
-          max_tokens: 4096
-          seed: 42
-          detokenize: false
-          stop_token_ids: [1]
         additional_config:
           fused_batch_decode: true
       - <<: *code2wav
@@ -171,7 +174,6 @@ modes:
           tts_flow_fp16: true
           tts_hift_fp16: true
           tts_cache_setup: true
-          tts_causal_cuda_graphs: false
           tts_warmup_variable_chunks: true
           code2wav_enable_npu_graph: true
           code2wav_max_npu_graphs: 64
@@ -220,19 +222,11 @@ modes:
           token2wav_runtime_prompt_cache_size: 512
           flow_cache_suffix_frames: 50
           hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
-          token2wav_cuda_fp16_reference_encoders: false
-          token2wav_spk_cpu_reference: false
-          token2wav_spk_cuda_graph: true
-          token2wav_s3_cuda_graph: true
           token2wav_precapture_reference_tokenizer: true
-          token2wav_capture_reference_frontend: true
           ref_setup_batch_size: 8
-          token2wav_float16: false
           hift_cuda_fp16_convolutions: true
-          hift_cuda_channels_last_resblocks: false
           cfm_drop_upstream_att_buffer: true
           flow_reference_max_codec_frames: 75
-          flow_cuda_relative_sdpa: true
           token2wav_ref_prefetch_max_waiters: 4
           token2wav_ref_prefetch_setup: false
           token2wav_ref_cpu_prefetch_workers: 0
@@ -267,28 +261,13 @@ modes:
           minicpmo_turn_greedy_verbatim_verify: true
       - <<: *talker
         max_num_seqs: 64
-        gpu_memory_utilization: 0.22
         kv_cache_memory_bytes: 8589934592
         compilation_config:
-          mode: 0
-          cudagraph_mode: FULL_DECODE_ONLY
+          <<: *talker_comp
           decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
-        hf_overrides:
-          rope_parameters:
-            rope_type: default
-          text_config:
-            rope_parameters:
-              mrope_section: null
         default_sampling_params:
+          <<: *talker_sampling
           temperature: 0.65
-          top_p: 1.0
-          top_k: -1
-          repetition_penalty: 1.05
-          min_tokens: 0
-          max_tokens: 4096
-          seed: 42
-          detokenize: false
-          stop_token_ids: [1]
         additional_config:
           ar_prefill_admission_min_batch: 4
           ar_prefill_admission_max_wait_ms: 4

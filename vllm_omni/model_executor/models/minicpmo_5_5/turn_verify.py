@@ -24,61 +24,76 @@ from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID, TURN_T
 logger = init_logger(__name__)
 
 _DEFAULT_MAX_DRAFT_TOKENS = 128
+_TURN_VERIFY_MODEL_ARCH = "MiniCPMO55OmniForConditionalGeneration"
 
 
-def _stage0_additional_config(engine_client: Any) -> Mapping[str, Any]:
-    stage_configs = getattr(engine_client, "stage_configs", None) or ()
-    if not stage_configs:
-        return {}
-    stage0 = stage_configs[0]
-    for owner in (
-        getattr(stage0, "runtime_config", None),
-        getattr(stage0, "engine_args", None),
-        stage0,
-    ):
-        cfg = getattr(owner, "additional_config", None)
-        if isinstance(cfg, Mapping):
-            return cfg
-    if isinstance(stage0, Mapping):
-        for key in ("runtime_config", "engine_args"):
-            block = stage0.get(key)
-            if isinstance(block, Mapping) and isinstance(block.get("additional_config"), Mapping):
-                return block["additional_config"]
-        cfg = stage0.get("additional_config")
-        if isinstance(cfg, Mapping):
-            return cfg
-    return {}
-
-
-def _stage0_max_model_len(engine_client: Any) -> int | None:
+def _stage0_lookup(
+    engine_client: Any,
+    attr: str,
+    containers: tuple[str, ...],
+    predicate: Callable[[Any], bool],
+) -> Any:
     stage_configs = getattr(engine_client, "stage_configs", None) or ()
     if not stage_configs:
         return None
     stage0 = stage_configs[0]
-    for owner in (
-        getattr(stage0, "model_config", None),
-        getattr(stage0, "engine_args", None),
-        stage0,
-    ):
-        val = getattr(owner, "max_model_len", None)
-        if isinstance(val, int) and val > 0:
-            return int(val)
-    if isinstance(stage0, Mapping):
-        for key in ("model_config", "engine_args"):
-            block = stage0.get(key)
-            if isinstance(block, Mapping) and isinstance(block.get("max_model_len"), int):
-                return int(block["max_model_len"])
-        val = stage0.get("max_model_len")
-        if isinstance(val, int) and val > 0:
-            return int(val)
+    for container in (*containers, None):
+        if container is None:
+            owner = stage0
+        else:
+            owner = stage0.get(container) if isinstance(stage0, Mapping) else getattr(stage0, container, None)
+        if owner is None:
+            continue
+        val = owner.get(attr) if isinstance(owner, Mapping) else getattr(owner, attr, None)
+        if predicate(val):
+            return val
     return None
 
 
-def _is_verify_enabled(request: Any, engine_client: Any) -> bool:
+def _stage0_additional_config(engine_client: Any) -> Mapping[str, Any]:
+    cfg = _stage0_lookup(
+        engine_client,
+        "additional_config",
+        ("runtime_config", "engine_args"),
+        lambda v: isinstance(v, Mapping),
+    )
+    return cfg if cfg is not None else {}
+
+
+def _stage0_max_model_len(engine_client: Any) -> int | None:
+    return _stage0_lookup(
+        engine_client,
+        "max_model_len",
+        ("model_config", "engine_args"),
+        lambda v: type(v) is int and v > 0,
+    )
+
+
+def _stage0_supports_turn_verify(engine_client: Any) -> bool:
+    model_arch = _stage0_lookup(
+        engine_client,
+        "model_arch",
+        ("model_config", "engine_args"),
+        lambda v: isinstance(v, str) and bool(v),
+    )
+    if model_arch is not None and model_arch != _TURN_VERIFY_MODEL_ARCH:
+        return False
+    session_mode = _stage0_lookup(
+        engine_client,
+        "session_mode",
+        ("model_config", "engine_args"),
+        lambda v: isinstance(v, str) and bool(v),
+    )
+    if session_mode is not None and session_mode != "turn":
+        return False
+    return True
+
+
+def _is_verify_enabled(request: Any, additional_config: Mapping[str, Any]) -> bool:
     ctk = getattr(request, "chat_template_kwargs", None)
     if isinstance(ctk, Mapping) and "minicpmo_verify_draft" in ctk:
         return bool(ctk["minicpmo_verify_draft"])
-    return bool(_stage0_additional_config(engine_client).get("minicpmo_turn_greedy_verbatim_verify", False))
+    return bool(additional_config.get("minicpmo_turn_greedy_verbatim_verify", False))
 
 
 def _extract_last_user_text(messages: Any) -> str | None:
@@ -124,9 +139,17 @@ def _sampling_supports_greedy_verify(request: Any, sp0: Any) -> bool:
         return False
     if getattr(request, "stop", None) or getattr(sp0, "stop", None):
         return False
-    if getattr(sp0, "bad_words", None) or getattr(sp0, "allowed_token_ids", None):
+    if getattr(sp0, "bad_words", None) or getattr(sp0, "bad_words_token_ids", None):
         return False
-    if getattr(sp0, "logprobs", None) is not None or getattr(sp0, "prompt_logprobs", None) is not None:
+    if getattr(sp0, "allowed_token_ids", None) or getattr(sp0, "logits_processors", None):
+        return False
+    if getattr(sp0, "skip_special_tokens", True) is False:
+        return False
+    if (
+        getattr(sp0, "logprobs", None) is not None
+        or getattr(sp0, "prompt_logprobs", None) is not None
+        or getattr(sp0, "prompt_token_id_logprobs", None) is not None
+    ):
         return False
     return hasattr(sp0, "prompt_logprob_start")
 
@@ -142,6 +165,9 @@ def _verify_greedy_draft(
     if not outputs:
         return False
     out = outputs[0]
+    finish_reason = getattr(out, "finish_reason", None)
+    if finish_reason is not None and finish_reason != "stop":
+        return False
     gen_ids = list(getattr(out, "token_ids", None) or ())
     if len(gen_ids) != 1 or int(gen_ids[0]) not in stop_ids:
         return False
@@ -175,8 +201,6 @@ def _patch_verified_text_output(
     out.token_ids = list(draft) + [stop_tok]
     out.text = draft_text
     out.finish_reason = "stop"
-    if getattr(out, "stop_reason", None) is None:
-        out.stop_reason = stop_tok
     patched.outputs = [out, *res.outputs[1:]]
     return patched
 
@@ -194,7 +218,10 @@ def maybe_create_turn_greedy_verify_generator(
     """Return a lossless verify-with-fallback generator when eligible, else ``None``."""
     if entry_stage_id != 0 or not sampling_params_list or tokenizer is None:
         return None
-    if not _is_verify_enabled(request, engine_client):
+    if not _stage0_supports_turn_verify(engine_client):
+        return None
+    additional_config = _stage0_additional_config(engine_client)
+    if not _is_verify_enabled(request, additional_config):
         return None
     if not isinstance(engine_prompt, Mapping):
         return None
@@ -210,11 +237,7 @@ def maybe_create_turn_greedy_verify_generator(
         return None
 
     draft = [int(t) for t in tokenizer.encode(user_text, add_special_tokens=False)]
-    max_draft = int(
-        _stage0_additional_config(engine_client).get(
-            "minicpmo_turn_greedy_verbatim_verify_max_tokens", _DEFAULT_MAX_DRAFT_TOKENS
-        )
-    )
+    max_draft = int(additional_config.get("minicpmo_turn_greedy_verbatim_verify_max_tokens", _DEFAULT_MAX_DRAFT_TOKENS))
     if not (1 <= len(draft) <= max_draft):
         return None
     max_tokens = getattr(sp0, "max_tokens", None)

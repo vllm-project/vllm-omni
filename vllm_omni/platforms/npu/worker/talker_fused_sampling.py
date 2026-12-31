@@ -214,24 +214,27 @@ def make_device_sampler(eos, temp, k, p, penalty, device, cap=128):
 
 def make_full_vocab_device_sampler(eos: int, temp: float, penalty: float, device: torch.device):
     """Pure-PyTorch graph-capturable full-vocab sampler with sliding-window penalty."""
+    if penalty <= 0.0:
+        raise ValueError(f"repetition_penalty must be positive, got {penalty}")
     inv_temp = 1.0 / float(temp) if temp > 0.0 else 0.0
     log_penalty = math.log(float(penalty)) if penalty != 1.0 else 0.0
     neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
 
     def sample(logits: torch.Tensor, history: torch.Tensor, masked: torch.Tensor, uniform: torch.Tensor):
+        logits = logits.float()
+        guard = ~torch.isfinite(logits).all(dim=-1)
         if log_penalty != 0.0:
-            safe_hist = history.clamp_min(0)
-            valid_hist = (history >= 0).to(logits.dtype)
+            safe_hist = history.clamp(0, logits.shape[-1] - 1)
+            valid_hist = ((history >= 0) & (history < logits.shape[-1])).to(logits.dtype)
             counts = torch.zeros_like(logits)
             counts.scatter_add_(1, safe_hist, valid_hist)
             alpha = torch.exp(counts * log_penalty)
             scores = torch.where(logits >= 0, logits / alpha, logits * alpha)
         else:
             scores = logits.clone()
-        if eos >= 0:
+        if 0 <= eos < logits.shape[-1]:
             scores[:, eos] = torch.where(masked, neg_inf, scores[:, eos])
         chosen = sample_with_uniform(scores * inv_temp, uniform) if inv_temp > 0.0 else scores.argmax(dim=-1)
-        guard = torch.zeros(logits.shape[0], dtype=torch.bool, device=logits.device)
         return chosen, guard
 
     return sample

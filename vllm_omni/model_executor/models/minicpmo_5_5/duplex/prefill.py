@@ -12,9 +12,28 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
+
 from ..graphs import UnitGraphs
 
 logger = init_logger(__name__)
+
+
+def _gdn_prefill_eligible(group: GDNAttentionMetadata, batch: int, tokens: int) -> bool:
+    return not (
+        group.num_prefills != batch
+        or group.num_prefill_tokens != tokens
+        or group.num_decodes
+        or getattr(group, "num_decode_tokens", 0)
+        or group.num_spec_decodes
+        or getattr(group, "num_spec_decode_tokens", 0)
+        or group.checkpoint is not None
+        or getattr(group, "flashinfer_checkpoint_plan", None) is not None
+        or group.aiter_prefill_metadata is not None
+        or group.write_pos_d is not None
+        or getattr(group, "is_flush_d", None) is not None
+        or getattr(group, "replayssm_seq_lens_d", None) is not None
+    )
 
 
 def _eligible_prefill(groups, tokens, lengths=()):
@@ -34,18 +53,7 @@ def _eligible_prefill(groups, tokens, lengths=()):
         if isinstance(group, GDNAttentionMetadata):
             has_gdn = True
             if (
-                group.num_prefills != batch
-                or group.num_prefill_tokens != tokens
-                or group.num_decodes
-                or getattr(group, "num_decode_tokens", 0)
-                or group.num_spec_decodes
-                or getattr(group, "num_spec_decode_tokens", 0)
-                or group.checkpoint is not None
-                or getattr(group, "flashinfer_checkpoint_plan", None) is not None
-                or group.aiter_prefill_metadata is not None
-                or group.write_pos_d is not None
-                or getattr(group, "is_flush_d", None) is not None
-                or getattr(group, "replayssm_seq_lens_d", None) is not None
+                not _gdn_prefill_eligible(group, batch, tokens)
                 or getattr(group, "non_spec_query_lens_cpu", None) is not None
             ):
                 return False
@@ -254,23 +262,14 @@ class _NPUPrefillGraphs:
                 pref_meta = getattr(group, "non_spec_prefill_metadata", None)
                 chunk_meta = getattr(pref_meta, "chunk", None) if pref_meta is not None else None
                 if (
-                    group.num_prefills != batch
-                    or group.num_prefill_tokens != tokens
-                    or group.num_decodes
-                    or getattr(group, "num_decode_tokens", 0)
-                    or group.num_spec_decodes
-                    or getattr(group, "num_spec_decode_tokens", 0)
-                    or group.checkpoint is not None
-                    or getattr(group, "flashinfer_checkpoint_plan", None) is not None
-                    or group.aiter_prefill_metadata is not None
-                    or group.write_pos_d is not None
-                    or getattr(group, "is_flush_d", None) is not None
-                    or getattr(group, "replayssm_seq_lens_d", None) is not None
+                    not _gdn_prefill_eligible(group, batch, tokens)
                     or getattr(group, "non_spec_decode_metadata", None) is not None
                     or getattr(group, "spec_decode_metadata", None) is not None
                     or getattr(group, "prefill_state_indices", None) is None
                     or pref_meta is None
                     or chunk_meta is None
+                    or getattr(chunk_meta, "cu_seqlens_host", None) is None
+                    or getattr(chunk_meta, "chunk_indices_chunk64_host", None) is None
                     or getattr(chunk_meta, "keep_meta", None) is not None
                     or getattr(chunk_meta, "head_sharded_pcp", False)
                     or getattr(chunk_meta, "num_decodes", 0) != 0
@@ -294,9 +293,7 @@ class _NPUPrefillGraphs:
         for group in groups:
             if isinstance(group, AscendMetadata):
                 mask_ptrs.append((group.attn_mask.data_ptr(), tuple(group.attn_mask.shape)))
-                group_specs.append(
-                    _collect_npu_tensors(group, index, skip_fields=frozenset({"attn_mask", "seq_lens_cpu"}))
-                )
+                group_specs.append(_collect_npu_tensors(group, index, skip_fields=frozenset({"attn_mask"})))
             else:
                 chunk_meta = group.non_spec_prefill_metadata.chunk
                 gdn_host_sigs.append(
@@ -324,7 +321,10 @@ class _NPUPrefillGraphs:
         layer_groups = {id(group): i for i, group in enumerate(groups)}
         layout = tuple((name, layer_groups[id(group)]) for name, group in meta.items())
         ascend_layers = tuple(name for name, group in meta.items() if isinstance(group, AscendMetadata))
+        ve = int(getattr(ctx, "virtual_engine", 0) or 0)
         key = (
+            embeds.device,
+            ve,
             lengths,
             layout,
             tuple(slot_ids.items()),
@@ -379,13 +379,23 @@ class _NPUPrefillGraphs:
                 return model(input_ids=None, positions=static_positions, inputs_embeds=static_embeds)
 
         all_state_idx = torch.unique(torch.cat([g.prefill_state_indices.reshape(-1) for g in gdn_groups]))
-        ve = int(getattr(ctx, "virtual_engine", 0) or 0)
+        all_state_idx = all_state_idx[all_state_idx >= 0]
+        if all_state_idx.numel() == 0:
+            return None
         idx_long, pre_state = _snapshot_gdn_states(meta, ve, all_state_idx)
         if not pre_state:
             logger.warning_once("MiniCPM-o 5.5 NPU prefill graphs skipped: no live GDN state tensors found")
             return None
         graph = UpdatableGraph()
         prev_capturing = getattr(_EXTRA_CTX, "capturing", False)
+
+        def _reset_graph(g: object) -> None:
+            if hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
+
         try:
             self._capture_stream.wait_stream(current_stream)
             with torch.npu.stream(self._capture_stream):
@@ -395,7 +405,7 @@ class _NPUPrefillGraphs:
             _restore_gdn_states(idx_long, pre_state)
 
             self._capture_stream.wait_stream(current_stream)
-            with torch.npu.graph(graph, pool=self._pool, stream=self._capture_stream):
+            with pause_gc_during_capture(), torch.npu.graph(graph, pool=self._pool, stream=self._capture_stream):
                 try:
                     _EXTRA_CTX.capturing = True
                     static_out = run_static()
@@ -405,11 +415,8 @@ class _NPUPrefillGraphs:
             _restore_gdn_states(idx_long, pre_state)
         except Exception as exc:
             _EXTRA_CTX.capturing = prev_capturing
-            if hasattr(graph, "reset"):
-                try:
-                    graph.reset()
-                except Exception:
-                    pass
+            current_stream.wait_stream(self._capture_stream)
+            _reset_graph(graph)
             _restore_gdn_states(idx_long, pre_state)
             self._disabled = True
             logger.warning("Disabling MiniCPM-o 5.5 NPU prefill graphs after capture error: %s", exc, exc_info=True)
@@ -424,7 +431,18 @@ class _NPUPrefillGraphs:
         )
 
         if not self._verified:
-            graph_out = self._replay(entry, meta, ContextSource, stream=current_stream)
+            try:
+                graph_out = self._replay(entry, meta, ContextSource, stream=current_stream)
+            except Exception as exc:
+                _reset_graph(graph)
+                _restore_gdn_states(idx_long, pre_state)
+                self._disabled = True
+                logger.warning(
+                    "Disabling MiniCPM-o 5.5 NPU prefill graphs after verification replay error: %s",
+                    exc,
+                    exc_info=True,
+                )
+                return None
             _restore_gdn_states(idx_long, pre_state)
             ref_out = model(input_ids=None, positions=positions, inputs_embeds=embeds)
             max_diff = float((graph_out.float() - ref_out.float()).abs().max().item())
@@ -434,6 +452,7 @@ class _NPUPrefillGraphs:
                     lengths,
                     max_diff,
                 )
+                _reset_graph(graph)
                 self._disabled = True
                 return ref_out
             self._verified = True
@@ -462,7 +481,9 @@ class _NPUPrefillGraphs:
 
     def _replay(self, entry: _NPUPrefillEntry, meta: dict[str, object], context_source_cls, *, stream=None):
         live_update_meta = {
-            name: replace(entry.static_meta[name], seq_lens_list=meta[name].seq_lens_list)
+            name: _rebuild_with_static(
+                entry.static_meta[name], (), (), extra_updates={"seq_lens_list": meta[name].seq_lens_list}
+            )
             for name in entry.ascend_layers
         }
         resolved = entry.graph.resolve_tasks(context_source_cls(live_update_meta))

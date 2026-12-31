@@ -64,6 +64,8 @@ class UnitGraphs:
             if (
                 self._capture_disabled
                 or len({x.device for x in args}) != 1
+                or torch.is_grad_enabled()
+                or torch.is_autocast_enabled("npu")
                 or not hasattr(torch.npu, "graph_pool_handle")
                 or torch.npu.is_current_stream_capturing()
             ):
@@ -82,7 +84,7 @@ class UnitGraphs:
                 )
             device = args[0].device
             npu_key = (device, torch.npu.current_stream(device).npu_stream)
-            signature = (key, tuple((x.shape, x.dtype, x.device) for x in args))
+            signature = (npu_key, key, tuple((x.shape, x.dtype, x.device) for x in args))
             if signature not in self._npu_captured:
                 if len(self._seen) >= 256:
                     self._seen.clear()
@@ -92,13 +94,10 @@ class UnitGraphs:
             runner = self._npu.get(npu_key)
             if runner is None:
                 return fn(*args)
-            try:
-                out = runner.run(self.name, args, (key,), fn)
-            except RuntimeError as exc:
-                self._capture_disabled = True
-                logger.warning("Disabling %s NPU graph capture after failure: %s", self.name, exc)
-                return fn(*args)
-            self._npu_captured.add(signature)
+            before = runner.stats["captures"]
+            out = runner.run(self.name, args, (key,), fn)
+            if runner.stats["captures"] > before:
+                self._npu_captured.add(signature)
             return out
         if not args or any(not x.is_cuda for x in args) or torch.cuda.is_current_stream_capturing():
             return fn(*args)

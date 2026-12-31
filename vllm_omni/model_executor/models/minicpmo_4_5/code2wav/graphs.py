@@ -422,7 +422,9 @@ class HiFTGraphWrapper:
 
         if target_b is None:
             buckets = sorted(self.capture_batch_sizes)
-            if self.device.type in {"cuda", "npu"} and buckets:
+            if buckets and (
+                self.device.type == "npu" or (self.device.type == "cuda" and batch_size <= 2 * buckets[-1])
+            ):
                 split = buckets[-1]
                 full_chunks, rem = divmod(batch_size, split)
                 chunk_sizes = [split] * full_chunks

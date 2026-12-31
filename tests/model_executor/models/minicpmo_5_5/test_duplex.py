@@ -1182,24 +1182,44 @@ def test_sample_text_batch_respects_chunk_eos_penalties_ties_and_generators():
     opts = DuplexOptions(temperature=0.7, top_k=3, top_p=0.9, repetition_penalty=1.2, repetition_window_size=4)
 
     # Row 0: dominant chunk_eos -> always selects chunk_eos.
-    # Row 1: dominant valid token 6 with distinct history -> selects 6.
+    # Row 1: repetition penalty flips winner from token 7 (5.0 / 2.0 = 2.5) to token 6 (3.5),
+    #        while forbidden token 4 (logit 100.0) is masked out.
     # Row 2: exact top-k boundary tie at k=3 -> returns None for safe single-row fallback.
     # Row 3: NaN logits -> returns None for safe single-row fallback.
+    opts_pen = DuplexOptions(
+        temperature=0.05, top_k=3, top_p=0.9, repetition_penalty=2.0, repetition_window_size=4, length_penalty=2.0
+    )
     logits = torch.linspace(-20.0, -15.0, 10, dtype=torch.float32).repeat(4, 1)
     logits[0, sampler.chunk_eos] = 20.0
     logits[0, 5] = 1.0
-    logits[1, 6] = 15.0
-    logits[1, 7] = 1.0
+    logits[1, 4] = 100.0  # forbidden
+    logits[1, sampler.turn_eos] = 5.0  # length_penalty=2.0 -> 2.5 < token 6 (3.5)
+    logits[1, 7] = 5.0  # in history -> 5.0 / 2.0 = 2.5 < token 6 (3.5)
+    logits[1, 6] = 3.5
     logits[1, 8] = 0.0
     logits[2, 5:10] = 5.0  # 4-way tie across top-k=3 boundary after penalizing token 5
     logits[3, 5] = float("nan")
 
     gens = [torch.Generator().manual_seed(10 + i) for i in range(4)]
-    out = sampler.sample_text_batch(logits, [0, 1, 2, 3], opts, [[], [7, 8], [5], []], (), gens)
+    out = sampler.sample_text_batch(logits, [0, 1, 2, 3], opts_pen, [[], [7, 8], [5], []], (), gens)
     assert out[0] == sampler.chunk_eos
     assert out[1] == 6
     assert out[2] is None
     assert out[3] is None
+
+    # float32 + top_k=1 returns None to preserve greedy _draw without consuming generator state.
+    g_greedy = torch.Generator().manual_seed(7)
+    before_state = g_greedy.get_state().clone()
+    assert sampler.sample_text_batch(
+        logits[:1], [0], DuplexOptions(temperature=0.7, top_k=1, sampling_dtype="float32"), [[]], (), [g_greedy]
+    ) == [None]
+    assert torch.equal(g_greedy.get_state(), before_state)
+
+    # model sampling_dtype preserves bfloat16 logits cleanly.
+    bf_logits = torch.linspace(-20.0, -10.0, 10, dtype=torch.bfloat16).unsqueeze(0)
+    bf_logits[0, 6] = 12.0
+    bf_opts = DuplexOptions(temperature=0.5, top_k=3, top_p=0.5, sampling_dtype="model")
+    assert sampler.sample_text_batch(bf_logits, [0], bf_opts, [[]], (), [torch.Generator().manual_seed(1)]) == [6]
 
     # Verify per-row generator isolation: identical rows + identical seeds produce identical draws.
     torch.manual_seed(0)

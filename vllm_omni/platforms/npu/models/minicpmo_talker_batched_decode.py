@@ -212,17 +212,23 @@ _A5_ROW_BUCKETS = (1, 4, 8, 16, 32, 48, 64)
 _A5_CAPACITIES = (512, 1024, 2048)
 
 
+def _tensor_allclose_dev(a: torch.Tensor, b: torch.Tensor, *, atol: float = 0.2, rtol: float = 0.05) -> torch.Tensor:
+    a_f, b_f = a.float(), b.float()
+    return torch.isfinite(a_f).all() & torch.isfinite(b_f).all() & ((a_f - b_f).abs() <= atol + rtol * b_f.abs()).all()
+
+
 def _compare_frame_approx(actual, reference, kv, expected_kv, slots):
     if actual.shape != reference.shape:
         return False, False
-    hidden_ok = torch.allclose(actual.float(), reference.float(), atol=0.2, rtol=0.05)
+    hidden_ok = _tensor_allclose_dev(actual, reference)
     if not expected_kv:
-        return bool(hidden_ok), True
-    kv_ok = all(
-        torch.allclose(old.float(), cache.index_select(0, slots).float(), atol=0.2, rtol=0.05)
-        for old, cache in zip(expected_kv, kv, strict=True)
-    )
-    return bool(hidden_ok), bool(kv_ok)
+        return bool(hidden_ok.item()), True
+    kv_checks = [
+        _tensor_allclose_dev(cache.index_select(0, slots), old) for old, cache in zip(expected_kv, kv, strict=True)
+    ]
+    kv_ok = torch.stack(kv_checks).all()
+    hidden_res, kv_res = torch.stack((hidden_ok, kv_ok)).tolist()
+    return bool(hidden_res), bool(kv_res)
 
 
 def prepare(runner, talker, model_inputs, input_batch, width):
@@ -278,23 +284,12 @@ def prepare(runner, talker, model_inputs, input_batch, width):
         or first.slot_mapping.ndim != 1
         or first.slot_mapping.numel() < max(rows * width, graph_rows)
         or first.block_tables.shape[0] < rows
-        or first.block_tables.shape[1] < full_capacity // block
         or first.seq_lens_device.numel() < rows
     ):
         return None
     wide_rows = embeds.shape[0]
     if not a5_bucket and rows == 16 and wide_rows != rows * width:
         return None
-    if not hasattr(runner, "_talker_compact_graphs"):
-        runner._talker_compact_graphs = {}
-        runner._talker_compact_ready = set()
-        runner._talker_compact_rejected = set()
-        runner._talker_compact_warmup = torch.npu.Stream()
-        runner._talker_compact_capture_stream = torch.npu.Stream()
-        runner._talker_compact_shared_capture_pool = torch.npu.graph_pool_handle()
-    graphs = runner._talker_compact_graphs
-    ready = runner._talker_compact_ready
-    rejected = runner._talker_compact_rejected
     # The host length includes all slots reserved by this K-step.
     preferred = full_capacity
     use_wide_projections = not a5_bucket
@@ -320,7 +315,22 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     elif length is not None:
         preferred = static_shape_decode.select_bucket(length, (128, 256, full_capacity))
     candidate_capacities = (preferred, full_capacity) if preferred != full_capacity else (full_capacity,)
-    for capacity in candidate_capacities:
+    valid_capacities = tuple(
+        cap for cap in candidate_capacities if cap >= block and first.block_tables.shape[1] >= cap // block
+    )
+    if not valid_capacities:
+        return None
+    if not hasattr(runner, "_talker_compact_graphs"):
+        runner._talker_compact_graphs = {}
+        runner._talker_compact_ready = set()
+        runner._talker_compact_rejected = set()
+        runner._talker_compact_warmup = torch.npu.Stream()
+        runner._talker_compact_capture_stream = torch.npu.Stream()
+        runner._talker_compact_shared_capture_pool = torch.npu.graph_pool_handle()
+    graphs = runner._talker_compact_graphs
+    ready = runner._talker_compact_ready
+    rejected = runner._talker_compact_rejected
+    for capacity in valid_capacities:
         # The captured projections must use the same M as the reference.
         graph_key = (graph_rows, 0 if a5_bucket else wide_rows, capacity)
         qualification = graph_key
@@ -410,7 +420,8 @@ def prepare(runner, talker, model_inputs, input_batch, width):
             if a5_bucket:
                 runner._talker_compact_a5_verified = True
             logger.info(
-                "[talker-compact-decode] shadow exact all frames rows=%d capacity=%d",
+                "[talker-compact-decode] shadow %s all frames rows=%d capacity=%d",
+                "approx" if a5_bucket else "exact",
                 rows,
                 capacity,
             )

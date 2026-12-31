@@ -1182,6 +1182,35 @@ class MiniCPMO45Code2Wav(nn.Module):
                 result.extend(parts)
         return result
 
+    def _decode_ragged_chunked(
+        self,
+        tokens: list[torch.Tensor],
+        features: Any,
+        states: list[BatchedToken2WavState],
+        last_chunks: list[bool],
+        *,
+        chunk_limit: int,
+        discard_final: bool,
+    ) -> tuple[list[Any], list[Any]]:
+        if chunk_limit > 0 and len(tokens) > chunk_limit:
+            audios, next_states = [], []
+            for start in range(0, len(tokens), chunk_limit):
+                end = start + chunk_limit
+                selected_features = features[start:end] if isinstance(features, list) else features
+                chunk, new_states = self.backend.decode_ragged_batch(
+                    tokens[start:end],
+                    selected_features,
+                    states[start:end],
+                    last_chunks=last_chunks[start:end],
+                    discard_final=discard_final,
+                )
+                audios.extend(chunk)
+                next_states.extend(new_states)
+            return audios, next_states
+        return self.backend.decode_ragged_batch(
+            tokens, features, states, last_chunks=last_chunks, discard_final=discard_final
+        )
+
     def _decode_rows(
         self, items: list[_WorkItem], states: list[BatchedToken2WavState], features: Any, *, ragged: bool
     ) -> tuple[list[Any], list[Any]]:
@@ -1199,23 +1228,9 @@ class MiniCPMO45Code2Wav(nn.Module):
             if len(groups) != 1:
                 raise _batch_error("npu_cross_reference_shape_mismatch")
             wrapper = self.backend._whole_euler_graph_wrapper
-            if wrapper is not None and len(items) > (wrapper.max_graph_batch or 0) > 0:
-                audios, next_states = [], []
-                for start in range(0, len(items), wrapper.max_graph_batch):
-                    end = start + wrapper.max_graph_batch
-                    selected_features = features[start:end] if isinstance(features, list) else features
-                    chunk, new_states = self.backend.decode_ragged_batch(
-                        tokens[start:end],
-                        selected_features,
-                        states[start:end],
-                        last_chunks=last_chunks[start:end],
-                        discard_final=True,
-                    )
-                    audios.extend(chunk)
-                    next_states.extend(new_states)
-                return audios, next_states
-            return self.backend.decode_ragged_batch(
-                tokens, features, states, last_chunks=last_chunks, discard_final=True
+            chunk_limit = (wrapper.max_graph_batch or 0) if wrapper is not None else 0
+            return self._decode_ragged_chunked(
+                tokens, features, states, last_chunks, chunk_limit=chunk_limit, discard_final=True
             )
         if (
             ragged
@@ -1226,23 +1241,13 @@ class MiniCPMO45Code2Wav(nn.Module):
         ):
             if type(self.backend) is BatchedToken2Wav and tokens[0].is_cuda:
                 wrapper = self.backend._whole_euler_graph_wrapper
-                if self.backend._whole_euler_ragged_active() and len(items) > wrapper.max_graph_batch > 0:
-                    audios, next_states = [], []
-                    for start in range(0, len(items), wrapper.max_graph_batch):
-                        end = start + wrapper.max_graph_batch
-                        selected_features = features[start:end] if isinstance(features, list) else features
-                        chunk, new_states = self.backend.decode_ragged_batch(
-                            tokens[start:end],
-                            selected_features,
-                            states[start:end],
-                            last_chunks=last_chunks[start:end],
-                            discard_final=True,
-                        )
-                        audios.extend(chunk)
-                        next_states.extend(new_states)
-                    return audios, next_states
-                return self.backend.decode_ragged_batch(
-                    tokens, features, states, last_chunks=last_chunks, discard_final=True
+                chunk_limit = (
+                    (wrapper.max_graph_batch or 0)
+                    if self.backend._whole_euler_ragged_active() and wrapper is not None
+                    else 0
+                )
+                return self._decode_ragged_chunked(
+                    tokens, features, states, last_chunks, chunk_limit=chunk_limit, discard_final=True
                 )
             return self.backend.decode_ragged_batch(tokens, features, states, last_chunks=last_chunks)
         return self.backend.decode_batch(torch.stack(tokens, dim=0), features, states, last_chunk=last_chunks[0])

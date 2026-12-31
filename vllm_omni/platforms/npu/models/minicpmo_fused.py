@@ -72,7 +72,11 @@ def prepare_estimator(estimator: nn.Module, *, pack_convs: bool = False) -> None
                     packed_conv_columns(conv)
 
 
-def packed_qkv(attn: nn.Module) -> tuple[torch.Tensor, torch.Tensor | None]:
+def packed_qkv(
+    attn: nn.Module,
+    *,
+    proj_names: tuple[str, str, str] = ("to_q", "to_k", "to_v"),
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Pack frozen projections once, retaining original Parameters as views.
 
     In-place weight loads then update the packed storage too. Replacing a
@@ -80,30 +84,35 @@ def packed_qkv(attn: nn.Module) -> tuple[torch.Tensor, torch.Tensor | None]:
     As with other device graphs, reloads require recapture. This also supports
     inference tensors, which have no version counter. Warm up before capture.
     """
-    projections = (attn.to_q, attn.to_k, attn.to_v)
+    projections = tuple(getattr(attn, name) for name in proj_names)
     cached = attn.__dict__.get("_npu_packed_qkv")
+    bias_mask = tuple(p.bias is not None for p in projections)
     rows = projections[0].out_features
-    if cached is not None:
+    if cached is not None and attn.__dict__.get("_npu_packed_qkv_bias_mask") == bias_mask:
         weight, bias = cached
         if all(
             _same_view(p.weight, weight[i * rows : (i + 1) * rows])
-            and (
-                (p.bias is None and bias is None)
-                or (p.bias is not None and bias is not None and _same_view(p.bias, bias[i * rows : (i + 1) * rows]))
-            )
+            and (p.bias is None or (bias is not None and _same_view(p.bias, bias[i * rows : (i + 1) * rows])))
             for i, p in enumerate(projections)
         ):
             return cached
     if projections[0].weight.device.type == "npu" and torch.npu.is_current_stream_capturing():
         raise RuntimeError("MiniCPM NPU QKV weights must be packed during warmup, before graph capture")
     with torch.no_grad():
-        weight = torch.cat([p.weight for p in projections])
-        bias = None if projections[0].bias is None else torch.cat([p.bias for p in projections])
+        weight = torch.cat([p.weight for p in projections], dim=0).contiguous()
+        if any(bias_mask):
+            bias = torch.cat(
+                [p.bias if p.bias is not None else weight.new_zeros(rows) for p in projections],
+                dim=0,
+            ).contiguous()
+        else:
+            bias = None
         for i, p in enumerate(projections):
             p.weight.data = weight[i * rows : (i + 1) * rows]
-            if bias is not None:
+            if p.bias is not None and bias is not None:
                 p.bias.data = bias[i * rows : (i + 1) * rows]
-    attn.__dict__["_npu_packed_qkv"] = weight, bias
+    attn.__dict__["_npu_packed_qkv"] = (weight, bias)
+    attn.__dict__["_npu_packed_qkv_bias_mask"] = bias_mask
     return weight, bias
 
 
@@ -286,6 +295,30 @@ def _can_use_a5_fia(
     return is_a5()
 
 
+def _a5_fia_full_k(
+    keys: torch.Tensor,
+    values: torch.Tensor,
+) -> tuple[int, tuple[int, int, int, int] | None]:
+    """Inspect whether ``keys``/``values`` are slices of a wider contiguous arena without allocating."""
+    if keys.is_contiguous() and values.is_contiguous():
+        return int(keys.shape[2]), None
+    bsz, heads, live_k, head_dim = keys.shape
+    full_k = int(keys.stride(1)) // head_dim if head_dim > 0 else 0
+    expected_stride = (heads * full_k * head_dim, full_k * head_dim, head_dim, 1)
+    if (
+        full_k >= live_k
+        and keys.shape == values.shape
+        and keys.stride() == expected_stride
+        and values.stride() == expected_stride
+    ):
+        needed_elems = bsz * heads * full_k * head_dim
+        k_total = keys.untyped_storage().size() // keys.element_size()
+        v_total = values.untyped_storage().size() // values.element_size()
+        if keys.storage_offset() + needed_elems <= k_total and values.storage_offset() + needed_elems <= v_total:
+            return full_k, expected_stride
+    return live_k, None
+
+
 def _a5_fia_contiguous_kv(
     keys: torch.Tensor,
     values: torch.Tensor,
@@ -300,23 +333,13 @@ def _a5_fia_contiguous_kv(
     if keys.is_contiguous() and values.is_contiguous():
         return keys, values, int(keys.shape[2])
     bsz, heads, live_k, head_dim = keys.shape
-    full_k = int(keys.stride(1)) // head_dim if head_dim > 0 else 0
-    expected_stride = (heads * full_k * head_dim, full_k * head_dim, head_dim, 1)
-    if (
-        full_k >= live_k
-        and keys.shape == values.shape
-        and keys.stride() == expected_stride
-        and values.stride() == expected_stride
-    ):
-        needed_elems = bsz * heads * full_k * head_dim
-        k_total = keys.untyped_storage().size() // keys.element_size()
-        v_total = values.untyped_storage().size() // values.element_size()
-        if keys.storage_offset() + needed_elems <= k_total and values.storage_offset() + needed_elems <= v_total:
-            return (
-                keys.as_strided((bsz, heads, full_k, head_dim), expected_stride),
-                values.as_strided((bsz, heads, full_k, head_dim), expected_stride),
-                full_k,
-            )
+    full_k, expected_stride = _a5_fia_full_k(keys, values)
+    if expected_stride is not None:
+        return (
+            keys.as_strided((bsz, heads, full_k, head_dim), expected_stride),
+            values.as_strided((bsz, heads, full_k, head_dim), expected_stride),
+            full_k,
+        )
     return keys.contiguous(), values.contiguous(), live_k
 
 
@@ -334,6 +357,12 @@ def _build_a5_fia_mask(
     mask = _expand_attn_mask_for_npu(attn_mask, q_len, live_k)
     if mask is None:
         return None
+    if mask.ndim == 2:
+        mask = mask[None, None]
+    elif mask.ndim == 3:
+        mask = mask[:, None]
+    if int(mask.shape[-1]) > live_k:
+        raise ValueError(f"NPU A5 FIA mask width {mask.shape[-1]} exceeds live KV length {live_k}")
     if int(mask.shape[-1]) < live_k:
         tail_shape = (*mask.shape[:-1], live_k - int(mask.shape[-1]))
         mask = torch.cat([mask, torch.zeros(tail_shape, dtype=mask.dtype, device=mask.device)], dim=-1)
@@ -362,6 +391,12 @@ def _sdpa_npu(
         bsz, heads, q_len, head_dim = q.shape
         live_k = int(keys.shape[2])
         atten_mask = fia_mask
+        if atten_mask is not None and int(atten_mask.shape[-1]) != full_k:
+            if mask is None:
+                raise ValueError(
+                    f"NPU A5 FIA prebuilt mask width {atten_mask.shape[-1]} does not match full KV length {full_k}"
+                )
+            atten_mask = None
         if atten_mask is None and mask is not None:
             atten_mask = _build_a5_fia_mask(mask, batch=int(bsz), q_len=int(q_len), live_k=live_k, full_k=full_k)
         kwargs: dict[str, object] = {
@@ -507,6 +542,42 @@ def fused_body_accepts(attn_mask: torch.Tensor | None, att_cache_buffer: torch.T
     return attn_mask is None or int(attn_mask.shape[-1]) == int(att_cache_buffer.shape[-2])
 
 
+def _prepare_dit_body_npu(
+    estimator: nn.Module,
+    estimator_input: torch.Tensor,
+    time_embedding: torch.Tensor,
+    cnn_cache,
+    cnn_cache_buffer: torch.Tensor,
+    modulation: torch.Tensor | None = None,
+):
+    """Shared input projection, modulation, initial LayerNorm, and CNN cache setup."""
+    x = estimator.in_proj(estimator_input.transpose(1, 2))
+    rows, frames, channels = x.shape
+    if modulation is None:
+        modulation = dit_modulation(estimator, time_embedding[:1])
+    if modulation.dtype != x.dtype:
+        modulation = modulation.to(x.dtype)
+    blocks = estimator.blocks
+    depth = len(blocks)
+    conv1, conv2 = blocks[0].conv.block[1], blocks[0].conv.block[6]
+    width = int(conv1.kernel_size[0]) - 1
+    split = conv1.in_channels
+    old = _frames_major_cache(cnn_cache, width)
+    # Both histories' causal caches land frames-major in one staging tensor;
+    # a single transpose at the end writes the caller's (N, C, W) layout.
+    staged = (
+        width > 0
+        and isinstance(cnn_cache_buffer, torch.Tensor)
+        and conv1.in_channels == conv2.in_channels
+        and all(b.conv.block[1].kernel_size == b.conv.block[6].kernel_size == conv1.kernel_size for b in blocks)
+    )
+    first = modulation[0]
+    hidden = F.layer_norm(x, (channels,), first[_SCALE_MSA], first[_SHIFT_MSA], blocks[0].norm1.eps)
+    if hidden.dtype != x.dtype:
+        hidden = hidden.to(x.dtype)
+    return x, rows, frames, blocks, depth, width, split, old, staged, modulation, hidden
+
+
 def blocks_forward_chunk_fused_npu(
     estimator: nn.Module,
     estimator_input: torch.Tensor,
@@ -534,24 +605,9 @@ def blocks_forward_chunk_fused_npu(
         lengths = valid_lengths
     else:
         lengths = torch.tensor((*valid_lengths, *valid_lengths), device=estimator_input.device, dtype=torch.long)
-    if modulation is None:
-        modulation = dit_modulation(estimator, time_embedding[:1])
-    blocks = estimator.blocks
-    depth = len(blocks)
-    conv1, conv2 = blocks[0].conv.block[1], blocks[0].conv.block[6]
-    width = int(conv1.kernel_size[0]) - 1
-    split = conv1.in_channels
 
-    x = estimator.in_proj(estimator_input.transpose(1, 2))
-    rows, frames, channels = x.shape
-    old = _frames_major_cache(cnn_cache, width)
-    # Both histories' causal caches land frames-major in one staging tensor;
-    # a single transpose at the end writes the caller's (N, C, W) layout.
-    staged = (
-        width > 0
-        and isinstance(cnn_cache_buffer, torch.Tensor)
-        and conv1.in_channels == conv2.in_channels
-        and all(b.conv.block[1].kernel_size == b.conv.block[6].kernel_size == conv1.kernel_size for b in blocks)
+    x, rows, frames, blocks, depth, width, split, old, staged, modulation, hidden = _prepare_dit_body_npu(
+        estimator, estimator_input, time_embedding, cnn_cache, cnn_cache_buffer, modulation=modulation
     )
     if staged:
         staging = x.new_empty((depth, 2, rows * width, split))
@@ -560,8 +616,6 @@ def blocks_forward_chunk_fused_npu(
         rows_index = rows_index.reshape(-1)
     cache_index: dict[int, torch.Tensor] = {}
 
-    first = modulation[0]
-    hidden = F.layer_norm(x, (channels,), first[_SCALE_MSA], first[_SHIFT_MSA], blocks[0].norm1.eps)
     shared_fia_mask: torch.Tensor | None = None
     if (
         attn_mask is not None
@@ -569,7 +623,7 @@ def blocks_forward_chunk_fused_npu(
         and _can_use_a5_fia(att_cache_buffer[0][0], att_cache_buffer[0][0], att_cache_buffer[0][1], attn_mask)
     ):
         kv0_k, kv0_v = att_cache_buffer[0][0], att_cache_buffer[0][1]
-        _, _, full_k = _a5_fia_contiguous_kv(kv0_k, kv0_v)
+        full_k, _ = _a5_fia_full_k(kv0_k, kv0_v)
         shared_fia_mask = _build_a5_fia_mask(
             attn_mask,
             batch=rows,
@@ -635,50 +689,26 @@ def blocks_forward_chunk_causal_npu(
     ``npu_add_layer_norm``, and frames-major CNN cache staging while keeping
     CosyVoice2's packed ``[K | V]`` ``att_cache`` layout intact.
     """
-    x = estimator.in_proj(x.transpose(1, 2))
-    rows, frames, channels = x.shape
-    modulation = dit_modulation(estimator, t[:1])
-    if modulation.dtype != x.dtype:
-        modulation = modulation.to(x.dtype)
-    blocks = estimator.blocks
-    depth = len(blocks)
-    conv1, conv2 = blocks[0].conv.block[1], blocks[0].conv.block[6]
-    width = int(conv1.kernel_size[0]) - 1
-    split = conv1.in_channels
-    old = _frames_major_cache(cnn_cache, width)
-    staged = (
-        width > 0
-        and isinstance(cnn_cache_buffer, torch.Tensor)
-        and conv1.in_channels == conv2.in_channels
-        and all(b.conv.block[1].kernel_size == b.conv.block[6].kernel_size == conv1.kernel_size for b in blocks)
+    x, rows, frames, blocks, depth, width, split, old, staged, modulation, hidden = _prepare_dit_body_npu(
+        estimator, x, t, cnn_cache, cnn_cache_buffer
     )
     if staged:
         staging = x.new_empty((depth, 2, rows, width, split))
 
-    first = modulation[0]
-    hidden = F.layer_norm(x, (channels,), first[_SCALE_MSA], first[_SHIFT_MSA], blocks[0].norm1.eps)
-    if hidden.dtype != x.dtype:
-        hidden = hidden.to(x.dtype)
     cached_kv_len = 0 if att_cache is None or att_cache[0] is None else int(att_cache[0].shape[2])
     total_kv_len = frames + cached_kv_len
     shared_expanded_mask = _expand_attn_mask_for_npu(mask, frames, total_kv_len) if mask is not None else None
     shared_fia_mask: torch.Tensor | None = None
-    if (
-        shared_expanded_mask is not None
-        and x.device.type == "npu"
-        and x.dtype in {torch.float16, torch.bfloat16}
-        and shared_expanded_mask.dtype == torch.bool
+    if shared_expanded_mask is not None and _can_use_a5_fia(
+        x.unsqueeze(1), x.unsqueeze(1), x.unsqueeze(1), shared_expanded_mask
     ):
-        from vllm_omni.platforms.npu import is_a5
-
-        if is_a5():
-            shared_fia_mask = _build_a5_fia_mask(
-                shared_expanded_mask,
-                batch=rows,
-                q_len=frames,
-                live_k=total_kv_len,
-                full_k=total_kv_len,
-            )
+        shared_fia_mask = _build_a5_fia_mask(
+            shared_expanded_mask,
+            batch=rows,
+            q_len=frames,
+            live_k=total_kv_len,
+            full_k=total_kv_len,
+        )
     for block_index, block in enumerate(blocks):
         mod = modulation[block_index]
         attn = block.attn

@@ -609,12 +609,10 @@ class StepAudio2Token2WavCore(nn.Module):
         except Exception:
             self._spk_stream = None
 
-    # Per-frame-count NPU graphs for the S3 quantize forward (short-audio
-    # path), capped: Seed-TTS references span many lengths (179 distinct over
-    # 200 wavs), so only the first ``_MAX_S3_GRAPHS`` frame counts seen get
-    # captured and every later distinct length runs eager — the cap guards
-    # against pathological callers capturing a graph per length.
-    _MAX_S3_GRAPHS = 16
+    # Per-shape NPU graphs for the S3 quantize forward (short-audio path),
+    # capped: keep default small (2) for memory-sensitive callers and let
+    # callers that warm bucketed reference graphs raise ``_max_s3_graphs``.
+    _MAX_S3_GRAPHS = 2
 
     @staticmethod
     def _s3_encode_graphable(tok, mels: torch.Tensor, mels_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -663,7 +661,8 @@ class StepAudio2Token2WavCore(nn.Module):
         with self._s3_graph_lock:
             entry = self._s3_graphs.get(key)
             if entry is None:
-                if self.device.type != "npu" or key in self._s3_failed or len(self._s3_graphs) >= self._MAX_S3_GRAPHS:
+                max_s3 = getattr(self, "_max_s3_graphs", self._MAX_S3_GRAPHS)
+                if self.device.type != "npu" or key in self._s3_failed or len(self._s3_graphs) >= max_s3:
                     # Eager on freshly allocated tensors: no shared static
                     # buffers are touched, so no event chaining is needed
                     # (chaining here would re-serialize replicas for nothing).
@@ -698,8 +697,12 @@ class StepAudio2Token2WavCore(nn.Module):
                     for _ in range(2):
                         self._s3_encode_graphable(tok, static_mels, static_lens)
                     torch.npu.synchronize()
+                    pool = getattr(self, "_s3_graph_pool", None)
+                    if pool is None and hasattr(torch.npu, "graph_pool_handle"):
+                        pool = self._s3_graph_pool = torch.npu.graph_pool_handle()
                     graph = torch.npu.NPUGraph()
-                    with torch.npu.graph(graph):
+                    graph_kwargs = {"pool": pool} if pool is not None else {}
+                    with torch.npu.graph(graph, **graph_kwargs):
                         static_code, code_len = self._s3_encode_graphable(tok, static_mels, static_lens)
                     torch.npu.synchronize()
                     entry = (graph, static_mels, static_lens, static_code, code_len)
@@ -719,8 +722,9 @@ class StepAudio2Token2WavCore(nn.Module):
                     self._s3_replay_calls += 1
                     self._s3_graph_done = stream.record_event() if stream is not None else None
                     logger.info(
-                        "S3 quantize graph captured for %s frames (replays so far: %d, eager calls: %d)",
-                        key,
+                        "S3 quantize graph captured for batch=%d frames=%d (replays so far: %d, eager calls: %d)",
+                        graph_batch,
+                        frames,
                         self._s3_replay_calls,
                         self._s3_eager_calls,
                     )
@@ -728,8 +732,10 @@ class StepAudio2Token2WavCore(nn.Module):
                 except Exception as exc:  # noqa: BLE001
                     self._s3_failed.add(key)
                     logger.warning(
-                        "S3 quantize graph capture failed for %s frames (%s); falling back to eager for this bucket",
-                        key,
+                        "S3 quantize graph capture failed for batch=%d frames=%d (%s); "
+                        "falling back to eager for this bucket",
+                        graph_batch,
+                        frames,
                         exc,
                     )
                     h, code_len = tok.encoder(mels, mels_lens)

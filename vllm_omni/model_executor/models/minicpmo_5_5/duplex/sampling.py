@@ -146,6 +146,18 @@ def _validate_logits(logits: torch.Tensor, phase: str) -> None:
         raise FloatingPointError(f"Invalid {phase} logits")
 
 
+def _apply_length_penalty(values: torch.Tensor, turn_eos: int, length_penalty: float) -> None:
+    if length_penalty != 1:
+        eos = values[..., turn_eos]
+        values[..., turn_eos] = torch.where(eos > 0, eos / length_penalty, eos * length_penalty)
+
+
+def _apply_top_p(sorted_values: torch.Tensor, top_p: float) -> None:
+    if top_p < 1:
+        remove = sorted_values.softmax(dim=-1).cumsum(dim=-1) > top_p
+        sorted_values[..., 1:].masked_fill_(remove[..., :-1], -torch.inf)
+
+
 def _distribution(logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
     values = logits / options.temperature
     if 0 < options.top_k < values.numel():
@@ -153,8 +165,7 @@ def _distribution(logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
         values.masked_fill_(values < cutoff, -torch.inf)
     if options.top_p < 1:
         sorted_values, indices = values.sort(descending=True)
-        remove = sorted_values.softmax(-1).cumsum(-1) > options.top_p
-        sorted_values[1:].masked_fill_(remove[:-1], -torch.inf)
+        _apply_top_p(sorted_values, options.top_p)
         values.scatter_(0, indices, sorted_values)
     return values.softmax(-1)
 
@@ -240,9 +251,7 @@ class UnitSampler:
 
     def text_logits(self, logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
         values = _sampling_logits(logits, options)
-        if options.length_penalty != 1:
-            eos = values[self.turn_eos]
-            values[self.turn_eos] = torch.where(eos > 0, eos / options.length_penalty, eos * options.length_penalty)
+        _apply_length_penalty(values, self.turn_eos, options.length_penalty)
         return values
 
     def text(
@@ -316,20 +325,15 @@ class UnitSampler:
         batch = len(row_idxs)
         vocab = int(logits.shape[-1])
         k = int(options.top_k)
-        if not (batch > 0 and options.temperature > 0.0 and 0 < k < vocab):
+        if not (batch > 0 and options.temperature > 0.0 and 0 < k < vocab) or (
+            options.sampling_dtype == "float32" and k == 1
+        ):
             return [None] * batch
 
         device = logits.device
         idx_t = index_to_device(row_idxs, device)
-        values = logits.index_select(0, idx_t)
-        if options.sampling_dtype == "float32" or not values.is_floating_point():
-            values = values.to(torch.float32)
-        else:
-            values = values.clone()
-
-        if options.length_penalty != 1:
-            eos = values[:, self.turn_eos]
-            values[:, self.turn_eos] = torch.where(eos > 0, eos / options.length_penalty, eos * options.length_penalty)
+        values = _sampling_logits(logits.index_select(0, idx_t), options)
+        _apply_length_penalty(values, self.turn_eos, options.length_penalty)
 
         blocked = (self.listen, self.speak, *slot_ids, *self.private_tokens)
         values.index_fill_(1, _control_index(blocked, device), -torch.inf)
@@ -363,37 +367,37 @@ class UnitSampler:
         tv = top_vals[:, :k]
         ti = top_idx[:, :k]
         if options.top_p < 1:
-            probs_k = tv.softmax(dim=-1)
-            remove = probs_k.cumsum(dim=-1) > options.top_p
             tv = tv.clone()
-            tv[:, 1:].masked_fill_(remove[:, :-1], -torch.inf)
+            _apply_top_p(tv, options.top_p)
         probs_final = tv.softmax(dim=-1)
         finite_ok = torch.isfinite(row_max) & torch.isfinite(probs_final.max(dim=-1).values)
 
-        probs_cpu = probs_final.cpu()
+        needs_cpu_probs = any(gen is None or gen.device.type == "cpu" for gen in generators)
+        probs_cpu = probs_final.cpu() if needs_cpu_probs else None
         idx_cpu = ti.cpu()
-        p_ce_cpu = p_ce.cpu().tolist()
-        ok_cpu = finite_ok.cpu().tolist()
-        tie_cpu = has_tie.cpu().tolist()
+        # Pack scalar per-row status into one compact D2H transfer.
+        meta_cpu = torch.stack((p_ce.float(), finite_ok.float(), has_tie.float()), dim=-1).cpu().tolist()
 
         results: list[int | None] = []
         for j in range(batch):
-            if not ok_cpu[j] or tie_cpu[j]:
+            p_ce_val, ok_val, tie_val = meta_cpu[j]
+            if not ok_val or tie_val:
                 results.append(None)
                 continue
             gen = generators[j]
             if gen is not None and gen.device.type != "cpu":
                 u_ce = float(torch.rand((), device=gen.device, generator=gen).item())
-                if u_ce < p_ce_cpu[j]:
+                if u_ce < p_ce_val:
                     results.append(self.chunk_eos)
                     continue
                 pos = int(torch.multinomial(probs_final[j], 1, generator=gen).item())
                 results.append(int(idx_cpu[j, pos].item()))
             else:
                 u_ce = float(torch.rand((), generator=gen).item())
-                if u_ce < p_ce_cpu[j]:
+                if u_ce < p_ce_val:
                     results.append(self.chunk_eos)
                     continue
+                assert probs_cpu is not None
                 pos = int(torch.multinomial(probs_cpu[j], 1, generator=gen).item())
                 results.append(int(idx_cpu[j, pos].item()))
         return results
