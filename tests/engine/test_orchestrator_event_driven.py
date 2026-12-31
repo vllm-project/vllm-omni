@@ -157,7 +157,7 @@ async def test_diffusion_backlog_preserves_order_across_reconcile(orchestrator_f
     orch = fixture.orchestrator
     pool = orch.stage_pools[0]
     expected = [f"diff-{i}" for i in range(8)]
-    received = []
+    received: list[str] = []
 
     async def collect(stage_id, replica_id, outputs):
         if not received:
