@@ -984,7 +984,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         try:
             return run_on_rank_zero(group, lambda: self.conditioning.get("text", lambda: tuple(prompts), encode))
         finally:
-            # Cache hits must also release any unused last-window prefetch.
             if stager is not None:
                 stager.offload()
 

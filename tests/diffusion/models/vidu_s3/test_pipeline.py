@@ -443,6 +443,29 @@ def test_text_encoder_offload_is_opt_in(od_config, monkeypatch):
         ViduS3Pipeline(od_config=od_config)
 
 
+@pytest.mark.parametrize(
+    ("variant", "degree", "encoder_index", "supported"),
+    [
+        ("avatar-mini", 1, 0, True),
+        ("editing-mini", 1, 0, False),
+        ("avatar-mini", 2, 0, False),
+        ("avatar-mini", 1, 1, False),
+    ],
+)
+def test_text_encoder_offload_requires_local_avatar_mini(
+    tmp_path, monkeypatch, variant, degree, encoder_index, supported
+):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(ulysses_degree=degree))
+    config.model_config["experimental_avatar_text_encoder_offload"] = True
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: _DeviceDouble("npu", 0))
+    monkeypatch.setattr(torch, "device", lambda _: _DeviceDouble("npu", encoder_index))
+    if supported:
+        assert ViduS3Pipeline(od_config=config).avatar_text_encoder_offload
+    else:
+        with pytest.raises(ValueError, match="single local NPU"):
+            ViduS3Pipeline(od_config=config)
+
+
 def test_text_encoder_offload_on_miss_hit_and_failure(od_config, monkeypatch):
     pipeline = ViduS3Pipeline(od_config=od_config)
     pipeline.conditioning = pipeline_vidu_s3.ConditioningCache(capacity=1)
