@@ -8,6 +8,9 @@ For `sand-ai/MAGI-2-preview`, use the [Preview guides](../MAGI-2-preview/README.
 
 ## Choose a server configuration
 
+For the optional [mixed FlashInfer NVFP4 benchmark](../../../benchmarks/diffusion/magi2_flashinfer/README.md)
+on eight SM100 or SM103 GPUs, use W4A4 for generated video and W4A16 for other tokens.
+
 | Platform | Start here |
 | --- | --- |
 | NVIDIA | [Recommended setup and Docker](MAGI-2-CUDA.md#recommended-setup) · [H100](MAGI-2-H100.md) · [H200](MAGI-2-H200.md) · [B200](MAGI-2-B200.md) · [B300](MAGI-2-B300.md) · [RTX PRO 6000](MAGI-2-RTX-PRO-6000.md) |
