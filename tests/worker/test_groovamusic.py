@@ -175,18 +175,24 @@ def test_alternation_preserves_running_slots_and_waiting_order(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_abc_end_is_not_duplicated_or_confused_with_audio_stop():
+@pytest.mark.parametrize(("seed", "isolate"), [(None, False), (0, False), (42, True)])
+async def test_abc_planning_preserves_seed_isolation_and_audio_boundaries(seed, isolate):
     from types import SimpleNamespace
 
     from vllm.sampling_params import RequestOutputKind, SamplingParams
 
+    from vllm_omni.core.sched.seeded_isolation import request_is_seeded
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
     from vllm_omni.entrypoints.openai.tts_adapters.groovamusic import GroovaMusicAdapter
 
     async def generate(**kwargs):
         assert kwargs["prompt"]["prompt_token_ids"] == [11, 7, 12, 13, 7, 14, 15]
-        assert kwargs["sampling_params_list"][0].stop_token_ids == [16]
-        assert kwargs["sampling_params_list"][0].output_kind == RequestOutputKind.FINAL_ONLY
+        plan = kwargs["sampling_params_list"][0]
+        assert plan.stop_token_ids == [16]
+        assert plan.output_kind == RequestOutputKind.FINAL_ONLY
+        assert plan.seed == (42 if seed is None else seed)
+        assert plan.extra_args["groova_phase"] == "abc"
+        assert request_is_seeded(plan) is isolate
         yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1, 9, 16])])
 
     engine = SimpleNamespace(model_config=SimpleNamespace(max_model_len=8192), generate=generate)
@@ -205,7 +211,8 @@ async def test_abc_end_is_not_duplicated_or_confused_with_audio_stop():
         input="lyrics",
         instructions="style",
         extra_params={"cot": True},
-        seed=42,
+        seed=seed,
+        seeded_isolation=isolate,
         max_new_tokens=12,
         stream_format="audio",
         response_format="pcm",

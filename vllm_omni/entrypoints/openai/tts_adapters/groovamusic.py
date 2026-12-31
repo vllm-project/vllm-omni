@@ -27,7 +27,7 @@ class GroovaMusicAdapter(ARTTSAdapter):
 
     @cached_property
     def assets(self):
-        root = Path(self.ctx.engine_client.model_config.model) / "groova"
+        root = Path(self.engine.model_config.model) / "groova"
         tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
         tokens = json.loads((root / "tokenizer_config.json").read_text())["groova_special_tokens"]
         config = json.loads((root / "config.json").read_text())
@@ -46,24 +46,27 @@ class GroovaMusicAdapter(ARTTSAdapter):
             return "GroovaMusic does not support reference audio or speaker embeddings"
         return self._validate_max_new_tokens(request)
 
-    async def _score(self, ids, end, budget, seed):
-        engine = self.ctx.engine_client
+    async def _score(self, ids, end, budget, request):
+        # ABC is submitted before the speech handler marks the audio request.
+        extra_args: dict[str, str | bool] = {"groova_phase": "abc"}
+        if request.seed is not None and request.seeded_isolation:
+            extra_args["omni_user_seed"] = True
         key = "groova-abc-" + secrets.token_hex(12)
         sp = SamplingParams(
             temperature=0.8,
             top_p=0.95,
             max_tokens=budget,
-            seed=seed,
+            seed=request.seed if request.seed is not None else 42,
             stop_token_ids=[end],
             ignore_eos=True,
             detokenize=False,
             output_kind=RequestOutputKind.FINAL_ONLY,
-            extra_args={"groova_phase": "abc"},
+            extra_args=extra_args,
         )
         tokens = []
         # A single audio stage still carries CompletionOutput.token_ids.
         # Request the stage's default modality rather than routing to a text stage.
-        async for result in engine.generate(
+        async for result in self.engine.generate(
             prompt={"prompt_token_ids": ids}, request_id=key, sampling_params_list=[sp]
         ):
             out = getattr(result, "request_output", result)
@@ -84,8 +87,7 @@ class GroovaMusicAdapter(ARTTSAdapter):
             lyrics.append(s["lyrics_end_token"])
         ids = [s["style_start_token"], *tok.encode(request.instructions).ids, s["style_end_token"], *lyrics]
         cot = (request.extra_params or {}).get("cot", False)
-        seed = request.seed if request.seed is not None else 42
-        limit = min(cfg.get("max_length", 8192), self.ctx.engine_client.model_config.max_model_len)
+        limit = min(cfg.get("max_length", 8192), self.engine.model_config.max_model_len)
         audio = request.max_new_tokens or self.max_new_tokens_max
         if len(ids) + 1 + audio > limit:
             raise ValueError("GroovaMusic prompt and audio exceed max_model_len")
@@ -94,7 +96,7 @@ class GroovaMusicAdapter(ARTTSAdapter):
             if budget < 1 or not cfg.get("abc_enabled", True):
                 raise ValueError("GroovaMusic ABC unavailable or no context remaining")
             ids.append(s["abc_start_token"])
-            ids.extend(await self._score(ids.copy(), s["abc_end_token"], budget, seed))
+            ids.extend(await self._score(ids.copy(), s["abc_end_token"], budget, request))
             ids.append(s["abc_end_token"])
         ids.append(s["audio_start_token"])
         return PreparedRequest(prompt={"prompt_token_ids": ids}, tts_params={}, model_type=self.name)
