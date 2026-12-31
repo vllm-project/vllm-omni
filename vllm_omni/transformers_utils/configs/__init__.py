@@ -24,6 +24,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "FishSpeechConfig": "vllm_omni.transformers_utils.configs.fish_speech",
     "FishSpeechSlowARConfig": "vllm_omni.transformers_utils.configs.fish_speech",
     "FishSpeechFastARConfig": "vllm_omni.transformers_utils.configs.fish_speech",
+    "GroovaMusicConfig": "vllm_omni.transformers_utils.configs.groovamusic",
     "GLMTTSConfig": "vllm_omni.transformers_utils.configs.glm_tts",
     "HaruConfig": "vllm_omni.transformers_utils.configs.haru",
     "VibeVoiceConfig": "vllm_omni.transformers_utils.configs.vibevoice",
@@ -68,6 +69,7 @@ __all__ = [
     "FishSpeechConfig",
     "FishSpeechSlowARConfig",
     "FishSpeechFastARConfig",
+    "GroovaMusicConfig",
     "GLMTTSConfig",
     "HaruConfig",
     "VibeVoiceConfig",
@@ -130,6 +132,7 @@ from vllm_omni.transformers_utils.configs import fish_atd as _fish_atd  # noqa: 
 from vllm_omni.transformers_utils.configs import fish_omni as _fish_omni  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import fish_speech as _fish_speech  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import glm_tts as _glm_tts  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import groovamusic as _groovamusic  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import haru as _haru  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import higgs_audio_v3 as _higgs_audio_v3  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import magenta_realtime_3 as _magenta_realtime_3  # noqa: F401, E402

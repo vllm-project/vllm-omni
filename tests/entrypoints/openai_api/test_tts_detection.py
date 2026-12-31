@@ -152,6 +152,7 @@ _PIPELINE_STAGES = [
     "fish_speech_slow_ar",
     "fused_thinker_talker",
     "gepard",
+    "groovamusic",
     "glm_tts",
     "glm_tts_dit",
     "higgs_audio_v2",

@@ -621,6 +621,7 @@ _OMNI_MODELS = {
         "acoustic",
         "MiniMaxMusic3AcousticForConditionalGeneration",
     ),
+    "GroovaMusicForConditionalGeneration": ("groovamusic", "model", "GroovaMusicForConditionalGeneration"),
     ## YuE2-3B (text-to-music; single-stage native-AR with terminal NAR/VAE)
     "Yue2ForCausalLM": (
         "yue2",
