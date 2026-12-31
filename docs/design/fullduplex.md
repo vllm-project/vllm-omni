@@ -139,8 +139,8 @@ E drops audio history for rejected batches, including failures before
 scheduler admission. On shutdown the Thinker interrupts pending RPCs
 before joining its workers, stopping the managed E and freeing IPC memory.
 
-The [Qwen3-Omni stateless encoder](../serving/full_duplex_api.md#run-a-separate-qwen3-omni-encoder)
-groups inputs by modality and charges each item for its embedding rows. For
+Generic stateless encoders (`StatelessEncoderClient` and `ExternalEncoderSpec`)
+group inputs by modality and charge each item for its embedding rows. For
 interleaved audio and video, each modality counts only its own positions.
 Calls without a known row count, including profiling, run alone. When
 other work is submitted in the same batch, they reserve the full token

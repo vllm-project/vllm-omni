@@ -258,26 +258,34 @@ def test_stateless_encoder_client_gc_finalizer_runs_cleanup_once(monkeypatch):
     shutdown_spy.assert_called_once_with(wait=True)
 
 
-def test_qwen3_omni_external_encoder_spec_resolution_and_validation():
-    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
-    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
-        Qwen3OmniMoeThinkerForConditionalGeneration,
+def test_resolve_external_encoder_spec_resolution():
+    custom_spec = ExternalEncoderSpec(
+        model_arch="DummyThinker",
+        model_stage="thinker",
+        ipc_buffer_bytes=64 * 1024 * 1024,
+        default_prefetch_batch_tokens=3584,
+        ipc_tensor_keys=("pixel_values", "pixel_values_videos"),
+        cpu_metadata_keys=("image_grid_thw", "audio_feature_lengths"),
     )
 
-    spec = resolve_external_encoder_spec(Qwen3OmniMoeForConditionalGeneration, "thinker")
-    assert spec.model_arch == "Qwen3OmniMoeThinkerForConditionalGeneration"
-    assert spec.model_stage == "thinker"
-    assert spec.ipc_buffer_bytes == 64 * 1024 * 1024
-    assert spec.default_prefetch_batch_tokens == 3584
-    assert spec.ipc_tensor_keys == ("pixel_values", "pixel_values_videos")
-    assert "image_grid_thw" in spec.cpu_metadata_keys
-    assert "audio_feature_lengths" in spec.cpu_metadata_keys
-    assert Qwen3OmniMoeForConditionalGeneration.get_external_encoder_spec("talker") is None
+    class DirectSpecModel:
+        external_encoder_spec = custom_spec
 
-    thinker = Qwen3OmniMoeThinkerForConditionalGeneration.__new__(Qwen3OmniMoeThinkerForConditionalGeneration)
-    thinker.uses_encoder_engine = True
-    with pytest.raises(RuntimeError, match="separate encoder"):
-        thinker.validate_weight_reload()
+    class StageHookModel:
+        @classmethod
+        def get_external_encoder_spec(cls, model_stage: str | None = None):
+            return custom_spec if model_stage in (None, "thinker") else None
+
+    class WrapperModel:
+        def __init__(self, inner):
+            self.model = inner
+
+    assert resolve_external_encoder_spec(DirectSpecModel, "thinker") is custom_spec
+    assert resolve_external_encoder_spec(StageHookModel, "thinker") is custom_spec
+    assert StageHookModel.get_external_encoder_spec("talker") is None
+    assert resolve_external_encoder_spec(StageHookModel, "talker") == ExternalEncoderSpec(model_stage="talker")
+    assert resolve_external_encoder_spec(WrapperModel(DirectSpecModel()), "thinker") is custom_spec
+    assert resolve_external_encoder_spec(object(), "llm") == ExternalEncoderSpec(model_stage="llm")
 
 
 @pytest.mark.parametrize("order", ["vision_first", "audio_first"])

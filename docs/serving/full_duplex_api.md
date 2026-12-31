@@ -186,49 +186,6 @@ camera observations or `joyai_vl_interaction_asr_duplex.yaml` to add speech inpu
 See the [JoyAI recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo)
 for the deployment commands and client events.
 
-## Run a separate Qwen3-Omni encoder
-
-On CUDA, the Qwen3-Omni Thinker can send stateless media to a separate
-encoder process. This example uses GPU 0 for the encoder and GPUs 1 and 2
-for the duplex service. Run both commands on the same host as the same
-user, with the same checkpoint, revision and dtype.
-
-In the first terminal, create a private directory for the Unix socket and
-start the encoder.
-
-```bash
-mkdir -m 700 /tmp/qwen3-e
-CUDA_VISIBLE_DEVICES=0 python -m vllm_omni.distributed.ec_transfer.server \
-  --model Qwen/Qwen3-Omni-30B-A3B-Instruct --model-stage thinker \
-  --trust-remote-code --dtype bfloat16 --socket-path /tmp/qwen3-e/encoder.sock
-```
-
-Once the socket exists, start the duplex service in a second terminal with
-Stage 0's `external_encoder` enabled (either in a deployment YAML overlay or
-via `--stage-overrides`):
-
-```bash
-CUDA_VISIBLE_DEVICES=1,2 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
-  --trust-remote-code --dtype bfloat16 --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml \
-  --stage-overrides '{"0":{"external_encoder":{"enabled":true,"endpoints":["/tmp/qwen3-e/encoder.sock"]}}}'
-```
-
-Both `qwen3_omni_moe.yaml` and `qwen3_omni_duplex.yaml` declare Stage 0
-`external_encoder` with `enabled: false` by default and preset tuning
-(`config.gpu_memory_utilization: 0.08`, `prefetch: true`,
-`prefetch_batch_tokens: 3584`, `defer_seconds: 0.08`, `rpc_timeout_s: 10.0`).
-To launch a managed colocated encoder on the single-rank Thinker's GPU instead,
-flip `external_encoder.enabled` to `true` (keeping `endpoints` unset) and budget
-GPU memory for both processes. Setting `endpoints` in an overlay or override
-replaces the inherited managed `config`. Set `prefetch: false` in Stage 0's
-`external_encoder` to run encoding synchronously. With prefetch enabled,
-`prefetch_batch_tokens` limits each background encoder batch to 3584 embedding
-rows by default for Qwen3-Omni; an individual input above this limit runs
-synchronously. Direct Stage 0 `additional_config` keys
-(`duplex_encoder_config`, `duplex_encoder_endpoints`, `duplex_encoder_prefetch`,
-`duplex_encoder_prefetch_batch_tokens`, `duplex_encoder_defer_seconds`,
-`duplex_encoder_rpc_timeout_s`) remain supported for compatibility.
-
 ## MiniCPM-o Quick Start
 
 Start the duplex deployment:
