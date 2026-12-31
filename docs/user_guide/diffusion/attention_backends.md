@@ -184,7 +184,7 @@ This experimental path requires a BF16 checkpoint, the Ascend Laser backend
 [MindIE-SD Ulysses encoder](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1296).
 Install the [QK operators](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1200) for QK INT8.
 PV INT8 also needs `laser_pv_only` for BF16 Q/K or `laser_vpack` and `laser_pv_fuse` for INT8 Q/K.
-The [integration snapshot](https://gitcode.com/dangkan/MindIE-SD/tree/d1bf7500df9340eb7acea50b2d3f7722353e5606)
+The [integration snapshot](https://gitcode.com/dangkan/MindIE-SD/tree/82e3228de4c0d7d23bc9f99b240fe80020caa68f)
 contains the encoder and all native operators for building the full combination.
 Use the same settings on every worker before the model loads. Each setting accepts `0` or `1`.
 
