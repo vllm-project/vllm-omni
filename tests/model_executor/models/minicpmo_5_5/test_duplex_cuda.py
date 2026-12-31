@@ -329,14 +329,28 @@ def test_split_encoder_placement_audio_graph_and_handoff_two_gpu():
         assert state.audio_past_key_values is not None
         assert state.audio_past_key_values._buffer.device == encoder_dev
 
-        # Exercise cross-GPU lookahead copy_stream handoff.
+        helper.stage_model = SimpleNamespace(_minicpmo45_duplex_request_session_map=lambda: {"r": "session"})
+        helper.sessions = {"session": state}
+        helper._streaming_audio_feature = lambda *args: mel
+        state.session_id = "session"
+        state.encoder_error = None
+        state.streaming_processor = SimpleNamespace(get_streaming_chunk_size=lambda: 1)
+        state.audio_encoder_chunk_idx = 1
+        state.prepared_append_identity = state.attempted_append_identity = (1, 1)
+        payload = {"audio": "AACAPw=="}
+        waveform = helper._decode_audio_payload(payload)
+        state.audio_buffer = waveform[:0]
+        duplex = dict(session_id="session", data_plane=True, epoch=1, seq=2, payload=payload)
         lookahead = EncoderLookahead(helper, limit=1)
-        with lookahead.copy_stream:
-            (embed_la,) = helper._stage_audio_embeddings_batch([SimpleNamespace(state=state, batch_feature=None)])
-            ready = lookahead.copy_stream.record_event()
-        owner = torch.accelerator.current_stream(decoder_dev)
-        owner.wait_event(ready)
-        embed_la.record_stream(owner)
-        assert embed_la.device == decoder_dev
+        lookahead.select([("r", {"duplex": duplex})])
+        lookahead.launch()
+        result = lookahead.consume(state, (1, 2), waveform)
+        assert result is not None and result[0] == 1
+        assert result[1].device == decoder_dev and not lookahead.pending
         assert state.audio_past_key_values._buffer.device == encoder_dev
         assert state.audio_past_key_values.length == 2 * graph_encoder.unit_length
+
+        reference = SimpleNamespace(state=SimpleNamespace(audio_past_key_values=None), batch_feature=mel)
+        helper._stage_audio_embeddings_batch([reference])
+        (expected,) = helper._stage_audio_embeddings_batch([reference])
+        torch.testing.assert_close(result[1], expected, rtol=0, atol=0)

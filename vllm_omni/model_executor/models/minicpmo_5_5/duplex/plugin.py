@@ -41,7 +41,6 @@ logger = init_logger(__name__)
 
 _AUDIO_UNIT_SAMPLES = 16000
 _EPD_AUDIO_CACHE_BUCKETS = (250, 500, 750, 900, *range(950, 1401, 50))
-# Only the speech GPU shares its budget with the relocated towers.
 _EPD_SPEECH_MEMORY = {"tts": (0.25, 0.15), "code2wav": (0.58, 0.40)}
 _EPD_MAX_PREFILL_ADMISSIONS = 2
 

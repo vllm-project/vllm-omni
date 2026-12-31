@@ -119,8 +119,6 @@ class EncoderLookahead:
     def select(self, inputs: Iterable[tuple[str, dict]]) -> None:
         """Snapshot only accepted updates left waiting after the scheduling pass."""
         self.selected.clear()
-        # Current prefill inputs still occupy pending slots until preprocessing.
-        # Warm the next batch's CPU jobs now, even if every slot is occupied.
         owners = self.runtime.stage_model._minicpmo45_duplex_request_session_map()
         seen = set(self.pending)
         for request_id, buffer in inputs:
@@ -179,7 +177,6 @@ class EncoderLookahead:
         from .stage0 import EncoderRequestError, _MiniCPMO45AudioEncodeRequest
 
         selected, self.selected = self.selected, []
-        # Charge only unconsumed work. Never take a frame or advance audio for a slot we cannot keep.
         room = self.limit - len(self.pending)
         if not selected or room <= 0:
             return

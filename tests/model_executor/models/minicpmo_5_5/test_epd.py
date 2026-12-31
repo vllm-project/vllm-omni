@@ -287,7 +287,6 @@ def test_reentrant_on_encoder_transfers_once_and_caches_ref_on_decoder(monkeypat
     first = helper._stage_ref_audio_embeddings(ref)
     second = helper._stage_ref_audio_embeddings(ref.copy())
     assert torch.equal(first, out) and torch.equal(second, out)
-    # Only the cache miss invokes the base @on_encoder transfer; cache hit reuses decoder copy directly.
     assert transfers == 2
     assert helper._last_ref is not None and helper._last_ref[1].device == helper.decoder_device
 

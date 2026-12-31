@@ -98,7 +98,6 @@ def test_lookahead_refills_only_slots_freed_by_current_prefill(pipeline, consume
     pipeline.launch()
     current = pipeline.pending["a"]
 
-    # The scheduler selects waiting inputs before model preprocessing consumes the current batch.
     pipeline.select([("r2", following)])
     if consume_current:
         pipeline.consume(current.state, (5, 3), current.waveform)
@@ -112,6 +111,30 @@ def test_lookahead_refills_only_slots_freed_by_current_prefill(pipeline, consume
         assert pipeline.pending == {"a": current}
         assert pipeline.runtime._streaming_audio_feature.call_count == 1
         assert ("b", 5, 3) in pipeline.runtime._early_vision_frames
+
+
+def test_partial_refill_keeps_the_next_camera_job_for_later(pipeline):
+    helper = pipeline.runtime
+    owners = helper.stage_model._minicpmo45_duplex_request_session_map()
+    owners["r3"] = "c"
+    pipeline.select([("r1", _input(pipeline))])
+    pipeline.launch()
+
+    b = _input(pipeline, "b", frames=["first"])
+    c = _input(pipeline, "c", frames=["second"])
+    pipeline.select([("r2", b), ("r3", c)])
+    pipeline.launch()
+    assert set(pipeline.pending) == {"a", "b"}
+    assert ("c", 5, 3) in helper._early_vision_frames
+    assert helper._streaming_audio_feature.call_count == 2
+
+    unit = pipeline.pending["a"]
+    pipeline.select([("r3", c)])
+    pipeline.consume(unit.state, unit.identity, unit.waveform)
+    pipeline.launch()
+    assert set(pipeline.pending) == {"b", "c"}
+    assert not helper._early_vision_frames
+    assert helper._streaming_audio_feature.call_count == 3
 
 
 @pytest.mark.parametrize("cause", ["epoch", "seq", "pcm", "frames"])
@@ -154,7 +177,6 @@ def test_unsafe_inputs_stay_on_scheduled_path(pipeline, cause):
     pipeline.launch()
     assert not pipeline.pending and not helper._streaming_audio_feature.called
     if cause == "jpeg":
-        # Queued camera job stays cached and undiscarded for scheduled prefill.
         assert ("a", 5, 3) in helper._early_vision_frames and not discarded.is_set()
 
 
@@ -190,7 +212,6 @@ def test_slow_camera_does_not_advance_audio_or_evict_future(pipeline):
     pipeline.select([("r1", buf)])
     pipeline.launch()
     assert not pipeline.pending and not helper._streaming_audio_feature.called
-    # The still-running CPU job must remain cached so scheduled prefill can reuse it.
     assert ("a", 5, 3) in helper._early_vision_frames
     future.set_result(["x"])
     reused = helper._take_early_vision_frames(("a", 5, 3), ("x",))
