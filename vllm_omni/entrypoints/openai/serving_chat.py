@@ -1285,7 +1285,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
 
         connector = getattr(self.model_config, "stage_connector_config", None) or {}
-        inline = (connector.get("extra") or {}).get("inline_short_text")
+        extra = connector.get("extra") or {}
+        inline = extra.get("inline_short_text")
         options = getattr(request, "chat_template_kwargs", None)
         if entry_stage_id:
             (conversation,), (engine_prompt,) = await self._render_chat_deferred(
@@ -1303,7 +1304,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     options
                     and inline is not False
                     and self._cuda_turn()
-                    and self._chat_reference_audio_key()
+                    and extra.get("inline_tts_template") is True
                     and options.get("use_tts_template") is True
                     and options.keys() <= {"use_tts_template", "enable_thinking"}
                     and isinstance(options.get("enable_thinking", False), bool)

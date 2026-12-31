@@ -39,22 +39,29 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    ("mode", "model_type", "vocab", "startup", "expected"),
+    ("profile", "startup", "expected"),
     [
-        ("turn", "minicpmo", 151748, True, 64),
-        ("duplex", "minicpmo", 151748, True, 0),
-        ("turn", "minicpmo", 151749, True, 0),
-        ("turn", "realtime_venus_omni", 151748, True, 0),
-        ("turn", "minicpmo", 151748, False, 0),
+        ("minicpmo_4_5_turn", True, 64),
+        ("minicpmo_4_5_turn", False, 0),
+        ("minicpmo_4_5", True, 0),
+        ("sage_interaction_turn", True, 0),
+        ("realtime_venus_omni_turn", True, 0),
+        ("minicpmo_5_5", True, 0),
     ],
 )
-def test_parallel_startup_batch_limit(monkeypatch, mode, model_type, vocab, startup, expected):
+def test_cuda_turn_deployment_opt_ins(monkeypatch, profile, startup, expected):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
     from vllm_omni.platforms import current_omni_platform
 
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "turn")
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
-    hf = SimpleNamespace(model_type=model_type, version="4.5", vocab_size=vocab)
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(f"{profile}.yaml")), platform="cuda")
+    connector = deploy.connectors["connector_of_shared_memory"]
+    assert connector["extra"].get("inline_tts_template", False) is (profile == "minicpmo_4_5_turn")
     config = SimpleNamespace(
-        model_config=SimpleNamespace(session_mode=mode, hf_config=hf),
+        model_config=SimpleNamespace(session_mode=deploy.session_mode, stage_connector_config=connector),
         scheduler_config=SimpleNamespace(max_num_seqs=64),
     )
     model = SimpleNamespace(vllm_config=config, _startup_sweep_enabled=lambda: startup)

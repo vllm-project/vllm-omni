@@ -2755,8 +2755,15 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         row_params = []
         sampling = []
         for index, (request_id, state) in enumerate(zip(request_ids, states)):
-            signature = _cuda_kstep_host_signature(self, request_id, state)
             entry = bank.bind(request_id, state)
+            if not native and not isinstance(state.get("codes"), torch.Tensor):
+                # A resumed Turn row can carry its entire history in the connector.
+                # Seed both the penalty window and the mirror extended by commit.
+                accumulated = (infos[index].get("audio_codes") or {}).get("accumulated")
+                if isinstance(accumulated, torch.Tensor) and accumulated.numel():
+                    state["codes"] = accumulated.reshape(-1)[-HISTORY_WINDOW:].long()
+                    entry.signature = None
+            signature = _cuda_kstep_host_signature(self, request_id, state)
             slots.append(entry.slot)
             if entry.signature != signature:
                 history = list(signature[2])

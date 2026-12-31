@@ -1409,27 +1409,38 @@ def test_native_kstep_condition_ceiling_crops_each_history_before_fallback():
     assert states["a"]["step"] == 5 and states["b"]["step"] == 8
 
 
-def test_turn_prefill_batch_commits_one_sample_per_request():
+@pytest.mark.parametrize("history_source", ["state", "accumulated"])
+def test_turn_prefill_batch_commits_one_sample_per_request(history_source):
     model, states, _ = _cuda_prepare_stub()
+    model._codec_repetition_penalty = 1.5
+    del model._request_codec_history["a"]
+    states["a"]["step"] = 1
+    row: dict = {"request_id": "a"}
+    if history_source == "state":
+        states["a"]["codes"] = torch.tensor([37])
+    else:
+        row["audio_codes"] = {"accumulated": torch.tensor([37])}
     cls = MiniCPMO45OmniTTSForConditionalGeneration
     model.prepare_cuda_kstep = cls.prepare_cuda_kstep.__get__(model)
     model.commit_cuda_kstep = cls.commit_cuda_kstep.__get__(model)
     hidden = torch.zeros(6, 8)
     logits = torch.zeros(2, _NUM_AUDIO_TOKENS)
-    logits[0, 37] = logits[1, 42] = 10
+    logits[:, 37] = 10
+    logits[:, 42] = 9
     kwargs = {
-        "model_intermediate_buffer": [{"request_id": "b"}, {"request_id": "a"}],
+        "model_intermediate_buffer": [{"request_id": "b"}, row],
         "request_token_spans": [(0, 5), (5, 6)],
     }
     output = cls._sample_turn_prefill_batch(model, hidden, logits, kwargs)
     assert output.text_hidden_states is hidden
     assert kwargs["request_token_spans"] == [(0, 5), (5, 6)]
     assert [states[r]["last_code"] for r in ("b", "a")] == [37, 42]
-    assert [states[r]["step"] for r in ("b", "a")] == [5, 3]
-    assert model._request_codec_history == {"a": [11, 42], "b": [22, 37]}
+    assert row["audio_codes"]["accumulated"].tolist() == [37, 42]
+    assert [states[r]["step"] for r in ("b", "a")] == [5, 2]
+    assert model._request_codec_history == {"a": [42], "b": [22, 37]}
     kwargs["request_sample_eligible"] = [False, True]
     assert cls._sample_turn_prefill_batch(model, hidden, logits, kwargs) is None
-    assert [states[r]["step"] for r in ("b", "a")] == [5, 3]
+    assert [states[r]["step"] for r in ("b", "a")] == [5, 2]
 
 
 def test_cuda_kstep_bank_migrates_rows_without_host_refresh(monkeypatch):

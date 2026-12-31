@@ -2244,19 +2244,15 @@ class MiniCPMO45Code2Wav(nn.Module):
             close()
 
     def _startup_batch_limit(self) -> int:
-        """Only stock MiniCPM-o Turn reserves parallel workspaces at startup."""
-        from vllm_omni.model_executor.models.sage_interaction.pipeline import is_sage_interaction_config
+        """Reserve parallel workspaces only when the deployment opts in."""
         from vllm_omni.platforms import current_omni_platform
 
         model = self.vllm_config.model_config
-        hf = getattr(model, "hf_config", None)
         if (
             not current_omni_platform.is_cuda()
             or getattr(model, "session_mode", None) != "turn"
-            or getattr(hf, "model_type", None) != "minicpmo"
-            or str(getattr(hf, "version", "")) != "4.5"
-            or is_sage_interaction_config(hf)
             or not self._startup_sweep_enabled()
+            or not read_bool_flag(stage_connector_extra(self.vllm_config), "cfm_precapture_companions", False)
         ):
             return 0
         scheduler = getattr(self.vllm_config, "scheduler_config", None)

@@ -111,16 +111,17 @@ async def test_preprocess_chat_inline_short_text(mocker, inline, content, use_sy
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("ref_key", "options", "inline"),
+    ("opt_in", "options", "inline"),
     [
-        ("ref", {"use_tts_template": True, "enable_thinking": False}, True),
-        ("ref", {"use_tts_template": True, "extra": "x"}, False),
-        ("ref", {"use_tts_template": True, "enable_thinking": "yes"}, False),
+        (True, {"use_tts_template": True, "enable_thinking": False}, True),
+        (True, {"use_tts_template": True, "extra": "x"}, False),
+        (True, {"use_tts_template": True, "enable_thinking": "yes"}, False),
+        (False, {"use_tts_template": True}, False),
         (None, {"use_tts_template": True}, False),
     ],
 )
-async def test_inline_tts_template_options(mocker, ref_key, options, inline):
-    renderer = await _preprocess_chat(mocker, ["text", "audio"], None, inline=None, ref_key=ref_key, options=options)
+async def test_inline_tts_template_options(mocker, opt_in, options, inline):
+    renderer = await _preprocess_chat(mocker, ["text", "audio"], None, inline=None, inline_tts=opt_in, options=options)
     assert renderer.render_chat.call_count == int(inline)
     assert renderer.render_chat_async.await_count == int(not inline)
 
@@ -129,7 +130,7 @@ async def test_inline_tts_template_options(mocker, ref_key, options, inline):
 @pytest.mark.parametrize(("mode", "inline"), [("duplex", None), ("turn", False)])
 async def test_tts_render_fallback(mocker, mode, inline):
     renderer = await _preprocess_chat(
-        mocker, ["text", "audio"], None, inline=inline, ref_key="ref", options={"use_tts_template": True}, mode=mode
+        mocker, ["text", "audio"], None, inline=inline, inline_tts=True, options={"use_tts_template": True}, mode=mode
     )
     renderer.render_chat_async.assert_awaited_once()
 
@@ -141,7 +142,7 @@ async def _preprocess_chat(
     *,
     inline=False,
     content="hello",
-    ref_key=None,
+    inline_tts=None,
     options=None,
     mode="turn",
 ):
@@ -169,7 +170,10 @@ async def _preprocess_chat(
     renderer.render_chat.return_value = ([[]], [{}])
     serving.model_config.session_mode = mode
     mocker.patch("vllm_omni.entrypoints.openai.serving_chat.current_omni_platform.is_cuda", return_value=True)
-    serving.model_config.stage_connector_config = {"extra": {} if inline is None else {"inline_short_text": inline}}
+    extra = {} if inline is None else {"inline_short_text": inline}
+    if inline_tts is not None:
+        extra["inline_tts_template"] = inline_tts
+    serving.model_config.stage_connector_config = {"extra": extra}
 
     chat_params = ChatParams(chat_template_kwargs={"vllm_omni_output_modalities": client_template_modalities})
     request = mocker.Mock(spec=ChatCompletionRequest)
@@ -179,7 +183,7 @@ async def _preprocess_chat(
     request.cache_salt = "isolated"
     request.chat_template = None
     request.chat_template_kwargs = options
-    mocker.patch.object(serving, "_chat_reference_audio_key", return_value=ref_key)
+    mocker.patch.object(serving, "_chat_reference_audio_key", return_value="ref")
     request.tool_choice = None
     request.additional_information = None
     request.voice = None
