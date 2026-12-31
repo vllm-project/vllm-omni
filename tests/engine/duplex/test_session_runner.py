@@ -802,11 +802,19 @@ async def test_close_emits_session_closed_and_releases_stage_requests() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", [commands.CloseSession(), commands.BargeIn()], ids=["close", "barge-in"])
-async def test_ending_between_turns_cleans_up_the_resident_request(command: DuplexCommand) -> None:
-    h = await open_harness()
+@pytest.mark.parametrize("auto_response", [True, False], ids=["auto", "explicit"])
+@pytest.mark.parametrize(
+    "command",
+    [commands.CloseSession(), commands.BargeIn(), commands.CancelInput(), commands.ClearOutputAudio()],
+    ids=["close", "barge-in", "input-cancel", "clear"],
+)
+async def test_ending_between_turns_cleans_up_the_resident_request(command: DuplexCommand, auto_response: bool) -> None:
+    h = await open_harness(auto_response=auto_response)
     try:
         await h.run(append_audio())
+        if not auto_response:
+            await h.run(commands.Commit())
+            await h.run(commands.CreateResponse())
         request_id = h.stage0_request_id()
         await h.deliver_and_settle(tts_output(request_id, turn_end=True))
         assert h.session.request_resources[(0, request_id)].fence != h.session.fence

@@ -900,6 +900,10 @@ class ModelChannel:
         try:
             next_fence = session.sync_fence()
             if next_fence.epoch > cancelled_fence.epoch:
+                # Without auto_response no request is active between turns, but
+                # the resident one still holds its KV cache on an older turn fence.
+                resident_id = self._ctx.manager.stage_request_id(cancelled_fence, stage_id=0)
+                session.move_requests_to_fence([resident_id], cancelled_fence)
                 stale_request_ids = session.prepare_cancel_fence(cancelled_fence, next_fence)
             else:
                 stale_request_ids = []
