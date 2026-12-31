@@ -463,61 +463,6 @@ def test_pad_tail_skips_short_or_exact_multiple_batches(graph_runtime):
         assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
 
 
-@pytest.mark.parametrize("fallback_enabled", [False, True])
-@pytest.mark.parametrize("batch_size,expected", [(8, [4, 4, 2]), (2, [2, 2, 2, 2, 2])])
-def test_graph_safe_fallback_recovers_to_eager_batched_decode(
-    monkeypatch, mocker, fallback_enabled, batch_size, expected
-):
-    run_calls = []
-
-    class FailingRunner:
-        @staticmethod
-        def is_supported():
-            return True
-
-        def __init__(self, **kwargs):
-            pass
-
-        def run(self, operation, inputs, constants, compute):
-            run_calls.append(operation)
-            raise RuntimeError("simulated NPUGraph capture OOM")
-
-    empty_cache = mocker.Mock()
-    monkeypatch.setattr(adapter, "NPUExactGraphRunner", FailingRunner)
-    monkeypatch.setattr(
-        torch,
-        "npu",
-        SimpleNamespace(
-            set_compile_mode=mocker.Mock(),
-            config=SimpleNamespace(allow_internal_format=True),
-            empty_cache=empty_cache,
-        ),
-        raising=False,
-    )
-    model = _model()
-    adapter.apply_minimax_h3_image_graphs(
-        model,
-        _config(
-            npu_vae_tile_batch=batch_size,
-            npu_vae_tile_pad_tail=True,
-            npu_vae_tile_graph_fallback=fallback_enabled,
-        ),
-    )
-    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(10)]
-    if not fallback_enabled:
-        with pytest.raises(RuntimeError, match="simulated NPUGraph capture OOM"):
-            model.vae._decode_tile.map(tiles)
-        return
-    first = model.vae._decode_tile.map(tiles)
-    second = model.vae._decode_tile.map(tiles)
-    assert len(run_calls) == 1
-    assert model.vae.decode_batches == expected * 2
-    empty_cache.assert_called_once()
-    for result_set in (first, second):
-        assert len(result_set) == 10
-        assert all(torch.equal(res, tile * 2) for res, tile in zip(result_set, tiles))
-
-
 @pytest.mark.parametrize(
     "option,value",
     [("npu_vae_tile_pad_tail", "true"), ("npu_vae_tile_graph_fallback", 1)],
@@ -530,56 +475,91 @@ def test_pad_tail_and_fallback_require_booleans(graph_runtime, option, value):
     assert model.vae._decode_tile == original_decoder
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_single_tile_graph_failure(graph_runtime, mocker, fallback):
-    npu, _ = graph_runtime
-    npu.empty_cache = mocker.Mock()
-    run = mocker.patch.object(adapter.NPUExactGraphRunner, "run", side_effect=RuntimeError("single tile failed"))
+@pytest.mark.parametrize("reason", ["TASK_QUEUE_ENABLE", "ASCEND_LAUNCH_BLOCKING", "missing_api"])
+def test_explicit_graph_fallback_only_at_admission(graph_runtime, monkeypatch, reason):
+    if reason == "missing_api":
+        monkeypatch.setattr(adapter.NPUExactGraphRunner, "is_supported", staticmethod(lambda: False))
+    else:
+        monkeypatch.setenv(reason, "2" if reason == "TASK_QUEUE_ENABLE" else "1")
     model = _model()
-    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_graph_fallback=fallback))
-    vae = model.vae
-    vae.prepare_decoder_weights()
-    tile = torch.full((1, 2, 2), 3.0).as_subclass(_NpuTensor)
-    if not fallback:
-        with pytest.raises(RuntimeError, match="single tile failed"):
-            vae._decode_tile(tile)
-        npu.empty_cache.assert_not_called()
-        assert not vae.decode_batches
-        return
-
-    assert torch.equal(vae._decode_tile(tile), tile * 2)
-    vae.prepare_decoder_weights()  # Same weights: do not retry the failed graph.
-    assert torch.equal(vae._decode_tile(tile), tile * 2)
-    run.assert_called_once()
-    npu.empty_cache.assert_called_once()
-    vae.prepare_decoder_weights(torch.float32)
-    assert torch.equal(vae._decode_tile(tile), tile * 2)
-    assert run.call_count == npu.empty_cache.call_count == 2
+    original = model.vae._decode_tile
+    config = _config(npu_vae_tile_graph=True, npu_vae_tile_graph_fallback=True, npu_vae_tile_batch=8)
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.vae._decode_tile == original
+    tile = torch.ones(1, 2, 2).as_subclass(_NpuTensor)
+    assert torch.equal(model.vae._decode_tile(tile), tile * 2)
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_streamed_tile_graph_failure(graph_runtime, mocker, fallback):
+@pytest.mark.parametrize("path", ["single", "batched", "streamed"])
+def test_graph_failure_never_retries_eagerly(graph_runtime, mocker, path, fallback):
     npu, _ = graph_runtime
     npu.empty_cache = mocker.Mock()
-    run = mocker.patch.object(adapter._NPUTileGraphs, "map", side_effect=RuntimeError("streamed tiles failed"))
     model = _model()
-    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_streams=2, npu_vae_tile_graph_fallback=fallback))
     vae = model.vae
-    vae.prepare_decoder_weights()
-    tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(4)]
-    if not fallback:
-        with pytest.raises(RuntimeError, match="streamed tiles failed"):
+    config = _config(
+        npu_vae_tile_graph_fallback=fallback,
+        npu_vae_tile_batch=4 if path == "batched" else 1,
+        npu_vae_tile_pad_tail=True,
+        npu_vae_tile_streams=2 if path == "streamed" else 1,
+    )
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tiles = [torch.ones(1, 2, 2).as_subclass(_NpuTensor) for _ in range(5)]
+    if path == "streamed":
+        # The stream runner re-raises the original capture error, not a wrapper.
+        # Replica cache keys include the device, so it must be hashable.
+        mocker.patch.object(_NpuTensor, "device", mocker.Mock(type="npu"))
+        error = torch.OutOfMemoryError("stream capture failed")
+        attempt = mocker.patch.object(adapter._NPUTileGraphs, "_capture", side_effect=error)
+    else:
+        error = RuntimeError("NPUGraph capture failed; restart the stage process")
+        attempt = mocker.patch.object(adapter.NPUExactGraphRunner, "run", side_effect=error)
+    with pytest.raises(type(error)) as raised:
+        if path == "single":
+            vae._decode_tile(tiles[0])
+        else:
             vae._decode_tile.map(tiles)
-        npu.empty_cache.assert_not_called()
-        assert not vae.decode_batches
-        return
+    assert raised.value is error
+    # Neither a different entry point nor a weight change can repair capture state.
+    with pytest.raises(RuntimeError, match="restart the stage process"):
+        vae._decode_tile(tiles[0])
+    with pytest.raises(RuntimeError, match="restart the stage process"):
+        vae.prepare_decoder_weights(torch.float32)
+    attempt.assert_called_once()
+    npu.empty_cache.assert_not_called()
+    assert not vae.decode_batches
 
-    for _ in range(2):
-        outputs = vae._decode_tile.map(tiles)
-        assert len(outputs) == len(tiles)
-        assert all(torch.equal(out, tile * 2) for out, tile in zip(outputs, tiles))
-    run.assert_called_once()
-    npu.empty_cache.assert_called_once()
-    vae.prepare_decoder_weights(torch.float32)
-    assert len(vae._decode_tile.map(tiles)) == len(tiles)
-    assert run.call_count == npu.empty_cache.call_count == 2
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_real_graph_runner_preserves_capture_cause_and_only_warms_up_once(monkeypatch, mocker, batch_size):
+    runner = adapter.NPUExactGraphRunner
+    monkeypatch.setattr(runner, "is_supported", staticmethod(lambda: True))
+    monkeypatch.setattr(runner, "_stream_is_capturing", staticmethod(lambda: False))
+    cause = torch.OutOfMemoryError("capture OOM")
+    capture = mocker.patch.object(runner, "capture", side_effect=cause)
+    model = _model()
+    config = _config(npu_vae_tile_graph_fallback=True, npu_vae_tile_batch=batch_size)
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tile = torch.ones(1, 2, 2).as_subclass(_NpuTensor)
+    with pytest.raises(RuntimeError, match="restart the stage process") as raised:
+        if batch_size == 1:
+            model.vae._decode_tile(tile)
+        else:
+            model.vae._decode_tile.map([tile] * (batch_size + 1))
+    assert raised.value.__cause__ is cause
+    capture.assert_called_once()
+    assert model.vae.decode_batches == [batch_size]  # Only the runner's pre-capture warmup.
+
+
+def test_late_batched_replay_failure_does_not_redo_completed_tiles(graph_runtime, mocker):
+    model = _model()
+    config = _config(npu_vae_tile_batch=4, npu_vae_tile_pad_tail=True, npu_vae_tile_graph_fallback=True)
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tile = torch.ones(1, 2, 2).as_subclass(_NpuTensor)
+    error = RuntimeError("replay failed")
+    run = mocker.patch.object(adapter.NPUExactGraphRunner, "run", side_effect=[(torch.ones(4, 2, 2),), error])
+    with pytest.raises(RuntimeError, match="replay failed") as raised:
+        model.vae._decode_tile.map([tile] * 5)
+    assert raised.value is error
+    assert run.call_count == 2
+    assert not model.vae.decode_batches

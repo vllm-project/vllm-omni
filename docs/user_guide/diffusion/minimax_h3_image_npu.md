@@ -44,6 +44,8 @@ Pass these options through `--additional-config`:
 | `npu_disable_internal_format` | `false` | Disable NPU internal formats even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
 | `npu_disable_jit_compile` | `false` | Disable NPU JIT compilation even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
 | `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false for native VAE execution. |
+| `npu_vae_tile_graph_fallback` | `false` | Allow explicit graph enablement to use the native VAE if setup detects an incompatible runtime **before capture**. |
+| `npu_vae_tile_pad_tail` | `false` | With uniform decoder tiles and more than one batch, repeat the last tile to fill a short tail and discard extra outputs. |
 | `npu_vae_tile_streams` | `1` | Independent decoder graph streams, from 1 to 8. |
 | `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32. |
 | `npu_vae_encoder_precision` | `fp32` | Encoder graph autocast: `fp16` or `bf16`; `fp32` retains the native encoder. |
@@ -94,14 +96,16 @@ PyTorch determinism, append:
 Graphs retain static buffers and private stream workspaces. Larger batches use
 more memory; choose smaller batches if the model and graph pools do not fit.
 Weight relocation invalidates cached graphs. Shape caches are bounded; shapes
-outside their limits use the corresponding eager computation. A failed
-multi-stream capture is fatal to that stage and requires a restart.
+outside their limits use the corresponding eager computation. Single-tile, batched and multi-stream
+graph errors propagate without an eager retry. A failed capture can invalidate
+allocator or RNG state; restart the stage process before retrying.
 
 Use `TASK_QUEUE_ENABLE=1` (or `0`) with NPU graphs and leave
 `ASCEND_LAUNCH_BLOCKING` unset or set to `0`. With incompatible settings or missing
 NPUGraph APIs, implicit graph enablement logs a warning and keeps the native VAE.
 Explicit `npu_vae_tile_graph=true` rejects these conditions during adapter setup,
-before any capture or runtime-setting change. Eager/graph-disable overrides take
+unless `npu_vae_tile_graph_fallback=true` permits the same native path at setup.
+This setting never recovers from capture or replay errors. Eager/graph-disable overrides take
 precedence. Set environment variables before starting the worker; changing them
 after the NPU runtime has initialized is unsupported.
 

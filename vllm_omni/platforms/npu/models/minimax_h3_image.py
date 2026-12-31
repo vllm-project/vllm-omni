@@ -51,7 +51,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     """Validate H3 graph admission and install forward-scoped runtime controls.
 
     Implicit graphs fall back to the native VAE when the runtime is incompatible;
-    explicit graph enablement fails before model or process state is modified.
+    explicit enablement rejects it unless admission fallback is requested.
     Approximate precision and batching are opt-in. Other pipelines are unchanged.
     """
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
@@ -71,6 +71,9 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     disable_jit_compile = additional.get("npu_disable_jit_compile", False)
     if type(disable_jit_compile) is not bool:
         raise ValueError("npu_disable_jit_compile must be a bool")
+    admission_fallback = additional.get("npu_vae_tile_graph_fallback", False)
+    if type(admission_fallback) is not bool:
+        raise ValueError("npu_vae_tile_graph_fallback must be a bool")
     enabled = enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
     if enabled:
         reason = None
@@ -81,7 +84,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         elif not NPUExactGraphRunner.is_supported():
             reason = "missing NPUGraph support"
         if reason is not None:
-            if additional.get("npu_vae_tile_graph") is True:
+            if additional.get("npu_vae_tile_graph") is True and not admission_fallback:
                 raise ValueError(f"npu_vae_tile_graph cannot be enabled: {reason}; or set npu_vae_tile_graph=false")
             logger.warning("MiniMax H3 image VAE graphs disabled: %s. Using native VAE execution.", reason)
             enabled = False
@@ -94,9 +97,6 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     pad_tail = additional.get("npu_vae_tile_pad_tail", False)
     if type(pad_tail) is not bool:
         raise ValueError("npu_vae_tile_pad_tail must be a bool")
-    safe_fallback = additional.get("npu_vae_tile_graph_fallback", False)
-    if type(safe_fallback) is not bool:
-        raise ValueError("npu_vae_tile_graph_fallback must be a bool")
     if enabled:
         if encoder_precision not in {"fp32", "fp16", "bf16"}:
             raise ValueError("npu_vae_encoder_precision must be fp32, fp16, or bf16")
@@ -178,33 +178,25 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     runner = None
     streams_runner = None
     weight_signature = None
-    graph_fallback = False
+    decode_failed = False
 
-    def _clear_npu_cache() -> None:
-        npu_mod = getattr(torch, "npu", None)
-        empty_cache = getattr(npu_mod, "empty_cache", None)
-        if callable(empty_cache):
-            try:
-                empty_cache()
-            except Exception:
-                pass
+    def check_decoder() -> None:
+        if decode_failed:
+            raise RuntimeError("MiniMax H3 VAE graph decode failed; restart the stage process")
 
-    def _run_batched_eager(chunk_tiles: list[torch.Tensor]) -> list[torch.Tensor]:
-        # A graph failure can leave little free HBM. Limit both the retry and
-        # subsequent eager decodes to four tiles without increasing smaller batches.
-        eager_batch = min(batch_size, 4)
-        outputs: list[torch.Tensor] = []
-        for start in range(0, len(chunk_tiles), eager_batch):
-            chunk = chunk_tiles[start : start + eager_batch]
-            if len(chunk) == 1:
-                outputs.append(original_tile(chunk[0]))
-            else:
-                packed = torch.cat(chunk, dim=0)
-                outputs.extend(original_tile(packed).split(1, dim=0))
-        return outputs
+    def run_graph(fn, *args):
+        # Capture can invalidate allocator/RNG state. Neither switching decode
+        # paths nor rebuilding the runner after weight relocation repairs it.
+        nonlocal decode_failed
+        try:
+            return fn(*args)
+        except Exception:
+            decode_failed = True
+            raise
 
     def prepare(module, dtype=torch.bfloat16):
-        nonlocal runner, streams_runner, weight_signature, graph_fallback
+        nonlocal runner, streams_runner, weight_signature
+        check_decoder()
         original_prepare(dtype)
         # Casting or moving weights invalidates the addresses captured by a graph.
         signature = tuple(
@@ -215,12 +207,12 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if signature != weight_signature:
             runner = None
             streams_runner = None
-            graph_fallback = False
             weight_signature = signature
 
     def decode_tile(module, z):
-        nonlocal runner, graph_fallback
-        if z.device.type != "npu" or graph_fallback:
+        nonlocal runner
+        check_decoder()
+        if z.device.type != "npu":
             return original_tile(z)
         if runner is None:
             runner = NPUExactGraphRunner(
@@ -228,19 +220,11 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 component_name="MiniMax H3 image VAE tile",
                 disable_config_hint="set npu_vae_tile_graph=false",
             )
-        try:
-            return runner.run("decode", (z,), (), lambda value: (original_tile(value),))[0]
-        except Exception as exc:
-            if not safe_fallback:
-                raise
-            graph_fallback = True
-            runner = None
-            logger.warning("MiniMax H3 image VAE NPUGraph failed (%s); falling back to eager decode.", exc)
-            _clear_npu_cache()
-            return original_tile(z)
+        return run_graph(runner.run, "decode", (z,), (), lambda value: (original_tile(value),))[0]
 
     def map_tiles(tiles):
-        nonlocal streams_runner, runner, graph_fallback
+        nonlocal streams_runner, runner
+        check_decoder()
         if not tiles:
             return []
         if tiles[0].device.type != "npu":
@@ -248,8 +232,6 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1:
             if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
                 return [original_tile(tile) for tile in tiles]
-            if graph_fallback:
-                return _run_batched_eager(tiles)
             if runner is None:
                 runner = NPUExactGraphRunner(
                     max_graphs=8,
@@ -261,41 +243,19 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 outputs: list[torch.Tensor] = []
                 for start in range(0, len(batch_tiles), batch_size):
                     packed = torch.cat(batch_tiles[start : start + batch_size], dim=0)
-                    decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
+                    (decoded,) = run_graph(
+                        runner.run, "decode_batch", (packed,), (), lambda value: (original_tile(value),)
+                    )
                     outputs.extend(decoded.split(1, dim=0))
                 return outputs
 
-            try:
-                if pad_tail:
-                    return _pad_and_map_uniform_tiles(tiles, batch_size, _run_batched_graph)
-                return _run_batched_graph(tiles)
-            except Exception as exc:
-                if not safe_fallback:
-                    raise
-                graph_fallback = True
-                runner = None
-                logger.warning(
-                    "MiniMax H3 batched VAE NPUGraph (batch=%d) failed (%s); falling back to eager batched decode.",
-                    batch_size,
-                    exc,
-                )
-                _clear_npu_cache()
-                return _run_batched_eager(tiles)
-        if graph_fallback:
-            return [original_tile(tile) for tile in tiles]
+            if pad_tail:
+                return _pad_and_map_uniform_tiles(tiles, batch_size, _run_batched_graph)
+            return _run_batched_graph(tiles)
         if streams_runner is None:
             streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
             streams_runner.replicas = stream_count
-        try:
-            return streams_runner.map(tiles)
-        except Exception as exc:
-            if not safe_fallback:
-                raise
-            graph_fallback = True
-            streams_runner = None
-            logger.warning("MiniMax H3 streamed VAE NPUGraph failed (%s); falling back to eager decode.", exc)
-            _clear_npu_cache()
-            return [original_tile(tile) for tile in tiles]
+        return run_graph(streams_runner.map, tiles)
 
     if stream_count > 1 or batch_size > 1:
         setattr(decode_tile, "map", map_tiles)
