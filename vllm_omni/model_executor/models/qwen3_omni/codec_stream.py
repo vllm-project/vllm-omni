@@ -69,14 +69,35 @@ def _supports_time_major_stream(model) -> bool:
         cfg.num_attention_heads != cfg.num_key_value_heads
         or cfg.attention_bias
         or cfg.hidden_act != "silu"
+        or getattr(cfg, "rms_norm_eps", None) is None
+        or getattr(model, "total_upsample", None) is None
         or _default_rope_theta(cfg) is None
         or not _is_power_of_two(int(cfg.hidden_size))
         or int(transformer.window_size) <= 0
+        or getattr(getattr(transformer, "norm", None), "weight", None) is None
     ):
         return False
     if not transformer.layers:
         return False
-    head_dim = int(transformer.layers[0].self_attn.head_dim)
+    for layer in transformer.layers:
+        attn = getattr(layer, "self_attn", None)
+        mlp = getattr(layer, "mlp", None)
+        attn_scale = getattr(getattr(layer, "self_attn_layer_scale", None), "scale", None)
+        mlp_scale = getattr(getattr(layer, "mlp_layer_scale", None), "scale", None)
+        if (
+            attn is None
+            or mlp is None
+            or getattr(getattr(layer, "input_layernorm", None), "weight", None) is None
+            or getattr(getattr(layer, "post_attention_layernorm", None), "weight", None) is None
+            or attn_scale is None
+            or attn_scale.ndim != 1
+            or mlp_scale is None
+            or mlp_scale.ndim != 1
+            or not all(hasattr(attn, proj) for proj in ("q_proj", "k_proj", "v_proj", "o_proj"))
+            or not all(hasattr(mlp, proj) for proj in ("gate_proj", "up_proj", "down_proj"))
+        ):
+            return False
+    head_dim = int(getattr(cfg, "head_dim", None) or transformer.layers[0].self_attn.head_dim)
     if not _is_power_of_two(head_dim) or head_dim < 2:
         return False
     for trans, block in model.upsample:
@@ -153,8 +174,6 @@ class CodecStream:
         self.first_rows = self.continuation_rows = self.fallback_rows = 0
         self._tm_decoder: StreamingCodecDecoder | None = None
         self._tm_stack_ref: weakref.ReferenceType[object] | None = None
-        self._tm_zero_pos: torch.Tensor | None = None
-        self._tm_one_pos: torch.Tensor | None = None
 
     def release_requests(self, request_ids):
         for rid in request_ids:
@@ -215,8 +234,6 @@ class CodecStream:
     def _clear_time_major_decoder(self) -> None:
         self._tm_decoder = None
         self._tm_stack_ref = None
-        self._tm_zero_pos = None
-        self._tm_one_pos = None
 
     def _get_time_major_decoder(self, model, codes: torch.Tensor, cold: bool) -> StreamingCodecDecoder | None:
         if not codes.is_cuda or not _supports_time_major_stream(model):
@@ -250,8 +267,6 @@ class CodecStream:
                 rope_theta=theta,
             )
             self._tm_stack_ref = weakref.ref(stack)
-            self._tm_zero_pos = torch.zeros(self.capacity, device=codes.device, dtype=torch.int32)
-            self._tm_one_pos = torch.ones(self.capacity, device=codes.device, dtype=torch.int32)
         return self._tm_decoder
 
     def decode(self, model, codes, slots, starts, cold):
@@ -260,14 +275,7 @@ class CodecStream:
         if tm is not None:
             embedded = model.code_embedding(codes + model.code_offset)
             x_in = embedded.mean(1).to(embedded.dtype)
-            bsz = int(slots.shape[0])
-            pos_buf = self._tm_zero_pos if cold else self._tm_one_pos
-            conv_pos = (
-                pos_buf[:bsz]
-                if pos_buf is not None and bsz <= pos_buf.shape[0]
-                else torch.full((bsz,), 0 if cold else 1, device=codes.device, dtype=torch.int32)
-            )
-            wav = tm.forward_hidden(x_in, slots, starts, conv_pos=conv_pos, cold_trim=cold, initial=cold)
+            wav = tm.forward_hidden(x_in, slots, starts, cold_trim=cold, initial=cold, per_request_igemm=True)
             return wav.to(tm.dtype).unsqueeze(1)
         embedded = model.code_embedding(codes + model.code_offset)
         x = embedded.mean(1).to(embedded.dtype)

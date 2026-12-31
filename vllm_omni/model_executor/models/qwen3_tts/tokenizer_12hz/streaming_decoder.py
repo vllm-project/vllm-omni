@@ -542,7 +542,7 @@ class StreamingCodecDecoder(nn.Module):
         self.ring = self.RING if ring_size is None else int(ring_size)
         self.hidden = int(cfg.hidden_size)
         self.heads = int(cfg.num_attention_heads)
-        self.head_dim = int(getattr(cfg, "head_dim", pt.layers[0].self_attn.head_dim))
+        self.head_dim = int(getattr(cfg, "head_dim", None) or pt.layers[0].self_attn.head_dim)
         self.window = int(getattr(pt, "window_size", getattr(cfg, "sliding_window", 0)))
         self.theta = float(rope_theta if rope_theta is not None else getattr(cfg, "rope_theta", 10000.0))
         self.eps = float(cfg.rms_norm_eps)
@@ -797,23 +797,22 @@ class StreamingCodecDecoder(nn.Module):
         slots: torch.Tensor,
         pos: torch.Tensor,
         *,
-        conv_pos: torch.Tensor | None = None,
         cold_trim: bool = False,
         initial: bool = False,
+        per_request_igemm: bool = False,
     ) -> torch.Tensor:
         """Decode pre-transformer input ``x`` ``[B, T, hidden]`` to float32 waveform ``[B, samples]``.
 
-        ``pos[b]`` is the starting frame index for attention RoPE and sliding-window
-        masking; ``conv_pos`` overrides the history-live flag for conv layers when
-        supplied. ``cold_trim=True`` trims each decoder transposed conv's left
-        padding on the first chunk of a stream.
+        ``pos[b]`` is the starting frame index for attention RoPE, sliding-window
+        masking, and conv history gating (``pos[b] == 0`` starts a fresh stream).
+        ``cold_trim=True`` trims each decoder transposed conv's left padding on
+        the first chunk of a stream.
         """
         B, T, _ = x.shape
         limit = self.ring if initial else self.max_frames
         if T > limit:
             raise ValueError(f"at most {limit} frames per call, got {T}")
         dev, dt = x.device, self.dtype
-        cpos = pos if conv_pos is None else conv_pos
         hid, qd = self.hidden, self.heads * self.head_dim
         rows = B * T
         x = x.reshape(rows, hid).contiguous()
@@ -851,7 +850,7 @@ class StreamingCodecDecoder(nn.Module):
             c = z.shape[1]
             n = torch.empty_like(z)
             _dwconv_ln_kernel[(B, max(t_rows, _KERNEL - 1))](
-                z, U["dw_w"], U["dw_b"], U["ln_w"], U["ln_b"], U["hist"], slots, cpos, self.parity, n,
+                z, U["dw_w"], U["dw_b"], U["ln_w"], U["ln_b"], U["hist"], slots, pos, self.parity, n,
                 t_rows, self.num_slots, U["ln_eps"], C=c, K=_KERNEL,
             )  # fmt: skip
             p1 = torch.mm(n, U["pw1"])
@@ -859,7 +858,7 @@ class StreamingCodecDecoder(nn.Module):
             z.addmm_(p1, U["pw2"])
             y = z
 
-        x = torch.mm(self._im2col(y, self.conv_in, t_rows, slots, cpos, bias=self.conv_in_pb), self.conv_in.weight)
+        x = torch.mm(self._im2col(y, self.conv_in, t_rows, slots, pos, bias=self.conv_in_pb), self.conv_in.weight)
         for blk in self.blocks:
             s = self._snake(x, blk["snake"], blk["pb"])
             zt = torch.mm(s, blk["w"])
@@ -868,7 +867,7 @@ class StreamingCodecDecoder(nn.Module):
             bc = min(128, triton.next_power_of_2(c_out))
             br = max(1, 2048 // bc)
             _col2im_kernel[(triton.cdiv(rows, br), r, triton.cdiv(c_out, bc))](
-                zt, blk["b"], blk["prev"], slots, cpos, self.parity, x_full, t_rows, self.num_slots, rows,
+                zt, blk["b"], blk["prev"], slots, pos, self.parity, x_full, t_rows, self.num_slots, rows,
                 R=r, C=c_out, BR=br, BC=bc,
             )  # fmt: skip
             full_t = t_rows * r
@@ -881,18 +880,18 @@ class StreamingCodecDecoder(nn.Module):
                 t_rows = full_t
                 rows = B * t_rows
                 x = x_full
-            use_igemm = (t_rows >= 256) if conv_pos is not None else (B * T >= 16)
+            use_igemm = (t_rows >= 256) if per_request_igemm else (B * T >= 16)
             for u in blk["units"]:
                 if u.get("conv1_w4") is not None:
-                    s2 = self._snake(self._conv_cudnn(x, u, t_rows, slots, cpos), u["act2"], u["b1"])
+                    s2 = self._snake(self._conv_cudnn(x, u, t_rows, slots, pos), u["act2"], u["b1"])
                 elif self.dilated_igemm and c_out in _DILATED_IGEMM and use_igemm:
-                    s2 = self._dilated_conv_snake(x, u, t_rows, slots, cpos)
+                    s2 = self._dilated_conv_snake(x, u, t_rows, slots, pos)
                 else:
-                    col = self._im2col(x, u["conv1"], t_rows, slots, cpos, bias=u["pb"], snake=u["act1"])
+                    col = self._im2col(x, u["conv1"], t_rows, slots, pos, bias=u["pb"], snake=u["act1"])
                     s2 = self._snake(torch.mm(col, u["conv1"].weight), u["act2"], u["b1"])
                 x.addmm_(s2, u["w2"])
 
-        ext = self._im2col(x, self.conv_out, t_rows, slots, cpos, bias=self.out_pb, snake=self.out_snake, ext=True)
+        ext = self._im2col(x, self.conv_out, t_rows, slots, pos, bias=self.out_pb, snake=self.out_snake, ext=True)
         wav = torch.empty(B, t_rows, device=dev, dtype=torch.float32)
         if self.conv_out_gemm:
             taps = torch.mm(ext, self.conv_out_taps, out_dtype=torch.float32)

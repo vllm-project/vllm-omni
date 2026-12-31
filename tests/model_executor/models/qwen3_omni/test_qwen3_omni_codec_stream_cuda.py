@@ -250,6 +250,26 @@ def test_time_major_stream_respects_batch_invariant_flag(monkeypatch):
 
 
 @torch.inference_mode()
+def test_time_major_stream_handles_none_head_dim_and_missing_norm_weight(monkeypatch):
+    model = _make_cuda_code2wav(dtype=torch.float32, time_major_conv=True)
+    codes = torch.randint(16, (1, 2, 4), device="cuda")
+    slots = torch.tensor([0], device="cuda", dtype=torch.long)
+    starts = torch.zeros_like(slots)
+
+    monkeypatch.setattr(model.config, "head_dim", None, raising=False)
+    stream = CodecStream(capacity=2, first=4, steady=4)
+    out = stream.decode(model, codes, slots, starts, True)
+    assert stream._tm_decoder is not None
+    torch.testing.assert_close(out, model(codes), rtol=0, atol=2e-4)
+
+    monkeypatch.setattr(model.pre_transformer, "norm", torch.nn.Identity())
+    assert not _supports_time_major_stream(model)
+    fallback = stream.decode(model, codes, slots, starts, True)
+    assert stream._tm_decoder is None
+    assert fallback.shape == out.shape
+
+
+@torch.inference_mode()
 def test_time_major_stream_has_no_reference_cycle():
     model = _make_cuda_code2wav(dtype=torch.bfloat16, time_major_conv=True)
     stream = CodecStream(capacity=2, first=4, steady=4)
