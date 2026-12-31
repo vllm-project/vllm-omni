@@ -53,6 +53,8 @@ except ImportError:
 
 logger = init_logger(__name__)
 
+OPUS_SAMPLE_RATES = frozenset({8000, 12000, 16000, 24000, 48000})
+
 
 def create_wav_header(sample_rate: int, num_channels: int = 1, bits_per_sample: int = 16) -> bytes:
     """Create a WAV header with placeholder size values for streaming.
@@ -127,9 +129,13 @@ class AudioMixin:
 
         audio_tensor = self.apply_speed_adjustment(audio_tensor, speed)
 
-        if audio_obj.output_sample_rate is not None and audio_obj.output_sample_rate != sample_rate:
-            audio_tensor = self._resample_audio(audio_tensor, sample_rate, audio_obj.output_sample_rate)
-            sample_rate = audio_obj.output_sample_rate
+        target_rate = audio_obj.output_sample_rate or sample_rate
+        if response_format == "opus" and target_rate not in OPUS_SAMPLE_RATES:
+            target_rate = 48000
+
+        if target_rate != sample_rate:
+            audio_tensor = self._resample_audio(audio_tensor, sample_rate, target_rate)
+            sample_rate = target_rate
 
         supported_formats = {
             "wav": ("WAV", "audio/wav", {}),

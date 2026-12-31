@@ -79,7 +79,6 @@ def test_gepard_accepts_omitted_and_default_voice() -> None:
         ({"duration_seconds": 2.0}, "duration_seconds"),
         ({"initial_codec_chunk_frames": 4}, "initial_codec_chunk_frames"),
         ({"word_timestamps": True}, "word_timestamps"),
-        ({"response_format": "opus"}, "opus"),
     ],
 )
 def test_gepard_rejects_unsupported_fields(kwargs: dict, field: str) -> None:
@@ -258,7 +257,7 @@ def test_gepard_prepare_uses_prompt_builder(gepard_server) -> None:
     assert prompt["prompt_token_ids"] == build_gepard_prompt_ids([11, 12, 13], config=GepardConfig())
 
 
-@pytest.mark.parametrize("response_format", ["wav", "pcm", "flac", "mp3"])
+@pytest.mark.parametrize("response_format", ["wav", "pcm", "flac", "mp3", "opus"])
 def test_gepard_mocked_engine_encodes_response_formats(gepard_server, response_format: str) -> None:
     audio, media_type = asyncio.run(
         gepard_server._generate_audio_bytes(
@@ -267,7 +266,13 @@ def test_gepard_mocked_engine_encodes_response_formats(gepard_server, response_f
     )
     assert isinstance(audio, (bytes, str))
     assert len(audio) > 0
-    expected_media_type = {"wav": "audio/wav", "pcm": "audio/pcm", "flac": "audio/flac", "mp3": "audio/mpeg"}
+    expected_media_type = {
+        "wav": "audio/wav",
+        "pcm": "audio/pcm",
+        "flac": "audio/flac",
+        "mp3": "audio/mpeg",
+        "opus": "audio/ogg",
+    }
     assert media_type == expected_media_type[response_format]
 
 

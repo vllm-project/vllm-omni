@@ -104,8 +104,8 @@ def main() -> None:
     parser.add_argument(
         "--response-format",
         default="wav",
-        choices=["wav", "mp3", "flac", "pcm"],
-        help="Audio format (default: wav). Streaming is pcm/wav only. Opus is not supported at 22.05 kHz.",
+        choices=["wav", "mp3", "flac", "pcm", "opus"],
+        help="Audio format (default: wav). Streaming is pcm/wav only.",
     )
     parser.add_argument("--output", "-o", default=None, help="Output file path")
     args = parser.parse_args()
