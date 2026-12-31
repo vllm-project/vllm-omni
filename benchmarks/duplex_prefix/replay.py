@@ -178,12 +178,17 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
         origin = time.monotonic()
         end = origin + lead + len(speech) / (RATE * 2)
         buffer = bytes(int(lead * RATE) * 2) + speech
+        packet_bytes = RATE * 2 // 5
+        speech_sent = False
 
         async def feed():
+            nonlocal speech_sent
             for i in range(1, math.ceil((end - origin + args.tail) * 5) + 1):
                 await asyncio.sleep(max(0, origin + i / 5 - time.monotonic()))
-                data = buffer[(i - 1) * 6400 : i * 6400].ljust(6400, b"\0")
+                stop = i * packet_bytes
+                data = buffer[stop - packet_bytes : stop].ljust(packet_bytes, b"\0")
                 await client.append_audio(data, video_frames=[frame] if i % 5 == 0 else None)
+                speech_sent = stop >= len(buffer)
 
         async def consume():
             async for event in client.events():
@@ -197,6 +202,7 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
                 ):
                     continue
                 ms = (time.monotonic() - end) * 1000
+                eligible = speech_sent and ms >= 0
                 val = item.get("arguments")
                 if isinstance(val, str):
                     try:
@@ -206,9 +212,9 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
                 call = dict(name=item.get("name"), arguments=val)
                 result["calls"] += 1
                 if result["first"] is None:
-                    result.update(first=call, first_ms=ms, early=ms < 0)
+                    result.update(first=call, first_ms=ms, early=not eligible)
                 await client.send_function_call_output(item["call_id"], "ok")
-                if ms >= 0 and correct(call, target):
+                if eligible and correct(call, target):
                     result["correct_ms"] = ms
                     return
             raise RuntimeError("Session ended before a correct click")

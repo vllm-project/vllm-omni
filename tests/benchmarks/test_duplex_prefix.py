@@ -7,12 +7,12 @@ import contextlib
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import yaml
 
-from benchmarks.duplex_prefix import POLICY, run
+from benchmarks.duplex_prefix import POLICY, replay, run
 from benchmarks.duplex_prefix.preflight import check_devices, collect_peaks, select_devices
 from benchmarks.duplex_prefix.replay import CASES, assets, correct, pcm, screen, trial, wav
 from benchmarks.duplex_prefix.results import audit, report, stats
@@ -203,6 +203,65 @@ def test_full_plan(tmp_path, monkeypatch, ids, order):
     assert d["paired_off_minus_on"]["repeat"]["same_first_call"] == 10
     assert len(d["peak_by_rank_MiB"]["on"]) == d["tp"]
     assert f"TP{d['tp']}" in (out / "summary.md").read_text()
+
+
+@pytest.mark.parametrize(
+    ("speech_ms", "hold_last_send", "early"),
+    [
+        pytest.param(1050, False, True, id="partial-packet-pending"),
+        pytest.param(1000, True, True, id="final-send-in-flight"),
+        pytest.param(1000, False, False, id="exact-packet-sent"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_click_requires_final_audio_packet(tmp_path, monkeypatch, speech_ms, hold_last_send, early):
+    now = 0.0
+    monkeypatch.setattr(replay, "time", SimpleNamespace(monotonic=lambda: now))
+    click_ready = asyncio.Event()
+    replying = asyncio.Event()
+    speech_sent = asyncio.Event()
+    packet_count = 0
+    x, y = screen(8)[1]
+
+    async def append_audio(data, *, video_frames):
+        nonlocal packet_count
+        packet_count += 1
+        if packet_count == 15:
+            click_ready.set()
+            if hold_last_send:
+                await replying.wait()
+        if packet_count * 200 >= 2000 + speech_ms:
+            speech_sent.set()
+
+    async def events():
+        nonlocal now
+        now = 3.10
+        await click_ready.wait()
+        for call_id in ("first", "second"):
+            item = dict(type="function_call", call_id=call_id, name="click", arguments=dict(x=x, y=y))
+            yield SimpleNamespace(type="response.output_item.done", raw={"item": item})
+            await speech_sent.wait()
+            now = 3.40
+
+    async def reply(call_id, output):
+        if hold_last_send:
+            replying.set()
+            await speech_sent.wait()
+
+    client = MagicMock(session_id="sid", append_audio=append_audio, events=events, send_function_call_output=reply)
+    args = SimpleNamespace(seed=7, port=0, model="m", tail=1, grace=1)
+    media = (bytes(speech_ms * 32), wav(bytes(32000)), wav(bytes(32000)))
+    trace = dict(id="0001-repeat", case="repeat", session="sid")
+    (tmp_path / "0001-repeat.json").write_text(json.dumps(trace))
+    result = await asyncio.wait_for(
+        trial(args, tmp_path, "off", 1, "repeat", media, client_cls=Mock(return_value=client)),
+        timeout=3,
+    )
+    assert result["early"] is early
+    assert speech_sent.is_set()
+    assert result["calls"] == (2 if early else 1)
+    assert result["first_ms"] == pytest.approx(1100 - speech_ms)
+    assert result["correct_ms"] == pytest.approx((1400 if early else 1100) - speech_ms)
 
 
 def test_local_socket(tmp_path):
