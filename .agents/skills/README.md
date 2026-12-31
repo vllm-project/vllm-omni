@@ -17,6 +17,16 @@ This directory contains general H3 prompt-writing guidance, eight creative skill
 | [handdrawn-live-video-generator](handdrawn-live-video-generator/SKILL.md) | Live action with rough luminous drawings, physical contact, continuous morphing, and delayed pursuit |
 | [vllm-omni-h3-character-replacement](vllm-omni-h3-character-replacement/SKILL.md) | Visual segment planning, per-segment replacement prompts and execution through reusable H3-04 ComfyUI workflows |
 
+## MAGI-2 prompt writing
+
+[magi2-prompt-writing](magi2-prompt-writing/SKILL.md) is separate from the H3
+collection. It rewrites a prompt into the structured caption of the released
+MAGI-2 model with SandAI's official prompt-enhancement templates, for
+text-to-video and for image-to-video from a first frame, and checks the caption
+against the official schema. Its references are upstream files kept unchanged;
+see [MAGI2-SOURCES.md](MAGI2-SOURCES.md) for their source revision and license
+status. Keep its `references/` and `scripts/` directories with it when copying.
+
 ## Usage
 
 Codex discovers repository skills from `.agents/skills/`. Clients that scan

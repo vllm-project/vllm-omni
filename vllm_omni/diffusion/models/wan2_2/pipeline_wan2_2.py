@@ -25,7 +25,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, PipelineParallelMixin
-from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.distributed.utils import empty_cache_between_requests, get_local_device
 from vllm_omni.diffusion.forward_context import (
     DenoiseProgressMixin,
     begin_scheduled_denoise,
@@ -1523,9 +1523,11 @@ class Wan22Pipeline(
 
         # Wan2.2 is prone to out of memory errors when predicting large videos
         # so we empty the cache here to avoid OOM before vae decoding.
+        # Skipped on multi-rank XPU: oneCCL keeps peer IPC handles of freed
+        # collective buffers, so emptying the cache there pins memory instead.
         release_denoise_graphs_after_denoise(self.od_config, getattr(self, "_denoise_graph_runner", None))
         if current_omni_platform.is_available():
-            current_omni_platform.empty_cache()
+            empty_cache_between_requests()
         self._current_timestep = None
         if DEBUG_PERF:
             current_omni_platform.synchronize()

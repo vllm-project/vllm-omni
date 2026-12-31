@@ -417,6 +417,7 @@ _NON_LLM_STAGE = "non-LLM audio/codec/encoder stage without merged-LoRA linear a
 
 DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     # Migrated to SupportsMergedLoRA
+    "Magi2VideoPipeline": _SUPPORTED,
     "QwenImagePipeline": _SUPPORTED,
     "QwenImageDMD2Pipeline": _SUPPORTED,
     "HunyuanImage3ForCausalMM": _SUPPORTED,
@@ -528,6 +529,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "PhysisH3Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisLTXPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "DM1FlashPipeline": _not_capable("Packed VLA projections have no merged-LoRA contract"),
     "Pi05Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Pi0Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Praxis1Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),

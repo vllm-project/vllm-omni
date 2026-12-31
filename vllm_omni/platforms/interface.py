@@ -93,6 +93,7 @@ class OmniPlatformEnum(Enum):
     XPU = "xpu"
     MUSA = "musa"
     OOT = "oot"
+    CPU = "cpu"
     UNSPECIFIED = "unspecified"
 
 
@@ -166,6 +167,11 @@ class OmniPlatform(Platform):
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
         return SharedMemoryConnector
+
+    @classmethod
+    def validate_diffusion_moe_local_weights(cls, *, activation: str) -> None:
+        """Check support for pre-routed local experts without constructing a runner."""
+        raise ValueError("The selected diffusion MoE backend does not support pre-routed local weights")
 
     @classmethod
     def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:

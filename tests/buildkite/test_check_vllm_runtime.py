@@ -114,6 +114,26 @@ def test_release_wheel_commit_check(monkeypatch, commit, lmcache_abi_error, vers
             return cudnn_preamble + text if path.name == "cudnn-runtime.txt" else text
 
         monkeypatch.setattr(Path, "read_text", read_text)
+    _mock_runtime(monkeypatch, commit, version, cudnn)
+    if lmcache_abi_error:
+        original_import = importlib.import_module
+
+        def import_module(name: str) -> ModuleType:
+            if name == "lmcache.cuda_ops":
+                raise ImportError("undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb")
+            return original_import(name)
+
+        monkeypatch.setattr(importlib, "import_module", import_module)
+    main = runpy.run_path(str(SCRIPT))["main"]
+    if expected is None:
+        main()
+    else:
+        error, message = expected
+        with pytest.raises(error, match=message):
+            main()
+
+
+def _mock_runtime(monkeypatch, commit, version, cudnn):
     fake_vllm = ModuleType("vllm")
     vars(fake_vllm)["__version__"] = version
     fake_version = ModuleType("vllm._version")
@@ -132,19 +152,29 @@ def test_release_wheel_commit_check(monkeypatch, commit, lmcache_abi_error, vers
     )
     for name in ("flashinfer", "vllm._C_stable_libtorch", "lmcache.cuda_ops"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
-    if lmcache_abi_error:
-        original_import = importlib.import_module
 
-        def import_module(name: str) -> ModuleType:
-            if name == "lmcache.cuda_ops":
-                raise ImportError("undefined symbol: _ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb")
-            return original_import(name)
 
-        monkeypatch.setattr(importlib, "import_module", import_module)
-    main = runpy.run_path(str(SCRIPT))["main"]
-    if expected is None:
-        main()
-    else:
-        error, message = expected
-        with pytest.raises(error, match=message):
-            main()
+def test_sparse_runtime_checks_each_gpu_and_required_operators(monkeypatch):
+    _mock_runtime(monkeypatch, GOOD, VERSION, CUDNN)
+    torch = sys.modules["torch"]
+    capabilities = [(9, 0)]
+    vars(torch)["accelerator"] = SimpleNamespace(device_count=lambda: len(capabilities))
+    torch.cuda.get_device_capability = capabilities.__getitem__
+    operator = "flashinfer.sparse.VariableBlockSparseAttentionWrapper"
+    sparse = ModuleType("flashinfer.sparse")
+    monkeypatch.setitem(sys.modules, "flashinfer.sparse", sparse)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--sm90-gpus", "2", "--require-callable", operator])
+
+    with pytest.raises(AssertionError, match="at least 2 GPUs"):
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    capabilities.append((8, 9))
+    with pytest.raises(AssertionError, match="SM90 on GPU 1"):
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    capabilities[1] = (9, 0)
+    with pytest.raises(AttributeError, match="VariableBlockSparseAttentionWrapper"):
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    vars(sparse)["VariableBlockSparseAttentionWrapper"] = None
+    with pytest.raises(AssertionError, match="to be callable"):
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    vars(sparse)["VariableBlockSparseAttentionWrapper"] = object
+    runpy.run_path(str(SCRIPT), run_name="__main__")
