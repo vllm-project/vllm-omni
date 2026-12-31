@@ -25,7 +25,7 @@ def _aiter_unsupported() -> str | None:
 def attention_with_lse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``(out [S, H, D], lse [H, S])`` of one non-causal block, or ``None`` if AITER cannot run it."""
 
-    if q.dtype not in (torch.float16, torch.bfloat16):
+    if not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16):
         return None
     unsupported = _aiter_unsupported()
     if unsupported is not None:

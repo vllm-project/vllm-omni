@@ -42,6 +42,14 @@ def test_attention_declines_without_supported_aiter(monkeypatch, found, gfx942):
 
 
 @pytest.mark.cpu
+def test_attention_declines_host_tensors(monkeypatch):
+    monkeypatch.setattr("vllm._aiter_ops.is_aiter_found_and_supported", lambda: True)
+    monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", types.SimpleNamespace(on_gfx942=lambda: True))
+    q, k, v = _qkv(4, 4, 8, 2, 64)
+    assert attention_ops.attention_with_lse(q, k, v) is None
+
+
+@pytest.mark.cpu
 def test_attention_declines_fp32_queries():
     q, k, v = _qkv(4, 4, 8, 2, 64)
     assert attention_ops.attention_with_lse(q.float(), k.float(), v.float()) is None
