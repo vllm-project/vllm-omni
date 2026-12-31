@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit and Gloo parity tests for opt-in NPU MiniMax-H3 TP2 Wave + Pitched LaserFA."""
+"""Unit tests for MiniMax-H3 TP2 Wave and Pitched LaserFA."""
 
 from __future__ import annotations
 
@@ -374,3 +374,106 @@ def test_runner_capability_gate_honors_strict(strict, monkeypatch):
             runner([], torch.zeros(16, 16), **kwargs)
     else:
         assert runner([], torch.zeros(16, 16), **kwargs) is None
+
+
+def _wave_block(index, backend_name):
+    from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.attention.layer import Attention
+    from vllm_omni.diffusion.data import AttentionSpec
+
+    # Use the real backend registry and effective_attention without initializing TP or a device.
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.attn_spec = AttentionSpec(backend=backend_name)
+    layer.attn_backend = DiffusionAttentionBackendEnum[backend_name].get_class()
+    layer.attention = layer.attn_backend.get_impl_cls()(num_heads=1, head_size=128, softmax_scale=128**-0.5)
+    proj = SimpleNamespace(
+        weight=torch.empty(1, dtype=torch.bfloat16), bias=None, reduce_results=True, input_is_parallel=True
+    )
+    norm = SimpleNamespace(weight=torch.ones(128), variance_epsilon=1e-5)
+    attn = SimpleNamespace(
+        attention=layer,
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=128,
+        rot_dim=96,
+        qkv_proj=proj,
+        out_proj=proj,
+        q_norm=norm,
+        k_norm=norm,
+    )
+    return SimpleNamespace(layer_index=index, attn=attn, mlp=SimpleNamespace(fc1=proj, fc2=proj))
+
+
+@pytest.mark.parametrize(
+    ("backends", "scheduled", "strict", "reject_at"),
+    [
+        pytest.param(["TORCH_SDPA"], False, False, 0, id="forced-sdpa"),
+        pytest.param(["TORCH_SDPA"], False, True, 0, id="strict-sdpa"),
+        pytest.param(["FLASH_ATTN", "TORCH_SDPA"], False, False, 1, id="mixed"),
+        pytest.param(["FLASH_ATTN", "FLASH_ATTN"], True, False, 1, id="scheduled-sdpa"),
+        pytest.param(["FLASH_ATTN", "FLASH_ATTN"], True, True, 1, id="strict-scheduled-sdpa"),
+        pytest.param(["FLASH_ATTN", "FLASH_ATTN"], False, False, None, id="all-flash"),
+    ],
+)
+@torch.no_grad()
+def test_runner_effective_backend(monkeypatch, backends, scheduled, strict, reject_at):
+    import vllm.distributed
+
+    from vllm_omni.diffusion.attention import layer
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks
+
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_group=object()))
+    blocks = [_wave_block(i, name) for i, name in enumerate(backends)]
+    if scheduled:
+        last = blocks[-1].attn.attention
+        sdpa = _wave_block(0, "TORCH_SDPA").attn.attention
+        last._schedule_configured = True
+        last._schedule_candidates = {
+            "step": layer.ScheduleCandidate(sdpa.attn_backend, sdpa.attn_spec, sdpa.attention, True)
+        }
+        monkeypatch.setattr(layer, "get_attention_schedule_profile", lambda: "step")
+
+    model = _pipeline()
+    wave.apply_minimax_h3_tp2_wave(model, _cfg(npu_tp2_wave_mode="wave", npu_tp2_wave_strict=strict))
+    total = 1024
+    hidden = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, ndim=2, shape=(total, 128))
+    q = torch.zeros(total, 1, 128, dtype=torch.bfloat16)
+    monkeypatch.setattr(minimax_h3_blocks, "fused_qkv_split_norm_rope", lambda *a, **kw: (q, q, q, None, None))
+
+    def stack(blocks, hidden, *, dense, rope_table, max_seqlen, **kwargs):
+        return dense(blocks[0].attn, q, rope_table, max_seqlen)
+
+    mindiesd = ModuleType("mindiesd")
+    monkeypatch.setitem(sys.modules, "mindiesd", mindiesd)
+    with (
+        patch.object(mindiesd, "attention_forward", create=True, side_effect=lambda query, *a, **kw: query) as laser,
+        patch.object(wave, "run_tp2_wave_stack", side_effect=stack) as run,
+    ):
+        runner = model.transformer._npu_tp2_wave_runner
+        kwargs = dict(
+            t_emb=torch.zeros(1, 128),
+            combined_indices=torch.zeros(total, dtype=torch.long),
+            rope_table=torch.zeros(total, 96),
+            cu_seqlens=torch.tensor([0, total], dtype=torch.int32),
+            max_seqlen=total,
+            packed_total=total,
+            num_requests=1,
+        )
+        if reject_at is None:
+            result = runner(blocks, hidden, **kwargs)
+            assert result.shape == (total, 128)
+            run.assert_called_once()
+            laser.assert_called_once()
+            assert laser.call_args.kwargs["op_type"] == "ascend_laser_attention"
+            return
+        if strict:
+            with pytest.raises(RuntimeError, match=rf"block {reject_at}.*SDPA"):
+                runner(blocks, hidden, **kwargs)
+        else:
+            result = runner(blocks, hidden, **kwargs)
+            laser.assert_not_called()
+            assert result is None
+        run.assert_not_called()
+        laser.assert_not_called()

@@ -32,6 +32,10 @@ Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this guide.
 
 **Note**: Intel XPU only supports AutoRound MXFP8 for offline mode. Use AutoRound quantized checkpoints or online mode for XPU.
 
+On Intel XPU, MAGI-2 loads the BF16 weights from [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2)
+and applies online MXFP8 to the routed experts only. See the
+[Intel® GPU D-series recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md).
+
 CUDA online mode reuses vLLM's MXFP8 online linear method and kernel selection.
 It requires a vLLM build with CUDA MXFP8 support and the relevant FlashInfer
 dependencies. SM12x uses the FlashInfer CUTLASS kernel. Other CUDA compute capabilities are rejected explicitly. This

@@ -623,6 +623,22 @@ def _mlp_double_overlap_p2p(
     return y_mine
 
 
+def _wave_attention_gate(blocks: Any) -> str | None:
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
+
+    # Wave calls Laser directly, bypassing both per-layer and per-step dispatch.
+    # Resolve every block before starting any collectives; never cache across steps.
+    for index, block in enumerate(blocks):
+        resolve = getattr(block.attn.attention, "effective_attention", None)
+        if resolve is None:
+            return f"block {index} has no effective attention backend"
+        impl, backend, _ = resolve()
+        if backend is not FlashAttentionBackend or type(impl) is not FlashAttentionImpl:
+            name = backend.get_name() if backend is not None else "custom"
+            return f"block {index} requires standard FLASH_ATTN (got {name}, {type(impl).__name__})"
+    return None
+
+
 def is_supported_dit_block(block: Any) -> bool:
     attn, mlp = block.attn, block.mlp
     return (
@@ -851,6 +867,8 @@ def apply_minimax_h3_tp2_wave(model: nn.Module, od_config: OmniDiffusionConfig) 
             getattr(b, "layer_index", None) == idx and is_supported_dit_block(b) for idx, b in enumerate(blocks)
         ):
             gate_reason = "unsupported DiT block configuration in stack"
+        else:
+            gate_reason = _wave_attention_gate(blocks)
 
         if gate_reason is not None:
             if strict:

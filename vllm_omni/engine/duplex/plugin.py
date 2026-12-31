@@ -219,6 +219,12 @@ class PcmAppendBuffer(ABC):
         """
         return None
 
+    def retained_audio_prefix(
+        self, retained: dict[str, object], terminal: dict[str, object], *, has_prefixes: bool
+    ) -> dict[str, object] | None:
+        """Return a separate prefix if merging PCM would lose model-specific unit boundaries."""
+        return None
+
     def retains_separate_vision_units(self) -> bool:
         """Whether an already-committed camera unit must stay ahead of the next commit.
 
@@ -341,10 +347,6 @@ class DefaultDuplexModelSessionState(DuplexModelSessionState):
     silence_deadline_monotonic: float | None = None
     # Listen-only units peeled off a commit that had to wait for the active
     # response. Promotion submits these before the retained terminal payload.
-    # Parallel to the payloads: bytes still charged against the session until
-    # that prefix is submitted or the retained turn is discarded. A moved
-    # retained payload contributes 0 here; its charge stays on
-    # ``committed_audio_reserved_bytes``.
     commit_prefix_payloads: list[dict[str, object]] = field(default_factory=list)
     commit_prefix_reserved_bytes: list[int] = field(default_factory=list)
 
@@ -680,6 +682,12 @@ class DuplexModelPlugin(ABC):
     def input_stage_id(self, payload: object) -> int:
         """Select the entry stage for one append before reserving its request."""
         return 0
+
+    def split_committed_audio(
+        self, payload: dict[str, object], runtime_config: Mapping[str, object]
+    ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
+        """Split buffered audio into decode prefixes and a terminal unit, in wire order."""
+        return (), payload
 
     def split_transcription_input(self, payload: object) -> tuple[object, dict[str, object] | None]:
         """Separate the next ASR-only input from a batched response input.
@@ -1252,8 +1260,8 @@ class DuplexModelPlugin(ABC):
     ) -> dict[str, object] | None:
         """Record the source of a published call for later result insertion.
 
-        A non-resumable request with a history snapshot supplies its submitted
-        position and source ID. Other calls use the live history at publication.
+        A non-resumable request supplies its submitted position and source ID.
+        Other calls use the live history at publication.
         """
         del runtime_config, call_id, history_len
         return None
@@ -1375,7 +1383,10 @@ class DuplexModelPlugin(ABC):
             "type": "function_call_output",
             "call_id": origin.call_id,
             "output": abandoned_tool_call_notice(abandonment.reason),
+            "response_id": origin.response_id,
         }
+        if abandonment.overlapped:
+            item["overlapped"] = True
         if origin.name is not None:
             item["name"] = origin.name
         if origin.arguments is not None:

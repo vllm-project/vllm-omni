@@ -404,6 +404,14 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         return backend
 
     @classmethod
+    def validate_diffusion_moe_local_weights(cls, *, activation: str) -> None:
+        if cls._diffusion_moe_backend() == "vllm_ascend":
+            raise ValueError("vllm_ascend does not support pre-routed local weights. Select mindiesd")
+        from vllm_omni.platforms.npu.layers.moe.mindiesd_moe import MindIESDFusedMoE
+
+        MindIESDFusedMoE.validate_local_weights(activation)
+
+    @classmethod
     def create_diffusion_fused_moe(cls, **kwargs):
         if cls._diffusion_moe_backend() == "vllm_ascend":
             return None
@@ -413,12 +421,14 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:
-        if op_name != "fused_moe":
-            return
+        if op_name == "vidu_s3_pro_rope":
+            from vllm_omni.platforms.npu.models.vidu_s3 import prepare_pro_rope
 
-        from vllm_omni.platforms.npu.layers.moe.fused_moe import prepare_fused_moe_runtime
+            prepare_pro_rope()
+        elif op_name == "fused_moe":
+            from vllm_omni.platforms.npu.layers.moe.fused_moe import prepare_fused_moe_runtime
 
-        prepare_fused_moe_runtime()
+            prepare_fused_moe_runtime()
 
     @classmethod
     def register_additional_diffusion_fused_moe_hooks(cls, moe_runner: Any) -> None:

@@ -549,6 +549,7 @@ def test_expired_id_window_advances_in_order_through_reconcile():
     # stay in submission order, not grow the oldest id back onto the end.
     current = {
         "qwen_call_anchors": {"e65": 1, "call_fresh": 20},
+        "qwen_call_sources": {"e65": 101, "call_fresh": 120},
         "qwen_expired_call_ids": live,
     }
     updated = dict(current)
@@ -557,6 +558,8 @@ def test_expired_id_window_advances_in_order_through_reconcile():
     assert reconciled is not None
     assert reconciled["qwen_expired_call_ids"] == [f"e{index}" for index in range(2, 66)]
     assert reconciled["qwen_call_anchors"] == {"call_fresh": 20}
+    assert reconciled["qwen_call_sources"] == {"call_fresh": 120}
+    assert current["qwen_call_sources"] == {"e65": 101, "call_fresh": 120}
     assert "_qwen_newly_expired_call_ids" not in reconciled
 
 
@@ -622,15 +625,37 @@ def test_stream_and_session_close_drop_thinker_cursors():
     assert plane._tool_cursors[other] is kept
 
 
+def test_result_expires_other_call_sources_without_losing_the_returning_source():
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: None)
+    plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_policy": "recent"}))
+    current = {
+        "qwen_call_anchors": {"old": 1, "returning": 5, "pending": 6},
+        "qwen_call_sources": {"old": 101, "returning": 105, "pending": 106},
+    }
+    updated = plugin.runtime_config_for_function_output(
+        DuplexSessionConfig(model="qwen"),
+        current,
+        {"call_id": "returning", "name": "get_weather", "arguments": "{}", "output": "18C"},
+        history_len=20,
+    )
+    assert updated["qwen_tool_turns"][0]["exchange"].source_id == 105
+    assert updated["qwen_call_anchors"] == {"pending": 6}
+    assert updated["qwen_call_sources"] == {"pending": 106}
+    assert updated["qwen_expired_call_ids"] == ["old"]
+    assert current["qwen_call_sources"] == {"old": 101, "returning": 105, "pending": 106}
+
+
 def test_call_anchors_older_than_the_prompt_window_are_dropped():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: None)
     plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options={"history_policy": "recent"}))
     plugin.processor = SimpleNamespace(apply_chat_template=lambda messages, **kwargs: "prompt")
-    published = plugin.note_published_function_call({}, call_id="call_old", history_len=1)
+    published = plugin.note_published_function_call({}, call_id="call_old", history_len=1, source_id=101)
     assert published is not None
     later = plugin.note_published_function_call(published, call_id="call_new", history_len=20)
     assert later is not None
     assert "call_old" not in later["qwen_call_anchors"]
+    assert not later.get("qwen_call_sources")
+    assert published["qwen_call_sources"] == {"call_old": 101}
     assert later["qwen_call_anchors"]["call_new"] == 20
     assert "call_old" in later["qwen_expired_call_ids"]
     with pytest.raises(DuplexRuntimeConfigError) as refused:
