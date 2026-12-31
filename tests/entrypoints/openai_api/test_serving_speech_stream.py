@@ -19,8 +19,9 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from vllm_omni.entrypoints.openai import serving_speech_stream as streaming_speech_module
+from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest, StreamingSpeechSessionConfig
-from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech, _create_wav_header
+from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
 from vllm_omni.entrypoints.openai.tts_adapters.base import TTSModelAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
@@ -1400,7 +1401,7 @@ class TestStreamingSpeechWebSocket:
                 assert start["sample_rate"] == 48000
                 assert start["channels"] == 2
 
-                header = _create_wav_header(sample_rate=48000, num_channels=2, bits_per_sample=16)
+                header = create_wav_header(sample_rate=48000, num_channels=2, bits_per_sample=16)
                 binary_stream = bytearray()
                 while True:
                     message = ws.receive()
@@ -1444,6 +1445,65 @@ class TestStreamingSpeechWebSocket:
                 done = ws.receive_json()
                 assert done["type"] == "audio.done"
                 assert done["error"] is True
+
+    def test_word_timestamps_mid_stream_failure_reports_partial_audio(self, mocker: MockerFixture):
+        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
+        speech_service.engine_client = mocker.MagicMock()
+        speech_service.engine_client.abort = mocker.AsyncMock()
+        speech_service.forced_aligner_enabled = True
+
+        async def mock_prepare_speech_generation(request, request_id=None, *, arrival_time=None):
+            return request_id or "req-stream", object(), {}
+
+        speech_service._prepare_speech_generation = mock_prepare_speech_generation
+
+        async def mock_generate_pcm_chunks(
+            _generator,
+            _request_id,
+            *,
+            request_start_s=None,
+            request_arrival_ts=None,
+            include_sample_rate=False,
+            tts_params=None,
+            target_sample_rate=None,
+            collect=None,
+            cumulative_audio=False,
+            audio_format=None,
+        ):
+            _fill_audio_format(audio_format, sample_rate=1000)
+            yield (b"abcd", 1000)
+            raise RuntimeError("sample rate changed")
+
+        speech_service._generate_pcm_chunks = mock_generate_pcm_chunks
+        app, _ = _build_test_app(speech_service)
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json(
+                    {
+                        "type": "session.config",
+                        "voice": "Vivian",
+                        "stream_audio": True,
+                        "response_format": "pcm",
+                        "word_timestamps": True,
+                    }
+                )
+                ws.send_json({"type": "input.text", "text": "Hi there. "})
+                ws.send_json({"type": "input.done"})
+
+                assert ws.receive_json()["type"] == "audio.start"
+                chunk = ws.receive_json()
+                assert chunk["type"] == "audio.chunk"
+                assert base64.b64decode(chunk["audio_b64"]) == b"abcd"
+                error = ws.receive_json()
+                assert error["type"] == "error"
+                assert error["partial_audio"] is True
+                assert error["action"] == "discard"
+                done = ws.receive_json()
+                assert done["type"] == "audio.done"
+                assert done["error"] is True
+                assert done["total_bytes"] == 4
 
     def test_word_timestamps_chunk_ms_account_for_channels(self, mocker: MockerFixture):
         """Stereo s16le is 4 bytes per frame; chunk offsets must not double."""
@@ -2333,7 +2393,7 @@ class TestSessionConfigRestParameters:
         assert target_rates == [8000]
         assert start["sample_rate"] == 8000
         if response_format == "wav":
-            assert audio.startswith(_create_wav_header(sample_rate=8000, num_channels=1, bits_per_sample=16))
+            assert audio.startswith(create_wav_header(sample_rate=8000, num_channels=1, bits_per_sample=16))
         assert speech_service._prepare_speech_generation.await_args.args[0].sample_rate == 8000
 
     def test_word_timestamps_stream_uses_requested_sample_rate(self, mocker: MockerFixture):

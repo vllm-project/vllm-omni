@@ -954,6 +954,8 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     assert pipeline._encoder_modules == (["text_encoder"] if expect_encoder else [])
     assert ("text_encoder" in pipeline._offload_plan.encoder_block_attrs) is expect_encoder
     assert ("text_encoder" in pipeline._offload_plan.on_demand_component_paths) is expect_encoder
+    assert ("text_encoder" in pipeline._offload_plan.one_shot_component_paths) is expect_encoder
+    assert ("text_encoder" in pipeline._offload_plan.component_backing) is expect_encoder
     assert ("encode_prompt" in pipeline._PROFILER_TARGETS) is expect_encoder
     assert ("_encode_local_media" in pipeline._PROFILER_TARGETS) is expect_encoder
     assert component_options["video_vae"]["decode_only"] is not expect_encoder
@@ -1149,6 +1151,27 @@ def test_untyped_four_tuple_is_not_treated_as_encoded_frame_counts():
 
     output = ([b"encoded-video"], None, None, [7])
     assert _minimax_h3_post_process(output) is output
+
+
+def test_split_decoder_rejects_offline_vae_overrides(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as dec
+
+    for comp in ("video_vae", "audio_vae"):
+        od = OmniDiffusionConfig(
+            model=str(tmp_path), additional_config={"offline_quantization": {"components": {comp: str(tmp_path)}}}
+        )
+        with pytest.raises(ValueError, match="require the complete MiniMaxH3Pipeline"):
+            dec.MiniMaxH3DecoderPipeline(od_config=od)
+    monkeypatch.setattr(dec, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(dec, "resolve_minimax_h3_decoder_model_path", lambda *_a, **_kw: str(tmp_path))
+    monkeypatch.setattr(dec, "MiniMaxH3VideoVAE", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(dec, "MiniMaxH3AudioVAE", lambda *_a, **_kw: SimpleNamespace())
+    for cfg in ({"path": str(tmp_path)}, {"components": {"transformer": str(tmp_path)}}):
+        pipe = dec.MiniMaxH3DecoderPipeline(
+            od_config=OmniDiffusionConfig(model=str(tmp_path), additional_config={"offline_quantization": cfg})
+        )
+        assert hasattr(pipe, "video_vae") and hasattr(pipe, "audio_vae")
 
 
 @pytest.mark.parametrize("num_outputs", [1, 2])
@@ -2138,6 +2161,58 @@ def test_reference_image_resize_contract(size, expected):
     assert resolve_minimax_h3_reference_image_shape(Image.new("RGB", size)) == expected
 
 
+@pytest.mark.parametrize(
+    ("mode", "size", "expected"),
+    [
+        ("max", (1280, 720), (1280, 704)),
+        ("max", (2048, 3072), (2048, 3072)),
+        ("max", (3072, 2304), (2720, 2048)),
+        ("diffusers", (720, 1280), (2048, 3648)),
+        ("diffusers", (2304, 3072), (2048, 2720)),
+    ],
+)
+def test_reference_image_resize_modes(mode, size, expected):
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minimax_h3.preprocessing import resolve_minimax_h3_reference_image_shape
+
+    image = Image.new("L", size)
+    assert resolve_minimax_h3_reference_image_shape(image, reference_resize_mode=mode) == expected
+
+
+@pytest.mark.parametrize("mode", ["max", "diffusers"])
+def test_reference_image_resize_respects_guide_area(mode):
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minimax_h3.preprocessing import resolve_minimax_h3_reference_image_shape
+
+    image = Image.new("L", (3072, 3072))
+    assert resolve_minimax_h3_reference_image_shape(image, reference_resize_mode=mode, max_area=768**2) == (768, 768)
+
+
+@pytest.mark.parametrize(
+    ("options", "size", "expected"),
+    [
+        ({}, (2112, 2112), (2112, 2112)),
+        ({"reference_resize_mode": "max"}, (2112, 2112), (2048, 2048)),
+        ({"reference_resize_mode": "diffusers"}, (640, 512), (2560, 2048)),
+    ],
+)
+def test_ref2va_reference_resize_reaches_both_encoders(options, size, expected):
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
+
+    prompt = {"prompt": "A cat", "multi_modal_data": {"image": Image.new("RGB", size)}}
+    sampling = SimpleNamespace(extra_args={"task": "ref2va", **options}, width=1344, height=768)
+    prepared = prepare_encoder_inputs(prompt, sampling)
+
+    width, height = expected
+    assert prepared.images[0].size == (width, height)
+    assert prepared.media.images[0].shape == (height, width, 3)
+    assert (prepared.media.width, prepared.media.height) == (1344, 768)
+
+
 def test_reference_image_resize_rejects_invalid_input():
     from PIL import Image
 
@@ -2145,6 +2220,8 @@ def test_reference_image_resize_rejects_invalid_input():
         resolve_minimax_h3_reference_image_shape,
     )
 
+    with pytest.raises(ValueError, match="reference_resize_mode"):
+        resolve_minimax_h3_reference_image_shape(Image.new("RGB", (512, 512)), reference_resize_mode="invalid")
     with pytest.raises(ValueError, match="aspect ratio"):
         resolve_minimax_h3_reference_image_shape(Image.new("RGB", (100, 501)))
     with pytest.raises(ValueError, match="dimensions"):
@@ -2463,6 +2540,7 @@ def test_no_offload_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2484,6 +2562,7 @@ def test_model_offload_uses_hooked_text_encoder_call():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=True,
         enable_layerwise_offload=False,
@@ -2510,6 +2589,7 @@ def test_legacy_layer_offload_preserves_minimax_stage_lifecycle(enable_layerwise
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         diffusion_offload_config=None,
         enable_cpu_offload=False,
@@ -2538,6 +2618,7 @@ def test_layerwise_encoder_selection_releases_text_encoder():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2563,6 +2644,7 @@ def test_layerwise_dit_only_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2819,8 +2901,9 @@ def test_encode_only_does_not_open_lightvae_checkpoint(monkeypatch):
     assert not hasattr(vae.model, "decoder")
 
 
+@pytest.mark.parametrize("policy", [None, True, False])
 @pytest.mark.parametrize("fail_encode", [False, True])
-def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
+def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode, policy):
     from PIL import Image
 
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
@@ -2829,13 +2912,22 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
     input_image = Image.new("RGB", (32, 32))
 
     @contextmanager
-    def track_context(device):
-        assert device == torch.device("cpu")
+    def track_context(device, *, cudnn_tf32):
+        assert device == torch.device("cpu") and cudnn_tf32 is policy
         events.append("enter")
         try:
             yield
         finally:
             events.append("exit")
+
+    @contextmanager
+    def track_fast_options(self, device):
+        assert device == torch.device("cpu")
+        events.append("fast")
+        try:
+            yield
+        finally:
+            events.append("fast_exit")
 
     class FakeModel(torch.nn.Module):
         def __init__(self):
@@ -2844,7 +2936,7 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
             self.parallel_tiling = True
 
         def encode_images(self, image, *, use_fp16_latent):
-            assert events == ["enter"]
+            assert events == ["enter", "fast"]
             assert image is input_image
             assert use_fp16_latent
             events.append("encode")
@@ -2855,12 +2947,14 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
     video_vae = object.__new__(vae_module.MiniMaxH3VideoVAE)
     torch.nn.Module.__init__(video_vae)
     video_vae.model = FakeModel()
+    video_vae.keyframe_encode_cudnn_tf32 = policy
     video_vae.config_dict = {
         "latent_channels": 1,
         "latents_mean": [0.0],
         "latents_std": [1.0],
     }
     monkeypatch.setattr(vae_module, "_minimax_h3_keyframe_encode_context", track_context)
+    monkeypatch.setattr(vae_module.MiniMaxH3VideoVAE, "_fast_encode_options", track_fast_options)
 
     if fail_encode:
         with pytest.raises(RuntimeError, match="encode failed"):
@@ -2869,7 +2963,7 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
         rows = video_vae.encode_image(input_image)
         torch.testing.assert_close(rows, torch.ones(1, 4))
 
-    assert events == ["enter", "encode", "exit"]
+    assert events == ["enter", "fast", "encode", "fast_exit", "exit"]
     assert video_vae.model.parallel_tiling
 
 

@@ -16,6 +16,8 @@ from vllm_omni.diffusion.attention.backends.ring.ring_globals import (
     HAS_FA3,
     HAS_FA4,
     HAS_FLASH_ATTN,
+    HAS_PPU_FA3,
+    IS_PPU,
     bundled_flash_attn_version,
 )
 from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType
@@ -24,6 +26,7 @@ from vllm_omni.diffusion.attention.parallel.base import (
     # ParallelAttentionStrategy, # Not used in type hint below currently
 )
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -44,6 +47,8 @@ def _can_use_fa3(device: torch.device) -> bool:
     """
     if not HAS_FA3 or device.type != "cuda":
         return False
+    if IS_PPU:
+        return HAS_PPU_FA3
     if FA3_SUPPORTED_CUDA_MAJORS is None:
         return True
     major, _minor = torch.cuda.get_device_capability(device)
@@ -149,8 +154,13 @@ class RingParallelAttention:
         attn_metadata: AttentionMetadata | None,
         softmax_scale: float | None = None,
         causal: bool = False,
+        layer_idx: int | None = None,
     ) -> torch.Tensor:
-        """Run the actual Ring Attention kernel."""
+        """Run the actual Ring Attention kernel.
+
+        ``layer_idx`` is the transformer block index, passed to the platform's ring kernel
+        (``current_omni_platform.get_ring_attention_impl``), which may treat some blocks differently.
+        """
         if softmax_scale is None:
             softmax_scale = query.shape[-1] ** -0.5
 
@@ -206,7 +216,9 @@ class RingParallelAttention:
         }
         if backend_pref in _sdpa_prefs:
             return _run_sdpa()
-        if backend_pref in _non_ring_prefs:
+        # Local-only backends may still have a ring kernel on the current platform.
+        platform_ring = backend_pref is not None and current_omni_platform.supports_ring_attention_backend(backend_pref)
+        if backend_pref in _non_ring_prefs and not platform_ring:
             if self.attn_backend_explicit:
                 raise ValueError(
                     f"{self.attn_backend_pref} was explicitly selected, but ring sequence parallelism "
@@ -222,11 +234,25 @@ class RingParallelAttention:
                 )
             return _run_sdpa()
 
-        can_use_vllm_fa = _can_use_vllm_flash_attn(query.device)
-        can_use_fa4 = _can_use_fa4(query.device)
+        # A platform ring kernel (None: the generic selection below runs).
+        platform_impl = current_omni_platform.get_ring_attention_impl(key, attn_metadata, self._sp_group, layer_idx)
+        if platform_impl is not None:
+            return platform_impl(
+                query,
+                key,
+                value,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                group=self._sp_group.ring_group,
+            )
+
+        # SAIL's CUDA-compatible device type must not enable NVIDIA kernels.
+        can_use_vllm_fa = not IS_PPU and _can_use_vllm_flash_attn(query.device)
+        can_use_fa4 = not IS_PPU and _can_use_fa4(query.device)
         can_use_fa3 = _can_use_fa3(query.device)
-        can_use_fa2 = _can_use_fa2(query.device)
-        if not can_use_vllm_fa and not can_use_fa4 and not can_use_fa3 and not can_use_fa2 and not HAS_AITER:
+        can_use_fa2 = not IS_PPU and _can_use_fa2(query.device)
+        can_use_aiter = not IS_PPU and HAS_AITER
+        if not any((can_use_vllm_fa, can_use_fa4, can_use_fa3, can_use_fa2, can_use_aiter)):
             if self.attn_backend_explicit:
                 raise RuntimeError(
                     f"{self.attn_backend_pref} was explicitly selected, but no compatible ring kernel "
@@ -240,8 +266,6 @@ class RingParallelAttention:
 
         from vllm_omni.diffusion.attention.backends.ring_flash_attn import ring_flash_attn_func
 
-        # Prefer vLLM's maintained dispatcher. It selects a compatible bundled
-        # FA2/FA3/FA4 kernel for the current CUDA device.
         if can_use_vllm_fa:
             attn_type = AttnType.VLLM_FA
         elif can_use_fa4:
@@ -249,7 +273,7 @@ class RingParallelAttention:
         # Prefer FA3 over FA2 on Ampere/Ada/Hopper. On ROCm, use AITER.
         elif can_use_fa3:
             attn_type = AttnType.FA3
-        elif HAS_AITER:
+        elif can_use_aiter:
             attn_type = AttnType.AITER
         elif can_use_fa2:
             attn_type = AttnType.FA

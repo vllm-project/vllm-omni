@@ -127,6 +127,11 @@ def continuity_sample(
     }
 
 
+def duplex_continuity_samples(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Keep only measured replies for the common benchmark aggregator."""
+    return [sample for row in rows if isinstance((sample := row.get("audio_continuity")), dict)]
+
+
 def collect_duplex_audio_continuity(
     events: Sequence[Mapping[str, object]], received_at_s: Sequence[float], *, after_s: float = 0.0
 ) -> dict[str, dict[str, object]]:
@@ -136,20 +141,32 @@ def collect_duplex_audio_continuity(
     excluded. No intervals cross response boundaries; cancellation never adds
     a synthetic silence interval. Late packets after response.done are ignored.
     """
+    from vllm_omni.protocol.realtime.formats import parse_realtime_audio_format
+
     timelines: dict[str, tuple[list[float], list[float]]] = {}
     invalid: set[str] = set()
     done: set[str] = set()
     completed: set[str] = set()
     session_rate = 24_000
-    encoding = "pcm16"
+    encoding: object = "pcm16"
     for event, arrival in zip(events, received_at_s, strict=True):
         session = event.get("session")
         if event.get("type") in {"session.created", "session.updated", "session.resumed"} and isinstance(session, dict):
-            encoding = session.get("output_audio_format", encoding)
+            raw_format = session.get("output_audio_format")
             audio_config = session.get("audio")
             output_config = audio_config.get("output") if isinstance(audio_config, dict) else None
             if isinstance(output_config, dict):
-                session_rate = output_config.get("sample_rate_hz", session_rate)
+                if raw_format is None:
+                    raw_format = output_config.get("format")
+                if output_config.get("sample_rate_hz") is not None:
+                    session_rate = output_config["sample_rate_hz"]
+            if raw_format is not None:
+                encoding, rate = parse_realtime_audio_format(raw_format)
+                if rate is not None:
+                    session_rate = rate
+        packet_time = event.get("_client_packet_received_at_s")
+        if isinstance(packet_time, (float, int)) and not isinstance(packet_time, bool) and math.isfinite(packet_time):
+            arrival = packet_time
         response = event.get("response")
         rid = event.get("response_id") or (response.get("id") if isinstance(response, dict) else None)
         if not isinstance(rid, str) or arrival < after_s:
@@ -171,7 +188,9 @@ def collect_duplex_audio_continuity(
         encoded = event.get("delta") or event.get("audio")
         if not encoded:
             continue
-        event_rate = event.get("sample_rate_hz", session_rate)
+        event_rate = event.get("sample_rate_hz")
+        if event_rate is None:
+            event_rate = session_rate
         if encoding != "pcm16" or not isinstance(event_rate, int) or isinstance(event_rate, bool) or event_rate <= 0:
             invalid.add(rid)
             continue

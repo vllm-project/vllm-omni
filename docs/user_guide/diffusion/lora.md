@@ -9,6 +9,45 @@ LoRA adapters are lightweight, model-specific fine-tuning weights that can be ap
 - **PEFT backend** (`--lora-backend peft`, default): Loads a PEFT-format adapter folder via `DiffusionLoRAManager`. Adapters are cached (LRU) and activated per request via `LoRARequest`. It uses a unified LoRA handling mechanisms similar to vLLM with LRU cache management.
 - **Distill backend** (`--lora-backend distill`): Calls `pipeline.load_lora_weights` once at initialization to fuse one or more concrete checkpoint files directly into the base weights. Typically used for distilled few-step LoRAs (e.g. Lightning, LightX2V).
 
+### MoE expert adapters
+
+MoE diffusion stages keep expert LoRA **off by default** so vLLM can select native
+MoE kernels for base-model serving. Expert LoRA is enabled when either:
+
+- a startup `--lora-path` / `lora_path` is set, or
+- `--enable-moe-lora` is set before model load, or `enable_moe_lora: true` is
+  set under the diffusion stage in the deploy YAML's `stages` list.
+
+Use `--enable-moe-lora` when the server starts without an adapter but must
+accept request-time expert `LoRARequest`s later. Use `--no-enable-moe-lora`
+to turn a stage YAML opt-in back off. Dense-only adapters need neither flag. On XPU,
+`--enable-moe-lora` alone does not install `LoRAConfig`: a startup
+`--lora-path` is still required, and without it the experts stay on the native
+XPU backend instead of moving to EMULATION.
+
+**Why a separate flag?** On AR/LLM stages, vLLM's `--enable-lora` enables
+runtime LoRA for the whole stage. On diffusion stages, the PEFT backend
+wraps dense layers when an adapter is loaded, so existing dense-only requests
+work without a startup flag. Routed experts need LoRA support before model
+loading because it affects kernel selection and token buffer allocation.
+Reusing `--enable-lora` would either disable dense adapters by default or
+give the same flag a different meaning on diffusion stages. The
+`--enable-moe-lora` flag controls only routed experts.
+
+!!! note "Migration"
+    Before this change, a MoE stage on the PEFT backend installed `lora_config`
+    by default, so request-time expert adapters worked with no flag. That
+    default covered non-quantized MoE, including BF16, and quantized MoE other
+    than native online MXFP4 or native ModelOpt NVFP4. Those FP4 paths also
+    installed `lora_config` when `moe_backend` was `marlin` on non-XPU devices.
+    XPU already left expert LoRA off unless a startup adapter was set, and it
+    still does: `--enable-moe-lora` alone does not opt XPU in. After
+    this change, request-time expert adapters on other platforms need
+    `--enable-moe-lora` or a startup `--lora-path` / `lora_path`. Sending one
+    without either raises
+    `MOE_LORA_UNAVAILABLE_ERROR`. `moe_backend`, including `marlin`, does not
+    enable expert LoRA.
+
 ### Global merged policy
 
 `--lora-application merged` with `--lora-backend peft` merges a single startup
@@ -20,6 +59,18 @@ not supported by this generic path.
 
 For adapter-only RL updates and memory/validation requirements, see
 [engine-side LoRA merge](../weight_transfer.md#engine-side-lora-merge).
+
+#### MAGI-2
+
+For a global policy, pass a PEFT adapter targeting the native BF16 matrices
+of the transformer. Use resident weights and `--lora-application merged`.
+Each TP rank selects its input columns of A or output rows of B before
+merging. SP can still distribute the expert banks. A key such as
+`base_model.model.transformer.block.layers.0.attention.linear_qkv.lora_B.weight`
+must span all packed QKV output rows across all modalities. Use the corresponding
+`lora_A.weight` for the input side. The dense and shared MLP projections
+also use their checkpoint row order. The loader rejects separate Q, K and V
+keys, per-expert factors and updates to the FP32 gates or routers.
 
 ### Fixed startup fusion before quantization (MiniMax-H3)
 
@@ -158,6 +209,20 @@ factor.
     [Turbo LoRA table](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#turbo-lora)
     for the declared `alpha` of every published artifact.
 
+### MiniMax-H3 FL2VA on Ascend 910B2
+
+On Ascend 910B2, runtime LoRA expansion for the standard unquantized BF16 FL2VA
+transformer (DiT tensor parallel size 1) is row-tiled automatically for 4,256 and
+4,312 flattened rows. Pass `--additional-config '{"minimax_h3_npu_lora_expand": false}'`
+to `vllm serve` to restore the original single `addmm`. Passing `true` widens tiling to
+4,096-6,144 rows that are divisible by 8; every other row count still uses the single
+`addmm`. Tiling also needs output slice widths of 5,376, 7,168 or 14,336 and a physical
+shrink buffer of 128 columns, which a smaller adapter can reach by occupying a slot
+allocated for a larger rank. Other shapes, compiled execution, epilogue-scaled
+projections and fused adapters keep the existing path; a request scale folded into B
+stays eligible, because MiniMax-H3 does not set `diffusion_lora_scale_in_epilogue`.
+Tiling can change BF16 rounding; verify output quality on your workload.
+
 ## Quick Start
 
 ### Offline Inference
@@ -252,6 +317,14 @@ adapter uses the same partitioning.
 ##### Supported pipelines
 
 For Qwen-Image and Wan pipelines, the distill backend calls `pipeline.load_lora_weights(...)` during worker initialization.
+
+For Diffusers-format Wan adapters, each pair of `lora_A.weight` and `lora_B.weight`
+must have the same floating-point dtype in the checkpoint, regardless of the scale.
+A layer's finite, scalar `.alpha` scales its weight update
+and any matching `lora_B.bias` by `alpha / rank`. Standalone bias deltas are independent.
+Layers without `.alpha` use a scale of 1. The loader checks the shapes of all active
+adapters before fusion. For files with a non-unit Diffusers scale, it also checks the fused
+values in the target precision before updating either transformer.
 
 | Pipeline | Supported distilled LoRA repo | Notes |
 | ---------- | -------------------------------- | ------- |
@@ -458,6 +531,18 @@ MiniMax-H3 supports the following few-step mechanisms:
   schedule; step execution requires it explicitly, because the step scheduler
   derives the total step count from the request before the adapter schedule is
   known.
+- **Pika H3 Flex adapter**: the `ref2va/` or `fl2va/` directory of
+  [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex)
+  (`manifest.json` next to `adapter.safetensors`), given as the only
+  `--lora-path` of a server started with the same `--task-type`, becomes the
+  server's fixed startup adapter at scale 1 and brings its own re-noising
+  sampler. `ref2va/` serves Ref2VA requests and `fl2va/` T2VA requests.
+  Requests run six transformer forwards and may send `num_inference_steps=6`
+  or omit it. The
+  adapter runs only as a runtime LoRA: `merged` and `startup-merge`
+  application, model-level CPU offload, layerwise offload and request-level
+  LoRAs are refused. See the
+  [MiniMax-H3 recipe](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#pika-h3-flex-six-step-adapter).
 
 FlashGen native adapters support `--lora-application runtime` (the default)
 and `startup-merge`.

@@ -1228,11 +1228,11 @@ def calculate_metrics(
             peak_memory_mb = float(getattr(outputs[i], defs.PEAK_MEMORY_MB, 0.0) or 0.0)
             if peak_memory_mb > 0:
                 peak_memories_mb.append(peak_memory_mb)
-            samples = getattr(outputs[i], "audio_continuity_samples", None)
-            if samples is None:
+            continuity_samples = getattr(outputs[i], "audio_continuity_samples", None)
+            if continuity_samples is None:
                 # Preserve explicit scalar samples from older backend adapters;
                 # unmeasured defaults are None, not a fabricated passing sample.
-                samples = [
+                continuity_samples = [
                     {
                         "audio_underrun_s": getattr(outputs[i], "audio_underrun_s", None),
                         "audio_continuity_ok": getattr(outputs[i], "audio_continuity_ok", None),
@@ -1243,7 +1243,7 @@ def calculate_metrics(
                         },
                     }
                 ]
-            for sample in samples:
+            for sample in continuity_samples:
                 underrun = sample.get("audio_underrun_s")
                 continuous = sample.get("audio_continuity_ok")
                 if (

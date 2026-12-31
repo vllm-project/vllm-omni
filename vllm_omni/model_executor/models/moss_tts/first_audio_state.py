@@ -18,7 +18,7 @@ class MossEarlyFirstAudioState:
         owner._first_audio_sender = None
 
     def set_sink(self, sink):
-        from vllm_omni.worker_v2.first_audio_sender import FirstAudioSender
+        from vllm_omni.worker.first_audio_sender import FirstAudioSender
 
         self.owner._first_audio_sender = FirstAudioSender(sink)
 

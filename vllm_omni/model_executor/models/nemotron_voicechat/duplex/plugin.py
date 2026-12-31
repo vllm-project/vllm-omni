@@ -86,7 +86,9 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "nvc_tools_signature",
         "nvc_function_response_generation",
         "nvc_function_response_batches",
+        "nvc_function_response_token_count",
         "nvc_function_response_floor_generation",
+        "nvc_tool_input_policy",
     }
 )
 
@@ -95,6 +97,16 @@ logger = init_logger(__name__)
 
 class NemotronVoiceChatClientRuntimeConfigError(DuplexRuntimeConfigError):
     pass
+
+
+def _tool_input_policy(config: DuplexSessionConfig) -> str:
+    extra = config.extra_body
+    policy = extra.get("tool_input_policy", "realtime")
+    if not isinstance(policy, str) or policy not in {"buffer", "realtime"}:
+        raise NemotronVoiceChatClientRuntimeConfigError("tool_input_policy must be buffer or realtime")
+    if policy == "buffer" and extra.get("silence_continuation") is False:
+        raise NemotronVoiceChatClientRuntimeConfigError("buffered tool input requires silence_continuation")
+    return str(policy)
 
 
 #: Bound batches awaiting worker ownership so per-append runtime snapshots
@@ -163,13 +175,24 @@ def _render_tool_prompt(instructions: str, tools: list[dict[str, object]]) -> st
     )
 
 
-def _render_tool_response(output: str) -> str:
-    """Serialize one Realtime function result using NVIDIA's function channel."""
+def _parse_tool_value(text: str) -> object:
     try:
-        value = json.loads(output)
+        return json.loads(text)
     except json.JSONDecodeError:
-        value = output
+        return text
+
+
+def _render_tool_response(output: str, call: Mapping[str, object] | None = None) -> str:
+    """Keep the single-result format unless two calls were pending together."""
+    value = _parse_tool_value(output)
+    if call is not None:
+        arguments = call.get("arguments")
+        if isinstance(arguments, str):
+            arguments = _parse_tool_value(arguments)
+        value = {"name": call["name"], "arguments": arguments, "output": value}
     payload = json.dumps([value], ensure_ascii=True, separators=(",", ":"))
+    if call is not None:
+        payload = payload.replace("<", r"\u003c")
     return f"<TOOL_RESPONSE>{payload}</TOOL_RESPONSE>"
 
 
@@ -257,6 +280,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
     private_runtime_config_keys = PRIVATE_RUNTIME_CONFIG_KEYS
     #: One silence continuation unit is one 80 ms acoustic frame at 16 kHz.
     silence_continuation_samples = NEMOTRON_VOICECHAT_FRAME_SAMPLES
+    auto_response_max_continuation_units = 128
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
@@ -418,6 +442,20 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
     def create_session_state(self) -> DefaultDuplexModelSessionState:
         return DefaultDuplexModelSessionState(audio_buffer=NemotronVoiceChatPcmAppendBuffer())
 
+    def buffers_native_tool_input(self, config: DuplexSessionConfig) -> bool:
+        return bool(config.extra_body.get("realtime_tools")) and _tool_input_policy(config) == "buffer"
+
+    def native_tool_input_mode(
+        self, request_id: str | None, runtime_config: Mapping[str, object], *, pending_calls: bool
+    ) -> str:
+        return self.data_plane.tool_input_mode(request_id, runtime_config, pending_calls=pending_calls)
+
+    def native_tool_input_step_finished(self, metadata: Mapping[str, object]) -> bool:
+        return metadata.get("nvc_function_token") is not None
+
+    def native_tool_input_injection_units(self, runtime_config: Mapping[str, object]) -> int:
+        return int(runtime_config.get("nvc_function_response_token_count", 0))
+
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return nemotron_voicechat_capabilities(max_sessions=max_sessions)
 
@@ -460,6 +498,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         # the rendered prompt token ids enter Stage-0 KV.
         runtime["instructions"] = instructions
         runtime["nvc_tools_signature"] = tools_signature
+        runtime["nvc_tool_input_policy"] = _tool_input_policy(config)
         self.data_plane.configure_runtime(runtime, tokenizer=tokenizer)
         return runtime
 
@@ -490,6 +529,13 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         runtime = deepcopy(dict(current))
         instructions = str(config.instructions or _DEFAULT_SYSTEM_PROMPT)
         _, tools_signature = _normalized_tools(config)
+        if tools_signature != "[]" and current.get(
+            "nvc_tool_input_policy", _tool_input_policy(config)
+        ) != _tool_input_policy(config):
+            raise NemotronVoiceChatClientRuntimeConfigError(
+                "Nemotron VoiceChat tool_input_policy cannot change in a session"
+            )
+        runtime["nvc_tool_input_policy"] = _tool_input_policy(config)
         # The system/tool prompt is already resident in Stage-0 KV. Updating it
         # without a new epoch would make the advertised config disagree with
         # model state, so reject such updates explicitly.
@@ -543,9 +589,11 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 "function_call_output requires a string output",
                 code="invalid_function_call_output",
             )
-        return self._queue_function_response(current, output)
+        return self._queue_function_response(current, output, call=item if item.get("overlapped") else None)
 
-    def _queue_function_response(self, current: Mapping[str, object], output: str) -> dict[str, object]:
+    def _queue_function_response(
+        self, current: Mapping[str, object], output: str, *, call: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
         """Tokenize one function-channel response and queue it for a later frame."""
         tokenizer_ref = current.get("nvc_tokenizer_ref")
         cached = self._tokenizers.get(str(tokenizer_ref)) if tokenizer_ref else None
@@ -557,7 +605,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             )
         response_token_ids = list(
             tokenizer.encode(
-                _render_tool_response(output),
+                _render_tool_response(output, call),
                 add_special_tokens=False,
             )
         )
@@ -582,6 +630,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         batches = [*batches, {"generation": generation, "token_ids": token_ids}]
         runtime["nvc_function_response_generation"] = generation
         runtime["nvc_function_response_batches"] = batches
+        runtime["nvc_function_response_token_count"] = self.native_tool_input_injection_units(current) + len(token_ids)
         return runtime
 
     def runtime_config_after_model_output(

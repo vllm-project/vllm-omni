@@ -186,7 +186,7 @@ def test_chat_partial_stream_failure_has_no_continuity_sample(monkeypatch):
 
 
 def speech_request():
-    return RequestFuncInput(
+    return patch.MixRequestFuncInput(
         model="test",
         model_name="test",
         prompt="hello",
@@ -487,3 +487,41 @@ def pcm_delta(response_id, duration):
         "sample_rate_hz": 24000,
         "delta": base64.b64encode(bytes(round(duration * 48000))).decode(),
     }
+
+
+def test_chat_sse_error_discards_partial_audio(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(patch.time, "perf_counter", lambda: clock[0])
+    chunks = [(1.0, sse_audio(wav_chunk())), (2.0, b'data: {"error":{"message":"failed","code":400}}\n\n')]
+    request = speech_request()
+    request.api_url = "http://unused/v1/chat/completions"
+    output = asyncio.run(
+        patch.async_request_openai_chat_omni_completions(request, Session(lambda **kw: Response(clock, chunks)))
+    )
+    assert not output.success
+    assert not output.audio_continuity_samples
+
+
+def test_long_video_forwards_measured_replies(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.benchmarks.duplex import long_video_runner
+
+    sample = {"response_id": "a", "audio_underrun_s": 0.25}
+
+    async def run(*args, **kwargs):
+        return {
+            "text": "A",
+            "output_tokens": 1,
+            "request_metrics": [{"audio_continuity": sample}, {}],
+            "session_metrics": {},
+        }
+
+    monkeypatch.setattr(long_video_runner, "run_video_question", run)
+    request = speech_request()
+    request.long_video_sample = SimpleNamespace(case=None, fps=1, max_edge=336, timeout_s=1)
+    output = asyncio.run(
+        patch.request_long_video(request, patch.MixRequestFuncOutput(), headers={}, pbar=None, total_timeout_s=1)
+    )
+    assert output.success, output.error
+    assert output.audio_continuity_samples == [sample]

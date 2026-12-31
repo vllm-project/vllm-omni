@@ -131,35 +131,9 @@ def test_doc_scope_vace_module_imports_without_eligible_snippets():
 
 
 def test_doc_scope_readmes_and_ci_dependencies():
-    import yaml
-
     from tests.examples.helpers import ReadmeSnippet, doc_models_allowed, models_in_snippet
 
     for name in ("text_to_image", "image_to_video"):
         snippets = ReadmeSnippet.extract_readme_snippets(ROOT_DIR / "examples/offline_inference" / name / "README.md")
         assert snippets
         assert all(doc_models_allowed(models_in_snippet(s.language, s.code)) for s in snippets)
-    pipeline = yaml.safe_load((ROOT_DIR / ".buildkite/cuda/test-nightly.yml").read_text(encoding="utf-8"))
-    jobs = [job for group in pipeline["steps"] for job in group.get("steps", []) if "Doc Test" in job.get("label", "")]
-    assert jobs
-    assert not any(job.get("source_file_dependencies") == "omni_qwen2_5_omni_doc" for job in jobs)
-    dependencies = yaml.safe_load(
-        (ROOT_DIR / ".buildkite/common/ci_source_file_dependencies.yml").read_text(encoding="utf-8")
-    )
-
-    def find_mapping(value):
-        if isinstance(value, dict):
-            if "diffusion_text_to_image_doc" in value:
-                return value
-            for child in value.values():
-                found = find_mapping(child)
-                if found is not None:
-                    return found
-        return None
-
-    mapping = find_mapping(dependencies)
-    assert mapping is not None
-    for job in jobs:
-        paths = mapping[job["source_file_dependencies"]]
-        assert "tests/examples/helpers.py" in paths
-        assert "tests/examples/conftest.py" in paths

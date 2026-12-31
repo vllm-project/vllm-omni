@@ -162,3 +162,24 @@ def test_continuity_reaches_session_rows_without_server_timing_metrics():
     assert samples["a"]["audio_underrun_ratio"] == pytest.approx(1 / 3)
     assert samples["a"]["audio_underrun_events_per_minute"] == pytest.approx(240)
     assert samples["b"]["audio_underrun_s"] == 0
+
+
+def test_ga_output_format_and_packet_clock_override_collector_defaults():
+    session = {"output_audio_format": None, "audio": {"output": {"format": {"type": "audio/pcm", "rate": 16000}}}}
+    packet = {**audio("a", rate=16000), "sample_rate_hz": None}
+    events = [
+        {"type": "session.created", "session": session},
+        {**packet, "_client_packet_received_at_s": 1.0},
+        {"type": "session.updated", "session": {"audio": {"output": {"format": None, "sample_rate_hz": None}}}},
+        {**packet, "_client_packet_received_at_s": 1.3},
+        done("a"),
+    ]
+    row = collect_duplex_audio_continuity(events, [0, 2, 2, 2, 3])["a"]
+    assert row["audio_duration_s"] == pytest.approx(0.2)
+    assert row["total_underrun_s"] == pytest.approx(0.2)
+
+
+def test_ga_non_pcm_output_is_unmeasured():
+    session = {"audio": {"output": {"format": {"type": "audio/g711_ulaw"}}}}
+    events = [{"type": "session.updated", "session": session}, audio("a"), done("a")]
+    assert collect_duplex_audio_continuity(events, [0, 1, 2]) == {}
