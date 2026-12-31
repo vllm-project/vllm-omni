@@ -473,3 +473,22 @@ def test_codec_release_loading_confinement_and_5latent_decode(tmp_path, monkeypa
     assert aud_calls[0] == 3 and seen_t == [5, 5, 5, 5, 5, 5] and enc_shapes == [(2, 22667), (2, 22667), (2, 22666)]
     with pytest.raises(ValueError, match="not admitted"):
         rp._decode_block(codec_mod.DuoCodecBlock("s0", 0, 3, torch.zeros(24, 5, 2, 2), torch.zeros(2, 32, 29)))
+
+
+def test_export_cli_positional_parsing(monkeypatch):
+    import tools.export_duo_causal_adapter as export_mod
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    monkeypatch.setattr(export_mod, "export_dcp_adapter", lambda *a, **kw: calls.append(("export", a)))
+    monkeypatch.setattr(export_mod, "check_realization_load", lambda *a, **kw: calls.append(("check", a)))
+    export_mod.main(["--check-load", "ckpt", "ad.safetensors"])
+    export_mod.main(["ckpt", "bb", "out.safetensors"])
+    export_mod.main(["--check-load", "ckpt", "bb", "out.safetensors"])
+    assert calls == [
+        ("check", (Path("ckpt"), Path("ad.safetensors"))),
+        ("export", (Path("ckpt"), Path("bb"), Path("out.safetensors"))),
+        ("export", (Path("ckpt"), Path("bb"), Path("out.safetensors"))),
+        ("check", (Path("ckpt"), Path("out.safetensors"))),
+    ]
+    with pytest.raises(SystemExit):
+        export_mod.main(["ckpt", "only_two_args"])

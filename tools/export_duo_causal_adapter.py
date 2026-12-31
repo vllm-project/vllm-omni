@@ -154,30 +154,39 @@ def check_realization_load(
     return plan
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     import argparse
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path, help="Duo causal-base root, realization/, or realization/dcp/")
-    p.add_argument("backbone", type=Path, nargs="?", help="Path to original Duo backbone directory (for export)")
-    p.add_argument("output", type=Path, help="Output (or existing, with --check-load) adapter safetensors path")
+    p.add_argument("target", type=Path, help="Backbone dir (export) or existing adapter path (with --check-load)")
+    p.add_argument("output", type=Path, nargs="?", help="Output adapter safetensors path when exporting with backbone")
     p.add_argument("--check-load", action="store_true", help="Verify standalone Realization load after/without export")
     p.add_argument("--deploy-config", default="vllm_omni/deploy/duo_causal.yaml")
     p.add_argument("--tensor-parallel-size", type=int, default=1)
     p.add_argument("--no-verify-hashes", action="store_true")
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.output is not None:
+        backbone: Path | None = args.target
+        output = args.output
+    elif args.check_load:
+        backbone, output = None, args.target
+    else:
+        p.error("backbone and output paths are required unless --check-load is specified")
     try:
-        if args.backbone is not None:
-            export_dcp_adapter(args.checkpoint, args.backbone, args.output, verify_hashes=not args.no_verify_hashes)
+        if backbone is not None:
+            export_dcp_adapter(args.checkpoint, backbone, output, verify_hashes=not args.no_verify_hashes)
         if args.check_load:
             check_realization_load(
                 args.checkpoint,
-                args.output,
+                output,
                 deploy_config=args.deploy_config,
                 tensor_parallel_size=args.tensor_parallel_size,
                 verify_hashes=not args.no_verify_hashes,
             )
-        elif args.backbone is None:
-            p.error("backbone path is required unless --check-load is specified")
     except DuoBundleError as exc:
         raise SystemExit(f"invalid Duo causal-base bundle: {exc}") from exc
+
+
+if __name__ == "__main__":
+    main()
