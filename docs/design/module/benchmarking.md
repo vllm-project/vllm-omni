@@ -164,6 +164,11 @@ matching baseline. Existing `--assert-baseline` callers retain their warning and
 skip behavior for missing calibration. Baselines are selected by runtime device
 labels; a pytest selection marker does not establish physical hardware identity.
 
+A DFX sweep with `require_audio_coverage: true` checks every measured request
+at each concurrency. Each request must produce positive, finite audio duration,
+time to first packet and real-time factor, even when the hardware has no
+calibrated performance baseline.
+
 In Buildkite, a DFX pytest run exits with status 42 when all reported failures
 are performance metrics exceeding baseline thresholds. Hardware steps using
 the shared retry policy and opted-in AMD nightly steps rerun the job up to twice

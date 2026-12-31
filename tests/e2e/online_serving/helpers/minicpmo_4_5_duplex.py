@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 import wave
+from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,7 +141,7 @@ def demo_args(
     *,
     omni_server,
     input_wav: Path,
-    ref_audio: Path,
+    ref_audio: Path | None,
     output_dir: Path,
 ) -> SimpleNamespace:
     return SimpleNamespace(
@@ -148,7 +149,7 @@ def demo_args(
         model=omni_server.model,
         session_id=f"duplex-ci-single-{uuid.uuid4().hex}",
         input_wav=str(input_wav),
-        ref_audio=str(ref_audio),
+        ref_audio=str(ref_audio) if ref_audio else None,
         turn_input_wav=[],
         output_dir=str(output_dir),
         output_audio_format="pcm16",
@@ -177,16 +178,16 @@ def multi_session_args(
     *,
     omni_server,
     input_wav: Path,
-    ref_audio: Path,
+    ref_audio: Path | None,
     output_dir: Path,
     response_required: bool,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> Namespace:
+    return Namespace(
         url=realtime_url(omni_server),
         model=omni_server.model,
         sessions=2,
         input_wav=str(input_wav),
-        ref_audio=str(ref_audio),
+        ref_audio=str(ref_audio) if ref_audio else None,
         session_input_wav=[],
         session_expected_token=[],
         turn_input_wav=[],

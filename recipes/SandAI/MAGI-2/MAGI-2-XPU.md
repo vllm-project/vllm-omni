@@ -1,7 +1,9 @@
 # MAGI-2 on Intel XPU
 
-Use eight Intel GPU D-series cards with 160 GB each, vLLM 0.35.0 for XPU
-and `vllm-xpu-kernels` with the Xe3P fused gate/up MoE kernel.
+Use eight Intel GPU D-series cards with 160 GB each and
+`vllm-xpu-kernels` with the Xe3P fused gate/up MoE kernel. Follow the
+[XPU source installation guide](../../../docs/getting_started/installation/gpu/xpu.inc.md)
+for the vLLM version that matches your checkout.
 Both configurations load the [BF16 checkpoint](README.md#prepare-the-checkpoint).
 The tested oneCCL build needs `CCL_SYCL_CCL_BARRIER=1` to prevent hangs.
 Keep one VAE decoder. Tiled decoding across eight cards failed on some requests.
@@ -52,5 +54,5 @@ and [check both streams](MAGI-2-requests.md#check-the-output).
 ## Validation
 
 Both configurations were tested with the [ten-second D05 caption](MAGI-2-requests.md#text-variations),
-the original BF16 checkpoint, 16 steps and seed 42. Only text requests
+vLLM 0.35.0 for XPU, the original BF16 checkpoint, 16 steps and seed 42. Only text requests
 have been tested. MXFP8 results can vary even with the same seed.

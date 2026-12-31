@@ -42,6 +42,30 @@ from .s2mel.modules.flow_matching import build_cfm_unpad_data
 
 logger = init_logger(__name__)
 
+DEFAULT_OUTPUT_SAMPLE_RATE = 22050
+TAIL_FADE_MS = 20.0
+
+
+def fade_out_tail(
+    wav: torch.Tensor,
+    sample_rate: int,
+    fade_ms: float = TAIL_FADE_MS,
+) -> torch.Tensor:
+    """Apply a raised-cosine fade-out over the last ``fade_ms`` milliseconds.
+
+    Prevents audible clicks when generation stops early at a non-zero
+    waveform sample.
+    """
+    if wav.ndim == 0 or wav.numel() == 0 or fade_ms <= 0 or sample_rate <= 0:
+        return wav
+    n = min(int(sample_rate * fade_ms / 1000.0), wav.shape[-1])
+    if n <= 1:
+        return wav
+    ramp = 0.5 * (1.0 + torch.cos(torch.linspace(0.0, math.pi, n, device=wav.device, dtype=torch.float32)))
+    out = wav.clone()
+    out[..., -n:] = (out[..., -n:].to(torch.float32) * ramp).to(wav.dtype)
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Lazy loaders for external models
@@ -327,7 +351,7 @@ class IndexTTS2S2MelDecoder(nn.Module):
                 text_hidden_states=None,
                 multimodal_outputs={
                     "audio": dummy_audio,
-                    "sr": torch.tensor(22050, dtype=torch.int32),
+                    "sr": torch.tensor(self._output_sample_rate(), dtype=torch.int32),
                 },
             )
 
@@ -609,12 +633,14 @@ class IndexTTS2S2MelDecoder(nn.Module):
             voc_dtype = torch.bfloat16 if (self.s2mel_vocoder_bf16 and device.type == "cuda") else torch.float32
             bigvgan = _load_bigvgan(vocoder_name, device, voc_dtype)
             vocode = self._get_vocoder_runner(bigvgan, device, voc_dtype)
+            sample_rate = self._output_sample_rate()
             with torch.no_grad():
                 wavs = self._vocode_mels(
                     mels=mel,
                     vocode=vocode,
                     voc_dtype=voc_dtype,
                 )
+                wavs = [fade_out_tail(w, sample_rate) for w in wavs]
         wav: torch.Tensor | list[torch.Tensor] = wavs[0] if len(wavs) == 1 else wavs
 
         # Keep the public vLLM-Omni audio contract as normalized float. This is
@@ -625,10 +651,11 @@ class IndexTTS2S2MelDecoder(nn.Module):
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "[S2Mel] step6 BigVGAN done → wav=%s min=%.1f max=%.1f sr=22050",
+                "[S2Mel] step6 BigVGAN done → wav=%s min=%.1f max=%.1f sr=%d",
                 wav.shape if isinstance(wav, torch.Tensor) else [w.shape for w in wav],
                 wav.min().item() if isinstance(wav, torch.Tensor) else min(w.min().item() for w in wav),
                 wav.max().item() if isinstance(wav, torch.Tensor) else max(w.max().item() for w in wav),
+                sample_rate,
             )
 
         if isinstance(wav, list):
@@ -647,9 +674,13 @@ class IndexTTS2S2MelDecoder(nn.Module):
             text_hidden_states=None,
             multimodal_outputs={
                 "audio": audio_cpu,
-                "sr": torch.tensor(22050, dtype=torch.int32),
+                "sr": torch.tensor(sample_rate, dtype=torch.int32),
             },
         )
+
+    def _output_sample_rate(self) -> int:
+        sample_rate = getattr(getattr(self, "config", None), "output_sample_rate", None)
+        return int(sample_rate) if sample_rate else DEFAULT_OUTPUT_SAMPLE_RATE
 
     def compute_logits(self, hidden_states: Any, sampling_metadata: Any = None) -> None:
         return None

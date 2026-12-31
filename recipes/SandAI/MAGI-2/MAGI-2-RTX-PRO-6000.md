@@ -27,7 +27,7 @@ VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=1800 \
 
 ## Four-second requests on eight GPUs
 
-We timed one request per input after warmup with MAGI-2-Dev at 1280×720,
+We timed one request per input after warmup with `sand-ai/MAGI-2` at 1280×720,
 25 fps and 16 steps.
 
 | Input | Dense | Sol-Attn |

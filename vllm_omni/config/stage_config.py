@@ -56,6 +56,7 @@ _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset(
         "requires_full_payload_input",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
+        "supports_local_pd_rotation",
     }
 )
 
@@ -475,6 +476,7 @@ class StagePipelineConfig:
     final_output_type: str | None = None
     owns_tokenizer: bool = False
     requires_multimodal_data: bool = False
+    supports_transcription: bool = False
     hf_config_name: str | None = None
     engine_output_type: str | None = None
     model_arch: str | None = None
@@ -583,6 +585,18 @@ class StagePipelineConfig:
 
 
 @dataclass(frozen=True)
+class PipelineCapabilities:
+    """Scheduler and chat behavior declared by the selected pipeline."""
+
+    local_pd_rotation: bool = False
+    chat_reference_audio_key: str | None = None
+    completion_audio_handoff: bool = False
+
+    def allows_pd_rotation(self, stage: StagePipelineConfig) -> bool:
+        return self.local_pd_rotation and stage.model_stage == "llm"
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Complete pipeline topology for a model (frozen)."""
 
@@ -641,6 +655,7 @@ class PipelineConfig:
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
+    capabilities: PipelineCapabilities = PipelineCapabilities()
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -854,6 +869,8 @@ class StageDeployConfig:
     dlo_use_allgather: bool | None = None
     dlo_chunk_size_mb: int | None = None
     dlo_resident_layers: int | None = None
+    mh_moe_num_head_groups: int | None = None
+    mh_moe_prefetch_overlap_layers: int | None = None
     host_weight_runtime_mode: str | None = None
     host_weight_runtime_root: str | None = None
     dlo_host_registration_limit_gib: float | None = None
@@ -1965,6 +1982,7 @@ def _build_engine_args(
         engine_args["supports_running_prefix_cache_reset"] = False
     if ps.execution_type is StageExecutionType.LLM_AR and ps.recompute_preemption != "allow":
         engine_args["recompute_preemption"] = ps.recompute_preemption
+    engine_args["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(ps)
     engine_args["scheduling_metadata_adapter"] = ps.scheduling_metadata_adapter
     if ps.scheduler_window_policy is not None:
         engine_args["scheduler_window_policy"] = ps.scheduler_window_policy
