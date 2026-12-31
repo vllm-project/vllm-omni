@@ -46,6 +46,7 @@ from vllm_omni.core.sched.streaming_session import (
     try_native_downstream_prompt_update,
     try_window_policy_update,
 )
+from vllm_omni.core.sched.talker_kstep_stats import TalkerKStepStats
 from vllm_omni.core.sched.utils import (
     free_kv_blocks_in_physical_order,
 )
@@ -202,6 +203,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     max_num_scheduled_tokens: int
     prefill_capacity_bound: bool
 
+    _talker_kstep_stats: TalkerKStepStats | None = None
     _dtps: DTPSScheduler | None = None
     _pd_rotator: LocalPDRotator | None = None
     input_ready: Callable[[str, dict[str, Any]], bool] | None = None
@@ -357,6 +359,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
+        if "talker_kstep_stats_interval" in extra and self._talker_kstep_armed():
+            interval = extra["talker_kstep_stats_interval"]
+            if type(interval) is not int or interval < 0:
+                raise ValueError("talker_kstep_stats_interval must be a positive integer or 0 to disable")
+            if interval > 0:
+                self._talker_kstep_stats = TalkerKStepStats(interval)
         self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
@@ -1048,6 +1056,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             else:
                 widths.add(delta)
         uneven = len(widths) > 1
+        stats = getattr(self, "_talker_kstep_stats", None)
+        if stats is not None and starved_req_ids:
+            stats.context_limited.update(starved_req_ids)
         if not prefill_pending and not uneven:
             return
         # A request too close to max_model_len to carry the padded width
@@ -1082,6 +1093,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         for req in self.running:
             if req.spec_token_ids:
                 req.spec_token_ids = []
+                if stats is not None:
+                    if prefill_pending:
+                        stats.cleared[req.request_id] = "prefill_pending"
+                    elif starved_req_ids:
+                        stats.cleared[req.request_id] = "context_limit"
+                    else:
+                        stats.cleared[req.request_id] = "span_mismatch"
 
     def _uses_duplex_verifier(self) -> bool:
         config = getattr(self, "vllm_config", None)
@@ -1141,8 +1159,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     scheduler_output.num_scheduled_tokens[req_id] -= len(drafts)
                     scheduler_output.total_num_scheduled_tokens -= len(drafts)
                 scheduler_output.scheduled_spec_decode_tokens.clear()
-        self._enforce_kstep_span_uniformity(scheduler_output)
+        rewrite = self._enforce_kstep_span_uniformity(scheduler_output)
         self._trim_minicpmo45_terminal_drafts(scheduler_output)
+        if self._talker_kstep_stats is not None:
+            self._talker_kstep_stats.record(scheduler_output, self.requests, rewrite)
         if self._window_policy is not None:
             self._window_policy.before_book(self.requests, scheduler_output)
         super()._update_after_schedule(scheduler_output)
@@ -1541,6 +1561,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # steady-state K-step request) must not carry the K-step drafts --
         # the multi-frame loop requires uniform decode spans and the runner
         # refuses the rest.
+        if self._talker_kstep_stats is not None:
+            self._talker_kstep_stats.reset_guard()
         prefill_admission_deferred = self._should_defer_waiting_admission()
         coalesce_talker_refill = self._should_coalesce_talker_refill()
         if coalesce_talker_refill:
