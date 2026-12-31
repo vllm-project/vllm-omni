@@ -123,6 +123,21 @@ def test_s2v_clip_generators_preserve_main_seed_per_clip_behavior() -> None:
     assert generators[2] is explicit_generator
 
 
+@pytest.mark.parametrize(("params", "expected"), [({}, 80), ({"num_frames": 1}, 80), ({"num_frames": 40}, 40)])
+def test_s2v_forward_resolves_infer_frames_before_audio_encoding(params, expected) -> None:
+    pipeline = _make_s2v_validation_pipeline()
+    pipeline._DEFAULT_INFER_FRAMES = Wan22S2VPipeline._DEFAULT_INFER_FRAMES
+    request = SimpleNamespace(
+        request_id="s2v",
+        prompt={"prompt": "test", "multi_modal_data": {"audio": np.zeros(16000, dtype=np.float32)}},
+        sampling_params=OmniDiffusionSamplingParams(**params),
+    )
+    with patch.object(pipeline, "encode_audio", side_effect=StopIteration) as encode_audio:
+        with pytest.raises(StopIteration):
+            pipeline.forward(DiffusionRequestBatch(requests=[request]))
+    assert encode_audio.call_args.kwargs["infer_frames"] == expected
+
+
 def test_s2v_forward_rejects_different_num_repeat() -> None:
     pipeline = _make_s2v_validation_pipeline()
     pipeline.encode_audio = lambda *args, **kwargs: (torch.zeros(1, 1, 2, 16), 2, 16)  # type: ignore[method-assign]

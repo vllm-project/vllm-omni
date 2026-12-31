@@ -106,6 +106,12 @@ Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
 | `lora` | string | null | JSON-encoded LoRA configuration object |
 | `extra_params` | string | null | JSON-encoded object for additional model-specific parameters |
 
+Single-frame support depends on the pipeline. Wan T2V honors an explicit
+`num_frames=1`. Some pipelines, including Sana Video, ABot-World, LingBot-Video,
+Vidu S3 and full MAGI-2, can treat a sampling value of `1` as unspecified.
+For example, full MAGI-2 defaults to 10 seconds when called directly with
+`num_frames=1` and no duration. The HTTP API applies its own duration planning.
+
 ### Create Response
 
 `POST /v1/videos` returns a job record:

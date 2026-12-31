@@ -10,6 +10,7 @@ import io
 import json
 import multiprocessing
 import os
+import sys
 import threading
 import time
 from collections import UserDict
@@ -5955,6 +5956,9 @@ def test_a_cancel_waits_for_a_stalled_latent_reservation_and_leaves_no_file(
 
 
 def test_a_forked_child_runs_latent_file_operations_on_its_own_thread():
+    if sys.platform == "win32":
+        return pytest.skip("Windows does not support fork")
+
     async def on_latent_files(value):
         return await video_generation_helpers._on_latent_files(int, value)
 
