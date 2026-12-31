@@ -324,6 +324,7 @@ class TestWorkerWrapperBaseInitialization:
         assert "worker_extension_class='Extension'" in message
         assert "worker_extension_module='private.module'" in message
         assert "error_type='AssertionError'" in message
+        assert "private extension config" not in message
         assert "pipeline_class=" not in message
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__suppress_context__ is True

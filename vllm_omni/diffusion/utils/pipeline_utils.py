@@ -17,7 +17,14 @@ class CustomPipelineConfigError(ValueError):
 
 
 def _qualified_identity(value: object) -> tuple[str, str]:
-    """Return safe class and module labels without rendering arbitrary values."""
+    """Return safe class and module labels without rendering arbitrary values.
+
+    Args:
+        value: A qualified name, class, or other configuration value.
+
+    Returns:
+        A pair containing a class label and module label.
+    """
     if isinstance(value, str):
         module, separator, name = value.rpartition(".")
         return (name if separator else value, module if separator else "<unknown>")
@@ -33,14 +40,29 @@ def _config_error(
     *,
     extension_ref: object | None = None,
     error_type: str | None = None,
+    include_pipeline: bool = True,
 ) -> CustomPipelineConfigError:
-    pipeline_name, pipeline_module = _qualified_identity(pipeline_ref)
-    details = [
-        "Invalid custom diffusion pipeline configuration.",
-        f"pipeline_class={pipeline_name!r}",
-        f"module={pipeline_module!r}",
-        f"missing_fields={', '.join(missing_fields)}",
-    ]
+    """Build an error using safe identity labels and contract fields.
+
+    Args:
+        pipeline_ref: The configured pipeline reference or extension reference.
+        missing_fields: Constructor, import, or hook fields that failed checks.
+        extension_ref: An extension reference to include when available.
+        error_type: The ordinary exception class name, without its message.
+        include_pipeline: Whether to include pipeline identity fields.
+
+    Returns:
+        A sanitized custom pipeline configuration error.
+    """
+    if include_pipeline:
+        pipeline_name, pipeline_module = _qualified_identity(pipeline_ref)
+        details = [
+            "Invalid custom diffusion pipeline configuration.",
+            f"pipeline_class={pipeline_name!r}",
+            f"module={pipeline_module!r}",
+        ]
+    else:
+        details = ["Invalid custom diffusion worker extension configuration."]
     if extension_ref is not None:
         extension_name, extension_module = _qualified_identity(extension_ref)
         details.extend(
@@ -49,41 +71,52 @@ def _config_error(
                 f"worker_extension_module={extension_module!r}",
             ]
         )
-    if error_type is not None:
-        details.append(f"error_type={error_type!r}")
-    return CustomPipelineConfigError("; ".join(details))
-
-
-def _extension_config_error(
-    extension_ref: object,
-    missing_fields: tuple[str, ...],
-    *,
-    error_type: str | None = None,
-) -> CustomPipelineConfigError:
-    extension_name, extension_module = _qualified_identity(extension_ref)
-    details = [
-        "Invalid custom diffusion worker extension configuration.",
-        f"worker_extension_class={extension_name!r}",
-        f"worker_extension_module={extension_module!r}",
-        f"missing_fields={', '.join(missing_fields)}",
-    ]
+    details.append(f"missing_fields={', '.join(missing_fields)}")
     if error_type is not None:
         details.append(f"error_type={error_type!r}")
     return CustomPipelineConfigError("; ".join(details))
 
 
 def _resolve_qualified_object(qualified_name: str, *, worker_extension: bool = False) -> object:
-    """Resolve one import path and sanitize every ordinary import exception."""
+    """Resolve one class reference and sanitize ordinary import exceptions.
+
+    Args:
+        qualified_name: The configured module and object name.
+        worker_extension: Whether the reference identifies an extension.
+
+    Returns:
+        The object resolved from the qualified name.
+
+    Raises:
+        CustomPipelineConfigError: The import failed; the cause text is suppressed.
+    """
     try:
         return resolve_obj_by_qualname(qualified_name)
     except Exception as exc:
         error_type = type(exc).__name__
         if worker_extension:
-            raise _extension_config_error(qualified_name, ("import",), error_type=error_type) from None
+            raise _config_error(
+                qualified_name,
+                ("import",),
+                extension_ref=qualified_name,
+                error_type=error_type,
+                include_pipeline=False,
+            ) from None
         raise _config_error(qualified_name, ("import",), error_type=error_type) from None
 
 
 def resolve_custom_pipeline_cls(custom_pipeline_args: Mapping[str, object] | None) -> type | None:
+    """Resolve the optional custom pipeline reference in loader arguments.
+
+    Args:
+        custom_pipeline_args: Pipeline loader arguments, if configured.
+
+    Returns:
+        The resolved class, or ``None`` when no custom pipeline was selected.
+
+    Raises:
+        CustomPipelineConfigError: The value cannot resolve to a class.
+    """
     if not custom_pipeline_args or "pipeline_class" not in custom_pipeline_args:
         return None
 
@@ -100,7 +133,14 @@ def resolve_custom_pipeline_cls(custom_pipeline_args: Mapping[str, object] | Non
 
 
 def _constructor_missing_fields(pipeline_cls: type) -> tuple[str, ...]:
-    """Find fields that prevent the loader's keyword constructor call."""
+    """Find fields that prevent the loader's keyword constructor call.
+
+    Args:
+        pipeline_cls: The resolved pipeline class.
+
+    Returns:
+        Constructor field labels for a failed bind, or an empty tuple.
+    """
     try:
         signature = inspect.signature(pipeline_cls)
     except (TypeError, ValueError):
@@ -141,17 +181,40 @@ def _constructor_missing_fields(pipeline_cls: type) -> tuple[str, ...]:
 
 
 def _resolve_worker_extension_cls(extension_ref: str | type) -> type:
+    """Resolve and type-check a worker extension class reference.
+
+    Args:
+        extension_ref: A qualified class name or already imported class.
+
+    Returns:
+        The resolved extension class.
+
+    Raises:
+        CustomPipelineConfigError: The reference fails to resolve to a class.
+    """
     if isinstance(extension_ref, str):
         extension_cls = _resolve_qualified_object(extension_ref, worker_extension=True)
     else:
         extension_cls = extension_ref
     if not isinstance(extension_cls, type):
-        raise _extension_config_error(extension_ref, ("worker_extension_class (class)",))
+        raise _config_error(
+            extension_ref,
+            ("worker_extension_class (class)",),
+            extension_ref=extension_ref,
+            include_pipeline=False,
+        )
     return extension_cls
 
 
 def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...]:
-    """Check that the extension hook accepts an instance, class, or static call."""
+    """Check that the hook accepts the synchronous call made by the wrapper.
+
+    Args:
+        extension_cls: The resolved worker extension class.
+
+    Returns:
+        A field label when the hook is missing, async, or cannot bind, else empty.
+    """
     descriptor = inspect.getattr_static(extension_cls, "re_init_pipeline", None)
     hook = getattr(extension_cls, "re_init_pipeline", None)
     if not callable(hook):
