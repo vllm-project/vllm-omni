@@ -28,6 +28,7 @@ Defined in `vllm_omni/metrics/prometheus.py`. Track request lifecycle across the
 | `vllm_omni:num_requests_running` | Gauge | `model_name` | Pipeline-global in-flight requests (dispatched to engine, not yet finalized) |
 | `vllm_omni:num_requests_waiting` | Gauge | `model_name` | Requests waiting in the Orchestrator queue |
 | `vllm_omni:requests_success_total` | Counter | `model_name`, `finished_reason` | Total requests by completion reason. `finished_reason` ∈ {`stop`, `length`, `abort`, ...} mirroring upstream `vllm:request_success_total`; aborts cover client disconnect / cancellation paths in addition to upstream `FinishReason.ABORT` |
+| `vllm_omni:watermark_requests_total` | Counter | `model_name`, `modality`, `status` | Finished requests by watermark status for each applicable modality. |
 
 ### Latency
 

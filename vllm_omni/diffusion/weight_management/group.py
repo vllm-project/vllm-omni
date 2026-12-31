@@ -62,6 +62,7 @@ class RoundMessage:
         pending: WeightManagementError | None,
         payload: object | None,
     ) -> RoundMessage:
+        """Encode a pending failure without advertising a successful payload."""
         if pending is not None:
             return cls(point=point, rank=rank, ok=False, error=pending.summary(), payload=None)
         return cls(point=point, rank=rank, ok=True, error=None, payload=payload)
@@ -69,11 +70,12 @@ class RoundMessage:
 
 @dataclass(frozen=True)
 class Point0Payload:
-    """Point-0 payload: node-local record, rank coordinates, and deployment ID claim."""
+    """Point-0 local facts, deployment claim and fresh rank-0 startup owner proposal."""
 
     record: LocalRecord
     coordinates: RankCoordinates
     deployment: tuple[str, bool]
+    startup_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,7 @@ class GroupConfirmation:
         cpu_group: ProcessGroup | None = None,
         timeout_seconds: float | None = None,
     ) -> None:
+        """Bind replica Gloo coordinates and a positive confirmation timeout."""
         seconds = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
         if seconds <= 0:
             raise ConfigError(f"dist_timeout must be positive, got {timeout_seconds!r}")
@@ -109,6 +112,7 @@ class GroupConfirmation:
 
     @classmethod
     def from_config(cls, config: object) -> GroupConfirmation:
+        """Resolve the replica Gloo group and configured timeout."""
         timeout = getattr(config, "dist_timeout", None)
         if not dist.is_initialized():
             return cls(world_size=1, timeout_seconds=timeout)
@@ -145,6 +149,7 @@ class GroupConfirmation:
         confirmed = False
 
         def _run() -> None:
+            """Run both collectives and retain failures for the calling thread."""
             nonlocal confirmed
             try:
                 dist.monitored_barrier(group=self.cpu_group, timeout=self.timeout, wait_all_ranks=True)
@@ -226,9 +231,11 @@ def read_rank_coordinates() -> RankCoordinates:
     from vllm_omni.diffusion.distributed import parallel_state as diff_ps
 
     def _coord(group: object) -> ParallelCoordinate:
+        """Read the size and local rank of one initialized parallel group."""
         return ParallelCoordinate(size=group.world_size, rank=group.rank_in_group)  # type: ignore[attr-defined]
 
     def _opt(getter: Callable[[], object]) -> ParallelCoordinate | None:
+        """Return no coordinate when an optional parallel group is uninitialized."""
         try:
             return _coord(getter())
         except AssertionError:
@@ -256,6 +263,9 @@ def assemble_topology(gathered: Sequence[Point0Payload], ctx: StartupContext) ->
             phase="point0_topology",
         )
     adopted_id, scoped = gathered[0].deployment
+    startup_id = gathered[0].startup_id
+    if startup_id is not None and (len(startup_id) != 32 or any(c not in "0123456789abcdef" for c in startup_id)):
+        raise GroupConfirmationError("invalid startup owner identity", phase="point0_topology")
     for rank, payload in enumerate(gathered):
         dep_id, propagated = payload.deployment
         if propagated and dep_id != adopted_id:
@@ -270,11 +280,17 @@ def assemble_topology(gathered: Sequence[Point0Payload], ctx: StartupContext) ->
         world_size=ctx.world_size,
         records=tuple(p.record for p in gathered),
         coordinates=tuple(p.coordinates for p in gathered),
+        replica_startup_id=gathered[0].startup_id or "",
     )
 
 
-def check_unmatched_policy_keys(gathered: Sequence[Point1Payload]) -> None:
-    """Raise L01 PlanningError if any strict policy key matched no component on any rank."""
+def check_unmatched_policy_keys(
+    gathered: Sequence[Point1Payload],
+    *,
+    pipeline: str = "<unknown>",
+    declared: Sequence[tuple[str, str]] | None = None,
+) -> None:
+    """Raise L01 with local catalog facts, or known names for context-free callers."""
     if not gathered:
         return
     unmatched = set(gathered[0].unmatched_policy_keys)
@@ -282,14 +298,20 @@ def check_unmatched_policy_keys(gathered: Sequence[Point1Payload]) -> None:
         unmatched.intersection_update(payload.unmatched_policy_keys)
     if unmatched:
         keys = ", ".join(repr(k) for k in sorted(unmatched))
-        declared = sorted({name for p in gathered for name in p.fingerprints.content_identities})
+        if declared is None:
+            known = sorted({name for payload in gathered for name in payload.fingerprints.content_identities})
+            description = "declared: " + (", ".join(known) or "<none>")
+        else:
+            local = ", ".join(f"{name} ({role})" for name, role in declared) or "<none>"
+            description = f"declared on this rank: {local}"
         raise PlanningError(
-            f"offload policy key(s) {keys} match no component on any rank; declared: {', '.join(declared) or '<none>'}",
-            fix="remove the key(s) or use a declared component name or role",
+            f"offload policy key(s) {keys} match no component of {pipeline} on any rank; {description}",
+            fix="remove the key(s), or use one of the declared component names or roles",
         )
 
 
 def _plan_groups(fingerprints: Sequence[RankFingerprints]) -> list[tuple[str, tuple[int, ...]]]:
+    """Group matching component identities in deterministic collective order."""
     groups: list[tuple[str, tuple[int, ...]]] = []
     components = sorted({name for fp in fingerprints for name in fp.collective})
     for comp in components:

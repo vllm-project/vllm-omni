@@ -76,7 +76,13 @@ async def test_stalled_dialogue_recovers_when_a_nonfirst_source_changes(mutation
 
 
 async def test_mixed_question_stays_in_dialogue_and_fits_one_visual_frame():
-    owner = runtime(compression_trigger_tokens=200, max_model_len=8192, max_visual_summary_tokens=4096)
+    # Reserve enough space for the entire question in one dialogue batch.
+    owner = runtime(
+        compression_trigger_tokens=200,
+        max_model_len=8192,
+        max_dialogue_summary_tokens=512,
+        max_visual_summary_tokens=4096,
+    )
     state = owner.create_state()
     message = camera_frames(1)[0]
     question = "Describe the object. " * 850
@@ -108,6 +114,10 @@ async def test_stalled_dialogue_does_not_block_visual_retries_or_later_batches(t
         assert 0 < size <= remaining
         assert owner.apply(state, request, completion("Earlier red frames."))
         remaining -= size
+    # Three successful frame batches now schedule consolidation even while dialogue is stalled.
+    merge = await owner.prepare(state)
+    assert merge.model_source.source.kind == "long"
+    assert owner.apply(state, merge, completion("The earlier frames show red."))
     assert not state.summary
     assert owner.policy_for(state, history) is None
     assert await owner.prepare(state) is None
@@ -239,7 +249,13 @@ async def test_oversized_visual_note_does_not_block_new_frames(outcome):
 @pytest.mark.parametrize("tokens", [False, True])
 @pytest.mark.parametrize(("text", "reason"), REJECTED_VISUAL_OUTPUTS)
 async def test_stalled_visual_allows_only_independent_dialogue(tokens, text, reason):
-    owner = runtime(**({"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 256} if tokens else {}))
+    owner = runtime(
+        **(
+            {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 256}
+            if tokens
+            else {"recent_messages": 8, "chunk_messages": 8}
+        )
+    )
     state = owner.create_state()
     history = [*text_history(16), *camera_frames(11)]
     sync_history(state, history)
@@ -265,7 +281,11 @@ async def test_stalled_visual_allows_only_independent_dialogue(tokens, text, rea
 
 @pytest.mark.parametrize("tokens", [False, True])
 async def test_frame_over_context_limit_only_blocks_dependent_dialogue(tokens):
-    options = {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 512} if tokens else {}
+    options = (
+        {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 512}
+        if tokens
+        else {"recent_messages": 8}
+    )
     owner = runtime(max_model_len=4096, max_visual_summary_tokens=4000, **options)
     state = owner.create_state()
     history = [*text_history(4), image_message(), *text_history(12)]

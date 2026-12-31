@@ -58,6 +58,10 @@ from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetric
 from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
+    from vllm.distributed.weight_transfer.base import (
+        WeightTransferInitRequest,
+        WeightTransferUpdateRequest,
+    )
     from vllm.tokenizers import TokenizerLike
     from vllm.v1.engine import PauseMode
     from vllm.v1.engine.input_processor import InputProcessor
@@ -81,6 +85,12 @@ def _idle_control_timeout_s() -> float:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{_IDLE_CONTROL_TIMEOUT_ENV} must be finite and positive, got {raw!r}")
     return value
+
+
+class SubmissionSignal(asyncio.Future[None]):
+    """Wake submit waiters normally, but let cache owners distinguish revocation."""
+
+    revoked: bool = False
 
 
 class _SubmitRevokedError(Exception):
@@ -569,6 +579,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     on_revoke=lambda: self._finish_revoked_submit(request_id),
                 )
                 if revoked_submit:
+                    if isinstance(submitted, SubmissionSignal):
+                        submitted.revoked = True
                     # _finish_revoked_submit already enqueued the terminal
                     # abort output; the results loop below drains it and the
                     # generator finishes as a normal aborted request.
@@ -1909,8 +1921,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             return bool(self._sleeping_tags_for_stages(stage_ids))
         return bool(getattr(self, "_sleeping_tags", None))
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> NoReturn:
-        """Reject process checkpointing without draining or modifying stages."""
+    async def checkpoint_prepare(self, mode: PauseMode = "wait", release_weights: bool = False) -> NoReturn:
+        """Reject process checkpointing without draining or modifying stages.
+
+        ``release_weights`` is accepted for upstream ``EngineClient``
+        compatibility (the protocol gained it after omni's stub was written);
+        omni rejects checkpointing either way.
+        """
         raise NotImplementedError("AsyncOmni does not support process checkpointing.")
 
     async def checkpoint_restore(self) -> NoReturn:
@@ -2122,12 +2139,42 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             self._weight_reply_counts = tuple(counts)
         return confirmed
 
-    async def init_weight_transfer_engine(self, init_info: dict) -> None:
-        """Initialize weight transfer on all configured stages."""
+    async def init_weight_transfer_engine(
+        self,
+        init_request: WeightTransferInitRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        init_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
+        """Initialize weight transfer on all configured stages.
+
+        Args:
+            init_request: Backend-specific initialization information. Either
+                the raw ``init_info`` mapping (what omni's own weight-transfer
+                router and trainer clients pass positionally) or an upstream
+                ``WeightTransferInitRequest`` carrying it, matching the
+                ``EngineClient`` protocol signature.
+            init_info: Keyword-only alias of ``init_request``, kept for the
+                0.35 callers that pass the raw mapping as ``init_info=``.
+                Exactly one of the two must be supplied. ``None`` is not a
+                valid payload, so ``msgspec.UNSET`` marks "not passed".
+        """
+        if isinstance(init_request, msgspec.UnsetType):
+            if isinstance(init_info, msgspec.UnsetType):
+                raise TypeError(
+                    "init_weight_transfer_engine() missing required argument init_request= (or its alias init_info=)"
+                )
+            init_request = init_info
+        elif not isinstance(init_info, msgspec.UnsetType):
+            raise TypeError(
+                "init_weight_transfer_engine() got both init_request= and init_info=; pass the payload exactly once"
+            )
+        # Mappings are already the init_info payload; only a typed upstream
+        # request wraps it and must be unwrapped before the stage RPC.
+        payload = init_request if isinstance(init_request, Mapping) else init_request.init_info
         with self._weight_operation():
             if self._active_update_id is not None:
                 raise WeightUpdateConflictError("Cannot initialize during a weight update")
-            await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
+            await self._weight_transfer_rpc("init_weight_transfer_engine", (payload,))
 
     async def get_weight_version(self) -> str:
         """Return the committed version to the upstream EngineClient API."""
@@ -2226,19 +2273,51 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 logger.info("Weight update started on %d replicas", len(self._weight_targets))
             return {"outcome": "IN_PROGRESS", "weight_version": self._committed_weight_version(), "update_id": session}
 
-    async def update_weights(self, update_info: dict) -> None:
-        """Check chunk ownership before forwarding the backend payload."""
+    async def update_weights(
+        self,
+        request: WeightTransferUpdateRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        update_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
+        """Check chunk ownership before forwarding the backend payload.
+
+        Args:
+            request: Backend-specific update information containing weight data.
+                Either the raw ``update_info`` mapping (what omni's own
+                weight-transfer router and trainer clients pass positionally) or
+                an upstream ``WeightTransferUpdateRequest`` carrying it — the
+                online RL router calls this with ``request=`` as a keyword.
+            update_info: Keyword-only alias of ``request``, kept for the 0.35
+                callers that pass the raw mapping as ``update_info=``. Exactly
+                one of the two must be supplied. ``None`` is not a valid
+                payload, so ``msgspec.UNSET`` marks "not passed".
+        """
+        if isinstance(request, msgspec.UnsetType):
+            if isinstance(update_info, msgspec.UnsetType):
+                raise TypeError("update_weights() missing required argument request= (or its alias update_info=)")
+            request = update_info
+        elif not isinstance(update_info, msgspec.UnsetType):
+            raise TypeError("update_weights() got both request= and update_info=; pass the payload exactly once")
+        # Mappings are already the update_info payload; only a typed upstream
+        # request wraps it and must be unwrapped before the stage RPC.
+        payload = request if isinstance(request, Mapping) else request.update_info
+        if isinstance(payload, list):
+            raise ValueError(
+                "AsyncOmni.update_weights() does not support per-rank list update_info payloads; pass a single mapping."
+            )
+        if not isinstance(payload, Mapping):
+            raise TypeError(f"update_weights() expected a mapping payload, got {type(payload).__name__}")
         with self._weight_operation():
             self._check_weight_health()
             if self._active_update_id is None:
                 raise WeightUpdateConflictError("No weight update session is active")
-            self._check_update_owner(update_info.get("update_id"))
-            if "update_id" in update_info:
-                update_info = {key: value for key, value in update_info.items() if key != "update_id"}
+            self._check_update_owner(payload.get("update_id"))
+            if "update_id" in payload:
+                payload = {key: value for key, value in payload.items() if key != "update_id"}
             try:
-                await self._weight_transfer_rpc("update_weights", (update_info,))
-                is_ipc = any(key in update_info for key in ("ipc_handles", "ipc_handles_pickled", "ipc_handles_wire"))
-                if not is_ipc or update_info.get("names"):
+                await self._weight_transfer_rpc("update_weights", (payload,))
+                is_ipc = any(key in payload for key in ("ipc_handles", "ipc_handles_pickled", "ipc_handles_wire"))
+                if not is_ipc or payload.get("names"):
                     self._weight_chunk_received = True
             except BaseException as exc:
                 await self._fail_weight_update(

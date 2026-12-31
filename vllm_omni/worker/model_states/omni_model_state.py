@@ -114,6 +114,17 @@ class RequestLifecycleUpdate:
     release_req_ids: set[str] = field(default_factory=set)
 
 
+def _has_compacted_rows(input_batch: InputBatch) -> bool:
+    if (
+        not getattr(input_batch, "num_draft_tokens", 0)
+        and getattr(input_batch, "num_draft_tokens_per_req", None) is None
+    ):
+        return False
+    n = input_batch.num_reqs
+    offsets = input_batch.query_start_loc_np
+    return len(offsets) > n and int(offsets[n]) < int(np.sum(input_batch.num_scheduled_tokens[:n]))
+
+
 class OmniModelState(DefaultModelState):
     """Generic Omni ``ModelState`` — works for **all** Omni model stages.
 
@@ -309,6 +320,10 @@ class OmniModelState(DefaultModelState):
 
     def on_request_preempted(self, req_id: str, req_index: int) -> None:
         self._mtp_state.suspend_audio(req_id, req_index)
+
+    def on_request_parked(self, req_id: str, req_index: int) -> None:
+        """Suspend the runner row while the duplex session remains live."""
+        self.on_request_preempted(req_id, req_index)
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Let the model replace or wrap the MRv2 sampler (``mrv2_custom_sampler``)."""
@@ -746,6 +761,9 @@ class OmniModelState(DefaultModelState):
         input_ids = model_inputs.get("input_ids")
         if input_ids is None:
             input_ids = input_batch.input_ids
+        positions = model_inputs.get("positions")
+        if not (isinstance(positions, torch.Tensor) and positions.ndim == 1):
+            positions = getattr(input_batch, "positions", None)
 
         embeds = model_inputs.get("inputs_embeds")
         if embeds is None:
@@ -778,8 +796,15 @@ class OmniModelState(DefaultModelState):
         # Declared identity decode has no per-row updates or hook work.
         skip_decode_rows = self._decode_preprocess_is_identity and not self._has_mtp
         is_prefilling_np = getattr(input_batch, "is_prefilling_np", None) if skip_decode_rows else None
+        compacted = _has_compacted_rows(input_batch)
+        spans = None
         rows: Iterable[tuple[int, int]] = enumerate(req_indices)
-        if settled is not None and is_prefilling_np is None and not self._mtp_state.has_pending_replay():
+        if (
+            settled is not None
+            and is_prefilling_np is None
+            and not compacted
+            and not self._mtp_state.has_pending_replay()
+        ):
             split = self._split_settled_rows(input_batch, req_indices, settled)
             if split is not None:
                 settled_rows, rows = split
@@ -787,10 +812,16 @@ class OmniModelState(DefaultModelState):
             if is_prefilling_np is not None and not is_prefilling_np[i]:
                 continue
             buf = self.intermediate_buffer.buffers[req_idx]
-            if not buf or "req_id" not in buf:
+            if not buf or "req_id" not in buf or is_warmup_request(buf["req_id"]):
                 continue
-            start = int(input_batch.query_start_loc_np[i])
-            n_tok = int(input_batch.num_scheduled_tokens[i])
+            if compacted:
+                if spans is None:
+                    spans = self._request_token_spans(input_batch)
+                start, end = spans[i]
+                n_tok = end - start
+            else:
+                start = int(input_batch.query_start_loc_np[i])
+                n_tok = int(input_batch.num_scheduled_tokens[i])
             if (
                 self._has_mtp
                 # Only the Qwen3-TTS Talker has an in-Talker streaming codec.
@@ -808,8 +839,6 @@ class OmniModelState(DefaultModelState):
                 continue
             if settled is not None and n_tok == 1 and settled[req_idx] == buf["req_id"]:
                 settled_rows.append((i, req_idx, start, buf["req_id"]))
-                continue
-            if is_warmup_request(buf["req_id"]):
                 continue
 
             info = {key: value for key, value in buf.items() if isinstance(key, str)}
@@ -837,6 +866,8 @@ class OmniModelState(DefaultModelState):
                 info["_omni_num_computed_tokens"] = int(num_computed_tokens)
             if prompt_len is not None and num_computed_tokens is not None:
                 info["_omni_is_prefill"] = int(num_computed_tokens) < int(prompt_len)
+            if isinstance(positions, torch.Tensor) and positions.ndim == 1 and positions.shape[0] >= start + n_tok:
+                info["_omni_positions"] = positions[start : start + n_tok]
 
             is_prefill = (
                 int(num_computed_tokens) < int(prompt_len)
@@ -998,6 +1029,12 @@ class OmniModelState(DefaultModelState):
             # A model declaring fresh prefill outputs skips the per-request snapshot copies.
             self.intermediate_buffer.update(req_idx, updates, gpu_keys, owned=_is_prefill and prefill_updates_owned)
 
+        prepare_positions = getattr(self.model, "prepare_positions_mrv2", None)
+        if callable(prepare_positions):
+            prepare_positions(
+                model_inputs["positions"], model_inputs["model_intermediate_buffer"], model_inputs["seq_token_counts"]
+            )
+
         if self._has_mtp:
             settled_check = getattr(self.model, "eager_decode_settled", None)
             if callable(settled_check):
@@ -1099,14 +1136,18 @@ class OmniModelState(DefaultModelState):
         self,
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
-        multimodal_outputs: Any | None = None,
+        multimodal_outputs: object | None = None,
+        *,
+        num_rejected: torch.Tensor | None = None,
     ) -> None:
         """Per-request postprocess after model forward.
 
         Extracts per-request updates from hidden_states and writes them
         back to the intermediate buffer (e.g. ``last_talker_hidden``).
         Models that declare ``postprocess_requires_multimodal_outputs`` also
-        receive the current step's structured output.
+        receive the current step's structured output. When ``num_rejected`` is
+        provided after speculative verification, trailing rejected draft rows
+        are excluded before indexing or slicing each request's span.
         """
         if not self.has_postprocess:
             return
@@ -1119,21 +1160,24 @@ class OmniModelState(DefaultModelState):
             req_indices = [int(input_batch.idx_mapping_np[i]) for i in range(input_batch.num_reqs)]
             buffers = [self.intermediate_buffer.buffers[req_idx] for req_idx in req_indices]
             if all(buf and "req_id" in buf and not is_warmup_request(buf["req_id"]) for buf in buffers):
-                query_start_loc = getattr(input_batch, "query_start_loc", None)
-                if (
-                    isinstance(query_start_loc, torch.Tensor)
-                    and query_start_loc.device == hidden_states.device
-                    and query_start_loc.shape[0] >= input_batch.num_reqs + 1
-                ):
-                    last_token_indices = query_start_loc[1 : input_batch.num_reqs + 1] - 1
+                n = input_batch.num_reqs
+                starts = getattr(input_batch, "query_start_loc", None)
+                if isinstance(starts, torch.Tensor) and starts.device == hidden_states.device and len(starts) > n:
+                    row_starts = starts[:n]
+                    last_token_indices = starts[1 : n + 1] - 1
                 else:
-                    last_token_indices = torch.as_tensor(
-                        [
-                            int(input_batch.query_start_loc_np[i]) + int(input_batch.num_scheduled_tokens[i]) - 1
-                            for i in range(input_batch.num_reqs)
-                        ],
-                        device=hidden_states.device,
+                    bounds = torch.as_tensor(
+                        self._request_token_spans(input_batch),
                         dtype=torch.long,
+                        device=hidden_states.device,
+                    ).reshape(-1, 2)
+                    row_starts = bounds[:, 0]
+                    last_token_indices = bounds[:, 1] - 1
+                if num_rejected is not None:
+                    last_token_indices = torch.clamp(
+                        last_token_indices - num_rejected[:n].to(last_token_indices),
+                        min=row_starts,
+                        max=last_token_indices,
                     )
                 output_key, values = batch_postprocess(
                     hidden_states=hidden_states,
@@ -1170,16 +1214,15 @@ class OmniModelState(DefaultModelState):
                         keepdim=False,
                     )
                 return
-        for i in range(input_batch.num_reqs):
+        spans = self._request_token_spans(input_batch, num_rejected)
+        for i, (start, end) in enumerate(spans):
             req_idx = int(input_batch.idx_mapping_np[i])
             buf = self.intermediate_buffer.buffers[req_idx]
             if not buf or "req_id" not in buf:
                 continue
             if is_warmup_request(buf["req_id"]):
                 continue
-            start = int(input_batch.query_start_loc_np[i])
-            n_tok = int(input_batch.num_scheduled_tokens[i])
-            h_slice = hidden_states[start : start + n_tok]
+            h_slice = hidden_states[start:end]
             info = {key: value for key, value in buf.items() if isinstance(key, str) and key != "hidden_states"}
             if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
                 info["multimodal_outputs"] = multimodal_outputs
@@ -1234,11 +1277,27 @@ class OmniModelState(DefaultModelState):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _request_token_spans(input_batch: InputBatch) -> list[tuple[int, int]]:
-        """``(start, end)`` token rows of each request, built with NumPy instead of a per-row loop."""
+    def _request_token_spans(
+        input_batch: InputBatch, num_rejected: torch.Tensor | None = None
+    ) -> list[tuple[int, int]]:
+        """Host spans for models that consume per-request slices."""
         n = input_batch.num_reqs
-        starts = np.asarray(input_batch.query_start_loc_np[:n], dtype=np.int64)
-        ends = starts + np.asarray(input_batch.num_scheduled_tokens[:n], dtype=np.int64)
+        offsets = np.asarray(input_batch.query_start_loc_np[: n + 1])
+        scheduled = np.asarray(input_batch.num_scheduled_tokens[:n])
+        device_offsets = getattr(input_batch, "query_start_loc", None)
+        rejected = None
+        if isinstance(device_offsets, torch.Tensor) and len(device_offsets) > n:
+            if num_rejected is not None:
+                snapshot = torch.cat((device_offsets[: n + 1], num_rejected[:n])).cpu().numpy()
+                offsets, rejected = snapshot[: n + 1], snapshot[n + 1 :]
+            elif getattr(input_batch, "num_draft_tokens", 0) and _has_compacted_rows(input_batch):
+                offsets = device_offsets[: n + 1].cpu().numpy()
+        if num_rejected is not None and rejected is None:
+            rejected = num_rejected[:n].cpu().numpy()
+        starts = offsets[:n]
+        ends = offsets[1:] if len(offsets) > n else starts + scheduled
+        if rejected is not None:
+            ends = np.clip(ends - rejected, starts + 1, ends)
         return list(zip(starts.tolist(), ends.tolist()))
 
     def postprocess_model_output(
@@ -1265,10 +1324,11 @@ class OmniModelState(DefaultModelState):
         if not isinstance(model_output, OmniOutput) and hasattr(self.model, "make_omni_output"):
             if isinstance(model_output, (list, tuple)) or self.have_multimodal_outputs:
                 buffer_list = self.intermediate_buffer.gather(input_batch)
-                make_output_kwargs = {
+                make_output_kwargs: dict[str, Any] = {
                     "model_intermediate_buffer": buffer_list,
-                    "request_token_spans": self._request_token_spans(input_batch),
                 }
+                if getattr(self.model, "requires_request_token_spans", True):
+                    make_output_kwargs["request_token_spans"] = self._request_token_spans(input_batch)
                 if requires_request_sample_eligibility(self.model):
                     make_output_kwargs["request_sample_eligible"] = self._request_sample_eligible(
                         input_batch, buffer_list

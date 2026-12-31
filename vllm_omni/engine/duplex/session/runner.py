@@ -24,11 +24,11 @@ import asyncio
 import sys
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
@@ -139,6 +139,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.memory_runtime import SessionMemoryRuntime
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.perf_ledger import StageStepTrace
 from vllm_omni.engine.duplex.session.tool_calls import (
     LoopTimerScheduler,
     ToolCallAbandonment,
@@ -407,6 +408,9 @@ class DuplexSessionRunner:
             self.model,
             wait_for_append_tail=self._wait_for_append_tail,
         )
+        self.dropped_stage_steps = 0
+        self.on_stage_step: Callable[[StageStepTrace], None] | None = None
+        self._stage_step_records: Counter[int] = Counter()
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
         clocked = input_clocked(session.config.extra_body)
@@ -414,6 +418,7 @@ class DuplexSessionRunner:
         if clocked or unit_receipts_enabled(session.config.extra_body):
             clock_options = session.config.extra_body if clocked else None
             self._unit_tracker = InputClock(
+                session_id=session.session_id,
                 receipts_only=not clocked,
                 emit=self._emit_events,
                 plugin=plugin,
@@ -469,14 +474,33 @@ class DuplexSessionRunner:
             self._admitted_acks.append(clock.admit_input(command.wire_type))
         self._mailbox.put_nowait(command)
 
-    def on_stage_work(self, rows: Sequence[tuple[int, int, int, int, int]]) -> None:
+    def on_stage_work(self, rows: Sequence[tuple[int, int, int, int, int]], *, token_ids: Sequence[int] = ()) -> None:
         """Record ``(stage_id, epoch, seq, start_ns, duration_ns)`` step spans (orchestrator loop).
 
         Spans arrive with the raw stage output, not with a session output: a step
         whose output never reaches the session still did work for its chunk.
+        ``token_ids`` are the tokens of that raw output.
         """
         if self.session.perf is not None:
             self.session.perf.record_stage_work(rows)
+        if rows and self.on_stage_step is not None:
+            stage_id = rows[-1][0]
+            record_seq = self._stage_step_records[stage_id]
+            self._stage_step_records[stage_id] += 1
+            try:
+                self.on_stage_step(
+                    StageStepTrace(
+                        session_id=self.session.session_id,
+                        stage_id=stage_id,
+                        record_seq=record_seq,
+                        token_ids=tuple(token_ids),
+                        spans=tuple(row[1:] for row in rows),
+                    )
+                )
+            except Exception:
+                if self.dropped_stage_steps == 0:
+                    logger.exception("Duplex session %s stage step observer failed", self.session.session_id)
+                self.dropped_stage_steps += 1
 
     def input_refused(self, command: DuplexCommand, code: str) -> None:
         """The manager refused ``command`` at admission and answered it with error ``code``.
@@ -1939,7 +1963,7 @@ class DuplexSessionRunner:
             candidate = self.plugin.runtime_config_for_abandoned_tool_call(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
-                ToolCallAbandonment(settlement.origin, reason),
+                ToolCallAbandonment(settlement.origin, reason, overlapped=settlement.overlapped),
                 history_len=len(session.history),
             )
             if candidate is not None:
@@ -2660,17 +2684,6 @@ class DuplexSessionRunner:
 
         on_append_accepted = _accepted
         clock = self._unit_tracker
-        clock_unit: InputClockUnit | None = None
-        if clock is not None:
-            inner_accepted = on_append_accepted
-
-            def _accepted_by_runtime(submit_time: float) -> None:
-                if clock_unit is not None:
-                    clock.unit_submitted(clock_unit)
-                if inner_accepted is not None:
-                    inner_accepted(submit_time)
-
-            on_append_accepted = _accepted_by_runtime
         append_epoch = session.epoch
         append_fence = helpers.append_fence(session, payload, epoch=append_epoch)
         append_turn_id = append_fence.turn_id
@@ -2722,12 +2735,17 @@ class DuplexSessionRunner:
                 unanswered_source_ids = tuple(
                     dict.fromkeys((*unanswered_source_ids, *session.user_source_ids_for_items(item_ids)))
                 )
+        prefixes, terminal = (
+            self.plugin.split_committed_audio(payload, session.runtime_config)
+            if pcm_reservation is None and not silence_continuation
+            else ((), payload)
+        )
         attempt = AppendAttempt(
             ctx=self.ctx,
             out=self.out,
             model=self.model,
             fail_session=self._fail_session_from_append,
-            payload={**payload, "_native_explicit_reply": True} if precreate_response and final else payload,
+            payload={**terminal, "_native_explicit_reply": True} if precreate_response and final else terminal,
             epoch=append_epoch,
             request_id=request_id,
             final=final,
@@ -2751,22 +2769,38 @@ class DuplexSessionRunner:
         )
 
         self._reset_failed_append_tail()
-        if clock is not None:
-            # One Stage-0 submission is one model unit, whatever its length; a
-            # deferred committed turn claims the slot reserved for it. Created
-            # only now, right before the task that settles it exists.
-            clock_unit = clock.new_unit(
-                input_us=(
-                    0
-                    if silence_continuation and self._input_clock is None
-                    else self._unit_input_us(payload, pcm_reservation, retained_committed_payload)
-                ),
-                epoch=append_epoch,
-                turn=operation_id if final else None,
-                # A deferred turn the end of a response submits belongs to no client input.
-                from_input=self._current_input_ack is not None,
+        remaining_us = Fraction(0)
+        if clock is not None and not (silence_continuation and self._input_clock is None):
+            remaining_us = self._unit_input_us(payload, pcm_reservation, retained_committed_payload)
+
+        def reserve_unit(duration: Fraction, turn: str | None) -> InputClockUnit | None:
+            if clock is None:
+                return None
+            return clock.new_unit(
+                input_us=duration, epoch=append_epoch, turn=turn, from_input=self._current_input_ack is not None
             )
-        return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
+
+        if prefixes and attempt.still_owns_audio():
+            model_state.mark_committed_audio_consume_started()
+        turn = operation_id if final else None
+        for prefix in prefixes:
+            duration = min(remaining_us, self._unit_input_us(prefix, None, None)) if clock is not None else Fraction(0)
+            part = replace(
+                attempt,
+                payload=prefix,
+                final=False,
+                operation_id=None,
+                retained_committed_payload=None,
+                precreated_response_id=None,
+                on_append_accepted=None,
+                on_item_refusal=None,
+            )
+            await self._launch_append(part, clock_unit=reserve_unit(duration, turn), yield_to_loop=False)
+            remaining_us -= duration
+            turn = None
+        return await self._launch_append(
+            attempt, clock_unit=reserve_unit(remaining_us, turn), silence_continuation=silence_continuation
+        )
 
     async def _launch_append(
         self,
@@ -2774,8 +2808,20 @@ class DuplexSessionRunner:
         *,
         clock_unit: InputClockUnit | None = None,
         silence_continuation: bool = False,
+        yield_to_loop: bool = True,
     ) -> asyncio.Task[bool]:
         """Start or resume a prepared append without repeating admission or commit side effects."""
+        if clock_unit is not None:
+            clock = self._unit_tracker
+            assert clock is not None
+            accepted = attempt.on_append_accepted
+
+            def _accepted_by_runtime(submit_time: float) -> None:
+                clock.unit_submitted(clock_unit)
+                if accepted is not None:
+                    accepted(submit_time)
+
+            attempt.on_append_accepted = _accepted_by_runtime
         task = asyncio.create_task(attempt.run_in_wire_order(self.tasks.append_tail))
         task.add_done_callback(attempt.release_on_failure)
         if clock_unit is not None:
@@ -2795,7 +2841,8 @@ class DuplexSessionRunner:
             self.model_state.pending_silence_task = task
             task.add_done_callback(attempt.clear_pending_silence)
         # Let this wire-order effect start before the next mailbox item can cancel it.
-        await asyncio.sleep(0)
+        if yield_to_loop:
+            await asyncio.sleep(0)
         return task
 
     def _unit_input_us(
@@ -2816,6 +2863,8 @@ class DuplexSessionRunner:
             byte_count = pcm_reservation.byte_count - model_state.audio_buffer.joint_frame_bytes(
                 payload.get("video_frames")
             )
+        elif isinstance(unit_pcm_bytes := payload.get("unit_pcm_bytes"), list):
+            byte_count = sum(unit_pcm_bytes)
         elif retained_committed_payload is not None and model_state.committed_audio_reserved_bytes > 0:
             # The committed payload is padded to a whole unit; count the client's audio only.
             byte_count = model_state.committed_audio_reserved_bytes - model_state.audio_buffer.joint_frame_bytes(
@@ -3449,6 +3498,12 @@ class DuplexSessionRunner:
             and session.turn_id > 0
         )
 
+    def is_late_model_turn(self, epoch: int, turn_id: int) -> bool:
+        """Indicates whether the passed epoch & turn_id are late; this is primarily used
+        for tracking in watermarking when strict watermarking failures are disabled.
+        """
+        return (epoch, turn_id) < (self.session.epoch, self.session.turn_id + self.run.pending_interruptions)
+
     async def _interrupt_resident_response(self, *, reason: str) -> bool:
         """Stop playback and enqueue the model's ordered resident control, if supported."""
         session = self.session
@@ -3776,7 +3831,8 @@ class DuplexSessionRunner:
 
         A turn still retained from an earlier commit is queued first when this
         commit has its own prefixes, or when that retained payload is a VISION
-        unit the model replays separately. Merging either of those into the
+        unit the model replays separately. A model can also preserve a retained
+        audio prefix to keep frames on their own PCM units. Merging into the
         terminal would reorder or collapse separate units. A single-terminal
         model coalesces retained camera frames into the newer terminal, so a
         promotion queued for the old payload no longer matches. A vision-only
@@ -3796,11 +3852,23 @@ class DuplexSessionRunner:
             and model_state.audio_buffer.retains_separate_vision_units()
         )
         prefix_bytes = getattr(model_state, "commit_prefix_reserved_bytes", None)
-        if retained is not None and terminal_payload is not None and (prefixes or replay_vision):
-            held.append({**retained, "force_listen": True})
-            # Already charged on the committed-audio ledger.
+        audio_prefix = None
+        if (
+            terminal_payload is not None
+            and retained is not None
+            and model_state.mergeable_committed_audio() is not None
+        ):
+            audio_prefix = model_state.audio_buffer.retained_audio_prefix(
+                retained, terminal_payload, has_prefixes=bool(prefixes)
+            )
+        if retained is not None and terminal_payload is not None and (prefixes or replay_vision or audio_prefix):
+            held.append({**(audio_prefix or retained), "force_listen": True})
             if isinstance(prefix_bytes, list):
-                prefix_bytes.append(0)
+                if audio_prefix is not None:
+                    prefix_bytes.append(model_state.committed_audio_reserved_bytes)
+                    model_state.committed_audio_reserved_bytes = 0
+                else:
+                    prefix_bytes.append(0)
             model_state.committed_audio_payload = None
         for reservation in prefixes:
             assert reservation.payload is not None
@@ -4003,7 +4071,10 @@ class DuplexSessionRunner:
                 unanswered_source_ids=unanswered_source_ids,
             )
             return
-        if session.capabilities.supports_text_only_turn:
+        if (
+            session.capabilities.supports_text_only_turn
+            or session.capabilities.function_call_output_continuation == "client_response_create"
+        ):
             runtime = session.runtime_config
             updated = self.plugin.prune_tool_followups(runtime, history_source_ids=session.history_source_ids)
             if updated is not None:

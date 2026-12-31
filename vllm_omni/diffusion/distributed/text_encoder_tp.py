@@ -94,10 +94,27 @@ class GatherShardedLinear(nn.Linear):
         return self.tp_group.all_gather(F.linear(input_, self.weight, self.bias), dim=-1)
 
 
-def _shard_linear(src: nn.Linear, style: str, group: GroupCoordinator) -> nn.Linear:
+class WeightGatherLinear(nn.Linear):
+    """Gather output rows of a projection before the full-size linear operation.
+
+    This trades weight traffic for the unsharded GEMM shape and reduction
+    order. KV head counts and activations stay unchanged on every rank.
+    """
+
+    tp_group: GroupCoordinator
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        weight = self.tp_group.all_gather(self.weight, dim=0)
+        bias = self.tp_group.all_gather(self.bias, dim=0) if self.bias is not None else None
+        return F.linear(input_, weight, bias)
+
+
+def _shard_linear(src: nn.Linear, style: str, group: GroupCoordinator, *, gather_weights: bool = False) -> nn.Linear:
     tp_size, tp_rank = group.world_size, group.rank_in_group
     if style in (_COLWISE, _COLWISE_GATHER):
         cls = GatherShardedLinear if style == _COLWISE_GATHER else nn.Linear
+        if gather_weights:
+            cls = WeightGatherLinear
         in_features, out_features = src.in_features, src.out_features // tp_size
         part = slice(tp_rank * out_features, (tp_rank + 1) * out_features)
         weight, bias = src.weight[part], None if src.bias is None else src.bias[part]
@@ -118,7 +135,7 @@ def _shard_linear(src: nn.Linear, style: str, group: GroupCoordinator) -> nn.Lin
         if bias is not None:
             dst.bias.copy_(bias)
     dst.requires_grad_(src.weight.requires_grad)
-    if isinstance(dst, (RowShardedLinear, GatherShardedLinear)):
+    if isinstance(dst, (RowShardedLinear, GatherShardedLinear, WeightGatherLinear)):
         dst.tp_group = group
     return dst
 
@@ -184,7 +201,9 @@ def _validate_tp_size(cfg: Any, tp_size: int, replicate_kv: bool = False) -> Non
         raise ValueError(f"text_encoder_tp_size ({tp_size}) must divide the text encoder's {attr} ({value})")
 
 
-def shard_text_encoder(model: nn.Module, group: GroupCoordinator, *, replicate_kv: bool = False) -> nn.Module:
+def shard_text_encoder(
+    model: nn.Module, group: GroupCoordinator, *, replicate_kv: bool = False, gather_weights: bool = False
+) -> nn.Module:
     """Shard ``model``'s linears in place across ``group`` using its TP plan.
 
     ``replicate_kv`` lets the TP size exceed the number of KV heads (see module docstring).
@@ -201,11 +220,14 @@ def shard_text_encoder(model: nn.Module, group: GroupCoordinator, *, replicate_k
             f"{type(model).__name__} TP plan uses unsupported styles {unsupported}; "
             f"text encoder TP supports only {list(_SUPPORTED_STYLES)}"
         )
-    _validate_tp_size(plan_config, tp_size, replicate_kv)
+    if gather_weights:
+        plan = dict.fromkeys(plan, _COLWISE)
+    else:
+        _validate_tp_size(plan_config, tp_size, replicate_kv)
     num_heads = plan_config.num_attention_heads
     num_kv_heads = getattr(plan_config, "num_key_value_heads", None) or num_heads
     head_dim = getattr(plan_config, "head_dim", None) or plan_config.hidden_size // num_heads
-    kv_replicated = num_kv_heads % tp_size != 0
+    kv_replicated = not gather_weights and num_kv_heads % tp_size != 0
 
     rules = [(_plan_regex(pattern), style) for pattern, style in plan.items()]
     targets: list[tuple[str, str]] = []
@@ -236,7 +258,7 @@ def shard_text_encoder(model: nn.Module, group: GroupCoordinator, *, replicate_k
             # One local KV head serves all of this rank's query heads.
             parent.num_key_value_groups = num_heads // tp_size
         else:
-            setattr(parent, child_name, _shard_linear(src, style, group))
+            setattr(parent, child_name, _shard_linear(src, style, group, gather_weights=gather_weights))
 
     logger.info(
         "Sharded %s across text-encoder TP group %s: %d linears",

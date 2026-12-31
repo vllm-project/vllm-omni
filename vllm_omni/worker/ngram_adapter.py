@@ -115,6 +115,9 @@ class _SchedulerNgramSpeculator:
     def add_request(self, req_index: int, new_req_data: NewRequestData | None = None) -> None:
         pass
 
+    def reset_state(self) -> None:
+        pass
+
     def shutdown(self) -> None:
         pass
 

@@ -47,7 +47,7 @@ def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypa
     packed, layout, rows = pack_embeddings(output)
     key = uuid4().hex
     producer.save_caches({key: packed}, key)
-    assert producer.has_cache_item(key)
+    assert consumer.has_cache_item(key)
     reader, writer = socket.socketpair()
     with reader, writer:
         send_message(writer, (key, layout, rows))

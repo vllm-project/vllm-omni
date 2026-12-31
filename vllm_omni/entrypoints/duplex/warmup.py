@@ -27,7 +27,9 @@ from typing import TYPE_CHECKING, TypedDict, cast
 
 import httpx
 import pybase64 as base64
+from vllm import envs
 from vllm.logger import init_logger
+from vllm.utils.network_utils import join_host_port
 
 if TYPE_CHECKING:
     from vllm_omni.engine.duplex.config import DuplexCapabilities
@@ -454,7 +456,9 @@ async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None,
                 await asyncio.gather(pump, audio_ready, text_ready, listen_ready, return_exceptions=True)
 
 
-async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
+async def _warmup_duplex_realtime(
+    app, args, warmup_frames: int, bound_address: tuple[str, int] | tuple[str, int, int, int] | str
+) -> None:
     """Run throwaway realtime sessions before real clients are admitted.
 
     Video-required models send one short non-silent audio chunk and one image
@@ -462,7 +466,10 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
     keep the opt-in silent-frame path. ``/v1/realtime`` holds other connections
     until this finishes (see ``duplex_warmup_done``).
     Multiple frontends each probe their owned groups through the local engine;
-    the single-frontend path retains its public websocket probe.
+    the single-frontend path retains its public websocket probe. That probe
+    carries the server's API key, so it goes only to ``bound_address``, the
+    ``getsockname()`` of the server's socket, or to loopback when that is a
+    wildcard address. A Unix socket gets no probe.
     """
     warmup_done = getattr(app.state, "duplex_warmup_done", None)
     try:
@@ -484,6 +491,11 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
         kind = startup_warmup_kind(plugin, warmup_frames)
         if kind is None:
             return
+        if isinstance(bound_address, str):
+            logger.warning("Duplex warmup skipped: the server listens on a Unix socket.")
+            return
+        host, port = bound_address[:2]
+        address = join_host_port({"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host), port)
         served = getattr(args, "served_model_name", None)
         if isinstance(served, list | tuple) and served:
             model_name = served[0]
@@ -501,10 +513,7 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
         )
         from vllm_omni.clients.duplex import build_realtime_url
 
-        url = (
-            build_realtime_url(f"ws://127.0.0.1:{args.port}/v1/realtime", model_name, autostart=False)
-            + "&vllm_omni_warmup=1"
-        )
+        url = build_realtime_url(f"ws://{address}/v1/realtime", model_name, autostart=False) + "&vllm_omni_warmup=1"
         if kind == "video_turn":
             logger.info(
                 "Duplex warmup starting: one %.2f s audio chunk and one %dx%d frame.",
@@ -517,10 +526,10 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
         start = time.time()
         # The socket is bound before uvicorn finishes starting, so a plain
         # connect can be accepted and then reset. Wait for /health first.
-        async with httpx.AsyncClient() as http:
+        async with httpx.AsyncClient(trust_env=False) as http:
             for _ in range(120):
                 try:
-                    if (await http.get(f"http://127.0.0.1:{args.port}/health", timeout=2)).status_code == 200:
+                    if (await http.get(f"http://{address}/health", timeout=2)).status_code == 200:
                         break
                 except httpx.HTTPError:
                     pass
@@ -554,7 +563,11 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
         if text_only:
             session["initial_user_text"] = "Reply briefly with ready."
             warmup_frames = max(warmup_frames, engine_client.duplex_capabilities.text_turn_priming_units, 1)
-        async with websockets.connect(url, max_size=64 * 1024 * 1024, open_timeout=10) as ws:
+        tokens = [key for key in (getattr(args, "api_key", None) or [envs.VLLM_API_KEY]) if key]
+        headers = {"Authorization": f"Bearer {tokens[0]}"} if tokens else None
+        async with websockets.connect(
+            url, additional_headers=headers, proxy=None, max_size=64 * 1024 * 1024, open_timeout=10
+        ) as ws:
             await ws.send(json.dumps({"type": "session.update", "session": session}))
             sent = 0
 

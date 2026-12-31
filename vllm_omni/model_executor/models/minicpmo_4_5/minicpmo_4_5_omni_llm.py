@@ -112,6 +112,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
@@ -121,6 +122,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     resolve_vision_resampler_max_frames,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import make_encoder_graph
+from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
 
 
 # vllm.transformers_utils.tokenizer no longer exists in upstream vLLM;
@@ -1559,6 +1561,7 @@ class SiglipVisionTransformer(SiglipPreTrainedModel):
         self.encoder = SiglipEncoder(config)
         self.post_layernorm = nn.LayerNorm(embed_dim, eps=config.layer_norm_eps)
         self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
+        self._grouped_vision_weights = None
         self._encoder_graph = None
 
         # Initialize weights and apply final processing
@@ -1570,6 +1573,12 @@ class SiglipVisionTransformer(SiglipPreTrainedModel):
     def _encode_last_hidden_state(
         self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None
     ) -> torch.Tensor:
+        if self._grouped_vision_weights is not None:
+            from vllm_omni.platforms.npu.models.minicpmo_grouped_vision import eligible, encode
+
+            if eligible(self, hidden_states, attention_mask):
+                logger.info_once("[duplex-vision-grouped] active for one 1032-token frame")
+                return encode(self, hidden_states, self._grouped_vision_weights)
         output = self.encoder(
             inputs_embeds=hidden_states,
             attention_mask=attention_mask,
@@ -2481,7 +2490,53 @@ class MiniCPMWhisperEncoder(WhisperEncoder):
 _MAX_FRAMES_PER_VIDEO = 64
 
 
-class MiniCPMO45OmniLLMProcessingInfo(BaseProcessingInfo):
+class MiniCPMOAudioPromptMixin:
+    """Omni-specific audio replacements and optional TTS suffix for both Thinkers."""
+
+    def with_tts_prompt(self, inputs: ProcessorInputs) -> ProcessorInputs:
+        """Consume Omni's optional TTS suffix before invoking the checkpoint processor."""
+        options = inputs.hf_processor_mm_kwargs
+        if not options.get("use_tts"):
+            return inputs
+        suffix = self.get_tokenizer().convert_tokens_to_ids(["<|spk_bos|>", "<|spk|>", "<|spk_eos|>", "<|tts_bos|>"])
+        return replace(
+            inputs,
+            prompt=[*inputs.prompt, *suffix],
+            hf_processor_mm_kwargs={k: v for k, v in options.items() if k != "use_tts"},
+        )
+
+    def get_audio_prompt_update(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_kwargs: Mapping[str, object],
+        *,
+        chunk_input: bool = False,
+    ) -> PromptReplacement:
+        """Align MiniCPM-o audio placeholders with pooled features or precomputed embeddings."""
+        tokenizer = self.get_tokenizer()
+        unk_id = tokenizer.convert_tokens_to_ids("<unk>")
+
+        def replacement(item_idx: int):
+            audios = mm_items.get_items("audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems))
+            if isinstance(audios, MiniCPMOAudioEmbeddingItems):
+                count = len(audios.get(item_idx)["audio_embeds"])
+                audio_len = self.get_audio_len_by_num_chunks(count)
+            else:
+                audio_len = audios.get_audio_length(item_idx)
+
+            text = self.get_audio_placeholder(audio_len, chunk_input=chunk_input)
+            if hf_kwargs.get("live_duplex_unit"):
+                text = text.replace("<|audio_start|>", "").replace("<|audio_end|>", "")
+            return PromptUpdateDetails.select_token_id(tokenizer.encode(text, add_special_tokens=False), unk_id)
+
+        return PromptReplacement(
+            modality="audio",
+            target=tokenizer.encode(self.audio_pattern, add_special_tokens=False),
+            replacement=replacement,
+        )
+
+
+class MiniCPMO45OmniLLMProcessingInfo(MiniCPMOAudioPromptMixin, BaseProcessingInfo):
     """Processing info for MiniCPM-o thinker multimodal processor."""
 
     audio_pattern = "(<audio>./</audio>)"
@@ -2547,22 +2602,6 @@ class MiniCPMO45OmniLLMProcessingInfo(BaseProcessingInfo):
         num_tokens_per_chunk = self.get_max_audio_tokens_per_chunk()
         return int(num_chunks * sampling_rate / num_tokens_per_chunk) + 1
 
-    def get_num_frames_with_most_features(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-    ) -> int:
-        max_images = mm_counts.get("image", 0)
-        max_videos = mm_counts.get("video", 0)
-        max_audios = mm_counts.get("audio", 0)
-
-        max_image_tokens = self.get_max_image_tokens() * max_images
-        max_audio_tokens = self.get_max_audio_tokens() * max_audios
-        max_total_frames = self.get_max_video_frames(seq_len - max_image_tokens - max_audio_tokens)
-        max_frames_per_video = min(max_total_frames // max(max_videos, 1), _MAX_FRAMES_PER_VIDEO)
-
-        return max(max_frames_per_video, 1)
-
     def get_hf_config(self):
         return self.ctx.get_hf_config()
 
@@ -2593,6 +2632,22 @@ class MiniCPMO45OmniLLMProcessingInfo(BaseProcessingInfo):
                 setattr(image_processor, attr, val.tolist())
 
         return hf_processor
+
+    def get_num_frames_with_most_features(
+        self,
+        seq_len: int,
+        mm_counts: Mapping[str, int],
+    ) -> int:
+        max_images = mm_counts.get("image", 0)
+        max_videos = mm_counts.get("video", 0)
+        max_audios = mm_counts.get("audio", 0)
+
+        max_image_tokens = self.get_max_image_tokens() * max_images
+        max_audio_tokens = self.get_max_audio_tokens() * max_audios
+        max_total_frames = self.get_max_video_frames(seq_len - max_image_tokens - max_audio_tokens)
+        max_frames_per_video = min(max_total_frames // max(max_videos, 1), _MAX_FRAMES_PER_VIDEO)
+
+        return max(max_frames_per_video, 1)
 
     def get_model_version(self) -> tuple[int, int]:
         # Required by the upstream MiniCPMV processor's prompt batching helper.
@@ -2905,21 +2960,8 @@ _REQUEST_ONLY_MM_KWARGS = frozenset({"use_tts", "live_duplex_unit"})
 class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45OmniLLMProcessingInfo]):
     """Multimodal processor for MiniCPM-o thinker stage."""
 
-    _TTS_SUFFIX = "<|spk_bos|><|spk|><|spk_eos|><|tts_bos|>"
-
     def apply(self, inputs, timing_ctx):
-        hf_processor_mm_kwargs = inputs.hf_processor_mm_kwargs
-        if hf_processor_mm_kwargs.get("use_tts", False):
-            tokenizer = self.info.get_tokenizer()
-            tts_ids = tokenizer.convert_tokens_to_ids(["<|spk_bos|>", "<|spk|>", "<|spk_eos|>", "<|tts_bos|>"])
-            inputs = replace(
-                inputs,
-                prompt=[*inputs.prompt, *tts_ids],
-                hf_processor_mm_kwargs={
-                    key: value for key, value in hf_processor_mm_kwargs.items() if key != "use_tts"
-                },
-            )
-        return super().apply(inputs, timing_ctx)
+        return super().apply(self.info.with_tts_prompt(inputs), timing_ctx)
 
     def _apply_hf_processor_main(
         self,
@@ -2980,18 +3022,6 @@ class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45Omn
                 use_image_id=False,
             )
             * num_frames
-        )
-
-    def get_audio_prompt_texts(
-        self,
-        audio_lens: int,
-        chunk_input: bool = False,  # it should be False to avoid different process
-        chunk_length: int = 1,
-    ) -> str:
-        return self.info.get_audio_placeholder(
-            audio_lens,
-            chunk_input=chunk_input,
-            chunk_length=chunk_length,
         )
 
     def process_audios(
@@ -3183,37 +3213,7 @@ class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45Omn
             for modality, pattern in placeholders
         ]
 
-        audio_placeholder = self.info.audio_pattern
-        # OpenAI Live duplex units carry bare audio embeddings after <unit>,
-        # without the chat format's <|audio_start|>/<|audio_end|> markers.
-        live_duplex_unit = bool(hf_processor_mm_kwargs.get("live_duplex_unit", False))
-
-        def get_audio_replacement(item_idx: int):
-            audios = mm_items.get_items("audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems))
-
-            if isinstance(audios, MiniCPMOAudioEmbeddingItems):
-                single_audio_embeds = audios.get(item_idx)["audio_embeds"]
-                # One item is ``(s, h)``, so its leading dim is the audio embedding count.
-                audio_len = self.info.get_audio_len_by_num_chunks(len(single_audio_embeds))
-            else:
-                audio_len = audios.get_audio_length(item_idx)
-
-            text = self.get_audio_prompt_texts(audio_len)
-            if live_duplex_unit:
-                text = text.replace("<|audio_start|>", "").replace("<|audio_end|>", "")
-            return _select_unk_positions(text)
-
-        return [
-            *base_updates,
-            PromptReplacement(
-                modality="audio",
-                target=tokenizer.encode(
-                    audio_placeholder,
-                    add_special_tokens=False,
-                ),
-                replacement=get_audio_replacement,
-            ),
-        ]
+        return [*base_updates, self.info.get_audio_prompt_update(mm_items, hf_processor_mm_kwargs)]
 
     def _get_mm_fields_config(
         self,
@@ -3701,6 +3701,91 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
 
     # V2.6 compatible
     def get_vision_hidden_states(self, data: MiniCPMVImagePixelInputs) -> torch.Tensor:
+        if not getattr(self, "_colocated_npu_duplex", False):
+            return self._vision_reference(data)
+        try:
+            return self._fixed_grid_vision(data)
+        except NPUGraphCaptureError:
+            raise
+        except (RuntimeError, ValueError, AttributeError, TypeError):
+            self._disable_grouped_vision()
+            logger.warning_once("Grouped vision unavailable, using the ordinary encoder")
+            return self._vision_reference(data)
+
+    def _disable_grouped_vision(self) -> None:
+        self._fixed_grid_runner = None
+        self.vpm._encoder_graph = None
+        self.vpm._grouped_vision_weights = None
+
+    def _fixed_grid_vision(self, data):
+        pixels = data["pixel_values"]
+        tgt = data["tgt_sizes"]
+        if not (
+            len(pixels) == 1
+            and not self.training
+            and pixels[0].device.type == "npu"
+            and pixels[0].dtype == torch.bfloat16
+            and tgt.device.type == "cpu"
+            and tgt.shape == (1, 2)
+            and tgt.tolist() == [[24, 43]]
+            and pixels[0].shape == (3, 14, 14448)
+            and not self.vision_packed_encode
+            and self.vpm._grouped_vision_weights is not None
+        ):
+            return self._vision_reference(data)
+
+        def stock_reference():
+            # Both replay paths can share a faulty grouped projection.
+            vpm = self.vpm
+            graph, grouped = vpm._encoder_graph, vpm._grouped_vision_weights
+            vpm._encoder_graph = vpm._grouped_vision_weights = None
+            try:
+                return self._vision_reference(data)
+            finally:
+                vpm._encoder_graph, vpm._grouped_vision_weights = graph, grouped
+
+        if not hasattr(self, "_fixed_grid_runner"):
+            from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+            from vllm_omni.platforms.npu.models.minicpmo_grouped_vision import fixed_grid_body
+
+            image = pixels[0]
+            reference = stock_reference()
+            emb = self.vpm.embeddings
+            pos = emb.position_embedding(emb.layout_position_ids(24, 43, image.device).view(1, -1))
+            resample = fixed_grid_body(self.resampler, image.device, image.dtype)
+
+            def compute(patches):
+                h = patches.flatten(2).transpose(1, 2) + pos
+                return (resample(self.vpm._encode_last_hidden_state(h, None)),)
+
+            runner = NPUExactGraphRunner(
+                max_graphs=1, component_name="MiniCPM-o fixed-grid visual", use_shared_pool=False
+            )
+            patches = emb.patch_embedding(image.unsqueeze(0))
+            runner.run("visual", (patches,), (), compute)
+            runner.freeze()
+            test = runner.run("visual", (patches,), (), compute)[0]
+            # On disagreement, let get_vision_hidden_states retire both
+            # optimized paths and retry this frame.
+            same = torch.equal(test, reference)
+            logger.info("MiniCPM-o fixed-grid pixel-to-resampler qualified=%s stats=%s", same, runner.stats)
+            if not same:
+                raise ValueError("MiniCPM-o fixed-grid qualification mismatch")
+            self._fixed_grid_runner = (runner, compute) if runner.stats["hits"] else None
+            return reference
+        if self._fixed_grid_runner is None:
+            return self._vision_reference(data)
+        runner, compute = self._fixed_grid_runner
+        patches = self.vpm.embeddings.patch_embedding(pixels[0].unsqueeze(0))
+        result = runner.run("visual", (patches,), (), compute)[0]
+        hits = runner.stats["hits"]
+        if hits <= 17:
+            reference = stock_reference()
+            if not torch.equal(result, reference):
+                raise ValueError("MiniCPM-o fixed-grid qualification mismatch")
+        return result
+
+    def _vision_reference(self, data: MiniCPMVImagePixelInputs) -> torch.Tensor:
         pixel_values = data["pixel_values"]
         tgt_sizes = data["tgt_sizes"]
 
@@ -4234,6 +4319,18 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         if self.vpm is not None and vision_weights:
             clean = [(k.replace("vpm.", ""), v) for k, v in vision_weights]
             missing, unexpected = self.vpm.load_state_dict(dict(clean), strict=False)
+            if (
+                not missing
+                and getattr(self, "_colocated_npu_duplex", False)
+                and next(self.vpm.parameters()).device.type == "npu"
+            ):
+                from vllm_omni.platforms.npu.models.minicpmo_grouped_vision import prepare
+
+                try:
+                    self.vpm._grouped_vision_weights = prepare(self.vpm)
+                except RuntimeError:
+                    self.vpm._grouped_vision_weights = None
+                    logger.warning("Grouped vision weight packing unavailable")
             if missing:
                 logger.warning("Vision missing: %s", missing)
             if unexpected:
