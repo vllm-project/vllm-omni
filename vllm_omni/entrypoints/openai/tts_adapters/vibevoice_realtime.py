@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 @register_tts_adapter
 class VibeVoiceRealtimeAdapter(ARTTSAdapter):
+    supports_temperature = False
     stage_keys = frozenset({"vibevoice_realtime"})
     name = "vibevoice_realtime"
     model_archs = frozenset({"VibeVoiceStreamingForConditionalGenerationInference"})

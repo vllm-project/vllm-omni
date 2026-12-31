@@ -17,6 +17,7 @@ from torch import nn
 from transformers.cache_utils import DynamicCache
 from vllm.config import VllmConfig
 
+from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 
 
@@ -44,13 +45,19 @@ class VibeVoiceRealtimeForConditionalGeneration(nn.Module):
 
         device = vllm_config.device_config.device
         model_path = vllm_config.model_config.model
-        previous_device = torch.get_default_device()
-        torch.set_default_device("cpu")
-        config = VibeVoiceStreamingConfig.from_pretrained(model_path)
-        config._attn_implementation = "sdpa"
-        self.model = VibeVoiceStreamingForConditionalGenerationInference(config)
-        self.model.load_state_dict(load_file(f"{model_path}/model.safetensors"), strict=False)
-        torch.set_default_device(previous_device)
+        if not os.path.isdir(model_path):
+            model_path = download_weights_from_hf_specific(
+                model_name_or_path=model_path,
+                cache_dir=vllm_config.model_config.download_dir,
+                allow_patterns=["config.json", "model.safetensors"],
+                revision=vllm_config.model_config.revision,
+                require_all=True,
+            )
+        with torch.device("cpu"):
+            config = VibeVoiceStreamingConfig.from_pretrained(model_path)
+            config._attn_implementation = "sdpa"
+            self.model = VibeVoiceStreamingForConditionalGenerationInference(config)
+            self.model.load_state_dict(load_file(f"{model_path}/model.safetensors"), strict=False)
         self.model.to(device=device, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32)
         self.model.eval()
         self.model.set_ddpm_inference_steps(num_steps=5)
@@ -93,9 +100,9 @@ class VibeVoiceRealtimeForConditionalGeneration(nn.Module):
     def _load_voice(self, voice: str) -> Any:
         if voice in self._voice_cache:
             return self._voice_cache[voice]
-        candidate = Path(voice).expanduser()
-        if not candidate.is_file():
-            candidate = self.voice_preset_dir / f"{voice}.pt"
+        if not voice or any(not (char.isalnum() or char in "-_") for char in voice):
+            raise ValueError("VibeVoice voice must be a preset name containing only letters, digits, '-' or '_'")
+        candidate = self.voice_preset_dir / f"{voice}.pt"
         if not candidate.is_file():
             raise ValueError(f"VibeVoice voice preset does not exist: {candidate}")
         cached_prompt = torch.load(candidate, map_location=self.device, weights_only=False)

@@ -1,4 +1,3 @@
-# VibeVoice Realtime 0.5B non-streaming cached-prompt generation.
 pipeline: vibevoice_realtime
 async_chunk: false
 trust_remote_code: true

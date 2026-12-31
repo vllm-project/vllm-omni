@@ -6975,6 +6975,7 @@ class TestTTSAsyncOffloading:
             "gepard",
             "yue2",
             "ming3_audio_tts",
+            "vibevoice_realtime",
         ],
     )
     def test_adapters_without_stage0_temperature_declare_unsupported(self, name):
@@ -6985,7 +6986,7 @@ class TestTTSAsyncOffloading:
         adapter_cls = resolve_adapter(name)
         assert adapter_cls is not None and adapter_cls.supports_temperature is False
 
-    @pytest.mark.parametrize("name", ["gepard", "yue2", "ming3_audio_tts"])
+    @pytest.mark.parametrize("name", ["gepard", "yue2", "ming3_audio_tts", "vibevoice_realtime"])
     @pytest.mark.parametrize("temperature", [0.0, 0.2])
     def test_fixed_sampling_adapters_reject_temperature_before_build(
         self, qwen3_tts_server, mocker: MockerFixture, name, temperature

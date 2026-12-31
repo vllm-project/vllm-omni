@@ -36,7 +36,7 @@ def is_frontend_only(single_stage_id_filter: int | None) -> bool:
 # Maps model architecture names to their HuggingFace model_type values.
 # Used when auto-injecting hf_overrides for models with missing config.json.
 _ARCH_TO_MODEL_TYPE: dict[str, str] = {
-    "VibeVoiceStreamingForConditionalGenerationInference": "vibevoice_realtime",
+    "VibeVoiceStreamingForConditionalGenerationInference": "vibevoice_streaming",
     "ChatterboxForConditionalGeneration": "chatterbox",
     "Confucius4TTSS2ADecoder": "confucius4_tts",
     "Confucius4TTSTalkerForConditionalGeneration": "confucius4_tts",
