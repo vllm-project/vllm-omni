@@ -981,8 +981,10 @@ def resolve_model_class_name(
     model_type = cfg.get("model_type")
     architectures = cfg.get("architectures") or []
 
-    from vllm_omni.diffusion.utils.hf_utils import _looks_like_flux3, _looks_like_hidream_o1
+    from vllm_omni.diffusion.utils.hf_utils import _looks_like_flux3, _looks_like_hidream_o1, is_dm1_flash_config
 
+    if is_dm1_flash_config(cfg):
+        return "DM1FlashPipeline"
     if model_type == "praxis":
         return "Praxis1Pipeline"
     if _looks_like_hidream_o1(model, cfg, revision=revision):
@@ -2074,6 +2076,7 @@ class OmniDiffusionConfig:
         from vllm_omni.diffusion.utils.hf_utils import (
             _looks_like_flux3,
             get_diffusion_model_index,
+            is_dm1_flash_config,
             resolve_native_diffusion_model_class,
         )
 
@@ -2204,6 +2207,12 @@ class OmniDiffusionConfig:
                 self.set_tf_model_config(TransformerConfig.from_dict(cfg))
                 model_type = cfg.get("model_type")
                 architectures = cfg.get("architectures") or []
+
+                if is_dm1_flash_config(cfg):
+                    self.model_class_name = "DM1FlashPipeline"
+                    self.set_tf_model_config(TransformerConfig())
+                    self.update_multimodal_support()
+                    return
 
                 if model_type == "praxis":
                     self.model_class_name = "Praxis1Pipeline"

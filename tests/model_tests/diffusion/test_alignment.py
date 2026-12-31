@@ -151,6 +151,7 @@ EXCLUDED_MODELS = [
     "Gr00tN1d7Pipeline",
     "Alpamayo2EdgePipeline",
     "Alpamayo2SuperPipeline",
+    "DM1FlashPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     "SanaWmPipeline",
