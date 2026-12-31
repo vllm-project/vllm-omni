@@ -3,6 +3,7 @@
 
 import asyncio
 import io
+import ssl
 import wave
 from email import policy
 from email.message import EmailMessage
@@ -59,6 +60,33 @@ async def test_asr_sends_only_heard_audio_and_logs_no_transcript(monkeypatch, ca
     assert "status=accepted" in log
     assert all(name + "_ms=" in log for name in ("preprocess", "queue", "http", "match", "total"))
     assert "Hello" not in log
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["http", "https"])
+async def test_asr_verification_and_cookies_across_requests(monkeypatch, scheme):
+    verification = []
+    client = httpx.AsyncClient
+
+    async def handle(request):
+        assert "cookie" not in request.headers
+        return httpx.Response(200, headers={"set-cookie": "session=test"}, json={"text": "Hello world again"})
+
+    def make_client(**kwargs):
+        assert kwargs["trust_env"] is False
+        verification.append(kwargs.get("verify", True))
+        return client(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(history_asr.httpx, "AsyncClient", make_client)
+    calibrate = history_asr.QwenAsrCalibration(f"{scheme}://asr.test/transcriptions", "model-test", 1)
+    for _ in range(2):
+        assert await calibrate(snapshot()) == len("Hello world")
+    if scheme == "https":
+        assert verification == [True, True]
+    else:
+        first, second = verification
+        assert first is second and isinstance(first, ssl.SSLContext)
+        assert first.check_hostname and first.verify_mode == ssl.CERT_REQUIRED
 
 
 @pytest.mark.asyncio

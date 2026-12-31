@@ -181,7 +181,11 @@ Acceleration requires a MindIE-SD build that includes
 The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
 `channel_rms_norm_act`, so a standard installation uses PyTorch.
 
-With a compatible build, eager NPU inference calls
+Ascend A2 and A3 use the native PyTorch path even when MindIE-SD provides
+the operator. The 512-channel kernel can exceed the unified buffer on A3.
+The decoder also uses PyTorch if it cannot identify the device as A5.
+
+On Ascend A5 with a compatible build, eager NPU inference calls
 `channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects
 the fused kernel or its PyTorch implementation for each call. The kernel
 targets BF16 NCTHW tensors with 64, 128, 256 or 512 channels. It rounds

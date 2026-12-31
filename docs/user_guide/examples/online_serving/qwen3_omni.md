@@ -312,6 +312,10 @@ You can control output modalities to specify which types of output the model sho
 | `["text", "audio"]` | Text + Audio |
 | Not specified | Text + Audio (default) |
 
+A request with `["audio"]` can also include function tools. If the model calls one,
+the response returns it in `tool_calls` and may contain no audio. Text and reasoning
+are still omitted.
+
 ### Using curl
 
 #### Text only
@@ -539,6 +543,25 @@ the same committed-span path as DFlash, for turn-mode requests only.
 Initialization rejects other methods, and `ngram_gpu` with
 `session_mode=duplex`, before loading Thinker weights. Disable `async_chunk`
 to use other methods.
+
+Speculation also needs Thinker prefix caching off. The stock
+`qwen3_omni_moe.yaml` turns it on for stage 0, and the Thinker then fails at
+startup with `OmniPrefixCacheUnmatchError: omni prefix caching is not supported
+together with speculative decoding`. To enable `ngram_gpu`, save this overlay as
+`ngram.yaml`, adjust the base path and add `--deploy-config ngram.yaml` to the
+launch command:
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 0
+    enable_prefix_caching: false
+    speculative_config:
+      method: ngram_gpu
+      num_speculative_tokens: 4
+      prompt_lookup_min: 2
+      prompt_lookup_max: 4
+```
 
 ## Example materials
 
