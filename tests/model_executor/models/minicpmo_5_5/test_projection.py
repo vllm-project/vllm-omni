@@ -38,7 +38,10 @@ def test_strict_threshold_and_batch_fallback():
     scores = hidden @ weight.T
     assert [SAMPLER.decision(x, options, [], None) for x in scores] == [2, 3, 2]
     pair = project_pair(hidden[:2], weight, 2, [0.5, 0.5])
-    torch.testing.assert_close(pair, scores[:2, 2:4])
+    assert pair is not None
+    device_pair, host_pair = pair
+    torch.testing.assert_close(device_pair, scores[:2, 2:4])
+    torch.testing.assert_close(host_pair, device_pair.float().cpu())
     assert project_pair(hidden, weight, 2, [0.5] * 3) is None
     weight[3, 0] = 0.001
     assert project_pair(hidden[:1], weight, 2, [0.5]) is None
@@ -103,8 +106,12 @@ def test_extreme_threshold_uses_full_head(binary_batch, threshold):
     assert sampler.try_sample_hidden(hidden, batch) is None
 
 
-@pytest.mark.parametrize("near", [False, True])
-def test_sampler_dispatch_and_session_history(binary_batch, monkeypatch, near):
+@pytest.mark.parametrize(
+    "near,fixed", [(False, None), (True, None), (False, "first"), (False, "last"), (False, "both"), (True, "last")]
+)
+def test_sampler_dispatch_and_session_history(binary_batch, monkeypatch, near, fixed):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex import projection
+
     pytest.importorskip("vllm.model_executor.models.minicpmo5_5", exc_type=ModuleNotFoundError)
     from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration as Thinker
 
@@ -155,6 +162,20 @@ def test_sampler_dispatch_and_session_history(binary_batch, monkeypatch, near):
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     sampler, _ = model.mrv2_custom_sampler(stub.base_sampler)
     assert isinstance(sampler, ListenSpeakSampler)
+    if fixed in ("first", "both"):
+        duplex["payload"] = {"force_listen": True}
+        state.options = DuplexOptions(ls_decision_mode="binary_sample")
+    if fixed in ("last", "both"):
+        other.current_turn_ended = False
+        other.options = DuplexOptions(ls_speak_threshold=1.0)
+    projected = []
+    project = projection.project_pair
+
+    def track(hidden, weight, listen, thresholds):
+        projected.append(thresholds)
+        return project(hidden, weight, listen, thresholds)
+
+    monkeypatch.setattr(projection, "project_pair", track)
     full_calls = []
 
     def standard(hidden, batch, grammar):
@@ -170,21 +191,24 @@ def test_sampler_dispatch_and_session_history(binary_batch, monkeypatch, near):
 
     monkeypatch.setattr(sampling, "get_num_sampled_and_rejected", counts)
     hidden = head.weight.clone()
-    hidden[2, 3] = 1 if near else 2
+    hidden[2, 3] = 1 if near else 3
     hidden[4, 3] = 1
     output = sampler.sample_step(hidden, batch, sampler.req_states, None, standard)
     assert len(full_calls) == int(near)
-    token = SAMPLER.listen if near else SAMPLER.speak
-    assert output.sampler_output.sampled_token_ids.tolist() == [[token], [SAMPLER.listen]]
+    expected = {None: [[0.5, 0.8]], "first": [[0.8]], "last": [[0.5]], "both": []}
+    assert projected == expected[fixed]
+    token = SAMPLER.listen if near or fixed in ("first", "both") else SAMPLER.speak
+    second = SAMPLER.speak if fixed in ("last", "both") else SAMPLER.listen
+    assert output.sampler_output.sampled_token_ids.tolist() == [[token], [second]]
     assert output.num_sampled.tolist() == [1, 1]
     assert output.num_rejected.tolist() == [0, 0]
-    assert other.current_turn_ended
-    assert state.current_turn_ended == near
+    assert other.current_turn_ended == (second == SAMPLER.listen)
+    assert state.current_turn_ended == (token == SAMPLER.listen)
     assert not output.include_hidden_states
     assert output.finalize_multimodal({}, [1, 1]) == {"duplex_speech_yield": [0, 0]}
     sampler._commit_history()
     assert sampler._histories["r"] == ((1, 3, 1), [token])
-    assert sampler._histories["r2"] == ((0, 2, 1), [SAMPLER.listen])
+    assert sampler._histories["r2"] == ((0, 2, 1), [second])
 
 
 @pytest.mark.parametrize(
@@ -197,9 +221,9 @@ def test_sampler_dispatch_and_session_history(binary_batch, monkeypatch, near):
         "capture",
         "logprobs",
         "sample",
-        "forced",
-        "quiet",
-        "busy",
+        "forced_logprobs",
+        "quiet_capture",
+        "busy_tools",
         "sharded",
         "quantized",
         "scaled",
@@ -223,12 +247,15 @@ def test_ineligible_batch_does_not_advance_the_policy(case, binary_batch):
         sp.logprobs = 1
     elif case == "sample":
         state.options = DuplexOptions(ls_decision_mode="binary_sample")
-    elif case == "forced":
+    elif case == "forced_logprobs":
         data["payload"]["force_listen"] = True
-    elif case == "quiet":
+        sp.prompt_logprobs = 1
+    elif case == "quiet_capture":
         data["payload"]["is_speech"] = False
-    elif case == "busy":
+        data["action_capture"] = {"enabled": True}
+    elif case == "busy_tools":
         state.current_turn_ended = False
+        state.tools_enabled = True
     elif case == "sharded":
         head.tp_size = 2
     elif case == "quantized":
@@ -247,3 +274,50 @@ def test_ineligible_batch_does_not_advance_the_policy(case, binary_batch):
     assert len(standard_calls) == 1 and standard_calls[0] is head.weight
     assert not sampler._histories
     assert not sampler.generators
+
+
+@pytest.mark.parametrize(
+    "attr,value",
+    [
+        ("quant_method", object()),
+        ("bias", object()),
+        ("weight", torch.eye(6)),
+        ("head_dtype", torch.float32),
+        ("scale", 2),
+        ("soft_cap", 1.0),
+        ("logits_as_input", True),
+        ("speak", 4),
+    ],
+)
+def test_static_incompatibility_keeps_stock_sampler(binary_batch, monkeypatch, attr, value):
+    pytest.importorskip("vllm.model_executor.models.minicpmo5_5", exc_type=ModuleNotFoundError)
+    from vllm_omni.model_executor.models.minicpmo_5_5 import thinker
+
+    stub, _, _, _, _, head = binary_batch
+    model = stub.model
+    model.model_stage = "llm"
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex", masked_token_ids=None),
+        additional_config={"minicpmo_duplex_ls_projection": True},
+        parallel_config=SimpleNamespace(world_size=1),
+        speculative_config=None,
+        lora_config=None,
+    )
+    if attr == "speak":
+        model.unit_sampler = SimpleNamespace(listen=2, speak=value)
+    else:
+        target = head if attr in ("quant_method", "bias", "weight") else model.thinker.language_model.logits_processor
+        setattr(target, attr, value)
+    warnings: list[str] = []
+    monkeypatch.setattr(thinker.logger, "warning_once", warnings.append)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    cls = thinker.MiniCPMO55OmniForConditionalGeneration
+    obj = cls.__new__(cls)
+    torch.nn.Module.__init__(obj)
+    obj.vllm_config = model.vllm_config
+    obj.thinker = model.thinker
+    obj.thinker.language_model.lm_head = head
+    obj.unit_sampler = model.unit_sampler
+    sampler, _ = obj.mrv2_custom_sampler(stub.base_sampler)
+    assert type(sampler) is sampling.MiniCPMO45DuplexSampler
+    assert len(warnings) == 1 and "disabled" in warnings[0]

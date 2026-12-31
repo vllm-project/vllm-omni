@@ -346,19 +346,24 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
 
     def mrv2_custom_sampler(self, sampler: Sampler) -> tuple[OmniSampler, object | None] | None:
         config = self.vllm_config
-        if (
-            config.model_config.session_mode == "duplex"
+        enabled = (
+            isinstance(config.additional_config, Mapping)
             and config.additional_config.get("minicpmo_duplex_ls_projection") is True
+        )
+        if (
+            enabled
+            and config.model_config.session_mode == "duplex"
             and not config.model_config.masked_token_ids
             and current_omni_platform.is_cuda()
             and config.parallel_config.world_size == 1
             and config.speculative_config is None
             and config.lora_config is None
         ):
-            from .duplex.projection import ListenSpeakSampler
+            from .duplex.projection import ListenSpeakSampler, supports_projection
 
-            return ListenSpeakSampler(sampler, self), None
-        if config.additional_config.get("minicpmo_duplex_ls_projection") is True:
+            if supports_projection(self):
+                return ListenSpeakSampler(sampler, self), None
+        if enabled:
             logger.warning_once("MiniCPM-o Listen/Speak projection disabled for this deployment. Using the full head.")
         return super().mrv2_custom_sampler(sampler)
 
@@ -451,8 +456,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 return fixed
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
-            if getattr(metadata, "listen_speak_only", False):
-                return sampler.binary_decision(logits, options)
+            scores = getattr(metadata, "listen_speak_scores", None)
+            if scores is not None:
+                return sampler.binary_decision(scores[row], options)
             return sampler.decision(logits, options, state.decision_history, generator)
         if state.tools_enabled:
             decoder = self.slot_decoder
