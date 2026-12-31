@@ -13,7 +13,7 @@ from tokenizers import Tokenizer
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest
+from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, resolve_stage_model_path
 
 
 @register_tts_adapter
@@ -27,11 +27,13 @@ class GroovaMusicAdapter(ARTTSAdapter):
 
     @cached_property
     def assets(self):
-        root = Path(self.engine.model_config.model) / "groova"
+        path = resolve_stage_model_path(self.engine)
+        if not path:
+            raise ValueError("Missing GroovaMusic stage model path")
+        root = Path(path) / "groova"
         tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
         tokens = json.loads((root / "tokenizer_config.json").read_text())["groova_special_tokens"]
-        config = json.loads((root / "config.json").read_text())
-        return tokenizer, tokens, config
+        return tokenizer, tokens
 
     async def warmup(self):
         await asyncio.to_thread(lambda: self.assets)
@@ -79,7 +81,8 @@ class GroovaMusicAdapter(ARTTSAdapter):
         return tokens
 
     async def build(self, request, sampling_params_list, has_inline_ref_audio):
-        tok, s, cfg = self.assets
+        tok, s = self.assets
+        cfg = self.engine.model_config.hf_config
         lyrics = tok.encode(request.input).ids
         if not lyrics or lyrics[0] != s["lyrics_start_token"]:
             lyrics.insert(0, s["lyrics_start_token"])
@@ -87,13 +90,13 @@ class GroovaMusicAdapter(ARTTSAdapter):
             lyrics.append(s["lyrics_end_token"])
         ids = [s["style_start_token"], *tok.encode(request.instructions).ids, s["style_end_token"], *lyrics]
         cot = (request.extra_params or {}).get("cot", False)
-        limit = min(cfg.get("max_length", 8192), self.engine.model_config.max_model_len)
+        limit = min(cfg.max_position_embeddings, self.engine.model_config.max_model_len)
         audio = request.max_new_tokens or self.max_new_tokens_max
         if len(ids) + 1 + audio > limit:
             raise ValueError("GroovaMusic prompt and audio exceed max_model_len")
         if cot:
-            budget = min(3000, cfg.get("abc_max_tokens", 3000), limit - len(ids) - audio - 3)
-            if budget < 1 or not cfg.get("abc_enabled", True):
+            budget = min(3000, cfg.abc_max_tokens, limit - len(ids) - audio - 3)
+            if budget < 1 or not cfg.abc_enabled:
                 raise ValueError("GroovaMusic ABC unavailable or no context remaining")
             ids.append(s["abc_start_token"])
             ids.extend(await self._score(ids.copy(), s["abc_end_token"], budget, request))

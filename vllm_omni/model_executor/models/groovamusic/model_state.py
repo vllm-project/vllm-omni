@@ -172,7 +172,7 @@ class Batch:
 class GroovaMusicModelState(OmniModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        cfg = model.cfg
+        cfg = model.config
         n = self.scheduler_config.max_num_seqs
         p = cfg.patch_size
         history = cfg.dit_config.cond_history_patches * p
@@ -256,7 +256,7 @@ class GroovaMusicModelState(OmniModelState):
     def flow_noise(self, batch):
         # Draw both inputs before replay so graph selection and row order
         # cannot change a request's random stream.
-        cfg = self.model.cfg
+        cfg = self.model.config
         noise = self.history.new_zeros(len(batch.indices), cfg.feat_dim, cfg.patch_size)
         length = self.history.size(1) if self.model.feat_decoder.noisy else 0
         jitter = self.history.new_zeros(len(batch.indices), cfg.feat_dim, length)

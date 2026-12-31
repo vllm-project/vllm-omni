@@ -25,5 +25,5 @@ class GroovaMusicWorker(GPUARWorker):
             model.capture_phase = None
         for size in range(1, maximum + 1):
             model.capture_flow(size)
-        model.decoder.capture(model.cfg.feat_dim, (300, 350))
+        model.decoder.capture(model.config.feat_dim, (300, 350))
         return result

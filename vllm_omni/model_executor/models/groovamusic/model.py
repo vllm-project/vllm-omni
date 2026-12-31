@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Paged Qwen2 execution for GroovaMusic Producer."""
 
+import copy
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 from safetensors.torch import load_file
 from torch import nn
-from transformers import LlamaConfig
 from vllm.model_executor.models.llama import LlamaModel
 from vllm.model_executor.models.utils import maybe_prefix
 
@@ -20,23 +19,10 @@ from .vae import MsVAE, WindowDecoder
 
 
 def _load_backbone(cfg, vllm_config, prefix, tensors, residual=False):
-    lm = cfg.lm_config
-    count = getattr(cfg, "residual_lm_num_layers", 8) if residual else lm.num_hidden_layers
-    config = LlamaConfig(
-        vocab_size=1 if residual else lm.vocab_size,
-        hidden_size=lm.hidden_size,
-        intermediate_size=lm.intermediate_size,
-        num_hidden_layers=count,
-        num_attention_heads=lm.num_attention_heads,
-        num_key_value_heads=lm.num_key_value_heads,
-        head_dim=getattr(lm, "head_dim", None) or lm.hidden_size // lm.num_attention_heads,
-        hidden_act=getattr(lm, "hidden_act", "silu"),
-        rms_norm_eps=getattr(lm, "rms_norm_eps", 1e-6),
-        max_position_embeddings=getattr(lm, "max_position_embeddings", 131072),
-        rope_parameters={"rope_type": "default", "rope_theta": getattr(lm, "rope_theta", 1000000.0)},
-        attention_bias=False,
-        qkv_bias=True,
-    )
+    config = copy.deepcopy(cfg.lm_config)
+    if residual:
+        config.vocab_size = 1
+        config.num_hidden_layers = cfg.residual_lm_num_layers
     model = LlamaModel(
         vllm_config=vllm_config.with_hf_config(config, architectures=["LlamaForCausalLM"]), prefix=prefix
     )
@@ -44,7 +30,7 @@ def _load_backbone(cfg, vllm_config, prefix, tensors, residual=False):
         model.embed_tokens = nn.Identity()
     root = "residual_lm._model." if residual else "base_lm._model."
     # A fused parameter may be reported loaded after only one of its shards.
-    for i in range(count):
+    for i in range(config.num_hidden_layers):
         layer = f"{root}layers.{i}."
         for projection in ("q", "k", "v"):
             for suffix in ("weight", "bias"):
@@ -88,18 +74,16 @@ class GroovaMusicForConditionalGeneration(nn.Module):
         if not (root / "groova" / "model.safetensors").is_file():
             raise ValueError("Point --model at a complete local GroovaMusic checkpoint (groova/ and msvae/)")
         producer = root / "groova"
-        cfg = json.loads((producer / "config.json").read_text(), object_hook=lambda obj: SimpleNamespace(**obj))
-        self.cfg = cfg
-        self.config = vllm_config.model_config.hf_config
-        self.base_no_rope = getattr(cfg.lm_config, "no_rope", False)
-        self.residual_no_rope = getattr(cfg, "residual_lm_no_rope", False)
+        self.config = cfg = vllm_config.model_config.hf_config
+        self.base_no_rope = cfg.lm_config.no_rope
+        self.residual_no_rope = cfg.residual_lm_no_rope
         tokens = json.loads((producer / "tokenizer_config.json").read_text())["groova_special_tokens"]
         self.abc_end_token = tokens["abc_end_token"]
         tensors = load_file(producer / "model.safetensors", device="cpu")
         self.base = _load_backbone(cfg, vllm_config, maybe_prefix(prefix, "base"), tensors)
         self.residual = _load_backbone(cfg, vllm_config, maybe_prefix(prefix, "residual"), tensors, residual=True)
         weights = Weights(tensors, device, vllm_config.model_config.dtype)
-        self.fsq_layer = ScalarQuantizer(weights, getattr(cfg, "scalar_quantization_scale", 9))
+        self.fsq_layer = ScalarQuantizer(weights, cfg.scalar_quantization_scale)
         self.abc_head = weights.linear("abc_head", bias=False)
         self.stop_head = weights.linear("stop_head", bias=False)
         self.stop_actn = nn.SiLU()
@@ -109,8 +93,8 @@ class GroovaMusicForConditionalGeneration(nn.Module):
         self.feat_encoder = AudioEncoder(weights, cfg)
         if tensors:
             raise ValueError(f"Unexpected GroovaMusic weights: {sorted(tensors)}")
-        self.msvae = MsVAE.from_checkpoint(root / "msvae", getattr(torch, getattr(cfg, "dtype", "bfloat16")), device)
-        self.decoder = WindowDecoder(self.msvae, device, getattr(self.config, "vae_batch_size", 4))
+        self.msvae = MsVAE.from_checkpoint(root / "msvae", getattr(torch, cfg.vae_dtype), device)
+        self.decoder = WindowDecoder(self.msvae, device, cfg.vae_batch_size)
         # ABC, Audio LM and Flow replays are serialized on the runner stream.
         self.main_graph_pool = torch.cuda.graph_pool_handle() if device.type == "cuda" else None
         self.graphs = {}
@@ -209,7 +193,7 @@ class GroovaMusicForConditionalGeneration(nn.Module):
             logits[:, 151643:] = -torch.inf
             logits[:, end] = eos.masked_fill(batch.first, -torch.inf)
             return logits
-        logits = hidden_states.new_full((len(hidden_states), self.cfg.lm_config.vocab_size), -torch.inf)
+        logits = hidden_states.new_full((len(hidden_states), self.config.lm_config.vocab_size), -torch.inf)
         logits[:, :2] = batch.scores
         return logits
 
@@ -274,15 +258,15 @@ class GroovaMusicForConditionalGeneration(nn.Module):
 
     def capture_flow(self, n):
         weight = self.abc_head.weight
-        length = self.cfg.patch_size * self.cfg.dit_config.cond_history_patches
-        hidden = self.cfg.lm_config.hidden_size
+        length = self.config.patch_size * self.config.dit_config.cond_history_patches
+        hidden = self.config.lm_config.hidden_size
         args = (
             weight.new_zeros(n, hidden),
             weight.new_zeros(n, hidden),
-            weight.new_zeros(n, length, self.cfg.feat_dim),
+            weight.new_zeros(n, length, self.config.feat_dim),
             torch.zeros(n, length, device=weight.device, dtype=torch.bool),
-            weight.new_zeros(n, self.cfg.feat_dim, self.cfg.patch_size),
-            weight.new_zeros(n, self.cfg.feat_dim, length if self.feat_decoder.noisy else 0),
+            weight.new_zeros(n, self.config.feat_dim, self.config.patch_size),
+            weight.new_zeros(n, self.config.feat_dim, length if self.feat_decoder.noisy else 0),
         )
         self._record("flow", self._flow, args)
 

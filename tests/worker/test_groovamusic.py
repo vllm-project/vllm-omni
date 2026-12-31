@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Race regressions for overlapping AR and MsVAE output consumption."""
+"""GroovaMusic checkpoint, serving and streaming lifecycle regressions."""
+
+import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,7 +15,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_mixed_graph_pads_tokens_but_flow_only_receives_real_requests():
-    from types import SimpleNamespace
     from unittest.mock import Mock
 
     from vllm_omni.model_executor.models.groovamusic.model import GroovaMusicForConditionalGeneration
@@ -154,29 +156,25 @@ def test_alternation_preserves_running_slots_and_waiting_order(monkeypatch):
     assert scheduler.max_num_active_reqs == 2
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("seed", "isolate"), [(None, False), (0, False), (42, True)])
-async def test_abc_planning_preserves_seed_isolation_and_audio_boundaries(seed, isolate):
-    from types import SimpleNamespace
+@pytest.fixture
+def producer_checkpoint(tmp_path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
 
-    from vllm.sampling_params import RequestOutputKind, SamplingParams
-
-    from vllm_omni.core.sched.seeded_isolation import request_is_seeded
-    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
-    from vllm_omni.entrypoints.openai.tts_adapters.groovamusic import GroovaMusicAdapter
-
-    async def generate(**kwargs):
-        assert kwargs["prompt"]["prompt_token_ids"] == [11, 7, 12, 13, 7, 14, 15]
-        plan = kwargs["sampling_params_list"][0]
-        assert plan.stop_token_ids == [16]
-        assert plan.output_kind == RequestOutputKind.FINAL_ONLY
-        assert plan.seed == (42 if seed is None else seed)
-        assert plan.extra_args["groova_phase"] == "abc"
-        assert request_is_seeded(plan) is isolate
-        yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1, 9, 16])])
-
-    engine = SimpleNamespace(model_config=SimpleNamespace(max_model_len=8192), generate=generate)
-    adapter = GroovaMusicAdapter(SimpleNamespace(engine_client=engine))
+    root = tmp_path / "groova"
+    root.mkdir()
+    (tmp_path / "config.json").write_text('{"model_type": "groovamusic"}')
+    producer = {
+        "model_type": "qwen2",
+        "max_length": 256,
+        "lm_config": {"hidden_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2},
+        "encoder_config": {"num_layers": 2},
+        "dit_config": {"cfm_config": {"history_noise_enabled": True}},
+        "abc_enabled": True,
+        "abc_max_tokens": 32,
+    }
+    (root / "config.json").write_text(json.dumps(producer))
+    Tokenizer(WordLevel({"style": 0, "lyrics": 1})).save(str(root / "tokenizer.json"))
     ids = dict(
         style_start_token=11,
         style_end_token=12,
@@ -186,7 +184,83 @@ async def test_abc_planning_preserves_seed_isolation_and_audio_boundaries(seed, 
         abc_end_token=16,
         audio_start_token=17,
     )
-    adapter.assets = (SimpleNamespace(encode=lambda text: SimpleNamespace(ids=[7])), ids, {"abc_enabled": True})
+    (root / "tokenizer_config.json").write_text(json.dumps({"groova_special_tokens": ids}))
+    return tmp_path
+
+
+def test_producer_config_survives_round_trip_without_checkpoint(producer_checkpoint):
+    from transformers import AutoConfig, LlamaConfig
+
+    from vllm_omni.transformers_utils.configs.groovamusic import GroovaMusicConfig
+
+    config = AutoConfig.from_pretrained(producer_checkpoint)
+    exported = producer_checkpoint / "exported"
+    config.save_pretrained(exported)
+    restored = GroovaMusicConfig.from_pretrained(exported)
+    assert isinstance(restored.lm_config, LlamaConfig)
+    assert restored.max_position_embeddings == restored.lm_config.max_position_embeddings == 256
+    assert restored.head_dim == restored.lm_config.head_dim == 16
+    assert restored.lm_config.qkv_bias and not restored.lm_config.attention_bias
+    assert restored.encoder_config.num_layers == 2
+    assert restored.dit_config.cfm_config.history_noise_enabled
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({}, None),
+        ({"instructions": "  "}, "requires instructions"),
+        ({"input": " "}, "requires instructions"),
+        ({"extra_params": {"cot": 1}}, "boolean"),
+        ({"extra_params": {"abc": "score"}}, "boolean"),
+        ({"ref_audio": "audio.wav"}, "reference audio"),
+        ({"speaker_embedding": [0.5]}, "speaker embeddings"),
+        ({"max_new_tokens": 10}, "at least 11"),
+        ({"max_new_tokens": 2501}, "cannot exceed 2500"),
+    ],
+)
+def test_groovamusic_request_contract(overrides, error):
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+    from vllm_omni.entrypoints.openai.tts_adapters.groovamusic import GroovaMusicAdapter
+
+    request = OpenAICreateSpeechRequest(**({"input": "lyrics", "instructions": "style"} | overrides))
+    result = GroovaMusicAdapter(SimpleNamespace()).validate(request)
+    if error is None:
+        assert result is None
+    else:
+        assert error in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("seed", "isolate"), [(None, False), (0, False), (42, True)])
+async def test_abc_planning_preserves_seed_isolation_and_audio_boundaries(seed, isolate, producer_checkpoint):
+    from transformers import AutoConfig
+    from vllm.sampling_params import RequestOutputKind, SamplingParams
+
+    from vllm_omni.core.sched.seeded_isolation import request_is_seeded
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+    from vllm_omni.entrypoints.openai.tts_adapters.groovamusic import GroovaMusicAdapter
+
+    async def generate(**kwargs):
+        assert kwargs["prompt"]["prompt_token_ids"] == [11, 0, 12, 13, 1, 14, 15]
+        plan = kwargs["sampling_params_list"][0]
+        assert plan.max_tokens == 32
+        assert plan.stop_token_ids == [16]
+        assert plan.output_kind == RequestOutputKind.FINAL_ONLY
+        assert plan.seed == (42 if seed is None else seed)
+        assert plan.extra_args["groova_phase"] == "abc"
+        assert request_is_seeded(plan) is isolate
+        yield SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1, 9, 16])])
+
+    config = AutoConfig.from_pretrained(producer_checkpoint)
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(model="inclusionAI/GroovaMusic", max_model_len=8192, hf_config=config),
+        stage_configs=[SimpleNamespace(model_config=SimpleNamespace(model=str(producer_checkpoint)))],
+        generate=generate,
+    )
+    adapter = GroovaMusicAdapter(SimpleNamespace(engine_client=engine))
+    await adapter.warmup()
+    (producer_checkpoint / "groova" / "tokenizer.json").unlink()
     request = OpenAICreateSpeechRequest(
         input="lyrics",
         instructions="style",
@@ -198,7 +272,7 @@ async def test_abc_planning_preserves_seed_isolation_and_audio_boundaries(seed, 
         response_format="pcm",
     )
     prepared = await adapter.build(request, [], False)
-    assert prepared.prompt["prompt_token_ids"] == [11, 7, 12, 13, 7, 14, 15, 1, 9, 16, 17]
+    assert prepared.prompt["prompt_token_ids"] == [11, 0, 12, 13, 1, 14, 15, 1, 9, 16, 17]
     # The same request must respect the serving layer's choice of output policy.
     for kind in (RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY, RequestOutputKind.CUMULATIVE):
         audio = adapter.apply_sampling_overrides([SamplingParams(output_kind=kind)], request)[0]
@@ -209,8 +283,6 @@ async def test_abc_planning_preserves_seed_isolation_and_audio_boundaries(seed, 
 @torch.inference_mode()
 def test_encoder_checkpoint_preserves_bidirectional_feedback():
     """The feedback token must see the rest of the patch even after QKV packing."""
-    from types import SimpleNamespace
-
     from transformers import Qwen2Config, Qwen2Model
 
     from vllm_omni.model_executor.models.groovamusic.acoustic import AudioEncoder, Weights
@@ -244,7 +316,6 @@ def test_encoder_checkpoint_preserves_bidirectional_feedback():
 @torch.inference_mode()
 def test_msvae_loads_stereo_filters_and_folds_weight_norm(tmp_path):
     """Preserve saved resampling filters and BF16 rounding through FP32 synthesis."""
-    import json
 
     from safetensors.torch import save_file
 

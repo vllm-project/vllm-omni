@@ -74,12 +74,12 @@ class PatchTransformer(nn.Module):
         encoder = mask is None
         dim = cfg.hidden_dim // cfg.num_heads
         if not encoder:
-            dim = getattr(cfg, "kv_channels", None) or dim
+            dim = cfg.kv_channels or dim
         self.layers = nn.ModuleList(
             PatchBlock(weights, f"{prefix}.layers.{i}", dim, encoder) for i in range(cfg.num_layers)
         )
         self.norm = PatchNorm(weights, prefix + ".norm")
-        self.mask_layers = getattr(cfg, "cond_free_layers", 0)
+        self.mask_layers = 0 if encoder else cfg.cond_free_layers
         if not 0 <= self.mask_layers <= len(self.layers):
             raise ValueError("Invalid number of history-free DiT layers")
         # DiT stores its RoPE table at checkpoint precision but rotates in FP32.
@@ -153,23 +153,23 @@ class PatchFlow(nn.Module):
             return second(F.silu(first(inputs)))
 
         embedding = embed(times, "time_mlp") + embed(
-            dt if getattr(dit, "dit_mean_mode", False) else torch.zeros_like(dt), "delta_time_mlp"
+            dt if dit.dit_mean_mode else torch.zeros_like(dt), "delta_time_mlp"
         )
         self.register_buffer("time_tokens", embedding, persistent=False)
         cfm = dit.cfm_config
-        self.noisy = getattr(cfm, "history_noise_enabled", False)
+        self.noisy = cfm.history_noise_enabled
         if self.noisy:
-            alpha = times.float().clamp(0, 1) * getattr(cfm, "history_noise_amax", 0.3)
+            alpha = times.float().clamp(0, 1) * cfm.history_noise_amax
 
-            def statistic(name, default):
-                values = torch.tensor(getattr(cfm, name, [default]), device=device, dtype=dtype)
+            def statistic(name):
+                values = torch.tensor(getattr(cfm, name), device=device, dtype=dtype)
                 if values.numel() not in (1, cfg.feat_dim):
                     raise ValueError(f"Invalid {name} channel count")
                 return values.float().view(1, -1, 1)
 
             self.register_buffer("shift", (1 - alpha.square()).sqrt() - 1, persistent=False)
-            self.register_buffer("scale", alpha[:, None, None] * statistic("history_noise_std", 1), persistent=False)
-            self.register_buffer("mean", statistic("history_noise_mean", 0), persistent=False)
+            self.register_buffer("scale", alpha[:, None, None] * statistic("history_noise_std"), persistent=False)
+            self.register_buffer("mean", statistic("history_noise_mean"), persistent=False)
 
     def forward(self, noise, mu, history, valid, jitter):
         b = len(noise)
