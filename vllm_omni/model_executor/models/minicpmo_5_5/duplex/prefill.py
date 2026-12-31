@@ -438,8 +438,6 @@ class _NPUPrefillGraphs:
             output=static_out,
         )
 
-        # Verify every newly captured shape/layout key against eager before
-        # publishing it into self._graphs.
         try:
             graph_out = self._replay(entry, meta, ContextSource, stream=current_stream)
         except Exception as exc:

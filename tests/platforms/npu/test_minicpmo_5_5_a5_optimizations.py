@@ -819,7 +819,6 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
 
     graphs = prefill_mod._NPUPrefillGraphs()
 
-    # Shape 1 (length=4): 2 warmups return None; 3rd captures + verifies against eager; 4th replays from cache.
     for _ in range(2):
         assert graphs.run(model, *_make_step(4, 1.0)) is None
     gdn_state.zero_()
@@ -830,11 +829,10 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
     assert torch.equal(gdn_state[0], torch.full((4,), 1.0))
 
     out4_rep = graphs.run(model, *_make_step(4, 3.0))
-    assert eager_calls == [4]  # served from cache without eager comparison
+    assert eager_calls == [4]
     assert torch.equal(out4_rep, torch.full((4, 4), 5.0))
     assert captured_graphs[0].replays == 2
 
-    # Shape 2 (length=8): must ALSO run eager verification before caching (not skipped after shape 1).
     for _ in range(2):
         assert graphs.run(model, *_make_step(8, 2.0)) is None
     gdn_state.zero_()
@@ -849,7 +847,6 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
     assert torch.equal(out8_rep, torch.full((8, 4), 7.0))
     assert captured_graphs[1].replays == 2
 
-    # Shape 3 (length=12): parity mismatch disables graphs, resets entries, and returns valid eager output.
     corrupt_capture_lengths.add(12)
     for _ in range(2):
         assert graphs.run(model, *_make_step(12, 1.0)) is None
