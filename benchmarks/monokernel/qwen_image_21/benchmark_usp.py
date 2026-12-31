@@ -11,7 +11,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.weights import BlockWeights
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.weights import BlockWeights
 
 from .benchmark import measure
 from .check import load_weights, reference, target_rope
@@ -80,7 +80,7 @@ def sweep(args, u):
     import torch_npu
 
     from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer as q
-    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.usp import SequencePlan
+    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.usp import SequencePlan
 
     torch.manual_seed(42)
     rank, size = dist.get_rank(), dist.get_world_size()

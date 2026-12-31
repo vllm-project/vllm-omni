@@ -65,6 +65,31 @@ def test_ulysses_transport_default(
         assert replacement.backend == backend
 
 
+def test_plan_subclass_receives_checkpoint_config(monkeypatch):
+    from vllm_omni.diffusion.data import TransformerConfig
+    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.transformer import CatlassTransformer
+
+    config = OmniDiffusionConfig(model=".", monokernel=True, additional_config={"monokernel_plan": "catlass"})
+    config.tf_model_config = TransformerConfig.from_dict(
+        {"num_layers": 5, "in_channels": 12, "axes_dims_rope": [8, 60, 60], "_class_name": "unused", "unused": 4}
+    )
+    monkeypatch.setattr(current_omni_platform, "get_platform_name", lambda: "npu")
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_module, "prefetch_subfolders", MagicMock())
+    monkeypatch.setattr(pipeline_module.FlowMatchEulerDiscreteScheduler, "from_pretrained", MagicMock())
+    monkeypatch.setattr(pipeline_module, "from_pretrained_with_prefetch", MagicMock())
+
+    def capture(self, od_config, **kwargs):
+        nn.Module.__init__(self)
+        self.received = kwargs
+
+    monkeypatch.setattr(CatlassTransformer, "__init__", capture)
+    with set_forward_context(omni_diffusion_config=config):
+        model = QwenImage21Pipeline(od_config=config).transformer
+    assert type(model) is CatlassTransformer
+    assert model.received == {"num_layers": 5, "in_channels": 12, "axes_dims_rope": [8, 60, 60], "quant_config": None}
+
+
 @pytest.mark.parametrize(
     "field,value",
     [

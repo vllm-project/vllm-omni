@@ -128,7 +128,7 @@ OFFLOADER_IMPORT_ALLOWLIST: frozenset[str] = frozenset(
         "models/praxis1/pipeline_praxis1.py",
         "models/qwen_image/pipeline_qwen_image.py",
         "models/qwen_image_21/decode_graph.py",
-        "models/qwen_image_21/npu_attention.py",
+        "models/qwen_image_21/npu/attention.py",
         "models/qwen_image_21/pipeline_qwen_image_21.py",
         "models/qwen_image_21/qwen_image_21_transformer.py",
         "models/regenerate_ic/adapter.py",

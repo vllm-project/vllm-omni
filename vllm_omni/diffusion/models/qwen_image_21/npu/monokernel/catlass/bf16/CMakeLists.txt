@@ -3,5 +3,5 @@
 cmake_minimum_required(VERSION 3.16)
 find_package(ASC REQUIRED)
 project(qwen21_block LANGUAGES ASC CXX)
-include("${CMAKE_CURRENT_LIST_DIR}/../../../../../../platforms/npu/monokernel/cmake/catlass.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/../../../../../../../platforms/npu/monokernel/cmake/catlass.cmake")
 omni_catlass_library(qwen21_block block.cpp)

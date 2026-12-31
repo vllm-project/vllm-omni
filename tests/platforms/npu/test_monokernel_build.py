@@ -23,7 +23,7 @@ REGISTRY = Path("vllm_omni/platforms/npu/monokernel/arch/registry.py")
 BUILDER = REGISTRY.parents[1] / "build.py"
 PREPARE = REGISTRY.parents[2] / "third_party/prepare.py"
 TARGET = "qwen_image_21:bf16"
-BF16 = Path("vllm_omni/diffusion/models/qwen_image_21/npu/monokernel/bf16")
+BF16 = Path("vllm_omni/diffusion/models/qwen_image_21/npu/monokernel/catlass/bf16")
 
 
 @pytest.fixture

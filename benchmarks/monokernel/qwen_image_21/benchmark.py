@@ -11,8 +11,8 @@ from pathlib import Path
 
 import torch
 
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import DecodePlan
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.weights import BlockWeights
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.bf16.binding import DecodePlan
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.weights import BlockWeights
 
 from .check import load_weights, target_rope
 

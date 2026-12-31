@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 BUNDLED = HERE.parent / "third_party/catlass"
 TARGETS = {
-    "qwen_image_21:bf16": "vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.{arch}.libqwen21_block",
+    "qwen_image_21:bf16": "vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.bf16.{arch}.libqwen21_block",
 }
 
 
@@ -34,7 +34,9 @@ def _cache_dir(source: Path, arch: str, catlass: Path) -> Path:
     cann = Path(os.environ["ASCEND_HOME_PATH"]).resolve() if os.getenv("ASCEND_HOME_PATH") else None
     identity = (source, catlass, platform.machine(), cann, os.getenv("CMAKE_GENERATOR"))
     digest = hashlib.sha256(repr(identity).encode()).hexdigest()[:16]
-    return base.resolve() / source.parents[2].name / "catlass" / source.name / arch / digest
+    model = source.parents[3].name
+    plan = source.parent.name
+    return base.resolve() / model / plan / source.name / arch / digest
 
 
 def _fingerprint(source: Path, catlass: Path) -> str:

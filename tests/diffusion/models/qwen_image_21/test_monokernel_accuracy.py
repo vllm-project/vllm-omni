@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import HIDDEN, ROW_BYTES, DecodePlan
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.bf16.binding import HIDDEN, ROW_BYTES, DecodePlan
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -115,9 +115,9 @@ def test_launch_order_and_tensor_identity():
 @torch.inference_mode()
 def test_prefill_bridges_and_owns_each_prefix(fail, ulysses):
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import _BRIDGE, _POST, _PRE
-    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.prefill import PrefillPlan
-    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.weights import BlockWeights
+    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.bf16.binding import _BRIDGE, _POST, _PRE
+    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.bf16.prefill import PrefillPlan
+    from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.weights import BlockWeights
     from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Attention
 
     plan = object.__new__(PrefillPlan)

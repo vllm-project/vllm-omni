@@ -9,8 +9,8 @@ import torch
 
 from vllm_omni.platforms.npu.monokernel.runtime import device_config, load_library
 
-from ..bf16.binding import HIDDEN, DecodePlan, supports_length
-from ..weights import BlockWeights
+from .bf16.binding import HIDDEN, DecodePlan, supports_length
+from .weights import BlockWeights
 
 
 def default_library(arch: str) -> Path:
@@ -123,7 +123,7 @@ class CatlassExecutor:
         return freqs.squeeze(0) if freqs.ndim == 3 else freqs
 
     def _run_prefill(self, prefix_len, blocks, x, freqs, modulation, cache, branch, metadata, geometry, parallel):
-        from ..bf16.prefill import PrefillPlan
+        from .bf16.prefill import PrefillPlan
 
         plan = PrefillPlan(self.library, self._prepare(blocks, freqs), prefix_len)
         return plan(
@@ -142,7 +142,7 @@ class CatlassExecutor:
             if mode == "single":
                 plan = DecodePlan(self.library, freqs, p)
             else:
-                from ..usp import SequencePlan
+                from .usp import SequencePlan
 
                 plan = SequencePlan(self.library, freqs, p, mode=mode, peers=parallel.ulysses_degree)
             if geometry is not None:

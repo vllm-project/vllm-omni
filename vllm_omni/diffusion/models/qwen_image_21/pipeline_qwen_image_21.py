@@ -71,6 +71,7 @@ from vllm_omni.diffusion.utils.size_utils import (
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.monokernel.selector import resolve_monokernel_cls
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.quantization.component_config import resolve_encoder_quant_config
@@ -491,7 +492,10 @@ class QwenImage21Pipeline(
         ).to(self.device)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImage21Transformer2DModel)
         with _transformer_config(od_config) as transformer_config:
-            self.transformer = QwenImage21Transformer2DModel(
+            transformer_cls = resolve_monokernel_cls(
+                transformer_config, QwenImage21Transformer2DModel, model_package=__package__
+            )
+            self.transformer = transformer_cls(
                 od_config=transformer_config,
                 quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
                 **transformer_kwargs,
@@ -1191,8 +1195,8 @@ class QwenImage21Pipeline(
 
     def _make_room_for_vae(self, latents: torch.Tensor, height: int, width: int) -> None:
         """Evict rebuildable DiT weights only when untiled VAE decode needs the space."""
-        executor = getattr(self.transformer, "_monokernel", None)
-        if executor is None or self.vae.use_tiling:
+        release = getattr(self.transformer, "release_derived_weights", None)
+        if release is None or self.vae.use_tiling:
             return
         channels = self.vae.decoder.up_blocks[-2].out_dim
         headroom = 4 * latents.shape[0] * height * width * channels * torch.float32.itemsize
@@ -1201,7 +1205,7 @@ class QwenImage21Pipeline(
         free, _ = api.mem_get_info(device)
         reusable = api.memory_reserved(device) - api.memory_allocated(device)
         if free + reusable < headroom:
-            executor.invalidate()
+            release()
 
     def _decode_latents(
         self,

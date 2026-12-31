@@ -2,7 +2,7 @@
 
 ## Step 0 (prefill)
 
-On a single device or with strict Ulysses, [PrefillPlan](bf16/prefill.py)
+On a single device or with strict Ulysses, [PrefillPlan](catlass/bf16/prefill.py)
 processes the joint sequence of text, reference images and local target
 tokens. The prefix uses the zero timestep and the target uses the sampled
 timestep. Each kernel selects the appropriate modulation row at the prefix
@@ -37,7 +37,7 @@ three kernels on the same NPU stream.
 | Attention | `q21_fa` | CATLASS FlashAttention over target queries and prefix plus target KV |
 | Post-attention | `q21_post` | Output projection and gated residual, normalization and modulation, gate/up with SwiGLU, down projection and gated residual |
 
-[DecodePlan](bf16/binding.py) binds Q, K, V and attention output as views
+[DecodePlan](catlass/bf16/binding.py) binds Q, K, V and attention output as views
 over one workspace. It synchronizes the stream once before the layer.
 The three calls share pointers with no intermediate copies or host waits.
 The stages run in stream order. Inside pre and post, Cube produces one
@@ -115,7 +115,7 @@ vllm serve "$MODEL" --omni --enforce-eager --monokernel
 The only registered plan is `catlass`. To pin it by name, append
 `--additional-config '{"monokernel_plan":"catlass"}'`. The name
 requires the switch. In Python set `od_config.enforce_eager = True`
-and `od_config.monokernel = True` before constructing the transformer.
+and `od_config.monokernel = True` before constructing the pipeline.
 The default configuration skips compilation and library loading.
 
 To precompile manually, run `vllm-omni-build-monokernel qwen_image_21:bf16`.
@@ -125,20 +125,31 @@ Ascend 950DT requires a separate 3510 implementation.
 
 ## Code and lifetime
 
-- [monokernel.py](../../monokernel.py) selects the model's executor and
-  validates static configuration. Each SP rank must have a supported
-  device, enough cores and a matching library, or initialization fails.
-- [CatlassExecutor](plans/catlass.py) returns a callable or `None`
-  for each forward pass. The latter preserves the ordinary loop, for
-  example for masked single-device decode or Ring prefill.
-- [weights.py](weights.py) maps block weights to five packed projections
+- [The pipeline](../../pipeline_qwen_image_21.py) resolves the Transformer
+  class once through the [platform selector](../../../../../monokernel/selector.py)
+  and [NPU plan registry](__init__.py).
+  With MonoKernel disabled it constructs the native class without importing
+  the CATLASS implementation. Unknown names and incompatible plans fail at
+  startup. Add a new NPU plan alongside `catlass/` and register its lazy
+  class loader in `PLANS`. Other platforms own their own registries.
+- [CatlassTransformer](catlass/transformer.py) validates the configuration and
+  inherits the native module tree and forward. Each SP rank must have a
+  supported device, enough cores and a matching library.
+- [The native forward](../../qwen_image_21_transformer.py) prepares the
+  embeddings, RoPE, masks, sequence shards and cache. The subclass receives
+  them in `_run_blocks`. Its internal [CatlassExecutor](catlass/executor.py) chooses the local
+  kernels and attention path. Ineligible steps such as Ring prefill and
+  masked single-device decode call the native block loop.
+- [weights.py](catlass/weights.py) maps block weights to five packed projections
   and two norm tensors. The first eligible step packs the model once.
   Allow about 13 GiB extra per rank for 32 layers, plus scratch. Level 2 sleep,
   weight reload and detected dynamic LoRA wrappers drop the packed copy.
-- [block.hpp](bf16/block.hpp) composes device functions and defines
-  prefix and SP writes. [block.cpp](bf16/block.cpp) exposes `q21_plan_v2`,
+  Before untiled VAE decode the pipeline can also call
+  `release_derived_weights()` if available memory is low.
+- [block.hpp](catlass/bf16/block.hpp) composes device functions and defines
+  prefix and SP writes. [block.cpp](catlass/bf16/block.cpp) exposes `q21_plan_v2`,
   `q21_launch_prefill_v2`, `q21_launch_pre_v2`, `q21_launch_fa_v2`, `q21_launch_post_v2` and
-  `q21_launch_sp_v2`. [usp.py](usp.py) schedules local work and collectives.
+  `q21_launch_sp_v2`. [usp.py](catlass/usp.py) schedules local work and collectives.
 
 Use eager, unquantized BF16, batch 1, TP1, default attention and a
 causal prefix cache. Disable LoRA, offload, HSDP and cache acceleration.

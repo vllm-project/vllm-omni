@@ -9,12 +9,19 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.qwen_image_21.monokernel import create_executor
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans import catlass as qwen_runtime
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans.catlass import CatlassExecutor
-from vllm_omni.monokernel.selector import select_executor
+from vllm_omni.diffusion.models import qwen_image_21
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass import executor as qwen_runtime
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.executor import CatlassExecutor
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.transformer import CatlassTransformer
+from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Transformer2DModel
+from vllm_omni.monokernel.selector import resolve_monokernel_cls
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def _select(config):
+    return resolve_monokernel_cls(config, QwenImage21Transformer2DModel, model_package=qwen_image_21.__name__)
 
 
 @pytest.fixture
@@ -75,7 +82,7 @@ def test_selected_plan_resolves_library_at_startup(tmp_path, b2, monkeypatch):
 
     resolver = Mock(return_value=tmp_path / "2201/missing.so")
     monkeypatch.setattr(build, "ensure_library", resolver)
-    assert create_executor(None, SimpleNamespace(), None) is None
+    assert _select(SimpleNamespace()) is QwenImage21Transformer2DModel
     stack = CatlassExecutor()
     resolver.assert_not_called()
     with pytest.raises(RuntimeError, match="vllm-omni-build-monokernel qwen_image_21:bf16") as exc:
@@ -139,18 +146,54 @@ def test_chunked_ulysses_keeps_omni_attention_guards(peers: int, rows: int, chun
     assert CatlassExecutor()._select(sp, x, None, 28) == "bridge"
 
 
-def test_disabled_and_named_plan_selection():
-    factory = Mock()
-    factories = {"catlass": factory}
-    assert create_executor(None, SimpleNamespace(), None) is None
-    with pytest.raises(ValueError, match="requires --monokernel"):
-        select_executor(False, {"monokernel_plan": "catlass"}, factories, default="catlass")
-    with pytest.raises(ValueError, match="Unsupported monokernel_plan"):
-        select_executor(True, {"monokernel_plan": "catlass_full"}, factories, default="catlass")
-    factory.assert_not_called()
-    for cfg in ({}, {"monokernel_plan": "auto"}, {"monokernel_plan": "catlass"}):
-        assert select_executor(True, cfg, factories, default="catlass") is factory.return_value
-    assert factory.call_count == 3
+def test_qwen_selects_class_only_on_ascend(monkeypatch):
+    config = SimpleNamespace(monokernel=True)
+    monkeypatch.setattr(current_omni_platform, "get_platform_name", lambda: "npu")
+    assert _select(config) is CatlassTransformer
+
+
+@pytest.mark.parametrize("platform", ["cuda", "rocm"])
+def test_unavailable_platform_has_explicit_error(monkeypatch, platform):
+    monkeypatch.setattr(current_omni_platform, "get_platform_name", lambda: platform)
+    with pytest.raises(ValueError, match=f"no MonoKernel plans for {platform}"):
+        _select(SimpleNamespace(monokernel=True))
+
+
+@pytest.mark.parametrize(
+    "overrides,kwargs,error",
+    [
+        ({"enforce_eager": False}, {}, "enforce-eager"),
+        ({"dtype": torch.float16}, {}, "BF16"),
+        ({}, {"attention_head_dim": 64}, "geometry"),
+        ({}, {"quant_config": object()}, "quantization"),
+        ({"lora_path": "adapter"}, {}, "LoRA"),
+        ({"enable_cpu_offload": True}, {}, "offload"),
+        ({"extras": {"prefix_kv_cache_dtype": "fp8"}}, {}, "prefix KV"),
+        ({}, {"causal_condition": False}, "causal prefix"),
+    ],
+)
+def test_incompatible_config_fails_before_native_init(monkeypatch, overrides, kwargs, error):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    config = OmniDiffusionConfig(monokernel=True, **{"enforce_eager": True, "dtype": torch.bfloat16, **overrides})
+    require_library = Mock()
+    monkeypatch.setattr(CatlassExecutor, "require_library", require_library)
+    with pytest.raises(ValueError, match=error):
+        CatlassTransformer(config, **kwargs)
+    require_library.assert_not_called()
+
+
+@pytest.mark.parametrize("field,value", [("tensor_parallel_size", 2), ("use_hsdp", True), ("allgather_degree", 2)])
+def test_incompatible_parallelism_fails_before_build(monkeypatch, field, value):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    config = OmniDiffusionConfig(monokernel=True, enforce_eager=True)
+    setattr(config.parallel_config, field, value)
+    require_library = Mock()
+    monkeypatch.setattr(CatlassExecutor, "require_library", require_library)
+    with pytest.raises(ValueError, match="allgather" if field == "allgather_degree" else "TP1"):
+        CatlassTransformer(config)
+    require_library.assert_not_called()
 
 
 @pytest.mark.parametrize("stage", ["plan", "pre", "fa", "post", "prefill"])
@@ -186,7 +229,7 @@ def test_vae_releases_only_rebuildable_weights_under_pressure(monkeypatch):
     executor = CatlassExecutor()
     executor.weights = [object()]
     pipeline = SimpleNamespace(
-        transformer=SimpleNamespace(_monokernel=None),
+        transformer=SimpleNamespace(),
         vae=SimpleNamespace(use_tiling=False, decoder=SimpleNamespace(up_blocks=[SimpleNamespace(out_dim=288), None])),
     )
 
@@ -194,7 +237,7 @@ def test_vae_releases_only_rebuildable_weights_under_pressure(monkeypatch):
         QwenImage21Pipeline._make_room_for_vae(pipeline, torch.empty(1, 2, 3), side, side)
 
     prepare(2048)
-    pipeline.transformer._monokernel = executor
+    pipeline.transformer.release_derived_weights = executor.invalidate
     pipeline.vae.use_tiling = True
     prepare(2048)
     api.mem_get_info.assert_not_called()

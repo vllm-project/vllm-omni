@@ -10,10 +10,10 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import DecodePlan
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.prefill import PrefillPlan
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans.catlass import default_library
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.weights import BlockWeights
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.bf16.binding import DecodePlan
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.bf16.prefill import PrefillPlan
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.executor import default_library
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.catlass.weights import BlockWeights
 from vllm_omni.platforms.npu.monokernel.runtime import device_config
 
 
@@ -94,7 +94,7 @@ def check_close(actual, expected):
 
 def check_prefill(library, weights, packed, rand, prefix):
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-    from vllm_omni.diffusion.models.qwen_image_21.npu_attention import _npu_fusion_attention
+    from vllm_omni.diffusion.models.qwen_image_21.npu.attention import _npu_fusion_attention
 
     side = 1024 if prefix in (28, 4128) else 256
     freqs = joint_rope(side, side, prefix).to("npu")
