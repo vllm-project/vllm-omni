@@ -12,7 +12,7 @@ direct successor of the old per-spec flag: upstream derives
 Diffusion never reaches vLLM's engine-core resolution.  Its backends subclass
 Omni's own ``AttentionBackend`` ABC, which upstream's
 ``get_supported_kv_cache_layouts`` never sees, so the layout is pinned here
-before ``get_kv_cache_configs`` runs.
+before ``plan_kv_cache`` runs.
 """
 
 from __future__ import annotations

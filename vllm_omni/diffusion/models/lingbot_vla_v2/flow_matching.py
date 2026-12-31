@@ -221,7 +221,7 @@ class FlowMatching(nn.Module):
                 return graph_out
         dt = torch.tensor(-1.0 / steps, device=state.device, dtype=state.dtype)
         time = torch.tensor(1.0, device=state.device, dtype=state.dtype)
-        cache = {}
+        cache: dict[str, object] = {}
         for _ in range(steps):
             velocity = self.predict_velocity(state, masks, kv, x_t, time.expand(state.shape[0]), positions, cache)
             x_t = x_t + dt * velocity

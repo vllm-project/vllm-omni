@@ -134,6 +134,7 @@ def test_npu_local_forward_uses_real_routing_and_grouped_matmuls(npu_device, moc
         ("routing_layout", "top-k routing shape does not match"),
         ("expert_groups", "at most 1024 local expert groups"),
         ("weight_experts", "expected 8 flattened experts"),
+        ("packed_width", "packed gate/up width"),
     ],
 )
 def test_npu_mh_moe_rejects_invalid_local_inputs(invalid_input, message):
@@ -158,6 +159,108 @@ def test_npu_mh_moe_rejects_invalid_local_inputs(invalid_input, message):
         experts = 1025
     elif invalid_input == "weight_experts":
         gate = gate[:-1]
+    elif invalid_input == "packed_width":
+        up = None
 
     with pytest.raises(ValueError, match=message):
         npu_moe.npu_mh_moe_forward(x, probabilities, indices, experts, gate, up, down)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("packed", [False, True])
+def test_gmm_head_batches_preserve_expert_order(monkeypatch, packed):
+    # Two full batches and a tail. Each head must see its own weights and routes.
+    heads, experts = 9, 256
+    x = torch.arange(heads).view(1, heads, 1).float()
+    ids = torch.arange(heads).view(heads, 1, 1)
+    probs = ids.float() + 1
+    gate = torch.arange(heads * experts).view(-1, 1, 1).float()
+    up, down = gate + 1, gate + 2
+    calls = []
+
+    def run(rows, scores, indices, count, w_gate, w_up, w_down):
+        calls.append(w_gate.shape[0])
+        if w_up is None:
+            w_gate, w_up = w_gate.chunk(2, dim=-1)
+        first = w_gate[::count]
+        assert torch.equal(first, rows.transpose(0, 1) * count)
+        assert torch.equal(w_up, w_gate + 1)
+        assert torch.equal(w_down, w_gate + 2)
+        assert torch.equal(indices, rows.transpose(0, 1).long())
+        assert torch.equal(scores, indices.float() + 1)
+        return rows + 1
+
+    monkeypatch.setattr(npu_moe, "_gmm_heads", run)
+    if packed:
+        gate, up = torch.cat((gate, up), dim=-1), None
+    actual = npu_moe.npu_mh_moe_forward(x, probs, ids, experts, gate, up, down)
+    assert calls == [1024, 1024, 256]
+    assert torch.equal(actual, x + 1)
+
+
+@pytest.mark.cpu
+def test_base_moe_chunk_rows(monkeypatch):
+    from vllm_omni.diffusion.models.magi2.configuration import Magi2MoEConfig
+    from vllm_omni.diffusion.models.magi2.modeling import Magi2MultiHeadMoE
+
+    # Exercise the real row counts without materializing the expert weights.
+    with torch.device("meta"):
+        moe = Magi2MultiHeadMoE(8192, Magi2MoEConfig())
+    sizes = []
+
+    def identity_chunk(moe, rows):
+        sizes.append(rows.shape[0])
+        return rows
+
+    monkeypatch.setattr(npu_moe, "_routed_experts_chunk", identity_chunk)
+    x = torch.arange(1_018_600, dtype=torch.int32).view(-1, 1, 1)
+    for length, chunks in [(250_000, [250_000]), (250_001, [125_001, 125_000]), (1_018_600, [203_720] * 5)]:
+        sizes.clear()
+        actual = npu_moe.routed_experts(moe, x[:length])
+        assert sizes == chunks
+        assert torch.equal(actual, x[:length])
+
+    moe.chunk_rows = 128
+    sizes.clear()
+    assert torch.equal(npu_moe.routed_experts(moe, x[:257]), x[:257])
+    assert sizes == [86, 86, 85]
+
+    moe.chunk_rows = 0
+    sizes.clear()
+    assert torch.equal(npu_moe.routed_experts(moe, x), x)
+    assert sizes == [1_018_600]
+
+
+@pytest.mark.cpu
+def test_mhmoe_uneven_hp_chunks(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.magi2 import attention_parallel
+    from vllm_omni.diffusion.models.magi2 import modeling as model
+
+    # Rank 1 runs out of rows before rank 0. Both must still join every exchange.
+    group = Magi2ParallelGroup(None, 2, 1)
+    config = model.Magi2Config(moe=model.Magi2MoEConfig(chunk_rows=6))
+    with torch.device("meta"):
+        layer = model.Magi2MoELayer(config, attention_parallel.BaseParallel(group, group))
+        x = torch.empty(1, config.hidden_size, dtype=torch.bfloat16)
+    ctx = SimpleNamespace(split_sizes=[7, 1], sizes=[0, 1, 0])
+    prepare = Mock()
+    calls = []
+
+    def forward(rows, weights, *, modality_group_sizes, token_state):
+        assert weights is prepare.return_value
+        calls.append((len(rows), modality_group_sizes, token_state["split_sizes"]))
+        return rows
+
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(prepare_mhmoe_weights=prepare, fused_mhmoe=forward))
+    assert npu_moe.fused_mhmoe(layer, x, ctx).shape == x.shape
+    prepare.assert_called_once()
+    kwargs = prepare.call_args.kwargs
+    assert kwargs["head_parallel_size"] == 2
+    local_experts = layer.moe_mlp.W_down.shape[0]
+    assert kwargs["router_weight"].storage_offset() == local_experts * layer.moe_mlp.d_head
+    assert kwargs["expert_bias"].storage_offset() == local_experts
+    assert calls == [(1, (0, 1, 0), (3, 1)), (0, (0, 0, 0), (2, 0)), (0, (0, 0, 0), (2, 0))]

@@ -307,3 +307,48 @@ def test_klein_uses_distributed_vae_only_for_batch_mode(monkeypatch, tmp_path, m
     config = OmniDiffusionConfig(model=str(tmp_path), parallel_config=DiffusionParallelConfig(vae_parallel_mode=mode))
     with pytest.raises(StopAtVaeLoadError):
         module.Flux2KleinPipeline(od_config=config)
+
+
+def test_registry_configures_wan_spatial_temporal_chunk_size(monkeypatch, mocker):
+    vae = DistributedAutoencoderKLWan.__new__(DistributedAutoencoderKLWan)
+    nn.Module.__init__(vae)
+    vae.distributed_executor = mocker.Mock(spec=DistributedVaeExecutor)
+
+    class Pipeline(nn.Module):
+        def __init__(self, od_config):
+            super().__init__()
+            self.vae = vae
+
+    monkeypatch.setattr(registry.DiffusionModelRegistry, "_try_load_model_cls", lambda _: Pipeline)
+    monkeypatch.setattr(registry, "_apply_vae_fast_paths_if_enabled", lambda *args: None)
+    config = OmniDiffusionConfig(
+        model_class_name="test_wan_vae",
+        vae_fast_path="off",
+        vae_spatial_temporal_chunk_size=2,
+        parallel_config=DiffusionParallelConfig(vae_patch_parallel_size=2, vae_parallel_mode="spatial_shard_width"),
+    )
+    assert registry.initialize_model(config).vae.spatial_temporal_chunk_size == 2
+    vae.distributed_executor.set_parallel_size.assert_called_once_with(2, mode="spatial_shard_width")
+
+
+@pytest.mark.parametrize("handles_vae_patch_parallel", [False, True])
+def test_registry_warns_on_ignored_vae_patch_parallel_unless_pipeline_handles_it(
+    monkeypatch, mocker, handles_vae_patch_parallel
+):
+    class Pipeline(nn.Module):
+        def __init__(self, od_config):
+            super().__init__()
+            self.vae = nn.Identity()
+
+    if handles_vae_patch_parallel:
+        Pipeline.handles_vae_patch_parallel = True
+    monkeypatch.setattr(registry.DiffusionModelRegistry, "_try_load_model_cls", lambda _: Pipeline)
+    warning = mocker.patch.object(registry.logger, "warning")
+    config = OmniDiffusionConfig(
+        model_class_name="self_wired_vae",
+        vae_fast_path="off",
+        parallel_config=DiffusionParallelConfig(tensor_parallel_size=2, vae_patch_parallel_size=2),
+    )
+    registry.initialize_model(config)
+    ignored = [call for call in warning.call_args_list if "NOT enabled" in call.args[0]]
+    assert len(ignored) == (0 if handles_vae_patch_parallel else 1)

@@ -155,20 +155,20 @@ class LingBotVLAV2ForActionPrediction(AlignQueries, FlowMatching):
             pad_masks.append(query_masks)
             prefix_input_ids.append(torch.full_like(query_masks, cfg.text_config.eos_token_id, dtype=torch.long))
             full_visual_pos_masks.append(torch.zeros_like(query_masks))
-        embs = torch.cat(embs, dim=1)
-        pad_masks = torch.cat(pad_masks, dim=1)
-        prefix_input_ids = torch.cat(prefix_input_ids, dim=1)
-        full_visual_pos_masks = torch.cat(full_visual_pos_masks, dim=1)
+        embs_t = torch.cat(embs, dim=1)
+        pad_masks_t = torch.cat(pad_masks, dim=1)
+        prefix_input_ids_t = torch.cat(prefix_input_ids, dim=1)
+        full_visual_pos_masks_t = torch.cat(full_visual_pos_masks, dim=1)
 
         if self.config.vlm_causal:
-            att_masks = torch.ones((bsize, embs.shape[1]), device=device, dtype=torch.bool)
+            att_masks = torch.ones((bsize, embs_t.shape[1]), device=device, dtype=torch.bool)
         else:
-            att_masks = torch.zeros((bsize, embs.shape[1]), device=device, dtype=torch.bool)
+            att_masks = torch.zeros((bsize, embs_t.shape[1]), device=device, dtype=torch.bool)
 
         rope_grid_thw = flat_grid_thw[einops.rearrange(img_masks, "b n -> (b n)")]
         prefix_position_ids = self.qwenvl_with_expert.build_prefix_position_ids(
-            prefix_input_ids,
-            pad_masks.long(),
+            prefix_input_ids_t,
+            pad_masks_t.long(),
             image_grid_thw=rope_grid_thw,
             video_grid_thw=None,
         )
@@ -181,7 +181,7 @@ class LingBotVLAV2ForActionPrediction(AlignQueries, FlowMatching):
         # identical (only -0.0 can flip to +0.0).
         img_visual_only = einops.repeat(img_masks, "b n -> b n l", l=num_patch)
         img_len = img_emb.shape[1]  # boundary-wrapped image part, [b, n*l, d]
-        tail_len = embs.shape[1] - img_len
+        tail_len = embs_t.shape[1] - img_len
         dense_deepstack = []
         for deepstack in deepstack_embs:
             level = deepstack * img_visual_only.unsqueeze(-1).to(deepstack.dtype)
@@ -193,11 +193,11 @@ class LingBotVLAV2ForActionPrediction(AlignQueries, FlowMatching):
             dense_deepstack.append(level.to(embed_dtype))
 
         result = (
-            embs,
-            pad_masks,
+            embs_t,
+            pad_masks_t,
             att_masks,
             prefix_position_ids,
-            full_visual_pos_masks,
+            full_visual_pos_masks_t,
             dense_deepstack,
         )
         return result

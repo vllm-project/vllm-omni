@@ -16,6 +16,31 @@ from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer a
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_npu_mixed_prompt_rotary_matches_single_requests():
+    rope = transformer.QwenImage21Rope(theta=10000, axes_dim=[16, 56, 56])
+    prepare = transformer.QwenImage21SequencePrepare(torch.nn.Identity(), rope)
+    layout = [(1, 2, 2)]
+    image_slots = torch.tensor([[False] * 6 + [True]] * 2, device="npu")
+    text_mask = torch.tensor([[0, 0, 1, 1, 1, 1], [1] * 6], device="npu")
+    device = text_mask.device
+    mask = transformer._qwen_image21_rope_text_mask(text_mask, device, sp_active=False)
+    _, _, _, target_freqs = prepare(
+        torch.zeros(2, 4, 64, device=device), torch.zeros(2, 6, 64, device=device), layout, image_slots, False, mask
+    )
+
+    x = torch.randn(2, 4, 3, 128, dtype=torch.bfloat16, device=device)
+    actual = transformer._apply_qwen_image21_rotary_emb_npu(x, target_freqs)
+    for i, length in enumerate((4, 6)):
+        image_mask = torch.tensor([False] * length + [True] * 4, device=device)
+        single_freqs = rope(layout, image_mask, device)[-4:]
+        expected = transformer._apply_qwen_image21_rotary_emb_npu(x[i : i + 1], single_freqs)
+        torch.testing.assert_close(actual[i : i + 1], expected, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="without sequence parallelism"):
+        transformer._qwen_image21_rope_text_mask(text_mask, device, sp_active=True)
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize(
     "version,hip,device,expected",
@@ -151,3 +176,27 @@ def test_unqualified_attention_uses_reference_norm_and_rope(monkeypatch):
     result = attention(torch.empty(2, sequence, 4096, device=DEVICE_TYPE, dtype=torch.bfloat16), freqs)
     assert observed == [True]
     torch.testing.assert_close(result, projection[:, :, 2].flatten(2), rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("per_request", [False, True])
+@torch.no_grad()
+def test_compiled_cuda_bf16_rope(monkeypatch, per_request):
+    """Exercise interleaved pairs from a strided QKV projection with shared or per-request positions."""
+    torch.manual_seed(42)
+    batch, seq = (2 if per_request else 1), 37
+    projection = torch.randn(batch, seq, 3, 4, 128, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    x = projection[:, :, 0]
+    shape = (batch, seq, 64) if per_request else (seq, 64)
+    angles = torch.randn(shape, device=DEVICE_TYPE)
+    freqs = torch.polar(torch.ones_like(angles), angles)
+    pairs = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
+    expected = torch.view_as_real(pairs * freqs.unsqueeze(-2)).flatten(-2).to(x.dtype)
+
+    def unexpected_fallback(*args):
+        raise AssertionError("Compiled CUDA BF16 should use the real-valued rotation")
+
+    monkeypatch.setattr(transformer, "rotary", unexpected_fallback)
+    compiled = torch.compile(transformer._apply_qwen_image21_rotary_emb, fullgraph=True, dynamic=True)
+    # FMA contraction may vary by compiler and GPU. Allow a BF16 rounding step.
+    torch.testing.assert_close(compiled(x, freqs), expected, rtol=torch.finfo(x.dtype).eps, atol=1e-6)

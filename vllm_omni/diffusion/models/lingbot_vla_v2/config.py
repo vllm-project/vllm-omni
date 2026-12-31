@@ -129,7 +129,8 @@ class LingBotVLAV2Config:
             if width != self.max_action_dim:
                 raise ValueError(f"{key}: a noncanonical robot requires an explicit slot mapping")
             return list(range(width)), list(range(width))
-        source, target = [], []
+        source: list[int] = []
+        target: list[int] = []
         offsets, offset = {}, 0
         for name, size in self.canonical_joints.items():
             offsets[name] = offset

@@ -267,7 +267,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             )
 
         outputs_embeds: list[torch.FloatTensor | None] = []
-        for i, hidden_states in enumerate(inputs_embeds):
+        for i, hidden_states in enumerate(inputs_embeds or ()):
             if hidden_states is None:
                 outputs_embeds.append(None)
             elif self.config.final_norm_adanorm and i == 1:
@@ -320,7 +320,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         )
         att_output = self.attention_interface(query_states, key_states, value_states, attention_mask)
 
-        outputs_embeds = []
+        outputs_embeds: list[torch.Tensor | None] = []
         start = 0
         for i, hidden_states in enumerate(inputs_embeds):
             if hidden_states is None:

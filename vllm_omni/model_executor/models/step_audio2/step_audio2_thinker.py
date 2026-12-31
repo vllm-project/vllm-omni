@@ -780,6 +780,7 @@ class StepAudio2ThinkerForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self,
         input_ids: torch.Tensor,
         multimodal_embeddings: NestedTensors | None = None,
+        is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Get input embeddings with multimodal fusion"""
         # Under newer vLLM versions the registered LM wrapper exposes
@@ -787,9 +788,9 @@ class StepAudio2ThinkerForConditionalGeneration(nn.Module, SupportsMultiModal, S
         # Qwen2Model without that compatibility method.
         inputs_embeds = self.language_model.embed_input_ids(input_ids)
         if multimodal_embeddings is not None:
-            inputs_embeds = _merge_multimodal_embeddings(
-                input_ids, inputs_embeds, multimodal_embeddings, STEP_AUDIO2_AUDIO_PATCH_TOKEN_ID
-            )
+            if is_multimodal is None:
+                is_multimodal = input_ids == STEP_AUDIO2_AUDIO_PATCH_TOKEN_ID
+            inputs_embeds = _merge_multimodal_embeddings(inputs_embeds, multimodal_embeddings, is_multimodal)
         return inputs_embeds
 
     def get_language_model(self) -> nn.Module:
@@ -846,7 +847,7 @@ class StepAudio2ThinkerForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 return name
 
         # Apply mapping to weights
-        mapped_weights = [(weight_mapper(name), tensor) for name, tensor in weights]
+        mapped_weights = ((weight_mapper(name), tensor) for name, tensor in weights)
 
         loader = AutoWeightsLoader(self)
         return loader.load_weights(mapped_weights)

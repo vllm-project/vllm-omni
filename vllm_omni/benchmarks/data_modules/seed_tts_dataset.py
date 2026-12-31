@@ -31,7 +31,30 @@ from vllm.benchmarks.datasets import BenchmarkDataset, SampleRequest
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import get_cached_tokenizer
 
+from vllm_omni.benchmarks.data_modules import DatasetSource
+
 logger = logging.getLogger(__name__)
+
+
+def prepare_seed_tts_inputs(source: DatasetSource, count: int, work: Path) -> dict[str, str]:
+    """Keep the exact requested source prefix even when a row is invalid."""
+    locale = Path(source.manifest).parent
+    root = source.resolve([f"{locale}/**"])
+    lines = [
+        line for line in (root / source.manifest).read_text().splitlines() if line.strip() and not line.startswith("#")
+    ]
+    if len(lines) != source.count:
+        raise ValueError("Pinned Seed-TTS utterance count changed")
+    if not 0 < count <= source.count:
+        raise ValueError("Request count exceeds the pinned dataset")
+    target = work / locale
+    target.mkdir(parents=True)
+    for child in (root / locale).iterdir():
+        if child.name != Path(source.manifest).name:
+            (target / child.name).symlink_to(child.resolve(), target_is_directory=child.is_dir())
+    (work / source.manifest).write_text("\n".join(lines[:count]) + "\n", encoding="utf-8")
+    return {"dataset_path": str(work), "seed_tts_root": str(work), "seed_tts_locale": str(locale)}
+
 
 # Keep the Qwen3-Omni identity prefix, but distinguish reading from conversation:
 # Seed-TTS contains questions and instructions that must be spoken, not answered.
@@ -124,7 +147,7 @@ def resolve_seed_tts_root(dataset_path: str | None, *, explicit_root: str | None
     if p.exists() and p.is_dir():
         return p.resolve()
 
-    repo_id = dataset_path.strip()
+    repo_id, _, revision = dataset_path.strip().partition("@")
     try:
         from vllm_omni.transformers_utils.repo_utils import hf_api
     except ImportError as e:
@@ -138,6 +161,7 @@ def resolve_seed_tts_root(dataset_path: str | None, *, explicit_root: str | None
     cache = hf_api().snapshot_download(
         repo_id=repo_id,
         repo_type="dataset",
+        revision=revision or None,
         allow_patterns=[f"{locale}/**"],
     )
     return Path(cache).resolve()
@@ -191,7 +215,7 @@ class SeedTTSDataset(BenchmarkDataset):
     """Seed-TTS-style zero-shot TTS rows for throughput/latency benchmarking.
 
     Args:
-        dataset_path: HuggingFace dataset repo id (``org/dataset``) or local directory with
+        dataset_path: HuggingFace repo id (``org/dataset[@revision]``) or local directory with
             ``en/meta.lst`` (and ``zh/meta.lst`` if using zh).
         locale: ``en`` or ``zh`` — which subfolder under the root to read.
         inline_ref_audio: If True (default), embed prompt WAV as ``data:audio/wav;base64,...``

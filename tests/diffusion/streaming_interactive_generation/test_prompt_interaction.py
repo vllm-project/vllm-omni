@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import queue
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -939,6 +940,9 @@ class TestPromptUpdateIntegration:
         omni._paused = False
         omni.request_states = {}
         omni.final_output_task = None
+        omni._output_loop = None
+        omni._output_loop_lock = threading.Lock()
+        omni._frontend_shutting_down = False
         omni.event_resolver = AsyncEventResolver()
         omni._enable_ar_profiler = False
         omni.prom_metrics = MagicMock()
@@ -1065,6 +1069,7 @@ class TestPromptUpdateIntegration:
             ready_for_next_chunk: Callable[[StepRequestState], bool] | None = None,
         ) -> None:
             self.streaming_pipeline = streaming_pipeline
+            self.shutdown_complete = False
             self._runner = runner
             # Default: the next chunk waits for a queued prompt update.
             self._ready_for_next_chunk = ready_for_next_chunk or (
@@ -1123,6 +1128,9 @@ class TestPromptUpdateIntegration:
 
         def abort(self, request_id: str) -> None:
             del request_id
+
+        def close(self) -> None:
+            self.shutdown_complete = True
 
 
 def test_unpaced_prompt_updates_keep_latest_pending_target(pipeline):

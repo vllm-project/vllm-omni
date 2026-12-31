@@ -7,7 +7,7 @@ stages:
   - stage_id: 0
     devices: "0"
     max_num_seqs: 1
-    enforce_eager: true
+    enforce_eager: false
     model_class_name: LingBotVLAV2Pipeline
     model_config:
       policy_server_config:

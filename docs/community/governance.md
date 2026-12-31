@@ -35,13 +35,15 @@ Committers have write access and merge rights. They typically have deep expertis
 
 - [@alex-jw-brooks](https://github.com/alex-jw-brooks): Frontend, Configuration, and Entrypoint Support
 - [@amy-why-3459](https://github.com/amy-why-3459): Omni Modality Model and World Model Support
+- [@Bounty-hunter](https://github.com/Bounty-hunter): Diffusion, parallel, and collective communication
 - [@david6666666](https://github.com/david6666666): Quantization and Community Relationship
-- [@FayeSpica](https://github.com/FayeSpica): Ascend NPU platform and CI
-- [@gcanlin](https://github.com/gcanlin): Hardware plugin, NPU integration, and TTS Model Support
+- [@FayeSpica](https://github.com/FayeSpica): Ascend NPU platform, NPU integration, and CI
+- [@gcanlin](https://github.com/gcanlin): Hardware plugin and TTS Model Support
 - [@haic0](https://github.com/haic0): ROCm / MI300 CI and AMD platform coverage
 - [@Isotr0py](https://github.com/Isotr0py): Diffusion and Quantization
 - [@linyueqian](https://github.com/linyueqian): TTS and Omni Support
 - [@lishunyang12](https://github.com/lishunyang12): Quantization and Configuration
+- [@natureofnature](https://github.com/natureofnature): Omni Connector and Duplex Support
 - [@NickCao](https://github.com/NickCao): CI, Tests, Entrypoint, and TTS Model Support
 - [@princepride](https://github.com/princepride): Diffusion and Omni Support
 - [@RuixiangMa](https://github.com/RuixiangMa): Diffusion models, parallel, cache, and docs
@@ -50,7 +52,10 @@ Committers have write access and merge rights. They typically have deep expertis
 - [@timzsu](https://github.com/timzsu): Diffusion model integration / LoRA (BAGEL, GR00T), TTS streaming (CosyVoice)
 - [@tzhouam](https://github.com/tzhouam): Engine and New Model Support
 - [@wtomin](https://github.com/wtomin): Diffusion models, parallel, and docs
+- [@wtz2333](https://github.com/wtz2333): World model integration and streaming
+- [@wuli666](https://github.com/wuli666): Full-Duplex, TTS/Omni Model Integration, AR Runtime, and Serving
 - [@xuechendi](https://github.com/xuechendi): Diffusion and Intel GPU Support
+- [@yeahdongcn](https://github.com/yeahdongcn): MUSA backend and model support
 - [@ZeldaHuang](https://github.com/ZeldaHuang): Omni Support
 - [@ZhengWG](https://github.com/ZhengWG): Omni prefix cache, AR/omni engine core, multimodal serving
 - [@ZJY0516](https://github.com/ZJY0516): Diffusion attention backend, kernel fusion, and CustomOp
@@ -61,6 +66,8 @@ Committers have write access and merge rights. They typically have deep expertis
 For path-based reviewer routing, consult [`.github/CODEOWNERS`](https://github.com/vllm-project/vllm-omni/blob/main/.github/CODEOWNERS). Detailed subsystem boundaries and safe-change guidance live in the [module design documents](../design/index.md#module-design-documents).
 
 `CODEOWNERS` is operational routing metadata, not a governance or approval policy. Being listed does not grant committer status or merge rights, and it does not mean every listed reviewer must approve a change. The maintainer roster above is authoritative for project roles and merge rights.
+
+To keep review requests actionable and avoid notification fatigue, `CODEOWNERS` tracks the active on-duty reviewer rotation rather than full historical module authorship: each module path lists at most two active reviewers (with unmatched paths falling back to the lead maintainers via `*`), and assignments are refreshed on a 30-day rolling window based on in-module review activity. On-duty owners are expected to provide initial triage or review feedback on assigned PRs within two business days.
 
 ## Committer Nomination Process
 

@@ -1,155 +1,91 @@
-# CODEOWNERS is used to automatically assign PR reviewers
-# Format: path pattern @username or @team
-# More info: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+# CODEOWNERS routes pull requests to active on-duty reviewers.
+# Listing here is operational routing metadata, not committer status or design-doc authorship;
+# see docs/community/governance.md#reviewer-routing.
 #
-# The vllm_omni/** source-tree rules below are derived from the `owners` and
-# `primary_code_paths` front matter in docs/design/module/*.md. When updating
-# ownership, update the design doc first, then regenerate the matching rule here.
-# Last-match-wins: more specific rules must come AFTER broader ones.
+# Routing rules:
+# 1. Keep at most 2 active reviewers per module rule to avoid broadcast fatigue and bystander diffusion.
+# 2. Unmatched paths fall back to the default owners (*); avoid broad catch-all rules on /tests/, /docs/, or /recipes.
+# 3. Last-match-wins: more specific sub-paths must stay AFTER broader parent paths.
+# 4. Review assignments rotate every 30 days based on actual in-module review activity.
 
 # Default owners (fallback reviewers for all files)
 * @Gaohan123 @hsliuustc0106 @ywang96
 
-# Repository operations
+# Repository operations & agent skills
 /.github/ @hsliuustc0106
-
-# Documentation and Recipes
-/docs/ @hsliuustc0106 @Gaohan123 @david6666666
-/recipes @hsliuustc0106 @Gaohan123 @david6666666
-
-# Skills
 /.claude/ @hsliuustc0106
 
-# Tests
-/tests/ @yenuo26 @NickCao
+# CI & shared test infrastructure (split by platform; unit tests follow module code)
+/.buildkite/common/ @yenuo26 @amy-why-3459
+/.buildkite/cuda/ @yenuo26
+/.buildkite/amd/ @andyluo7
+/.buildkite/npu/ @FayeSpica @yenuo26
+/.buildkite/intel/ @xuechendi
+/tests/buildkite/ @yenuo26
+/tests/helpers/ @yenuo26
 
-# CI
-/.buildkite/ @yenuo26 @congw729 @NickCao @haic0
-# Ascend NPU CI. Repeats the CI owners and appends the NPU owner.
-# Last-match-wins, so this must stay after /.buildkite/.
-/.buildkite/npu/ @yenuo26 @congw729 @NickCao @haic0 @FayeSpica
+# Autoregressive runtime, engine orchestration & modality contracts
+/vllm_omni/core/ @amy-why-3459 @natureofnature
+/vllm_omni/worker/ @amy-why-3459 @yenuo26
+/vllm_omni/engine/ @amy-why-3459 @natureofnature
+/vllm_omni/inputs/ @amy-why-3459
+/vllm_omni/outputs/ @amy-why-3459
+/vllm_omni/request.py @amy-why-3459
+/vllm_omni/data_entry_keys.py @amy-why-3459
 
-# ComfyUI / external apps
-/apps/ @fhfuih @alex-jw-brooks
+# Entrypoints, wire protocols & benchmarks
+/vllm_omni/entrypoints/ @linyueqian @natureofnature
+/vllm_omni/protocol/ @linyueqian @SamitHuang
+/vllm_omni/errors.py @linyueqian
+/vllm_omni/benchmarks/ @yenuo26 @amy-why-3459
 
-# Benchmarks (out-of-tree)
-/benchmarks/accuracy/ @david6666666
-/benchmarks/build_dataset/ @linyueqian @yuanheng-zhao
-/benchmarks/diffusion/ @Isotr0py @princepride @SamitHuang @wtomin @ZJY0516 @RuixiangMa @xuechendi
-/benchmarks/distributed/ @princepride
-/benchmarks/glm_image/ @princepride @JaredforReal
-/benchmarks/tts/ @linyueqian @ZeldaHuang @princepride @Sy0307 @gcanlin
+# OmniConnector (inter-stage transport)
+/vllm_omni/distributed/ @natureofnature
 
-# =====================================================================
-# Module design ownership (docs/design/module/*.md)
-# Each section header cites the source design doc.
-# =====================================================================
+# Model integration (split high-volume model families to balance load)
+/vllm_omni/model_executor/ @linyueqian @amy-why-3459
+/vllm_omni/model_executor/models/minicpmo_4_5/ @amy-why-3459
+/vllm_omni/model_executor/models/qwen3_omni/ @natureofnature
+/vllm_omni/model_executor/models/minimax_h3/ @princepride
+/vllm_omni/model_executor/models/qwen3_tts/ @linyueqian @Sy0307
+/vllm_omni/model_extras/ @princepride
+/vllm_omni/lora/ @linyueqian @Sy0307
+/vllm_omni/transformers_utils/ @linyueqian
 
-# Autoregressive runtime — docs/design/module/ar_runtime.md
-/vllm_omni/core/ @tzhouam @yinpeiqi @fake0fan @Sy0307 @Gaohan123 @ZhengWG
-/vllm_omni/worker/ @tzhouam @yinpeiqi @fake0fan @Sy0307 @Gaohan123 @ZhengWG
+# Execution platforms (hardware backends — vendor subtrees do not repeat generic owners)
+/vllm_omni/platforms/ @xuechendi
+/vllm_omni/platforms/npu/ @FayeSpica
+/vllm_omni/platforms/rocm/ @andyluo7
+/vllm_omni/platforms/musa/ @yeahdongcn
+/vllm_omni/plugins/ @xuechendi
 
-# Engine orchestration & stage runtime — docs/design/module/engine_orchestration.md, stage_runtime.md
-/vllm_omni/engine/ @tzhouam @fake0fan
-# File-level overrides: input/output modality contracts own these engine files
-# — docs/design/module/input_output_modality_contracts.md
-/vllm_omni/engine/messages.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
-/vllm_omni/engine/serialization.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
+# Configuration, deploy, quantization & observability
+/vllm_omni/config/ @linyueqian @lishunyang12
+/vllm_omni/deploy/ @linyueqian @amy-why-3459
+/vllm_omni/quantization/ @david6666666 @FayeSpica
+/vllm_omni/metrics/ @lishunyang12 @yenuo26
 
-# Input/output modality contracts — docs/design/module/input_output_modality_contracts.md
-/vllm_omni/inputs/ @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
-/vllm_omni/outputs/ @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
-/vllm_omni/request.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
-/vllm_omni/data_entry_keys.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
+# Diffusion module family (umbrella first; sub-module rules win via last-match)
+/vllm_omni/diffusion/ @princepride @david6666666
+/vllm_omni/diffusion/cache/ @princepride @SamitHuang
+/vllm_omni/diffusion/quantization/ @david6666666
+/vllm_omni/diffusion/sched/ @princepride @Bounty-hunter
+/vllm_omni/diffusion/executor/ @Bounty-hunter @princepride
+/vllm_omni/diffusion/worker/ @wtz2333 @princepride
+/vllm_omni/diffusion/model_loader/ @david6666666 @princepride
+/vllm_omni/diffusion/lora/ @wtz2333
+/vllm_omni/diffusion/distributed/ @princepride @Bounty-hunter
+/vllm_omni/diffusion/attention/ @xuechendi @Bounty-hunter
+/vllm_omni/diffusion/attention/parallel/ @Bounty-hunter @princepride
+/vllm_omni/diffusion/offloader/ @david6666666 @Bounty-hunter
+/vllm_omni/diffusion/weight_management/ @david6666666
+/tests/diffusion/weight_management/coexistence/ @david6666666
 
-# Entrypoints and serving boundaries — docs/design/module/entrypoints.md
-/vllm_omni/entrypoints/ @alex-jw-brooks @linyueqian @NickCao
-# File-level overrides within entrypoints/
-/vllm_omni/entrypoints/openai/errors.py @alex-jw-brooks @NickCao
-/vllm_omni/entrypoints/cli/benchmark/ @alex-jw-brooks @Bounty-hunter
-# Shared wire codec: protocol/realtime (OpenAI Realtime GA) and protocol/duplex
-# (vLLM-Omni's extension of it) — RFC #6592 P0a. Layer-neutral by design — the
-# engine depends on it — so it is owned by the serving-boundary document rather
-# than by any one consumer. — docs/design/module/entrypoints.md
-/vllm_omni/protocol/ @alex-jw-brooks @linyueqian @NickCao
-
-# Error contracts — docs/design/module/error_contracts.md
-/vllm_omni/errors.py @alex-jw-brooks @NickCao
-
-# OmniConnector (inter-stage transport) — docs/design/module/omni_connector.md
-/vllm_omni/distributed/ @princepride @yuanheng-zhao @xuechendi @natureofnature @fake0fan
-
-# Model integration — docs/design/module/model_integration.md
-/vllm_omni/model_executor/ @tzhouam @gcanlin
-/vllm_omni/model_executor/models/ @tzhouam @gcanlin @Sy0307 @amy-why-3459 @linyueqian
-/vllm_omni/model_extras/ @tzhouam @gcanlin @princepride
-/vllm_omni/plugins/ @gcanlin @tjtanaa @xuechendi
-
-# Execution platforms (hardware backends) — docs/design/module/execution_platforms.md
-/vllm_omni/platforms/ @gcanlin @tjtanaa @xuechendi
-# Vendor subtrees repeat the platform owners and append the additional owner from
-# primary_code_path_owners. Last-match-wins, so these must stay after /platforms/.
-/vllm_omni/platforms/npu/ @gcanlin @tjtanaa @xuechendi @FayeSpica
-/vllm_omni/platforms/rocm/ @gcanlin @tjtanaa @xuechendi @haic0
-/vllm_omni/attention/ @gcanlin @tjtanaa @xuechendi @david6666666 @lishunyang12
-
-# Configuration & deploy — docs/design/module/vllm_omni_config.md
-/vllm_omni/config/ @lishunyang12 @alex-jw-brooks
-/vllm_omni/deploy/ @lishunyang12 @alex-jw-brooks
-
-# Quantization — docs/design/module/quantization.md
-/vllm_omni/quantization/ @david6666666 @Isotr0py @lishunyang12
-
-# Observability — docs/design/module/observability.md
-/vllm_omni/metrics/ @lishunyang12 @vraiti
-
-# Profiling — docs/design/module/profiling.md
-/vllm_omni/profiler/ @gcanlin
-
-# Benchmarking (in-tree) — docs/design/module/benchmarking.md
-/vllm_omni/benchmarks/ @alex-jw-brooks @Bounty-hunter
-
-# LoRA (no dedicated design doc; ownership intentionally narrowed)
-/vllm_omni/lora/ @SamitHuang @wtomin
-
-# Transformers utils (related path only in design docs; preserves prior ownership)
-/vllm_omni/transformers_utils/ @tzhouam @yuanheng-zhao
-
-# =====================================================================
-# Diffusion module family — docs/design/module/diffusion/
-# Umbrella rule first; sub-module rules after it win via last-match.
-# =====================================================================
-
-# Diffusion umbrella (top-level files: data.py, forward_context.py, etc.)
-# — docs/design/module/diffusion/index.md
-/vllm_omni/diffusion/ @Isotr0py @princepride @SamitHuang @wtomin @ZJY0516 @RuixiangMa @david6666666 @xuechendi
-
-# Cache management — docs/design/module/cache_management.md
-/vllm_omni/diffusion/cache/ @Isotr0py @princepride @SamitHuang
-
-# Diffusion quantization — docs/design/module/quantization.md
-/vllm_omni/diffusion/quantization/ @david6666666 @Isotr0py @lishunyang12
-
-# Diffusion profiling — docs/design/module/profiling.md
-/vllm_omni/diffusion/profiler/ @gcanlin
-
-# Diffusion runtime (scheduler, executor, worker)
-# — docs/design/module/diffusion/diffusion_runtime.md, continuous_batching.md
-/vllm_omni/diffusion/sched/ @Isotr0py @princepride @SamitHuang @fhfuih
-/vllm_omni/diffusion/executor/ @Isotr0py @princepride @SamitHuang @fhfuih
-/vllm_omni/diffusion/worker/ @Isotr0py @princepride @SamitHuang @fhfuih
-
-# Diffusion model integration (pipelines, registration, checkpoint loading)
-# — docs/design/module/diffusion/diffusion_model_integration.md
-/vllm_omni/diffusion/models/ @fhfuih @Bounty-hunter @wtomin @timzsu
-/vllm_omni/diffusion/model_loader/ @fhfuih @Bounty-hunter @wtomin @RuixiangMa
-/vllm_omni/diffusion/lora/ @fhfuih @Bounty-hunter @wtomin @RuixiangMa @timzsu
-
-# Diffusion parallelism (rank topology, TP/SP/PP/VAE patch)
-# — docs/design/module/diffusion/parallelism.md
-/vllm_omni/diffusion/distributed/ @princepride @yuanheng-zhao @xuechendi @Bounty-hunter
-/vllm_omni/diffusion/attention/parallel/ @princepride @yuanheng-zhao @xuechendi @Bounty-hunter
-
-# Diffusion offloader (CPU offloading, DLO)
-# — docs/design/module/diffusion/offloader.md
-/vllm_omni/diffusion/offloader/ @yuanheng-zhao @david6666666 @lishunyang12
+# Diffusion models (split high-volume model families across active reviewers)
+/vllm_omni/diffusion/models/ @wtz2333 @Bounty-hunter
+/vllm_omni/diffusion/models/minimax_h3/ @princepride @Bounty-hunter
+/vllm_omni/diffusion/models/vidu_s3/ @princepride @lishunyang12
+/vllm_omni/diffusion/models/cosmos3/ @princepride
+/vllm_omni/diffusion/models/qwen_image_21/ @Bounty-hunter
+/vllm_omni/diffusion/models/hy_nomas/ @wtz2333 @lishunyang12
+/vllm_omni/diffusion/models/lingbot_world/ @wtz2333

@@ -12,8 +12,9 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [
     pytest.mark.core_model,
-    *hardware_marks(res={"cuda": ["L4", "H100", "H200"]}),
+    *hardware_marks(res={"cuda": ["L4", "H200"]}),
     pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA"),
+    pytest.mark.nvidia_only,
 ]
 
 VOCAB, MAX_REQS, EOS = 3072, 16, 2150
@@ -26,7 +27,7 @@ def _setup(params, prompt_len=4, use_fp64_gumbel=False):
     device = torch.device("cuda", 0)
     req_states = RequestState(MAX_REQS, 256, 256, 0, VOCAB, device)
     base = Sampler(
-        vllm_config=types.SimpleNamespace(reasoning_config=None),
+        vllm_config=types.SimpleNamespace(reasoning_config=None, speculative_config=None),
         max_num_reqs=MAX_REQS,
         vocab_size=VOCAB,
         device=device,
@@ -167,3 +168,25 @@ def test_fp64_gumbel_sampler_stays_upstream():
     out = fused(logits.clone(), batch)
     ref = base(logits.clone(), batch)
     torch.testing.assert_close(out.sampled_token_ids, ref.sampled_token_ids, rtol=0, atol=0)
+
+
+def test_fused_talker_sampler_compiles_once_for_every_batch_size(monkeypatch):
+    # num_rejected is the second row of one (2, n) buffer, so its alignment
+    # changes with n. A new kernel compiled mid-serving stalls every stream.
+    from triton import knobs
+
+    from vllm_omni.model_executor.models.qwen3_tts.talker_sampler import _talker_sample_kernel
+
+    base, fused, talker, _, slots, device = _setup([_talker_params()] * 5)
+    # Earlier tests may have compiled kernels for other batch sizes already.
+    _talker_sample_kernel.device_caches.clear()
+
+    def sample(n):
+        fused(torch.randn(n, VOCAB, device=device), _batch(slots[:n], [5] * n, [6] * n, device))
+
+    sample(1)
+    compiles = []
+    monkeypatch.setattr(knobs.runtime, "jit_post_compile_hook", lambda **kw: compiles.append(kw["fn"].name))
+    for n in (2, 3, 4, 5):
+        sample(n)
+    assert compiles == []

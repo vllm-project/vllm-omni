@@ -42,9 +42,53 @@ FP8/NVFP4 configuration:
   [#3055](https://github.com/vllm-project/vllm-omni/pull/3055) for GEBench accuracy CI,
   and [#3104](https://github.com/vllm-project/vllm-omni/pull/3104) for the T2I L3 dummy guard.
 
+## Automatic VAE tile batching
+
+`--vae-use-tiling` alone preserves native tiling. Add `--vae-tile-auto-batch`
+to batch compatible tiles for image encoding and decoding. Add
+`--vae-tile-graph` to replay graphs for one tile at a time, or set both flags
+to replay graphs for batches. On backends without graph support, only the
+auto-batch flag changes execution.
+Text-to-image requests use only the decoder. Small images that do not trigger
+tiling follow the usual path. Both options add startup work and can increase
+peak memory. Compare warm latency and memory with native tiling at your
+target resolution.
+
+The default tile profile covers 1024×1024 images. For a different target size,
+set both `diffusion_kv_profile_height` and `diffusion_kv_profile_width` in the
+diffusion stage's `additional_config` in pixels. Edge tile shapes affect graph
+reuse. Unmatched shapes can run eagerly.
+
 ## Hardware Support
 
 ## GPU
+
+### CUDA VAE convolution autotuning
+
+HunyuanImage3 defaults to `additional_config.vae_cudnn_benchmark: false` on
+the diffusion stage. This disables timing-based cuDNN algorithm selection in
+the NVIDIA VAE ResnetBlocks to reduce image-edit reference drift across service
+starts. Q/K precision and DiT convolution settings are independent of this option.
+
+For performance-oriented serving, opt in on the diffusion stage of a deploy
+YAML (stage `0` for DiT-only, stage `1` for AR+DiT):
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      vae_cudnn_benchmark: true
+```
+
+The value must be a boolean. It only affects NVIDIA CUDA VAE ResnetBlocks;
+both settings retain `deterministic=True` and restore surrounding cuDNN flags.
+Autotuning can improve warmed VAE latency but may select different algorithms
+between fresh services, changing BF16 rounding and reference-image similarity.
+This option does not guarantee full-model pixel reproducibility.
+
+The CUDA performance benchmark configurations explicitly enable this option.
+Accuracy tests use the default `false`. Performance results with autotuning
+enabled describe that opt-in configuration, not the default accuracy policy.
 
 ### Shared T2T/I2T offline example
 

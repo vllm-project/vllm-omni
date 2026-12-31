@@ -15,7 +15,7 @@ from vllm_omni.diffusion.models.hy_nomas.hy_nomas_transformer import HyNomasTran
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @torch.no_grad()
@@ -42,7 +42,7 @@ def test_compiled_ranges_match_fp32_sdpa(dtype, kv_heads):
     assert torch.isfinite(actual).all()
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.no_grad()
 def test_prebuilt_mask_preserves_static_kernel_numerics():
     generator = torch.Generator(device="cuda").manual_seed(42)
@@ -60,7 +60,7 @@ def test_prebuilt_mask_preserves_static_kernel_numerics():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("global_frame_counter", [0, 2])
 @torch.no_grad()
 def test_hy_nomas_transformer_warm_step_has_zero_cuda_syncs(global_frame_counter):
