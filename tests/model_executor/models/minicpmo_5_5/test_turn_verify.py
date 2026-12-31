@@ -33,6 +33,7 @@ class _FakeSamplingParams:
     prompt_logprobs: Any = None
     prompt_logprob_start: int | None = None
     flat_logprobs: bool = False
+    stop: str | list[str] | None = None
     stop_token_ids: list[int] | None = None
 
     def clone(self) -> _FakeSamplingParams:
@@ -50,6 +51,7 @@ class _FakeSamplingParams:
             prompt_logprobs=self.prompt_logprobs,
             prompt_logprob_start=self.prompt_logprob_start,
             flat_logprobs=self.flat_logprobs,
+            stop=list(self.stop) if isinstance(self.stop, list) else self.stop,
             stop_token_ids=list(self.stop_token_ids) if self.stop_token_ids is not None else None,
         )
 
@@ -92,7 +94,13 @@ def _engine_client(*, enabled: bool = True, max_model_len: int = 4096) -> Any:
     return SimpleNamespace(stage_configs=[stage0])
 
 
-def _request(text: str = "hi", *, ctk: dict[str, Any] | None = None, tools: Any = None) -> Any:
+def _request(
+    text: str = "hi",
+    *,
+    ctk: dict[str, Any] | None = None,
+    tools: Any = None,
+    stop: Any = None,
+) -> Any:
     return SimpleNamespace(
         messages=[
             {"role": "system", "content": [{"type": "text", "text": "read verbatim"}]},
@@ -100,6 +108,7 @@ def _request(text: str = "hi", *, ctk: dict[str, Any] | None = None, tools: Any 
         ],
         chat_template_kwargs=ctk or {},
         tools=tools,
+        stop=stop,
         echo=False,
         logprobs=False,
         prompt_logprobs=None,
@@ -267,8 +276,87 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         request=_request("hi", ctk={"minicpmo_verify_draft": True}),
         tokenizer=_FakeTokenizer(),
         engine_prompt={"prompt_token_ids": prefix},
-        sampling_params_list=[_FakeSamplingParams()],
+        sampling_params_list=[_FakeSamplingParams(stop=[])],
         entry_stage_id=0,
         generate_fn=noop,
     )
     assert gen is not None
+    # Stop token ID occurring inside the draft must fall back to normal decoding.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=_request("hi"),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams(stop_token_ids=[ord("h")])],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # Custom stop strings on SamplingParams or request must fall back to normal decoding.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=_request("hi"),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams(stop=["h"])],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=_request("hi", stop="h"),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_tokens", [1, 2, 3])
+async def test_turn_verify_respects_max_tokens_budget_boundary(max_tokens: int):
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    draft = [ord("h"), ord("i")]
+    shared_text_out = _FakeOutput(
+        prompt_token_ids=prefix + draft,
+        outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]], text="", finish_reason="stop")],
+        prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+        final_output_type="text",
+        finished=True,
+    )
+    called = False
+
+    async def fake_generate(prompt, sp_list):
+        nonlocal called
+        called = True
+        yield shared_text_out
+
+    gen = maybe_create_turn_greedy_verify_generator(
+        engine_client=_engine_client(enabled=True),
+        request=_request("hi"),
+        tokenizer=_FakeTokenizer(),
+        engine_prompt={"prompt_token_ids": list(prefix)},
+        sampling_params_list=[_FakeSamplingParams(max_tokens=max_tokens)],
+        entry_stage_id=0,
+        generate_fn=fake_generate,
+    )
+    if max_tokens < len(draft) + 1:
+        assert gen is None
+        assert not called
+    else:
+        assert gen is not None
+        items = [item async for item in gen]
+        assert called
+        assert len(items) == 1
+        assert items[0].outputs[0].token_ids == draft + [TURN_TTS_STOP_IDS[0]]
+        assert items[0].outputs[0].text == "hi"
+        assert items[0].outputs[0].finish_reason == "stop"

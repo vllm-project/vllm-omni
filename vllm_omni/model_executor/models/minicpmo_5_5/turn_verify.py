@@ -120,6 +120,10 @@ def _sampling_supports_greedy_verify(request: Any, sp0: Any) -> bool:
         return False
     if getattr(sp0, "structured_outputs", None) is not None:
         return False
+    if getattr(request, "stop", None) or getattr(sp0, "stop", None):
+        return False
+    if getattr(sp0, "bad_words", None) or getattr(sp0, "allowed_token_ids", None):
+        return False
     if getattr(sp0, "logprobs", None) is not None or getattr(sp0, "prompt_logprobs", None) is not None:
         return False
     return hasattr(sp0, "prompt_logprob_start")
@@ -211,19 +215,32 @@ def maybe_create_turn_greedy_verify_generator(
     )
     if not (1 <= len(draft) <= max_draft):
         return None
+    max_tokens = getattr(sp0, "max_tokens", None)
+    if max_tokens is not None and len(draft) + 1 > max_tokens:
+        return None
     special_ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
     if any(tok in special_ids or tok >= 248000 for tok in draft):
+        return None
+
+    stop_ids = set(TURN_TTS_STOP_IDS)
+    for attr in ("stop_token_ids", "all_stop_token_ids"):
+        extra_stops = getattr(sp0, attr, None)
+        if extra_stops:
+            stop_ids.update(int(t) for t in extra_stops)
+    draft_stop_ids = set(stop_ids)
+    if not getattr(sp0, "ignore_eos", False):
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        if isinstance(eos_id, int):
+            draft_stop_ids.add(eos_id)
+        elif isinstance(eos_id, Sequence) and not isinstance(eos_id, (str, bytes)):
+            draft_stop_ids.update(int(t) for t in eos_id)
+    if any(tok in draft_stop_ids for tok in draft):
         return None
 
     prefix = [int(t) for t in prefix_raw]
     max_model_len = _stage0_max_model_len(engine_client)
     if max_model_len is not None and len(prefix) + len(draft) + 1 > max_model_len:
         return None
-
-    stop_ids = set(TURN_TTS_STOP_IDS)
-    sp0_stops = getattr(sp0, "stop_token_ids", None)
-    if sp0_stops:
-        stop_ids.update(int(t) for t in sp0_stops)
 
     verify_prompt = dict(engine_prompt)
     verify_prompt["prompt_token_ids"] = prefix + draft

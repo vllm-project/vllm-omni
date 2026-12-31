@@ -87,8 +87,10 @@ def apply_fast_gdn_state_index_patch() -> bool:
 
     orig_gather = state_index.gather_ssm_states
     orig_scatter = state_index.scatter_ssm_states_
-    validate_gather = state_index._validate_gather_inputs
-    validate_scatter = state_index._validate_scatter_inputs
+    validate_gather = getattr(state_index, "_validate_gather_inputs", None)
+    validate_scatter = getattr(state_index, "_validate_scatter_inputs", None)
+    if validate_gather is None or validate_scatter is None:
+        return False
 
     @triton.jit
     def _fast_gather_ssm_states_kernel(
@@ -100,7 +102,7 @@ def apply_fast_gdn_state_index_patch() -> bool:
         stride_indices,
         stride_has_initial_state,
         row_size: tl.constexpr,
-        BLOCK_SIZE: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,  # noqa: N803
     ):
         block_idx = tl.program_id(0)
         batch_idx = tl.program_id(1)
@@ -127,14 +129,16 @@ def apply_fast_gdn_state_index_patch() -> bool:
         stride_indices,
         stride_source_batch: tl.int64,
         row_size: tl.constexpr,
-        BLOCK_SIZE: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,  # noqa: N803
     ):
         block_idx = tl.program_id(0)
         batch_idx = tl.program_id(1)
         offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < row_size
         state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
-        values = tl.load(source_ptr + batch_idx * stride_source_batch + offsets, mask=mask)
+        values = tl.load(source_ptr + batch_idx * stride_source_batch + offsets, mask=mask).to(
+            state_ptr.dtype.element_ty
+        )
         tl.store(state_ptr + state_idx * stride_state_batch + offsets, values, mask=mask)
 
     def _block_size_for(row_size: int) -> int:
@@ -155,9 +159,9 @@ def apply_fast_gdn_state_index_patch() -> bool:
             dtype=state.dtype if output_dtype is None else output_dtype,
             device=state.device,
         )
-        if indices.numel() == 0:
-            return output
         row_size = math.prod(state.shape[1:])
+        if indices.numel() == 0 or row_size == 0:
+            return output
         block_size = _block_size_for(row_size)
         grid = (triton.cdiv(row_size, block_size), indices.numel())
         _fast_gather_ssm_states_kernel[grid](
@@ -182,9 +186,9 @@ def apply_fast_gdn_state_index_patch() -> bool:
         if state.device.type != "npu":
             return orig_scatter(state, indices, source)
         validate_scatter(state, indices, source)
-        if indices.numel() == 0:
-            return
         row_size = math.prod(state.shape[1:])
+        if indices.numel() == 0 or row_size == 0:
+            return
         block_size = _block_size_for(row_size)
         grid = (triton.cdiv(row_size, block_size), indices.numel())
         _fast_scatter_ssm_states_kernel[grid](
@@ -199,6 +203,8 @@ def apply_fast_gdn_state_index_patch() -> bool:
             num_warps=8,
         )
 
+    state_index._omni_orig_gather_ssm_states = orig_gather
+    state_index._omni_orig_scatter_ssm_states_ = orig_scatter
     state_index.gather_ssm_states = fast_gather_ssm_states
     state_index.scatter_ssm_states_ = fast_scatter_ssm_states_
     state_index._omni_fast_state_io_installed = True

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -95,7 +96,9 @@ def test_resolve_bucket_rows_maps_active_rows_to_smallest_bucket():
     default_runner = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={}))
     assert _resolve_bucket_rows(default_runner, 5) == 5
 
-    bucketed_runner = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={"fused_batch_buckets": [2, 4, 8, 16]}))
+    bucketed_runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(additional_config={"fused_batch_buckets": [2, 4, 8, 16]})
+    )
     assert _resolve_bucket_rows(bucketed_runner, 2) == 2
     assert _resolve_bucket_rows(bucketed_runner, 3) == 4
     assert _resolve_bucket_rows(bucketed_runner, 5) == 8
