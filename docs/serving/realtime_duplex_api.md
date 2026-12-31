@@ -545,23 +545,35 @@ confirmed fix for recognition errors or post-commit drain timeouts.
 
 ### MiniCPM-o 5.5
 
-Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
+On vLLM 0.36.0, vLLM-Omni registers MiniCPM-o 5.5 support at import time.
+If vLLM already provides `MiniCPMO5_5`, vLLM-Omni uses that implementation.
 Set `MODEL_PATH` to a checkpoint with
 `text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
 starts three-stage realtime speech with CUDA graphs and pipelined
-synthesis. This is the `duplex` profile. It needs two BF16-capable GPUs
-and more than 80 GB of memory on GPU 0. On two 80 GB H100s, use one
-of the TP2 profiles below.
+synthesis. For this `duplex` profile, use two BF16-capable GPUs with
+more than 80 GB on GPU 0. On two 80 GB H100s, use one of the
+[TP2 launch commands](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md#command)
+to shard the Thinker across both GPUs.
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
     --stage-init-timeout 1800 --init-timeout 1800
 ```
 
-This profile runs the full BF16 Thinker on GPU 0 with a memory fraction
-of 0.91 and a 98,304-token context.
+This profile runs the full BF16 Thinker (TP1) on GPU 0 with a memory fraction
+of 0.94, a 32,768-token context, a 2,048-token batch budget, and
+`skip_mm_profiling: true` to leave more room for the KV cache.
 The Talker and causal vocoder share GPU 1 with fractions of 0.25 and 0.58.
-The 32-session admission limit does not guarantee 32 full contexts.
+All three stages share a 16-session limit (`max_sessions: 16`,
+`max_num_seqs: 16`), which does not guarantee 16 full contexts, and skipping
+multimodal profiling omits the startup estimate for multimodal activations.
+On larger GPUs, you can use the
+[H200 deployment profile](gh-file:vllm_omni/deploy/minicpmo_5_5_h200.yaml).
+From the repository root, pass
+`--deploy-config vllm_omni/deploy/minicpmo_5_5_h200.yaml` (with
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`) to retain the
+32-session, 98,304-token context, 8,192-token batch budget, and 0.91 memory
+fraction profile with multimodal profiling enabled.
 The Thinker selects `attention_config.flash_attn_version: 3` for Hopper
 (SM90). On other CUDA architectures, override this setting in a deployment
 overlay if needed. Scaled JPEG decoding can change image pixels. Set
@@ -585,11 +597,66 @@ To reduce startup memory, set `tts_warmup_variable_chunks: false`.
 To disable graph capture entirely for the vocoder, set
 `tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
 
+For the TP1 launch below, use a fresh Linux x86-64 environment with Python
+3.12 and a driver that supports CUDA 13.2. On supported hardware with an
+older driver, activate NVIDIA’s CUDA 13.2 forward-compatibility libraries
+for this shell before starting the server. For example, when the matching
+`cuda-compat-13-2` package is installed, prepend
+`/usr/local/cuda-13.2/compat` to `LD_LIBRARY_PATH`.
+
+The stock vLLM 0.36.0 wheel lacks the 5.5 model.
+Backport the Python changes from [vLLM #76852](https://github.com/vllm-project/vllm/pull/76852)
+to that wheel to keep the scheduler metrics imports and dummy-run arguments
+compatible with this Omni checkout. Importing `MiniCPMO5_5` alone does not
+check those interfaces.
+
+Run from the repository root. The following commands patch only a disposable
+environment. The filter drops three lines of unchanged diff context for a
+function absent from 0.36.0. Check the resulting patch before applying it.
+
+```bash
+set -euo pipefail
+work=$(mktemp -d)
+uv venv --managed-python --python 3.12.14 "$work/env"
+source "$work/env/bin/activate"
+VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --link-mode copy --torch-backend cu132 \
+    vllm==0.36.0 transformers==5.22.0 .
+rev=d3e0270018e5f77054b3de951855007238176cd9
+curl -fsSL "https://github.com/vllm-project/vllm/commit/$rev.diff" \
+    | sed '/^ def _select_joint_schema_head(/,/^ ) -> bool:$/d' > "$work/model.diff"
+echo "6b2e8fa6fdb2b8c2ddf2bd15841eb380c5f3d151d22b2657ffa44657b5994fca  $work/model.diff" | sha256sum -c -
+site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+git -C "$site" apply --include='vllm/*' --recount --unidiff-zero "$work/model.diff"
+python -c 'from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5; from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler'
+```
+
+Set `MODEL_PATH` to a local snapshot of `openbmb/MiniCPM-o-5_5` (revision
+`b2edea784972888c43d42ce5c76d97ea5814d4b9`). For text and tool calls on a
+single 96 GB NVIDIA RTX PRO 6000, launch the BF16 Thinker with a
+32,768-token context.
+
+```bash
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker_tp1 \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --host 127.0.0.1 --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800
+```
+
+This profile captures a CUDA graph for single-request decode. Prefill and
+audio encoding stay eager. It retains eight session slots, but only a single
+active session was tested. For a custom YAML, set `cudagraph_mode` to
+`FULL_DECODE_ONLY` explicitly. Setting `enforce_eager: false` alone can
+select a graph mode that the duplex Thinker rejects.
+
 For the previous eight-session, text-only TP2 deployment, set
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`. This runs the BF16 Thinker
 across both GPUs in eager mode. For TP2 speech, use
 `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`. The Talker
 shares GPU 0 with the Thinker and the vocoder shares GPU 1.
+On CUDA, the Talker uses decode graphs and a 4 GiB KV cache. It can
+send the first 13 codec frames to the vocoder in one step. Subsequent
+units contain up to 25 frames. The TP2 Thinker and FP32 vocoder stay
+in eager mode.
+
 The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
 both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
 their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
@@ -788,8 +855,11 @@ graph capture. A successful request does not guarantee gap-free playback.
 
 The same `minicpmo_5_5.yaml` also serves turn-based chat completions and TTS.
 Select a profile at startup and restart the server to switch profiles.
-For `turn`, install `s3tokenizer==0.3.0` and make
+For `turn`, install `s3tokenizer==0.3.0`. On CUDA, also make
 `nvidia-cuda-mps-control` available on the executable path.
+On Ascend A3, the NPU settings in the same YAML disable CUDA MPS and
+use an eager TP2 Thinker across devices 0 and 1, with the Talker on
+device 0 and one Code2Wav worker on device 1.
 
 ```bash
 VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
@@ -799,7 +869,7 @@ VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
 
 For high concurrency this command starts four API processes sharing one
 set of stage workers. Keep one API process for realtime duplex.
-Turn mode gives the BF16 Thinker GPU 0 with `gpu_memory_utilization: 0.93`
+On CUDA, turn mode gives the BF16 Thinker GPU 0 with `gpu_memory_utilization: 0.93`
 to leave room for its KV cache on an RTX 6000D. The Talker shares GPU 1
 with two Code2Wav replicas running FP16 Flow/HiFT at `token2wav_cfg_rate: 0.25`.
 On larger GPUs such as H200 or L20X, you can restore the previous placement
@@ -835,7 +905,18 @@ frontend owns two groups and admits at most 16 sessions. Ownership is
 with a group owned by a different frontend. Prefer `max_sessions >= K` so every
 frontend receives a nonzero admission budget.
 
-The operating system assigns new connections without consulting session
+Add `--duplex-capacity-routing` on Unix to route new duplex sessions to a
+frontend with available capacity. Both query-parameter autostart and an
+initial `session.update` work on `/v1/realtime?duplex=1`. The accepting
+frontend serves local sessions directly. It relays frames over a private Unix
+socket only when another frontend owns the session. Both paths keep the
+client trace and the owner's close code and reason. If the remote owner
+disappears after admission, the client receives close code 1011. During
+startup, the relay prefers frontends that have finished warmup and returns a
+retryable error if none can admit. The option requires the in-process duplex
+backend and at least two API workers.
+
+By default, the operating system assigns new connections without consulting session
 capacity. An admission error with `error.retryable: true` means the client may
 close its current WebSocket, back off and reconnect to try another frontend;
 repeated rejection is possible even
@@ -1223,6 +1304,10 @@ two events the call is *pending*, and it settles exactly once:
 | `timed_out` | the deadline passed (only when `tool_result_timeout_s` is set) |
 | `cancelled` | the session's epoch advanced (an effective barge-in or `input.cancel`), or the client sent `function_call.cancel` |
 
+`output_index` on a call's events is its position in that response's final
+`output`: `0` when the call has its own response, otherwise `1` and up in
+publication order, after the assistant message at `0`.
+
 Admission is authoritative per session, and it is about the *call*, not about
 conversation history: only a call this session exposed can be answered, and only
 while it is still pending. A result for an unknown `call_id`, for a call the
@@ -1354,6 +1439,12 @@ model sets them; a client only reads them.
 Non-empty `tools` on a `none` model is refused with `tools_unsupported`.
 `tool_choice` other than `auto` is refused with `unsupported_tool_choice`, because
 no duplex model honours it.
+
+Qwen3-Omni and Nemotron VoiceChat can emit a function name outside the
+declared `tools`. The server publishes the call so the client can settle
+it. Only register handlers you intend to run. If the client cannot handle
+a call, send `function_call.cancel` with its `call_id` and `reason: "failed"`.
+`DuplexToolRunner` does this automatically when no handler matches the name.
 
 **Client library.** `DuplexClientBase.send_function_call_output` and `cancel_function_call`
 send these events. `vllm_omni.clients.tool_calls.DuplexToolRunner` runs each tool

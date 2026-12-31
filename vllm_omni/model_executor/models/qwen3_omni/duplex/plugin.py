@@ -48,6 +48,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
     format_qwen_history,
     ordered_tool_turns,
+    place_tool_turns,
     splice_tool_turns,
     tool_turns,
 )
@@ -95,9 +96,10 @@ def _tool_turn(
     arguments: str,
     output: str,
     source_id: int | None = None,
+    response_id: str | None = None,
 ) -> dict[str, object]:
     """Keep the exchange independent of its mutable position and response owner."""
-    exchange = DuplexToolExchange(DuplexToolCall(call_id, name, arguments), output, source_id)
+    exchange = DuplexToolExchange(DuplexToolCall(call_id, name, arguments, response_id), output, source_id)
     return {"history_len": history_len, "exchange": exchange}
 
 
@@ -137,6 +139,15 @@ def _split_call_anchors(
         else:
             expired.append(key)
     return kept, expired
+
+
+def _prune_call_sources(runtime: dict[str, object], anchors: Mapping[str, int]) -> bool:
+    """Keep sources only for pending calls, without mutating a shared snapshot."""
+    sources = runtime.get("qwen_call_sources")
+    if not isinstance(sources, Mapping) or sources.keys() <= anchors.keys():
+        return False
+    runtime["qwen_call_sources"] = {key: value for key, value in sources.items() if key in anchors}
+    return True
 
 
 _EXPIRED_CALL_LIMIT = 64
@@ -616,12 +627,14 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         updated = dict(runtime_config)
         anchors = updated.get("qwen_call_anchors")
         copied = dict(anchors) if isinstance(anchors, Mapping) else {}
-        if source_id is not None and self._history_runtime.uses_budgeted_renderer:
-            sources = updated.get("qwen_call_sources")
-            updated["qwen_call_sources"] = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
         copied[call_id] = history_len
         kept, expired = _split_call_anchors(copied, history_len=history_len, window=self._tool_anchor_window)
         updated["qwen_call_anchors"] = kept
+        if source_id is not None:
+            sources = updated.get("qwen_call_sources")
+            updated["qwen_call_sources"] = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
+        if expired:
+            _prune_call_sources(updated, kept)
         _remember_expired(updated, expired)
         return updated
 
@@ -753,6 +766,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                     result["qwen_call_anchors"] = merged_anchors
                 else:
                     result.pop("qwen_call_anchors", None)
+            if expired_ids:
+                changed |= _prune_call_sources(result, merged_anchors)
         current_expired = current.get("qwen_expired_call_ids")
         current_ids = (
             [item for item in current_expired if isinstance(item, str)] if isinstance(current_expired, list) else []
@@ -949,7 +964,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             remaining = dict(sources)
             source_id = remaining.pop(call_id)
             updated["qwen_call_sources"] = remaining
-        turns.append(_tool_turn(history_len, call_id, name, arguments, output, source_id))
+        response_id = item.get("response_id")
+        response_id = response_id if isinstance(response_id, str) else None
+        turns.append(_tool_turn(history_len, call_id, name, arguments, output, source_id, response_id))
         updated["qwen_tool_turns"] = turns
         anchors = updated.get("qwen_call_anchors")
         if isinstance(anchors, Mapping):
@@ -961,6 +978,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             expired: list[str] = []
             if receipt_len is not None:
                 kept, expired = _split_call_anchors(kept, history_len=receipt_len, window=self._tool_anchor_window)
+            if expired:
+                _prune_call_sources(updated, kept)
             _remember_expired(updated, expired)
             if kept:
                 updated["qwen_call_anchors"] = kept
@@ -1345,9 +1364,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             *tool_turns(runtime_config, "qwen_tool_turns_inflight"),
             *tool_turns(session_config, "qwen_tool_turns"),
         ]
+        placed = place_tool_turns(folded, session_config.get("conversation_source_ids", ()))
         history = list(history)
         earliest = min((m["_src"] for m in history if isinstance(m.get("_src"), int)), default=None)
-        inflight = [turn for turn in folded if earliest is None or cast(int, turn["history_len"]) > earliest]
+        inflight = [turn for turn in placed if earliest is None or cast(int, turn["history_len"]) > earliest]
         history = splice_tool_turns(history, inflight)
         if has_audio and runtime_config.get("initial_user_text"):
             history = [*history, {"role": "user", "content": runtime_config["initial_user_text"]}]
