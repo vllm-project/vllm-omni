@@ -103,14 +103,28 @@ guidance 1, ten steps and sixteen 10D actions. Set `action_mode="policy"`,
 `domain_name="libero"`, `action_chunk_size=16` and
 `native_frame_size=[height, width, content_height, content_width]`.
 Use `return_video=false` to skip video decoding. Omit `policy_profile` for
-RoboLab requests using `robot_obs` or `observation`. Both native LIBERO
-profiles are rejected on that route before sampling.
+RoboLab requests using `robot_obs` or `observation`. That route uses its own
+scheduler and rejects any supplied profile before sampling.
 
-The profile fixes the schedule and its parameters. Conflicting overrides are rejected.
+The native LIBERO prompt describes the source observation, which can be
+padded to a different canvas size. Both profiles therefore preserve the
+JSON prompt's `aspect_ratio` for conditioning. For example, a 4:3 observation
+on a 16:9 canvas keeps `"aspect_ratio": "4,3"`. Ordinary image and video
+requests still use the canonical canvas ratio.
+
+Both native schedules use a linear time grid. They default to `flow_shift=1`
+and reject other values or conflicting schedule overrides.
 For position fraction q, HAS uses hit time h = 0.9 * (1 - q^0.6) and local
 time max(0, (t - h) / (1 - h)). Each action uses its own time embedding and
 Euler step size. Once the local time is zero, subsequent updates leave the
 action unchanged. Both schedules complete the full chunk.
+
+For reproducibility, both profiles follow the [Cosmos Framework action noise
+convention](https://github.com/NVIDIA/cosmos-framework/blob/6f42be0d98a3349bb692287d6ca915894b3a5535/cosmos_framework/trainer/pipelines/mot/action_generation.py#L25-L31).
+Each modality starts a fresh NumPy `RandomState` with the same sample seed
+modulo `2**32`. The raw video and action draws share a prefix before
+conditioning and padding masks are applied. Supplying one initial latent
+tensor leaves the other modality’s seeded draws unchanged.
 
 ## Verification
 

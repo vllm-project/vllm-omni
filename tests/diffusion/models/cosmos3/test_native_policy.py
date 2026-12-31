@@ -3,6 +3,7 @@
 
 """Exercise native policy forwarding with a deterministic production sampler."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -30,8 +31,10 @@ def run_policy(
     latents=None,
     action_latents=None,
     schedule_overrides=None,
+    sampling_dtype=torch.float32,
 ):
     pipeline = _make_cosmos3_pipeline()
+    pipeline.sampling_dtype = sampling_dtype
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
     _install_forward_stubs(pipeline)
     sampler = Harness()
@@ -79,6 +82,38 @@ def run_policy(
         params,
     )
     return pipeline.forward(request), decoded, sampler.calls
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_native_policy_preserves_sampling_dtype(constant):
+    result, decoded, calls = run_policy(constant=constant, sampling_dtype=torch.bfloat16)
+    assert all(actions.dtype == torch.bfloat16 for _, actions in calls)
+    assert decoded[0].dtype == torch.bfloat16
+    assert result.output["payload"]["actions"].dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_native_policy_requires_unshifted_grid(constant):
+    with pytest.raises(ValueError, match="flow_shift"):
+        run_policy(constant=constant, schedule_overrides={"flow_shift": 2.0})
+    explicit, _, _ = run_policy(constant=constant, schedule_overrides={"flow_shift": 1.0})
+    default, _, _ = run_policy(constant=constant)
+    torch.testing.assert_close(explicit.output["payload"]["actions"], default.output["payload"]["actions"])
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_native_policy_restarts_reference_noise_for_each_modality(constant):
+    seed = 37
+    result, decoded, calls = run_policy(seed=seed, constant=constant)
+    video = torch.from_numpy(np.random.RandomState(seed).standard_normal(decoded[0].shape).astype(np.float32))
+    actions = torch.from_numpy(np.random.RandomState(seed).standard_normal(calls[0][1].shape).astype(np.float32))
+    torch.testing.assert_close(calls[0][1][..., :10], actions[..., :10], rtol=0, atol=0)
+    for video_input, action_input in ((video, None), (None, actions)):
+        explicit, frames, _ = run_policy(seed=seed, constant=constant, latents=video_input, action_latents=action_input)
+        torch.testing.assert_close(frames[0], decoded[0], rtol=0, atol=0)
+        torch.testing.assert_close(
+            explicit.output["payload"]["actions"], result.output["payload"]["actions"], rtol=0, atol=0
+        )
 
 
 def test_native_policy_honors_supplied_noise_without_changing_conditioning():

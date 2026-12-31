@@ -2100,8 +2100,8 @@ class Cosmos3OmniDiffusersPipeline(
             obs = extra.get("observation")
         if obs is None:
             return None
-        if self._get_sp_param(sp, "policy_profile") in _NATIVE_LIBERO_SCHEDULES:
-            raise ValueError("A native LIBERO policy_profile cannot be used with RoboLab observations.")
+        if self._get_sp_param(sp, "policy_profile") is not None:
+            raise ValueError("policy_profile cannot be used with RoboLab observations.")
         if not isinstance(obs, dict):
             raise TypeError(f"Cosmos3 RoboLab observation must be a dict, got {type(obs)!r}.")
 
@@ -3676,9 +3676,9 @@ class Cosmos3OmniDiffusersPipeline(
                     action_pred[..., raw_action_dim:] = 0
             if global_times is not None:
                 dt = global_times[step_index + 1] - global_times[step_index]
-                latents = latents + dt * video_pred.float()
+                latents = (latents + dt * video_pred.float()).to(latents.dtype)
                 action_dt = (action_times[step_index + 1] - action_times[step_index])[None, :, None]
-                action_latents = action_latents + action_dt * action_pred.float()
+                action_latents = (action_latents + action_dt * action_pred.float()).to(action_latents.dtype)
             elif action_latents is None and sound_latents is None:
                 latents = self._scheduler_step_via_pp_driver(
                     video_pred, t, latents, step_scheduler=step_scheduler, generator=generator
@@ -4794,9 +4794,19 @@ class Cosmos3OmniDiffusersPipeline(
                 require_explicit=True,
             )
 
+        policy_profile = self._get_sp_param(sp, "policy_profile", None)
+        action_schedule = _NATIVE_LIBERO_SCHEDULES.get(policy_profile)
+        native_policy = action_schedule is not None
+        if policy_profile is not None and not native_policy:
+            raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
+        if native_policy:
+            default_flow_shift = 1.0
+
         # Runtime controls: prefer ``extra_args`` (OpenAI endpoints write
         # there) over direct attrs.
         flow_shift_target = float(self._get_sp_param(sp, "flow_shift", default_flow_shift))
+        if native_policy and flow_shift_target != 1.0:
+            raise ValueError("The native LIBERO profile requires flow_shift=1")
         guidance_interval = self._get_sp_param(sp, "guidance_interval", default_guidance_interval)
 
         frame_rate = self._get_sp_param(sp, "resolved_frame_rate") or self._get_sp_param(sp, "frame_rate") or 24.0
@@ -4874,11 +4884,6 @@ class Cosmos3OmniDiffusersPipeline(
         action_condition_latents = None
         raw_action_dim = None
         action_offset = 1
-        policy_profile = self._get_sp_param(sp, "policy_profile", None)
-        action_schedule = _NATIVE_LIBERO_SCHEDULES.get(policy_profile)
-        native_policy = action_schedule is not None
-        if policy_profile is not None and not native_policy:
-            raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
         return_video = self._truthy(self._get_sp_param(sp, "return_video", True))
         native_frame_size = self._get_sp_param(sp, "native_frame_size", None) if native_policy else None
         if native_policy:
@@ -5005,19 +5010,15 @@ class Cosmos3OmniDiffusersPipeline(
 
             def _native_noise(shape):
                 array = np.random.RandomState(seed % (2**32)).standard_normal(tuple(shape[1:])).astype(np.float32)
-                return torch.from_numpy(array).unsqueeze(0).to(self.device)
+                return torch.from_numpy(array).unsqueeze(0).to(device=self.device, dtype=self.sampling_dtype)
 
             if request_latents is None:
-                latents = (
-                    velocity_mask.float() * _native_noise(latents.shape)
-                    + (1 - velocity_mask.float()) * condition_latents.float()
-                )
+                latents = velocity_mask * _native_noise(latents.shape) + (1 - velocity_mask) * condition_latents
             if sp.action_latents is None:
                 action_noise = _native_noise(action_latents.shape)
                 action_noise[..., raw_action_dim:] = 0
                 action_latents = (
-                    action_velocity_mask.float() * action_noise
-                    + (1 - action_velocity_mask.float()) * action_condition_latents.float()
+                    action_velocity_mask * action_noise + (1 - action_velocity_mask) * action_condition_latents
                 )
 
         T_latent = latents.shape[2]

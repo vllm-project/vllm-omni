@@ -616,7 +616,7 @@ def robolab_request(make_cosmos3_pipeline, monkeypatch):
 
 
 @pytest.mark.parametrize("obs_key", ["robot_obs", "observation"])
-@pytest.mark.parametrize("profile", [None, "libero10_native_nonstream_v1", "libero10_native_constant_v1"])
+@pytest.mark.parametrize("profile", [None, "libero10_native_nonstream_v1", "libero10_native_constant_v1", "unknown"])
 def test_robolab_native_profile_routing(robolab_request, obs_key, profile):
     pipeline, obs, _ = robolab_request
     captured = _install_forward_stubs(pipeline)
@@ -625,7 +625,7 @@ def test_robolab_native_profile_routing(robolab_request, obs_key, profile):
         extra["policy_profile"] = profile
     request = make_request_batch("ignored", make_sampling_params(extra_args=extra))
     if profile is not None:
-        with pytest.raises(ValueError, match="native LIBERO.*RoboLab"):
+        with pytest.raises(ValueError, match="policy_profile.*RoboLab"):
             pipeline.forward(request)
         assert not captured["diffuse_calls"]
     else:
