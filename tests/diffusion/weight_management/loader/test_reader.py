@@ -21,9 +21,10 @@ from tests.diffusion.weight_management.fakes import make_startup_context
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration, WeightSource, declare_weights
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, ShardGroupSpec, declare_components
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PreflightError
+from vllm_omni.diffusion.weight_management.interfaces import HostRequest, HostUnitRequest, ShardedComponentRequest
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
-from vllm_omni.diffusion.weight_management.loader.loader import ReaderPlan, UnifiedLoader
+from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
 from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
 
@@ -458,8 +459,9 @@ def test_local_provenance_ignores_cache_path_and_detects_mapping_changes(tmp_pat
             torch.empty(2, 1, dtype=torch.float16).copy_(tensor.to(torch.float16)[:, 1:])
 
 
-def test_loader_preflight_lifecycle_and_no_empty_success(tmp_path, monkeypatch, unified):
-    save_file({"weight": torch.ones(2, 2)}, tmp_path / "model.safetensors")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_loader_preflight_lifecycle_and_no_empty_success(tmp_path, monkeypatch, unified, dtype):
+    save_file({"weight": torch.ones(2, 2, dtype=dtype)}, tmp_path / "model.safetensors")
     loader = UnifiedLoader(context_for(tmp_path))
 
     def construct():
@@ -471,18 +473,29 @@ def test_loader_preflight_lifecycle_and_no_empty_success(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(loader, "_construct", construct)
     model, catalog = loader.build_structure()
+
+    def placement(component, name):
+        host = HostRequest(
+            (HostUnitRequest("part", component, "sharded", (name,)),),
+            {component: ShardedComponentRequest(component, 2, 0, "thin")},
+            0,
+            0,
+            True,
+        )
+        unit = SimpleNamespace(roots=("part",), transport=SimpleNamespace(value="allgather"))
+        return SimpleNamespace(host_request=lambda: host, units={"part": unit})
+
     with pytest.raises(PreflightError, match="thin loading"):
-        loader.preflight(catalog, ReaderPlan(thin_components=frozenset({"absent"})))
+        loader.preflight(catalog, placement("absent", "part.weight"))
     with pytest.raises(PreflightError, match="sharded tensor names"):
-        loader.preflight(catalog, ReaderPlan(sharded_names=frozenset({"missing.weight"})))
-    plan = ReaderPlan(
-        unit_roots=(("part",),),
-        bounded=True,
-        thin_components=frozenset({"dit"}),
-        sharded_names=frozenset({"part.weight"}),
-    )
-    result = loader.preflight(catalog, plan)
-    assert result.sharded_names == plan.sharded_names
+        loader.preflight(catalog, placement("dit", "missing.weight"))
+    result = loader.preflight(catalog, placement("dit", "part.weight"))
+    if dtype == model.part.weight.dtype:
+        assert result.expected_manifest.file_sources.keys() == {"part.weight"}
+        assert not result.sharded_names
+    else:
+        assert not result.expected_manifest.file_sources
+        assert result.sharded_names == {"part.weight"}
     assert result.expected_manifest.entries[0].name == "part.weight"
     assert result.content_identities.keys() == {"dit"}
     with pytest.raises(LifecycleError, match="once"):

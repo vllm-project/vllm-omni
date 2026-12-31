@@ -123,12 +123,11 @@ destination. Close the loader after consumption, including on failure.
 Cache reclamation waits for a later read or closure and only advises full
 pages inside selected storage ranges. Torch views already carry their
 storage offset. Transient memory accounting only includes real storage.
-The startup factory, destination writer and finalization are separate
-integration steps. This stage does not enable end-to-end unified startup.
-
 See `test_construct_api.py`, `test_hf_entry.py`, `test_reader.py`,
 `test_reader_scheduling.py`, `test_checkpoint_formats.py` and
 `test_torch_sources.py` under `tests/diffusion/weight_management/loader/`.
+
+### Automatic checkpoint mapping
 
 A module declares standard assignments or supplies a custom writer. With no
 writer, an existing module `load_weights` owns the load. Otherwise the loader
@@ -138,6 +137,30 @@ can describe equal leading-dimension slices by post-conversion tensor name
 with `row_shards` and require the checkpoint dtype with `strict_dtype`.
 Custom writers execute normally and cannot promise that a transformed value
 is safe to map.
+
+For host placements, preflight follows standard metadata conversions to the
+winning source. A dense slice of a local safetensors tensor with the final
+dtype, shape and strides can back the tensor directly. A rename preserves
+the bytes. A cast, online quantization or arbitrary writer requires storage
+for the result. The loader keeps native storage whenever it cannot prove
+equivalence. Local units can mix the two. An AllGather unit needs a complete
+set of compatible file views or it keeps its native shard layout.
+
+The expected manifest records the byte ranges that can be mapped directly.
+Unified completes all writes, binding checks and registration attempts
+before reporting readiness. After page alignment, merging and budget
+selection, two CPU workers per rank read ahead on immutable
+checkpoint mappings. Up to four 128 MiB ranges are queued. The startup
+thread waits for each range in order, registers it while reads continue
+on later ranges, and joins the readers before rollback or handoff.
+Before publishing the transfer plan, startup splits direct copy spans at
+registration boundaries. Even adjacent registrations require separate
+host-to-device copies.
+AllGather uses only the local fragments. For staged checkpoint
+transfers, startup touches the source pages needed by this rank. The OS can
+still evict unpinned pages. There is no new deployment option. See
+`test_file_sources.py`, `test_checkpoint_storage.py` and
+`test_checkpoint_transfer.py` under `tests/diffusion/weight_management/`.
 
 ## Backend selection and runtime ownership
 
@@ -209,7 +232,7 @@ For sharded units, `flatten_shard_unit()` divides each dtype group into
 equal whole-element segments, padding the last segment as needed. Host
 groups start on page boundaries. The layout reports pages touched by
 the local segment separately from cold-start, staging and transient
-requirements. A thin load writes only owned ranges and requires fixed
+requirements. A thin load retains the owned pages and requires fixed
 tensor layouts. A full load reserves space for all segments before trimming.
 Group binding checks the planned rank and size against the process group.
 
@@ -222,18 +245,6 @@ writer tracks coverage using meta targets and seal binds the final views.
 `logical_view(name)` borrows the complete file tensor including peer rows.
 Registration and transfer use the local slice. For AllGather they use the
 rank's per-dtype fragments and zero any padding in the device slot.
-
-After page alignment, merging and budget
-selection, two CPU workers per rank read ahead on immutable
-checkpoint mappings. Up to four 128 MiB ranges are queued. The startup
-thread waits for each range in order, registers it while reads continue
-on later ranges, and joins the readers before rollback or handoff.
-Before publishing the transfer plan, startup splits direct copy spans at
-registration boundaries. Even adjacent registrations require separate
-host-to-device copies.
-AllGather uses only the local fragments. For staged checkpoint
-transfers, startup touches the source pages needed by this rank. The OS can
-still evict unpinned pages.
 
 Admission counts the union of mapped file pages by device and inode on each
 machine. The `checkpoint` host metric measures mapped address space per
@@ -414,3 +425,22 @@ A module transfer must cover all tensors in its unit, including tied
 storage. The planner accounts for rounding, alignment, and staging when
 direct host registration is unavailable. Placement is fixed before hooks
 are installed.
+
+## Writing and finalization
+
+The loader derives read order and ownership from the placement plan.
+Before writing a native checkpoint it checks the expected manifest and
+prepares adapter and quantization metadata. During thin loading, a tensor
+wholly outside the rank's range has a meta destination. When an ordinary
+tensor spans a boundary, the writer fills the full CPU view. After the
+write, host storage queues pages wholly outside the local range for
+reclamation. Quantization producers with partial output support can
+write just the owned interval.
+
+Finalization checks the resulting tensor metadata before the runtime can
+commit. Diffusers and HSDP have dedicated paths for wrapping and
+finalization. Fixed adapters and dynamic slots participate in the
+catalog. A dynamic adapter change invalidates cached projections through
+the weight generation counter. See `tests/diffusion/weight_management/loader/`
+for bounded reads, final manifests, online quantization, HSDP and overlay
+tests.

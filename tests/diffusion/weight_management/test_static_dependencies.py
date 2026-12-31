@@ -44,6 +44,10 @@ CONFIG_FIELDS = frozenset(
         "host_weight_runtime_mode",
         "host_weight_runtime_root",
         "weight_backend",
+        "diffusion_offload",
+        "diffusion_offload_policy",
+        "host_registration_limit_gib",
+        "max_lora_rank",
     }
 )
 
@@ -147,6 +151,12 @@ def _check_import_direction(path: Path) -> list[str]:
                 _under(mod, f"{WM}.{name}") for name in ("loader", "host", "offload")
             ):
                 violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
+            if (
+                rel == "observability.py"
+                and mod.split(".")[0] not in sys.stdlib_module_names
+                and not _under(mod, f"{WM}.errors")
+            ):
+                violations.append(f"{rel}:{scope} imports non-stdlib {mod}")
             if rel.startswith("offload/") and mod != f"{WM}.host.layout.flatten_shard_unit":
                 blocked = (
                     f"{WM}.loader",
@@ -158,6 +168,12 @@ def _check_import_direction(path: Path) -> list[str]:
                 )
                 if any(_under(mod, name) for name in blocked):
                     violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
+            if rel.startswith("loader/") and any(_under(mod, f"{WM}.{name}") for name in ("host", "offload")):
+                violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
+            if rel.startswith("host/") and any(
+                _under(mod, name) for name in (f"{WM}.loader", f"{WM}.offload", "vllm_omni.diffusion.model_loader")
+            ):
+                violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
     return violations
 
 
@@ -297,6 +313,38 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
     assert json.loads(out.read_text(encoding="utf-8")) == []
 
 
+def test_loader_runtime_graph_uses_interfaces_without_concrete_host_or_offloader():
+    code = """
+import sys
+from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
+forbidden = (
+    "vllm_omni.host_weight_runtime",
+    "vllm_omni.diffusion.offloader",
+    "vllm_omni.diffusion.weight_management.host",
+    "vllm_omni.diffusion.weight_management.offload",
+)
+assert not [name for name in sys.modules if any(name == p or name.startswith(p + ".") for p in forbidden)]
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl",
+        "from ..offload import create_offloader",
+        "from .. import host",
+    ],
+)
+def test_loader_concrete_dependencies_are_rejected(tmp_path, monkeypatch, statement):
+    monkeypatch.setitem(globals(), "WM_ROOT", tmp_path)
+    path = tmp_path / "loader" / "bad.py"
+    path.parent.mkdir()
+    path.write_text(statement + "\n")
+    assert any("concrete implementation" in item for item in _check_import_direction(path))
+
+
 def test_model_lora_cache_boundaries():
     hook_names = _legacy_hook_names()
     assert hook_names == {"distributed_layerwise_offload", "layerwise_offload", "sequential_offload"}
@@ -357,6 +405,48 @@ def test_synthetic_violations_are_detected(tmp_path):
     assert "models/bad/pipeline_bad.py" in hook_f
     assert "models/bad/pipeline_bad.py" in cfg_f
     assert "models/bad/pipeline_bad.py" in backend_f
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "import vllm_omni.diffusion.weight_management.loader",
+        "from vllm_omni.diffusion.weight_management.offload import plan",
+        "from vllm_omni.diffusion import model_loader",
+        "from .. import loader",
+        "from ..offload import plan",
+        "from ... import model_loader",
+    ],
+)
+def test_host_rejects_concrete_dependencies(tmp_path, monkeypatch, statement):
+    monkeypatch.setattr(sys.modules[__name__], "WM_ROOT", tmp_path)
+    path = tmp_path / "host" / "bad.py"
+    path.parent.mkdir()
+    path.write_text(statement + "\n", encoding="utf-8")
+    assert _check_import_direction(path), statement
+    path.write_text("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    " + statement + "\n", encoding="utf-8")
+    assert _check_import_direction(path) == []
+
+
+def test_host_runtime_module_graph_isolation(tmp_path):
+    out = tmp_path / "host-loaded.json"
+    code = """
+import json, sys
+import vllm_omni
+baseline = set(sys.modules)
+from vllm_omni.diffusion.weight_management import host
+forbidden = (
+    "vllm_omni.diffusion.weight_management.loader",
+    "vllm_omni.diffusion.weight_management.offload",
+    "vllm_omni.diffusion.model_loader",
+)
+loaded = sorted(m for m in set(sys.modules) - baseline if any(m == p or m.startswith(p + ".") for p in forbidden))
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump(loaded, fh)
+"""
+    res = subprocess.run([sys.executable, "-c", code, str(out)], capture_output=True, text=True, timeout=180)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(out.read_text(encoding="utf-8")) == []
 
 
 def test_relative_import_boundaries(tmp_path, monkeypatch):

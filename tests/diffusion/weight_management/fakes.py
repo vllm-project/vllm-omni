@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -18,6 +18,8 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     AllGatherGroups,
     Elections,
     Fingerprints,
+    HostRequest,
+    HostUnitRequest,
     StartupContext,
     Topology,
 )
@@ -181,9 +183,10 @@ class FakeLoadTransaction:
         self.aborted = 0
         self.committed = False
         self.runtime: FakeOffloadRuntime | None = None
+        self.host_target: Callable[[str], torch.Tensor | None] | None = None
 
     def target(self, tensor_key: str) -> torch.Tensor | None:
-        return None
+        return self.host_target(tensor_key) if self.host_target is not None else None
 
     def write_partition(self, tensor_key: str) -> None:
         return None
@@ -312,6 +315,47 @@ class FakeOffloader:
     def setup_compile(self, model: nn.Module, catalog: FakeCatalog, runtime: FakeOffloadRuntime) -> None:
         self.events.append("offloader.setup_compile")
         self.compile_calls += 1
+
+
+class CPUOffloader(FakeOffloader):
+    """Bind selected tensors to real HWM storage and leave the rest resident on CPU."""
+
+    def __init__(self, loader, pattern=""):
+        super().__init__(loader.ctx, [])
+        self.loader = loader
+        self.pattern = pattern
+
+    def start(self):
+        from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
+
+        factory = SimpleNamespace(create=lambda ctx: (self.loader, HostWeightManagerImpl(ctx), self))
+        return run_startup(self.ctx, factory)
+
+    def plan(self, catalog, topology, policy):
+        self.units = tuple(
+            HostUnitRequest(name, name, "local", tuple(t.name for t in entry.tensors if self.pattern in t.name))
+            for name, entry in catalog.entries.items()
+        )
+        request = HostRequest(self.units, {}, 0, 0, True)
+
+        class CPUPlan(FakePlacementPlan):
+            units: dict[str, object] = {}
+
+            def host_request(self):
+                return request
+
+        return CPUPlan()
+
+    def prepare_materialization(self, model, plan, storage):
+        self.storage = storage
+        transaction = super().prepare_materialization(model, plan, storage)
+        selected = {name for unit in self.units for name in unit.tensors}
+        transaction.host_target = lambda name: storage.view(name) if name in selected else None
+        return transaction
+
+    def region(self, name):
+        (region,) = self.storage.ranges(SimpleNamespace(tensors=(name,)))
+        return region
 
 
 class FakeRuntimeFactory:

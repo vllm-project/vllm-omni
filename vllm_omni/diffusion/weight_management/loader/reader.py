@@ -34,6 +34,7 @@ from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
 from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDeclaration, WeightSource
 
+from ..backing import FileStamp
 from ..components import ComponentCatalog
 from ..errors import LifecycleError, PreflightError
 from .catalog import _canonical, _contains, _join
@@ -56,7 +57,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _CACHE_BATCH_BYTES = 1024**3
-_CacheRanges = dict[tuple[str, tuple[int, int, int]], list[tuple[int, int]]]
+_RuleObserver = Callable[[str, RuleTable, Mapping[str, torch.Tensor], Mapping[str, torch.Tensor]], None]
+_CacheRanges = dict[tuple[str, FileStamp], list[tuple[int, int]]]
 _FOR_META: ContextVar[bool] = ContextVar("native_reader_for_meta", default=False)
 _VIEW_OPS = frozenset(
     {
@@ -99,7 +101,7 @@ class ResolvedFile:
     path: str
     relative: str
     size: int
-    stamp: tuple[int, int, int]
+    stamp: FileStamp
     header_digest: str
     tensors: tuple[TensorHeader, ...]
     revision: str | None = None
@@ -832,7 +834,7 @@ class NativeReader:
                 ResolvedFile(
                     str(path.absolute()),
                     str(path.relative_to(root)),
-                    metadata.stamp[2],
+                    metadata.stamp.size,
                     metadata.stamp,
                     metadata.digest,
                     tuple(selected),
@@ -857,6 +859,7 @@ class NativeReader:
         *,
         unit_roots: tuple[tuple[str, ...], ...] = (),
         bounded: bool = False,
+        observe_rules: _RuleObserver | None = None,
     ) -> Mapping[str, str]:
         """Resolve headers and identities, raising PreflightError for invalid sources.
 
@@ -899,7 +902,7 @@ class NativeReader:
                     "stage_dtype": str(declaration.stage_dtype),
                 }
                 self.rules[binding] = (table, declaration.stage_dtype)
-                self.rule_metadata[binding] = self._rule_values(binding, own, meta=True)
+                self.rule_metadata[binding] = self._rule_values(binding, own, meta=True, observe_rules=observe_rules)
                 selected = set(self.rule_metadata[binding])
             elif any(stream.checkpoint_adapter is not None for stream in own):
                 selected = set(self._values(binding, own, meta=True))
@@ -1180,18 +1183,25 @@ class NativeReader:
         return self._unit_order.get(path, len(self._unit_order)), _natural_key(name)
 
     def _rule_values(
-        self, binding: str, streams: tuple[ResolvedStream, ...] | list[ResolvedStream], *, meta: bool = False
+        self,
+        binding: str,
+        streams: tuple[ResolvedStream, ...] | list[ResolvedStream],
+        *,
+        meta: bool = False,
+        observe_rules: _RuleObserver | None = None,
     ) -> dict[str, torch.Tensor]:
         """Apply rules to source winners using only meta/lazy values until a final copy."""
         from .rules.execution import convert_keys, transform_values
 
         table, stage = self.rules[binding]
-        values = self._values(binding, streams, meta=meta)
-        values = convert_keys(table, values.items())
+        inputs = self._values(binding, streams, meta=meta)
+        values = convert_keys(table, inputs.items())
         if meta:
             values = transform_values(table, values, torch.device("meta"))
         if meta or not table.write_transforms:
             values.update(_cast_rule_values(values, table, stage, self.ctx.device.type))
+        if observe_rules is not None:
+            observe_rules(binding, table, inputs, values)
         return values
 
     def _adapter_headers(self, streams: list[ResolvedStream]) -> dict[str, tuple[ResolvedFile, TensorHeader, bool]]:
@@ -1244,7 +1254,7 @@ class NativeReader:
                         stat = Path(file.path).stat()
                     except OSError as exc:
                         raise PreflightError(f"cannot stat adapter source: {exc}", where=file.path) from exc
-                    if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != file.stamp:
+                    if FileStamp.from_stat(stat) != file.stamp:
                         errors.append(f"{file.relative}: adapter file changed after header preparation")
 
         quantized_configs: dict[Path, bool] = {}
@@ -1429,7 +1439,7 @@ class NativeReader:
             try:
                 with open(path, "rb", buffering=0) as source:
                     stat = os.fstat(source.fileno())
-                    if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != stamp:
+                    if FileStamp.from_stat(stat) != stamp:
                         continue
                     merged: list[tuple[int, int]] = []
                     for start, end in sorted(ranges):
@@ -1477,7 +1487,7 @@ class NativeReader:
             raise LifecycleError("native reader is closed")
         try:
             stat = Path(file.path).stat()
-            if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != file.stamp:
+            if FileStamp.from_stat(stat) != file.stamp:
                 raise PreflightError("checkpoint file changed after preflight", where=file.path)
             if plan.meta.numel() == 0:
                 return torch.empty(plan.meta.shape, dtype=plan.meta.dtype)

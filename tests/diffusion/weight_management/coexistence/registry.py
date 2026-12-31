@@ -9,6 +9,8 @@ SELECTOR_CALL_LIMITS: dict[str, int] = {
     "vllm_omni/diffusion/compile.py::regionally_compile": 1,
     "vllm_omni/diffusion/compile.py::resolve_compile_mode": 1,
     "vllm_omni/diffusion/data.py::OmniDiffusionConfig.__post_init__": 1,
+    "vllm_omni/diffusion/models/diffusers_adapter/pipeline_diffusers_adapter.py"
+    "::DiffusersAdapterPipeline._raise_unsupported_features": 1,
     "vllm_omni/diffusion/models/utils.py::create_transformers_model": 1,
     "vllm_omni/diffusion/models/utils.py::create_transformers_model_with_vllm_linears": 1,
     "vllm_omni/diffusion/offloader/config.py::materialize_legacy_offload_flags": 1,
@@ -25,6 +27,7 @@ SELECTOR_CALL_LIMITS: dict[str, int] = {
     "vllm_omni/diffusion/worker/diffusion_worker.py::CustomPipelineWorkerExtension.re_init_pipeline": 1,
     "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._sleep": 1,
     "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._wake_up": 2,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.init_lora_manager": 1,
     "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.load_model": 1,
     "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.shutdown": 1,
 }

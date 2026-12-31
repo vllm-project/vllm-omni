@@ -15,9 +15,12 @@ from tests.diffusion.weight_management.loader.test_reader import (
     preflight_part,
     record_reads,
 )
-from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightSource, inspect_checkpoint
-from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PreflightError
+from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
+from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightSource, declare_weights, inspect_checkpoint
+from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
+from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PreflightError, WriteError
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
+from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -192,3 +195,49 @@ def test_model_relative_file_uses_model_directory_instead_of_cwd(tmp_path, monke
         reader = NativeReader(context_for(model_path), context.trap)
         stream = reader.resolve("part", WeightSource("weights.pt", format="torch"))
         assert stream.files[0].path == str(path)
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+@pytest.mark.usefixtures("unified")
+def test_torch_buffer_through_actual_writer_preserves_configured_metadata(tmp_path, monkeypatch, mismatch):
+    from torch import nn
+
+    torch.save({"weight": torch.tensor([9.0])}, tmp_path / "weight.pt")
+    values = torch.arange(6, dtype=torch.float32 if mismatch else torch.int64).reshape(2, 3)
+    torch.save(values, tmp_path / "lookup.pth")
+
+    class Pipeline(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.part = nn.Module()
+            self.part.weight = nn.Parameter(torch.empty(1))
+            self.part.register_buffer("lookup", torch.empty((2, 3), dtype=torch.int64, device="meta"), persistent=False)
+            declare_components(self, (ComponentDecl("dit", "dit", "part"),))
+            declare_weights(
+                self.part,
+                sources=(
+                    WeightSource(str(tmp_path / "weight.pt"), format="torch"),
+                    BufferSource("lookup", str(tmp_path), "lookup.pth", format="torch"),
+                ),
+            )
+
+    loader = UnifiedLoader(context_for(tmp_path))
+    monkeypatch.setattr(loader, "_construct", Pipeline)
+    try:
+        model, catalog = loader.build_structure()
+        preflight = loader.preflight(catalog, None)
+        storage = Storage(preflight.expected_manifest)
+        transaction = Transaction(storage)
+        if mismatch:
+            with pytest.raises(WriteError, match="buffer.*dtype"):
+                loader.write(model, storage, transaction)
+            assert model.part.weight.is_meta and storage.notes == []
+        else:
+            loader.write(model, storage, transaction)
+            loader.finalize(model, storage)
+            assert torch.equal(model.part.lookup, values)
+            assert model.part.lookup.dtype == torch.int64
+            assert "lookup" in model.part._non_persistent_buffers_set
+            assert torch.equal(model.part.weight, torch.tensor([9.0]))
+    finally:
+        loader.close()

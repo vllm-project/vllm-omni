@@ -18,6 +18,7 @@ from typing import Any, Literal
 import torch
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
+from ..backing import FileStamp
 from ..errors import PreflightError
 from .manifest import metadata_digest
 from .trap import ReadTrap
@@ -43,7 +44,7 @@ class CheckpointMetadata:
     tensors: Mapping[str, CheckpointTensor]
     mapping_keys: tuple[str, ...]
     is_tensor: bool
-    stamp: tuple[int, int, int]
+    stamp: FileStamp
     digest: str
 
 
@@ -76,7 +77,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def read_safetensors(path: Path) -> tuple[dict[str, CheckpointTensor], tuple[int, int, int], str, dict[str, str]]:
+def read_safetensors(path: Path) -> tuple[dict[str, CheckpointTensor], FileStamp, str, dict[str, str]]:
     """Read only the length prefix and JSON header, validating its complete extent."""
     try:
         with path.open("rb") as handle:
@@ -127,8 +128,8 @@ def read_safetensors(path: Path) -> tuple[dict[str, CheckpointTensor], tuple[int
         if cursor != stat.st_size - 8 - length:
             raise ValueError("tensor payload size does not match file extent")
         after = path.stat()
-        stamp = stat.st_ino, stat.st_mtime_ns, stat.st_size
-        if (after.st_ino, after.st_mtime_ns, after.st_size) != stamp:
+        stamp = FileStamp.from_stat(stat)
+        if FileStamp.from_stat(after) != stamp:
             raise ValueError("checkpoint changed while inspecting metadata")
         return (
             result,
@@ -192,7 +193,7 @@ def inspect_file(
             is_tensor = False
         else:
             stat = path.stat()
-            stamp = stat.st_ino, stat.st_mtime_ns, stat.st_size
+            stamp = FileStamp.from_stat(stat)
             with FakeTensorMode(), trap.trusted():
                 value = load_torch(path)
             value = select_torch(value, nested_key, where=str(path))
@@ -222,7 +223,7 @@ def inspect_file(
                 }
             )
             after = path.stat()
-            if (after.st_ino, after.st_mtime_ns, after.st_size) != stamp:
+            if FileStamp.from_stat(after) != stamp:
                 raise ValueError("checkpoint changed while inspecting metadata")
         return CheckpointMetadata(
             os.path.abspath(path),

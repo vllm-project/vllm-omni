@@ -410,6 +410,43 @@ def test_signatures_ignore_group_index_local_units_and_are_detached():
     assert changed.collective_signature() != first.collective_signature()
 
 
+@pytest.mark.parametrize("n,k", [(3, 5), (16, 16), (1, 1)])
+def test_native_fp8_metadata_scratch_bound_includes_both_outputs(n, k):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear.fp8.cutlass import CutlassFp8LinearKernel
+
+    from tests.diffusion.weight_management.offload.conftest import registered_catalog
+    from vllm_omni.diffusion.weight_management.components import TensorDecl, TransientNeed
+    from vllm_omni.diffusion.weight_management.loader.quant import _per_tensor_fp8
+    from vllm_omni.diffusion.weight_management.offload.plan import storage_span
+
+    model = inputs(ComponentDecl("dit", "dit", "dit"))
+    layer = nn.Module()
+    layer.weight = nn.Parameter(torch.empty(n, k, dtype=torch.bfloat16, device="meta"))
+    layer.quant_method = SimpleNamespace(fp8_linear=object.__new__(CutlassFp8LinearKernel), requantization_source=None)
+    layer.tp_size = 1
+    spec = _per_tensor_fp8(layer)
+    outputs = tuple(
+        TensorDecl(
+            f"dit.{output.name}", (), "dit", "quant_output", output.shape, output.dtype, output.stride, True, None
+        )
+        for output in spec.outputs
+    )
+    final_bytes = sum(storage_span(t.shape, t.dtype, t.stride) for t in outputs)
+    assert final_bytes == ((k + 15) // 16 * 16) * ((n + 15) // 16 * 16) + 4
+    initial = build_catalog(model)
+    catalog = registered_catalog(
+        model,
+        {"dit": replace(initial.entries["dit"], tensors=outputs)},
+        write_transient=TransientNeed(11, layer.weight.nbytes),
+    )
+    actual = UnifiedOffloader(make_startup_context()).plan(catalog, topology(), None)
+    assert catalog.write_transient.quant_layer_bytes == n * k * 2
+    assert actual.device_demand.write_transient_bytes == 11 + n * k * 2 + 2 * final_bytes + 8 * 8
+    assert actual.device_demand.write_transient_bytes >= 11 + n * k * 2 + n * k + final_bytes + 8 * 8
+
+
 def test_layer_final_outputs_fixed_overlays_data_and_dynamic_slots():
     from tests.diffusion.weight_management.offload.conftest import registered_catalog
     from vllm_omni.diffusion.weight_management.components import OverlaySlotDecl

@@ -141,7 +141,7 @@ def references(path: Path) -> tuple[dict[str, TensorRef], dict[str, str]]:
     tensors, stamp, digest, metadata = read_safetensors(path)
     headers = tuple(TensorHeader(key, key, t.shape, t.dtype, t.data_offset) for key, t in tensors.items())
     revision = next((path.parts[index + 1] for index, part in enumerate(path.parts[:-1]) if part == "snapshots"), None)
-    file = ResolvedFile(str(path.absolute()), path.name, stamp[2], stamp, digest, headers, revision)
+    file = ResolvedFile(str(path.absolute()), path.name, stamp.size, stamp, digest, headers, revision)
     return {h.key: TensorRef(file, h) for h in headers}, metadata
 
 

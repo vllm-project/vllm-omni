@@ -13,6 +13,7 @@ from torch import nn
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from tests.diffusion.weight_management.loader.test_reader import context_for
+from tests.diffusion.weight_management.loader.test_writer import Storage, Transaction
 from vllm_omni.diffusion.model_loader.construct import hf_component
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import ConstructionError
@@ -29,7 +30,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.mark.parametrize("table", tuple(TABLES.values()), ids=tuple(TABLES))
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-def test_checked_in_table_reader_matches_pretrained(table, dtype, tmp_path, monkeypatch):
+def test_checked_in_table_matches_pretrained(table, dtype, tmp_path, monkeypatch):
     if any(version(name) != expected for name, expected in table.validated_with.items()):
         with pytest.raises(ConstructionError, match="installed"):
             resolve_table(table.cls)
@@ -60,7 +61,9 @@ def test_checked_in_table_reader_matches_pretrained(table, dtype, tmp_path, monk
         model, catalog = loader.build_structure()
         catalog.require_complete()
         preflight = loader.preflight(catalog, None)
-        values = dict(preflight.reader_state.iter_tensors("encoder"))
+        storage = Storage(preflight.expected_manifest, ())
+        loader.write(model, storage, Transaction(storage))
+        loader.finalize(model, storage)
         for getter in ("named_parameters", "named_buffers"):
             expected = dict(getattr(reference, getter)(remove_duplicate=False))
             actual = dict(getattr(model.encoder, getter)(remove_duplicate=False))
@@ -72,13 +75,10 @@ def test_checked_in_table_reader_matches_pretrained(table, dtype, tmp_path, monk
                     tensor.dtype,
                     tensor.stride(),
                 )
-                if getter == "named_parameters":
-                    key = dict(table.tied).get(name, name)
-                    selected = values[key]
-                    assert selected.dtype == tensor.dtype
-                    actual_value = torch.empty_like(tensor)
-                    actual_value.copy_(selected)
-                    assert torch.equal(actual_value, tensor)
+                assert torch.equal(
+                    candidate.detach().contiguous().reshape(-1).view(torch.uint8),
+                    tensor.detach().contiguous().reshape(-1).view(torch.uint8),
+                )
             for left in expected:
                 for right in expected:
                     assert (actual[left] is actual[right]) == (expected[left] is expected[right])
