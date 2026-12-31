@@ -729,21 +729,23 @@ def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
     from unittest.mock import Mock
 
     from vllm_omni import platforms
-    from vllm_omni.model_executor.models.llada3_live import audio_graph, thinker
+    from vllm_omni.model_executor.models.llada3_live import audio_graph, kda_graph, thinker
 
     cls = thinker.LLaDA3LiveForConditionalGeneration
-    audio = SimpleNamespace(graphs=None, conv1=SimpleNamespace(weight=SimpleNamespace(is_cuda=True)))
+    audio = SimpleNamespace(graphs=None, conv1=SimpleNamespace(weight=SimpleNamespace(is_cuda=True, device="cuda:0")))
     language = Mock()
     monkeypatch.setattr(thinker, "AudioEncoder", lambda _: audio)
     monkeypatch.setattr(thinker, "AudioProjector", lambda _: None)
     monkeypatch.setattr(thinker, "BailingMoeV3ForCausalLM", lambda **_: language)
     monkeypatch.setattr(audio_graph, "AudioGraphs", Mock(return_value=object()))
     monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
-    config = Mock(additional_config={"llada_cuda_graphs": True})
+    monkeypatch.setattr(kda_graph, "KDAGraphs", Mock())
+    config = Mock(additional_config={"llada_cuda_graphs": True}, scheduler_config=SimpleNamespace(max_num_seqs=4))
     model = cls(vllm_config=config)
     model.capture_auxiliary_graphs()
     model.capture_auxiliary_graphs()
     audio_graph.AudioGraphs.assert_called_once_with(audio)
+    kda_graph.KDAGraphs.assert_called_once_with(language, 4, "cuda:0")
     assert audio.graphs is not None
     x = torch.arange(4)[:, None]
     for key, row in (("a", x[:1]), ("b", x[1:])):
@@ -752,4 +754,5 @@ def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
     assert model(None, positions, inputs_embeds=x) is language.return_value
     language.assert_called_once_with(None, positions, None, x)
     model.release_auxiliary_graphs()
+    kda_graph.KDAGraphs.return_value.release.assert_called_once_with()
     assert audio.graphs is None

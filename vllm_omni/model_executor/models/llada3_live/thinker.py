@@ -33,6 +33,8 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
         self._graphs = vllm_config.additional_config.get("llada_cuda_graphs", False)
+        self._kda_graphs = None
+        self._max_seqs = vllm_config.scheduler_config.max_num_seqs if self._graphs else 0
         self.audio_encoder = AudioEncoder(self.config.audio_config)
         self.multi_modal_projector = AudioProjector(self.config.audio_config)
         self.language_model = BailingMoeV3ForCausalLM(
@@ -54,10 +56,15 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         if not current_omni_platform.is_cuda() or not self.audio_encoder.conv1.weight.is_cuda:
             return
         from .audio_graph import AudioGraphs
+        from .kda_graph import KDAGraphs
 
         self.audio_encoder.graphs = AudioGraphs(self.audio_encoder)
+        self._kda_graphs = KDAGraphs(self.language_model, self._max_seqs, self.audio_encoder.conv1.weight.device)
 
     def release_auxiliary_graphs(self):
+        if self._kda_graphs is not None:
+            self._kda_graphs.release()
+            self._kda_graphs = None
         self.audio_encoder.graphs = None
 
     def embed_input_ids(self, input_ids, **kwargs):
