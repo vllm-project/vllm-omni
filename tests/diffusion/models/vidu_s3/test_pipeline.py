@@ -3933,7 +3933,7 @@ def test_avatar_selector_block_output_bytes(scalar):
         torch.random.default_generator.manual_seed(17)
         final = ref.FinalLayer(128, 16)
     final.scale = torch.linspace(0.25, 1.25, 2 * 128).view(2, 128)
-    model = SimpleNamespace(vidu_blocks=[block], final_layer=final)
+    model = SimpleNamespace(vidu_blocks=[block], final_layer=final, use_ascend_kernels=False)
     video = torch.linspace(-2, 2, 7 * 128, dtype=torch.bfloat16).view(1, 7, 128)
     indices = torch.full((video.size(1),), scalar, dtype=torch.long)
     reference = ref.ViduS3DenseRefiner._forward_blocks(model, video, None, indices, None, None)

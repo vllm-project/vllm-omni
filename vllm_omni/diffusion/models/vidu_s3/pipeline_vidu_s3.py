@@ -308,6 +308,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             hashes no media. Defaults to 4 for Mini and 0 for Pro; realtime
             keeps none. Under tensor parallelism the text encoder runs on every
             rank and is not cached, so on Pro the option covers media only.
+        enable_ascend_refiner_kernels (bool):
+            Opt into Avatar Mini INT8 Refiner RMSNorm
+            and tiled video RoPE on Ascend NPUs. Defaults to False.
         expert_int8_weights (bool):
             On NVIDIA CUDA, expand Pro MoE expert weights from packed W4 to
             INT8 when stage_residency is "resident" (default: True). This
@@ -341,6 +344,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     # Empty: all weights loaded lazily; loader skips the strict check.
     weights_sources: ClassVar[list] = []
+    enable_ascend_refiner_kernels: bool = False
 
     def _validate_cuda_graph_residency(self) -> None:
         if self.stage_residency != "cpu_offload":
@@ -486,6 +490,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if not (backbone_uses_int8 or refiner_uses_int8):
                 raise ValueError("Vidu S3 sm90_int8_kernel=True requires an INT8 stage not overridden by fp8_linear")
         self.sm90_int8_kernel = sm90_int8_kernel
+        self.enable_ascend_refiner_kernels = cfg.get("enable_ascend_refiner_kernels", False)
+        if type(self.enable_ascend_refiner_kernels) is not bool:
+            raise ValueError("model_config.enable_ascend_refiner_kernels must be a boolean")
         enable_vae_fast_path = cfg.get(
             "enable_vae_fast_path",
             _default_enable_vae_fast_path(self.variant, od_config),
@@ -769,9 +776,30 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         # A full Dense INT8 model (6.5-12.9 B) per rank does not fit beside a
         # Pro backbone shard, so the refiner always shards its token sequence
         # over the whole world.
+        use_ascend_kernels = (
+            self.enable_ascend_refiner_kernels
+            and self.device.type == "npu"
+            and self.variant == "mini"
+            and self.task == "avatar"
+            and self.checkpoint.refiner_precision == "int8"
+            and self.fp8_linear not in ("refiner", "all")
+            and self.refiner_quant_config is None
+        )
+        if self.enable_ascend_refiner_kernels and not use_ascend_kernels:
+            logger.warning(
+                "Vidu S3 Ascend Refiner kernels requested, but skipped for "
+                "device=%s variant=%s task=%s precision=%s fp8_linear=%s quant_config=%s",
+                self.device.type,
+                self.variant,
+                self.task,
+                self.checkpoint.refiner_precision,
+                self.fp8_linear,
+                self.refiner_quant_config is not None,
+            )
         with set_current_diffusion_config(self.od_config):
             refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
+                use_ascend_kernels=use_ascend_kernels,
                 gemm_backend=self.checkpoint.refiner_precision,
                 quant_config=self.refiner_quant_config,
                 device=self.device,

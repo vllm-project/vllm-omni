@@ -86,7 +86,7 @@ def _refiner_affine_kernel(
     tl.store(out_ptr + row * width + cols, out, mask)
 
 
-def refiner_affine(x, scale, residual=None, *, selector=None):
+def refiner_affine(x, scale, residual=None, *, selector=None, prefer_native=False):
     width = x.shape[-1]
     rows = x.numel() // width if width > 0 else 0
     has_selector = selector is not None
@@ -138,12 +138,11 @@ def refiner_affine(x, scale, residual=None, *, selector=None):
                 enable_fp_fusion=False,
             )
         return out
-    values = x.float()
     if x.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        normalized = vidu_s3.refiner_rms_norm(values)
-    else:
-        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+        return vidu_s3.refiner_affine(x, scale, residual, selector=selector, prefer_native=prefer_native)
+    values = x.float()
+    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
     delta = (normalized * (scale if selector is None else scale[selector])).to(x.dtype)
     return delta if residual is None else residual + delta

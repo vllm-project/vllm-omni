@@ -454,7 +454,12 @@ def apply_avatar_qkv(
 
 
 def apply_refiner_qkv(
-    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor
+    packed: Tensor,
+    phases: RotaryPhases,
+    q_weight: Tensor,
+    k_weight: Tensor,
+    *,
+    prefer_native: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Split [B,T,H,3,D] into [B,H,T,D], keeping Q/K in FP32 through rotation."""
     if packed.device.type == "npu" and packed.shape[0] == 1:
@@ -465,8 +470,24 @@ def apply_refiner_qkv(
             return out
 
     q, k, v = packed.transpose(1, 2).unbind(-2)
-    q = apply_rotary(q, phases, norm_weight=q_weight, apply_norm=True, intermediate_cast=False, output_dtype=q.dtype)
-    k = apply_rotary(k, phases, norm_weight=k_weight, apply_norm=True, intermediate_cast=False, output_dtype=k.dtype)
+    q = apply_rotary(
+        q,
+        phases,
+        norm_weight=q_weight,
+        apply_norm=True,
+        prefer_native=prefer_native,
+        intermediate_cast=False,
+        output_dtype=q.dtype,
+    )
+    k = apply_rotary(
+        k,
+        phases,
+        norm_weight=k_weight,
+        apply_norm=True,
+        prefer_native=prefer_native,
+        intermediate_cast=False,
+        output_dtype=k.dtype,
+    )
     return q, k, v
 
 
@@ -483,6 +504,7 @@ def apply_rotary(
     output_dtype: torch.dtype | None = None,
     add_bias: Tensor | None = None,
     out: Tensor | None = None,
+    prefer_native: bool = False,
 ) -> Tensor:
     """Rotate [T,H,D] or [B,H,T,D], retaining arbitrary input strides and tail channels.
 
@@ -523,16 +545,19 @@ def apply_rotary(
     if x.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        if has_norm:
-            x = _apply_rms_norm_torch(
-                x,
-                dim,
-                norm_weight,
-                intermediate_cast=intermediate_cast,
-                norm_bf16_gain=norm_bf16_gain,
-            )
         result = vidu_s3.apply_grouped_rotary(
-            x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=target_dtype
+            x,
+            cosine,
+            sine,
+            widths,
+            fused=fused,
+            low_precision=low_precision,
+            dtype=target_dtype,
+            prefer_native=prefer_native,
+            apply_norm=has_norm,
+            norm_weight=norm_weight,
+            intermediate_cast=intermediate_cast,
+            norm_bf16_gain=norm_bf16_gain,
         )
         if add_bias is not None:
             result = result + add_bias.to(target_dtype)
