@@ -1,6 +1,6 @@
 # MiniCPM-o 5.5 realtime duplex — A100
 
-> Online full-duplex speech serving for MiniCPM-o 5.5 on two 80 GB A100 GPUs.
+> Online full-duplex speech serving for MiniCPM-o 5.5 on two NVIDIA A100 GPUs.
 
 ## Summary
 
@@ -8,16 +8,16 @@
 - Model: [`openbmb/MiniCPM-o-5_5`](https://huggingface.co/openbmb/MiniCPM-o-5_5)
 - Task: Realtime duplex with Listen/Speak decisions, text, and optional 24 kHz speech
 - Mode: Online serving over `/v1/realtime?duplex=1`
-- Hardware: 2x NVIDIA A100 80 GB
+- Hardware: 2x NVIDIA A100-SXM4-80GB
 - Maintainer: MiniCPM-o model code
 
 ## When to use this recipe
 
-Use this recipe to serve MiniCPM-o 5.5 realtime duplex on a pair of 80 GB
-A100 GPUs. The recommended speech launch splits the BF16 Thinker across
-both GPUs with TP2, places the Talker on GPU 0, and places the causal
-vocoder on GPU 1. A Thinker-only TP2 profile is also available for text
-replies.
+Use this recipe to serve MiniCPM-o 5.5 realtime duplex on a pair of
+NVIDIA A100 GPUs. The recommended speech launch splits the BF16
+Thinker across both GPUs with TP2, places the Talker on GPU 0, and places
+the causal vocoder on GPU 1. A Thinker-only TP2 profile is also available
+for text replies.
 
 ## Supported model contract
 
@@ -43,7 +43,6 @@ replies.
 
 - Accelerator model and per-device memory: NVIDIA A100 80 GB
 - Number of devices: 2
-- Device interconnect: NVLink
 - Host memory: not material; the qualified profiles keep weights and caches on GPU
 - Qualification scope: runtime-qualified TP2 speech launch and one two-turn
   speech client check on two visible GPUs. Launching without the TP2 speech
@@ -108,7 +107,10 @@ VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker \
 ## Verification
 
 Check readiness with `curl -fsS http://127.0.0.1:8099/health`. Then run one
-two-turn speech check with two mono 16 kHz PCM16 WAV files:
+two-turn speech check with two mono 16 kHz PCM16 WAV files. The command
+below omits `--ref-audio`, so the server uses the bundled
+`assets/ref_audio_en.wav` or, when absent, `assets/ref_audio_zh.wav`.
+Pass `--ref-audio reference.wav` to override that voice.
 
 ```bash
 python examples/online_serving/barge_in_client.py \
@@ -118,11 +120,46 @@ python examples/online_serving/barge_in_client.py \
     --output-dir ./duplex_out
 ```
 
-The qualified check used the bundled voice and completed two responses.
-The second reply returned `Seven plus five equals twelve.` with a playable
-24 kHz WAV. A Listen decision alone produces no waveform. Repeat without
-`--ref-audio` to use `assets/ref_audio_en.wav` or, when absent,
-`assets/ref_audio_zh.wav`.
+Do not treat a zero client exit code as success by itself. Confirm both
+replies from the raw session trace and the follow-up WAV:
+
+```bash
+python - <<'PY'
+import json
+import wave
+from pathlib import Path
+
+out = Path("./duplex_out")
+events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
+dones = [event for event in events if event.get("type") == "response.done"]
+assert len(dones) >= 2, dones
+for event in dones:
+    response = event["response"]
+    assert response["status"] == "completed", response
+wav_path = out / "response_2_completed.wav"
+with wave.open(str(wav_path)) as wav:
+    assert wav.getframerate() == 24000 and wav.getnchannels() == 1
+    assert wav.getnframes() > 0
+print("completed", [event["response"]["id"] for event in dones])
+PY
+```
+
+The qualified check used the bundled voice. Both `response.done` events had
+`status: completed`. The second reply returned
+`Seven plus five equals twelve.` as a nonempty 24 kHz mono WAV
+(3.28 s, peak amplitude 0.96). A Listen decision alone produces no waveform.
+
+Qualified raw timing from five two-turn speech sessions, using
+`stage_gen_time_ms` on listen units after the first unit of each session:
+
+| Record | Value |
+| --- | --- |
+| Warm listen units | 58 |
+| Median | 136.1 ms |
+| Min | 129.9 ms |
+| Max / P100 | 146.0 ms |
+| Argmax | session 2, listen unit 4 |
+| Graph-capture stall | none; the TP2 speech profile sets `enforce_eager: true` |
 
 ## Notes
 
@@ -131,10 +168,9 @@ The second reply returned `Seven plus five equals twelve.` with a playable
   every second, peak memory was 61.8 GiB on GPU 0 and 56.9 GiB on GPU 1.
 - Prefill latency: the short input is one duplex unit of mono 16 kHz audio
   (1.0 s). The first unit of a session is a 170-token Thinker prefill.
-  Across five two-turn sessions, later one-second units had a median
-  stage time of 136 ms over 58 warm samples (`stage_gen_time_ms` on listen
-  units after the first unit of each session). This is qualification
-  evidence from a bounded run, not a throughput benchmark.
+  Later one-second units are the warm short-prefill samples in the table
+  above. This is qualification evidence from a bounded run, not a
+  throughput benchmark.
 - Key flags: `--omni`, `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`
   for speech, and `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker` for text.
 - Stage placement: Thinker TP2 on GPU 0 and GPU 1, Talker on GPU 0, vocoder
