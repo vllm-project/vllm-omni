@@ -8,10 +8,11 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.offloader.layerwise_backend import LayerwiseOffloadHook, enable_plan_encoder_layerwise_offload
-from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
-from vllm_omni.diffusion.offloader.plan_resolver import BlockStack, ResolvedComponent
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.diffusion.component_staging import (
+    PinnedModuleStager,
+    enable_text_encoder_staging,
+    offload_encoder_layers,
+)
 
 
 def _stage_checkpoint_layer(layer: nn.Module, device: torch.device, copy_stream: torch.Stream) -> None:
@@ -22,8 +23,6 @@ def _stage_checkpoint_layer(layer: nn.Module, device: torch.device, copy_stream:
 
 class StreamedTextEncoder(nn.Module):
     """Stage Qwen's visual tower and embeddings while streaming decoder layers."""
-
-    _omni_layerwise_hooks: list[LayerwiseOffloadHook]
 
     def __init__(
         self, module: nn.Module, device: str | torch.device, *, pin_memory: bool, keep_checkpoint_views: bool = False
@@ -43,25 +42,14 @@ class StreamedTextEncoder(nn.Module):
         if keep_checkpoint_views:
             for layer in layers:
                 _stage_checkpoint_layer(layer, target, self._stager.copy_stream)
-            self._omni_layerwise_hooks = []
-            return
-        component = ResolvedComponent(
-            path="text_encoder",
-            module=self,
-            selected=True,
-            stacks=(BlockStack(blocks=tuple(layers)),),
-            on_demand=True,
-        )
-        enable_plan_encoder_layerwise_offload(
-            component, device=target, stream=current_omni_platform.Stream(), pin_memory=pin_memory
-        )
+        else:
+            enable_text_encoder_staging(self, layers, target, pin_memory=pin_memory)
 
     def load_to_device(self) -> None:
         self._stager.load()
 
     def offload_to_cpu(self) -> None:
-        for hook in self._omni_layerwise_hooks:
-            hook.offload_layer()
+        offload_encoder_layers(self)
         self._stager.offload()
 
     def to(self, *_args: object, **_kwargs: object) -> StreamedTextEncoder:

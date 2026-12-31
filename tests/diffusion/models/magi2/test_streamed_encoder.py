@@ -126,7 +126,7 @@ def test_checkpoint_backed_layers_restore_original_storage(encoder):
     with patch.object(current_omni_platform, "Stream", wraps=current_omni_platform.Stream) as streams:
         staged = StreamedTextEncoder(encoder, "cpu", pin_memory=False, keep_checkpoint_views=True)
         streams.assert_called_once()
-    assert not staged._omni_layerwise_hooks
+    assert not hasattr(staged, "_omni_layerwise_hooks")
     for fail in (False, True, False):
         layers[1].fail = fail
         staged.load_to_device()
