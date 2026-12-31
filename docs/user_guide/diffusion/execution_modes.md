@@ -133,9 +133,11 @@ offload, submodule offload, request-scoped Cache-DiT (`quality=high`), and
 
 The scheduler can advance several requests in one step. To share a DiT
 forward, compatible requests need every attention layer to keep requests
-isolated using packed `cu_seqlens`. Use `--diffusion-attention-backend FLASH_ATTN`
-on platforms that support this layout. With an attention schedule, requests
-must also share the schedule, step index, sigma, and total step count.
+isolated using packed `cu_seqlens`. Each layer's backend must support
+multi-document packing on the current platform, and ring attention must be
+inactive. Examples on supported CUDA configurations include `FLASH_ATTN`
+and `TRTLLM_ATTN`. With an attention schedule, requests must also share the
+schedule, step index, sigma, and total step count.
 If packing is unavailable, H3 runs a separate forward per request.
 
 The [MiniMax-H3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md)
