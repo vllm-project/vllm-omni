@@ -15,6 +15,10 @@ from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_diffusers_adapter, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl import DistributedAutoencoderKL_base
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
+from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+    DistributedAutoencoderKLWan,
+    wan_vae_crop_halo,
+)
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeMixin
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig, get_sp_plan_from_model
 from vllm_omni.diffusion.forward_context import get_forward_context
@@ -721,6 +725,16 @@ def initialize_model(
                 "Qwen multi-rank spatial VAE decode requires every rank to process the same request. "
                 "With rank-local DP concurrency, shards would come from different requests."
             )
+        if (
+            vae_pp_size > 1
+            and vae_mode in ("tile", "crop")
+            and isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan)
+            and uses_rank_local_dp_concurrency(od_config)
+        ):
+            raise ValueError(
+                f"Wan multi-rank {vae_mode} VAE decode requires every rank to process the same request. "
+                "With rank-local DP concurrency, tiles or crops would come from different requests."
+            )
         if vae_mode == "batch" and not isinstance(getattr(model, "vae", None), DistributedAutoencoderKL_base):
             raise ValueError(
                 "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
@@ -735,11 +749,6 @@ def initialize_model(
             )
         # Only tile mode distributes the tiled path's tiles; spatial_shard_* decodes the full frame.
         if vae_mode == "crop" and vae_pp_size > 1 and is_distributed_vae:
-            from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
-                DistributedAutoencoderKLWan,
-                wan_vae_crop_halo,
-            )
-
             if not isinstance(model.vae, DistributedAutoencoderKLWan):
                 raise ValueError(f"vae_parallel_mode='crop' supports Wan VAEs only, got {type(model.vae).__name__}")
             if model.vae.config.patch_size is not None:
@@ -758,8 +767,6 @@ def initialize_model(
             model.vae.use_slicing = od_config.vae_use_slicing
         if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
             model.vae.use_tiling = od_config.vae_use_tiling
-
-        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 
         vae = getattr(model, "vae", None)
         # Default off for configs that predate the field (e.g. lightweight test doubles).

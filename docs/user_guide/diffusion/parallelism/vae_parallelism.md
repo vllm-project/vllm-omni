@@ -259,6 +259,10 @@ from fixed-tile decode. The default fixed tiles keep the output independent of t
 trimmed again on merge, without blending. It decodes the least, but the crop seams are not blended,
 so validate it for your content before using it.
 
+Multi-rank Wan `tile` and `crop` decode require all ranks to process the same request; combining them
+with rank-local DP concurrency (such as DiT layer offload with AllGather across DP ranks) raises
+`ValueError` during model initialization.
+
 ---
 
 ## Distributed Encode Split (Wan)

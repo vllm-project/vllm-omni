@@ -8,10 +8,13 @@ import pytest
 import torch
 from diffusers.configuration_utils import FrozenDict
 
+from vllm_omni.diffusion import registry
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     DistributedAutoencoderKLWan,
     wan_vae_crop_halo,
 )
+from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeExecutor
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -140,3 +143,43 @@ def test_tile_parallel_decode_picks_the_operator_for_the_mode(mode, split):
     vae._tile_parallel_decode(_latent(60, 104), return_dict=False)
 
     assert seen == {"split": split, "merge": split.replace("split", "merge")}
+
+
+@pytest.mark.parametrize(("mode", "per_rank"), [("crop", False), ("tile", True), ("tile", False)])
+@pytest.mark.parametrize("dp_size", [1, 2], ids=["shared-request", "rank-local-requests"])
+def test_registry_wan_tile_and_crop_require_shared_request(monkeypatch, mode, per_rank, dp_size):
+    class Pipeline(torch.nn.Module):
+        def __init__(self, od_config):
+            super().__init__()
+            self.vae = _vae(1, per_rank=False)
+            executor = DistributedVaeExecutor.__new__(DistributedVaeExecutor)
+            executor.set_parallel_size(1, "tile")
+            self.vae.distributed_executor = executor
+
+    monkeypatch.setattr(registry.DiffusionModelRegistry, "_try_load_model_cls", lambda _: Pipeline)
+    config = OmniDiffusionConfig(
+        model_class_name="test_wan_vae",
+        vae_fast_path="off",
+        vae_tile_per_rank=per_rank,
+        parallel_config=DiffusionParallelConfig(
+            data_parallel_size=dp_size,
+            ulysses_degree=2 if dp_size == 1 else 1,
+            vae_patch_parallel_size=2,
+            vae_parallel_mode=mode,
+        ),
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+    )
+    if dp_size == 2:
+        with pytest.raises(ValueError, match="rank-local DP"):
+            registry.initialize_model(config)
+    else:
+        model = registry.initialize_model(config)
+        assert (model.vae.distributed_executor.parallel_size, model.vae.distributed_executor.parallel_mode) == (
+            2,
+            mode,
+        )
+        assert model.vae.vae_tile_per_rank is per_rank
