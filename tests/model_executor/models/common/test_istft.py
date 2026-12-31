@@ -4,12 +4,19 @@
 
 from __future__ import annotations
 
+import threading
+import warnings
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from vllm_omni.model_executor.models.common.istft import (
+    _MAX_ENVELOPE_CACHE,
     compute_istft_envelope,
+    get_cached_window,
     overlap_add_istft,
 )
 
@@ -244,3 +251,291 @@ def test_non_pointer_mode_bypasses_cache_without_explicit_key() -> None:
     torch.testing.assert_close(cached_ones, ref_ones, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(cached_twos, ref_twos, atol=1e-6, rtol=1e-5)
     assert len(envelopes) == 2
+
+
+@pytest.mark.parametrize(
+    "n_fft,hop_length,win_length,n_frames",
+    [(64, 16, 32, 10), (128, 16, 48, 15), (32, 8, 21, 9), (33, 8, 20, 9)],
+)
+@pytest.mark.parametrize("length_mode", [None, "exact", "trimmed"])
+def test_center_istft_short_window_matches_torch_istft(
+    n_fft: int,
+    hop_length: int,
+    win_length: int,
+    n_frames: int,
+    length_mode: str | None,
+) -> None:
+    torch.manual_seed(7)
+    window = torch.hann_window(win_length)
+    spec = torch.randn(2, n_fft // 2 + 1, n_frames, dtype=torch.complex64)
+    target_len: int | None
+    if length_mode is None:
+        target_len = None
+    elif length_mode == "exact":
+        target_len = hop_length * (n_frames - 1)
+    else:
+        target_len = hop_length * (n_frames - 1) - hop_length // 2
+
+    expected = torch.istft(
+        spec,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=win_length,
+        window=window,
+        center=True,
+        length=target_len,
+    )
+    envelopes: OrderedDict = OrderedDict()
+    actual = overlap_add_istft(
+        spec,
+        n_fft,
+        hop_length,
+        window,
+        win_length=win_length,
+        padding="center",
+        length=target_len,
+        envelopes=envelopes,
+    )
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+    actual_uncached = overlap_add_istft(
+        spec,
+        n_fft,
+        hop_length,
+        window,
+        win_length=win_length,
+        padding="center",
+        length=target_len,
+        cache_by_window_ptr=False,
+    )
+    torch.testing.assert_close(actual_uncached, expected, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("target_len", [52, 53, 57, 60, 72])
+def test_center_istft_right_padding_beyond_avail_matches_torch_istft(ndim: int, target_len: int) -> None:
+    torch.manual_seed(8)
+    n_fft, hop_length, n_frames = 16, 4, 12
+    expected_len = n_fft + hop_length * (n_frames - 1)
+    avail = expected_len - n_fft // 2
+    assert avail == 52
+
+    window = torch.hann_window(n_fft)
+    shape = (n_fft // 2 + 1, n_frames) if ndim == 2 else (2, n_fft // 2 + 1, n_frames)
+    spec = torch.randn(shape, dtype=torch.complex64)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The length of signal is shorter", category=UserWarning)
+        expected = torch.istft(
+            spec,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            win_length=n_fft,
+            window=window,
+            center=True,
+            length=target_len,
+        )
+    envelopes: OrderedDict = OrderedDict()
+    actual = overlap_add_istft(
+        spec,
+        n_fft,
+        hop_length,
+        window,
+        padding="center",
+        length=target_len,
+        envelopes=envelopes,
+    )
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+    if target_len > avail:
+        assert torch.count_nonzero(actual[..., avail:]) == 0
+
+
+@pytest.mark.parametrize("cache_cls", [OrderedDict, dict])
+def test_envelope_cache_lru_retains_hot_entries_for_ordered_dict_and_plain_dict(
+    cache_cls: type[OrderedDict] | type[dict],
+) -> None:
+    torch.manual_seed(9)
+    n_fft, hop = 32, 8
+    window = torch.hann_window(n_fft)
+    envelopes = cache_cls()
+
+    hot_frames = 8
+    hot_spec = torch.randn(1, n_fft // 2 + 1, hot_frames, dtype=torch.complex64)
+    _ = overlap_add_istft(hot_spec, n_fft, hop, window, envelopes=envelopes)
+    hot_entry = next(iter(envelopes.values()))
+
+    # Fill the remaining 63 slots so hot_frames sits at the oldest LRU position.
+    for frames in range(9, 9 + _MAX_ENVELOPE_CACHE - 1):
+        spec = torch.randn(1, n_fft // 2 + 1, frames, dtype=torch.complex64)
+        _ = overlap_add_istft(spec, n_fft, hop, window, envelopes=envelopes)
+    assert len(envelopes) == _MAX_ENVELOPE_CACHE
+
+    # Touch the prewarmed hot bucket to promote it to MRU before tail lengths arrive.
+    _ = overlap_add_istft(hot_spec, n_fft, hop, window, envelopes=envelopes)
+
+    evicted_count = 10
+    first_tail = 9 + _MAX_ENVELOPE_CACHE - 1
+    for frames in range(first_tail, first_tail + evicted_count):
+        spec = torch.randn(1, n_fft // 2 + 1, frames, dtype=torch.complex64)
+        _ = overlap_add_istft(spec, n_fft, hop, window, envelopes=envelopes)
+
+    assert len(envelopes) == _MAX_ENVELOPE_CACHE
+    cached_frames = {key[0]: entry for key, entry in envelopes.items()}
+    assert hot_frames in cached_frames
+    assert cached_frames[hot_frames] is hot_entry
+    for cold_evicted in range(9, 9 + evicted_count):
+        assert cold_evicted not in cached_frames
+
+    # Updating an existing key after in-place window mutation must also promote it to MRU.
+    oldest_surviving = 9 + evicted_count
+    oldest_spec = torch.randn(1, n_fft // 2 + 1, oldest_surviving, dtype=torch.complex64)
+    window.mul_(0.5)
+    _ = overlap_add_istft(oldest_spec, n_fft, hop, window, envelopes=envelopes)
+    refreshed_entry = {key[0]: entry for key, entry in envelopes.items()}[oldest_surviving]
+    assert list(envelopes.keys())[-1][0] == oldest_surviving
+    assert refreshed_entry is not hot_entry
+
+
+def test_hift_generator_istft_uses_ordered_dict_lru_cache() -> None:
+    from tests.model_executor.models.cosyvoice3.test_cosyvoice3_incremental_hift import _make_hift
+
+    torch.manual_seed(10)
+    hift = _make_hift()
+    hift._use_cached_istft = True
+    n_bins = hift.istft_params["n_fft"] // 2 + 1
+
+    hot_frames = 12
+    mag_hot = torch.rand(1, n_bins, hot_frames)
+    phase_hot = torch.randn(1, n_bins, hot_frames)
+    _ = hift._istft(mag_hot, phase_hot)
+    assert isinstance(hift._istft_envelopes, OrderedDict)
+    hot_entry = next(iter(hift._istft_envelopes.values()))
+
+    for frames in range(13, 13 + _MAX_ENVELOPE_CACHE - 1):
+        _ = hift._istft(torch.rand(1, n_bins, frames), torch.randn(1, n_bins, frames))
+    # Touch hot bucket, then stream 8 additional tail lengths past capacity.
+    _ = hift._istft(mag_hot, phase_hot)
+    for frames in range(13 + _MAX_ENVELOPE_CACHE - 1, 13 + _MAX_ENVELOPE_CACHE + 7):
+        _ = hift._istft(torch.rand(1, n_bins, frames), torch.randn(1, n_bins, frames))
+
+    assert len(hift._istft_envelopes) == _MAX_ENVELOPE_CACHE
+    cached_frames = {key[0]: entry for key, entry in hift._istft_envelopes.items()}
+    assert cached_frames[hot_frames] is hot_entry
+    assert 13 not in cached_frames
+
+
+def test_istft_input_validation_and_short_window_key_isolation() -> None:
+    torch.manual_seed(11)
+    n_fft, hop, frames = 32, 8, 10
+    spec = torch.randn(2, n_fft // 2 + 1, frames, dtype=torch.complex64)
+    short_win = torch.hann_window(16)
+    full_win = torch.hann_window(n_fft)
+    envelopes: OrderedDict = OrderedDict()
+
+    # Short window with win_length=None must raise rather than colliding with win_length=n_fft.
+    with pytest.raises(ValueError, match="window length"):
+        overlap_add_istft(
+            spec,
+            n_fft,
+            hop,
+            short_win,
+            win_length=None,
+            envelopes=envelopes,
+            cache_by_window_ptr=False,
+            window_cache_key="hann",
+        )
+    with pytest.raises(ValueError, match="window length"):
+        compute_istft_envelope(short_win, n_fft, hop, frames, win_length=None)
+    assert len(envelopes) == 0
+
+    # Explicit win_length keeps short and full windows distinct even under a shared function key.
+    out_short = overlap_add_istft(
+        spec,
+        n_fft,
+        hop,
+        short_win,
+        win_length=16,
+        envelopes=envelopes,
+        cache_by_window_ptr=False,
+        window_cache_key="hann",
+    )
+    out_full = overlap_add_istft(
+        spec,
+        n_fft,
+        hop,
+        full_win,
+        win_length=n_fft,
+        envelopes=envelopes,
+        cache_by_window_ptr=False,
+        window_cache_key="hann",
+    )
+    ref_short = torch.istft(spec, n_fft=n_fft, hop_length=hop, win_length=16, window=short_win, center=True)
+    ref_full = torch.istft(spec, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=full_win, center=True)
+    torch.testing.assert_close(out_short, ref_short, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(out_full, ref_full, atol=1e-6, rtol=1e-5)
+    assert len(envelopes) == 2
+
+    with pytest.raises(ValueError, match="1D"):
+        overlap_add_istft(spec, n_fft, hop, full_win.unsqueeze(0))
+    with pytest.raises(ValueError, match="1D"):
+        compute_istft_envelope(torch.tensor(1.0), n_fft, hop, frames)
+    with pytest.raises(ValueError, match="n_frames"):
+        compute_istft_envelope(full_win, n_fft, hop, 0)
+    with pytest.raises(ValueError, match="n_frames"):
+        overlap_add_istft(torch.randn(1, n_fft // 2 + 1, 0, dtype=torch.complex64), n_fft, hop, full_win)
+    with pytest.raises(ValueError, match="length must be >= 0"):
+        overlap_add_istft(spec, n_fft, hop, full_win, length=-1)
+    with pytest.raises(ValueError, match="length must be >= 0"):
+        compute_istft_envelope(full_win, n_fft, hop, frames, length=-5)
+    with pytest.raises(ValueError, match="n_fft"):
+        compute_istft_envelope(full_win, 0, hop, frames)
+    with pytest.raises(ValueError, match="hop_length"):
+        compute_istft_envelope(full_win, n_fft, 0, frames)
+    with pytest.raises(ValueError, match="win_length"):
+        compute_istft_envelope(full_win, n_fft, hop, frames, win_length=0)
+    with pytest.raises(ValueError, match="win_length"):
+        compute_istft_envelope(torch.hann_window(n_fft + 4), n_fft, hop, frames, win_length=n_fft + 4)
+    with pytest.raises(ValueError, match="win_length"):
+        get_cached_window(0, torch.hann_window, torch.device("cpu"))
+
+    empty_3d = overlap_add_istft(spec, n_fft, hop, full_win, length=0)
+    empty_2d = overlap_add_istft(spec[0], n_fft, hop, full_win, length=0)
+    assert empty_3d.shape == (2, 0)
+    assert empty_2d.shape == (0,)
+
+
+def test_concurrent_global_window_and_envelope_caches_are_thread_safe() -> None:
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+    cpu = torch.device("cpu")
+
+    win_lengths = [16 + 4 * idx for idx in range(72)]
+    spectra = {
+        win_len: torch.ones(1, win_len // 2 + 1, 6 + (idx % 20), dtype=torch.complex64)
+        for idx, win_len in enumerate(win_lengths)
+    }
+
+    def worker(tid: int) -> None:
+        barrier.wait(timeout=10.0)
+        for step in range(96):
+            win_len = win_lengths[(tid * 11 + step) % len(win_lengths)]
+            hop = win_len // 4
+            window = get_cached_window(win_len, torch.hann_window, cpu, torch.float32)
+            out = overlap_add_istft(
+                spectra[win_len],
+                win_len,
+                hop,
+                window,
+                win_length=win_len,
+                padding="center",
+                envelopes=None,
+                cache_by_window_ptr=False,
+                window_cache_key=torch.hann_window,
+            )
+            assert out.ndim == 2 and bool(torch.isfinite(out).all())
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        futures = [pool.submit(worker, tid) for tid in range(num_threads)]
+        for future in futures:
+            future.result(timeout=30.0)

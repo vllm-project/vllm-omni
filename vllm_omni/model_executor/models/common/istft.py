@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TypeVar
 
 import torch
 import torch.nn.functional as F
@@ -28,23 +29,38 @@ class EnvelopeCacheEntry:
     nola_checked: bool
 
 
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
 _WINDOW_CACHE: OrderedDict[tuple[int, object, torch.device, torch.dtype], torch.Tensor] = OrderedDict()
+_WINDOW_CACHE_LOCK = threading.Lock()
 _SHARED_ENVELOPE_CACHE: OrderedDict[tuple, EnvelopeCacheEntry] = OrderedDict()
+_ENVELOPE_CACHE_LOCK = threading.Lock()
 _CAPTURE_STATE = threading.local()
 
 
-def _cache_get(cache: OrderedDict, key: tuple):
+def _cache_get(cache: OrderedDict[_K, _V] | dict[_K, _V], key: _K) -> _V | None:
     value = cache.get(key)
     if value is not None:
-        cache.move_to_end(key)
+        if isinstance(cache, OrderedDict):
+            cache.move_to_end(key)
+        else:
+            cache[key] = cache.pop(key)
     return value
 
 
-def _cache_put(cache: OrderedDict, key: tuple, value: object, max_size: int) -> None:
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > max_size:
-        cache.popitem(last=False)
+def _cache_put(cache: OrderedDict[_K, _V] | dict[_K, _V], key: _K, value: _V, max_size: int) -> None:
+    if isinstance(cache, OrderedDict):
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_size:
+            cache.popitem(last=False)
+    else:
+        if key in cache:
+            cache.pop(key)
+        cache[key] = value
+        while len(cache) > max_size:
+            cache.pop(next(iter(cache)))
 
 
 def _tensor_version(tensor: torch.Tensor) -> int | None:
@@ -98,22 +114,62 @@ def get_cached_window(
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Return a cached window tensor so stateless callers do not rebuild it per step."""
+    if win_length <= 0:
+        raise ValueError(f"win_length must be > 0, got {win_length}")
     key = (win_length, window_fn, device, dtype)
-    cached = _cache_get(_WINDOW_CACHE, key)
+    with _WINDOW_CACHE_LOCK:
+        cached = _cache_get(_WINDOW_CACHE, key)
     if cached is not None:
         return cached
     window = window_fn(win_length, dtype=dtype, device=device)
     if not _is_stream_capturing(device):
-        _cache_put(_WINDOW_CACHE, key, window, _MAX_WINDOW_CACHE)
+        with _WINDOW_CACHE_LOCK:
+            existing = _cache_get(_WINDOW_CACHE, key)
+            if existing is not None:
+                return existing
+            _cache_put(_WINDOW_CACHE, key, window, _MAX_WINDOW_CACHE)
     return window
+
+
+def _validate_istft_params(
+    window: torch.Tensor,
+    n_fft: int,
+    hop_length: int,
+    n_frames: int,
+    *,
+    win_length: int | None,
+    padding: str,
+    length: int | None,
+) -> int:
+    if n_fft <= 0:
+        raise ValueError(f"n_fft must be > 0, got {n_fft}")
+    if hop_length <= 0:
+        raise ValueError(f"hop_length must be > 0, got {hop_length}")
+    if n_frames <= 0:
+        raise ValueError(f"n_frames must be > 0, got {n_frames}")
+    win_len = n_fft if win_length is None else win_length
+    if win_len <= 0 or win_len > n_fft:
+        raise ValueError(f"win_length must be in (0, n_fft], got win_length={win_len}, n_fft={n_fft}")
+    if window.ndim != 1:
+        raise ValueError(f"window must be 1D, got {window.ndim}D tensor of shape {tuple(window.shape)}")
+    if window.shape[0] != win_len:
+        raise ValueError(f"window length ({window.shape[0]}) must equal win_length ({win_len})")
+    if padding not in ("center", "same"):
+        raise ValueError(f"Unsupported padding {padding!r}; expected 'center' or 'same'.")
+    if padding == "same":
+        if win_len != n_fft:
+            raise ValueError(f"padding='same' requires win_length == n_fft, got {win_len} vs {n_fft}")
+        if length is not None:
+            raise ValueError("length is only supported with padding='center'")
+    elif length is not None and length < 0:
+        raise ValueError(f"length must be >= 0, got {length}")
+    return win_len
 
 
 def _pad_window_to_n_fft(window: torch.Tensor, n_fft: int) -> torch.Tensor:
     win_len = window.shape[0]
     if win_len == n_fft:
         return window
-    if win_len > n_fft:
-        raise ValueError(f"win_length ({win_len}) must be <= n_fft ({n_fft})")
     left = (n_fft - win_len) // 2
     right = n_fft - win_len - left
     return F.pad(window, (left, right))
@@ -133,20 +189,12 @@ def _trim_bounds(
         start = n_fft // 2
         avail = expected_len - start
         if length is None:
-            end = expected_len - start
-            pad_right = 0
-        else:
-            keep = min(length, avail)
-            end = start + keep
-            pad_right = max(0, length - avail)
-        return expected_len, start, end, pad_right
-    if padding == "same":
-        if length is not None:
-            raise ValueError("length is only supported with padding='center'")
-        expected_len = win_length + hop_length * (n_frames - 1)
-        pad = (win_length - hop_length) // 2
-        return expected_len, pad, expected_len - pad, 0
-    raise ValueError(f"Unsupported padding {padding!r}; expected 'center' or 'same'.")
+            return expected_len, start, avail, 0
+        keep = min(length, avail)
+        return expected_len, start, start + keep, max(0, length - avail)
+    expected_len = win_length + hop_length * (n_frames - 1)
+    pad = (win_length - hop_length) // 2
+    return expected_len, pad, expected_len - pad, 0
 
 
 def _validate_nola(envelope: torch.Tensor, min_envelope: float = _DEFAULT_MIN_ENVELOPE) -> None:
@@ -154,25 +202,18 @@ def _validate_nola(envelope: torch.Tensor, min_envelope: float = _DEFAULT_MIN_EN
         raise RuntimeError("ISTFT window envelope underflowed; NOLA condition not met.")
 
 
-def compute_istft_envelope(
-    window: torch.Tensor,
+def _compute_envelope_from_effective_window(
+    effective_window: torch.Tensor,
+    *,
     n_fft: int,
     hop_length: int,
     n_frames: int,
-    *,
-    padding: str = "center",
-    win_length: int | None = None,
-    length: int | None = None,
-    check_nola: bool = True,
+    win_len: int,
+    padding: str,
+    length: int | None,
+    check_nola: bool,
     min_envelope: float = _DEFAULT_MIN_ENVELOPE,
 ) -> torch.Tensor:
-    """Compute the overlap-add window envelope once for a given shape.
-
-    Performing NOLA validation here keeps steady-state ISTFT calls free of
-    device-to-host synchronization.
-    """
-    win_len = n_fft if win_length is None else win_length
-    effective_window = _pad_window_to_n_fft(window, n_fft) if padding == "center" else window
     frame_width = n_fft if padding == "center" else win_len
     expected_len, start, end, _ = _trim_bounds(n_fft, hop_length, win_len, n_frames, padding, length)
     if padding == "same" and effective_window.dtype == torch.bfloat16:
@@ -193,6 +234,46 @@ def compute_istft_envelope(
     return envelope
 
 
+def compute_istft_envelope(
+    window: torch.Tensor,
+    n_fft: int,
+    hop_length: int,
+    n_frames: int,
+    *,
+    padding: str = "center",
+    win_length: int | None = None,
+    length: int | None = None,
+    check_nola: bool = True,
+    min_envelope: float = _DEFAULT_MIN_ENVELOPE,
+) -> torch.Tensor:
+    """Compute the overlap-add window envelope once for a given shape.
+
+    Performing NOLA validation here keeps steady-state ISTFT calls free of
+    device-to-host synchronization.
+    """
+    win_len = _validate_istft_params(
+        window,
+        n_fft,
+        hop_length,
+        n_frames,
+        win_length=win_length,
+        padding=padding,
+        length=length,
+    )
+    effective_window = _pad_window_to_n_fft(window, n_fft) if padding == "center" else window
+    return _compute_envelope_from_effective_window(
+        effective_window,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        n_frames=n_frames,
+        win_len=win_len,
+        padding=padding,
+        length=length,
+        check_nola=check_nola,
+        min_envelope=min_envelope,
+    )
+
+
 def _get_or_compute_envelope(
     window: torch.Tensor,
     effective_window: torch.Tensor,
@@ -209,13 +290,13 @@ def _get_or_compute_envelope(
     window_cache_key: object | None,
 ) -> torch.Tensor:
     if not cache_by_window_ptr and window_cache_key is None:
-        return compute_istft_envelope(
+        return _compute_envelope_from_effective_window(
             effective_window,
-            n_fft,
-            hop_length,
-            n_frames,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            n_frames=n_frames,
+            win_len=win_length,
             padding=padding,
-            win_length=win_length,
             length=length,
             check_nola=check_nola,
         )
@@ -234,24 +315,27 @@ def _get_or_compute_envelope(
         window_key,
     )
     window_version = _tensor_version(window) if cache_by_window_ptr else None
-    entry = _cache_get(cache, key) if isinstance(cache, OrderedDict) else cache.get(key)
-    if entry is not None and cache_by_window_ptr:
-        if entry.window is not window or entry.window_version != window_version:
-            entry = None
+    with _ENVELOPE_CACHE_LOCK:
+        entry = _cache_get(cache, key)
+        if entry is not None and cache_by_window_ptr:
+            if entry.window is not window or entry.window_version != window_version:
+                entry = None
+        need_nola_check = entry is not None and check_nola and not entry.nola_checked
 
     if entry is not None:
-        if check_nola and not entry.nola_checked:
+        if need_nola_check:
             _validate_nola(entry.envelope)
-            entry.nola_checked = True
+            with _ENVELOPE_CACHE_LOCK:
+                entry.nola_checked = True
         return entry.envelope
 
-    envelope = compute_istft_envelope(
+    envelope = _compute_envelope_from_effective_window(
         effective_window,
-        n_fft,
-        hop_length,
-        n_frames,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        n_frames=n_frames,
+        win_len=win_length,
         padding=padding,
-        win_length=win_length,
         length=length,
         check_nola=check_nola,
     )
@@ -262,12 +346,17 @@ def _get_or_compute_envelope(
             window_version=window_version,
             nola_checked=check_nola,
         )
-        if isinstance(cache, OrderedDict):
+        with _ENVELOPE_CACHE_LOCK:
+            existing = _cache_get(cache, key)
+            if (
+                existing is not None
+                and (
+                    not cache_by_window_ptr or (existing.window is window and existing.window_version == window_version)
+                )
+                and (existing.nola_checked or not check_nola)
+            ):
+                return existing.envelope
             _cache_put(cache, key, new_entry, _MAX_ENVELOPE_CACHE)
-        else:
-            if key not in cache and len(cache) >= _MAX_ENVELOPE_CACHE:
-                cache.pop(next(iter(cache)))
-            cache[key] = new_entry
     return envelope
 
 
@@ -307,11 +396,16 @@ def overlap_add_istft(
     squeezed = spec.ndim == 2
     spec_3d = spec.unsqueeze(0) if squeezed else spec
 
-    win_len = n_fft if win_length is None else win_length
-    if padding == "same" and win_len != n_fft:
-        raise ValueError(f"padding='same' requires win_length == n_fft, got {win_len} vs {n_fft}")
-
     batch, _, n_frames = spec_3d.shape
+    win_len = _validate_istft_params(
+        window,
+        n_fft,
+        hop_length,
+        n_frames,
+        win_length=win_length,
+        padding=padding,
+        length=length,
+    )
     effective_window = _pad_window_to_n_fft(window, n_fft) if padding == "center" else window
     frame_width = n_fft if padding == "center" else win_len
     expected_len, start, end, pad_right = _trim_bounds(n_fft, hop_length, win_len, n_frames, padding, length)

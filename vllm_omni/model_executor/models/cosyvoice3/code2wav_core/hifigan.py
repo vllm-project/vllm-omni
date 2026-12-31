@@ -8,6 +8,7 @@
 
 import math
 import os
+from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -179,7 +180,7 @@ def _istft_without_host_sync(
     n_fft: int,
     hop_length: int,
     window: torch.Tensor,
-    envelopes: dict[tuple, EnvelopeCacheEntry],
+    envelopes: OrderedDict[tuple, EnvelopeCacheEntry] | dict[tuple, EnvelopeCacheEntry],
 ) -> torch.Tensor:
     """``torch.istft(spec, n_fft, hop_length, n_fft, window=window)`` without a host sync."""
     return overlap_add_istft(
@@ -829,7 +830,10 @@ class HiFTGenerator(nn.Module):
                 self.istft_params["n_fft"],
                 window=window,
             )
-        envelopes = self.__dict__.setdefault("_istft_envelopes", {})
+        envelopes = self.__dict__.get("_istft_envelopes")
+        if envelopes is None:
+            envelopes = OrderedDict()
+            self.__dict__["_istft_envelopes"] = envelopes
         return _istft_without_host_sync(
             spec,
             self.istft_params["n_fft"],
