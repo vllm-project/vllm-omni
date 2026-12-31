@@ -1089,6 +1089,17 @@ With no measurable replies the percentiles are `null`.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
 
+For finalized MiniCPM-o duplex turns with complete stage timings, the shared
+response report also shows `duplex_server_first_audio_ms`, the time from the
+turn's first chunk submission to its first server audio emission. It sums
+`duplex_server_first_audio_stage0_wait_ms` (submission to the start of stage 0
+work, the Thinker in MiniCPM-o), `duplex_server_first_audio_stage_work_ms` (the union of stage spans
+inside that window), and `duplex_server_first_audio_handoff_ms` (remaining
+time, including gaps between stage steps, waits for further input, and time
+from the last stage step to emission). The report counts the response that
+emitted the first packet once per turn. It omits the breakdown when timing
+coverage is incomplete. The first packet can contain silence.
+
 For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
 audio and vision dispatch intervals of prefetched embeddings used by the turn.
 Queueing and embedding transfer add no separate spans. Work that overlaps a

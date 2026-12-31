@@ -23,6 +23,7 @@ from vllm_omni.benchmarks.duplex_session_metrics import (
 from vllm_omni.clients import duplex, realtime
 from vllm_omni.clients.duplex import EventCollector
 from vllm_omni.engine.duplex.session.engine_session import RESPONSE_REQUEST_MEASUREMENT_ORIGIN
+from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import THINKER_FIRST_TEXT_TTFT_ORIGIN
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
@@ -380,6 +381,84 @@ def test_collect_attaches_session_stats_and_flattens_busy_rtf(capsys) -> None:
     lines = [" ".join(line.split()) for line in printed.splitlines()]
     assert "Mean busy RTF: 0.200000" in lines
     assert "Mean stall ratio: 0.000000" in lines
+
+
+@pytest.mark.parametrize("codec_end_ms", [12, 15])
+def test_report_attributes_first_audio_from_session_ledger(codec_end_ms, capsys) -> None:
+    origin_ns = 100_000_000
+    now_ns = origin_ns
+    ledger = SessionPerfLedger(
+        stages=[(0, "thinker"), (1, "talker"), (2, "code2wav")],
+        clock=lambda: now_ns,
+    )
+    first_chunk = ledger.open_chunk(epoch=0, seq=0, turn_id=0, turn_seq=0, submitted_ns=now_ns)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="r1")
+    ledger.record_stage_work(
+        (stage, *first_chunk, origin_ns + start_ms * 1_000_000, duration_ms * 1_000_000)
+        for stage, start_ms, duration_ms in ((0, 2, 3), (1, 6, 4), (2, 8, codec_end_ms - 8))
+    )
+    now_ns = origin_ns + 12_000_000
+    ledger.record_audio(response_id="r1", duration_ms=100)
+    ledger.mark_handled([first_chunk])
+    ledger.end_response("r1")
+
+    # Later chunks and replies in the same turn do not enter the first-audio sample.
+    now_ns = origin_ns + 20_000_000
+    later_chunk = ledger.open_chunk(epoch=0, seq=1, turn_id=0, turn_seq=1, submitted_ns=now_ns)
+    ledger.bind_response(epoch=0, turn_id=0, response_id="r2")
+    ledger.record_stage_work([(0, *later_chunk, now_ns, 1_000_000)])
+    now_ns += 2_000_000
+    ledger.record_audio(response_id="r2", duration_ms=100)
+    ledger.mark_handled([later_chunk])
+    ledger.end_response("r2")
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+
+    collector = EventCollector()
+    _turn(collector, "r1", 10.0, text_s=0.3, audio_s=0.4)
+    _turn(collector, "r2", 11.0, text_s=0.3, audio_s=0.4)
+    snapshot = json.loads(json.dumps(ledger.snapshot()))
+    bundle = collect_duplex_session_metrics(collector, stream_start=9.0, session_id="s", session_stats=snapshot)
+    report = build_duplex_metrics_report(
+        request_metrics=bundle.request_metrics, session_metrics=[bundle.session_metrics]
+    )
+
+    first, later = report["duplex_request_metrics"]
+    expected = {
+        "server_first_audio_ms": 12.0,
+        "server_first_audio_stage0_wait_ms": 2.0,
+        "server_first_audio_stage_work_ms": 9.0,
+        "server_first_audio_handoff_ms": 1.0,
+    }
+    for field, value in expected.items():
+        assert first[field] == value
+        assert field not in later
+        assert report[f"mean_duplex_{field}"] == value
+        assert report[f"num_duplex_{field}_samples"] == 1
+    assert first["server_first_audio_ms"] == sum(first[field] for field in expected if field != "server_first_audio_ms")
+    print_duplex_response_latency_metrics(report)
+    assert "Mean first-audio handoff (ms): 1.00" in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize(
+    ("final", "emitted_ns", "codec_start"),
+    [(False, 12_000_000, 8), (True, None, 8), (True, 12_000_000, 13)],
+    ids=["unfinished", "no-emission-time", "missing-stage-before-emission"],
+)
+def test_first_audio_breakdown_requires_complete_coverage(final, emitted_ns, codec_start) -> None:
+    snapshot = {
+        "stages": [{"stage_id": stage} for stage in (0, 1, 2)],
+        "turns": [
+            {
+                "response_ids": ["r1"],
+                "final": final,
+                "chunks": [_stats_chunk(0, 0, 20, {0: [(2, 3)], 1: [(6, 4)], 2: [(codec_start, 4)]})],
+                "audio": [{**_audio(100.0), "response_id": "r1", "emitted_ns": emitted_ns}],
+            }
+        ],
+    }
+    rows = [{"response_id": "r1"}]
+    apply_session_stats_to_request_metrics(rows, snapshot)
+    assert not any(key.startswith("server_first_audio") for key in rows[0])
 
 
 def _cancelled_before_output(*, modalities: list[str] | None) -> EventCollector:

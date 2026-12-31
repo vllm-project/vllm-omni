@@ -41,6 +41,16 @@ DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("client_rtf", "duplex_client_rtf", "client append RTF", 6, ""),
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
     ("stall_ratio", "duplex_stall_ratio", "stall ratio", 6, ""),
+    ("server_first_audio_ms", "duplex_server_first_audio_ms", "server first audio", 3, "ms"),
+    (
+        "server_first_audio_stage0_wait_ms",
+        "duplex_server_first_audio_stage0_wait_ms",
+        "submit-to-stage-0 wait",
+        3,
+        "ms",
+    ),
+    ("server_first_audio_stage_work_ms", "duplex_server_first_audio_stage_work_ms", "first-audio stage work", 3, "ms"),
+    ("server_first_audio_handoff_ms", "duplex_server_first_audio_handoff_ms", "first-audio handoff", 3, "ms"),
 )
 _TTFT_ORIGIN_THINKER_MARKER = "Thinker text (before protocol emission)"
 _TTFT_ORIGIN_FALLBACK_MARKER = "first non-empty text output"
@@ -106,6 +116,40 @@ def turn_is_final(turn: Mapping[str, object]) -> bool:
     )
 
 
+def _first_audio_breakdown(
+    stage_spans: Mapping[int, Sequence[Sequence[int]]],
+    *,
+    submitted_ns: int,
+    first_audio_ns: int,
+    stage_ids: Sequence[int] | None,
+) -> dict[str, float]:
+    """Partition the turn's submit-to-first-audio window on the server clock."""
+    clipped: dict[int, list[tuple[int, int]]] = {}
+    for stage_id, spans in stage_spans.items():
+        for start, duration in spans:
+            end = min(start + duration, first_audio_ns)
+            start = max(start, submitted_ns)
+            if start < end:
+                clipped.setdefault(stage_id, []).append((start, end - start))
+
+    # Thinker is stage 0 in the MiniCPM-o duplex pipeline.
+    if 0 not in clipped or (stage_ids is not None and not set(stage_ids).issubset(clipped)):
+        return {}
+    stage0_start = min(start for start, _ in clipped[0])
+    spans = [span for stage_spans in clipped.values() for span in stage_spans]
+    if any(start < stage0_start for start, _ in spans):
+        return {}
+    stage0_wait_ns = stage0_start - submitted_ns
+    stage_work_ns = union_ns(spans)
+    total_ns = first_audio_ns - submitted_ns
+    return {
+        "server_first_audio_ms": total_ns / 1e6,
+        "server_first_audio_stage0_wait_ms": stage0_wait_ns / 1e6,
+        "server_first_audio_stage_work_ms": stage_work_ns / 1e6,
+        "server_first_audio_handoff_ms": (total_ns - stage0_wait_ns - stage_work_ns) / 1e6,
+    }
+
+
 def session_stats_turn_metrics(
     turn: Mapping[str, object],
     *,
@@ -124,6 +168,10 @@ def session_stats_turn_metrics(
     but has no spans from one of them also gets no numbers; ``missing_stage_ids``
     names them. Busy RTF without a stage's work would read low, e.g. when the
     chunk id cannot reach that stage.
+
+    For first audio, only work from the first chunk submission through the
+    first server audio emission counts. The first packet identifies the
+    response that receives the breakdown.
     """
     chunks = turn.get("chunks")
     if not turn_is_final(turn) or not isinstance(chunks, list):
@@ -140,18 +188,36 @@ def session_stats_turn_metrics(
                 "turn_id": turn.get("turn_id"),
                 "missing_stage_ids": missing,
             }
+    first_packet = audio[0] if isinstance(audio, list) and audio else {}
+    emitted_ns = first_packet.get("emitted_ns")
+    response_id = first_packet.get("response_id")
     all_spans: list[Sequence[int]] = []
     in_engine: list[tuple[int, int]] = []
+    before_audio: dict[int, list[Sequence[int]]] = {}
     for chunk in chunks:
-        for work in chunk.get("stage_work") or ():
-            all_spans.extend(work.get("spans") or ())
         submitted_ns = int(chunk["submitted_ns"])
+        for work in chunk.get("stage_work") or ():
+            spans = work.get("spans") or ()
+            all_spans.extend(spans)
+            if isinstance(emitted_ns, int) and submitted_ns < emitted_ns:
+                before_audio.setdefault(work["stage_id"], []).extend(spans)
         in_engine.append((submitted_ns, int(chunk["done_ns"]) - submitted_ns))
     audio_ms = sum(float(piece.get("duration_ms") or 0.0) for piece in audio) if isinstance(audio, list) else 0.0
     generation_ms = union_ns(all_spans) / 1e6
     turn_span_ms = union_ns(in_engine) / 1e6
     stall_ms = max(0.0, turn_span_ms - generation_ms)
+    first_audio: dict[str, object] = {}
+    if in_engine and isinstance(emitted_ns, int) and isinstance(response_id, str):
+        breakdown = _first_audio_breakdown(
+            before_audio,
+            submitted_ns=min(start for start, _ in in_engine),
+            first_audio_ns=emitted_ns,
+            stage_ids=stage_ids,
+        )
+        if breakdown:
+            first_audio = {"first_audio_response_id": response_id, "first_audio_breakdown": breakdown}
     return {
+        **first_audio,
         "final": True,
         "epoch": turn.get("epoch"),
         "turn_id": turn.get("turn_id"),
@@ -196,6 +262,10 @@ def apply_session_stats_to_request_metrics(
             continue
         turn = by_response.get(response_id)
         derived = session_stats_turn_metrics(turn, stage_ids=stage_ids) if turn is not None else {"final": False}
+        if response_id == derived.get("first_audio_response_id"):
+            breakdown = derived.get("first_audio_breakdown")
+            if isinstance(breakdown, dict):
+                metric.update(breakdown)
         chunks = turn.get("chunks") if turn is not None else None
         reported_stage_ids = sorted(
             {
