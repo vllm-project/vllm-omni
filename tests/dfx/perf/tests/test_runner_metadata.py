@@ -2107,7 +2107,6 @@ def test_omni_tpot_baseline_rejects_missing_or_nonfinite_sample(num_tpot_samples
         )
 
 
-# Mirrors the Thinker/Talker lengths in test_qwen3_omni_no_async_chunk.json.
 _FIXED_SAMPLING = {
     "sampling_params_list": [{"min_tokens": 900, "max_tokens": 900}, {"min_tokens": 1536, "max_tokens": 1536}]
 }
@@ -3269,7 +3268,7 @@ def test_inline_deploy_modifications_require_a_deploy_path(tmp_path, field):
         _create_unique_server_params([config], tmp_path)
 
 
-def test_qwen3_omni_async_perf_uses_default_deploy_and_preserves_cold_start_timeout():
+def test_default_deploy_preserves_explicit_stage_init_timeout():
     from tests.dfx.conftest import _create_unique_server_params
     from tests.dfx.perf.scripts.run_benchmark import (
         DEPLOY_CONFIGS_DIR,
@@ -3277,8 +3276,10 @@ def test_qwen3_omni_async_perf_uses_default_deploy_and_preserves_cold_start_time
         _merge_omni_default_server_args,
     )
 
-    config_path = Path(__file__).with_name("test_qwen3_omni_async_chunk.json")
-    config = json.loads(config_path.read_text(encoding="utf-8"))[0]
+    config = {
+        "test_name": "default_deploy",
+        "server_params": {"model": "some/model", "extra_cli_args": ["--stage-init-timeout", "900"]},
+    }
     deploy_dir = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
     assert DEPLOY_CONFIGS_DIR == deploy_dir
 

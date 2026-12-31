@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
 import queue
@@ -77,7 +77,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
     Topology limitations (current implementation):
         Current design focuses on peer-to-peer communication between stages.
         - **1 sender → 1 receiver per key**: After a successful RDMA write the
-          sender immediately cleans up the buffer (``cleanup()``), so only the
+          sender immediately cleans up the buffer, so only the
           first receiver to pull a given key will succeed.  Broadcast / multicast
           (1 sender → N receivers sharing the same data) is not yet supported.
         - **1 receiver → N senders**: Supported via partial metadata.  The
@@ -116,6 +116,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         self._listener_thread: threading.Thread | None = None
         self._listener_ready = threading.Event()
         self._local_buffers: dict[str, Any] = {}
+        self._unread_chunks: dict[str, set[str]] = {}
         self._local_buffers_lock = threading.Lock()
         self._put_lock = threading.Lock()
         self._req_local = threading.local()
@@ -514,13 +515,14 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 return False, 0, None
 
             with self._local_buffers_lock:
+                if put_key in self._in_flight_buffers:
+                    if should_release_holder:
+                        holder.release()
+                    return False, 0, None
                 # Release old buffer if put_key already exists (prevents pool leak)
-                old_item = self._local_buffers.pop(put_key, None)
-                if old_item:
-                    _, _, old_holder, old_should_release, _, _ = old_item
-                    if old_should_release and isinstance(old_holder, ManagedBuffer):
-                        old_holder.release()
-                        logger.warning(f"Released old buffer for duplicate put_key: {put_key}")
+                if put_key in self._local_buffers:
+                    self._release_buffer_locked(put_key)
+                    logger.warning("Replaced duplicate put_key: %s", put_key)
 
                 # Store: (src_addrs, lengths, holder, should_release, is_fast_path, created_at)
                 self._local_buffers[put_key] = (
@@ -531,6 +533,9 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                     is_fast_path,
                     _time_mod.monotonic(),
                 )
+                prefix = self._chunk_prefix(put_key)
+                if prefix is not None:
+                    self._unread_chunks.setdefault(prefix, set()).add(put_key)
 
             # Metadata for Consumer
             metadata = {
@@ -579,7 +584,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
             resp = req_socket.recv()
             if resp == INFO_NOT_FOUND:
                 return None
-            query_resp = msgspec.msgpack.decode(resp, type=QueryResponse)
+            query_resp: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
                 "source_host": host,
                 "source_port": port,
@@ -706,7 +711,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         rdma_ms = (_t3 - _t2) * 1000
         if resp != TRANS_DONE:
             self._metrics["errors"] += 1
-            logger.error(f"RDMA Get failed: received {resp} instead of TRANS_DONE")
+            logger.error("RDMA Get failed: received %r instead of TRANS_DONE", resp)
             recv_buffer.release()
             return None
 
@@ -871,8 +876,38 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         finally:
             recv_buffer.release()
 
+    @staticmethod
+    def _chunk_prefix(key: str) -> str | None:
+        """Parse <external_id>_<stage>_<chunk>@<stage>_<next> from the right."""
+        raw, _, route = key.rpartition("@")
+        source, _, target = route.partition("_")
+        prefix, _, chunk = raw.rpartition("_")
+        if not (source.isdecimal() and target.isdecimal() and chunk.isdecimal() and prefix.endswith(f"_{source}")):
+            return None
+        return f"{prefix}_"
+
+    def _forget_unread_locked(self, key: str) -> None:
+        prefix = self._chunk_prefix(key)
+        if prefix is not None and (keys := self._unread_chunks.get(prefix)):
+            keys.discard(key)
+            if not keys:
+                del self._unread_chunks[prefix]
+
+    def cleanup_prefix(self, key_prefix: str) -> int:
+        """Retire unread chunks for one request and source stage, atomically with pull admission."""
+        with self._local_buffers_lock:
+            keys = self._unread_chunks.pop(key_prefix, ())
+            for key in keys:
+                self._release_buffer_locked(key)
+            return len(keys)
+
+    def _release_buffer_locked(self, key: str) -> None:
+        _, _, holder, should_release, _, _ = self._local_buffers.pop(key)
+        if should_release and isinstance(holder, ManagedBuffer):
+            holder.release()
+
     def cleanup(self, request_id: str, from_stage: str | None = None, to_stage: str | None = None) -> None:
-        """Release the producer-side buffer associated with the request.
+        """Release the producer-side buffer unless a pull is using it.
 
         Args:
             request_id: The key used in ``put()``.
@@ -892,16 +927,9 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         if from_stage is not None and to_stage is not None:
             request_id = self._make_key(request_id, from_stage, to_stage)
         with self._local_buffers_lock:
-            item = self._local_buffers.pop(request_id, None)
-            if item:
-                self._in_flight_buffers.discard(request_id)
-                # item is (src_addrs, lengths, holder, should_release, is_fast_path, created_at)
-                _, _, holder, should_release, _, _ = item
-                if should_release and isinstance(holder, ManagedBuffer):
-                    # We own this buffer (created internally), so we must release it.
-                    holder.release()
-                # If holder was externally owned (should_release=False), we do nothing.
-                # If holder was something else (e.g. Tensor), GC handles it.
+            if request_id in self._local_buffers and request_id not in self._in_flight_buffers:
+                self._forget_unread_locked(request_id)
+                self._release_buffer_locked(request_id)
 
     def health(self) -> dict[str, Any]:
         if self._closed:
@@ -947,11 +975,9 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
 
         # 4. Release all pending buffers
         with self._local_buffers_lock:
-            for req_id, item in list(self._local_buffers.items()):
-                _, _, holder, should_release, _, _ = item
-                if should_release and isinstance(holder, ManagedBuffer):
-                    holder.release()
-            self._local_buffers.clear()
+            for key in list(self._local_buffers):
+                self._release_buffer_locked(key)
+            self._unread_chunks.clear()
             self._in_flight_buffers.clear()
 
         # 5. Close thread-local cached REQ sockets (for the calling thread).
@@ -1009,13 +1035,12 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 if k not in self._in_flight_buffers and now - v[5] > self.buffer_ttl_seconds
             ]
             for k in stale_keys:
-                item = self._local_buffers.pop(k)
-                _, _, holder, should_release, _, _ = item
-                if should_release and isinstance(holder, ManagedBuffer):
-                    holder.release()
+                self._forget_unread_locked(k)
+                self._release_buffer_locked(k)
                 logger.warning(f"TTL expired ({self.buffer_ttl_seconds}s): cleaned up stale buffer for {k}")
 
     def _zmq_listener_loop(self):
+        assert self._sender_executor is not None
         socket = self.zmq_ctx.socket(zmq.ROUTER)
         try:
             socket.bind(f"tcp://{self.host}:{self.zmq_port}")
@@ -1108,11 +1133,12 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 return
 
             # Normal RDMA transfer request
-            meta = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
+            meta: MooncakeAgentMetadata = msgspec.msgpack.decode(payload, type=MooncakeAgentMetadata)
 
             with self._local_buffers_lock:
-                item = self._local_buffers.get(meta.request_id)
+                item = None if meta.request_id in self._in_flight_buffers else self._local_buffers.get(meta.request_id)
                 if item:
+                    self._forget_unread_locked(meta.request_id)
                     self._in_flight_buffers.add(meta.request_id)
 
             if not item:
@@ -1120,28 +1146,29 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 self._notify_listener(notify_addr)
                 return
 
+            ret = None
             try:
                 src_addrs, src_lengths, _, _, _, _ = item
                 remote_session = f"{meta.remote_hostname}:{meta.remote_port}"
 
                 # RDMA Write
                 ret = self.engine.batch_transfer_sync_write(remote_session, src_addrs, meta.dst_addrs, src_lengths)
-
-                if ret == 0:
-                    self.cleanup(meta.request_id)
-                    response_queue.put((identity, TRANS_DONE))
-                else:
-                    # Keep buffer in _local_buffers so receiver can retry on transient failures.
-                    # Buffer will be cleaned up when: (a) a retry succeeds, (b) close() is called,
-                    # or (c) TTL reclaims it after it is no longer in-flight.
-                    logger.warning(
-                        f"RDMA write failed for {meta.request_id} to {remote_session} "
-                        f"(ret={ret}). Buffer retained for retry."
-                    )
-                    response_queue.put((identity, TRANS_ERROR))
             finally:
                 with self._local_buffers_lock:
                     self._in_flight_buffers.discard(meta.request_id)
+                    if ret == 0:
+                        self._release_buffer_locked(meta.request_id)
+
+            if ret == 0:
+                response_queue.put((identity, TRANS_DONE))
+            else:
+                logger.warning(
+                    "RDMA write failed for %s to %s (ret=%s). Buffer retained for retry.",
+                    meta.request_id,
+                    remote_session,
+                    ret,
+                )
+                response_queue.put((identity, TRANS_ERROR))
 
         except Exception as e:
             logger.error(f"Push failed: {e}")
@@ -1153,7 +1180,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
     def _handle_query_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload):
         """Handle metadata query request."""
         try:
-            query = msgspec.msgpack.decode(payload, type=QueryRequest)
+            query: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(query.request_id)

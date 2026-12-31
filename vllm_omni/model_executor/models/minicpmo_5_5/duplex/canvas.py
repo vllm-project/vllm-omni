@@ -20,7 +20,7 @@ def apply_canvas_positions(positions: torch.Tensor, buffers: list[dict], seq_tok
             target = positions[..., start:end]
             if block.shape != (3, count) or target.shape != block.shape:
                 raise ValueError("Canvas positions must cover exactly the scheduled request slice")
-            target.copy_(block)
+            target.copy_(block, non_blocking=True)
         start = end
 
 

@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, TypedDict, cast
 from uuid import uuid4
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import DuplexAppendPlan, DuplexFence, ToolCallAbandonReason
+from vllm_omni.engine.duplex.contracts import (
+    DuplexAppendPlan,
+    DuplexFence,
+    ToolCallAbandonReason,
+    abandoned_tool_call_notice,
+)
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexRuntimeConfigError, EncodeAudio
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import TOKENIZER_KEY, MiniCPMO45DuplexPlugin
@@ -19,6 +24,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TE
 from vllm_omni.model_executor.models.realtime_venus.delegation import DelegateParser
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
 
 _RESULTS = "venus_function_results"
@@ -26,6 +32,7 @@ _GENERATION = "venus_function_generation"
 _SUBMITTED = "_venus_submitted_result_generation"
 _MAX_RESULT_CHARS = 4000
 _MAX_QUEUED_TOKENS = 4096
+_MAX_QUEUED_RESULTS = 8
 
 
 class _FunctionResult(TypedDict):
@@ -36,6 +43,34 @@ class _FunctionResult(TypedDict):
 def _records(runtime: Mapping[str, object]) -> list[_FunctionResult]:
     # This private runtime key is written only by this plugin.
     return cast(list[_FunctionResult], runtime.get(_RESULTS, []))
+
+
+def _literal(tokenizer: PreTrainedTokenizerBase, text: str) -> list[int]:
+    """Keep protocol tags in questions and answers outside the control vocabulary."""
+    return tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
+
+
+def _question_prefix(tokenizer: PreTrainedTokenizerBase, question: str) -> list[int]:
+    return _literal(tokenizer, f"Question: {question}\nAnswer: ")
+
+
+def _encode_result(
+    tokenizer: PreTrainedTokenizerBase, item: Mapping[str, object], output: str, budget: int
+) -> list[int]:
+    """Keep a complete source even if the original turn has left the model window."""
+    start = tokenizer.encode("<backend>", add_special_tokens=False)
+    end = tokenizer.encode("</backend>", add_special_tokens=False)
+    if not item.get("overlapped"):
+        return [*start, *_literal(tokenizer, output), *end]
+
+    question = json.loads(str(item["arguments"]))["question"]
+    body = json.dumps({"question": question, "answer": output}, ensure_ascii=False, separators=(",", ":"))
+    ids = [*start, *_literal(tokenizer, body), *end]
+    if len(ids) <= budget:
+        return ids
+    prefix = _question_prefix(tokenizer, question)
+    answer = _literal(tokenizer, json.dumps(output, ensure_ascii=False))
+    return [*start, *prefix, *answer, *end]
 
 
 class VenusDataPlane(MiniCPMO45DataPlaneSession):
@@ -158,6 +193,25 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         self.validate_client_extra_body(config.extra_body)
         return super().runtime_config_for_update(config, current)
 
+    def validate_tool_call_overlap(
+        self, current: Mapping[str, object], pending_arguments: str | None, arguments: str
+    ) -> None:
+        """Both calls must be able to settle with a complete label in an empty queue."""
+        tokenizer = self._tokenizers.get(str(current.get(TOKENIZER_KEY, "")))
+        if tokenizer is None:
+            raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_delegate")
+        framing = sum(len(tokenizer.encode(tag, add_special_tokens=False)) for tag in ("<backend>", "</backend>"))
+        reserve = max(
+            len(_literal(tokenizer, json.dumps(abandoned_tool_call_notice(reason), ensure_ascii=False)))
+            for reason in self.abandoned_tool_call_reasons
+        )
+        budget = _MAX_QUEUED_TOKENS - framing - reserve
+        for source in (pending_arguments, arguments):
+            if source is None or len(_question_prefix(tokenizer, json.loads(source)["question"])) > budget:
+                raise DuplexRuntimeConfigError(
+                    "overlapping delegates require room for the complete question and result", code="invalid_delegate"
+                )
+
     def runtime_config_for_function_output(
         self,
         config: DuplexSessionConfig,
@@ -179,18 +233,11 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         tokenizer = self._tokenizers.get(str(current.get(TOKENIZER_KEY, "")))
         if tokenizer is None:
             raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_function_call_output")
-        # Quoted protocol tags in tool data must remain ordinary text. Encode
-        # the trusted frame separately so only its delimiters are control IDs.
-        token_ids = [
-            *tokenizer.encode("<backend>", add_special_tokens=False),
-            *tokenizer.encode(output, add_special_tokens=False, split_special_tokens=True),
-            *tokenizer.encode("</backend>", add_special_tokens=False),
-        ]
         records = _records(current)
-        if (
-            len(records) >= 8
-            or sum(len(record["token_ids"]) for record in records) + len(token_ids) > _MAX_QUEUED_TOKENS
-        ):
+        budget = _MAX_QUEUED_TOKENS - sum(len(record["token_ids"]) for record in records)
+        has_space = len(records) < _MAX_QUEUED_RESULTS and budget > 0
+        token_ids = _encode_result(tokenizer, item, output, budget) if has_space else None
+        if token_ids is None or len(token_ids) > budget:
             raise DuplexRuntimeConfigError(
                 "delegate results exceed the pending token budget", code="function_response_backlog"
             )

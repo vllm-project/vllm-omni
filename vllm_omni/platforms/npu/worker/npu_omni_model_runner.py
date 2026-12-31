@@ -384,7 +384,10 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
             return
         if collect_sizes is not None:
             manager.capture_sizes = collect_sizes(manager._capture_descs)
-        logger.info("MiniCPM-o: added single-token B2/B4/B8 graphs alongside Ngram verification")
+        logger.info(
+            "MiniCPM-o: added single-token B2/B4/B8 graphs alongside Ngram verification (%s)",
+            "legacy host size list" if collect_sizes is not None else "per-graph updates",
+        )
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         OmniGPUModelRunner.load_model(self, *args, **kwargs)
