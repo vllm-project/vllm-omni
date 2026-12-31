@@ -191,9 +191,11 @@ def install_into_ascend_aclgraph() -> None:
                 _fc = get_forward_context()
                 entry = self.concrete_aclgraph_entries.get(_fc.batch_descriptor)
                 if (
-                    not monitor.cudagraph_capturing_enabled
-                    and _fc.cudagraph_runtime_mode == self.runtime_mode
+                    _fc.cudagraph_runtime_mode == self.runtime_mode
                     and (entry is None or entry.aclgraph is None)
+                    # Newer vLLM removed the global capture guard. Our own
+                    # capture passes are already covered by _capture_bucket.
+                    and not getattr(monitor, "cudagraph_capturing_enabled", False)
                 ):
                     # Request-time step the capture passes never covered: the
                     # stock wrapper would validate-and-capture now and abort
