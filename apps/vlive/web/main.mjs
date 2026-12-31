@@ -8,7 +8,7 @@ import { Session } from './runtime/session.mjs';
 import { attachTab, TASKS } from './tasks/registry.mjs';
 
 const tabId = globalThis.chrome?.sidePanel && Number(new URLSearchParams(location.search).get('tab'));
-const resolveTopology = null;
+import { resolveTopology } from './runtime/model_graph.mjs';
 const NOUNS = { click: 'click', type_text: 'text' };
 const OUTCOMES = {
   empty: ({ kind }) => `${kind === 'click' ? 'clicked' : 'typed'}, but nothing changed`,
