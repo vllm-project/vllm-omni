@@ -118,6 +118,7 @@ def probe_audio(path: Path) -> dict[str, str | int]:
         capture_output=True,
         text=True,
         check=True,
+        stdin=subprocess.DEVNULL,
     )
     streams = json.loads(result.stdout).get("streams", [])
     assert len(streams) == 1, f"Expected one audio stream in {path}, got {streams}"

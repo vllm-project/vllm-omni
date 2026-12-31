@@ -25,8 +25,8 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_tensor
-from .gemm import bench_tile, cuda_capability
+from ..utils import cuda_capability, is_accelerator_device
+from .gemm import bench_tile
 
 
 class ExpertRouting(NamedTuple):
@@ -119,11 +119,11 @@ def _scatter_routes(
     tl.store(REVERSE_INDICES + route, tl.where(active, destination, -1), valid)
 
 
-def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
+def dispatch(indices: Tensor, num_experts: int, *, native_g16: bool = False) -> ExpertRouting:
     """Group accelerator int32/int64 top-k IDs into a fixed-size expert-major buffer."""
     if (
         indices.ndim != 2
-        or (indices.device.type != "npu" and not is_gpu_tensor(indices))
+        or not is_accelerator_device(indices.device)
         or indices.dtype not in (torch.int32, torch.int64)
     ):
         raise ValueError("dispatch requires an accelerator int32 or int64 [tokens, top_k] tensor")
@@ -135,9 +135,10 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     tokens, top_k = indices.shape
     routes = tokens * top_k
     if indices.device.type == "npu":
-        from vllm_omni.platforms.npu.models.vidu_s3 import dispatch_expert_routes
+        from vllm_omni.platforms.npu.models.vidu_s3 import dispatch_expert_routes, dispatch_expert_routes_fused
 
-        return ExpertRouting(*dispatch_expert_routes(indices, num_experts, expert_tile_rows(routes, num_experts)))
+        routes_fn = dispatch_expert_routes_fused if native_g16 else dispatch_expert_routes
+        return ExpertRouting(*routes_fn(indices, num_experts, expert_tile_rows(routes, num_experts)))
     counts = torch.zeros(num_experts, device=indices.device, dtype=torch.int32)
     cursors = torch.empty_like(counts)
     row_offsets = torch.empty(num_experts + 1, device=indices.device, dtype=torch.int32)
@@ -322,13 +323,14 @@ GROUPED_TILES = [
     )
 ]
 
-_grouped_matmul_tuned = triton.autotune(
-    configs=GROUPED_TILES,
-    key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
-    prune_configs_by={"early_config_prune": _prune_grouped_tiles},
-    do_bench=bench_tile,
-    cache_results=True,
-)(_grouped_matmul)
+if not current_omni_platform.is_musa():
+    _grouped_matmul_tuned = triton.autotune(
+        configs=GROUPED_TILES,
+        key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
+        prune_configs_by={"early_config_prune": _prune_grouped_tiles},
+        do_bench=bench_tile,
+        cache_results=True,
+    )(_grouped_matmul)
 
 
 def _quantize_grouped_rows(
@@ -370,9 +372,13 @@ def grouped_w4a8_linear(
     gather: bool = False,
 ) -> Tensor:
     """Apply contiguous K128/G16 expert weights with routing returned by dispatch."""
+    if weight.dtype == torch.int32 and x.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
+
+        return native_g16_moe(x, weight, group_scale, channel_scale, inv_smooth, routing, gather=gather)
     if (
         x.ndim != 2
-        or (x.device.type != "npu" and not is_gpu_tensor(x))
+        or not is_accelerator_device(x.device)
         or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
     ):
         raise ValueError("Grouped W4A8 requires an accelerator floating-point activation matrix")
@@ -591,4 +597,22 @@ def grouped_int8_weight_linear(
             num_stages=3,
             enable_fp_fusion=False,
         )
+    return output
+
+
+def grouped_bf16_linear(x: Tensor, weight: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+    """Execute routed BF16 expert projections with backend dispatch."""
+    if gather:
+        x = x.index_select(0, routing.token_indices.long())
+    if not x.shape[0]:
+        return x.new_empty((0, weight.shape[-1]))
+    if x.device.type == "npu":
+        from vllm_omni.platforms.npu.models.vidu_s3 import grouped_bf16_linear as npu_grouped_bf16_linear
+
+        return npu_grouped_bf16_linear(x, weight, routing.row_offsets)
+    offsets = routing.row_offsets.tolist()
+    output = x.new_empty((x.shape[0], weight.shape[-1]))
+    for expert, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        if start < end:
+            output[start:end] = x[start:end] @ weight[expert]
     return output

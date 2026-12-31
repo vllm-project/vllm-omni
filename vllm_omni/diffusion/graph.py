@@ -73,6 +73,13 @@ def invalidate_denoise_graphs(reason: str) -> None:
             runner.clear()
 
 
+def release_pipeline_denoise_graphs(pipeline: object) -> None:
+    """Release only the denoise graphs owned by this quiescent pipeline."""
+    runner = getattr(pipeline, "_denoise_graph_runner", None)
+    if isinstance(runner, GraphedForward):
+        runner.release_captured_graphs()
+
+
 def release_denoise_graphs_after_denoise(od_config: Any, runner: GraphedForward | None) -> None:
     """Free ``runner``'s graph pools before decode if ``diffusion_graph_release_after_denoise`` is set.
 

@@ -1,10 +1,10 @@
 # Realtime Audio WebSocket API
 
 This page documents the OpenAI-compatible, turn-based `/v1/realtime` handler.
-It is used on deployments without a native duplex runtime and is selected with
-`duplex=0` on a duplex server. It is distinct from the vLLM-Omni full-duplex
-protocol at `/v1/realtime?duplex=1` and `/v1/duplex`; see
-[Full-Duplex WebSocket API](full_duplex_api.md).
+Turn-based deployments use this handler by default. On a duplex deployment
+with chat enabled, connect to `/v1/realtime?duplex=0` to select it explicitly.
+Session-only deployments return `Realtime API is not available` for this request.
+To require native duplex, use [`/v1/realtime?duplex=1`](full_duplex_api.md).
 
 The handler supports a subset of the OpenAI Realtime GA API, including streamed
 audio input, manual or server VAD turns, text and audio output, and function
@@ -12,9 +12,7 @@ calling.
 
 ## Quick Start
 
-The endpoint is currently only supported for Qwen3-Omni. To start:
-
-Start vLLM-Omni with port `8000` bound to an address reachable from Docker:
+Start Qwen3-Omni with port `8000` bound to an address reachable from Docker:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8000 --host 0.0.0.0
@@ -151,6 +149,22 @@ Function tools require both `--enable-auto-tool-choice` and a matching
 `response.create` with function tools is rejected. Tool-call markup is removed
 from output. Audio output stops once a function call is detected, but audio
 deltas already sent to the client cannot be retracted.
+
+When replaying history, include the `function_call` before its
+`function_call_output` and give them the same `call_id`. The prompt includes
+only the first matching result for each pending ID. Imported history can reuse
+an ID after the preceding pair is complete. Matching uses the selected input window,
+including explicit `response.input`. If a call is deleted or truncated out
+of that window, its result stays in conversation history but is omitted
+from the prompt. If nothing remains to render after omitting unmatched
+results, `response.create` returns an `invalid_request_error`.
+
+A result can arrive after the server announces a call but before it finishes
+inserting the call. Always echo the ID from the event. The server assigns a
+fresh ID if the parser proposes one already announced or seen in an accepted
+call or result, including explicit `response.input`. This holds after
+completion, deletion, or truncation so late replies cannot answer a new call.
+This reservation applies only to server-generated calls.
 
 Remote MCP tools are not supported. An MCP entry in `tools` or an MCP
 `tool_choice` is rejected in both `session.update` and `response.create` with

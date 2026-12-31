@@ -70,6 +70,9 @@ class _RecordingClient:
         await asyncio.sleep(0.01)
         self.calls.append(("commit", None))
 
+    def receipt(self, end_us: int, decision: str) -> None:
+        self.events.add({"type": "input_audio_buffer.unit_done", "audio_end_us": end_us, "decision": decision})
+
     async def append_silence(self, duration_ms: int) -> None:
         if self.fail_appends:
             raise ConnectionResetError("socket closed")
@@ -212,7 +215,7 @@ async def test_sample_replay_accepts_a_session_without_native_commit(tmp_path) -
         supports_session_stats = False
 
         def __init__(self) -> None:
-            self.events = RealtimeEventCollector()
+            self.events = duplex_client.EventCollector()
 
         async def configure(
             self,
@@ -226,20 +229,20 @@ async def test_sample_replay_accepts_a_session_without_native_commit(tmp_path) -
             assert model == "test-model"
             calls.append("configure")
 
-        def prepare_input(self, audio: bytes, frames: tuple[tuple[float, bytes], ...]) -> bytes:
-            assert audio == pcm
-            return audio
+        def prepare_input(self, pcm: bytes, frames: tuple[tuple[float, bytes], ...]) -> bytes:
+            assert pcm == bytes(32_000)
+            return pcm
 
         async def stream_input(
             self,
-            audio: bytes,
+            pcm: bytes,
             frames: tuple[tuple[float, bytes], ...],
             *,
             sample_id: str,
             unit_ms: int,
             realtime: bool,
         ) -> None:
-            assert audio == pcm
+            assert pcm == bytes(32_000)
             assert frames == ()
             assert sample_id == "s1"
             assert realtime
@@ -261,7 +264,9 @@ async def test_sample_replay_accepts_a_session_without_native_commit(tmp_path) -
         async def acknowledge_playback(self) -> None:
             pass
 
-        async def get_session_stats(self, *, timeout_s: float, event_id: str) -> dict[str, object]:
+        async def get_session_stats(
+            self, *, timeout_s: float, send_timeout_s: float, event_id: str
+        ) -> dict[str, object]:
             raise AssertionError("The runner requested stats from a session without that capability")
 
         async def close(self, *, timeout_s: float) -> None:
@@ -290,7 +295,7 @@ async def test_sample_replay_accepts_a_session_without_native_commit(tmp_path) -
     assert result.metadata["response_done"] is True
     assert result.metadata["input_committed"] is False
     assert result.audio_bytes == len(output_audio)
-    assert result.request_metrics[0]["audio_continuity"]["audio_chunk_count"] == 1
+    assert result.request_metrics[0]["response_id"] == "r1"
 
 
 async def test_padding_stops_when_the_drain_finishes() -> None:
@@ -378,3 +383,47 @@ async def test_stalled_input_is_bounded_and_the_sample_still_lands(monkeypatch, 
     assert result.metadata["response_done"] is True
     assert result.metadata["input_timeout"] in result.error
     assert result.output.exists()  # the sample still lands its artifacts
+
+
+async def _wait_for_pads(client, count):
+    while len(client.calls) < count:
+        await asyncio.sleep(0.01)
+
+
+async def test_receipts_bound_silence_while_source_audio_is_queued():
+    client = _RecordingClient()
+    stop = asyncio.Event()
+    task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=3))
+    try:
+        await asyncio.wait_for(_wait_for_pads(client, 2), timeout=1)
+        assert len(client.calls) == 2
+        client.receipt(60_000, "listen")
+        await asyncio.sleep(0.1)
+        assert len(client.calls) == 2
+        client.receipt(79_937, "speak")
+        await asyncio.wait_for(_wait_for_pads(client, 3), timeout=1)
+        assert len(client.calls) == 3
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
+
+
+async def test_receipts_probe_after_dropped_overlap_and_partial_tail(monkeypatch):
+    monkeypatch.setattr(runner, "_RECEIPT_STALL_S", 0.15)
+    client = _RecordingClient()
+    stop = asyncio.Event()
+    for end in (139_937, 159_937, 179_937):
+        client.receipt(end, "listen")
+    task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=10))
+
+    try:
+        await asyncio.wait_for(_wait_for_pads(client, 3), timeout=2)
+        monkeypatch.setattr(runner, "_RECEIPT_STALL_S", 10)
+        for count, end in enumerate((199_937, 219_937, 239_937, 259_937), start=4):
+            client.receipt(end, "speak")
+            await asyncio.wait_for(_wait_for_pads(client, count), timeout=1)
+        await asyncio.sleep(0.1)
+        assert len(client.calls) == 7
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)

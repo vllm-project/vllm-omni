@@ -28,10 +28,10 @@ from vllm_omni.model_executor.stage_input_processors.qwen3_omni import thinker2t
 from vllm_omni.model_executor.stage_input_processors.qwen3_tts import talker2code2wav_full_payload
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
-from vllm_omni.worker_v2.prefix_cache import PrefixCacheRewrite
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.prefix_cache import PrefixCacheRewrite
 
 # isort: on
 
@@ -60,10 +60,6 @@ def _host(replace_keys: frozenset[str] = frozenset()) -> OmniRunnerDataPlane:
         host._cached_ic = {}
         host._ramp_chunk_count = {}
         host._adaptive_states = {}
-        host._kv_pending_transfers = {}
-        host._kv_active_transfers = set()
-        host._kv_completed_transfers = set()
-        host._kv_triggered_requests = set()
         host._get_req_chunk = {}
         host._pending_load_reqs = {}
         host._finished_load_reqs = set()
@@ -293,7 +289,6 @@ def _ar_scheduler() -> OmniARScheduler:
     sched._should_transfer_kv_for_request = lambda req_id: False
     sched._free_blocks = MagicMock()
     sched._free_input_coordinator_request = MagicMock()
-    sched.chunk_transfer_adapter = None
     sched.requests = {}
     sched._discarded_req_ids = set()
     sched._pending_data_plane_terminal_req_ids = set()

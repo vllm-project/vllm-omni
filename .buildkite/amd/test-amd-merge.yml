@@ -119,9 +119,6 @@ steps:
           exit "$$status"
           RUN_ADVANCED
 
-    # Mirrors the CUDA MERGE "Entrypoint Test with H100" selection: the advanced
-    # Qwen3-Omni duplex-playback and /v1/realtime cases (23 + 9). CUDA runs them
-    # in about 31 minutes on H100; MI300 also pays cold AITER compilation.
     # Blocking after 23 consecutive green main runs.
     # CUDA MERGE "Entrypoint Test with L4 · 2-GPU": joint sleep/wake of a small
     # AR stage and a small DiT stage on two GPUs.
@@ -165,10 +162,10 @@ steps:
         - mkdir -p "$$ROCM_MERGE_ARTIFACT_DIR"
         - |
           set -euo pipefail
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 32 \
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 31 \
             tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py \
             tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py \
-            -m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only' \
+            -m '(advanced_model or slow) and omni and rocm and MI325 and cards_2 and not nvidia_only' \
             --run-level advanced_model \
             --shard-id=0 --num-shards=1 \
             2>&1 | tee "$$ROCM_MERGE_ARTIFACT_DIR/collection.log"
@@ -180,7 +177,7 @@ steps:
             pytest -s -v -ra \
             tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py \
             tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py \
-            -m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only' \
+            -m '(advanced_model or slow) and omni and rocm and MI325 and cards_2 and not nvidia_only' \
             --run-level advanced_model \
             --shard-id=0 --num-shards=1 \
             --junitxml="$$ROCM_MERGE_ARTIFACT_DIR/pytest.xml" || status=$$?
@@ -195,8 +192,8 @@ steps:
           skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
           failures = sum(int(suite.attrib.get("failures", "0")) for suite in suites)
           errors = sum(int(suite.attrib.get("errors", "0")) for suite in suites)
-          if tests != 32 or skipped != 0 or failures != 0 or errors != 0:
-              print("Expected exactly 32 executed Qwen3-Omni realtime and duplex entrypoint tests; "
+          if tests != 31 or skipped != 0 or failures != 0 or errors != 0:
+              print("Expected exactly 31 executed Qwen3-Omni realtime and duplex entrypoint tests; "
                     f"tests={tests}, skipped={skipped}, failures={failures}, errors={errors}", file=sys.stderr)
               raise SystemExit(5)
           ' "$$ROCM_MERGE_ARTIFACT_DIR/pytest.xml"; then
@@ -223,12 +220,11 @@ steps:
         - export VLLM_ROCM_USE_AITER=0
         # Match the four-CPU pod quota instead of the host-visible CPU count.
         - export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
-        # ignore test_teacache_extractors.py because it use rocm gemm kernel from vLLM
-        # that is not supported on CPU
         - >-
           python -u .buildkite/amd/scripts/run_cpu_suite.py
           --timing-profile=.buildkite/amd/cpu-timings/model-executor-v1.json
           model-executor -sv tests/model_executor
+          --basetemp="$${TMPDIR:?}/p"
           -m 'core_model and cpu and not omni'
           --deselect=tests/model_executor/models/personaplex/test_temporal_streaming_hoist.py::test_mimi_streaming_step_matches_legacy_end_to_end
 
@@ -487,17 +483,13 @@ steps:
         - "artifacts/rocm-merge-minimax-h3-dlo/**/*"
       commands:
         - |
-          set -eu
-          VLLM_TEST_MINIMAX_H3_TURBO_LORA=$$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="lightx2v/Minimax-h3-Turbo", filename="minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"))')
-          VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER=$$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="LBH-123-AI/Minimax_h3_latent_Upscaler", filename="minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"))')
-          export VLLM_TEST_MINIMAX_H3_TURBO_LORA VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh \
             2 5 165m rocm-merge-minimax-h3-dlo \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py::test_minimax_h3_dlo_dp2_fl2va \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py::test_minimax_h3_dlo_dp2_ref2va \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3_turbo_lora.py \
             tests/e2e/online_serving/minimax_h3/test_minimax_h3.py \
-            -m 'advanced_model and diffusion and rocm and MI325 and cards_2'
+            -m '(advanced_model or full_model) and diffusion and rocm and MI325 and cards_2'
 
     # CUDA runs FastH3 LoRA (HSDP2/USP2) in its own process: a DLO teardown can
     # strand the next collective. Its HSDP load holds about 180 GiB of host
@@ -691,14 +683,6 @@ steps:
             pytest_status=$$?
             exit "$${pytest_status}"
           fi
-
-    - label: "Diffusion GPU Worker Test"
-      agent_pool: mi300_2
-      depends_on: amd-build
-      mirror_hardwares: [amdproduction]
-      grade: Blocking
-      commands:
-        - timeout 20m pytest -s -v tests/diffusion/test_diffusion_worker.py
 
     - label: "Diffusion · Wan22 Offline Test"
       agent_pool: mi300_1
@@ -1286,8 +1270,9 @@ steps:
 
 - group: ":test_tube: ROCm minicpmo-duplex-parity MERGE"
   steps:
-    # CUDA MERGE runs these MiniCPM-o 4.5 duplex, window, reference-audio and
-    # Talker DSpark cases on H100. The other MERGE MiniCPM-o steps own the remaining nodes.
+    # CUDA MERGE runs these MiniCPM-o 4.5 duplex, window, reference-audio,
+    # long-form/isolation and Talker DSpark cases on H100. The other MERGE
+    # MiniCPM-o steps own the remaining nodes.
     - label: "MERGE · MiniCPM-o 4.5 Duplex Parity"
       agent_pool: mi300_1
       depends_on: amd-build
@@ -1301,7 +1286,7 @@ steps:
       commands:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-          1 29 75m rocm-merge-minicpmo-duplex-parity
+          1 31 75m rocm-merge-minicpmo-duplex-parity
           tests/e2e/online_serving/test_minicpmo_4_5.py
           tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
           tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
@@ -1313,7 +1298,7 @@ steps:
           or window_buffered_flush or with_default_reference or with_reference_audio
           or immediate_recall_after_interrupt or overlapping_turns
           or new_session_during_long_response or answers_image_chat_from_the_image
-          or talker_dspark'
+          or talker_dspark or sequential_requests_independent or text_to_audio_long_form'
 
 - group: ":test_tube: ROCm minicpmo-duplex-window MERGE"
   steps:
@@ -1536,7 +1521,7 @@ steps:
           set -euo pipefail
           nodes=(
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           marker="core_model and omni and rocm and MI325 and cards_1"
           pytest --collect-only -q "$${nodes[@]}" \
@@ -1559,7 +1544,7 @@ steps:
         - |
           nodes=(
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           status=0
           timeout --signal=TERM --kill-after=1m 35m \

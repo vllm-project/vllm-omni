@@ -30,27 +30,32 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
+# First-audio timestamp as reported by the active request backend; the
+# scope differs per backend and the printed header must not claim one:
+# - HTTP /v1/audio/speech (async_request_openai_audio_speech): client-side
+#   delivery arrival; includes the initial-burst reserve hold from #10194.
+# - HTTP openai-chat-omni audio path (async_request_openai_chat_omni_completions):
+#   client-side arrival of the first audio chunk; does not pass through the
+#   initial-burst reserve (that reserve is speech-endpoint only).
+# - WebSocket duplex backends (duplex eval / omniinteract /
+#   openai-realtime-duplex / openai-realtime-tts): the server's
+#   accepted-native-append -> first-audio measurement when the server
+#   reports ttfp_ms (engine_session stamps the origin server-monotonic;
+#   pending turns keep the latest append before first output, so
+#   overlapping user speech can shorten it; the client prefers the
+#   server number over its own receive delta), else the client receive
+#   delta.
+# - Realtime seed-TTS WS bench (run_realtime_seed_tts): the client
+#   receive delta measured from the end of reference speech; no server
+#   ttfp preference.
+# The generation-side stage metric is reported separately as AUDIO_TTFPS
+# ("Serving Time to First Packet").
 AUDIO_TTFP = "audio_ttfp"
 AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"
 AUDIO_RTF = "audio_rtf"
 AUDIO_FRAMES = "audio_frames"
 AUDIO_UNDERRUN = "audio_underrun"
-AUDIO_MAX_SINGLE_UNDERRUN = "audio_max_single_underrun"
-TOTAL_UNDERRUN = "total_underrun"
-AUDIO_UNDERRUN_EVENT_COUNT = "audio_underrun_event_count"
-AUDIO_UNDERRUN_RATIO = "audio_underrun_ratio"
-AUDIO_UNDERRUN_EVENTS_PER_MINUTE = "audio_underrun_events_per_minute"
-# CLI stems, sample keys and aggregate units share this mapping. Counts and
-# ratios must never pass through the generic latency-to-milliseconds path.
-AUDIO_CONTINUITY_METRIC_SUFFIXES = {
-    AUDIO_UNDERRUN: "_s",
-    AUDIO_MAX_SINGLE_UNDERRUN: "_s",
-    TOTAL_UNDERRUN: "_s",
-    AUDIO_UNDERRUN_EVENT_COUNT: "",
-    AUDIO_UNDERRUN_RATIO: "",
-    AUDIO_UNDERRUN_EVENTS_PER_MINUTE: "",
-}
 AUDIO_CONTINUITY_OK = "audio_continuity_ok"
 AUDIO_SKIPPED_REQUESTS = "audio_skipped_requests"
 
@@ -232,11 +237,6 @@ AUDIO_DURATION_S = METRIC_PREFIX + AUDIO_DURATION + "_s"
 AUDIO_RTF_METRIC = METRIC_PREFIX + AUDIO_RTF
 AUDIO_FRAMES_METRIC = METRIC_PREFIX + AUDIO_FRAMES
 AUDIO_UNDERRUN_S = METRIC_PREFIX + AUDIO_UNDERRUN + "_s"
-AUDIO_MAX_SINGLE_UNDERRUN_S = METRIC_PREFIX + AUDIO_MAX_SINGLE_UNDERRUN + "_s"
-TOTAL_UNDERRUN_S = METRIC_PREFIX + TOTAL_UNDERRUN + "_s"
-AUDIO_UNDERRUN_EVENT_COUNT_METRIC = METRIC_PREFIX + AUDIO_UNDERRUN_EVENT_COUNT
-AUDIO_UNDERRUN_RATIO_METRIC = METRIC_PREFIX + AUDIO_UNDERRUN_RATIO
-AUDIO_UNDERRUN_EVENTS_PER_MINUTE_METRIC = METRIC_PREFIX + AUDIO_UNDERRUN_EVENTS_PER_MINUTE
 AUDIO_CONTINUITY_OK_METRIC = METRIC_PREFIX + AUDIO_CONTINUITY_OK
 AUDIO_SKIPPED_REQUESTS_METRIC = METRIC_PREFIX + AUDIO_SKIPPED_REQUESTS
 SPEECH_STREAM_ABORTED_METRIC = METRIC_PREFIX + "speech_stream_aborted"
@@ -247,6 +247,12 @@ REALTIME_VAD_ACTIVE_SESSIONS = METRIC_PREFIX + "realtime_vad_active_sessions"
 REALTIME_VAD_INFERENCE_LATENCY_S = METRIC_PREFIX + "realtime_vad_inference_latency_s"
 REALTIME_VAD_ENDPOINT_DELAY_S = METRIC_PREFIX + "realtime_vad_endpoint_delay_s"
 REALTIME_VAD_ERRORS = METRIC_PREFIX + "realtime_vad_errors"
+
+HY_SIMULMT_QUEUE_S = METRIC_PREFIX + "hy_simulmt_queue_s"
+HY_SIMULMT_INFERENCE_S = METRIC_PREFIX + "hy_simulmt_inference_s"
+HY_SIMULMT_DELIVERY_S = METRIC_PREFIX + "hy_simulmt_delivery_s"
+HY_SIMULMT_SESSION_PENDING_HIGH_WATER = METRIC_PREFIX + "hy_simulmt_session_pending_high_water"
+HY_SIMULMT_WORK = METRIC_PREFIX + "hy_simulmt_work"
 
 # OpenAI Live (/v1/live/sessions) serving metrics.
 LIVE_ACTIVE_SESSIONS = METRIC_PREFIX + "live_active_sessions"

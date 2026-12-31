@@ -83,11 +83,17 @@ Zero and missing values have different meanings. Valid zero-duration queue obser
 
 #### Path 3: Audio modality metrics (`vllm_omni:audio_*`)
 
-`OmniModalityMetrics` registers twelve audio families with `{model_name, stage, replica}` (plus an extra `threshold_ms` / `reason` label on the two extra-cardinality Counters). Three observation sites:
+Stage diagnostics count one audio frame per sample time, across all
+channels. A single sample-major waveform such as MAGI-2 stereo may
+provide `metadata.audio.num_frames`. The counter uses it only when the
+two-dimensional waveform has that many rows. Other layouts and lists of
+audio chunks retain the last-axis convention.
+
+`OmniModalityMetrics` registers seven audio families with `{model_name, stage, replica}` (plus an extra `threshold_ms` / `reason` label on the two extra-cardinality Counters). Three observation sites:
 
 - `observe_modality_at_finalize(...)` — called from `omni_base._process_single_result` inside the existing `e2e_done` finalize guard. For `output_type == "audio"` it emits `audio_frames_total`, `audio_duration_s`, `audio_rtf` (or `audio_skipped_requests_total{reason="no_audio_data"}` when no audio was produced). Sample rate is resolved from `engine_outputs.multimodal_output` via `definitions.resolve_audio_sample_rate(...)` (fallback chain mirrors `serving_chat.py`'s audio response path).
 - `observe_audio_first_packet(...)` — called from the OpenAI SSE audio branch in `serving_chat.py` and the streaming TTS output paths in `serving_speech.py` on the first non-empty audio payload for a request. Streaming Speech observes the first PCM payload rather than a header-only WAV chunk. HTTP carries the middleware request timestamp through response generation; WebSocket uses the start of each sentence synthesis request. Non-streaming Speech does not emit TTFP and uses `e2e_request_latency_s` for overall latency instead.
-- `observe_audio_streaming_finalize(...)` — called from `serving_chat.py` and `serving_speech.py` after a streaming chunk loop exhausts normally. It runs the per-chunk player simulation from `vllm_omni/benchmarks/audio_continuity.py` to compute individual and total playback stalls, emits `audio_underrun_s`, `total_underrun_s`, event count, ratio and events per minute, plus (when total stalls stayed within the threshold) `audio_continuity_ok_total{threshold_ms}`. Per-chunk PCM byte counts and arrival timestamps are recorded by the same output paths that update TTFP. Speech records raw PCM payloads before raw/SSE/WebSocket encoding, excludes WAV headers and empty chunks, and does not emit continuity samples for failed, cancelled, or non-streaming requests.
+- `observe_audio_streaming_finalize(...)` — called from `serving_chat.py` and `serving_speech.py` after a streaming chunk loop exhausts normally. It runs the per-chunk player simulation from `vllm_omni/benchmarks/audio_continuity.py` to compute the worst-case underrun and emits `audio_underrun_s` plus (when the request stayed below the threshold) `audio_continuity_ok_total{threshold_ms}`. Per-chunk PCM byte counts and arrival timestamps are recorded by the same output paths that update TTFP. Speech records raw PCM payloads before raw/SSE/WebSocket encoding, excludes WAV headers and empty chunks, and does not emit continuity samples for failed, cancelled, or non-streaming requests.
 
 #### Path 4: Cross-stage transfer metrics (`vllm_omni:transfer_*`)
 
@@ -233,7 +239,7 @@ Labels: `{model_name, stage, replica}`.
 
 The optional breakdown and memory families are sparse by design: when an engine does not produce the source measurement, no sample is emitted. This differs from queue timings, where an explicitly measured zero is meaningful and is retained.
 
-### Audio (12)
+### Audio (7)
 
 Labels: `{model_name, stage, replica}` plus the listed extra label.
 
@@ -243,13 +249,8 @@ Labels: `{model_name, stage, replica}` plus the listed extra label.
 | `vllm_omni:audio_duration_s` | Histogram | — | Audio content duration (`audio_frames / sample_rate`) |
 | `vllm_omni:audio_rtf` | Histogram | — | Real-time factor `stage_gen_time_s / audio_duration_s` (SLO `< 1`); uses `RTF_BUCKETS` |
 | `vllm_omni:audio_frames_total` | Counter | — | Cumulative audio frames generated |
-| `vllm_omni:audio_underrun_s` | Histogram | — | Legacy maximum cumulative playback deficit; equals total stalls |
-| `vllm_omni:audio_max_single_underrun_s` | Histogram | — | Largest individual playback stall per response, in seconds |
-| `vllm_omni:total_underrun_s` | Histogram | — | Sum of playback stalls per response, excluding first-packet wait |
-| `vllm_omni:audio_underrun_event_count` | Histogram | — | Actual new stalls per response; `_sum` gives total event count |
-| `vllm_omni:audio_underrun_ratio` | Histogram | — | Total stalls / (audio content duration + total stalls), per response |
-| `vllm_omni:audio_underrun_events_per_minute` | Histogram | — | Stall count / (audio content seconds / 60), per response |
-| `vllm_omni:audio_continuity_ok_total` | Counter | `threshold_ms` | Incremented when total response stalls stay within the threshold |
+| `vllm_omni:audio_underrun_s` | Histogram | — | Per-request worst-case player deficit; `> 0` indicates listener heard silent gaps |
+| `vllm_omni:audio_continuity_ok_total` | Counter | `threshold_ms` | Incremented when the request's worst underrun stayed below `threshold_ms` |
 | `vllm_omni:audio_skipped_requests_total` | Counter | `reason` | Silent-loss counter — code2wav rejected malformed codec input and returned `200 OK` with empty audio |
 
 ### Speech streaming (2)
@@ -394,7 +395,7 @@ These intervals can overlap with other timings of the same request: the upstream
 Two more cases where an interval covers more than its name suggests:
 
 - A KV-transfer sender (a stage with `kv_transfer_criteria`) keeps the request running until the KV extraction is acknowledged, and the token-less `kv_ready` output it emits still advances the last-token timestamp. `vllm_decode_ms` therefore includes the wait for that acknowledgement.
-- `vllm_num_preemptions` counts `PREEMPTED` events. In the default (non-windowed) path, when the chunk transfer adapter moves running requests over `max_num_seqs` back to the waiting queue, it sets `PREEMPTED` without recording an event, so that wait is not counted as a preemption and stays inside prefill or decode.
+- `vllm_num_preemptions` counts `PREEMPTED` events. When the chunk coordinator moves excess running requests back to the waiting queue to respect `max_num_seqs`, it retains their KV blocks and sets their status to `WAITING`. This wait counts toward prefill or decode time without adding a preemption.
 
 The per-request `[StageRequestStats]` table is logged at `DEBUG` (for example `VLLM_LOGGING_LEVEL=DEBUG`); at `INFO` only the `[OmniTiming]` line is printed.
 
@@ -418,6 +419,3 @@ current and run-high-water replica output-queue and inflight counts. It contains
 only configured stage/replica identities; request IDs and payload data are not
 used as keys or labels. Benchmark result compaction keeps these scalar/nested
 diagnostics but still drops per-token latency lists.
-
-For playback accounting, sample populations and deterministic regression commands,
-see [Streaming audio continuity](audio_continuity_testing.md).

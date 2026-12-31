@@ -4,6 +4,10 @@ async_chunk: true
 session_mode: duplex
 duplex_session:
   max_sessions: 16
+  # Opt-in hierarchical cache: cache encoded Stage-0 system and reference-audio
+  # context embeddings across sessions.
+  model_custom_options:
+    duplex_context_caching: false
 
 trust_remote_code: true
 enable_prefix_caching: false
@@ -85,6 +89,9 @@ connectors:
       cfm_graph_precapture_at_init: true
       # CUDA reference and flow tuning is scoped in platforms.cuda.connectors.
       token2wav_n_timesteps: 5
+      # Opt-in hierarchical cache: share immutable voice prompt attention cache
+      # across sessions.
+      cfm_prompt_att_sharing: false
 
 stages:
   - stage_id: 0
@@ -283,6 +290,8 @@ platforms:
           additional_config:
             encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
             vision_resampler_max_frames: 16
+            # Native duplex drops Ngram drafts. Keep B2/B4/B8 one-token graphs on FA3.
+            ngram_single_token_graphs: true
         max_num_batched_tokens: 8192
         # Moved here from the platform-shared block; see the base stage note.
         # Duplex KV window (window_kv.py) requires prefix caching disabled.
@@ -331,6 +340,8 @@ platforms:
           prompt_lookup_min: 1
           prompt_lookup_max: 1
         async_scheduling: false
+        additional_config:
+          fused_batch_decode: false
         default_sampling_params:
           # The Talker's stop head emits this id to finish a request.
           stop_token_ids: [1]

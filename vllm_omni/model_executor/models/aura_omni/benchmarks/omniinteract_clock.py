@@ -84,7 +84,7 @@ def _load_annotation_pcm(path: Path) -> bytes:
         "pipe:1",
     ]
     try:
-        result = subprocess.run(command, capture_output=True, timeout=60, check=False)
+        result = subprocess.run(command, capture_output=True, timeout=60, check=False, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"ffmpeg timed out reading {path}") from exc
     except FileNotFoundError as exc:

@@ -361,6 +361,10 @@ You can control output modalities to specify which types of output the model sho
 | `["text", "audio"]` | Text + Audio |
 | Not specified | Text + Audio (default) |
 
+A request with `["audio"]` can also include function tools. If the model calls one,
+the response returns it in `tool_calls` and may contain no audio. Text and reasoning
+are still omitted.
+
 ### Using curl
 
 #### Text only

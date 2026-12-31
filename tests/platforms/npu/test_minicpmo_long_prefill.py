@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 pytest.importorskip("vllm_ascend")
 
@@ -15,9 +16,130 @@ from vllm_omni.platforms.npu.models import minicpmo_runner
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner, _minicpmo_mixed_long_prefill
 from vllm_omni.platforms.npu.worker import prefill_graph
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.fixture
+def thinker_runner(monkeypatch):
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage="llm", session_mode="turn", enforce_eager=False, architectures=[])
+    runner.vllm_config = SimpleNamespace(
+        model_config=runner.model_config,
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        additional_config={},
+        parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1),
+        speculative_config=SimpleNamespace(method="ngram", num_speculative_tokens=15),
+    )
+    runner.lora_config = None
+    runner.max_num_tokens = 160
+    runner._visual_a16_prefill = False
+    runner._minicpmo_rope_model = Mock(return_value=None)
+    runner._kstep_active = Mock(return_value=False)
+    runner._dummy_run = Mock()
+    monkeypatch.setattr(NPUOmniARModelRunner, "capture_model", Mock(return_value=100))
+    monkeypatch.setattr(NPUOmniARModelRunner, "_call_model", Mock(return_value="ordinary"))
+    monkeypatch.setattr(torch.npu, "synchronize", Mock())
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        ("profile_only", True),
+        ("model_config.model_stage", "talker"),
+        ("model_config.session_mode", "duplex"),
+        ("model_config.enforce_eager", True),
+        ("vllm_config.cache_config.enable_prefix_caching", False),
+        ("lora_config", object()),
+        ("vllm_config.parallel_config.world_size", 2),
+        ("vllm_config.parallel_config.data_parallel_size", 2),
+        ("vllm_config.speculative_config", None),
+        ("vllm_config.speculative_config.method", "mtp"),
+        ("vllm_config.speculative_config.num_speculative_tokens", 14),
+        ("vllm_config.additional_config", {"minicpmo_prefill_graph_startup": False}),
+        ("max_num_tokens", 159),
+        ("_visual_a16_prefill", True),
+        ("_minicpmo_rope_model.return_value", object()),
+        ("_exact_prefill_graphs", {}),
+    ],
+)
+def test_thinker_capture_guard(thinker_runner, path, value):
+    target = thinker_runner
+    *parents, field = path.split(".")
+    for parent in parents:
+        target = getattr(target, parent)
+    if path != "profile_only":
+        setattr(target, field, value)
+    assert thinker_runner.capture_model(profile_only=path == "profile_only") == 100
+    thinker_runner._dummy_run.assert_not_called()
+    torch.npu.synchronize.assert_not_called()
+
+
+def test_thinker_capture_opt_out_from_deploy(thinker_runner, tmp_path, monkeypatch):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, merge_pipeline_deploy
+    from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    deploy = tmp_path / "turn.yaml"
+    deploy.write_text(
+        f"base_config: {get_deploy_config_path('minicpmo_4_5_2device_turn.yaml')}\n"
+        "platforms:\n  npu:\n    stages:\n      - stage_id: 0\n        engine_extras:\n"
+        '          additional_config:\n            minicpmo_prefill_graph_startup: "false"\n',
+        encoding="utf-8",
+    )
+    config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
+    thinker = merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)[0].yaml_engine_args
+    assert thinker["speculative_config"]["num_speculative_tokens"] == 15
+    thinker_runner.vllm_config.additional_config = thinker["additional_config"]
+    assert thinker_runner.capture_model() == 100
+    thinker_runner._dummy_run.assert_not_called()
+
+
+@pytest.mark.parametrize(("stage", "value"), [("llm", "invalid"), ("tts", False), ("code2wav", False)])
+def test_invalid_prefill_graph_startup(thinker_runner, stage, value):
+    from vllm_omni.platforms.npu.models import minicpmo_4_5_code2wav
+
+    thinker_runner.vllm_config.additional_config = {"minicpmo_prefill_graph_startup": value}
+    thinker_runner.model_config.model_stage = stage
+    with pytest.raises(ValueError, match="minicpmo_prefill_graph_startup"):
+        if stage == "code2wav":
+            model = SimpleNamespace(backend=None, vllm_config=thinker_runner.vllm_config)
+            minicpmo_4_5_code2wav._patched_build_backend(model)
+        else:
+            thinker_runner.capture_model()
+
+
+@pytest.mark.parametrize(("after", "expected"), [(80, 120), (110, 100)])
+def test_thinker_capture_dummy_hook(thinker_runner, monkeypatch, after, expected):
+    monkeypatch.setattr(prefill_graph, "THINKER_PREFILL_LENGTHS", range(128, 145))
+    thinker_runner.max_num_tokens = 144
+    capture = Mock()
+    monkeypatch.setattr(prefill_graph, "capture_thinker_prefills", capture)
+    monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(100,), (after,)]))
+
+    def dummy_run(size, *, skip_eplb):
+        assert size == 144 and skip_eplb
+        for dummy in (False, True, True):
+            batch = SimpleNamespace(is_dummy=dummy, has_prefill=False)
+            assert thinker_runner._call_model({}, input_batch=batch, batch_desc=None) == "ordinary"
+            assert capture.call_count == int(dummy)
+
+    thinker_runner._dummy_run.side_effect = dummy_run
+    assert thinker_runner.capture_model() == expected
+    capture.assert_called_once_with(thinker_runner)
+    assert not thinker_runner._capture_thinker_prefills
+
+
+def test_thinker_capture_resets_flag_on_error(thinker_runner, monkeypatch):
+    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (100,))
+    thinker_runner._dummy_run.side_effect = RuntimeError("dummy failed")
+    with pytest.raises(RuntimeError, match="dummy failed"):
+        thinker_runner.capture_model()
+    assert not thinker_runner._capture_thinker_prefills
 
 
 @pytest.mark.parametrize(
