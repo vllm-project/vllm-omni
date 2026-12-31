@@ -19,7 +19,7 @@ globally.
 | `image_sparsity` | finite, `[0, 1]` | Reference-image block sparsity for MiniMax-H3 and MAGI-2. Default `0` keeps image blocks dense. See [packet KV](../parallelism/mindiesd.md#minimax-h3-reference-images-and-packet-kv). |
 | `start_step` | integer, `>= 0` | Number of early denoise steps kept dense |
 | `end_step` | integer, `>= 0` | Number of final denoise steps kept dense (tail fallback) |
-| `precision` | `"bf16"`, `"fp16"`, `"fp8"`, `"mix"`, `"mxfp8"` | Kernel precision mode; default `"bf16"`. The distributed executor supports only the combinations below |
+| `precision` | `"bf16"`, `"fp16"`, `"fp8"`, `"mix"`, `"mxfp8"`, `"mxfp4"` | Default `"bf16"`. The `"mxfp4"` setting here requires MAGI-2 grouped attention. The distributed executor supports only the combinations below. |
 | `sparse_type` | `"rf_v2"`, `"rf_v3"` | BF16 sparse algorithm; default `"rf_v2"`; quantized modes use `"rf_v3"` |
 | `bsa_backend` | `"cann"`, `"eagle"`, optional | Sparse provider; the distributed executor resolves and validates it from algorithm and precision |
 | `parallel` | typed object, optional | MiniMax-H3 full MindIE-SD distributed executor controls |
@@ -94,13 +94,20 @@ backend still requires equal Q/K/V shapes, restores padding and returns one
 tensor. Its dense fallback remains unchanged.
 
 Select `RAINFUSION_ATTN` with `block_sparse.precision` set to `bf16` on
-A2/A3 or `mix` on Ascend 950. BF16 defaults to RF-v2 and accepts explicit
-`sparse_type="rf_v3"`. Mixed precision requires RF-v3. Leave `bsa_backend`
-unset. MindIE-SD selects the kernel. Install a build with [GQA and
-LSE](https://gitcode.com/Ascend/MindIE-SD/pull/1299) in `sparse_attention`.
-External sinks with `mix` require [mode 6](https://gitcode.com/Ascend/MindIE-SD/pull/1295)
-on both full and sparse steps. Set `sparsity` in [0, 1).
-Zero selects all blocks in
+A2/A3 or `mix` or `mxfp4` on Ascend 950. BF16 defaults to RF-v2 and
+also accepts `sparse_type="rf_v3"`. Both quantized modes use RF-v3.
+Leave `bsa_backend` unset. Install MindIE-SD with [GQA and LSE](https://gitcode.com/Ascend/MindIE-SD/pull/1299)
+in `sparse_attention`.
+
+- `mix` uses INT8 Q/K and FP8 V with [mode 6](https://gitcode.com/Ascend/MindIE-SD/pull/1295).
+- `mxfp4` uses Eagle quantized block sparse attention (EQBSA) mode 4.
+  It quantizes Q, K and V independently of model weights and the KV cache.
+  Install matching MindIE-SD Python, plugin, host and device components with
+  MXFP4 grouped attention and FP32 LSE support. Startup checks this path
+  before loading weights. MXFP4 uses approximate softmax weights, so the
+  output and LSE can differ from `mix` even with every block visible.
+
+Set `sparsity` in [0, 1). Zero selects all blocks in
 original token order. The model applies each head's attention sink once
 using the LSE of the same visible keys. This path has no Flash fallback.
 Reference images and clips stay dense by default. With positive

@@ -128,13 +128,18 @@ def check_rainfusion_runtime(config: RainFusionConfig) -> None:
     k = torch.zeros((128, 1, 128), dtype=q.dtype, device=q.device)
     try:
         _, lse = rainfusion_with_lse(q, k, torch.ones_like(k), config=config, grid=(1, 8, 16))
-        if not torch.allclose(lse, torch.full_like(lse, math.log(128)), atol=1e-3, rtol=0):
-            raise RuntimeError("Expected natural-log LSE for 128 visible keys")
-    except (RuntimeError, TypeError, ValueError) as exc:
+    except Exception as exc:
         raise RuntimeError(
             f"MindIE-SD RainFusion LSE probe failed for {config.precision}, inner_precise={config.inner_precise}. "
-            "Check the matching Python API, plugin, host library and device kernels."
+            "Install matching Python, plugin, host and device components with GQA and LSE for this precision."
         ) from exc
+    expected = math.log(128)
+    if config.precision == "mxfp4":
+        fp16_shift = 1.9599609375
+        fp4_exp_zero = 6
+        expected += math.log(fp4_exp_zero) - fp16_shift
+    if not torch.allclose(lse, torch.full_like(lse, expected), atol=1e-3, rtol=0):
+        raise RuntimeError(f"MindIE-SD RainFusion LSE probe failed for {config.precision}. Expected LSE {expected}.")
 
 
 def _fused_attention(

@@ -34,15 +34,18 @@ pytestmark = [
 ]
 
 
-@pytest.fixture
-def rf(monkeypatch):
+@pytest.fixture(params=["default", "mxfp4"] if os.getenv("MAGI2_TEST_EQBSA_EXTENDED") == "1" else ["default"])
+def rf(request, monkeypatch):
     if not torch.npu.is_available():
         pytest.skip("Requires an Ascend NPU")
     monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
     torch.manual_seed(42)
-    spec = AttentionSpec(
-        backend="RAINFUSION_ATTN", block_sparse={"precision": "mix" if is_a5() else "bf16", "sparsity": 0.0}
-    )
+    precision = "mix" if is_a5() else "bf16"
+    if request.param == "mxfp4":
+        if not is_a5():
+            pytest.skip("MXFP4 EQBSA requires Ascend 950")
+        precision = "mxfp4"
+    spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"precision": precision, "sparsity": 0.0})
     return RainFusionConfig.from_gqa_spec(spec)
 
 
@@ -71,7 +74,10 @@ def test_rf_lse_counts_valid_tokens(rf, rows):
         assert dispatch.call_args.kwargs["return_lse"]
         assert dispatch.call_args.kwargs["plan"].video_spans is None
     assert lse.shape == (8, rows) and lse.dtype == torch.float32
-    torch.testing.assert_close(lse.cpu(), torch.full((8, rows), math.log(rows)), atol=0.001, rtol=0)
+    expected = math.log(rows)
+    if rf.precision == "mxfp4":
+        expected += math.log(6) - torch.tensor(1.96, dtype=torch.float16, device="cpu").item()
+    torch.testing.assert_close(lse.cpu(), torch.full((8, rows), expected), atol=0.001, rtol=0)
     torch.testing.assert_close(
         out.float().cpu(), torch.ones_like(q, dtype=torch.float32, device="cpu"), atol=0.01, rtol=0
     )
@@ -201,3 +207,17 @@ def test_rf_probe_rejects_old_and_invalid_lse(rf, monkeypatch):
     monkeypatch.setattr(mindiesd, "sparse_attention", invalid)
     with pytest.raises(RuntimeError, match="LSE probe failed"):
         check_rainfusion_runtime(rf)
+
+    if rf.precision == "mxfp4":
+        from functools import wraps
+
+        from mindiesd.utils import ParametersInvalid
+
+        @wraps(invalid)
+        def unsupported(*args, **kwargs):
+            raise ParametersInvalid("Only mix is supported")
+
+        monkeypatch.setattr(mindiesd, "sparse_attention", unsupported)
+        with pytest.raises(RuntimeError, match="mxfp4, inner_precise=4") as caught:
+            check_rainfusion_runtime(rf)
+        assert isinstance(caught.value.__cause__, ParametersInvalid)

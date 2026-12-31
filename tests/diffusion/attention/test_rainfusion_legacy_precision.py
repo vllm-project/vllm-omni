@@ -173,7 +173,21 @@ def test_shared_grouped_rejects_implicit_precision(monkeypatch):
         rainfusion_attn.rainfusion_attention(q, k, k, config=cfg, plan=RainFusionPlan(128), return_lse=True)
 
 
-@pytest.mark.parametrize("precision, mode", [("bf16", 0), ("mix", 6)])
+def test_mxfp4_block_precision_requires_grouped_attention():
+    with pytest.raises(ValueError, match="grouped RainFusion"):
+        RainFusionAttentionImpl(
+            num_heads=2, head_size=128, softmax_scale=128**-0.5, backend_kwargs={"precision": "mxfp4"}
+        )
+
+
+def test_mxfp4_does_not_enable_distributed_sparse_attention():
+    with pytest.raises(ValueError, match="Unsupported MindIE parallel"):
+        AttentionSpec(
+            backend="RAINFUSION_ATTN", block_sparse={"precision": "mxfp4", "sparse_type": "rf_v3", "parallel": {}}
+        )
+
+
+@pytest.mark.parametrize("precision, mode", [("bf16", 0), ("mix", 6), ("mxfp4", 4)])
 def test_shared_grouped_local_heads_and_lse(monkeypatch, precision, mode):
     q = torch.zeros((1, 257, 16, 128), dtype=torch.bfloat16)
     k = q[:, :, :2]
@@ -220,6 +234,7 @@ def test_shared_grouped_local_heads_and_lse(monkeypatch, precision, mode):
         ({"sparse_type": "rf_v3"}, ("rf_v3", None, 0)),
         ({"sparse_type": "rf_v2"}, ("rf_v2", None, 0)),
         ({"precision": "mix"}, ("rf_v3", None, 6)),
+        ({"precision": "mxfp4"}, ("rf_v3", None, 4)),
     ],
 )
 def test_grouped_config_defaults_are_local_to_the_grouped_route(options, expected):
@@ -235,6 +250,8 @@ def test_grouped_config_defaults_are_local_to_the_grouped_route(options, expecte
     "options",
     [
         {"sparse_type": "rf_v2", "precision": "mix"},
+        {"sparse_type": "rf_v2", "precision": "mxfp4"},
+        {"precision": "mxfp4", "bsa_backend": "eagle"},
         {"sparse_type": "rf_v2", "bsa_backend": "cann"},
         {"sparse_type": "rf_v3", "bsa_backend": "cann"},
         {"parallel": {}},

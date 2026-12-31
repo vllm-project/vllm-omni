@@ -264,8 +264,8 @@ def _validate_base_topology(od_config: OmniDiffusionConfig) -> tuple[int, RainFu
 
         if not current_omni_platform.is_npu() or not od_config.enforce_eager:
             raise ValueError("MAGI-2 RainFusion requires eager execution on Ascend NPUs")
-        if (rainfusion.precision == "mix") != is_a5():
-            raise ValueError("MAGI-2 RainFusion requires mix on Ascend 950 or bf16 on A2/A3")
+        if (rainfusion.precision in ("mix", "mxfp4")) != is_a5():
+            raise ValueError("MAGI-2 RainFusion requires mix or mxfp4 on Ascend 950 or bf16 on A2/A3")
     if hsdp_dp and getattr(od_config, "cache_backend", None) not in (None, "none"):
         raise ValueError("MAGI-2 HSDP-DP does not share request cache decisions")
     return sp, rainfusion

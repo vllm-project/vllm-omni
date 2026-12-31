@@ -50,6 +50,8 @@ _INPUT_LAYOUT = "BSND"
 # A5 devices the kernel is routed to rf_v3, which overrides this anyway.
 _INNER_PRECISE = 0
 
+_GQA_INNER_PRECISE = {"bf16": 0, "mix": 6, "mxfp4": 4}
+
 _WRONG_PLATFORM = (
     "RAINFUSION_ATTN runs the MindIE-SD rf_v2 kernel and is available on Ascend NPU only. "
     "Select FLASH_ATTN or TORCH_SDPA on this platform."
@@ -152,8 +154,8 @@ class RainFusionConfig:
     def from_gqa_spec(cls, spec: AttentionSpec) -> RainFusionConfig:
         """Resolve the grouped BSND route once, without changing legacy backend defaults."""
         options = spec.block_sparse
-        if options is None or options.precision not in ("bf16", "mix"):
-            raise ValueError("RainFusion GQA requires block_sparse.precision=bf16 or mix")
+        if options is None or options.precision not in _GQA_INNER_PRECISE:
+            raise ValueError("RainFusion GQA requires block_sparse.precision=bf16, mix or mxfp4")
         if options.parallel is not None or options.skip_layer_indices:
             raise ValueError("RainFusion GQA does not support block_sparse.parallel or skip_layers")
         if options.sparsity is None or not 0 <= options.sparsity < 1:
@@ -161,11 +163,13 @@ class RainFusionConfig:
         kwargs = spec.backend_kwargs() or {}
         if options.bsa_backend is not None:
             raise ValueError("Leave block_sparse.bsa_backend unset for GQA. MindIE-SD selects the implementation.")
-        mixed = options.precision == "mix"
-        kwargs.setdefault("sparse_type", "rf_v3" if mixed else "rf_v2")
-        if mixed and kwargs["sparse_type"] != "rf_v3":
-            raise ValueError("RainFusion GQA with mix requires rf_v3")
-        return replace(cls.from_backend_kwargs(kwargs), inner_precise=6 if mixed else 0, grouped=True)
+        quantized = options.precision != "bf16"
+        kwargs.setdefault("sparse_type", "rf_v3" if quantized else "rf_v2")
+        if quantized and kwargs["sparse_type"] != "rf_v3":
+            raise ValueError(f"RainFusion GQA with {options.precision} requires rf_v3")
+        return replace(
+            cls.from_backend_kwargs(kwargs), inner_precise=_GQA_INNER_PRECISE[options.precision], grouped=True
+        )
 
     @property
     def enabled(self) -> bool:
@@ -210,11 +214,12 @@ def require_gqa_api(config: RainFusionConfig) -> None:
 def _validate_gqa_inputs(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, config: RainFusionConfig) -> None:
     if config.bsa_backend is not None:
         raise ValueError("Grouped attention delegates backend selection to MindIE-SD")
-    if type(config.inner_precise) is not int or not (
-        (config.sparse_type in ("rf_v2", "rf_v3") and config.precision == "bf16" and config.inner_precise == 0)
-        or (config.sparse_type == "rf_v3" and config.precision == "mix" and config.inner_precise == 6)
+    if (
+        type(config.inner_precise) is not int
+        or config.inner_precise != _GQA_INNER_PRECISE.get(config.precision)
+        or (config.sparse_type != "rf_v3" and (config.sparse_type, config.precision) != ("rf_v2", "bf16"))
     ):
-        raise ValueError("RainFusion GQA requires RF-v2 BF16 or RF-v3 BF16/mix")
+        raise ValueError("RainFusion GQA requires RF-v2 BF16 or RF-v3 BF16/mix/MXFP4")
     if (
         q.ndim != 4
         or k.ndim != 4
@@ -442,6 +447,11 @@ class RainFusionAttentionImpl(AttentionImpl):
         self.softmax_scale = softmax_scale
         self.qkv_layout = qkv_layout
         self.rainfusion = RainFusionConfig.from_backend_kwargs(backend_kwargs)
+        if self.rainfusion.precision == "mxfp4":
+            raise ValueError(
+                "block_sparse.precision=mxfp4 requires grouped RainFusion. "
+                "For Wan2.2 use diffusion_kv_cache_dtype=mxfp4."
+            )
         self.layer_idx = _try_extract_layer_index(prefix)
 
         if self.rainfusion.enabled:
