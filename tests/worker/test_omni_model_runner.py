@@ -1364,7 +1364,7 @@ def test_real_step_activates_loras_per_token_and_logits_row(num_drafts, expected
     adapter = LoRARequest("adapter", 7, "/unused")
     runner.lora_state.add_request("with-adapter", 0, adapter)
     runner.lora_state.add_request("base", 1, None)
-    runner.gather_batch_req_state = MagicMock(return_value=(object(), None))
+    runner.gather_batch_req_state = MagicMock(return_value=(SimpleNamespace(has_prefill=True), None))
     runner._adjust_dispatch_token_count = lambda _state, num_toks, max_query_len: (num_toks, max_query_len)
     batch_desc = BatchExecutionDescriptor(
         CUDAGraphMode.NONE, num_tokens=4, num_reqs=2, max_query_len=3, num_active_loras=1

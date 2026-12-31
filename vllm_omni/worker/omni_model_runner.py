@@ -1072,7 +1072,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # Encoder-decoder models: disable compilation when encoder inputs
         # are scheduled (dynamic cross-attention cache updates).
         skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
-        if batch_req_state is not None:
+        if batch_req_state is not None and batch_req_state.has_prefill:
             skip_compiled = skip_compiled or self._requires_eager_prefill(batch_req_state)
         decode_guard = getattr(self.model_state, "can_replay_decode", None)
         if decode_guard is not None and not dummy_run and not getattr(self, "_exclude_full_graph", True):
