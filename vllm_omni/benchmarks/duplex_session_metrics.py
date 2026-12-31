@@ -510,6 +510,19 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
     print("=" * 50)
 
 
+def _missing_unit_counts(expected: int) -> dict[str, int]:
+    """Start with the clip budget. Only valid, distinct receipts move out of missing."""
+    first = int(expected > 0)
+    return {
+        "first_units_on_time": 0,
+        "first_units_late": 0,
+        "first_units_missing": first,
+        "subsequent_units_on_time": 0,
+        "subsequent_units_late": 0,
+        "subsequent_units_missing": expected - first,
+    }
+
+
 def failed_unit_metrics(expected: int) -> dict[str, object]:
     return {
         "unit_lags_s": [],
@@ -517,16 +530,17 @@ def failed_unit_metrics(expected: int) -> dict[str, object]:
         "units_completed": 0,
         "units_on_time": 0,
         "units_missed": expected,
+        **_missing_unit_counts(expected),
         "sessions_failed": 1,
     }
 
 
 def _wall_clock_lags(
     collector: EventCollector, expected: int, period_ms: int, packet_ms: int, clip_end_us: int
-) -> tuple[list[float], int]:
+) -> tuple[dict[int, float], int]:
     """Map client audio time to the last packet needed to run each model unit."""
     seen: set[int] = set()
-    lags = []
+    lags: dict[int, float] = {}
     errors = 0
     for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
         if event.get("type") != "input_audio_buffer.unit_done" or event.get("decision") not in {"listen", "speak"}:
@@ -539,8 +553,8 @@ def _wall_clock_lags(
         # Bound the receipt before indexing sends, which also include drain packets.
         if end_us > clip_end_us:
             continue
-        number = (end_us - 1) // (period_ms * 1000)
-        if number >= expected or number in seen:
+        number = (end_us - 1) // (period_ms * 1000) + 1
+        if number > expected or number in seen:
             continue
         seen.add(number)
         packet = (end_us - 1) // (packet_ms * 1000)
@@ -549,18 +563,18 @@ def _wall_clock_lags(
             continue
         ready = collector.client_appends[packet]["sent_at_s"]
         if end_us % (period_ms * 1000):
-            if number != expected - 1 or end_us != clip_end_us or collector.commit_sent_at_s is None:
+            if number != expected or end_us != clip_end_us or collector.commit_sent_at_s is None:
                 errors += 1
                 continue
             ready = max(ready, collector.commit_sent_at_s)
         if arrived < ready:
             errors += 1
             continue
-        lags.append(arrived - ready)
+        lags[number] = arrived - ready
     return lags, errors
 
 
-def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) -> list[float]:
+def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) -> dict[int, float]:
     lags: dict[int, float] = {}
     for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
         if event.get("type") != "input_audio_buffer.processed":
@@ -578,7 +592,7 @@ def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) 
                 lag = arrived - collector.client_appends[number - 1]["sent_at_s"]
                 if lag >= 0:
                     lags[number] = lag
-    return list(lags.values())
+    return lags
 
 
 def collect_unit_metrics(
@@ -600,14 +614,23 @@ def collect_unit_metrics(
         if clip_end_us is None:
             raise ValueError("Wall-clock unit metrics require the transmitted clip end")
         lags, timing_errors = _wall_clock_lags(collector, expected, period_ms, packet_ms, clip_end_us)
-    missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags)
+    # A missing first receipt must not promote the next unit to first.
+    counts = _missing_unit_counts(expected)
+    deadline_s = period_ms / 1000
+    for number, lag in lags.items():
+        group = "first" if number == 1 else "subsequent"
+        outcome = "late" if lag > deadline_s else "on_time"
+        counts[f"{group}_units_missing"] -= 1
+        counts[f"{group}_units_{outcome}"] += 1
+    on_time = counts["first_units_on_time"] + counts["subsequent_units_on_time"]
     return {
-        "unit_lags_s": lags,
+        **counts,
+        "unit_lags_s": list(lags.values()),
         **({"unit_timing_errors": timing_errors} if timing_errors else {}),
         "units_expected": expected,
         "units_completed": len(lags),
-        "units_on_time": expected - missed,
-        "units_missed": missed,
+        "units_on_time": on_time,
+        "units_missed": expected - on_time,
         "sessions_failed": 0,
     }
 
@@ -619,7 +642,15 @@ def _unit_summary(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
     expected = sum(n for row in rows if isinstance(n := row.get("units_expected"), int))
     missed = sum(n for row in rows if isinstance(n := row.get("units_missed"), int))
     errors = sum(n for row in rows if isinstance(n := row.get("unit_timing_errors"), int))
+    # Older saved sessions lack unit positions. Avoid a partial split on resume.
+    unit_rows = [row for row in rows if "units_expected" in row]
+    fields = _missing_unit_counts(0).keys()
+    counts = {}
+    if all(fields <= row.keys() for row in unit_rows):
+        for key in fields:
+            counts[key] = sum(n for row in unit_rows if isinstance(n := row.get(key), int))
     return {
+        **counts,
         **({"unit_timing_errors": errors} if errors else {}),
         "unit_lag_s": {
             "count": len(values),
