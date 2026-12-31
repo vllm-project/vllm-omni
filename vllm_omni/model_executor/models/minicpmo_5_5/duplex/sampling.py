@@ -3,6 +3,7 @@
 """Two-way turn decisions and within-unit text sampling."""
 
 import math
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -55,14 +56,21 @@ def _control_index(ids: tuple[int, ...], device: torch.device) -> torch.Tensor:
 
 
 class SpokenHistory:
-    """Session-local dense set of IDs for the worker's replayable token list."""
+    """Session-local dense set of IDs for the worker's replayable token list.
+
+    While cached, only append() may mutate the list. Restore or reset by
+    replacing state.generated_tokens so for_session() rebuilds the cache.
+    """
 
     def __init__(self, tokens: list[int], window: int, logits: torch.Tensor):
+        if window <= 0:
+            raise ValueError("Spoken history window must be positive")
         self.tokens = tokens
         self.window = window
-        self.unique = list(dict.fromkeys(tokens[-window:]))
+        self.counts = Counter(tokens[-window:])
+        self.unique = list(self.counts)
         self.slots = {token: i for i, token in enumerate(self.unique)}
-        self.buffer = logits.new_empty(min(window, logits.numel()), dtype=torch.long)
+        self.buffer = logits.new_empty(min(window, logits.shape[-1]), dtype=torch.long)
         if self.unique:
             self.ids.copy_(index_to_device(self.unique, logits.device))
 
@@ -89,9 +97,13 @@ class SpokenHistory:
 
     def append(self, token: int) -> None:
         self.tokens.append(token)
+        self.counts[token] += 1
         expired = self.tokens[-self.window - 1] if len(self.tokens) > self.window else None
         del self.tokens[: -self.window]
-        if expired is not None and expired not in self.tokens:
+        if expired is not None:
+            self.counts[expired] -= 1
+        if expired is not None and not self.counts[expired]:
+            del self.counts[expired]
             slot = self.slots.pop(expired)
             if token not in self.slots:
                 self._write(slot, token)
@@ -112,6 +124,10 @@ class SpokenHistory:
 def _penalize(logits: torch.Tensor, history: list[int] | SpokenHistory, options: DuplexOptions) -> None:
     if not options.repetition_window_size or options.repetition_penalty == 1:
         return
+    if isinstance(history, SpokenHistory) and (
+        history.window != options.repetition_window_size or history.buffer.device != logits.device
+    ):
+        history = history.tokens
     if isinstance(history, SpokenHistory):
         if not history.unique:
             return

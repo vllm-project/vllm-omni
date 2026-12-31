@@ -267,13 +267,23 @@ def test_spoken_history_restore_and_session_lifetime(model):
     first = SpokenHistory.for_session(state, logits)
     assert first.ids.tolist() == [2, 3]
     assert SpokenHistory.for_session(state, logits) is first
+    first.append(4)
+    assert state.generated_tokens == [3, 4]
+    assert sorted(first.ids.tolist()) == [3, 4]
+    state.options = DuplexOptions(repetition_window_size=1)
+    resized = SpokenHistory.for_session(state, logits)
+    resized.append(5)
+    assert state.generated_tokens == [5]
+    assert resized.ids.tolist() == [5]
     state.generated_tokens = [4, 4]
     assert SpokenHistory.for_session(state, logits).ids.tolist() == [4]
     other = model._minicpmo45_duplex_state_for_row(1)
     assert SpokenHistory.for_session(other, logits).ids.numel() == 0
     buffer = weakref.ref(state.spoken_history.buffer)
     del state
-    model._minicpmo45_duplex_data_plane_helper.sessions.pop("plain")
+    model.thinker = SimpleNamespace()
+    model._minicpmo45_duplex_request_sessions = {"request": "plain"}
+    model.on_requests_finished(["request"])
     assert buffer() is None
     assert model._minicpmo45_duplex_state_for_row(1) is other
 
@@ -298,6 +308,39 @@ def test_spoken_sampling_reuses_buffer(model, row):
     assert model._sample_unit(scores, meta, row) == 12
     assert state.spoken_history.buffer is buffer
     assert state.spoken_history.ids.tolist() == [11, 12]
+
+
+def test_spoken_history_direct_caller():
+    logits = torch.ones(5)
+    with pytest.raises(ValueError, match="positive"):
+        SpokenHistory([1], 0, logits)
+    history = SpokenHistory([1, 2], 2, logits)
+    _penalize(logits, history, DuplexOptions(repetition_window_size=1, repetition_penalty=2))
+    assert logits.tolist() == [1, 1, 0.5, 1, 1]
+
+
+def test_spoken_history_penalty_toggle(model):
+    state = model._minicpmo45_duplex_state_for_row(0)
+    meta = SimpleNamespace(output_token_ids=[[SAMPLER.speak]], generators={})
+    scores = torch.zeros(13)
+    for penalty, preferred, expected in [(2, 11, 11), (1, 12, 12), (2, 12, 11)]:
+        state.options = DuplexOptions(
+            temperature=0, slot_protocol=False, repetition_window_size=1, repetition_penalty=penalty
+        )
+        scores[11:13] = 8
+        scores[preferred] = 9
+        assert model._sample_unit(scores, meta, 0) == expected
+        assert state.generated_tokens == [expected]
+        assert (state.spoken_history is None) == (penalty == 1)
+
+
+@pytest.mark.parametrize("row,generated", [(0, [1, 3]), (1, [0]), (1, [1, 2]), (1, [0, 4, 5, 8])])
+def test_non_spoken_steps_skip_history(model, row, generated):
+    meta = SimpleNamespace(output_token_ids=[generated, generated], generators={})
+    model._sample_unit_token(torch.zeros(13), meta, row)
+    state = model._minicpmo45_duplex_state_for_row(row)
+    assert not hasattr(state, "spoken_history")
+    assert state.generated_tokens == []
 
 
 def test_tool_spoken_penalties(model):

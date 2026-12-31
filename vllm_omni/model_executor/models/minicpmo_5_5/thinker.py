@@ -440,15 +440,22 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
-        history = SpokenHistory.for_session(state, logits)
         if state.tools_enabled:
             decoder = self.slot_decoder
+            history = None
+            if (
+                decoder.spoken_end not in generated
+                and generated[-1] not in (sampler.listen, sampler.chunk_eos)
+                and not must_end_spoken(generated, sampler.turn_eos, options)
+            ):
+                history = SpokenHistory.for_session(state, logits)
             token = decoder.sample(logits, generated, sampler, options, generator, history)
-            if token == decoder.spoken_end or decoder.spoken_end in generated:
+            if history is None or token == decoder.spoken_end:
                 return token
         else:
             if must_end_spoken(generated, sampler.turn_eos, options):
                 return sampler.chunk_eos
+            history = SpokenHistory.for_session(state, logits)
             slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
             token = sampler.text(logits, options, history, slots, generator, self._sampling_graphs)
         if token not in sampler.controls and options.repetition_window_size:
