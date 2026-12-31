@@ -103,6 +103,27 @@ def test_turbo_request_counts_evaluations_and_preserves_sigma_grid(filename, tas
         pipeline._validate_turbo_sampling(sampling, spec)
 
 
+@pytest.mark.parametrize(
+    "deploy_name",
+    ["minimax_h3_disaggregated_turbo.yaml", "minimax_h3_disaggregated_turbo_nixl.yaml"],
+)
+def test_disaggregated_turbo_defaults_match_four_step_adapter(deploy_name: str) -> None:
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+    from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    deploy = load_deploy_config(get_deploy_config_path(deploy_name))
+    stages = merge_pipeline_deploy(OMNI_PIPELINES["minimax_h3_disaggregated"], deploy)
+    sampling = OmniDiffusionSamplingParams(**stages[1].yaml_extras["default_sampling_params"])
+    spec = _spec("minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors")
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    pipeline.default_video_shift = 12.0
+    pipeline.default_audio_shift = 3.0
+    pipeline._validate_turbo_sampling(sampling, spec)
+
+
 def test_task_family_decides_supported_tasks() -> None:
     fl2v = _spec("minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors")
     ref2v = _spec("minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors")

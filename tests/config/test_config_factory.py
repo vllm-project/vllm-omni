@@ -2312,7 +2312,7 @@ stages:
         assert stages[1].yaml_engine_args["inline_diffusion"] is True
         sampling = stages[1].yaml_extras["default_sampling_params"]
         if "turbo" in deploy_name:
-            assert sampling["num_inference_steps"] == 5
+            assert sampling["num_inference_steps"] == 4
             assert sampling["extra_args"] == {"flow_shift": 6.0, "audio_flow_shift": 3.0}
         else:
             assert sampling["num_inference_steps"] == 50
@@ -2322,9 +2322,6 @@ stages:
         assert turbo_stages[0].yaml_engine_args["model_arch"] == stages[0].yaml_engine_args["model_arch"]
         assert turbo_stages[1].yaml_engine_args["model_loaded"] == stages[1].yaml_engine_args["model_loaded"]
         assert turbo_stages[0].yaml_engine_args["hf_overrides"] == stages[0].yaml_engine_args["hf_overrides"]
-        turbo_sampling = turbo_stages[1].yaml_extras["default_sampling_params"]
-        assert turbo_sampling["num_inference_steps"] == 5
-        assert turbo_sampling["extra_args"] == {"flow_shift": 6.0, "audio_flow_shift": 3.0}
 
     @pytest.mark.parametrize(
         ("deploy_name", "pipeline_key"),
