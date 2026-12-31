@@ -2750,8 +2750,10 @@ def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
 
     hooks = []
 
-    def fake_apply(block, next_block, device, stream, pin_memory, *, materialization_probe_tensor):
-        hook = SimpleNamespace(
+    def fake_apply(block, next_block, device, stream, pin_memory, *, materialization_probe_tensor, pin_budget=None):
+        assert pin_budget is None
+        # The hook ring stores weak references to its predecessors.
+        hook = Mock(
             block=block,
             next_block=next_block,
             device=device,
