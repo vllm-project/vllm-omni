@@ -222,7 +222,9 @@ def test_offloaded_blocks_compute_their_own_modulation(tiny_transformer):
 @pytest.mark.parametrize("ring_degree", [1, 2])
 @pytest.mark.parametrize("lengths", [(3, 1), (1, 3), (2, 2)])
 @pytest.mark.parametrize("has_masks", [True, False])
-def test_cfg_batching_pads_prompts_only_if_the_padding_is_masked(ring_degree, lengths, has_masks):
+def test_cfg_batching_pads_prompts_only_if_the_padding_is_masked(monkeypatch, ring_degree, lengths, has_masks):
+    pad, paddings = torch.nn.functional.pad, []
+    monkeypatch.setattr(torch.nn.functional, "pad", lambda x, size: paddings.append(size[-1]) or pad(x, size))
     pipeline = QwenImagePipeline.__new__(QwenImagePipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.transformer = SimpleNamespace(parallel_config=SimpleNamespace(ring_degree=ring_degree))
@@ -241,6 +243,7 @@ def test_cfg_batching_pads_prompts_only_if_the_padding_is_masked(ring_degree, le
     if (ring_degree > 1 or not has_masks) and lengths[0] != lengths[1]:
         assert merged is None
     else:
+        assert paddings == [2] * (2 if lengths[0] != lengths[1] else 0)
         if has_masks:
             assert merged[0]["encoder_hidden_states_mask"].sum(1).tolist() == list(lengths)
         assert merged[0]["encoder_hidden_states"].shape == (2, max(lengths), 8)

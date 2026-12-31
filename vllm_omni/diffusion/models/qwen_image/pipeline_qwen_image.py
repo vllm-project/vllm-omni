@@ -296,8 +296,9 @@ class QwenImagePipeline(
         for kwargs in branches:
             embeds, mask = kwargs["encoder_hidden_states"], kwargs["encoder_hidden_states_mask"]
             padding = length - embeds.shape[1]
-            embeds = nn.functional.pad(embeds, (0, 0, 0, padding))
-            mask = nn.functional.pad(mask, (0, padding))
+            if padding > 0:
+                embeds = nn.functional.pad(embeds, (0, 0, 0, padding))
+                mask = nn.functional.pad(mask, (0, padding))
             padded.append(
                 kwargs | {"encoder_hidden_states": embeds, "encoder_hidden_states_mask": mask, "txt_seq_lens": [length]}
             )
