@@ -1130,6 +1130,8 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     dlo_use_allgather: bool = True
     dlo_chunk_size_mb: int = Field(default=64, gt=0, strict=True)
     dlo_resident_layers: int = Field(default=0, ge=0)
+    mh_moe_num_head_groups: int = Field(default=0, ge=0)
+    mh_moe_prefetch_overlap_layers: int = Field(default=0, strict=True)
     host_weight_runtime_mode: Literal["disabled", "preferred", "required"] = "disabled"
     host_weight_runtime_root: str | None = None
     dlo_host_registration_limit_gib: float = Field(default=0.0, ge=0)
@@ -1509,7 +1511,7 @@ _DIFFUSION_MOVED_SHARED_FIELDS = frozenset(
 )
 # Runtime-populated OmniDiffusionConfig state (init=False) that is never
 # user-configurable and therefore not part of the projection.
-_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env", "weight_sharing"})
+_DIFFUSION_INTERNAL_FIELDS = frozenset({"execution_device", "ray_worker_env", "weight_sharing"})
 
 
 _STAGE_DEPLOY_ENGINE_FIELDS: tuple[str, ...] = tuple(_STAGE_DEPLOY_FIELDS)

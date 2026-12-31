@@ -3,15 +3,15 @@ When you want to add L4-level ***performance test*** cases, add entries to JSON 
 Qwen3-Omni CUDA nightly uses a
 [combined accuracy and performance suite](./qwen3_omni_benchmark.md) so the
 full accuracy requests run only once. Its smaller performance runs use the
-same benchmark CLI. The older random workload JSON files remain available to
-other pipelines and manual callers. A3 nightly runs the existing random
-workloads and a separate Qwen3-Omni DuplexEval job.
+same benchmark CLI. A3 nightly runs Qwen3-Omni on Seed-TTS and
+Omni-DuplexEval. AMD nightly runs Daily-Omni, Seed-TTS, OmniInteract and
+Omni-DuplexEval.
 
 #### Config file layout (in-tree examples)
 
 | Model type | Runner | Example JSON files |
 | ---------- | ------ | ------------------ |
-| Omni (nightly) | `run_benchmark.py` | `test_qwen3_omni_no_async_chunk.json`, `test_qwen3_omni_async_chunk.json` (`full_model` in `mark`) |
+| Omni (nightly) | `run_benchmark.py` | `test_qwen3_omni_non_full_duplex.json`, `test_qwen3_omni_duplex_omni_duplex_eval.json` (`full_model` in `mark`) |
 | TTS | `run_benchmark.py` | `test_tts.json`, `test_voxcpm2.json`, `test_higgs_audio_v3.json` |
 | Diffusion (`/v1/images/generations`, `/v1/images/edits`, `/v1/videos`) | `run_benchmark.py` | `test_wan22_i2v_vllm_omni.json`, `test_cosmos3_vllm_omni.json`, … |
 
@@ -21,19 +21,20 @@ Without **`--test-config-file`**, `run_benchmark.py` loads every `*.json` under 
 
 #### Running perf cases
 
-Pass **`--test-config-file`** to load one JSON file, or omit it for the bulk scan above. In either mode, pytest **`-m`** filters each case using its JSON `mark`. A single file can contain nightly and platform-specific case objects. For example, the object in `test_qwen3_omni_async_chunk.json` declares H100, B200, A3, and MI325. Use `-m "H100 and full_model"` or `-m "npu"` to select the intended platform.
+Pass **`--test-config-file`** to load one JSON file, or omit it for the bulk scan above. In either mode, pytest **`-m`** filters each case using its JSON `mark`. A single file can contain nightly and platform-specific case objects. For example, `test_qwen3_omni_non_full_duplex.json` contains two-card CUDA and ROCm cases and four-card A3 cases.
+
+The following example illustrates the JSON structure with a synthetic workload.
 
 ```JSON
 {
-    "test_name": "test_qwen3_omni_async_chunk",
+    "test_name": "test_example_omni",
     "mark": [
         {"hardware_marks": {"res": {"cuda": "H100"}, "num_cards": 2}},
         "full_model",
         "omni"
     ],
     "server_params": {
-        "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-        "stage_config_name": "qwen3_omni_moe.yaml"
+        "model": "org/example-omni"
     },
     "benchmark_params": [
         {
@@ -155,16 +156,16 @@ their normal output behavior.
 # Bulk load + filter by JSON mark
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py -m "full_model and omni and H100"
 
-# Single file (same selectors as the CI Perf steps)
+# Run a single configuration file
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
   --test-config-file tests/dfx/perf/tests/test_cosmos3_vllm_omni.json \
   -m "H100 and B200 and cards_2"
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
-  --test-config-file tests/dfx/perf/tests/test_qwen3_omni_async_chunk.json \
-  -m "H100 and full_model"
+  --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json \
+  -m "full_model and cuda and H100 and B200 and cards_2"
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
-  --test-config-file tests/dfx/perf/tests/test_qwen3_omni_async_chunk.json \
-  -m "npu"
+  --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json \
+  -m "full_model and omni and rocm and MI325 and cards_2"
 ```
 
 <!-- markdownlint-disable-next-line MD051 -->
@@ -212,18 +213,24 @@ You can add any benchmark running parameters you need here. For all optional par
 
 1. Change the --xxx-xx-xx running parameters to xxx_xx_xx format and fill them as keys in the JSON file.
 2. For boolean variables in the running parameters, modify them to forms such as ignore_eos: true/false and fill them into the JSON file.
-3. Optionally add a `baseline` object. With `--assert-baseline`, each metric in the bucket for the machine that ran the case must stay within 10% of that baseline in the worse direction: throughput and QPS fail when they drop below 90% of the baseline, and latency, memory, and real-time factor fail when they rise above 110%. Missing or unmatched hardware logs a warning and skips baseline validation without failing the case. Use `--require-baseline` to enforce the same comparison and also fail for missing hardware calibration; it implies checking without requiring `--assert-baseline`. CUDA and NPU perf jobs pass `--assert-baseline` except for the Qwen3-Omni NPU exception described below. The five AMD Qwen3-Omni/TTS, Voxtral and MiniCPM nightly perf jobs use `--require-baseline` with provisional MI300 baselines and remain nonblocking during qualification.
+3. Optionally add a `baseline` object. With `--assert-baseline`, each metric in the bucket for the machine that ran the case must stay within 10% of that baseline in the worse direction: throughput and QPS fail when they drop below 90% of the baseline, and latency, memory, and real-time factor fail when they rise above 110%. Missing or unmatched hardware logs a warning and skips baseline validation without failing the case. Use `--require-baseline` to enforce the same comparison and also fail for missing hardware calibration; it implies checking without requiring `--assert-baseline`. The Qwen3-Omni A3 nightly jobs for Seed-TTS and Omni-DuplexEval pass `--assert-baseline`. The AMD Qwen3-Omni dataset jobs also use `--assert-baseline`.
 4. Set `"name"` on each `benchmark_params` entry for stable pytest ids and readable result keys.
 5. Image/video generation cases (`/v1/images/generations`, `/v1/images/edits`, `/v1/videos`) use this same schema: set `endpoint` to the API path, put width/height/steps/frames in `extra_body`, use `dataset_name: random` for text-only inputs or `random-mm` when the request needs a synthetic image/video. Do not set `server_type` or `task`, and do not use `random-request-config` or kebab-case diffusion client fields.
 6. The qps and concurrency modes are recommended to be mutually exclusive. For detailed explanations, see the table below:
 
-CUDA/NPU ready performance jobs and the MiniCPM-o 4.5 A3 two-card nightly
-job currently have no configured baseline, so the flag only enables the check
-entry point and those cases skip threshold validation until baselines are added.
-The two Qwen3-Omni NPU nightly random-workload jobs intentionally omit
-`--assert-baseline` while the known performance issue
-[#10055](https://github.com/vllm-project/vllm-omni/issues/10055) is evaluated.
-The LingBot World A2 eight-card nightly job also omits `--assert-baseline` and
+MiniCPM-o 4.5 and 5.5 use separate Ready Seed-TTS configurations. Each
+sweeps concurrency 1, 8 and 16 with 10, 80 and 160 prompts. The 5.5 job
+uses the packaged `minicpmo_5_5.yaml` on two devices. Set
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn` when running it locally, as
+both Ready jobs do. The Thinker uses TP1 on CUDA and eager TP2 on Ascend A3.
+Setting the optional
+`require_audio_coverage` flag to `true` requires positive, finite audio
+duration, time to first packet and real-time factor for every request
+at each point while hardware-specific thresholds are uncalibrated.
+The 4.5 Omni-DuplexEval nightly retains its own hardware baselines.
+The separate CUDA 5.5 nightly uses two GPUs for speech and a third for judging.
+
+The LingBot World A2 eight-card nightly job omits `--assert-baseline` and
 records measurements only until its limits are validated on the eight-card
 runtime. Launch, session and missing-measurement failures still fail that job.
 
