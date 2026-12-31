@@ -115,25 +115,32 @@ supports request-level execution only. See the
 [Scheduler-Managed Paged KV Cache guide](paged_kv_cache.md) for its required
 backend and configuration. Helios supports single-request step
 execution only: use
-`--step-execution --max-num-seqs 1` for Helios. MiniMax H3 supports step-wise
-continuous batching by packing co-batched requests into one sequence that keeps
-a separate attention document per request; that layout needs a backend which
-honors the packed `cu_seqlens` metadata, so run it with
-`--diffusion-attention-backend FLASH_ATTN` (other backends stay correct but
-fall back to one transformer forward per request). A scheduled H3 step batch
-stays packed only when every request is at the same step and sigma and the
-selected profile's backends isolate packed requests; otherwise it runs one
-forward per request. Batching H3 does not improve its throughput — see the
-measured numbers in the
-[MiniMax-H3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md)
-— so keep `--max-num-seqs 1` unless you need step-level scheduling. Consult the
-selected pipeline's documentation and source for the latest support status.
+`--step-execution --max-num-seqs 1` for Helios. Consult the selected pipeline's
+documentation and source for the latest support status.
 
 MAGI-2 supports `--step-execution --max-num-seqs 1` on the full
 pipeline. Set `--cache-backend cache_dit` to opt into residual reuse within
 each request. Keep the cache disabled for reference comparisons. Each tick
 updates video and audio together. The default schedule has 16 steps. The
 completed clip is returned once after the last step.
+
+### MiniMax-H3
+
+Use `--step-execution` with one output per request
+(`num_outputs_per_prompt=1`). Step execution rejects distributed layerwise
+offload, submodule offload, request-scoped Cache-DiT (`quality=high`), and
+`latent_refine`, even with `--max-num-seqs 1`.
+
+The scheduler can advance several requests in one step. To share a DiT
+forward, compatible requests need every attention layer to keep requests
+isolated using packed `cu_seqlens`. Use `--diffusion-attention-backend FLASH_ATTN`
+on platforms that support this layout. With an attention schedule, requests
+must also share the schedule, step index, sigma, and total step count.
+If packing is unavailable, H3 runs a separate forward per request.
+
+The [MiniMax-H3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md)
+reports no throughput gain from co-batching large simultaneous requests.
+Keep `--max-num-seqs 1` unless you need to schedule multiple requests together.
 
 ## Streaming Output
 
