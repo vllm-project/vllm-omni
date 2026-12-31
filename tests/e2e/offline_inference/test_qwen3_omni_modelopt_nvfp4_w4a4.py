@@ -67,7 +67,7 @@ def _stage_config():
         _CI_DEPLOY,
         updates={
             "stages": {
-                0: {"enforce_eager": True, "moe_backend": "auto"},
+                0: {"enforce_eager": True, "moe_backend": "auto", "enable_flashinfer_autotune": False},
                 1: {"enforce_eager": True},
             }
         },

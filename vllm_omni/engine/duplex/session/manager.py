@@ -711,6 +711,10 @@ class DuplexSessionManager:
         """Local frontend budget, separate from the deployment's worker configuration."""
         return int(self.runtime_config.max_sessions) if self._admission_limit is None else self._admission_limit
 
+    @property
+    def free_session_slots(self) -> int:
+        return max(0, self.admission_limit - self._admission_count())
+
     def _admission_count(self) -> int:
         return len(set(self.runners) | set(self._closing) | self._admitting)
 
@@ -804,7 +808,8 @@ class DuplexSessionManager:
                 )
             if self._admission_count() >= max_sessions:
                 self.stage_port.check_session_availability(session_id)
-                await self._wait_for_closing_slot(session_id, max_sessions)
+                if message.wait_for_closing_slot:
+                    await self._wait_for_closing_slot(session_id, max_sessions)
                 if session_id in self._abandoned_opens:
                     raise DuplexSessionError(f"Duplex session open was abandoned: {session_id}", code="session_closed")
                 if self._admission_count() >= max_sessions:

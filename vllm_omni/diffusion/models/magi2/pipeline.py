@@ -495,6 +495,7 @@ class Magi2VideoPipeline(
     _moe_precision: str | None = None
     text_encoder: _Magi2StagedComponent | StreamedTextEncoder
     _flashinfer_packed: bool = False
+    _npu_mx_packed: bool = False
     _offload_plan: OffloadPlan = OffloadPlan(
         on_demand_component_paths=frozenset({"text_encoder", "image_vae", "video_decoder", "audio_vae"}),
         block_attrs={"transformer": ("block",)},
@@ -630,6 +631,9 @@ class Magi2VideoPipeline(
             from .layers.npu.mh_moe import enable_mhmoe_if_available
 
             enable_mhmoe_if_available(self.transformer)
+            if self.transformer.config.moe.npu_precision_mode:
+                backing = {**self._offload_plan.component_backing, "transformer": BackingKind.PINNED}
+                self._offload_plan = replace(self._offload_plan, component_backing=backing)
         self.transformer.eval().requires_grad_(False)
         if approximate is not None:
             logger.warning("MAGI-2 approximate DiT self-attention enabled (%s)", approximate.__name__)
@@ -758,6 +762,8 @@ class Magi2VideoPipeline(
             raise RuntimeError("Disable DLO before changing retained or cached MAGI-2 weights")
         if self._flashinfer_packed:
             raise RuntimeError("Restart the worker before changing FlashInfer MAGI-2 weights")
+        if self._npu_mx_packed:
+            raise RuntimeError("Restart the worker before changing NPU MX MAGI-2 weights")
         prefix = "transformer."
 
         def stripped_weights():
@@ -774,11 +780,18 @@ class Magi2VideoPipeline(
         )
         if streaming:
             self._flashinfer_packed = True
-        if self._moe_precision is not None:
+        elif self._moe_precision is not None:
             from .weight_loading import prepare_flashinfer_moe
 
             self._flashinfer_packed = True
             prepare_flashinfer_moe(self.transformer, self._moe_precision, device=torch.device(self.device_str))
+        elif self.transformer.config.moe.npu_precision_mode:
+            from .layers.npu import linear_quant as npu_linear_quant
+            from .layers.npu import mh_moe_quant as npu_moe_quant
+
+            npu_moe_quant.finalize_mhmoe_weights(self.transformer)
+            npu_linear_quant.finalize_mx_projections(self.transformer)
+            self._npu_mx_packed = True
         logger.info(
             "MAGI-2 rank %d loaded %d transformer tensors in %.1f s",
             self._parallel_group.rank,

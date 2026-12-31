@@ -203,7 +203,7 @@ def test_full_history_explicit_audio_limit_rejects_without_losing_sources():
         plan(plugin, history, state=state)
     assert len(state.audio_history) == 5 and len(history) == 10
     prompt = plan(plugin, history[2:], state=state)
-    assert len(prompt["multi_modal_data"]["audio"]) == 4
+    assert [audio[0][0] for audio in prompt["multi_modal_data"]["audio"]] == [2, 3, 4, 5]
 
 
 @pytest.mark.parametrize("image_limit", [8, 12])

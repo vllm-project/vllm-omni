@@ -260,6 +260,14 @@ def test_stream_mode_is_explicit_and_single_rank(tmp_path, monkeypatch):
     assert weight_loading.nvfp4_stream_config(config).w4a16
 
 
+@pytest.mark.parametrize("mode", ["mxfp8", "mxfp4_mxfp8"])
+def test_streamed_bank_rejects_npu_mx_layout(mode):
+    from vllm_omni.diffusion.models.magi2.configuration import Magi2MoEConfig
+
+    with pytest.raises(ValueError, match="NPU MX cannot be combined"):
+        Magi2MoEConfig(stream_nvfp4=True, npu_precision_mode=mode)
+
+
 def test_streamed_bank_only_registers_router():
     from vllm_omni.diffusion.models.magi2.modeling import Magi2MoEConfig, Magi2MultiHeadMoE
     from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
@@ -267,6 +275,7 @@ def test_streamed_bank_only_registers_router():
     with torch.device("meta"):
         config = Magi2MoEConfig(stream_nvfp4=True)
         bank = Magi2MultiHeadMoE(8192, config, ep_group=Magi2ParallelGroup(None, 1, 0))
+        assert bank.npu_precision_mode is None
         assert set(bank.state_dict()) == {"router.weight", "router.expert_bias"}
         with pytest.raises(ValueError, match="all 16 heads"):
             Magi2MultiHeadMoE(8192, config, ep_group=Magi2ParallelGroup(None, 2, 0))
