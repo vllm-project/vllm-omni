@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Issue #181: finished tool evidence must survive real history mutation.
+"""Exercise each model’s tool history policy across real history mutation.
 
 The stage ports substitute deterministic model outputs. Compression and the
 next model input are built by the real plugins. The summary deliberately omits
 all numbers so it cannot leak the expected answer.
 """
 
+import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -20,8 +21,9 @@ from tests.model_executor.models.joyai_vl_interaction.test_duplex_memory import 
 from tests.model_executor.models.joyai_vl_interaction.test_duplex_plugin import observe
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen
-from tests.model_executor.models.qwen3_omni.test_history_policy import runtime
-from vllm_omni.engine.duplex.commands import AckPlayback, CreateItem, CreateResponse
+from tests.model_executor.models.qwen3_omni.test_history_camera_progress import camera_item, user_message
+from tests.model_executor.models.qwen3_omni.test_history_policy import runtime, sync_history
+from vllm_omni.engine.duplex.commands import AckPlayback, CreateResponse, DeleteItem
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
@@ -40,12 +42,6 @@ SUMMARY = "Two gadget inventory lookups were completed."
 class Observation:
     before: str
     after: str
-
-
-def user_message(question):
-    return CreateItem(
-        item={"id": question, "type": "message", "role": "user", "content": [{"type": "input_text", "text": question}]}
-    )
 
 
 def append_filler(session):
@@ -91,13 +87,14 @@ def summary_observation(h, before):
     return Observation("\n".join(before), after)
 
 
-async def qwen_observation(monkeypatch):
+@pytest.mark.asyncio
+async def test_qwen_tools_follow_the_owning_dialogue_through_compression(monkeypatch):
     from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import QwenHistoryRuntime
 
     bind = QwenHistoryRuntime.bind
 
     def bind_test_capacity(owner, processor, model_config):
-        bind(owner, processor, SimpleNamespace(max_model_len=4096, multimodal_config=None))
+        bind(owner, processor, SimpleNamespace(max_model_len=8192, multimodal_config=None))
 
     monkeypatch.setattr(QwenHistoryRuntime, "bind", bind_test_capacity)
     tools = [{"type": "function", "name": "lookup_inventory", "parameters": {"type": "object"}}]
@@ -123,7 +120,125 @@ async def qwen_observation(monkeypatch):
         await h.run(CreateResponse())
         foreground = h.port.submissions[-1]
         assert foreground.context.request_id != submission.context.request_id
-        return summary_observation(h, before)
+        observation = summary_observation(h, before)
+        batch = submission.prompt["prompt"]
+        assert batch.index("Lookup 1:") < batch.index(FIRST) < batch.index("Inventory is 73.")
+        assert batch.index("Inventory is 73.") < batch.index("Lookup 2:") < batch.index(SECOND)
+        assert batch.count("lookup_inventory") == 2
+        for result, _ in LOOKUPS:
+            assert result in observation.before and batch.count(result) == 1
+            assert result not in observation.after
+        assert "tool_calls" not in observation.after
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it():
+    h = await open_qwen(extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
+        await h.run(user_message("Compare stock."))
+        for i in range(9):
+            await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"product": i}))
+            await accept_result(h, f"stock-{i}", f"stock-result-{i}")
+        await h.run(CreateResponse())
+        await finish_answer(h, "stock-result-0", "Nine items.")
+        assert [m["role"] for m in h.session.history] == ["user", "assistant"]
+        await h.run(user_message("Which item?"))
+        await h.run(CreateResponse())
+        messages = json.loads(h.port.submissions[-1].prompt["prompt"])
+        assert [m["role"] for m in messages] == ["user"] + ["assistant", "tool"] * 9 + ["assistant", "user"]
+        for i in range(9):
+            call, result = messages[1 + 2 * i : 3 + 2 * i]
+            assert call["tool_calls"][0]["id"] == result["tool_call_id"] == f"stock-{i}"
+            assert result["content"] == f"stock-result-{i}"
+
+        state = h.runner.model_state.history_policy_state
+        owner.max_model_len = 256
+        clipped = owner.build_foreground(owner.foreground(state, {}), h.session.runtime_config, 32)
+        assert "Which item?" in clipped["prompt"]
+        assert "stock-result-" not in clipped["prompt"] and "Nine items." not in clipped["prompt"]
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", ["camera-7", "Paris?"])
+async def test_qwen_tool_source_excludes_frames_after_submission(deleted):
+    h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
+        await h.run(user_message("Paris?"))
+        await h.run(CreateResponse())
+        submitted = h.port.submissions[-1]
+        assert "Paris?" in submitted.prompt["prompt"] and "image" not in submitted.prompt["prompt"]
+        await h.run(camera_item(7, timestamped=False))
+        output = '<tool_call>{"name":"lookup","arguments":{"city":"Paris"}}</tool_call>'
+        request_id = submitted.context.request_id
+        await h.deliver_and_settle(tts_output(request_id, samples=0, text=output, finished=True), stage_id=0)
+        await h.deliver_and_settle(tts_output(request_id, samples=0, finished=True), stage_id=2)
+        [call] = [e for e in h.events if e.type == "response.function_call_arguments.done"]
+        await accept_result(h, call.call_id, "code-739")
+        await h.run(CreateResponse())
+        prompt = await finish_answer(h, "code-739", "Sunny.")
+        assert prompt.index("Paris?") < prompt.index("code-739") < prompt.index("image")
+        await h.run(DeleteItem(item_id=deleted))
+        await h.run(user_message("What code?"))
+        await h.run(CreateResponse())
+        assert ("code-739" in h.port.submissions[-1].prompt["prompt"]) == (deleted == "camera-7")
+        assert not joy_tools.error_codes(h.events)
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "calls_by_turn, answered, batches, expected",
+    [
+        pytest.param(((0, 1),), False, ((0,), (1,)), (0, 1), id="same-turn"),
+        pytest.param(((0, 1), ()), True, ((0,), (1,)), (0, 1), id="intervening-dialogue"),
+        pytest.param(((0,), (1,)), False, ((1,), (0,)), (1, 0), id="older-result-last"),
+        pytest.param(((0,), (1,)), True, ((0,), (1,)), (0, 1), id="both-delayed"),
+        pytest.param(((0,), (1, 2)), False, ((1, 0), (2,)), (0, 1, 2), id="same-batch-reversed"),
+        pytest.param(((0,), (1, 2)), True, ((0, 1), (2,)), (0, 1, 2), id="split-last-turn"),
+        pytest.param(((0,), (1,), (2,)), False, ((0, 2), (1,)), (0, 2, 1), id="middle-result-last"),
+        pytest.param(((0,), (1,), (2,)), True, ((2,), (1, 0)), (2, 0, 1), id="reverse-delivery"),
+    ],
+)
+async def test_qwen_tool_order_through_playback_and_compression(calls_by_turn, answered, batches, expected):
+    h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
+    try:
+        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
+        for turn, calls in enumerate(calls_by_turn):
+            question = f"Lookup {turn}."
+            await h.run(user_message(question))
+            for i in calls:
+                await _publish_call(h, f"stock-{i}", name="stock", arguments=json.dumps({"item": i}))
+            if turn < len(calls_by_turn) - 1 or answered:
+                await h.run(CreateResponse())
+                await finish_answer(h, question, f"Checking {turn}.")
+
+        def tool_ids(prompt):
+            return [m["tool_call_id"] for m in json.loads(prompt) if m["role"] == "tool"]
+
+        ids = [f"stock-{i}" for i in expected]
+        received = 0
+        for batch in batches:
+            for i in batch:
+                await accept_result(h, f"stock-{i}", f"stock-result-{i}")
+            await h.run(CreateResponse())
+            active = await finish_answer(h, f"stock-result-{batch[0]}", "Stock checked.")
+            received += len(batch)
+            assert tool_ids(active) == ids[:received]
+        await h.run(user_message("Compare again."))
+        await h.run(CreateResponse())
+        assert tool_ids(h.port.submissions[-1].prompt["prompt"]) == ids
+        state = owner.create_state()
+        sync_history(state, h.session.history, session=h.session)
+        summary = (await owner.prepare(state)).prompt["prompt"]
+        offsets = [summary.index(f"stock-result-{i}") for i in expected]
+        assert offsets == sorted(offsets)
     finally:
         await h.manager.shutdown()
 
@@ -223,8 +338,8 @@ async def venus_observation(_monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "observe_compression",
-    [qwen_observation, joyai_observation, venus_observation],
-    ids=["qwen3-omni", "joyai", "realtime-venus"],
+    [joyai_observation, venus_observation],
+    ids=["joyai", "realtime-venus"],
 )
 async def test_completed_tool_result_is_visible_after_history_compression(observe_compression, monkeypatch):
     observation = await observe_compression(monkeypatch)

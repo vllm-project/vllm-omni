@@ -17,11 +17,6 @@
 #     but XGMI RDMA can substantially reduce stage-transition latency
 #     for the thinker->talker hidden-state stream and the talker->code2wav
 #     codec-frame stream, both of which run in async-chunk mode.
-#   * This config swaps the connector definition to
-#     ``MoriTransferEngineConnector`` while keeping the pipeline topology,
-#     sampling params, and async_chunk=true gating identical to the CUDA
-#     deploy, so the chunk_transfer_adapter path (scheduler-owned
-#     background put/get threads) is fully exercised.
 #
 # Usage:
 #   vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --log-stats \

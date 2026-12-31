@@ -19,7 +19,7 @@ from vllm_omni.diffusion.weight_management.errors import (
     GroupConfirmationError,
     PeerFailureError,
     PlanningError,
-    WeightStackError,
+    WeightManagementError,
     wrap_step_error,
 )
 from vllm_omni.diffusion.weight_management.interfaces import (
@@ -27,6 +27,7 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     RankCoordinates,
     RankFingerprints,
 )
+from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.cpu]
 
@@ -157,10 +158,10 @@ def _worker(rank: int, world_size: int, ports, scenario: str, timeout: float, re
                 pending.rank = rank
             try:
                 _round(ch, point, pending=pending)
-            except WeightStackError as exc:
+            except WeightManagementError as exc:
                 results.put((rank, {"error": type(exc).__name__, "own": exc is pending, "message": str(exc)}))
                 return
-            raise AssertionError("expected WeightStackError")
+            raise AssertionError("expected WeightManagementError")
 
         dep = ("a" * 32 if rank == 0 else "b" * 32, False)
         if scenario == "deployment-mismatch" and rank == world_size - 1:
@@ -175,13 +176,23 @@ def _worker(rank: int, world_size: int, ports, scenario: str, timeout: float, re
             identities["vae"], sigs["vae"] = "vae", "vae-sig"
         if scenario == "digest-mismatch" and rank == world_size - 1:
             sigs["dit"] = "diverged"
-        fp = RankFingerprints(rank, identities, f"local-{rank}", sigs)
+        declared_groups: tuple[WriteGroup, ...] = (
+            WriteGroup("dit.layer", ("dit.layer.weight", "dit.layer.scale"), "tp"),
+        )
+        if rank >= 2:
+            declared_groups += (WriteGroup("vae.layer", ("vae.layer.weight",)),)
+        local_host = ("dit.layer.weight", "dit.layer.scale") if rank < 2 else ()
+        fp = RankFingerprints(rank, identities, f"local-{rank}", sigs, declared_groups, local_host)
         unmatched = frozenset({"vae"}) if world_size == 4 and rank < 2 else frozenset()
         if scenario == "unmatched":
             unmatched |= {"typo"}
 
         p1_gathered = _round(ch, "point1_fingerprints", group.Point1Payload(fp, group.group_table_keys(), unmatched))
         all_fps = tuple(p.fingerprints for p in p1_gathered)
+        for peer in all_fps:
+            assert peer.write_groups[0] == WriteGroup("dit.layer", ("dit.layer.weight", "dit.layer.scale"), "tp")
+            assert len(peer.write_groups) == (2 if peer.rank >= 2 else 1)
+            assert peer.local_host_tensors == (("dit.layer.weight", "dit.layer.scale") if peer.rank < 2 else ())
         group.check_unmatched_policy_keys(p1_gathered)
         group.check_collective_parts(all_fps)
         groups = group.create_allgather_groups(all_fps, p1_gathered, backend="gloo")
@@ -317,15 +328,15 @@ def test_disconnect_before_deadline_is_a_transport_failure():
 
 
 def _driver_worker(rank: int, world_size: int, ports, failed_rank: int | None, timeout: float, results) -> None:
-    from tests.diffusion.weight_management.fakes import FakeStackFactory, run_stack
+    from tests.diffusion.weight_management.fakes import FakeRuntimeFactory, run_startup
 
     init_gloo(rank, world_size, ports)
     cpu_group = dist.new_group(list(range(world_size)), backend="gloo")
     ch = group.GroupConfirmation(world_size=world_size, rank=rank, cpu_group=cpu_group, timeout_seconds=timeout)
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     ctx = make_startup_context(rank=rank, world_size=world_size)
     try:
-        handle = run_stack(ctx, factory, ch, fail_at="prepare" if rank == failed_rank else None)
+        handle = run_startup(ctx, factory, ch, fail_at="prepare" if rank == failed_rank else None)
         handle.mark_in_service()
         state = handle.state.value
         handle.close()

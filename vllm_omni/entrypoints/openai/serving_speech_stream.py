@@ -83,11 +83,12 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.utils import random_uuid
 
+from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 from vllm_omni.entrypoints.openai.protocol.audio import (
     OpenAICreateSpeechRequest,
     StreamingSpeechSessionConfig,
 )
-from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech, _create_wav_header
+from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.speech_text_splitter import SpeechTextSplitter
 from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
 from vllm_omni.entrypoints.openai.tts_adapters.base import IncrementalInputNotReadyError, IncrementalTTSInput
@@ -1274,7 +1275,12 @@ class OmniStreamingSpeechHandler:
                         active_request_ids.add(prepared_request_id)
                     request_id = prepared_request_id
                 if config.word_timestamps:
-                    total_bytes = await self._stream_audio_with_alignments(
+
+                    def _on_bytes_sent(n: int) -> None:
+                        nonlocal total_bytes
+                        total_bytes += n
+
+                    await self._stream_audio_with_alignments(
                         websocket=websocket,
                         request_id=request_id,
                         generator=generator,
@@ -1288,6 +1294,7 @@ class OmniStreamingSpeechHandler:
                         target_sample_rate=config.sample_rate,
                         audio_format=audio_format,
                         send_start=send_start,
+                        on_bytes_sent=_on_bytes_sent,
                     )
                 else:
                     wav_header_pending = response_format == "wav"
@@ -1313,7 +1320,7 @@ class OmniStreamingSpeechHandler:
                                         "for WAV streaming"
                                     )
                                 chunk = (
-                                    _create_wav_header(
+                                    create_wav_header(
                                         sample_rate=sample_rate,
                                         num_channels=channels,
                                         bits_per_sample=16,
@@ -1402,7 +1409,8 @@ class OmniStreamingSpeechHandler:
         target_sample_rate: int | None = None,
         audio_format: dict[str, int] | None = None,
         send_start: Callable[[], Awaitable[None]] | None = None,
-    ) -> int:
+        on_bytes_sent: Callable[[int], None] | None = None,
+    ) -> None:
         """Stream PCM as JSON ``audio.chunk`` frames, aligned per sentence.
 
         Forward each PCM chunk live (``timestamps: null``). The forced-aligner
@@ -1414,7 +1422,6 @@ class OmniStreamingSpeechHandler:
         when the aligner produced none; audio always flows regardless.
         """
         audio_bytes_seen = 0
-        total_bytes = 0
         sample_rate = _PCM_SAMPLE_RATE
         chunk_id = 0
         # Receives the aligner stage's pooling output from the generator.
@@ -1469,9 +1476,10 @@ class OmniStreamingSpeechHandler:
                 chunk_start_ms = int(round((audio_bytes_seen / frame_bytes() / sample_rate) * 1000.0))
                 audio_bytes_seen += len(chunk)
                 chunk_end_ms = int(round((audio_bytes_seen / frame_bytes() / sample_rate) * 1000.0))
-                total_bytes += len(chunk)
                 # Audio first, timestamps after the whole sentence is aligned.
                 await send_chunk(chunk, chunk_sample_rate, None, chunk_start_ms, chunk_end_ms)
+                if on_bytes_sent is not None:
+                    on_bytes_sent(len(chunk))
 
         # Pull word timestamps off the aligner stage's pooling output (it rode
         # the same generator); extract_word_timestamps re-segments the sentence
@@ -1482,8 +1490,6 @@ class OmniStreamingSpeechHandler:
         )
         sentence_end_ms = int(round((audio_bytes_seen / frame_bytes() / sample_rate) * 1000.0))
         await send_chunk(b"", sample_rate, timestamps_payload, 0, sentence_end_ms)
-
-        return total_bytes
 
     @staticmethod
     async def _send_error(websocket: WebSocket, message: str, *, partial_audio: bool = False) -> None:

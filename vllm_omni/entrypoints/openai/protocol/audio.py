@@ -536,10 +536,12 @@ class OpenAICreateAudioGenerateRequest(BaseModel):
     audio_length: float | None = Field(
         default=None,
         gt=0,
+        allow_inf_nan=False,
         description="Audio length in seconds",
     )
     audio_start: float | None = Field(
         default=0.0,
+        allow_inf_nan=False,
         description="Audio start time in seconds",
     )
     num_frames: int | None = Field(
@@ -550,6 +552,7 @@ class OpenAICreateAudioGenerateRequest(BaseModel):
     frame_rate: float | None = Field(
         default=None,
         gt=0,
+        allow_inf_nan=False,
         description="Frame rate used with num_frames by pipelines that support frame-based duration",
     )
     negative_prompt: str | None = Field(
@@ -583,6 +586,14 @@ class OpenAICreateAudioGenerateRequest(BaseModel):
         description="Whether the server's configured watermarking applies to this request.",
     )
 
+    @model_validator(mode="after")
+    def validate_audio_end(self) -> "OpenAICreateAudioGenerateRequest":
+        if self.audio_length is not None:
+            audio_start = self.audio_start if self.audio_start is not None else 0.0
+            if not math.isfinite(audio_start + self.audio_length):
+                raise ValueError("audio_start + audio_length must be finite")
+        return self
+
     @field_validator("stream_format")
     @classmethod
     def validate_stream_format(cls, v: str) -> str:
@@ -592,9 +603,18 @@ class OpenAICreateAudioGenerateRequest(BaseModel):
 
 
 class CreateAudio(BaseModel):
+    """Internal waveform encoding request with an optional explicit channel axis.
+
+    Two-dimensional inputs use either (channels, frames) or (frames, channels).
+    Without a declared layout, existing callers retain the legacy convention:
+    a first dimension of two means channels-first; otherwise channels-last.
+    """
+
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     audio_tensor: np.ndarray
+    # None retains legacy shape-based inference for existing serving callers.
+    audio_layout: Literal["channels_first", "channels_last"] | None = None
     sample_rate: int = 24000
     output_sample_rate: int | None = None
     response_format: str = "wav"

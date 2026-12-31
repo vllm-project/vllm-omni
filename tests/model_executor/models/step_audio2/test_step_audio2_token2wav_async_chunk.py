@@ -934,3 +934,14 @@ def test_npu_enables_device_spk_by_default(monkeypatch, tmp_path):
     )
     StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg)
     assert device_spk_calls == [False]
+
+
+def test_token2wav_core_hift_file_defaults():
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import StepAudio2Token2WavCore
+
+    bare = StepAudio2Token2WavCore.__new__(StepAudio2Token2WavCore)
+    assert bare._hift_file == "hift.pt"
+    assert StepAudio2Token2WavCore("/tmp/fake-token2wav", device="cpu")._hift_file == "hift.pt"
+    assert StepAudio2Token2WavCore("/tmp/fake-token2wav", device="cpu", original_hift=True)._hift_file == (
+        "hift_original.pt"
+    )

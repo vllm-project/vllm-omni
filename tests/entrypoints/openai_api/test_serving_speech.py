@@ -49,7 +49,8 @@ from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.openai import api_server as api_server_module
 from vllm_omni.entrypoints.openai import serving_speech as serving_speech_module
-from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+from vllm_omni.entrypoints.openai import stores
+from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, create_wav_header
 from vllm_omni.entrypoints.openai.errors import InvalidPresetVoiceReferenceError, InvalidVoiceReferenceError
 from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioChunkMetadata,
@@ -68,7 +69,6 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _audio_duration_seconds,
     _audio_format_headers,
     _coerce_sample_rate,
-    _create_wav_header,
 )
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     DEFAULT_TTS_LANGUAGES,
@@ -930,7 +930,7 @@ async def test_server_worker_applies_speech_only_endpoint_restrictions(
     speech_handler.create_speech.assert_awaited_once()
     speech_handler.create_speech_batch.assert_awaited_once()
     speech_handler.shutdown.assert_called_once()
-    storage_start.assert_awaited_once_with(on_expire=api_server_module.VIDEO_STORE.remove_many)
+    storage_start.assert_awaited_once_with(on_expire=stores.JOB_STORE.remove_many)
     storage_stop.assert_awaited_once_with()
     engine.generate.assert_not_awaited()
     sock.close.assert_called_once()
@@ -5431,6 +5431,21 @@ def test_sample_rate_uses_adapter_capabilities():
     assert server._validate_speech_sample_rate(request) == ("sample_rate is not supported by the current TTS model")
 
 
+@pytest.mark.parametrize("model_type", ["indextts2", "indextts2_5"])
+def test_indextts_adapters_accept_the_native_sample_rate(model_type):
+    """#12053: an undeclared capability set rejected even the native 22.05 kHz."""
+    server = object.__new__(OmniOpenAIServingSpeech)
+    server._tts_model_type = model_type
+    request = OpenAICreateSpeechRequest(input="hello", sample_rate=22050)
+
+    assert server._validate_speech_sample_rate(request) is None
+
+    request.sample_rate = 44100
+    assert server._validate_speech_sample_rate(request) == (
+        "sample_rate=44100 is not supported by the current TTS model; supported rates: 22050"
+    )
+
+
 def test_streaming_speech_session_config_scopes_native_speed_to_http():
     with pytest.raises(
         ValidationError,
@@ -5952,7 +5967,7 @@ class TestWAVHeaderGeneration:
 
     def test_wav_header_basic_structure(self):
         """Test basic WAV header structure with default parameters."""
-        header = _create_wav_header(sample_rate=24000, num_channels=1, bits_per_sample=16)
+        header = create_wav_header(sample_rate=24000, num_channels=1, bits_per_sample=16)
 
         # Verify header length (should be 44 bytes)
         assert len(header) == 44, f"Expected 44 bytes, got {len(header)}"
@@ -6004,7 +6019,7 @@ class TestWAVHeaderGeneration:
         ]
 
         for sample_rate, num_channels, bits_per_sample in test_cases:
-            header = _create_wav_header(sample_rate, num_channels, bits_per_sample)
+            header = create_wav_header(sample_rate, num_channels, bits_per_sample)
             assert len(header) == 44, f"Header length mismatch for {sample_rate} Hz"
 
             # Parse sample rate from header
@@ -6015,7 +6030,7 @@ class TestWAVHeaderGeneration:
 
     def test_wav_header_stereo(self):
         """Test WAV header with stereo audio."""
-        header = _create_wav_header(sample_rate=44100, num_channels=2, bits_per_sample=16)
+        header = create_wav_header(sample_rate=44100, num_channels=2, bits_per_sample=16)
 
         # Parse header
         parsed = struct.unpack("<4sI4s4sIHHIIHH4sI", header)
@@ -6029,7 +6044,7 @@ class TestWAVHeaderGeneration:
 
     def test_wav_header_placeholder_values(self):
         """Test that placeholder values are correctly set to 0xFFFFFFFF."""
-        header = _create_wav_header(sample_rate=24000)
+        header = create_wav_header(sample_rate=24000)
 
         # Extract size fields
         chunk_size = struct.unpack("<I", header[4:8])[0]
@@ -7381,6 +7396,71 @@ class TestTTSAsyncOffloading:
         assert len(b"".join(chunks)) == 2400 * 2
         decoded = np.frombuffer(b"".join(chunks), dtype=np.int16)
         assert np.all(np.diff(decoded.astype(np.int32)) >= 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("middle_len", "empty_sr"),
+        [
+            pytest.param(0, True, id="empty-chunk"),
+            pytest.param(2, False, id="shorter-nonempty-snapshot"),
+        ],
+    )
+    async def test_cumulative_audio_preserves_emitted_samples_on_sparse_or_short_chunk(
+        self,
+        qwen3_tts_server,
+        middle_len,
+        empty_sr,
+    ):
+        audio = torch.linspace(-0.8, 0.8, 8, dtype=torch.float32)
+
+        async def cumulative_generator():
+            yield OmniRequestOutput(
+                request_id="req-cumulative-sparse",
+                final_output_type="audio",
+                _multimodal_output={"audio": audio[:4], "sr": 24000},
+            )
+            yield OmniRequestOutput(
+                request_id="req-cumulative-sparse",
+                final_output_type="audio",
+                _multimodal_output={
+                    "audio": audio[:middle_len],
+                    "sr": torch.empty(0, dtype=torch.int64) if empty_sr else 24000,
+                },
+            )
+            yield OmniRequestOutput(
+                request_id="req-cumulative-sparse",
+                final_output_type="audio",
+                _multimodal_output={"audio": audio[:8], "sr": 24000},
+            )
+
+        chunks = [
+            chunk
+            async for chunk in qwen3_tts_server._generate_pcm_chunks(
+                cumulative_generator(), "req-cumulative-sparse", cumulative_audio=True
+            )
+        ]
+        assert len(chunks) == 2
+        pcm = b"".join(chunks)
+        assert len(pcm) == 8 * 2
+        decoded = np.frombuffer(pcm, dtype=np.int16)
+        assert np.all(np.diff(decoded.astype(np.int32)) > 0)
+
+        async def reference_generator():
+            yield OmniRequestOutput(
+                request_id="req-cumulative-ref",
+                final_output_type="audio",
+                _multimodal_output={"audio": audio[:8], "sr": 24000},
+            )
+
+        ref_pcm = b"".join(
+            [
+                chunk
+                async for chunk in qwen3_tts_server._generate_pcm_chunks(
+                    reference_generator(), "req-cumulative-ref", cumulative_audio=True
+                )
+            ]
+        )
+        assert pcm == ref_pcm
 
     def test_prepare_speech_generation_treats_sse_as_streaming(self, qwen3_tts_server, mocker: MockerFixture):
         """stream_format=sse should request delta-style multimodal outputs."""
