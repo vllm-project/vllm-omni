@@ -987,6 +987,7 @@ async def _send_pcm16(
     on_model_unit_ready=None,
     frames_b64: Sequence[str] | None = None,
     stacked_frames_b64: Sequence[str | None] | None = None,
+    force_listen_ms: int = 0,
 ) -> None:
     hints = hints or {}
     first_chunk_hints = first_chunk_hints or {}
@@ -1004,6 +1005,8 @@ async def _send_pcm16(
         chunk_hints = dict(hints)
         if offset == 0:
             chunk_hints.update(first_chunk_hints)
+        if force_listen_ms > 0 and audio_ms <= force_listen_ms:
+            chunk_hints["force_listen"] = True
         if frames and audio_ms >= duplex_unit_boundary_ms(frames_sent):
             # Omni duplex cadence: one camera frame per model unit, riding the
             # append that closes it, so the frame and the second of audio it was
@@ -1098,6 +1101,7 @@ async def _send_clean_turn(
     commit_input: bool = True,
     frames_b64: Sequence[str] | None = None,
     stacked_frames_b64: Sequence[str | None] | None = None,
+    force_listen_ms: int = 0,
 ) -> tuple[str | None, str]:
     before_created = state.count("response.created")
     before_model_listen = state.model_listen_count
@@ -1121,6 +1125,7 @@ async def _send_clean_turn(
         hints={"transcript": transcript} if send_transcript_hint else {},
         frames_b64=frames_b64,
         stacked_frames_b64=stacked_frames_b64,
+        force_listen_ms=force_listen_ms,
     )
     if commit_input:
         # Native duplex can answer while the input is still streaming. Reserve
@@ -1511,6 +1516,7 @@ async def run_demo(args: DemoArgs) -> dict[str, object]:
     transcript_hints_enabled = not getattr(args, "omit_transcript_hints", False)
     realtime_input = getattr(args, "realtime_input", False)
     continuous_input = getattr(args, "continuous_input", False)
+    turn_force_listen_ms = max(0, int(getattr(args, "turn_force_listen_ms", 0) or 0))
     listen_only_overlap_ok = scenario != "listen-only-overlap"
     if scenario == "listen-only-overlap" and args.turns < 2:
         raise ValueError("listen-only-overlap requires at least two turns")
@@ -1562,6 +1568,7 @@ async def run_demo(args: DemoArgs) -> dict[str, object]:
                         commit_input=not continuous_input,
                         frames_b64=demo_frames_b64,
                         stacked_frames_b64=demo_stacked_b64,
+                        force_listen_ms=turn_force_listen_ms,
                     )
                     turn_response_ids.append(response_id)
                     turn_outcomes.append(outcome)
@@ -1583,6 +1590,7 @@ async def run_demo(args: DemoArgs) -> dict[str, object]:
                         commit_input=not continuous_input,
                         frames_b64=demo_frames_b64,
                         stacked_frames_b64=demo_stacked_b64,
+                        force_listen_ms=turn_force_listen_ms,
                     )
                     turn_response_ids.append(response_id)
                     turn_outcomes.append(outcome)

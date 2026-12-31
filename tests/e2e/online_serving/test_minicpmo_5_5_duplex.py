@@ -80,7 +80,8 @@ def test_duplex_video_and_speech(omni_server, tmp_path: Path) -> None:
         ref_audio=None,
         output_dir=tmp_path,
     )
-    args.session_extra_body = _SPEAK_AFTER_5S
+    args.session_extra_body = {"ls_speak_threshold": 0.0}
+    args.turn_force_listen_ms = 5000
     args.omit_transcript_hints = True
     args.turns = 2
     args.turn_duration_ms = [0] * args.turns
