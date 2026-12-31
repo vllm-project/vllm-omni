@@ -173,6 +173,7 @@ class OpenAICreateSpeechRequest(BaseModel):
     duration_seconds: float | None = Field(
         default=None,
         ge=0.0,
+        allow_inf_nan=False,
         description="Target audio duration in seconds (MOSS-SoundEffect). Converted to ~12.5 frames/s internally.",
     )
     token_count: StrictInt | None = Field(
@@ -806,7 +807,7 @@ class StreamingSpeechSessionConfig(BaseModel):
     ref_audio_codes: list[list[StrictInt]] | None = None
     ref_audio_2: str | None = None
     ambient_sound: str | None = None
-    duration_seconds: float | None = Field(default=None, ge=0.0)
+    duration_seconds: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     token_count: StrictInt | None = Field(default=None, gt=0, le=_INT64_MAX)
     cache_salt: str | None = None
     temperature: float | None = Field(default=None, ge=0, allow_inf_nan=False, strict=True)
