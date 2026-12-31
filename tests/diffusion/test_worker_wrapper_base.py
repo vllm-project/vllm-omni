@@ -123,6 +123,15 @@ class ExtensionWithAsyncGeneratorPipelineHook:
         yield custom_pipeline_args
 
 
+class _AsyncCallablePipelineHook:
+    async def __call__(self, custom_pipeline_args):
+        return custom_pipeline_args
+
+
+class ExtensionWithAsyncCallablePipelineHook:
+    re_init_pipeline = _AsyncCallablePipelineHook()
+
+
 class ExtensionWithStaticPipelineHook:
     @staticmethod
     def re_init_pipeline(custom_pipeline_args):
@@ -415,8 +424,9 @@ class TestWorkerWrapperBaseInitialization:
             ExtensionWithKeywordOnlyPipelineHook,
             ExtensionWithAsyncPipelineHook,
             ExtensionWithAsyncGeneratorPipelineHook,
+            ExtensionWithAsyncCallablePipelineHook,
         ],
-        ids=["keyword-only-hook", "async-hook", "async-generator-hook"],
+        ids=["keyword-only-hook", "async-hook", "async-generator-hook", "async-callable-hook"],
     )
     def test_wrapper_rejects_unusable_extension_before_worker_preparation(
         self, mocker: MockerFixture, mock_od_config, extension_cls
