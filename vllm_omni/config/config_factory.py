@@ -250,8 +250,9 @@ class StageConfigFactory:
         )
         if hf_config is None:
             return None
+        snapshot_path = verified_snapshot.local_path(model, revision) if verified_snapshot is not None else None
         try:
-            config_source = _materialize_object_storage_configs(model)
+            config_source = snapshot_path or _materialize_object_storage_configs(model)
             config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
             if not config_dict or "thinker_config" not in config_dict:
                 return None

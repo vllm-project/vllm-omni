@@ -1398,6 +1398,22 @@ def test_get_hf_config_reads_verified_snapshot_without_hub(tmp_path, hub_request
 
 
 @pytest.mark.parametrize("revision", [None, "release"])
+def test_get_top_level_hf_config_reads_verified_snapshot_without_hub(tmp_path, hub_requests, revision):
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    repo_id = "org/tiny-omni-verified-config"
+    Qwen3OmniMoeConfig(enable_audio_output=False).save_pretrained(tmp_path)
+
+    top_config = StageConfigFactory.get_top_level_hf_config(
+        repo_id, False, revision=revision, verified_snapshot=_verified(tmp_path, revision, repo_id=repo_id)
+    )
+
+    assert hub_requests == []
+    assert isinstance(top_config, Qwen3OmniMoeConfig)
+    assert top_config.enable_audio_output is False
+
+
+@pytest.mark.parametrize("revision", [None, "release"])
 def test_omni_snapshot_download_returns_verified_snapshot(tmp_path, mocker, monkeypatch, revision):
     from vllm_omni.entrypoints import omni_base
 
