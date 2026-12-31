@@ -20,6 +20,15 @@ _DEFAULT_MIN_ENVELOPE = 1e-11
 
 
 @dataclass(slots=True)
+class _WindowCacheEntry:
+    """Cached window tensor paired with CUDA producer stream and readiness event."""
+
+    window: torch.Tensor
+    producer_stream: torch.cuda.Stream | None = None
+    ready_event: torch.cuda.Event | None = None
+
+
+@dataclass(slots=True)
 class EnvelopeCacheEntry:
     """Cached overlap-add envelope paired with window identity and NOLA state."""
 
@@ -27,12 +36,14 @@ class EnvelopeCacheEntry:
     window: torch.Tensor | None
     window_version: int | None
     nola_checked: bool
+    producer_stream: torch.cuda.Stream | None = None
+    ready_event: torch.cuda.Event | None = None
 
 
 _K = TypeVar("_K")
 _V = TypeVar("_V")
 
-_WINDOW_CACHE: OrderedDict[tuple[int, object, torch.device, torch.dtype], torch.Tensor] = OrderedDict()
+_WINDOW_CACHE: OrderedDict[tuple[int, object, torch.device, torch.dtype], _WindowCacheEntry] = OrderedDict()
 _WINDOW_CACHE_LOCK = threading.Lock()
 _SHARED_ENVELOPE_CACHE: OrderedDict[tuple, EnvelopeCacheEntry] = OrderedDict()
 _ENVELOPE_CACHE_LOCK = threading.Lock()
@@ -69,6 +80,52 @@ def _tensor_version(tensor: torch.Tensor) -> int | None:
 
 def _is_stream_capturing(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+
+def _record_cuda_ready(
+    device: torch.device,
+    *,
+    already_synced: bool = False,
+) -> tuple[torch.cuda.Stream | None, torch.cuda.Event | None]:
+    if device.type != "cuda":
+        return None, None
+    stream = torch.cuda.current_stream(device)
+    if already_synced:
+        return stream, None
+    event = torch.cuda.Event()
+    event.record(stream)
+    return stream, event
+
+
+def _ensure_cuda_tensor_ready(
+    tensor: torch.Tensor,
+    producer_stream: torch.cuda.Stream | None,
+    ready_event: torch.cuda.Event | None,
+    *,
+    capturing: bool,
+) -> bool:
+    """Ensure ``tensor`` is initialized before reading on the current CUDA stream.
+
+    Returns ``True`` when ``ready_event`` was observed as completed so the
+    caller can clear it under the cache lock. During CUDA Graph capture,
+    ``cudaEventQuery`` and external ``cudaStreamWaitEvent`` calls are forbidden
+    by CUDA; callers warm up before entering capture so cached tensors are
+    already initialized.
+    """
+    device = tensor.device
+    if device.type != "cuda" or capturing:
+        return False
+    current_stream = torch.cuda.current_stream(device)
+    if producer_stream is not None and current_stream == producer_stream:
+        return False
+    event_completed = False
+    if ready_event is not None:
+        if ready_event.query():
+            event_completed = True
+        else:
+            current_stream.wait_event(ready_event)
+    tensor.record_stream(current_stream)
+    return event_completed
 
 
 def _record_captured_tensors(
@@ -117,17 +174,38 @@ def get_cached_window(
     if win_length <= 0:
         raise ValueError(f"win_length must be > 0, got {win_length}")
     key = (win_length, window_fn, device, dtype)
+    capturing = _is_stream_capturing(device)
     with _WINDOW_CACHE_LOCK:
-        cached = _cache_get(_WINDOW_CACHE, key)
-    if cached is not None:
-        return cached
+        entry = _cache_get(_WINDOW_CACHE, key)
+        cached_window = entry.window if entry is not None else None
+        producer_stream = entry.producer_stream if entry is not None else None
+        ready_event = entry.ready_event if entry is not None else None
+    if entry is not None and cached_window is not None:
+        if _ensure_cuda_tensor_ready(cached_window, producer_stream, ready_event, capturing=capturing):
+            with _WINDOW_CACHE_LOCK:
+                entry.ready_event = None
+        return cached_window
+
     window = window_fn(win_length, dtype=dtype, device=device)
-    if not _is_stream_capturing(device):
+    if not capturing:
+        new_stream, new_event = _record_cuda_ready(window.device)
+        new_entry = _WindowCacheEntry(
+            window=window,
+            producer_stream=new_stream,
+            ready_event=new_event,
+        )
         with _WINDOW_CACHE_LOCK:
             existing = _cache_get(_WINDOW_CACHE, key)
-            if existing is not None:
-                return existing
-            _cache_put(_WINDOW_CACHE, key, window, _MAX_WINDOW_CACHE)
+            if existing is None:
+                _cache_put(_WINDOW_CACHE, key, new_entry, _MAX_WINDOW_CACHE)
+                return window
+            existing_window = existing.window
+            existing_stream = existing.producer_stream
+            existing_event = existing.ready_event
+        if _ensure_cuda_tensor_ready(existing_window, existing_stream, existing_event, capturing=False):
+            with _WINDOW_CACHE_LOCK:
+                existing.ready_event = None
+        return existing_window
     return window
 
 
@@ -315,19 +393,33 @@ def _get_or_compute_envelope(
         window_key,
     )
     window_version = _tensor_version(window) if cache_by_window_ptr else None
+    capturing = _is_stream_capturing(effective_window.device)
     with _ENVELOPE_CACHE_LOCK:
         entry = _cache_get(cache, key)
         if entry is not None and cache_by_window_ptr:
             if entry.window is not window or entry.window_version != window_version:
                 entry = None
-        need_nola_check = entry is not None and check_nola and not entry.nola_checked
+        if entry is not None:
+            cached_envelope = entry.envelope
+            producer_stream = entry.producer_stream
+            ready_event = entry.ready_event
+            need_nola_check = check_nola and not entry.nola_checked
+        else:
+            cached_envelope = None
+            producer_stream = None
+            ready_event = None
+            need_nola_check = False
 
-    if entry is not None:
+    if entry is not None and cached_envelope is not None:
+        if _ensure_cuda_tensor_ready(cached_envelope, producer_stream, ready_event, capturing=capturing):
+            with _ENVELOPE_CACHE_LOCK:
+                entry.ready_event = None
         if need_nola_check:
-            _validate_nola(entry.envelope)
+            _validate_nola(cached_envelope)
             with _ENVELOPE_CACHE_LOCK:
                 entry.nola_checked = True
-        return entry.envelope
+                entry.ready_event = None
+        return cached_envelope
 
     envelope = _compute_envelope_from_effective_window(
         effective_window,
@@ -339,13 +431,20 @@ def _get_or_compute_envelope(
         length=length,
         check_nola=check_nola,
     )
-    if not _is_stream_capturing(effective_window.device):
+    if not capturing:
+        new_stream, new_event = _record_cuda_ready(envelope.device, already_synced=check_nola)
         new_entry = EnvelopeCacheEntry(
             envelope=envelope,
             window=window if cache_by_window_ptr else None,
             window_version=window_version,
             nola_checked=check_nola,
+            producer_stream=new_stream,
+            ready_event=new_event,
         )
+        existing_to_reuse: EnvelopeCacheEntry | None = None
+        existing_envelope: torch.Tensor | None = None
+        existing_stream: torch.cuda.Stream | None = None
+        existing_event: torch.cuda.Event | None = None
         with _ENVELOPE_CACHE_LOCK:
             existing = _cache_get(cache, key)
             if (
@@ -355,8 +454,17 @@ def _get_or_compute_envelope(
                 )
                 and (existing.nola_checked or not check_nola)
             ):
-                return existing.envelope
-            _cache_put(cache, key, new_entry, _MAX_ENVELOPE_CACHE)
+                existing_to_reuse = existing
+                existing_envelope = existing.envelope
+                existing_stream = existing.producer_stream
+                existing_event = existing.ready_event
+            else:
+                _cache_put(cache, key, new_entry, _MAX_ENVELOPE_CACHE)
+        if existing_to_reuse is not None and existing_envelope is not None:
+            if _ensure_cuda_tensor_ready(existing_envelope, existing_stream, existing_event, capturing=False):
+                with _ENVELOPE_CACHE_LOCK:
+                    existing_to_reuse.ready_event = None
+            return existing_envelope
     return envelope
 
 

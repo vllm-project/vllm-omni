@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
@@ -392,3 +394,195 @@ def test_mimo_cudagraph_wrapper_survives_istft_cache_eviction_on_cuda() -> None:
     # Wrapper must retain its own captured tensors so replaying codes_b matches without re-warming.
     actual_b = wrapper.decode(codes_b)
     assert torch.equal(actual_b, expected_b)
+
+
+def _enqueue_gpu_delay(device: torch.device, *, steps: int = 24) -> None:
+    """Queue asynchronous compute on the current CUDA stream without stalling the host."""
+    mat = torch.ones((1024, 1024), device=device, dtype=torch.float16)
+    for _ in range(steps):
+        mat = mat @ mat
+
+
+@pytest.mark.parametrize("n_fft,hop_length", [(32, 8), (128, 32)])
+def test_ear_tts_two_stream_concurrent_misses_and_repeat_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    n_fft: int,
+    hop_length: int,
+) -> None:
+    from vllm_omni.model_executor.models.nemotron_voicechat.nemo_vendored import ear_tts_vae_codec
+
+    device = torch.device("cuda")
+    torch.manual_seed(11)
+    n_frames = 19
+    spec = torch.randn(1, n_fft // 2 + 1, n_frames, device=device, dtype=torch.complex64)
+    expected = fold_same_reference(
+        spec.cpu(),
+        n_fft,
+        hop_length,
+        n_fft,
+        torch.hann_window(n_fft),
+        constrain_value_range=True,
+    )
+
+    stream_a = torch.cuda.Stream(device=device)
+    stream_b = torch.cuda.Stream(device=device)
+
+    # Pre-warm kernels on both streams and seed stream_a's allocator with non-zero blocks
+    # so reading an uninitialized window produces wrong non-zero envelopes if unsynchronized.
+    with torch.cuda.stream(stream_a):
+        _enqueue_gpu_delay(device, steps=1)
+        _ = torch.fft.irfft(spec.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
+        _ = torch.hann_window(n_fft, device=device)
+        dirty_blocks = [torch.full((n_fft,), 2.0, device=device, dtype=torch.float32) for _ in range(16)]
+    with torch.cuda.stream(stream_b):
+        _ = torch.fft.irfft(spec.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
+        _ = torch.hann_window(n_fft, device=device)
+    torch.accelerator.synchronize()
+    del dirty_blocks
+
+    orig_hann = torch.hann_window
+    orig_overlap = ear_tts_vae_codec.overlap_add_istft
+    both_missed = threading.Barrier(2)
+    a_ready_id = threading.Event()
+    a_published = threading.Event()
+    tid_a: list[int] = []
+
+    def coordinated_hann(win_len: int, *args, **kwargs) -> torch.Tensor:
+        assert a_ready_id.wait(timeout=10.0)
+        is_a = threading.get_ident() == tid_a[0]
+        both_missed.wait(timeout=10.0)
+        if is_a:
+            _enqueue_gpu_delay(device)
+            return orig_hann(win_len, *args, **kwargs)
+        assert a_published.wait(timeout=10.0)
+        return orig_hann(win_len, *args, **kwargs)
+
+    def spy_overlap(*args, **kwargs) -> torch.Tensor:
+        if a_ready_id.is_set() and threading.get_ident() == tid_a[0]:
+            a_published.set()
+        return orig_overlap(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "hann_window", coordinated_hann)
+    monkeypatch.setattr(ear_tts_vae_codec, "overlap_add_istft", spy_overlap)
+
+    def run_a() -> torch.Tensor:
+        tid_a.append(threading.get_ident())
+        a_ready_id.set()
+        with torch.cuda.stream(stream_a):
+            return ear_tts_vae_codec.spec_to_wav(
+                spec,
+                n_fft,
+                hop_length,
+                n_fft,
+                window_fn=coordinated_hann,
+                constrain_value_range=True,
+            )
+
+    def run_b() -> torch.Tensor:
+        assert a_ready_id.wait(timeout=10.0)
+        with torch.cuda.stream(stream_b):
+            return ear_tts_vae_codec.spec_to_wav(
+                spec,
+                n_fft,
+                hop_length,
+                n_fft,
+                window_fn=coordinated_hann,
+                constrain_value_range=True,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(run_a)
+        fut_b = pool.submit(run_b)
+        out_a = fut_a.result(timeout=30.0)
+        out_b = fut_b.result(timeout=30.0)
+
+    torch.accelerator.synchronize()
+    out_after = ear_tts_vae_codec.spec_to_wav(
+        spec,
+        n_fft,
+        hop_length,
+        n_fft,
+        window_fn=coordinated_hann,
+        constrain_value_range=True,
+    )
+    with torch.cuda.stream(stream_b), _no_host_sync():
+        out_warm_b = ear_tts_vae_codec.spec_to_wav(
+            spec,
+            n_fft,
+            hop_length,
+            n_fft,
+            window_fn=coordinated_hann,
+            constrain_value_range=True,
+        )
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(out_a.cpu(), expected, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(out_b.cpu(), expected, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(out_after.cpu(), expected, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(out_warm_b.cpu(), expected, atol=1e-6, rtol=1e-5)
+
+
+def test_mimo_unchecked_envelope_two_stream_reuse_on_cuda() -> None:
+    from vllm_omni.model_executor.models.mimo_audio.modeling_audio_tokenizer import ISTFT
+
+    device = torch.device("cuda")
+    torch.manual_seed(12)
+    n_fft, hop_length, n_frames = 384, 96, 19
+    spec_a = torch.randn(1, n_fft // 2 + 1, n_frames, device=device, dtype=torch.complex64)
+    spec_b = torch.randn(1, n_fft // 2 + 1, n_frames, device=device, dtype=torch.complex64)
+
+    stream_a = torch.cuda.Stream(device=device)
+    stream_b = torch.cuda.Stream(device=device)
+
+    # Pre-warm cuFFT plans on both streams so forward_fixed launches stay asynchronous.
+    with torch.cuda.stream(stream_a):
+        _enqueue_gpu_delay(device, steps=1)
+        _ = torch.fft.irfft(spec_a.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
+    with torch.cuda.stream(stream_b):
+        _ = torch.fft.irfft(spec_b.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
+    torch.accelerator.synchronize()
+
+    # 1. Ordinary cross-stream hit while stream_a's unchecked envelope is still pending.
+    mimo = ISTFT(n_fft=n_fft, hop_length=hop_length, win_length=n_fft, padding="same").to(device)
+    ref_a = fold_same_reference(spec_a.cpu(), n_fft, hop_length, n_fft, mimo.window.cpu())
+    ref_b = fold_same_reference(spec_b.cpu(), n_fft, hop_length, n_fft, mimo.window.cpu())
+
+    with torch.cuda.stream(stream_a):
+        _enqueue_gpu_delay(device)
+        out_a = mimo.forward_fixed(spec_a)
+    # Cross-stream reuse must synchronize on-device via CUDA event without host sync.
+    with torch.cuda.stream(stream_b), _no_host_sync():
+        out_b = mimo.forward_fixed(spec_b)
+    torch.accelerator.synchronize()
+    with _no_host_sync():
+        out_after = mimo.forward_fixed(spec_b)
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(out_a.cpu(), ref_a, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(out_b.cpu(), ref_b, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(out_after.cpu(), ref_b, atol=1e-6, rtol=1e-5)
+
+    # 2. Concurrent two-thread misses on an unchecked envelope across two CUDA streams.
+    mimo_concurrent = ISTFT(n_fft=n_fft, hop_length=hop_length, win_length=n_fft, padding="same").to(device)
+    start_barrier = threading.Barrier(2)
+
+    def worker(stream: torch.cuda.Stream, spec: torch.Tensor, *, delay: bool) -> torch.Tensor:
+        start_barrier.wait(timeout=10.0)
+        with torch.cuda.stream(stream):
+            if delay:
+                _enqueue_gpu_delay(device)
+            return mimo_concurrent.forward_fixed(spec)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(worker, stream_a, spec_a, delay=True)
+        fut_b = pool.submit(worker, stream_b, spec_b, delay=False)
+        conc_a = fut_a.result(timeout=30.0)
+        conc_b = fut_b.result(timeout=30.0)
+
+    torch.accelerator.synchronize()
+    conc_after = mimo_concurrent.forward_fixed(spec_b)
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(conc_a.cpu(), ref_a, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(conc_b.cpu(), ref_b, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(conc_after.cpu(), ref_b, atol=1e-6, rtol=1e-5)
