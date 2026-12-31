@@ -109,7 +109,9 @@ class LingBotOpenPIAdapter:
         self._slot.commit_chunk(lease)
         self._session_prompt = request.prompt
         self._initial_observation = request.observation
-        self._last_native_actions = native
+        # Keep a private copy: the result's native_actions array is handed to
+        # callers (diagnostics) and must not alias the feedback validation target.
+        self._last_native_actions = np.array(native, dtype=np.float32, copy=True)
         return self._result(
             session_id=session_id,
             generation=epoch.generation,
@@ -183,7 +185,7 @@ class LingBotOpenPIAdapter:
             self._slot.fail_chunk(chunk_lease, f"native action failed: {exc}")
             raise
         self._slot.commit_chunk(chunk_lease)
-        self._last_native_actions = native
+        self._last_native_actions = np.array(native, dtype=np.float32, copy=True)
         return self._result(
             session_id=session_id,
             generation=generation,
@@ -256,6 +258,6 @@ class LingBotOpenPIAdapter:
             generation=generation,
             chunk_index=chunk_index,
             wire_actions=native_actions_to_openpi(native),
-            native_actions=native,
+            native_actions=np.array(native, dtype=np.float32, copy=True),
             context_updated=context_updated,
         )

@@ -130,6 +130,30 @@ def test_replayed_feedback_is_rejected_before_backend_call_and_retry_succeeds() 
     assert [op["op"] for op in backend.ops][-2:] == ["update", "infer"]
 
 
+def test_mutating_returned_native_actions_does_not_change_feedback_validation() -> None:
+    backend = FakeLingBotBackend()
+    adapter = LingBotOpenPIAdapter(backend)
+    first = adapter.reset_and_infer(session_id=SESSION, robot_obs=_reset_obs())
+    original_wire = first.wire_actions.copy()
+
+    # An in-process caller reaches native_actions through the diagnostics payload.
+    first.native_actions[0, 0, 0] = np.float32(123.0)
+    mutated_wire = native_actions_to_openpi(first.native_actions)
+    assert not np.array_equal(mutated_wire, original_wire)
+    ops_before = list(backend.ops)
+    snapshot_before = adapter.snapshot()
+
+    with pytest.raises(LingBotRequestRejectedError, match="most recent action chunk"):
+        adapter.update_and_infer(session_id=SESSION, robot_obs=_feedback_obs(mutated_wire))
+
+    assert backend.ops == ops_before
+    assert adapter.snapshot() == snapshot_before
+
+    second = adapter.update_and_infer(session_id=SESSION, robot_obs=_feedback_obs(original_wire))
+    assert second.chunk_index == 1
+    assert [op["op"] for op in backend.ops][-2:] == ["update", "infer"]
+
+
 def test_feedback_key_frame_count_follows_the_pending_chunk() -> None:
     backend = FakeLingBotBackend()
     adapter = LingBotOpenPIAdapter(backend)
