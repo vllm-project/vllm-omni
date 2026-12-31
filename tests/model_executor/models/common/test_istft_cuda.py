@@ -396,11 +396,32 @@ def test_mimo_cudagraph_wrapper_survives_istft_cache_eviction_on_cuda() -> None:
     assert torch.equal(actual_b, expected_b)
 
 
-def _enqueue_gpu_delay(device: torch.device, *, steps: int = 24) -> None:
-    """Queue asynchronous compute on the current CUDA stream without stalling the host."""
-    mat = torch.ones((1024, 1024), device=device, dtype=torch.float16)
+def _calibrate_gpu_delay(device: torch.device, *, target_ms: float = 80.0) -> tuple[torch.Tensor, int]:
+    """Return a preallocated FP64 matrix and repeat count targeting ~target_ms of async GPU work."""
+    mat = torch.full((1024, 1024), 1.0 / 1024.0, device=device, dtype=torch.float64)
+    probe_steps = 8
+    out = mat
+    for _ in range(2):
+        out = torch.mm(out, mat)
+    torch.accelerator.synchronize()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    out = mat
+    for _ in range(probe_steps):
+        out = torch.mm(out, mat)
+    end.record()
+    torch.accelerator.synchronize()
+    elapsed_ms = max(start.elapsed_time(end), 0.1)
+    steps = max(probe_steps, min(512, int(round(probe_steps * target_ms / elapsed_ms))))
+    return mat, steps
+
+
+def _enqueue_gpu_delay(mat: torch.Tensor, steps: int) -> None:
+    """Queue calibrated asynchronous FP64 work on the current CUDA stream."""
+    out = mat
     for _ in range(steps):
-        mat = mat @ mat
+        out = torch.mm(out, mat)
 
 
 @pytest.mark.parametrize("n_fft,hop_length", [(32, 8), (128, 32)])
@@ -426,17 +447,16 @@ def test_ear_tts_two_stream_concurrent_misses_and_repeat_on_cuda(
 
     stream_a = torch.cuda.Stream(device=device)
     stream_b = torch.cuda.Stream(device=device)
+    delay_mat, delay_steps = _calibrate_gpu_delay(device)
 
-    # Pre-warm kernels on both streams and seed stream_a's allocator with non-zero blocks
+    # Pre-warm all CUDA kernels used by spec_to_wav under the original torch.hann_window key
+    # (disjoint from coordinated_hann below) and seed stream_a's allocator with non-zero blocks
     # so reading an uninitialized window produces wrong non-zero envelopes if unsynchronized.
     with torch.cuda.stream(stream_a):
-        _enqueue_gpu_delay(device, steps=1)
         _ = torch.fft.irfft(spec.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
-        _ = torch.hann_window(n_fft, device=device)
         dirty_blocks = [torch.full((n_fft,), 2.0, device=device, dtype=torch.float32) for _ in range(16)]
     with torch.cuda.stream(stream_b):
-        _ = torch.fft.irfft(spec.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
-        _ = torch.hann_window(n_fft, device=device)
+        _ = ear_tts_vae_codec.spec_to_wav(spec, n_fft, hop_length, n_fft, constrain_value_range=True)
     torch.accelerator.synchronize()
     del dirty_blocks
 
@@ -452,7 +472,7 @@ def test_ear_tts_two_stream_concurrent_misses_and_repeat_on_cuda(
         is_a = threading.get_ident() == tid_a[0]
         both_missed.wait(timeout=10.0)
         if is_a:
-            _enqueue_gpu_delay(device)
+            _enqueue_gpu_delay(delay_mat, delay_steps)
             return orig_hann(win_len, *args, **kwargs)
         assert a_published.wait(timeout=10.0)
         return orig_hann(win_len, *args, **kwargs)
@@ -533,14 +553,21 @@ def test_mimo_unchecked_envelope_two_stream_reuse_on_cuda() -> None:
 
     stream_a = torch.cuda.Stream(device=device)
     stream_b = torch.cuda.Stream(device=device)
+    delay_mat, delay_steps = _calibrate_gpu_delay(device)
 
-    # Pre-warm cuFFT plans on both streams so forward_fixed launches stay asynchronous.
+    # Pre-warm cuFFT plans for n_frames and ISTFT kernels (using a different frame count so
+    # stream_a's allocator cannot recycle a valid n_frames envelope), then seed dirty blocks.
+    warm_mimo = ISTFT(n_fft=n_fft, hop_length=hop_length, win_length=n_fft, padding="same").to(device)
+    expected_len = n_fft + hop_length * (n_frames - 1)
     with torch.cuda.stream(stream_a):
-        _enqueue_gpu_delay(device, steps=1)
         _ = torch.fft.irfft(spec_a.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
+        _ = warm_mimo.forward_fixed(spec_a[..., :-4])
+        dirty_envelopes = [torch.full((1, expected_len), 7.0, device=device, dtype=torch.float32) for _ in range(8)]
     with torch.cuda.stream(stream_b):
         _ = torch.fft.irfft(spec_b.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
+        _ = warm_mimo.forward_fixed(spec_b[..., :-4])
     torch.accelerator.synchronize()
+    del warm_mimo, dirty_envelopes
 
     # 1. Ordinary cross-stream hit while stream_a's unchecked envelope is still pending.
     mimo = ISTFT(n_fft=n_fft, hop_length=hop_length, win_length=n_fft, padding="same").to(device)
@@ -548,7 +575,7 @@ def test_mimo_unchecked_envelope_two_stream_reuse_on_cuda() -> None:
     ref_b = fold_same_reference(spec_b.cpu(), n_fft, hop_length, n_fft, mimo.window.cpu())
 
     with torch.cuda.stream(stream_a):
-        _enqueue_gpu_delay(device)
+        _enqueue_gpu_delay(delay_mat, delay_steps)
         out_a = mimo.forward_fixed(spec_a)
     # Cross-stream reuse must synchronize on-device via CUDA event without host sync.
     with torch.cuda.stream(stream_b), _no_host_sync():
@@ -570,7 +597,7 @@ def test_mimo_unchecked_envelope_two_stream_reuse_on_cuda() -> None:
         start_barrier.wait(timeout=10.0)
         with torch.cuda.stream(stream):
             if delay:
-                _enqueue_gpu_delay(device)
+                _enqueue_gpu_delay(delay_mat, delay_steps)
             return mimo_concurrent.forward_fixed(spec)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
