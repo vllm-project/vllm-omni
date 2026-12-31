@@ -53,6 +53,7 @@ Committers have write access and merge rights. They typically have deep expertis
 - [@tzhouam](https://github.com/tzhouam): Engine and New Model Support
 - [@wtomin](https://github.com/wtomin): Diffusion models, parallel, and docs
 - [@wtz2333](https://github.com/wtz2333): World model integration and streaming
+- [@wuli666](https://github.com/wuli666): Full-Duplex, TTS/Omni Model Integration, AR Runtime, and Serving
 - [@xuechendi](https://github.com/xuechendi): Diffusion and Intel GPU Support
 - [@yeahdongcn](https://github.com/yeahdongcn): MUSA backend and model support
 - [@ZeldaHuang](https://github.com/ZeldaHuang): Omni Support

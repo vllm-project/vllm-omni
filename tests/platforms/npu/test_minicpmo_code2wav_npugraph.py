@@ -786,7 +786,7 @@ def test_padded_flow_graph_matches_eager_across_continuations_and_tails():
         assert [entry[2].shape[3] for entry in initial] == [16, 44, 96, 224, 416]
         assert backend._precapture_padded_flow_encoder(*initial[0][1:]) == 1
 
-        def compare_chunks(actual, expected, widths, last):
+        def compare_chunks(actual, expected, widths, last_chunks):
             graph = backend._padded_flow_encoder
             hits = graph.stats["hits"]
             states = [
@@ -794,9 +794,12 @@ def test_padded_flow_graph_matches_eager_across_continuations_and_tails():
                 for _, cnn, att in actual
             ]
             codes = [tokens(count) for count in widths]
-            actual = backend._encode_padded_flow_chunks(codes, states, [last] * len(codes))
+            actual = backend._encode_padded_flow_chunks(codes, states, last_chunks)
             assert graph.stats["hits"] == hits + 1
-            expected = [eager(ids, last, cnn, att) for ids, (_, cnn, att) in zip(codes, expected, strict=True)]
+            expected = [
+                eager(ids, last, cnn, att)
+                for ids, last, (_, cnn, att) in zip(codes, last_chunks, expected, strict=True)
+            ]
             for result, reference in zip(actual, expected, strict=True):
                 for value, wanted in zip(result, reference, strict=True):
                     torch.testing.assert_close(value, wanted, rtol=1e-4, atol=1e-4)
@@ -804,8 +807,18 @@ def test_padded_flow_graph_matches_eager_across_continuations_and_tails():
 
         actual = expected = initial[:4]
         for _ in range(3):
-            actual, expected = compare_chunks(actual, expected, [width] * 4, False)
+            actual, expected = compare_chunks(actual, expected, [width] * 4, [False] * 4)
         assert [entry[2].shape[3] for entry in actual] == [208, 236, 288, 416]
-        compare_chunks(actual, expected, [2, 3, 13, width], True)
+        compare_chunks(actual, expected, [2, 3, 13, width], [True] * 4)
         for rows in (1, 2, 3):
-            compare_chunks(initial[-rows:], initial[-rows:], [2, 7, 19][:rows], True)
+            compare_chunks(initial[-rows:], initial[-rows:], [2, 7, 19][:rows], [True] * rows)
+        # Exercise the shortest eligible tail at the history limit beside a live row.
+        compare_chunks(initial[-2:], initial[-2:], [width, 2], [False, True])
+        actual, expected = compare_chunks(initial[:4], initial[:4], [7] + [width] * 3, [True] + [False] * 3)
+        compare_chunks(actual[1:], expected[1:], [width] * 3, [False] * 3)
+        for rows in (2, 3, 4):
+            flags = [False, True, False, True][:rows]
+            widths = [width, 7, width, 19][:rows]
+            actual, expected = compare_chunks(initial[:rows], initial[:rows], widths, flags)
+            # Continue only the live streams with the caches returned by the mixed graph.
+            compare_chunks(actual[::2], expected[::2], widths[::2], flags[::2])

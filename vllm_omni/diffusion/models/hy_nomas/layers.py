@@ -6,6 +6,7 @@ import math
 
 import torch
 from torch import nn
+from vllm.platforms import current_platform
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
@@ -41,9 +42,18 @@ class TimestepEmbedder(nn.Module):
     def __init__(self, hidden, **kwargs):
         super().__init__()
         self.mlp = nn.Sequential(nn.Linear(256, hidden, **kwargs), nn.SiLU(), nn.Linear(hidden, hidden, **kwargs))
+        self._freqs: dict[torch.device, torch.Tensor] = {}
 
     def forward(self, t):
-        freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device=t.device) / 128)
+        if current_platform.is_rocm():
+            # ROCm's device exp differs from the CPU exp of the reference by 1 ulp on some frequencies.
+            # Cached per device so the warm step stays free of host copies.
+            freqs = self._freqs.get(t.device)
+            if freqs is None:
+                freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device="cpu") / 128)
+                freqs = self._freqs.setdefault(t.device, freqs.to(t.device))
+        else:
+            freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device=t.device) / 128)
         angles = t.flatten()[:, None].float() * freqs[None]
         values = torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1).view(*t.shape, 256)
         return self.mlp(values.to(self.mlp[0].weight.dtype))
@@ -147,7 +157,7 @@ class SingleTokenRefiner(nn.Module):
         return self.individual_token_refiner(self.input_embedder(x), condition, mask)
 
 
-def rotary_tables(sizes, dimensions, theta, *, time_offset=0, device=None):
+def rotary_tables(sizes, dimensions, theta, *, time_offset=0, device=None, token_range=None):
     # Preserve device-local first-segment tables and CPU offset tables thereafter.
     start = (time_offset, 0, 0)
     axes = [torch.linspace(a, a + n, n + 1, dtype=torch.float32, device=device)[:n] for a, n in zip(start, sizes)]
@@ -155,7 +165,10 @@ def rotary_tables(sizes, dimensions, theta, *, time_offset=0, device=None):
     cosines, sines = [], []
     for axis, dim in zip(grid, dimensions):
         frequencies = 1.0 / (theta ** (torch.arange(0, dim, 2, device=axis.device).float() / dim))
-        angles = torch.outer(axis.reshape(-1), frequencies)
+        positions = axis.reshape(-1)
+        if token_range is not None:
+            positions = positions[token_range[0] : token_range[1]]
+        angles = torch.outer(positions, frequencies)
         cosines.append(angles.cos().repeat_interleave(2, dim=1))
         sines.append(angles.sin().repeat_interleave(2, dim=1))
     return torch.cat(cosines, dim=1), torch.cat(sines, dim=1)

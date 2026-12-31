@@ -75,14 +75,14 @@ We are keeping [issue #886](https://github.com/vllm-project/vllm-omni/issues/886
 # --8<-- [start:installation-main]
 
 To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
-`v0.35.0` base image for your hardware:
+`v0.36.0` base image for your hardware:
 
 | Hardware | Base image |
 | - | - |
-| A2 | `quay.io/atlas-ci/vllm-ascend:v0.35.0` |
-| A3 | `quay.io/atlas-ci/vllm-ascend:v0.35.0-a3` |
-| A5 | `quay.io/atlas-ci/vllm-ascend:v0.35.0-a5` |
-| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.35.0-310p` |
+| A2 | `quay.io/atlas-ci/vllm-ascend:v0.36.0` |
+| A3 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a3` |
+| A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a5` |
+| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0-310p` |
 
 ```bash
 # Inside a container with matching vLLM and vLLM-Ascend, install Omni from source
@@ -217,8 +217,13 @@ git clone https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 ```
 
-All hardware variants use `docker/Dockerfile.npu`, which defaults to the
-published vLLM-Ascend `v0.35.0` base. Choose the device suffix for your hardware:
+Both NPU Dockerfiles use vLLM `0.36.0` and the Ascend plugin included in the
+`v0.36.0` base image. After installing the Omni dependencies, the build verifies
+the imported vLLM version, package metadata and KV planning API.
+Use `--build-arg VLLM_ASCEND_VERSION=<published-tag>` without a device suffix
+to select another Ascend base.
+
+Choose the device suffix for your hardware:
 
 `requirements/npu.txt` includes `cann-shmem` for `--ulysses-a2a-backend copy_engine`.
 The backend loads the wheel's native libraries automatically; no separate

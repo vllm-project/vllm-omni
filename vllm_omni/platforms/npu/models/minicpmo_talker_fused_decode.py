@@ -27,6 +27,7 @@ from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
     scheduled_length,
+    split_turn_enabled,
 )
 from vllm_omni.platforms.npu.worker.talker_fused_sampling import make_device_sampler
 
@@ -183,7 +184,7 @@ class TalkerFusedGraph:
         for name in live.metadata:
             layer = no_compile_layers.get(name)
             impl = getattr(layer, "impl", None)
-            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or impl.use_bnsd_kv_cache:
+            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_tnd_pse_shift:
                 raise ValueError(f"Talker fused decode requires static FIA on {name}")
             for cache in (impl.key_cache, impl.value_cache):
                 if cache is None or cache.ndim != 4 or not cache.is_contiguous():
@@ -402,7 +403,7 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     if lengths is not None and len(lengths) >= 1 and runner.vllm_config.cache_config.block_size == 128:
         length = int(lengths[0])
         if WIDTH <= length <= 256:
-            capacity = 128 if length <= 128 else 256
+            capacity = 128 if length <= 128 and not split_turn_enabled(runner) else 256
     graphs = getattr(runner, "_talker_fused_graphs", None)
     if graphs is None:
         graphs = runner._talker_fused_graphs = {}

@@ -1007,9 +1007,9 @@ def test_maps_hsdp_rejects_resolved_offload(settings):
 
 
 def test_fp8_maps_rejects_generic_modelopt_marlin_kernel() -> None:
-    from vllm.model_executor.kernels.linear.scaled_mm.marlin import MarlinFP8ScaledMMLinearKernel
+    from vllm.model_executor.kernels.linear.fp8.marlin import MarlinFp8LinearKernel
 
-    method = SimpleNamespace(kernel=object.__new__(MarlinFP8ScaledMMLinearKernel))
+    method = SimpleNamespace(kernel=object.__new__(MarlinFp8LinearKernel))
     layer = SimpleNamespace(weight_scale=torch.ones(1))
     with pytest.raises(ValueError, match="Marlin FP8.*repacks"):
         Fp8W8A8W8A16Strategy().validate_before_processing(method, layer, "gen_layers.0.linear")
