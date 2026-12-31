@@ -72,7 +72,7 @@ class AsyncEventResolver:
         }
         return fut
 
-    async def resolve(self, ack: OmniACK | dict[str, Any]):
+    async def resolve(self, ack: object):
         tid = getattr(ack, "task_id", None)
 
         if tid is None and isinstance(ack, dict):
@@ -422,6 +422,7 @@ class AsyncOmniBase(OmniBase):
             try:
                 last_yield = time.monotonic()
                 while True:
+                    msg = None
                     msgs: list[EngineQueueMessage] = await engine.get_outputs_async(timeout=_FINAL_OUTPUT_WAIT_S)
                     if not msgs:
                         # Timed out with the orchestrator alive; loop for the
