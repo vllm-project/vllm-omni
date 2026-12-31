@@ -130,6 +130,74 @@ reserves a smaller KV budget to leave space for VAE activations. Each block
 retains three latent frames and a full clean KV writeback. The standard
 width-sharded decoder runs without the CUDA optimizations.
 
+## Experimental Ascend A5 block-sparse attention
+
+On eight Ascend A5 devices, explicitly select `a5_sp8` for eager BF16
+stepwise inference. The profile keeps 832x480 and dense self-attention by
+default. To enable MindIE-SD block-sparse attention (BSA) at 1280×768, run:
+
+```bash
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml \
+  --stage-overrides '{"0":{"lingbot_profile":"a5_sp8","model_config":{"ar_diffusion_width":1280,"ar_diffusion_height":768,"lingbot_bsa_keep_ratio":0.5}}}'
+```
+
+Send requests with explicit width and height matching the stage. For a
+dense comparison, keep the same dimensions and omit `lingbot_bsa_keep_ratio`
+as in the benchmark below, or set it to `1.0`.
+Use the NPU requirements with MindIE-SD's explicit block-mask
+operator. Disable WorldKV, first-block sharing, last-step reuse, superpages
+and leased post-attention. The streaming decoder independently checks
+pixel output eligibility and falls back to native output when needed.
+
+BSA requires the checkpoint's recent window and sink size. Leave
+`ar_diffusion_kv_config.window_chunks` and `sink_chunks` at their defaults
+and keep `reset_at_boundary` disabled. The pipeline checks the effective
+settings after superpage fallback and before KV allocation.
+
+The keep ratio must be in `(0, 1]`. Multiply it by the total number of
+128-token KV blocks and round up. Always keep the blocks covering the
+first latent frame and the three frames of the current chunk, even if
+they exceed this budget. At 1280×768 a full window has 540 blocks.
+A ratio of 0.5 keeps 30 first-frame blocks, 90 current blocks and 150
+history blocks per query block and local head.
+
+The first five chunks use dense attention. From the sixth chunk onward,
+each local head ranks the remaining history blocks for each query block
+by the dot product of their mean K and Q vectors. Each layer recomputes
+the top-k selection and mask on every denoising probe and clean KV
+writeback. MindIE-SD applies a single softmax over all retained tokens.
+BSA keeps the full KV cache and can change generated frames.
+
+We ran upstream LingBot-World v2 examples 00, 02 and 03 with the forward
+camera preset and seed 42 on eight Ascend A5 devices (BF16, SP8, TP1).
+Both modes used the same valid-page gather path. Each row covers a separate
+run on these three selected inputs, with one successful 40-chunk session
+per input and mode. We measured client-side inter-chunk intervals for
+chunks 13–39 (one-based) and averaged the three case medians equally.
+
+| Resolution | Measured revision | Dense | BSA (0.5) | Latency change |
+| --- | --- | ---: | ---: | ---: |
+| 1280×768 | `082257bdf` | 2,321.4 ms | 1,623.3 ms | −30.07% |
+| 1280×768 | `9679fe92f` | 2,297.4 ms | 1,586.0 ms | −30.96% |
+
+At 1280×768, start with a ratio of 0.5 and check output quality. The
+latest run achieved a 1.45× speedup. Its steady-state real-time factor
+was 2.11 at 16 fps (750 ms per 12-frame chunk), so generation was still
+slower than playback.
+
+Other resolutions are unvalidated. Set both `ar_diffusion_width` and
+`ar_diffusion_height` in the stage's `model_config` and restart the worker.
+Both dimensions must be multiples of 16 and the three-frame token count
+must divide evenly across eight ranks. The deployment-only
+`lingbot_max_pixel_area` defaults to 399360 and is 983040 in `a5_sp8`.
+At startup, both dense and sparse stepwise deployments require positive
+cache dimensions that fit the effective area limit.
+Raising this ceiling requires A5 BF16 eager SP8 TP1 step execution.
+Implicit aspect-ratio sizing and the offline area limit stay unchanged.
+Check memory admission, operator support, quality and latency for each
+new shape and ratio.
+
 ## Experimental KV writeback reuse
 
 To reuse KV from the final denoising step instead of running the additional

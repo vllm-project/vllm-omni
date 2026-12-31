@@ -279,6 +279,45 @@ def test_runner_keeps_engine_request_id_separate_from_tick_correlation_id():
     assert parsed.request_id == "client-request-3"
 
 
+@pytest.mark.parametrize("window", [None, 0])
+def test_kv_validation_sees_model_defaults_after_superpage_fallback(monkeypatch, window):
+    class ValidatingPipeline(CapablePipeline):
+        def validate_ar_diffusion_kv_config(self, config, spec):
+            assert spec is self.spec
+            self.validated = config
+
+    pipeline = ValidatingPipeline(lingbot_like_spec())
+    runner = make_runner(pipeline, preallocate=False)
+    runner.od_config.ar_diffusion_kv_config = ARDiffusionKVConfig(
+        window_chunks=window, sink_chunks=0, superpage_tokens=32
+    )
+    monkeypatch.setattr("vllm_omni.experimental.ar_diffusion.runner.paging_block_size", lambda size: size)
+    monkeypatch.setattr("vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention._resolve_fa_version", lambda _: 2)
+    runner._preallocate_kv_cache(available_bytes=1 << 28)
+
+    assert pipeline.validated is runner.ar_diffusion_kv_config
+    assert (pipeline.validated.window_chunks, pipeline.validated.sink_chunks) == (5, 1)
+    assert pipeline.validated.superpage_tokens == 0
+
+
+def test_kv_validation_can_reject_effective_overrides_before_allocation(monkeypatch):
+    class ValidatingPipeline(CapablePipeline):
+        def validate_ar_diffusion_kv_config(self, config, spec):
+            assert (config.window_chunks, config.sink_chunks) == (6, 2)
+            assert config.reset_at_boundary and config.superpage_tokens == 32
+            raise ValueError("unsupported KV configuration")
+
+    runner = make_runner(ValidatingPipeline(lingbot_like_spec()), preallocate=False)
+    runner.od_config.ar_diffusion_kv_config = ARDiffusionKVConfig(
+        window_chunks=6, sink_chunks=2, reset_at_boundary=True, superpage_tokens=32
+    )
+    monkeypatch.setattr("vllm_omni.experimental.ar_diffusion.runner.paging_block_size", lambda size: size)
+    monkeypatch.setattr("vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention._resolve_fa_version", lambda _: 3)
+    with pytest.raises(ValueError, match="unsupported KV configuration"):
+        runner._preallocate_kv_cache(available_bytes=1 << 28)
+    assert runner.kv_cache is None
+
+
 def test_lingbot_like_single_branch_session_reuse_reset_and_close():
     pipeline = CapablePipeline(lingbot_like_spec())
     runner = make_runner(pipeline)

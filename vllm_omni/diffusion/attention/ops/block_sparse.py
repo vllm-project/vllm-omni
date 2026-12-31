@@ -182,6 +182,13 @@ def resolve_block_sparse_provider(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "mindiesd":
+        from .mindiesd_bsa import BLOCK_SIZE, require_mindiesd_bsa
+
+        if precision != "bf16" or dtype != torch.bfloat16 or head_size != 128 or block_size != BLOCK_SIZE:
+            raise ValueError("MindIE-SD BSA requires BF16 with head dimension 128 and tile128")
+        require_mindiesd_bsa(device)
+        return provider
     if provider == "xpu":
         from .ark_block_sparse import require_ark_sparse
 
@@ -315,6 +322,7 @@ def block_sparse_attn_bshd(
 ) -> torch.Tensor:
     """Dispatch explicit tile64/tile128 attention without model-specific metadata.
 
+    MindIE-SD accepts one packed rectangular sequence and a contiguous int8 mask.
     FlashInfer accepts rectangular/ragged BSHD inputs. FastVideo accepts
     equally shaped tensors padded to full tiles, FP16/BF16 and the standard
     attention scale. Its optional paired-CTA padding belongs to this adapter,
@@ -322,6 +330,11 @@ def block_sparse_attn_bshd(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "mindiesd":
+        from .mindiesd_bsa import mindiesd_block_sparse_attention
+
+        resolve_block_sparse_provider(provider, precision, query.device, query.dtype, query.size(-1), block_size)
+        return mindiesd_block_sparse_attention(query, key, value, block_map, block_sizes, softmax_scale)
     if provider == "xpu":
         from .ark_block_sparse import ark_block_sparse_attention
 
@@ -383,16 +396,58 @@ def block_sparse_attn_bshd(
     )[:, : blocks * block_size].contiguous()
 
 
-def mean_pool_tiles(x: torch.Tensor, sizes: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Mean-pool zero-padded BSHD tiles with FP32 accumulation.
+def mean_pool_tiles(x: torch.Tensor, sizes: torch.Tensor | None, block_size: int) -> torch.Tensor:
+    """Mean-pool BSHD tiles with FP32 accumulation.
 
-    ``sizes`` gives the number of valid rows in each tile.
+    Pass valid counts for zero-padded tiles or None for a packed sequence
+    whose last tile may be short. Return one mean per batch, head and tile
+    in BHSD order. Padded input must contain a whole number of tiles.
     """
     batch, seq_len, heads, dim = x.shape
     blocks = seq_len // block_size
-    pooled = x.view(batch, blocks, block_size, heads, dim).sum(dim=2, dtype=torch.float32)
-    pooled = pooled / sizes.view(1, -1, 1, 1).clamp_min(1)
+    if sizes is not None:
+        pooled = x.view(batch, blocks, block_size, heads, dim).sum(dim=2, dtype=torch.float32)
+        pooled = pooled / sizes.view(1, -1, 1, 1).clamp_min(1)
+    else:
+        end = blocks * block_size
+        if not blocks:
+            return x.mean(1, keepdim=True, dtype=torch.float32).transpose(1, 2)
+        pooled = x[:, :end].view(batch, blocks, block_size, heads, dim).mean(2, dtype=torch.float32)
+        if end < seq_len:
+            last = x[:, end:].mean(1, keepdim=True, dtype=torch.float32)
+            pooled = torch.cat((pooled, last), dim=1)
     return pooled.permute(0, 2, 1, 3)
+
+
+def build_protected_block_map(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    prefix: int,
+    suffix: int,
+    middle_keep: int,
+    block_size: int,
+    *,
+    dtype: torch.dtype = torch.bool,
+) -> torch.Tensor:
+    """Keep both ends and select middle_keep columns per head and query tile by pooled Q/K score.
+
+    Request int8 for MindIE-SD to build its binary mask directly.
+    """
+    batch, length, heads, _ = query.shape
+    rows = -(-length // block_size)
+    cols = -(-key.size(1) // block_size)
+    end = cols - suffix
+    if min(prefix, suffix) <= 0 or not 0 <= middle_keep <= end - prefix:
+        raise ValueError("Invalid protected columns or middle budget.")
+    if end == prefix:
+        return torch.ones((batch, heads, rows, cols), dtype=dtype, device=query.device)
+    mask = torch.zeros((batch, heads, rows, end - prefix), dtype=dtype, device=query.device)
+    if middle_keep:
+        middle = key[:, prefix * block_size : end * block_size]
+        scores = mean_pool_tiles(query, None, block_size) @ mean_pool_tiles(middle, None, block_size).transpose(-1, -2)
+        indices = scores.topk(middle_keep, dim=-1, sorted=False).indices
+        mask.scatter_(-1, indices, 1)
+    return torch.nn.functional.pad(mask, (prefix, suffix), value=1)
 
 
 def build_prefix_dense_block_map(

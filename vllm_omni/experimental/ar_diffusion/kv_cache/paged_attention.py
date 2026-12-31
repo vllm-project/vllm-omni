@@ -89,6 +89,8 @@ class ARDiffusionPagedLayerInputs(NamedTuple):
     # retain None so growing sequence lengths do not introduce Python guards.
     npu_lengths: tuple[int, int] | None = None
     sp2_length: int | None = None
+    # Protected prefix/suffix block counts and middle top-k, shared by all local heads.
+    npu_bsa: tuple[int, int, int] | None = None
 
 
 @dataclass
@@ -418,7 +420,10 @@ class ARDiffusionPagedForwardContext:
         query_len: int,
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
-        """Build FlashAttention block-table metadata for one self-attn call.
+        """Build the device page table, query offsets, KV lengths and bounds for one self-attention call.
+
+        Include action tokens after video tokens. Unsupported action layouts
+        raise ValueError. NPU gather uses int64 page IDs and int32 lengths.
 
         The block table is tail-padded to a fixed width and ``max_seq_len`` is a
         constant upper bound, so across window growth only tensor *values* change
@@ -472,7 +477,8 @@ class ARDiffusionPagedForwardContext:
         previous = self.kv_cache.superpage_metadata
         if previous is not None and previous[0] == signature:
             return (*previous[1:], self.query_len, max_seq_len)
-        block_table = _to_device_async(torch.tensor([padded], dtype=torch.int32), device)
+        table_dtype = torch.long if device.type == "npu" else torch.int32
+        block_table = _to_device_async(torch.tensor([padded], dtype=table_dtype), device)
         query_start_loc = _to_device_async(torch.tensor([0, self.query_len], dtype=torch.int32), device)
         seq_lens = _to_device_async(torch.tensor([self.kv_len], dtype=torch.int32), device)
         if self.kv_cache.superpage_size:
@@ -818,11 +824,15 @@ def ar_diffusion_paged_attention(
     current_tokens: int = 0,
     stage_first_block: int = 0,
     npu_lengths: tuple[int, int] | None = None,
+    npu_bsa: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
     """Run non-causal paged attention over a vLLM block table.
 
     ``query`` may be ``(B, L, H, D)`` or already flattened as ``(T, H, D)``.
     ``key_cache`` / ``value_cache`` are ``(num_blocks, block_size, H, D)``.
+    On NPU, ``npu_lengths`` bounds the packed read and ``npu_bsa`` optionally
+    selects blocks within that read. Both dense and sparse paths return
+    attention in the original query layout.
     """
     batched = query.dim() == 4
     if batched:
@@ -832,23 +842,29 @@ def ar_diffusion_paged_attention(
         query_flat = query
 
     if query_flat.device.type == "npu":
-        # NPU: gather the visible blocks on device, then run the fused
-        # npu_fusion_attention kernel over the packed (contiguous) window.
+        # Gather the visible blocks once for either NPU attention kernel.
         # Mirrors the ROCm gather path; the reference implementation below is
         # the correctness oracle but pays per-block gathers and fp32 einsum.
         import torch_npu
 
+        if (
+            (batched and query.shape[0] != 1)
+            or query_start_loc.shape != (2,)
+            or seq_lens.shape != (1,)
+            or block_table.ndim != 2
+            or block_table.size(0) != 1
+        ):
+            raise ValueError("NPU paged attention requires singleton query, KV and block table metadata")
         if npu_lengths is not None:
             q_len, kv_len = npu_lengths
-            if (
-                query_start_loc.numel() != 2
-                or seq_lens.numel() != 1
-                or q_len != query_flat.shape[0]
-                or q_len <= 0
-                or not 0 < kv_len <= max_seq_len
-            ):
-                raise ValueError("NPU host lengths require a matching singleton query and valid KV length")
-            actual_seq_q, actual_seq_kv = [q_len], [kv_len]
+        else:
+            start, end = query_start_loc.tolist()
+            q_len = end - start
+            (kv_len,) = seq_lens.tolist()
+        if q_len <= 0 or q_len != query_flat.shape[0]:
+            raise ValueError("NPU paged attention requires a matching singleton query length")
+        if not 0 < kv_len <= max_seq_len:
+            raise ValueError("NPU KV length must be positive and within the table capacity")
 
         # Gather whole blocks in one index_select instead of per-token
         # advanced indexing: the block-major flatten + truncate is byte-identical
@@ -856,25 +872,30 @@ def ar_diffusion_paged_attention(
         # (-4.1% full 40-chunk request at SP4, -7.3% steady chunk interval at
         # SP8 on 910C; 477-frame precodec output bit-identical).
         block_size = key_cache.shape[1]
-        num_blocks = (int(max_seq_len) + block_size - 1) // block_size
-        block_ids = block_table[0, :num_blocks].long()
-        gathered_k = key_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
-        gathered_v = value_cache.index_select(0, block_ids).flatten(0, 1)[: int(max_seq_len)]
-        if npu_lengths is None:
-            kv_len = int(seq_lens[0].item())
-            q_lens_per_seq = query_start_loc[1:] - query_start_loc[:-1]
-            actual_seq_q = q_lens_per_seq.to(torch.int32).cpu().tolist()
-            actual_seq_kv = seq_lens.to(torch.int32).cpu().tolist()
-        packed_k = gathered_k[:kv_len]
-        packed_v = gathered_v[:kv_len]
+        num_blocks = (kv_len + block_size - 1) // block_size
+        if num_blocks > block_table.size(1):
+            raise ValueError("NPU block table is too short for the valid KV length")
+        block_ids = block_table[0, :num_blocks]
+        if block_ids.dtype != torch.long:
+            block_ids = block_ids.long()
+        packed_k = key_cache.index_select(0, block_ids).flatten(0, 1)[:kv_len]
+        packed_v = value_cache.index_select(0, block_ids).flatten(0, 1)[:kv_len]
+        if npu_bsa is not None:
+            from vllm_omni.diffusion.attention.ops.block_sparse import block_sparse_attn_bshd, build_protected_block_map
+            from vllm_omni.diffusion.attention.ops.mindiesd_bsa import BLOCK_SIZE
+
+            q, k, v = query_flat.unsqueeze(0), packed_k.unsqueeze(0), packed_v.unsqueeze(0)
+            mask = build_protected_block_map(q, k, *npu_bsa, block_size=BLOCK_SIZE, dtype=torch.int8)
+            out = block_sparse_attn_bshd(q, k, v, mask, None, softmax_scale, provider="mindiesd", block_size=BLOCK_SIZE)
+            return out.reshape(query.shape)
         out = torch_npu.npu_fusion_attention(
             query_flat.contiguous(),
             packed_k.contiguous(),
             packed_v.contiguous(),
             head_num=query_flat.shape[1],
             input_layout="TND",
-            actual_seq_qlen=actual_seq_q,
-            actual_seq_kvlen=actual_seq_kv,
+            actual_seq_qlen=[q_len],
+            actual_seq_kvlen=[kv_len],
             scale=float(softmax_scale),
             keep_prob=1.0,
         )[0]
@@ -1076,6 +1097,7 @@ def _paged_write_attn_impl(
     private_slots: torch.Tensor | None = None,
     npu_lengths: tuple[int, int] | None = None,
     sp2_length: int | None = None,
+    npu_bsa: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
     if (
         sp2_length is not None
@@ -1174,6 +1196,7 @@ def _paged_write_attn_impl(
         current_tokens=int(k_curr.shape[0]),
         stage_first_block=stage_first_block,
         npu_lengths=npu_lengths,
+        npu_bsa=npu_bsa,
     )
 
 
@@ -1291,7 +1314,11 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
         query_len: int,
         kv_len: int,
         private_slots: torch.Tensor | None,
+        prefix_blocks: int = 0,
+        suffix_blocks: int = 0,
+        middle_keep: int = 0,
     ) -> torch.Tensor:
+        plan = (prefix_blocks, suffix_blocks, middle_keep)
         return _paged_write_attn_impl(
             query,
             k_curr,
@@ -1311,6 +1338,7 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
             softmax_scale,
             private_slots=private_slots,
             npu_lengths=(query_len, kv_len),
+            npu_bsa=plan if plan != (0, 0, 0) else None,
         )
 
     @_npu_paged_write_attn_op.register_fake
@@ -1334,6 +1362,9 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
         query_len,
         kv_len,
         private_slots,
+        prefix_blocks=0,
+        suffix_blocks=0,
+        middle_keep=0,
     ):
         return torch.empty_like(query)
 
@@ -1362,6 +1393,7 @@ def paged_write_attn(
             softmax_scale,
             *inputs.npu_lengths,
             inputs.private_slots,
+            *(inputs.npu_bsa or ()),
         )
     sp2_length = None
     if inputs.sp2_length is not None:

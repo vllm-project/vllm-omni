@@ -13,6 +13,7 @@ from vllm_omni.errors import OmniClientError
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
     from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 
@@ -251,6 +252,15 @@ class SupportsARDiffusionPipeline(Protocol):
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         """Drop model-owned state after close, eviction, or failed forward."""
+        ...
+
+
+@runtime_checkable
+class SupportsARDiffusionKVConfigValidation(Protocol):
+    """Optional model checks on the resolved paging policy before pool allocation."""
+
+    def validate_ar_diffusion_kv_config(self, config: ARDiffusionKVConfig, spec: ARDiffusionKVCacheSpec) -> None:
+        """Raise ValueError if the effective configuration conflicts with the model's KV contract."""
         ...
 
 

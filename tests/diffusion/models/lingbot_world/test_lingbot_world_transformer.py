@@ -35,6 +35,7 @@ def _tiny_model(
     num_layers: int = 2,
     num_frames_per_block: int = 1,
     sliding_window_num_frames: int = 3,
+    local_attn_size: int = -1,
     quant_config=None,
     prefix: str = "",
     attention_head_dim: int = 2,
@@ -56,7 +57,7 @@ def _tiny_model(
         sink_size=1,
         num_frames_per_block=num_frames_per_block,
         sliding_window_num_frames=sliding_window_num_frames,
-        local_attn_size=-1,
+        local_attn_size=local_attn_size,
         quant_config=quant_config,
         prefix=prefix,
     )
@@ -294,13 +295,15 @@ def test_forward_accepts_exactly_one_configured_frame_block() -> None:
 
 
 @pytest.mark.cpu
-def test_transformer_allocates_request_cache_from_its_configured_geometry() -> None:
+@pytest.mark.parametrize("local_attn_size,window_frames", [(-1, 6), (5, 5)])
+def test_transformer_allocates_request_cache_from_its_configured_geometry(local_attn_size, window_frames) -> None:
     module = attention_tests._load_module()
     model = _tiny_model(
         module,
         num_layers=2,
         num_frames_per_block=3,
         sliding_window_num_frames=6,
+        local_attn_size=local_attn_size,
     )
 
     cache = model.allocate_cache(
@@ -314,8 +317,8 @@ def test_transformer_allocates_request_cache_from_its_configured_geometry() -> N
     assert len(cache.self_attention) == 2
     assert len(cache.cross_attention) == 2
     assert cache.cross_attention == [None, None]
-    assert all(layer.key.shape == (2, 6 * 4 * 6, 2, 2) for layer in cache.self_attention)
-    assert all(layer.value.shape == (2, 6 * 4 * 6, 2, 2) for layer in cache.self_attention)
+    assert all(layer.key.shape == (2, window_frames * 4 * 6, 2, 2) for layer in cache.self_attention)
+    assert all(layer.value.shape == (2, window_frames * 4 * 6, 2, 2) for layer in cache.self_attention)
 
 
 @pytest.mark.cpu
