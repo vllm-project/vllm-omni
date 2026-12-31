@@ -36,14 +36,6 @@ NUM_INFERENCE_STEPS = 4
 # after startup; ten minutes leaves ample room for a cold compile.
 REQUEST_TIMEOUT_SECONDS = 600
 
-# FastH3's four-step preview is a load-time fusion adapter.  Its model-level
-# deltas cannot use the dynamic PEFT LoRA manager, so this test deliberately
-# skips on branches that predate PR #6714 instead of starting a base-H3 server.
-_REPO_ROOT = Path(__file__).resolve().parents[4]
-FASTH3_SUPPORTED = (_REPO_ROOT / "vllm_omni/diffusion/models/minimax_h3/fasth3.py").is_file()
-# The Turbo artifact is handled by the MiniMax-specific loader introduced in
-# PR #6550; the generic diffusion LoRA manager cannot parse that checkpoint.
-TURBO_SUPPORTED = (_REPO_ROOT / "vllm_omni/diffusion/models/minimax_h3/lora.py").is_file()
 FASTH3_WIDTH = 1024
 FASTH3_HEIGHT = 576
 FASTH3_DURATION = 4.4
@@ -417,7 +409,6 @@ def fasth3_form(seed: int) -> dict[str, str]:
 
 __all__ = [
     "FASTH3_LORA",
-    "FASTH3_SUPPORTED",
     "FASTH3_DURATION",
     "FASTH3_HEIGHT",
     "FASTH3_WIDTH",
@@ -433,7 +424,6 @@ __all__ = [
     "run_fl2va",
     "run_ref2va",
     "TURBO_LORA",
-    "TURBO_SUPPORTED",
     "turbo_form",
     "turbo_params",
 ]
