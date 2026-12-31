@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Regression coverage for VoxCPM2's MRV2 slot and output ownership."""
 
+import asyncio
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,10 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
+from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
+from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2 import VoxCPM2Adapter
 from vllm_omni.model_executor.models.voxcpm2.model_state import (
     VoxCPM2AudioOutput,
     VoxCPM2BatchSlots,
@@ -1122,3 +1127,70 @@ def test_named_voice_reference_and_continuation_prompt_caches_stay_separate(monk
     assert builds == ["reference", "continuation"]
     assert [cache["mode"] for cache in prefills] == ["reference", "continuation", "continuation", "reference"]
     assert prefills[2]["prompt_text"] == "second transcript"
+
+
+@pytest.mark.parametrize("blank_ref_text", ["", "  "])
+@pytest.mark.parametrize(
+    "prior_ref_texts",
+    [[], [None], ["request transcript"]],
+    ids=["cold", "reference-warm", "continuation-warm"],
+)
+def test_blank_ref_text_without_stored_transcript_uses_reference_prompt(
+    monkeypatch, mocker, prior_ref_texts, blank_ref_text
+):
+    from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
+
+    server = mocker.Mock(spec=OmniOpenAIServingSpeech)
+    server.uploaded_speakers = {"alice": {"embedding_source": "audio"}}
+    server._voice_created_at.return_value = 7
+    server._load_uploaded_audio.return_value = (np.zeros(24, dtype=np.float32), 16000)
+    engine = mocker.Mock()
+    engine.model_config.hf_config = mocker.Mock(
+        audio_vae_config={"sample_rate": 16000, "encoder_rates": [2]}, patch_size=2
+    )
+    adapter = VoxCPM2Adapter(SpeechServingContext(server=server, engine_client=engine))
+    adapter._tokenizer = mocker.Mock(bos_token_id=1)
+    adapter._tokenizer.encode.side_effect = lambda text, **_kwargs: [1, *(5 for _ in text.split())]
+
+    model = _talker(torch.device("cpu"))
+    model._pending_requests, model._pending_batch_rows = [], []
+    model.config.bos_token_id = 1
+    state = _state(model, 2, torch.device("cpu"), monkeypatch)
+    model._get_multichar_zh_split = lambda: {}
+    model._speaker_cache = SpeakerEmbeddingCache(max_bytes=1 << 20)
+    model.model = SimpleNamespace(embed_input_ids=lambda ids: torch.zeros(*ids.shape, 6))
+    model._tts = SimpleNamespace(
+        audio_vae=SimpleNamespace(latent_dim=2),
+        audio_start_token=9,
+        text_tokenizer=lambda text: [5 for _ in text.split()],
+        feat_encoder=lambda feat: torch.zeros(*feat.shape[:2], 6),
+        enc_to_lm_proj=lambda feat: feat,
+        _make_ref_prefix=lambda ref, _device: (
+            torch.zeros(ref.shape[0] + 2, dtype=torch.int32),
+            torch.zeros(ref.shape[0] + 2, *ref.shape[1:]),
+            torch.zeros(ref.shape[0] + 2, dtype=torch.int32),
+            torch.ones(ref.shape[0] + 2, dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker._encode_raw_audio",
+        lambda *_args, **_kwargs: torch.ones(6, 4, 2),
+    )
+
+    for slot, ref_text in enumerate([*prior_ref_texts, blank_ref_text]):
+        request = OpenAICreateSpeechRequest(input="Hello", voice="alice", ref_text=ref_text)
+        prompt = asyncio.run(adapter.build(request, [], has_inline_ref_audio=False)).prompt
+        req_id = f"req-{slot}"
+        state.add_request(slot, SimpleNamespace(req_id=req_id))
+        model.preprocess(
+            torch.ones(len(prompt["prompt_token_ids"]), dtype=torch.long),
+            None,
+            req_id=req_id,
+            slot_index=slot,
+            batch_row=slot,
+            _omni_is_prefill=True,
+            **prompt["additional_information"],
+        )
+
+    assert state.slots[slot].prompt_cache["mode"] == "reference"
+    assert state.slots[slot].prefill_embeds.shape[0] == len(prompt["prompt_token_ids"])
