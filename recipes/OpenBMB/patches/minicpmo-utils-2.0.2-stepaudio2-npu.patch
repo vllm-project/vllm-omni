@@ -36,14 +36,19 @@
          self.hift, self.vocoder_checkpoint, self.vocoder_config = load_causal_vocoder(
              model_path, self.device)
          self.bounded_vocoder = BoundedVocoder(self.hift)
-@@ -143,24 +145,25 @@
+@@ -143,24 +145,30 @@
          self.prefix_wave_notch = None
 
      def _prepare_prompt(self, prompt_wav):
 -        audio = s3tokenizer.load_audio(prompt_wav, sr=16000)  # [T]
 +        samples, sample_rate = soundfile.read(prompt_wav, dtype='float32', always_2d=True)
 +        waveform = torch.from_numpy(samples.T.copy())
-+        audio = torchaudio.functional.resample(waveform, sample_rate, 16000)[0]
++        if self.device.type == 'npu':
++            # oneDNN's ARM kernel can fail on long reference audio.
++            with torch.backends.mkldnn.flags(enabled=False):
++                audio = torchaudio.functional.resample(waveform, sample_rate, 16000)[0]
++        else:
++            audio = torchaudio.functional.resample(waveform, sample_rate, 16000)[0]
          mels = s3tokenizer.log_mel_spectrogram(audio)
          mels, mels_lens = s3tokenizer.padding([mels])
 -        prompt_speech_tokens, prompt_speech_tokens_lens = self.audio_tokenizer.quantize(mels.cuda(), mels_lens.cuda())
@@ -70,7 +75,7 @@
          prompt_mels = torch.nn.functional.pad(prompt_mels, (0, 0, 0, prompt_speech_tokens.shape[1] * self.flow.up_rate - prompt_mels.shape[1]), mode='replicate')
          return prompt_speech_tokens, prompt_speech_tokens_lens, spk_emb, prompt_mels, prompt_mels_lens
 
-@@ -185,7 +188,7 @@
+@@ -185,7 +193,7 @@
          prompt_tokens, prompt_token_lens, spk_emb, prompt_mels, prompt_mel_lens = self.cache[prompt_wav]
          tokens = torch.tensor([generated_speech_tokens], dtype=torch.int32, device=self.device)
          token_lens = torch.tensor([tokens.shape[1]], dtype=torch.int32, device=self.device)
@@ -79,7 +84,7 @@
              mel = self.flow.inference(tokens, token_lens, prompt_tokens, prompt_token_lens,
                                        prompt_mels, prompt_mel_lens, spk_emb, self.n_timesteps)
          with torch.amp.autocast(self.device.type, enabled=False):
-@@ -202,7 +205,7 @@
+@@ -202,7 +210,7 @@
          if prompt_wav not in self.cache:
              self.cache[prompt_wav] = self._prepare_prompt(prompt_wav)
          prompt_tokens, _, spk_emb, prompt_mels, _ = self.cache[prompt_wav]
@@ -88,7 +93,7 @@
              self.stream_cache = self.flow.setup_cache(
                  torch.cat([prompt_tokens, prompt_tokens[:, :3]], dim=1),
                  prompt_mels, spk_emb, n_timesteps=self.n_timesteps)
-@@ -315,7 +318,7 @@
+@@ -315,7 +323,7 @@
              raise ValueError('Non-final chunk requires fresh tokens plus three lookahead tokens')
          if count:
              tokens = torch.tensor([generated_speech_tokens], dtype=torch.int32, device=self.device)
