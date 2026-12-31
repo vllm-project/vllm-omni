@@ -664,8 +664,10 @@ def test_streaming_input_terminal_submit_failure_reaches_generate(mocker, has_ch
                 pass
 
         expected_error = "streaming input failed" if input_fails else "terminal streaming submit failed"
+        task = asyncio.create_task(consume())
+        await _wait_until(task.done)
         with pytest.raises(RuntimeError, match=expected_error):
-            await asyncio.wait_for(consume(), timeout=1.0)
+            await task
         assert error_metadata.call_count == 1
         assert submissions == ([("add", True), ("update", False)] if has_chunk else [("add", False)])
         assert omni.request_states == {}
