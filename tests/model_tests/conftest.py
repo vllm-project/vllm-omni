@@ -28,7 +28,10 @@ def tiny_model_paths(request, run_level, tmp_path_factory):
     NOTE: this is session scoped to avoid churn in tiny model creation,
     but will ensure all the tiny models you need are created for the selected tests
     before it starts to execute them."""
-    base_path = tmp_path_factory.getbasetemp().parent / "tiny_models"
+    root = tmp_path_factory.getbasetemp()
+    if hasattr(request.config, "workerinput"):
+        root = root.parent
+    base_path = root / f"tiny_models_{run_level}"
     use_lock = ReadWriteLock(base_path.with_suffix(".use.lock"))
     build_lock = ReadWriteLock(base_path.with_suffix(".build.lock"))
     data_file = base_path.with_suffix(".json")
@@ -67,8 +70,7 @@ def tiny_model_paths(request, run_level, tmp_path_factory):
         yield model_paths
 
     with use_lock.write_lock():
-        if built_paths:
-            data_file.unlink(missing_ok=True)
+        data_file.unlink(missing_ok=True)
         for path in built_paths:
             print(f"Removing tiny model: {path}")
             rmtree(path, ignore_errors=True)
