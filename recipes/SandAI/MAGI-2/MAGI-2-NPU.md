@@ -13,9 +13,162 @@ your eight-device profile to generate the launch command.
 | [Ascend 910B](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910b) and [950PR](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950pr_8x) | Use unpinned staging and 16,384-row MoE chunks. Leave `magi2_dlo_cache_gib` unset. |
 
 All three profiles request text TP8 and VAE8 with rank-local offload.
-These combinations still need end-to-end validation. Start with the
+The [Ascend 910B (A2) end-to-end baseline](#ascend-910b-a2-end-to-end-baseline)
+covers the eight-card 910B profile. The 950DT and 950PR profiles still need
+end-to-end validation. Start with the
 [asynchronous text request](MAGI-2-requests.md#text) and
 [download the result](MAGI-2-requests.md#poll-and-download).
+
+## Ascend 910B (A2) end-to-end baseline
+
+This profile runs `Magi2VideoPipeline` with BF16 weights on eight Ascend 910B3
+devices (64 GB HBM per device) using the `ascend_910b` settings: text TP8,
+Ulysses 8, VAE8, rank-local DLO with no resident transformer layers,
+`--vae-parallel-mode tile`, unpinned host staging, 16,384-row MoE chunks, and
+no `magi2_dlo_cache_gib` value. Send one request at a time.
+
+### Environment
+
+| Component | Validated environment |
+| --- | --- |
+| Container image | `quay.io/ascend/vllm-ascend:nightly-main` (`30d82b1703cc`, `quay.io/ascend/vllm-ascend@sha256:8975dbede54d1c578d5a3c5ec4eebf4d5ced0cddbfa11fd100faf75f93727c2a`) (historical nightly build, superseded 2026-12-28; digest retained for provenance, no longer pullable by digest from quay.io) |
+| vLLM | `0.36.0+empty` |
+| CANN | `9.3.0.P036` |
+| vLLM-Omni | `0.36.0+a32a4967.npu` from `upstream/main` commit `a32a4967` |
+| Accelerator | 8 × Ascend 910B3, 64 GB HBM per device |
+
+The image supplies vLLM, vLLM-Ascend and CANN. It does not include
+vLLM-Omni; mount a checkout at commit `a32a4967` and install it in the
+container before serving. Prepare the
+[checkpoint layout](#checkpoint-and-setup) and make `curl`, `awk` and
+`ffmpeg` available in the container.
+
+From the checkout root inside the container, install vLLM-Omni:
+
+```bash
+cd /path/to/vllm-omni
+VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation \
+  --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
+```
+
+### Start the server
+
+Replace `/path/to/vllm-omni` and `/path/to/MAGI-2` with the mounted paths
+inside the container. `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` maps eight
+devices; change the list when the host allocates other device IDs.
+
+`HCCL_SOCKET_IFNAME` must name the host's active network interface. This
+nightly image does not include `iproute2`, so the command reads the default
+route interface from `/proc/net/route` instead of calling `ip route`.
+
+```bash
+cd /path/to/vllm-omni
+export MODEL_PATH=/path/to/MAGI-2
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HCCL_SOCKET_IFNAME=$(awk 'NR > 1 && $2 == "00000000" {print $1; exit}' /proc/net/route)
+if [ -z "$HCCL_SOCKET_IFNAME" ]; then
+  echo "No default-route interface found in /proc/net/route" >&2
+  exit 1
+fi
+export VLLM_TARGET_DEVICE=npu
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export VLLM_OMNI_VIDEO_SYNC_TIMEOUT=7200
+export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200
+export VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=7200
+
+vllm serve "$MODEL_PATH" \
+  --omni \
+  --model-class-name Magi2VideoPipeline \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --max-num-seqs 1 \
+  --num-gpus 8 \
+  --dtype bfloat16 \
+  --enforce-eager \
+  --tensor-parallel-size 1 \
+  --ulysses-degree 8 \
+  --ulysses-a2a-backend auto \
+  --ring-degree 1 \
+  --text-encoder-tp-size 8 \
+  --vae-patch-parallel-size 8 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --enable-distributed-layerwise-offload \
+  --dlo-no-use-allgather \
+  --dlo-resident-layers 0 \
+  --custom-pipeline-args '{"magi2_moe_chunk_rows":16384}' \
+  --stage-overrides '{"0":{"pin_cpu_memory":false}}' \
+  --init-timeout 7200 \
+  --stage-init-timeout 7200
+```
+
+The server reached `/health` HTTP 200 after 120 seconds, as recorded in
+`logs/driver.log` of the
+[immutable A2 evidence revision at `db07de90`](https://github.com/HowYoung0202/vllm-omni/tree/db07de904157b424abd0f5142980ca2a78aa0fde),
+whose README maps each raw artifact to the baseline cases below.
+
+### Baseline requests
+
+From a second shell in the container, wait for the [readiness check](#check-readiness)
+and submit requests with the [MAGI-2 request examples](MAGI-2-requests.md).
+The requests use 1280×720, 25 fps, seed 42 and one request at a time. The
+D01, D02 and D05 inputs are the accuracy samples in
+[`tests/e2e/accuracy/magi2/inputs/`](../../../tests/e2e/accuracy/magi2/README.md).
+Pass `sample_enhanced_t2v.json` with `-F 'prompt=<...'` as in
+[Text variations](MAGI-2-requests.md#text-variations). For D01, pass
+[sample_000.txt](../../../tests/e2e/accuracy/magi2/inputs/sample_000.txt)
+with `-F 'prompt=<sample_000.txt'` and upload
+[sample_000.jpeg](../../../tests/e2e/accuracy/magi2/inputs/sample_000.jpeg)
+in place of `first.jpeg`. For D02, use
+[sample_001.txt](../../../tests/e2e/accuracy/magi2/inputs/sample_001.txt)
+and
+[sample_001.jpeg](../../../tests/e2e/accuracy/magi2/inputs/sample_001.jpeg)
+the same way. For Ref2V, use a local 2–30 second MP4 or MOV clip as
+`clip.mp4` with the [video reference example](MAGI-2-requests.md#video-ref).
+
+All measured requests include `-F model=auto`, `size=1280x720`, `fps=25`,
+`seed=42` and `num_inference_steps`. D05, D01 and D02 were submitted with
+`seconds=10`. Warmup is a single-step request (`num_inference_steps=1`) and
+the other cases use 16 steps. Warmup and T2V sent `extra_params` as an empty
+JSON object (`{}`). D05 passes
+`{"resolution":"720p","aspect_ratio":"16:9"}`; D01 and D02 pass
+`{"resolution":"720p","aspect_ratio":"16:9","first_frame":0}`; Ref2V passes
+`{"first_frame":false,"reference_groups":[{"video":0}]}`. D01 and D02 upload
+the first frame with `input_reference`, and Ref2V uploads the reference clip
+with `input_references`.
+
+| Case | Request | Reference input | Output | Steps | End-to-end (s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Warmup | Text | — | 4 s | 1 | 235 |
+| T2V | Text, official recipe prompt | — | 4 s | 16 | 2357 |
+| D05 | Structured T2V | `sample_enhanced_t2v.json` | 10 s | 16 | 2438 |
+| D01 | First-frame I2V | `sample_000.txt`, `sample_000.jpeg` | 10 s | 16 | 2456 |
+| D02 | First-frame I2V | `sample_001.txt`, `sample_001.jpeg` | 10 s | 16 | 2425 |
+| Ref2V | Video reference | T2V output above, SHA-256 `cdb51cfb3db39b340aebdffa8be0ffde15751143233a63368094b27fcca06811` | 4 s | 16 | 2360 |
+
+End-to-end time is wall-clock from the `POST /v1/videos` submission to
+polling reaching terminal `completed`. It includes server-side encoding and
+excludes the `/content` download, server startup and the warmup; the
+collection script stops the clock before the `/content` GET. The measured
+Ref2V reference input was the T2V output above, saved as `clip.mp4`. These
+are single-run qualification measurements, not a benchmark. This baseline is
+a single qualification run on that historical image; it should not be
+presented as a currently reproducible deployment until verified separately on
+an accessible equivalent image.
+
+### Output and resource measurements
+
+Every request produced H.264 1280×720 video at 25 fps with AAC 44.1 kHz stereo
+audio. Ten-second outputs contain 250 frames, matching the frame specification
+of the [accuracy samples](../../../tests/e2e/accuracy/magi2/README.md).
+Four-second outputs contain 102 frames, including two encoder tail padding
+frames.
+
+Peak HBM on any single device was 41,939 / 65,536 MB (63.99%). AICore
+utilization reached 100%, load was balanced across the eight devices, and no
+OOM occurred. Memory and utilization were sampled with `npu-smi` at a
+2-second target interval (observed median 3 seconds).
 
 ## Builds with Magi2BasePipeline
 
@@ -47,11 +200,16 @@ For BF16, budget up to 128 GiB of pinned host memory for the cache alone
 
 ## Software environment
 
-Reuse the vLLM 0.35.0 container if available. The table records the
-950DT environment. The combined text TP8 and VAE8 launch still needs
-end-to-end validation. For A2, select a matching
-[NPU image](../../../docs/getting_started/installation/npu.md) and host driver.
-The eight-card A2 deployment has not been validated.
+Reuse the vLLM 0.35.0 container only to reproduce the early 950DT TP1
+records. The A2 baseline pairs with vLLM 0.36.0; see its
+[environment table](#ascend-910b-a2-end-to-end-baseline). The table below
+records the historical 950DT reference environment. The combined text TP8
+and VAE8 launch for `Magi2BasePipeline` on 950DT still needs end-to-end
+validation. For A2, select a matching
+[NPU image](../../../docs/getting_started/installation/npu.md)
+and host driver. The eight-card A2 deployment with `Magi2VideoPipeline` is
+covered in the
+[Ascend 910B (A2) end-to-end baseline](#ascend-910b-a2-end-to-end-baseline).
 
 | Component | Reference environment |
 | --- | --- |

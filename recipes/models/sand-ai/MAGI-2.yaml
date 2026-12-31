@@ -40,7 +40,7 @@ meta:
     b300: verified
     intel_d_series_8x: verified
     mtt_s5000_8x: verified
-    ascend_910b: supported
+    ascend_910b: verified
     ascend_950dt: supported
     h100: verified
     h200: verified
@@ -59,7 +59,7 @@ meta:
 
 model:
   model_id: "sand-ai/MAGI-2"
-  min_vllm_version: "0.34.0"
+  min_vllm_version: "0.36.0"
   docker_image: "vllm/vllm-omni:magi-2"
   install:
     docker:
@@ -602,7 +602,7 @@ guide: |
   | Platform (eight devices) | Starting configuration | Validation coverage |
   | --- | --- | --- |
   | [Ascend 950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with a 16 GiB pinned host cache per worker | Earlier runs used text TP1 and a single decoder. The TP8/VPP8 launch still needs validation. |
-  | [Ascend 910B and 950PR](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | An earlier 910B2 offline run used TP4/VPP4. Both TP8/VPP8 launches still need validation. |
+  | [Ascend 910B and 950PR](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | The [Ascend 910B (A2) baseline](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#ascend-910b-a2-end-to-end-baseline) covers the 910B TP8/VPP8 launch. The 950PR TP8/VPP8 launch still needs validation. An earlier 910B2 offline run used TP4/VPP4. |
   | [Intel GPU D-series (XPU)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md) | BF16 with offload or online MXFP8 with a resident DiT | Text only. Use one VAE decoder. |
   | [Moore Threads MTT S5000 (MUSA)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | BF16 with offload | The ten-second text run used 72 GiB of pinned host cache per worker. |
 
