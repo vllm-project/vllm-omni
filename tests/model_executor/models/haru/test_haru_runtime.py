@@ -12,16 +12,21 @@ import numpy as np
 import pytest
 import torch
 from torch import nn
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+from tests.helpers.duplex_scheduler import duplex_append, make_engine_duplex_scheduler
 from tests.model_executor.models.haru.conftest import EOS, TINY_SPEC, build_tiny_codec
 from vllm_omni.model_executor.models.haru import runtime as runtime_module
 from vllm_omni.model_executor.models.haru.haru import AudioProjector, HaruForConditionalGeneration
 from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
+from vllm_omni.model_executor.models.haru.model_state import HaruModelState
 from vllm_omni.model_executor.models.haru.prompt import prompt_length
 from vllm_omni.model_executor.models.haru.runtime import HaruRuntime
 from vllm_omni.worker.model_states import init_omni_model_state
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 from vllm_omni.worker.omni_sampler import sample_with_output
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -156,6 +161,78 @@ def test_release_drops_the_conversation_state(runtime: HaruRuntime) -> None:
     runtime.begin_step()
     with pytest.raises(RuntimeError, match="lost its state"):
         runtime.add_row(torch.zeros(1, dtype=torch.long), None, _info("r1", PROMPT_LEN, PROMPT_LEN + 1))
+
+
+@pytest.mark.parametrize("teardown", ["finish", "preempt"])
+@pytest.mark.parametrize("arrival", ["queued", "parked"])
+def test_haru_next_frame_after_duplex_row_release(tiny_haru, tmp_path, mocker, monkeypatch, arrival, teardown) -> None:
+    """Reclaim the only runner row, resume the same conversation, then tear it down."""
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, max_num_seqs=1)
+    rows = {"s": 0}
+    runner = object.__new__(OmniGPUModelRunner)
+    runner.model = tiny_haru
+    runner.model_state = object.__new__(HaruModelState)
+    runner.model_state.model = tiny_haru
+    runner.model_state._mtp_state = mocker.Mock()
+    buffer = OmniIntermediateBuffer(max_num_reqs=1)
+    runner.model_state.intermediate_buffer = buffer
+    runner.req_states = SimpleNamespace(req_id_to_index=rows)
+    runner.pooling_runner = runner.speculator = None
+    monkeypatch.setattr(runner, "_remove_request", rows.pop)
+
+    def complete_frame(step) -> None:
+        sched.update_from_output(
+            step,
+            ModelRunnerOutput(
+                req_ids=["s"], sampled_token_ids=[[3]], logprobs=None, prompt_logprobs_dict={}, pooler_output=[]
+            ),
+        )
+
+    sched.add_request(duplex_append("s", PROMPT_LEN))
+    first = sched.schedule()
+    assert first.num_scheduled_tokens == {"s": PROMPT_LEN}
+    buffer.add_request(0, first.scheduled_new_reqs[0])
+    _step(tiny_haru.runtime, [("s", PROMPT_LEN, _info("s", 0, PROMPT_LEN, first=True))])
+    conversation = tiny_haru.runtime._conversations["s"]
+    if arrival == "queued":
+        sched.add_request(duplex_append("s", 1))
+    complete_frame(first)
+    assert sched.num_waiting_for_streaming_input == int(arrival == "parked")
+    if arrival == "parked":
+        sched.add_request(duplex_append("s", 1))
+
+    resumed = sched.schedule()
+    assert resumed.preempted_req_ids == {"s"}
+    assert not resumed.finished_req_ids
+    (request,) = resumed.scheduled_new_reqs
+    assert request.req_id == "s" and request.num_computed_tokens == PROMPT_LEN
+    assert resumed.num_scheduled_tokens == {"s": 1}
+    runner.finish_requests(resumed)
+    assert not rows
+    assert not buffer.req_id_to_index
+    rows["s"] = 0
+    buffer.add_request(0, request)
+    info = _info("s", request.num_computed_tokens, PROMPT_LEN + 1)
+    reply = _step(tiny_haru.runtime, [("s", 1, info)])
+    assert [frame.shape[0] for frame in reply["model_outputs"]] == [TINY_SPEC.frame_samples]
+    assert tiny_haru.runtime._conversations["s"] is conversation
+    runner.model_state._mtp_state.suspend_audio.assert_called_once_with("s", 0)
+    assert resumed.parked_duplex_req_ids == {"s"}
+
+    if teardown == "finish":
+        end = duplex_append("s", 1)
+        end.resumable = False
+        sched.add_request(end)
+        complete_frame(resumed)
+    else:
+        sched.reset_prefix_cache(reset_running_requests=True)
+    last = sched.schedule()
+    assert not last.parked_duplex_req_ids
+    assert last.finished_req_ids == ({"s"} if teardown == "finish" else set())
+    assert last.preempted_req_ids == ({"s"} if teardown == "preempt" else set())
+    runner.finish_requests(last)
+    assert not rows
+    assert "s" not in tiny_haru.runtime._conversations
 
 
 def test_rows_without_a_conversation_use_plain_token_embeddings(runtime: HaruRuntime) -> None:

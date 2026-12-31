@@ -31,6 +31,33 @@ def test_processor_loads_correctly():
     assert StepAudio2Processor is not None
 
 
+@pytest.mark.parametrize("provide_mask", [False, True], ids=["patch_token_fallback", "explicit_mask_overrides_patch"])
+def test_embed_input_ids_merges_audio(provide_mask):
+    from vllm_omni.model_executor.models.step_audio2.step_audio2 import StepAudio2ForConditionalGeneration
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_constants import STEP_AUDIO2_AUDIO_PATCH_TOKEN_ID
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_thinker import (
+        StepAudio2ThinkerForConditionalGeneration,
+    )
+
+    thinker = StepAudio2ThinkerForConditionalGeneration.__new__(StepAudio2ThinkerForConditionalGeneration)
+    torch.nn.Module.__init__(thinker)
+    thinker.language_model = Mock()
+    thinker.language_model.embed_input_ids.return_value = torch.zeros(3, 2)
+    model = StepAudio2ForConditionalGeneration.__new__(StepAudio2ForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.model_stage = "thinker"
+    model.model = thinker
+
+    input_ids = torch.tensor([1, STEP_AUDIO2_AUDIO_PATCH_TOKEN_ID, 2])
+    mask = torch.tensor([False, False, True]) if provide_mask else None
+    audio = torch.tensor([[3.0, 4.0]])
+    result = model.embed_input_ids(input_ids, [audio], is_multimodal=mask)
+
+    expected = torch.zeros(3, 2)
+    expected[2 if provide_mask else 1] = audio[0]
+    torch.testing.assert_close(result, expected)
+
+
 def test_load_weights_consumes_checkpoint_incrementally():
     from vllm_omni.model_executor.models.step_audio2.step_audio2_thinker import (
         StepAudio2ThinkerForConditionalGeneration,

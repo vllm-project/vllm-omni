@@ -34,7 +34,6 @@ from vllm_omni.diffusion.data import (
     DiffusionOutput,
     DiffusionRequestAbortedError,
     OmniDiffusionConfig,
-    uses_diffusers_adapter,
     uses_rank_local_dp_concurrency,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
@@ -58,7 +57,6 @@ from vllm_omni.diffusion.output_formatter import (
 )
 from vllm_omni.diffusion.postprocess.media import finalize_diffusion_media
 from vllm_omni.diffusion.registry import (
-    DiffusionModelRegistry,
     get_diffusion_post_process_func,
     get_diffusion_pre_process_func,
     get_diffusion_prefix_cache_func,
@@ -76,9 +74,9 @@ from vllm_omni.diffusion.sched.interface import (
 from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
-    resolve_custom_pipeline_cls,
     resolve_pipeline_cls,
     supports_pre_tokenized_prompt_ids,
+    validate_custom_pipeline_config,
 )
 from vllm_omni.diffusion.utils.prompt_utils import pre_tokenized_prompt_keys
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
@@ -178,14 +176,7 @@ def _max_num_seqs(od_config: OmniDiffusionConfig) -> int:
 
 def supports_request_cancellation(od_config: OmniDiffusionConfig) -> bool:
     """Whether the local pipeline checks cooperative cancellation boundaries."""
-    model_cls = resolve_custom_pipeline_cls(getattr(od_config, "custom_pipeline_args", None))
-    if model_cls is None:
-        name = (
-            "DiffusersAdapterPipeline"
-            if uses_diffusers_adapter(od_config)
-            else getattr(od_config, "model_class_name", None)
-        )
-        model_cls = DiffusionModelRegistry._try_load_model_cls(name)
+    model_cls = resolve_pipeline_cls(od_config)
     return getattr(model_cls, "supports_request_cancellation", False) is True
 
 
@@ -306,6 +297,10 @@ class DiffusionEngine:
                 from the resolved execution mode.
         """
         self.od_config = od_config
+        validate_custom_pipeline_config(
+            getattr(od_config, "custom_pipeline_args", None),
+            getattr(od_config, "worker_extension_cls", None),
+        )
         graph_profiles = (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles")
         if graph_profiles is not None:
             # Reject an unusable profile before the workers load weights.

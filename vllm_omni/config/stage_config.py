@@ -476,6 +476,7 @@ class StagePipelineConfig:
     final_output_type: str | None = None
     owns_tokenizer: bool = False
     requires_multimodal_data: bool = False
+    supports_transcription: bool = False
     hf_config_name: str | None = None
     engine_output_type: str | None = None
     model_arch: str | None = None
@@ -868,6 +869,8 @@ class StageDeployConfig:
     dlo_use_allgather: bool | None = None
     dlo_chunk_size_mb: int | None = None
     dlo_resident_layers: int | None = None
+    mh_moe_num_head_groups: int | None = None
+    mh_moe_prefetch_overlap_layers: int | None = None
     host_weight_runtime_mode: str | None = None
     host_weight_runtime_root: str | None = None
     dlo_host_registration_limit_gib: float | None = None
