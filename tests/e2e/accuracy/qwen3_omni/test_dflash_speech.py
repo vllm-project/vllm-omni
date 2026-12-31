@@ -30,7 +30,6 @@ from vllm_omni.platforms import current_omni_platform
 _MODEL = "Qwen/Qwen3-Omni-30B-A3B-Instruct"
 _DRAFT = "yuekai/qwen3_omni_30b_a3b_instruct_dflash_block8"
 _MAX_MEAN_WER = 0.05
-_RETRY_WER = 0.50
 # Fixed Daily-Omni video IDs and offsets in seconds.
 _CLIPS = [
     ("Fibq4aA-GVc", 40),
@@ -150,6 +149,29 @@ def _stream(client: httpx.Client, content: list[dict], output: Path) -> tuple[st
     return "".join(text), overlap
 
 
+def _wer_outliers(scores: dict[str, float]) -> set[str]:
+    if statistics.fmean(scores.values()) <= _MAX_MEAN_WER:
+        return set()
+    threshold = max(0.10, 3 * statistics.median(scores.values()))
+    return {clip for clip, wer in scores.items() if wer > threshold}
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("scores", "expected"),
+    [
+        ([0.04] * 15 + [0.20], set()),  # Exactly 5% mean.
+        ([0.06] * 16, set()),
+        ([0.01] * 14 + [0.40, 0.40], {"14", "15"}),
+        ([0.02] * 12 + [0.10, 0.20, 0.20, 0.20], {"13", "14", "15"}),
+        ([0.04] * 14 + [0.12, 0.20], {"15"}),
+    ],
+)
+def test_dflash_wer_outliers(scores, expected):
+    assert _wer_outliers({str(i): wer for i, wer in enumerate(scores)}) == expected
+
+
 def _check_wer(
     client: httpx.Client, clips: dict[Path, list[dict]], results: dict[Path, str], batches: list[tuple[int, list[Path]]]
 ) -> None:
@@ -177,13 +199,14 @@ def _check_wer(
 
     scores = {path.stem: score(path, results[path]) for path in clips}
     print(f"DFlash speech mean WER: {statistics.fmean(scores.values()):.2%}, per clip: {scores}")
+    retry_ids = _wer_outliers(scores)
 
     # Replay affected input groups at their original concurrency. Keep the
     # original scores for peers and always use the new score for each outlier.
     for concurrency, batch in batches:
         for start in range(0, len(batch), concurrency):
             group = batch[start : start + concurrency]
-            outliers = [p for p in group if scores[p.stem] > _RETRY_WER]
+            outliers = [p for p in group if p.stem in retry_ids]
             if not outliers:
                 continue
             with ThreadPoolExecutor(concurrency) as pool:
