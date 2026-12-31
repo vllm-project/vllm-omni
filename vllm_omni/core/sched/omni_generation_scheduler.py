@@ -66,12 +66,21 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._pending_chunk_error_outputs: list[tuple[int, EngineCoreOutput]] = []
         self._init_generation_coalescing(self._get_scheduler_extra_config())
 
-    def reset_prefix_cache(self, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
-        if reset_running_requests and any(
-            req.status != RequestStatus.RUNNING or req.num_in_flight_tokens > 0 for req in self.running
-        ):
-            return False
-        return super().reset_prefix_cache(reset_running_requests, reset_connector)
+    def _can_reset_running_requests(self) -> bool:
+        """Allow replay only for stateless generation with no outstanding output.
+
+        Between forwards, a chunk may already have been delivered or the
+        model may still own generation state that replay would discard.
+        """
+        return (
+            super()._can_reset_running_requests()
+            and not self._async_chunk_transport_enabled()
+            and not self._retains_state_across_chunks
+            and not self._supports_pending_generation
+            and not self._generation_pending_inputs
+            and not self._pending_finish_reqs
+            and all(req.num_in_flight_tokens == 0 for req in self.running)
+        )
 
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
         """Initialize generation-specific batch and express scheduling policy."""
@@ -709,6 +718,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Officially schedule this request
             request = request_queue.pop_request()
             self.deferred_waiting.discard(request)
+            request.status = RequestStatus.RUNNING
             self.running.append(request)
             if self.collect_stats:
                 request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
