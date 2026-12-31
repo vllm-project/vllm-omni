@@ -609,6 +609,7 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
     import contextlib
     import sys
     import types
+    from collections.abc import Callable
     from dataclasses import dataclass
 
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -642,14 +643,12 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
         def wait_stream(self, other):
             pass
 
-    captured_graphs: list[object] = []
-
     class _FakeUpdatableGraph:
         def __init__(self):
             self.tasks = [object()]
             self.replays = 0
             self.reset_called = False
-            self._replay_fn = None
+            self._replay_fn: Callable[[], None] | None = None
             captured_graphs.append(self)
 
         def resolve_tasks(self, src):
@@ -665,6 +664,8 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
 
         def reset(self):
             self.reset_called = True
+
+    captured_graphs: list[_FakeUpdatableGraph] = []
 
     class _FakeNPU:
         @staticmethod
@@ -694,13 +695,13 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
     extra_ctx = SimpleNamespace(capturing=False)
     fake_ascend_root = types.ModuleType("vllm_ascend")
     fake_extra_mod = types.ModuleType("vllm_ascend.ascend_forward_context")
-    fake_extra_mod._EXTRA_CTX = extra_ctx
+    vars(fake_extra_mod)["_EXTRA_CTX"] = extra_ctx
     fake_attn_mod = types.ModuleType("vllm_ascend.attention.attention_v1")
-    fake_attn_mod.AscendAttentionState = _FakeAttnState
-    fake_attn_mod.AscendMetadata = _FakeAscendMetadata
+    vars(fake_attn_mod)["AscendAttentionState"] = _FakeAttnState
+    vars(fake_attn_mod)["AscendMetadata"] = _FakeAscendMetadata
     fake_ug_mod = types.ModuleType("vllm_ascend.compilation.updatable_graph")
-    fake_ug_mod.ContextSource = lambda meta: meta
-    fake_ug_mod.UpdatableGraph = _FakeUpdatableGraph
+    vars(fake_ug_mod)["ContextSource"] = lambda meta: meta
+    vars(fake_ug_mod)["UpdatableGraph"] = _FakeUpdatableGraph
     for mod_name, mod in (
         ("vllm_ascend", fake_ascend_root),
         ("vllm_ascend.ascend_forward_context", fake_extra_mod),
@@ -720,7 +721,7 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
     )
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: fake_cfg)
 
-    cur_ctx = [None]
+    cur_ctx: list[SimpleNamespace | None] = [None]
     monkeypatch.setattr(prefill_mod, "get_forward_context", lambda: cur_ctx[0])
 
     @contextlib.contextmanager
@@ -756,7 +757,7 @@ def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(
             eager_calls.append(n)
         return out
 
-    live_ctx = [None]
+    live_ctx: list[SimpleNamespace | None] = [None]
     attn_mask = torch.zeros(1, 1, 16, 16)
 
     def _make_step(tokens: int, fill_val: float):
