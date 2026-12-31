@@ -72,6 +72,28 @@ async def test_responses_preserves_request_stats_and_omits_stage_metrics(mocker)
 
 
 @pytest.mark.asyncio
+async def test_responses_closes_engine_stream_on_early_exit(mocker):
+    from contextlib import aclosing
+
+    from vllm_omni.entrypoints.openai.api_server import _ResponsesEngine
+
+    closed = False
+
+    async def outputs(**kwargs):
+        nonlocal closed
+        try:
+            yield make_text_omni_output()
+            pytest.fail("The consumer did not close the stream after one result")
+        finally:
+            closed = True
+
+    engine = _ResponsesEngine(mocker.Mock(generate=outputs))
+    async with aclosing(engine.generate()) as stream:
+        await anext(stream)
+    assert closed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_kwargs", "reasoning_enabled"),
     [
@@ -110,6 +132,21 @@ async def test_sherry_configured_parser_respects_reasoning_settings(mocker, requ
     else:
         parser.assert_not_called()
         assert serving._preprocess_chat.await_args.args[0] is request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools_enabled", [False, True])
+async def test_sherry_prompt_carries_tool_state_independent_of_template(mocker, tools_enabled):
+    serving = build_serving_chat()
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    serving.model_config.multimodal_config = None
+    serving.model_config.stage_connector_config = {}
+    serving.renderer.render_chat_async = mocker.AsyncMock(return_value=([[]], [{"prompt_token_ids": [1]}]))
+    mocker.patch.object(serving, "_needs_multistage_multimodal_split", return_value=False)
+    request = make_request(modalities=["text", "audio"])
+    tools = [{"type": "function", "function": {"name": "get_weather"}}] if tools_enabled else None
+    _, (prompt,) = await serving._preprocess_chat(request, request.messages, None, "auto", tool_dicts=tools)
+    assert prompt["additional_information"]["sherry_tools_enabled"] is tools_enabled
 
 
 @pytest.mark.asyncio
@@ -154,7 +191,8 @@ async def test_sherry_full_call_has_no_audio_but_preserves_missing_audio_errors(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_reasoning", [True, False])
-async def test_sherry_reasoning_only_length_stop(mocker, include_reasoning):
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+async def test_sherry_reasoning_only_stop(mocker, include_reasoning, finish_reason):
     serving = build_serving_chat()
     serving.model_config.hf_config.model_type = "sherry_omni"
     del serving._create_audio_choice
@@ -168,14 +206,14 @@ async def test_sherry_reasoning_only_length_stop(mocker, include_reasoning):
         audio.final_output_type = "audio"
         audio.outputs[0].multimodal_output = {"skip_generation": True}
         yield audio
-        yield make_text_omni_output(text="unfinished", finish_reason="length")
+        yield make_text_omni_output(text="unfinished", finish_reason=finish_reason)
 
     response = await serving.chat_completion_full_generator(
         request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock(), reasoning_parser=parser
     )
     assert isinstance(response, OmniChatCompletionResponse)
     (choice,) = response.choices
-    assert choice.finish_reason == "length"
+    assert choice.finish_reason == finish_reason
     assert not choice.message.audio and not choice.message.content
     assert choice.message.reasoning == ("unfinished" if include_reasoning else None)
 

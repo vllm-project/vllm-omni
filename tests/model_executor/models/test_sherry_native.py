@@ -200,7 +200,9 @@ def tiny_speech_snapshot(tmp_path):
     return tmp_path, language, embedding
 
 
-def test_local_handoff_loads_indexed_embedding_and_default_speaker(tiny_speech_snapshot):
+@pytest.mark.parametrize("tools_enabled", [False, True])
+def test_local_handoff_loads_indexed_embedding_and_default_speaker(tiny_speech_snapshot, tools_enabled):
+    from vllm_omni.engine.serialization import serialize_additional_information
     from vllm_omni.model_executor.stage_input_processors.sherry_omni import (
         thinker2talker_async_chunk,
         thinker2talker_full_payload,
@@ -220,11 +222,20 @@ def test_local_handoff_loads_indexed_embedding_and_default_speaker(tiny_speech_s
     model = SimpleNamespace(model=str(root), revision=None, hf_config=config)
     manager = SimpleNamespace(_get_model_config=lambda: model, request_payload={})
     request = SimpleNamespace(
-        external_req_id="example", prompt_token_ids=[], output_token_ids=language.encode("Hello").ids
+        external_req_id="example",
+        prompt_token_ids=[],
+        output_token_ids=language.encode("Hello").ids,
+        additional_information=serialize_additional_information({"sherry_tools_enabled": tools_enabled}),
     )
     assert thinker2talker_async_chunk(manager, None, request) is None
     request.output_token_ids = language.encode("Hello there").ids
     start = thinker2talker_async_chunk(manager, None, request)
+    if tools_enabled:
+        assert start is None
+        request.aborted = True
+        assert thinker2talker_async_chunk(manager, None, request, is_finished=True) is None
+        assert not manager.request_payload
+        return
     assert start.speaker == "alba"
     torch.testing.assert_close(start.embed.prefill[-1], embedding[1])
     end = thinker2talker_async_chunk(manager, None, request, is_finished=True)
@@ -234,6 +245,16 @@ def test_local_handoff_loads_indexed_embedding_and_default_speaker(tiny_speech_s
     torch.testing.assert_close(
         torch.cat((start.embed.prefill, start.embed.decode, end.embed.decode)), whole["embed"]["prefill"]
     )
+
+
+def test_sherry_cancel_drops_buffered_speech_without_loading_weights():
+    from vllm_omni.model_executor.models.sherry_omni.speech import SpeechPrefix
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import thinker2talker_async_chunk
+
+    manager = SimpleNamespace(request_payload={"cancelled": {"sherry_prefix": SpeechPrefix()}})
+    request = SimpleNamespace(external_req_id="cancelled", aborted=True)
+    assert thinker2talker_async_chunk(manager, None, request, is_finished=True) is None
+    assert not manager.request_payload
 
 
 def test_processor_expands_ordered_audio_spans_without_model_weights():

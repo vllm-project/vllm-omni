@@ -14,16 +14,10 @@ hf download valendra/sherryomni-1.0 --local-dir ./sherryomni-1.0
 SNAPSHOT="$PWD/sherryomni-1.0"
 ```
 
-See the [RTX PRO 6000 recipe](../../recipes/Valendra/SherryOmni-RTX-PRO-6000.md)
+See the [RTX PRO 6000 recipe](gh-file:recipes/Valendra/SherryOmni-RTX-PRO-6000.md)
 for hardware requirements, the serving command and a smoke test. Use
 `--chat-template-content-format openai` to preserve the order of text and audio.
 The six output voices are Dave (default), Alba, Bruno, Clara, Mateo and Piper.
-
-The Thinker has a 32,768-position context; the Talker has a separate
-8,192-position budget and uses only the current user's text for conditioning.
-The model preserves the original audio placeholder IDs for n-gram lookup
-during chunked prefill. The speech stage retokenizes visible text at stable
-word boundaries.
 
 ## Reasoning and function calls
 

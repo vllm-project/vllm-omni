@@ -1474,6 +1474,11 @@ async def omni_init_app_state(
             enable_log_outputs=args.enable_log_outputs,
         )
         if "generate" in supported_tasks
+        and "text" in getattr(engine_client, "output_modalities", ())
+        and any(
+            getattr(stage, "final_output", False) and stage.final_output_type == "text"
+            for stage in state.stage_configs or ()
+        )
         else None
     )
 

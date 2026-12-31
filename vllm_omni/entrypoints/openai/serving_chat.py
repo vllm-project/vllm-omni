@@ -1343,6 +1343,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             prompt_additional_information = self._ensure_prompt_additional_information(engine_prompt)
             prompt_additional_information.update(additional_information)
 
+        if self._chat_model_type() == "sherry_omni":
+            self._ensure_prompt_additional_information(engine_prompt)["sherry_tools_enabled"] = bool(tool_dicts)
+
         if deferred_multi_modal_data:
             prompt_additional_information = self._ensure_prompt_additional_information(engine_prompt)
             prompt_additional_information["deferred_multi_modal_data"] = deferred_multi_modal_data
@@ -2974,6 +2977,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         pending_audio_choices: list[OmniChatCompletionResponseChoice] = []
         skipped_audio_indexes: set[int] = set()
         missing_audio_indexes: set[int] = set()
+        reasoning_only_indexes: set[int] = set()
 
         # Build requested modalities set for filtering
         requested_modalities = (
@@ -3011,6 +3015,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         role,
                         reasoning_parser,
                         mm_token_counts=mm_token_counts,
+                        reasoning_only_indexes=reasoning_only_indexes,
                     )
                     final_res = omni_outputs
                 else:
@@ -3097,7 +3102,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             or (
                 self._chat_model_type() == "sherry_omni"
                 and reasoning_parser is not None
-                and (choice.message.reasoning or choice.finish_reason == "length")
+                and (choice.index in reasoning_only_indexes or choice.finish_reason == "length")
             )
         ):
             return self._create_error_response("Audio generation completed but no audio was produced.")
@@ -3184,6 +3189,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         role: str,
         reasoning_parser: ReasoningParser | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        reasoning_only_indexes: set[int] | None = None,
     ):
         final_res = omni_outputs
         if self.tool_call_id_type == "kimi_k2":
@@ -3271,6 +3277,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning(output.text, request=request)
+                if reasoning_only_indexes is not None and reasoning and not content:
+                    reasoning_only_indexes.add(output.index)
                 if not request.include_reasoning:
                     reasoning = None
             else:

@@ -43,8 +43,9 @@ def _contains_json_call(text: str) -> bool:
     return False
 
 
-def answer_text(prompt: str, generated: str, *, final: bool = True) -> str:
-    tools = _has_tools(prompt)
+def answer_text(prompt: str, generated: str, *, final: bool = True, tools: bool | None = None) -> str:
+    if tools is None:
+        tools = _has_tools(prompt)
     if tools and not final:
         return ""
     if prompt.rsplit("<|im_start|>assistant", 1)[-1].rstrip().endswith("<think>"):
@@ -118,8 +119,10 @@ def _handoff(manager, request, final, prefix, *, streaming=True):
     def encode(text):
         return voice.encode(text, add_special_tokens=False)
 
+    entries = getattr(getattr(request, "additional_information", None), "entries", {})
+    tools = getattr(entries.get("sherry_tools_enabled"), "scalar_data", None)
     first = not prefix.tokens
-    answer = answer_text(prompt, generated, final=final)
+    answer = answer_text(prompt, generated, final=final, tools=tools)
     delta = prefix.commit(answer, encode, final=final)
     if not delta and not final:
         return None
@@ -167,6 +170,9 @@ def _handoff(manager, request, final, prefix, *, streaming=True):
 
 def thinker2talker_async_chunk(transfer_manager, multimodal_output, request, is_finished=False, new_token_ids=None):
     rid = request.external_req_id
+    if getattr(request, "aborted", False):
+        transfer_manager.request_payload.pop(rid, None)
+        return None
     state = transfer_manager.request_payload.setdefault(rid, {})
     prefix = state.setdefault("sherry_prefix", SpeechPrefix())
     try:
