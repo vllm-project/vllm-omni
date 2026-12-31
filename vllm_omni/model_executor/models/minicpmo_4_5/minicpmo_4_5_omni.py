@@ -1074,7 +1074,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 "MiniCPM-o 4.5 drafters that read target hidden layers (EAGLE-3, DFlash, DSpark) "
                 "need the native Thinker runner"
             )
-        super().set_aux_hidden_state_layers(layers)
+        super().set_aux_hidden_state_layers(tuple(sorted(set(layers))))
         language_model = self.get_language_model()
         decoder = getattr(language_model, "model", language_model)
         stored = getattr(decoder, "aux_hidden_state_layers", None)
@@ -1083,9 +1083,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 f"MiniCPM-o Thinker decoder {type(decoder).__name__} keeps no aux_hidden_state_layers "
                 "for the drafter's target layers"
             )
-        self._returns_aux_hidden_states = True
         # The decoder returns one tensor per layer it stored (vLLM dedupes them).
         self._num_aux_hidden_states = len(stored)
+        self._returns_aux_hidden_states = self._num_aux_hidden_states > 0
 
     def get_multimodal_embeddings(self, **kwargs):
         if getattr(self.thinker, "uses_encoder_engine", False) is True:

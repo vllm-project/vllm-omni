@@ -11,6 +11,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.config.yaml_util import load_yaml_config
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_STOP_IDS
+from vllm_omni.platforms import current_omni_platform
 
 MINICPMO55_ARCH = "MiniCPMO55OmniForConditionalGeneration"
 
@@ -102,7 +103,13 @@ def resolve_minicpmo_5_5_pipeline(hf_config: object | None) -> PipelineConfig | 
         return None
 
     name = "minicpmo_5_5.yaml"
-    selected = load_yaml_config(_DEPLOY_DIR / name).pipeline
+    cfg = load_yaml_config(_DEPLOY_DIR / name)
+    if cfg.profile in ("turn_dspark", "thinker_turn_dspark") and current_omni_platform.device_name != "cuda":
+        raise ValueError(
+            f"MiniCPM-o 5.5 deploy profile {cfg.profile!r} is supported on CUDA only; "
+            f"got platform={current_omni_platform.device_name!r}."
+        )
+    selected = cfg.pipeline
     pipeline = {
         "minicpmo_5_5_audio": MINICPMO_5_5_AUDIO_PIPELINE,
         "minicpmo_5_5_turn": MINICPMO_5_5_TURN_PIPELINE,

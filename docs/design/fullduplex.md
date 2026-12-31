@@ -3223,9 +3223,12 @@ The Thinker relies on vLLM's breakable CUDA graphs (leave
 `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled) and verifies up to 15
 prompt n-gram tokens per step by default. On CUDA, set
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn_dspark` (or `thinker_turn_dspark`
-for Stage-0 text and vision without Talker/Code2Wav) to verify 15-token blocks
-from `openbmb/MiniCPM-o-5_5-VL-only-DSpark` (`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`);
-`dspark` is restricted to `turn` mode and rejected under `duplex`.
+for Stage-0 multimodal chat across text, vision, and audio inputs without
+Talker/Code2Wav) to verify 15-token blocks from
+`openbmb/MiniCPM-o-5_5-VL-only-DSpark` (`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`)
+with `enable_adaptive_verification: false` so target verification remains
+strictly lossless; `dspark` is supported on CUDA in `turn` mode only and
+raises a startup `ValueError` under `duplex` or on non-CUDA platforms.
 The replicas receive 50-code chunks, which can delay
 the first packet at low load. Reference-based routing preserves cache
 locality. Use the TTS template with greedy text decoding. The Talker

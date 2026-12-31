@@ -7,6 +7,7 @@ import pytest
 import torch
 from torch import nn
 from transformers import PretrainedConfig
+from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.sequence import IntermediateTensors
 
 from tests.helpers.stage_config import get_deploy_config_path
@@ -19,6 +20,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniF
 from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker import staged_writes
+from vllm_omni.worker.omni_ar_model_runner import _iter_pooler_payloads
 from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -75,21 +77,29 @@ class _StubVllmConfig:
     additional_config: dict[str, object] = field(default_factory=dict)
 
 
-class _CustomSetterDecoder(nn.Module):
-    def __init__(self) -> None:
+class _EagleDecoder(nn.Module, EagleModelMixin):
+    def __init__(self, *, keep_aux_attr: bool = True) -> None:
         super().__init__()
         self.embed_tokens = nn.Embedding(32, 8)
-        self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self.layers = nn.ModuleList([nn.Identity() for _ in range(40)])
+        if keep_aux_attr:
+            self.aux_hidden_state_layers: tuple[int, ...] | None = ()
+        else:
+            self.aux_hidden_state_layers = None
 
 
-class _CustomSetterLanguageModel(nn.Module):
-    def __init__(self) -> None:
+class _EagleLanguageModel(nn.Module):
+    def __init__(self, *, keep_aux_attr: bool = True) -> None:
         super().__init__()
-        self.model = _CustomSetterDecoder()
+        self.model = _EagleDecoder(keep_aux_attr=keep_aux_attr)
         self.lm_head = nn.Linear(8, 32, bias=False)
 
-    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        self.model.aux_hidden_state_layers = layers
+
+class _NoEagleLanguageModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.lm_head = nn.Linear(8, 32, bias=False)
 
 
 class _StubDuplexThinker(nn.Module):
@@ -97,7 +107,7 @@ class _StubDuplexThinker(nn.Module):
         super().__init__()
         self.vllm_config = vllm_config
         self.prefix = prefix
-        self.language_model = language_model if language_model is not None else _CustomSetterLanguageModel()
+        self.language_model = language_model if language_model is not None else _EagleLanguageModel()
         self.next_output: object = torch.ones((3, 8), dtype=torch.float32)
 
     def get_language_model(self) -> nn.Module:
@@ -177,16 +187,19 @@ def _build_thinker_stage(
     return MiniCPMO55OmniForConditionalGeneration(vllm_config=cfg)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("platform_name", ["cuda", "npu"])
 @pytest.mark.parametrize("mode", ["turn_dspark", "thinker_turn_dspark"])
-def test_deploy_profiles_turn_dspark(monkeypatch: pytest.MonkeyPatch, platform_name: str, mode: str) -> None:
-    monkeypatch.setattr(current_omni_platform, "device_name", platform_name)
+def test_deploy_profiles_turn_dspark_cuda_and_non_cuda(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
     monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL", raising=False)
     hf_cfg = PretrainedConfig(model_type="minicpmo", text_model_type="qwen3_5_moe_text", architectures=["MiniCPMO"])
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **kw: hf_cfg)
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **kw: "minicpmo")
 
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    with pytest.raises(ValueError, match="supported on CUDA only"):
+        StageConfigFactory.get_pipeline_config("checkpoint", True)
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     path = get_deploy_config_path("minicpmo_5_5.yaml")
     discovered = StageConfigFactory.get_pipeline_config("checkpoint", True)
     pipeline = StageConfigFactory.get_pipeline_config("checkpoint", True, path)
@@ -204,23 +217,37 @@ def test_deploy_profiles_turn_dspark(monkeypatch: pytest.MonkeyPatch, platform_n
         "num_speculative_tokens": 15,
         "enable_adaptive_verification": False,
     }
-    assert stages[0].yaml_engine_args["compilation_config"]["pass_config"] == {"fuse_allreduce_rms": False}
+    assert stages[0].yaml_engine_args["compilation_config"]["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+    assert "pass_config" not in stages[0].yaml_engine_args["compilation_config"]
     assert stages[0].sampling_constraints == {"detokenize": True, "stop_token_ids": list(TURN_TTS_STOP_IDS)}
 
     if mode == "turn_dspark":
         assert deploy.pipeline == "minicpmo_5_5_turn"
         assert len(stages) == 3
+        assert deploy.cuda_mps is True
+        assert deploy.async_chunk is True
+        assert stages[1].yaml_engine_args["speculative_config"]["method"] == "ngram"
+        assert stages[2].yaml_runtime["env"]["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "50"
+        assert deploy.connectors is not None
+        conn_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+        assert conn_extra["enable_hift_graph"] is True
+        assert conn_extra["enable_cfm_graph"] is True
+        assert conn_extra["token2wav_float16"] is True
     else:
         assert deploy.pipeline == "minicpmo_5_5_turn_thinker_only"
         assert resolve_pipeline_config("minicpmo_5_5_turn_thinker_only", hf_cfg) is not None
         assert len(stages) == 1
+        assert deploy.cuda_mps is False
+        assert deploy.async_chunk is False
+        assert not deploy.connectors
 
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL", "/models/custom-dspark")
     override_stages = merge_pipeline_deploy(pipeline, load_deploy_config(path))
     assert override_stages[0].yaml_engine_args["speculative_config"]["model"] == "/models/custom-dspark"
 
 
-def test_init_rejects_dspark_outside_turn_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_init_rejects_dspark_outside_turn_or_non_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     duplex_dspark = _StubVllmConfig(
         model_config=_StubModelConfig(session_mode="duplex"),
         compilation_config=_StubCompilationConfig(cudagraph_mode=_StubGraphMode("FULL_DECODE_ONLY")),
@@ -229,23 +256,43 @@ def test_init_rejects_dspark_outside_turn_mode(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(ValueError, match="requires session_mode='turn'"):
         _build_thinker_stage(monkeypatch, duplex_dspark)
 
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    with pytest.raises(ValueError, match="supported on CUDA only"):
+        _build_thinker_stage(monkeypatch, _StubVllmConfig())
 
-def test_aux_hidden_states_and_runner_cudagraph_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+
+def test_eagle_mixin_aux_hidden_states_and_runner_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     stage = _build_thinker_stage(monkeypatch)
     prefill_graphs = _StubPrefillGraphs()
     stage._prefill_graphs = prefill_graphs  # type: ignore[assignment]
+
     stage.set_aux_hidden_state_layers((36, 4, 20, 12, 28, 4))
     assert stage.get_language_model().model.aux_hidden_state_layers == DSPARK_AUX_LAYER_IDS
+    assert stage._num_aux_hidden_states == 5
+    assert stage._returns_aux_hidden_states is True
     assert stage.mrv2_forward_returns_tensor is False
     assert stage.mrv2_forward_returns_native_aux is True
 
-    hidden_3d = torch.arange(24, dtype=torch.float32).reshape(1, 3, 8)
+    hidden_2d = torch.arange(24, dtype=torch.float32).reshape(3, 8)
     aux = [torch.full((3, 8), float(layer_id)) for layer_id in DSPARK_TARGET_LAYER_IDS]
-    stage.thinker.next_output = (hidden_3d, aux)
+    stage.thinker.next_output = (hidden_2d, aux)
     out_hidden, out_aux = stage(input_ids=torch.tensor([1, 2, 3]), positions=torch.tensor([0, 1, 2]))
     assert prefill_graphs.called is False
-    assert torch.equal(out_hidden, hidden_3d.squeeze(0))
+    assert torch.equal(out_hidden, hidden_2d)
     assert out_aux is aux
+
+    pp_intermediate = IntermediateTensors({"hidden_states": torch.ones((3, 8))})
+    stage.thinker.next_output = pp_intermediate
+    assert stage(input_ids=torch.tensor([1, 2, 3]), positions=torch.tensor([0, 1, 2])) is pp_intermediate
+
+    stage.thinker.next_output = torch.ones((3, 8))
+    with pytest.raises(RuntimeError, match="instead of \\(hidden_states, aux_hidden_states\\)"):
+        stage(input_ids=torch.tensor([1, 2, 3]), positions=torch.tensor([0, 1, 2]))
+
+    stage.thinker.next_output = (torch.ones((3, 8)), aux[:4])
+    with pytest.raises(RuntimeError, match="returned 4 tensors for the drafter's 5 target layers"):
+        stage(input_ids=torch.tensor([1, 2, 3]), positions=torch.tensor([0, 1, 2]))
 
     runner = object.__new__(OmniGPUModelRunner)
     runner._staged_writes = staged_writes.StagedWrites()
@@ -255,66 +302,140 @@ def test_aux_hidden_states_and_runner_cudagraph_contract(monkeypatch: pytest.Mon
     assert runner._exclude_full_graph is False
     assert runner._aux_hidden_state_contract_conflicts() is False
 
+    stage.set_aux_hidden_state_layers(())
+    assert stage.get_language_model().model.aux_hidden_state_layers == ()
+    assert stage._num_aux_hidden_states == 0
+    assert stage._returns_aux_hidden_states is False
+    assert stage.mrv2_forward_returns_tensor is True
+    assert stage.mrv2_forward_returns_native_aux is False
+    assert torch.equal(stage(input_ids=torch.tensor([1, 2, 3]), positions=torch.tensor([0, 1, 2])), torch.zeros((3, 8)))
+    assert prefill_graphs.called is True
 
-def test_turn_llm2tts_strips_rejected_dspark_draft_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    unsupported = _build_thinker_stage(monkeypatch, language_model=_NoEagleLanguageModel())
+    with pytest.raises(AssertionError, match="EagleModelMixin"):
+        unsupported.set_aux_hidden_state_layers(DSPARK_AUX_LAYER_IDS)
+
+    missing_attr = _build_thinker_stage(monkeypatch, language_model=_EagleLanguageModel(keep_aux_attr=False))
+    monkeypatch.setattr(missing_attr.get_language_model().model, "_set_aux_hidden_state_layers", lambda _layers: None)
+    with pytest.raises(RuntimeError, match="keeps no aux_hidden_state_layers"):
+        missing_attr.set_aux_hidden_state_layers(DSPARK_AUX_LAYER_IDS)
+
+
+def _run_mrv2_step_and_split(
+    stage: MiniCPMO55OmniForConditionalGeneration,
+    req_ids: list[str],
+    spans: list[tuple[list[int], list[int], list[list[float]]]],
+) -> dict[str, dict[str, torch.Tensor]]:
+    flat_ids = [tok for ids, _, _ in spans for tok in ids]
+    flat_pos = [pos for _, positions, _ in spans for pos in positions]
+    flat_hidden = [row for _, _, rows in spans for row in rows]
+    counts = np.array([len(ids) for ids, _, _ in spans], dtype=np.int64)
+    starts = np.concatenate(([0], np.cumsum(counts)))
+    batch = _StubInputBatch(
+        input_ids=torch.tensor(flat_ids, dtype=torch.int32),
+        positions=torch.tensor(flat_pos, dtype=torch.int64),
+        num_reqs=len(req_ids),
+        num_scheduled_tokens=counts,
+    )
+    omni_out = stage.make_omni_output_mrv2(
+        torch.tensor(flat_hidden, dtype=torch.float32),
+        input_batch=batch,
+        req_states=None,
+        model_intermediate_buffer=[],
+    )
+    total_tokens = int(starts[-1])
+    payloads = list(
+        _iter_pooler_payloads(
+            omni_out.multimodal_outputs,
+            starts,
+            counts,
+            len(req_ids),
+            total_tokens,
+            total_tokens,
+            req_ids,
+            "latent",
+            owned_snapshot=True,
+        )
+    )
+    return {req_id: payload for req_id, payload in zip(req_ids, payloads) if payload is not None}
+
+
+def test_turn_llm2tts_mixed_acceptance_and_batch_compaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     stage = _build_thinker_stage(monkeypatch)
     stage.set_aux_hidden_state_layers(DSPARK_AUX_LAYER_IDS)
 
-    prefill_out = stage.make_omni_output_mrv2(
-        torch.tensor([[0.0, 0.1], [1.0, 1.1], [2.0, 2.1]]),
-        input_batch=_StubInputBatch(
-            input_ids=torch.tensor([10, 11, 248100], dtype=torch.int32),
-            positions=torch.tensor([0, 1, 2], dtype=torch.int64),
-        ),
-        req_states=None,
-        model_intermediate_buffer=[],
+    step0 = _run_mrv2_step_and_split(
+        stage,
+        ["req-a", "req-b"],
+        [
+            ([10, 11, 248100], [0, 1, 2], [[100.0, 100.1], [101.0, 101.1], [102.0, 102.1]]),
+            ([20, 21, 248100], [0, 1, 2], [[200.0, 200.1], [201.0, 201.1], [202.0, 202.1]]),
+        ],
     )
-    spec_step1_out = stage.make_omni_output_mrv2(
-        torch.tensor([[3.0, 3.1], [4.0, 4.1], [91.0, 91.1], [92.0, 92.1]]),
-        input_batch=_StubInputBatch(
-            input_ids=torch.tensor([31, 32, 991, 992], dtype=torch.int32),
-            positions=torch.tensor([3, 4, 5, 6], dtype=torch.int64),
-        ),
-        req_states=None,
-        model_intermediate_buffer=[],
+    step1 = _run_mrv2_step_and_split(
+        stage,
+        ["req-a", "req-b"],
+        [
+            (
+                [31, 32, 33, TURN_TTS_STOP_IDS[0]],
+                [3, 4, 5, 6],
+                [[103.0, 103.1], [104.0, 104.1], [105.0, 105.1], [106.0, 106.1]],
+            ),
+            (
+                [41, 42, 991, 992],
+                [3, 4, 5, 6],
+                [[203.0, 203.1], [204.0, 204.1], [991.0, 991.1], [992.0, 992.1]],
+            ),
+        ],
     )
-    spec_step2_out = stage.make_omni_output_mrv2(
-        torch.tensor([[5.0, 5.1], [6.0, 6.1], [7.0, 7.1]]),
-        input_batch=_StubInputBatch(
-            input_ids=torch.tensor([33, 34, TURN_TTS_STOP_IDS[0]], dtype=torch.int32),
-            positions=torch.tensor([5, 6, 7], dtype=torch.int64),
-        ),
-        req_states=None,
-        model_intermediate_buffer=[],
-    )
-
-    accumulated = {
-        key: torch.cat(
-            [
-                prefill_out.multimodal_outputs[key],
-                spec_step1_out.multimodal_outputs[key],
-                spec_step2_out.multimodal_outputs[key],
-            ],
-            dim=0,
-        )
-        for key in ("latent", "latent_input_ids", "latent_positions")
-    }
-    generated = [31, 32, 33, 34, TURN_TTS_STOP_IDS[0]]
-    source = _StubRequestOutput(
-        request_id="req-turn-dspark",
-        prompt_token_ids=[10, 11, 248100],
-        outputs=[
-            _StubCompletionOutput(
-                token_ids=generated,
-                cumulative_token_ids=generated,
-                text="hello",
-                multimodal_output=accumulated,
-            )
+    step2 = _run_mrv2_step_and_split(
+        stage,
+        ["req-b"],
+        [
+            (
+                [43, 44, TURN_TTS_STOP_IDS[0]],
+                [5, 6, 7],
+                [[205.0, 205.1], [206.0, 206.1], [207.0, 207.1]],
+            ),
         ],
     )
 
-    (tts_prompt,) = llm2tts([source], prompt=[{}])
-    handoff = tts_prompt["model_intermediate_buffer"]
-    assert handoff["ids"]["tts"] == [31, 32, 33, 34]
-    expected_hidden = torch.tensor([[3.0, 3.1], [4.0, 4.1], [5.0, 5.1], [6.0, 6.1]], dtype=torch.float32)
-    assert torch.equal(unpack_handoff_tensor(handoff["hidden_states"]["tts"]), expected_hidden)
+    keys = ("latent", "latent_input_ids", "latent_positions")
+    acc_a: dict[str, object] = {k: torch.cat([step0["req-a"][k], step1["req-a"][k]], dim=0) for k in keys}
+    acc_b: dict[str, object] = {
+        k: torch.cat([step0["req-b"][k], step1["req-b"][k], step2["req-b"][k]], dim=0) for k in keys
+    }
+    gen_a = [31, 32, 33, TURN_TTS_STOP_IDS[0]]
+    gen_b = [41, 42, 43, 44, TURN_TTS_STOP_IDS[0]]
+
+    sources = [
+        _StubRequestOutput(
+            request_id="req-a",
+            prompt_token_ids=[10, 11, 248100],
+            outputs=[
+                _StubCompletionOutput(token_ids=gen_a, cumulative_token_ids=gen_a, text="a", multimodal_output=acc_a)
+            ],
+        ),
+        _StubRequestOutput(
+            request_id="req-b",
+            prompt_token_ids=[20, 21, 248100],
+            outputs=[
+                _StubCompletionOutput(token_ids=gen_b, cumulative_token_ids=gen_b, text="b", multimodal_output=acc_b)
+            ],
+        ),
+    ]
+    tts_a, tts_b = llm2tts(sources, prompt=[{}, {}])
+    handoff_a = tts_a["model_intermediate_buffer"]
+    handoff_b = tts_b["model_intermediate_buffer"]
+
+    assert handoff_a["ids"]["tts"] == [31, 32, 33]
+    assert torch.equal(
+        unpack_handoff_tensor(handoff_a["hidden_states"]["tts"]),
+        torch.tensor([[103.0, 103.1], [104.0, 104.1], [105.0, 105.1]], dtype=torch.float32),
+    )
+    assert handoff_b["ids"]["tts"] == [41, 42, 43, 44]
+    assert torch.equal(
+        unpack_handoff_tensor(handoff_b["hidden_states"]["tts"]),
+        torch.tensor([[203.0, 203.1], [204.0, 204.1], [205.0, 205.1], [206.0, 206.1]], dtype=torch.float32),
+    )

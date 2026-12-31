@@ -274,7 +274,7 @@ modes:
         hf_overrides:
           text_config:
             architectures: [Qwen3_5MoeForCausalLM]
-        compilation_config: &turn_thinker_compilation
+        compilation_config:
           mode: 0
           custom_ops: [all]
           cudagraph_mode: FULL_AND_PIECEWISE
@@ -338,11 +338,7 @@ modes:
     stages:
       - &turn_thinker_dspark
         <<: *turn_thinker
-        compilation_config:
-          <<: *turn_thinker_compilation
-          pass_config:
-            fuse_allreduce_rms: false
-        speculative_config: &thinker_dspark_spec
+        speculative_config:
           method: dspark
           model: ${oc.env:VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL,openbmb/MiniCPM-o-5_5-VL-only-DSpark}
           num_speculative_tokens: 15
