@@ -188,7 +188,8 @@ def tiny_speech_snapshot(tmp_path):
     language = Tokenizer(models.WordLevel(tokens, unk_token="<unk>"))
     language.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     language.save(str(tmp_path / "tokenizer.json"))
-    voice = Qwen2TokenizerFast(vocab={token: index for index, token in enumerate(("<|endoftext|>", *"HeloĠthr"))})
+    speech_tokens = ("<|endoftext|>", *dict.fromkeys("HelloĠthr"))
+    voice = Qwen2TokenizerFast(vocab={token: index for index, token in enumerate(speech_tokens)})
     voice.save_pretrained(tmp_path / "speech_tokenizer")
     embedding = torch.arange(204 * 4, dtype=torch.float32).reshape(204, 4)
     shard = "speech-weights.safetensors"
@@ -389,22 +390,22 @@ def test_spoken_tool_round_trip(chat_template):
 
     template = Template(chat_template)
     tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
-    user = {"role": "user", "content": [{"type": "input_audio"}]}
-    kwargs = dict(messages=[user], add_generation_prompt=True, reasoning_effort="low")
+    messages: list[dict[str, object]] = [{"role": "user", "content": [{"type": "input_audio"}]}]
+    kwargs = dict(messages=messages, add_generation_prompt=True, reasoning_effort="low")
     prompt = template.render(**kwargs, tools=tools)
     assert "<tools>" in prompt and "get_weather" in prompt
     plain = template.render(**kwargs)
     assert plain == template.render(**kwargs, tools=[])
     assert answer_text(plain, "private</think>Hola ") == "<think>private</think>Hola "
     call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n</function>\n</tool_call>"
-    generated = "private</think>Un momento. " + call
+    generated = "private</think>Un segundo. " + call
     for i in range(len(generated)):
         assert not answer_text(prompt, generated[:i], final=False)
     assert not answer_text(prompt, generated, final=True)
     assert not answer_text(prompt, generated[:-12], final=True)
     assert answer_text(prompt, "private</think>Hola", final=True) == "<think>private</think>Hola"
     assert answer_text(prompt, "private</think>2 < 3<|im_end|>") == "<think>private</think>2 < 3"
-    assert not answer_text(prompt, "private</think>Un momento. <too")
+    assert not answer_text(prompt, "private</think>Un segundo. <too")
     for reply in ("[Madrid] Hay 17 grados", "Usa <strong> para resaltar", '{"city":"Madrid"}'):
         assert answer_text(prompt, "private</think>" + reply) == "<think>private</think>" + reply
     assert not answer_text(prompt, 'private</think>[{"name":"get_weather","arguments":{}}]')
@@ -413,7 +414,7 @@ def test_spoken_tool_round_trip(chat_template):
         raise ValueError(message)
 
     function = {"name": "get_weather", "arguments": {"city": "Madrid"}}
-    kwargs["messages"].extend(
+    messages.extend(
         [
             {"role": "assistant", "content": None, "tool_calls": [{"id": "w1", "function": function}]},
             {"role": "tool", "tool_call_id": "w1", "content": "17 C"},
@@ -423,7 +424,7 @@ def test_spoken_tool_round_trip(chat_template):
     assert history.count("<|audio_pad|>") == 1
     assert call + "<|im_end|>\n<|im_start|>tool\n17 C\n<|im_end|>" in history
     assert answer_text(history, "private</think>En Madrid ", final=False) == "<think>private</think>En Madrid "
-    kwargs["messages"][-1]["tool_call_id"] = "wrong"
+    messages[-1]["tool_call_id"] = "wrong"
     with pytest.raises(ValueError, match="tool"):
         template.render(**kwargs, raise_exception=reject)
 
@@ -480,7 +481,7 @@ def test_chat_template_reasoning_history(chat_template):
     from jinja2 import Template
 
     template = Template(chat_template)
-    messages = [
+    messages: list[dict[str, object]] = [
         {"role": "user", "content": "Hola"},
         {"role": "assistant", "content": "<think>secret</think>Hola"},
         {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "¿Qué oyes?"}]},
@@ -667,14 +668,14 @@ def test_snapshot_processor_and_speech(chat_template):
     assert thinker2talker_full_payload(manager, None, request)["meta"]["skip_generation"]
 
     request.prompt_token_ids = tokenizer.apply_chat_template(
-        [{"role": "user", "content": "¿Qué tiempo hace en Madrid?"}],
+        [{"role": "user", "content": "¿Cuál es el tiempo en Madrid?"}],
         chat_template=chat_template,
         tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
         reasoning_effort="low",
         add_generation_prompt=True,
         return_dict=False,
     )
-    preamble = "private</think>Un momento. "
+    preamble = "private</think>Un segundo. "
     request.output_token_ids = tokenizer.encode(preamble)
     assert thinker2talker_async_chunk(manager, None, request) is None
     request.output_token_ids = tokenizer.encode(

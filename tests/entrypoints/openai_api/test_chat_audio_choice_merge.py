@@ -123,7 +123,7 @@ async def test_sherry_full_call_has_no_audio_but_preserves_missing_audio_errors(
     serving.parser_cls = mocker.Mock(tool_parser_cls=ToolParserManager.get_tool_parser("qwen3_xml"))
     serving._create_audio_choice = OmniOpenAIServingChat._create_audio_choice.__get__(serving)
     request = ChatCompletionRequest(
-        messages=[{"role": "user", "content": "¿Qué tiempo hace en Madrid?"}],
+        messages=[{"role": "user", "content": "¿Cuál es el tiempo en Madrid?"}],
         tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
         tool_choice="auto",
         modalities=["text", "audio"],
