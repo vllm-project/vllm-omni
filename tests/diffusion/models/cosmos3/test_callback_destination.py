@@ -11,7 +11,8 @@ from tests.diffusion.models.cosmos3.test_has_pipeline import Harness, denoise
 from vllm_omni.diffusion.models.cosmos3.action_publisher import CALLBACK_ORIGIN, ActionPublisher, callback_url
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-CHANNEL = {"version": 1, "token": "a" * 32}
+TOKEN = "a" * 32
+CHANNEL = {"version": 1, "token": TOKEN}
 
 
 @pytest.mark.parametrize("inference", [True, False])
@@ -21,7 +22,7 @@ def test_published_actions_are_final_and_ordered(monkeypatch, inference):
 
     def post(session, url, *, json, allow_redirects, timeout):
         assert not session.trust_env and not allow_redirects and max(timeout) < 1
-        assert url == "http://localhost:9000/internal/action_events/" + CHANNEL["token"]
+        assert url == f"http://localhost:9000/internal/action_events/{TOKEN}"
         events.append(json)
         response = Response()
         response.status_code = 204
@@ -58,7 +59,7 @@ def test_sampler_continues_while_http_is_blocked(monkeypatch):
         return response
 
     monkeypatch.setattr("requests.Session.post", post)
-    harness.velocity = predict
+    monkeypatch.setattr(harness, "velocity", predict)
     with pytest.raises(RuntimeError, match="HTTP 302"):
         denoise(harness, stream=CHANNEL)
     assert harness.reset_count == 1

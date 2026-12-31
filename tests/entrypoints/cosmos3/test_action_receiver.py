@@ -37,6 +37,7 @@ def test_worker_to_receiver_over_loopback(monkeypatch):
 def test_reject_gaps_duplicates_and_partial_invalid_events():
     received = []
     receiver = ActionReceiver(lambda i, row: received.append(i))
+    actions = [[0.0] * 10]
     event = dict(
         type="partial",
         action_stream_version=1,
@@ -44,12 +45,12 @@ def test_reject_gaps_duplicates_and_partial_invalid_events():
         step=1,
         total_steps=10,
         action_indices=[0],
-        actions=[[0.0] * 10],
+        actions=actions,
     )
     with pytest.raises(ValueError):
         receiver.accept(dict(event, action_indices=[1]))
     with pytest.raises(ValueError):
-        receiver.accept(dict(event, action_indices=[0, 1], actions=event["actions"] + [[float("nan")] * 10]))
+        receiver.accept(dict(event, action_indices=[0, 1], actions=actions + [[float("nan")] * 10]))
     assert not received
     receiver.accept(event)
     with pytest.raises(ValueError):
