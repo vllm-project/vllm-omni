@@ -57,13 +57,34 @@ class DefaultSchedulingMetadataAdapter:
                 tuple(self._flatten(prompt)) if prompt is not None else self._extract_prompt_token_ids(payload)
             )
         duplex_perf_chunk = parse_perf_chunk(meta.get("duplex_perf_chunk"))
-        if resize_prompt_to is None and prompt_token_ids is None and duplex_perf_chunk is None:
+        chunk_step_credits = self._extract_chunk_step_credits(meta, model_mode=model_mode)
+        if (
+            resize_prompt_to is None
+            and prompt_token_ids is None
+            and duplex_perf_chunk is None
+            and chunk_step_credits == 0
+        ):
             return None
         return SchedulingMetadataUpdate(
             prompt_token_ids=prompt_token_ids,
             resize_prompt_to=resize_prompt_to,
             duplex_perf_chunk=duplex_perf_chunk,
+            chunk_step_credits=chunk_step_credits,
         )
+
+    @staticmethod
+    def _extract_chunk_step_credits(meta: Mapping[str, object], *, model_mode: str) -> int:
+        if model_mode != "ar":
+            return 0
+        decode_span = meta.get("decode_span")
+        if hasattr(decode_span, "item"):
+            decode_span = decode_span.item()
+        if not bool(decode_span):
+            return 0
+        value = meta.get("committed_token_count")
+        if hasattr(value, "item"):
+            value = value.item()
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
     @staticmethod
     def _extract_prompt_length(payload: Mapping[str, object], meta: Mapping[str, object]) -> int | None:

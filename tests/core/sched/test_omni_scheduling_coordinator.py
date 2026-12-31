@@ -750,3 +750,69 @@ def test_is_held_by_active_window_requires_full_window(monkeypatch):
     now = 10.0
     assert coord.collect_timed_out_request_ids(5.0) == {"first", "second"}
     assert coord.is_held_by_active_window("third") is False
+
+
+def test_chunk_step_credits_fund_multiple_steps_without_waiting_for_chunk():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True)
+    req = _make_request("r1", status=RequestStatus.RUNNING)
+    requests = {"r1": req}
+    waiting = MockQueue()
+    running = [req]
+
+    # A DFlash committed decode span delivers 3 confirmed text tokens in one chunk.
+    coord.update_request_metadata(requests, {"r1": SchedulingMetadataUpdate(chunk_step_credits=3)})
+    coord.process_pending_chunks(waiting, running, {"r1"}, set())
+    assert running == [req]
+    assert req.status == RequestStatus.RUNNING
+
+    step_out = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=["r1"]),
+        num_scheduled_tokens={"r1": 1},
+    )
+
+    # Steps 1 and 2 decrement credits (3 -> 2 -> 1) and keep r1 runnable.
+    for expected_remaining in (2, 1):
+        coord.postprocess_scheduler_output(step_out)
+        assert coord._chunk_credits["r1"] == expected_remaining
+        assert "r1" in coord.requests_with_ready_chunks
+        coord.process_pending_chunks(waiting, running, set(), set())
+        assert running == [req]
+        assert coord.pending_chunk_registrations == []
+
+    # Step 3 consumes the final credit; the next cycle parks r1 in WAITING_FOR_CHUNK.
+    coord.postprocess_scheduler_output(step_out)
+    assert "r1" not in coord._chunk_credits
+    assert "r1" not in coord.requests_with_ready_chunks
+    coord.process_pending_chunks(waiting, running, set(), set())
+    assert running == []
+    assert req.status == RequestStatus.WAITING_FOR_CHUNK
+
+
+def test_chunk_step_credits_preserve_coalesced_readiness_and_reset_on_replace_or_free():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True)
+    req = _make_request("r1", status=RequestStatus.RUNNING)
+    requests = {"r1": req}
+
+    # Prior unscheduled single-step chunk is preserved when a credited span arrives.
+    coord.requests_with_ready_chunks.add("r1")
+    coord.update_request_metadata(requests, {"r1": SchedulingMetadataUpdate(chunk_step_credits=2)})
+    assert coord._chunk_credits["r1"] == 3
+    coord.process_pending_chunks(MockQueue(), [req], {"r1"}, set())
+    assert coord._chunk_credits["r1"] == 3
+
+    # A subsequent plain consumable chunk adds +1 credit without double-counting.
+    coord.process_pending_chunks(MockQueue(), [req], {"r1"}, set())
+    assert coord._chunk_credits["r1"] == 4
+
+    # A resumable prompt replacement clears stale credits before applying the new segment.
+    coord.update_request_metadata(
+        requests,
+        {"r1": SchedulingMetadataUpdate(replace_prompt=True, chunk_step_credits=2)},
+    )
+    assert coord._chunk_credits["r1"] == 2
+
+    # Freeing the request prunes credit state completely.
+    coord.free_finished_request("r1")
+    assert "r1" not in coord._chunk_credits
+    assert "r1" not in coord.requests_with_ready_chunks

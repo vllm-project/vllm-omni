@@ -2323,3 +2323,62 @@ def test_full_payload_poll_uses_recv_deadline_for_every_pending_request(monkeypa
         assert not host.get_omni_connector_output().permanent_recv_failures
     finally:
         host.shutdown_omni_connectors()
+
+
+def test_async_chunk_ar_credits_coalesce_without_recounting_accumulated_meta():
+    host = MixinHost()
+    host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True))
+    host._stage_id = 1
+    host._async_chunk = True
+    host._model_mode = "ar"
+    host._request_ids_mapping["r1"] = "ext-r1"
+    host._get_req_chunk["r1"] = 0
+    host._pending_load_reqs["r1"] = _make_request("r1", "ext-r1")
+
+    chunks = iter(
+        [
+            ({"embed": {"prefill": torch.ones(4, 2)}, "meta": {"finished": False}}, 64),
+            (
+                {
+                    "embed": {"decode": torch.ones(3, 2)},
+                    "meta": {"finished": False, "decode_span": True, "committed_token_count": 3},
+                },
+                64,
+            ),
+            (
+                {
+                    "embed": {"decode": torch.ones(2, 2)},
+                    "meta": {"finished": False, "decode_span": True, "committed_token_count": 2},
+                },
+                64,
+            ),
+            ({"meta": {"finished": True}}, 16),
+        ]
+    )
+    connector = MagicMock()
+    connector.get.side_effect = lambda *args, **kwargs: next(chunks)
+    host._omni_connector = connector
+
+    try:
+        # Chunk 0 (plain prefill) + Chunk 1 (3-token span) coalesce before drain -> 1 + 3 = 4 credits.
+        assert host._poll_single_request("r1") is True
+        assert host._local_request_metadata.get("r1") is None
+        assert host._poll_single_request("r1") is True
+        assert host._local_request_metadata["r1"] == SchedulingMetadataUpdate(chunk_step_credits=4)
+
+        # Chunk 2 (2-token span) arrives before drain -> 4 + 2 = 6 credits.
+        assert host._poll_single_request("r1") is True
+        assert host._local_request_metadata["r1"] == SchedulingMetadataUpdate(chunk_step_credits=6)
+
+        drained = host.get_omni_connector_output()
+        assert drained.request_metadata["r1"] == SchedulingMetadataUpdate(chunk_step_credits=6)
+
+        # Finish-only sentinel must not recount stale decode_span metadata from _send_side_request_payload.
+        assert host._poll_single_request("r1") is True
+        final_out = host.get_omni_connector_output()
+        assert final_out.request_metadata["r1"] == SchedulingMetadataUpdate(
+            input_terminal=True,
+            chunk_step_credits=0,
+        )
+    finally:
+        host.shutdown_omni_connectors()
