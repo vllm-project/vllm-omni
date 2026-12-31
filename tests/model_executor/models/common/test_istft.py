@@ -539,3 +539,74 @@ def test_concurrent_global_window_and_envelope_caches_are_thread_safe() -> None:
         futures = [pool.submit(worker, tid) for tid in range(num_threads)]
         for future in futures:
             future.result(timeout=30.0)
+
+
+@pytest.mark.parametrize("check_nola", [True, False])
+@pytest.mark.parametrize(
+    "n_fft,hop_length,win_length,padding",
+    [(16, 20, 16, "same"), (16, 12, 8, "center")],
+)
+def test_rejects_hop_length_exceeding_win_length(
+    n_fft: int,
+    hop_length: int,
+    win_length: int,
+    padding: str,
+    check_nola: bool,
+) -> None:
+    window = torch.hann_window(win_length)
+    spec = torch.randn(1, n_fft // 2 + 1, 3, dtype=torch.complex64)
+    envelopes: OrderedDict = OrderedDict()
+
+    with pytest.raises(ValueError, match="hop_length"):
+        compute_istft_envelope(
+            window,
+            n_fft,
+            hop_length,
+            3,
+            padding=padding,
+            win_length=win_length,
+            check_nola=check_nola,
+        )
+    with pytest.raises(ValueError, match="hop_length"):
+        overlap_add_istft(
+            spec,
+            n_fft,
+            hop_length,
+            window,
+            win_length=win_length,
+            padding=padding,
+            check_nola=check_nola,
+            envelopes=envelopes,
+        )
+    assert len(envelopes) == 0
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_validates_one_sided_frequency_dimension(ndim: int) -> None:
+    torch.manual_seed(12)
+    n_fft, hop_length, n_frames = 16, 4, 6
+    window = torch.hann_window(n_fft)
+    envelopes: OrderedDict = OrderedDict()
+
+    for bad_bins in (8, 10):
+        shape = (bad_bins, n_frames) if ndim == 2 else (2, bad_bins, n_frames)
+        bad_spec = torch.randn(shape, dtype=torch.complex64)
+        for padding in ("center", "same"):
+            with pytest.raises(ValueError, match="frequency bins"):
+                overlap_add_istft(bad_spec, n_fft, hop_length, window, padding=padding, envelopes=envelopes)
+    assert len(envelopes) == 0
+
+    valid_shape = (n_fft // 2 + 1, n_frames) if ndim == 2 else (2, n_fft // 2 + 1, n_frames)
+    valid_spec = torch.randn(valid_shape, dtype=torch.complex64)
+    expected = torch.istft(
+        valid_spec,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=n_fft,
+        window=window,
+        center=True,
+        onesided=True,
+    )
+    actual = overlap_add_istft(valid_spec, n_fft, hop_length, window, padding="center", envelopes=envelopes)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+    assert len(envelopes) == 1

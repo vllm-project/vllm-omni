@@ -228,6 +228,8 @@ def _validate_istft_params(
     win_len = n_fft if win_length is None else win_length
     if win_len <= 0 or win_len > n_fft:
         raise ValueError(f"win_length must be in (0, n_fft], got win_length={win_len}, n_fft={n_fft}")
+    if hop_length > win_len:
+        raise ValueError(f"hop_length ({hop_length}) must be <= win_length ({win_len})")
     if window.ndim != 1:
         raise ValueError(f"window must be 1D, got {window.ndim}D tensor of shape {tuple(window.shape)}")
     if window.shape[0] != win_len:
@@ -504,7 +506,7 @@ def overlap_add_istft(
     squeezed = spec.ndim == 2
     spec_3d = spec.unsqueeze(0) if squeezed else spec
 
-    batch, _, n_frames = spec_3d.shape
+    batch, freq_bins, n_frames = spec_3d.shape
     win_len = _validate_istft_params(
         window,
         n_fft,
@@ -514,6 +516,11 @@ def overlap_add_istft(
         padding=padding,
         length=length,
     )
+    expected_bins = n_fft // 2 + 1
+    if freq_bins != expected_bins:
+        raise ValueError(
+            f"Expected one-sided spectrogram with {expected_bins} frequency bins for n_fft={n_fft}, got {freq_bins}"
+        )
     effective_window = _pad_window_to_n_fft(window, n_fft) if padding == "center" else window
     frame_width = n_fft if padding == "center" else win_len
     expected_len, start, end, pad_right = _trim_bounds(n_fft, hop_length, win_len, n_frames, padding, length)
