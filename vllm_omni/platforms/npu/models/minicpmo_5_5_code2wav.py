@@ -33,6 +33,12 @@ def _install_npu_hift_graphs(decoder, *, max_graphs: int, hift_fp16: bool) -> NP
     """Capture causal HiFT decode chunks on NPU and widen the streaming block to 50 mel frames."""
     hift = decoder.hift
     if max_graphs <= 0:
+        fp16_note = "ignoring tts_hift_fp16=True and " if hift_fp16 else ""
+        logger.warning_once(
+            "Skipping MiniCPM-o 5.5 causal HiFT NPU graphs (max_graphs=%d); %skeeping eager HiFT in FP32.",
+            max_graphs,
+            fp16_note,
+        )
         decoder.bounded_vocoder.model = _prepare_hift(hift, hift_fp16=False)
         return None
     istft_params = getattr(hift, "istft_params", None)

@@ -448,8 +448,10 @@ def test_install_sliced_prompt_logprobs_matches_upstream_unmocked_on_npu():
 
 
 @pytest.mark.cpu
-def test_causal_hift_fallback_warns_and_small_graph_cap_is_honored(monkeypatch):
+def test_causal_hift_fallback_warns_and_small_graph_cap_is_honored(monkeypatch, tmp_path):
     pytest.importorskip("vllm_ascend")
+    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav as c2w_mod
+    from vllm_omni.platforms.npu.models import minicpmo_4_5_code2wav as c2w_45_npu
     from vllm_omni.platforms.npu.models import minicpmo_5_5_code2wav as c2w_npu
 
     warn = Mock()
@@ -516,6 +518,61 @@ def test_causal_hift_fallback_warns_and_small_graph_cap_is_honored(monkeypatch):
     assert len(created_runners) == 2
     assert created_runners[1].max_graphs == 1
     assert decoder_full.bounded_vocoder.block_frames == 50
+
+    # 3. Explicit code2wav_max_hift_npu_graphs=0 with tts_hift_fp16=True via stage options
+    #    warns, skips HiFT graphs, and keeps eager HiFT in FP32.
+    warn.reset_mock()
+    created_runners.clear()
+    decoder_zero_hift = SimpleNamespace(
+        flow=_MinimalFlow(),
+        device=torch.device("cpu"),
+        float16=False,
+        hift=_FullHift(),
+        bounded_vocoder=SimpleNamespace(block_frames=16),
+    )
+    monkeypatch.setattr(c2w_mod.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(c2w_45_npu, "prepare_code2wav_graph_runtime", Mock())
+    monkeypatch.setattr(c2w_mod, "CausalVocoder", Mock(return_value=SimpleNamespace(decoder=decoder_zero_hift)))
+    stage = c2w_mod.MiniCPMO55Code2Wav.__new__(c2w_mod.MiniCPMO55Code2Wav)
+    stage.backend = stage._model_revision = stage._prompt_wav_override = None
+    stage.model_path = str(tmp_path)
+    stage.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config={
+            "code2wav_enable_npu_graph": True,
+            "code2wav_max_npu_graphs": 8,
+            "code2wav_max_hift_npu_graphs": 0,
+            "tts_hift_fp16": True,
+        },
+    )
+    stage._build_backend()
+    assert len(created_runners) == 1  # Only Flow runner created; HiFT capture disabled.
+    assert created_runners[0].max_graphs == 8
+    assert decoder_zero_hift.bounded_vocoder.block_frames == 16
+    assert decoder_zero_hift.bounded_vocoder.model.conv_pre.weight.dtype == torch.float32
+    warn.assert_called_once()
+    warn_msg = warn.call_args.args[0] % warn.call_args.args[1:]
+    assert "max_graphs=0" in warn_msg
+    assert "tts_hift_fp16=True" in warn_msg
+    assert "FP32" in warn_msg
+
+    # 4. Explicit hift_max_graphs=0 with hift_fp16=False still warns about disabled HiFT capture.
+    warn.reset_mock()
+    created_runners.clear()
+    decoder_zero_hift_fp32 = SimpleNamespace(
+        flow=_MinimalFlow(),
+        device=torch.device("cpu"),
+        float16=False,
+        hift=_FullHift(),
+        bounded_vocoder=SimpleNamespace(block_frames=16),
+    )
+    c2w_npu.enable_causal_flow_graphs(decoder_zero_hift_fp32, 8, hift_fp16=False, hift_max_graphs=0)
+    assert len(created_runners) == 1
+    assert decoder_zero_hift_fp32.bounded_vocoder.block_frames == 16
+    warn.assert_called_once()
+    warn_msg_fp32 = warn.call_args.args[0] % warn.call_args.args[1:]
+    assert "max_graphs=0" in warn_msg_fp32
+    assert "tts_hift_fp16" not in warn_msg_fp32
 
 
 @pytest.mark.cpu
