@@ -578,12 +578,8 @@ def test_forward_threads_request_id_to_robolab(make_cosmos3_pipeline) -> None:
     assert captured["session_id"] == "robolab-request-7"
 
 
-@pytest.mark.parametrize("format_prompt_as_json", [False, True])
-def test_robolab_input_builder_threads_prompt_format_and_uses_wam(
-    make_cosmos3_pipeline,
-    monkeypatch: pytest.MonkeyPatch,
-    format_prompt_as_json: bool,
-) -> None:
+@pytest.fixture
+def robolab_request(make_cosmos3_pipeline, monkeypatch):
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
 
     pipeline = make_cosmos3_pipeline()
@@ -599,7 +595,7 @@ def test_robolab_input_builder_threads_prompt_format_and_uses_wam(
         )
         sample["raw_action_dim"] = torch.tensor(8)
         sample["image_size"] = torch.tensor([16, 16, 16, 16])
-        if format_prompt_as_json:
+        if captured["format_prompt_as_json"]:
             sample["ai_caption"] = {"actions": {"instruction": sample["ai_caption"]}}
         return sample
 
@@ -615,6 +611,32 @@ def test_robolab_input_builder_threads_prompt_format_and_uses_wam(
         "observation/joint_position": np.zeros(7, dtype=np.float32),
         "observation/gripper_position": np.zeros(1, dtype=np.float32),
     }
+    monkeypatch.setattr(pipeline_cosmos3, "build_robolab_unipc_scheduler", lambda *args: StubScheduler())
+    return pipeline, obs, captured
+
+
+@pytest.mark.parametrize("obs_key", ["robot_obs", "observation"])
+@pytest.mark.parametrize("profile", [None, "libero10_native_nonstream_v1", "libero10_native_constant_v1"])
+def test_robolab_native_profile_routing(robolab_request, obs_key, profile):
+    pipeline, obs, _ = robolab_request
+    captured = _install_forward_stubs(pipeline)
+    extra = {obs_key: obs, "action_chunk_size": 2, "image_height": 16, "image_width": 16}
+    if profile is not None:
+        extra["policy_profile"] = profile
+    request = make_request_batch("ignored", make_sampling_params(extra_args=extra))
+    if profile is not None:
+        with pytest.raises(ValueError, match="native LIBERO.*RoboLab"):
+            pipeline.forward(request)
+        assert not captured["diffuse_calls"]
+    else:
+        output = pipeline.forward(request)
+        assert output.output["payload"]["actions"].shape == (1, 3, 8)
+        assert captured["diffuse_calls"][0].get("action_schedule") is None
+
+
+@pytest.mark.parametrize("format_prompt_as_json", [False, True])
+def test_robolab_input_builder_threads_prompt_format_and_uses_wam(robolab_request, format_prompt_as_json: bool) -> None:
+    pipeline, obs, captured = robolab_request
     sampling_params = make_sampling_params(
         extra_args={
             "robot_obs": obs,
@@ -4302,60 +4324,61 @@ def test_diffuse_keeps_paired_cfg_when_cache_dit_active(make_cosmos3_pipeline) -
     torch.testing.assert_close(result, torch.full_like(latents, 6.0))
 
 
+def _install_forward_stubs(pipeline):
+    captured: dict[str, Any] = {"diffuse_calls": [], "prepare_calls": []}
+
+    def fake_format(
+        prompt,
+        negative_prompt,
+        num_frames,
+        frame_rate,
+        height,
+        width,
+        max_sequence_length,
+        sp,
+        use_system_prompt=False,
+        is_t2i=False,
+    ):
+        captured["format"] = {
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "num_frames": num_frames,
+            "frame_rate": frame_rate,
+            "height": height,
+            "width": width,
+            "use_system_prompt": use_system_prompt,
+            "is_t2i": is_t2i,
+        }
+        return _ids(2), _mask(), _ids(1), _mask()
+
+    def fake_prepare(height, width, num_frames, generator, latents=None):
+        assert latents is None
+        captured["prepare_calls"].append((height, width, num_frames, generator.initial_seed()))
+        return torch.zeros(1, 2, 1, 1, 1)
+
+    def fake_diffuse(**kwargs):
+        captured["diffuse_calls"].append(kwargs)
+        outputs = [kwargs["latents"] + len(captured["diffuse_calls"])]
+        if kwargs.get("action_latents") is not None:
+            outputs.append(kwargs["action_latents"] + 3.0)
+        if kwargs.get("sound_latents") is not None:
+            outputs.append(kwargs["sound_latents"] + 2.0)
+        return outputs[0] if len(outputs) == 1 else tuple(outputs)
+
+    pipeline._format_and_tokenize_prompts = fake_format
+    pipeline._prepare_latents = fake_prepare
+
+    def fake_set_flow_shift(target):
+        captured.setdefault("flow_shifts", []).append(target)
+        pipeline._current_flow_shift = float(target)
+
+    pipeline._set_flow_shift = fake_set_flow_shift
+    pipeline.diffuse = fake_diffuse
+    pipeline._decode_latents = lambda latents: latents
+    return captured
+
+
 class TestForwardRouting:
-    def _install_forward_stubs(self, pipeline):
-        captured: dict[str, Any] = {"diffuse_calls": [], "prepare_calls": []}
-
-        def fake_format(
-            prompt,
-            negative_prompt,
-            num_frames,
-            frame_rate,
-            height,
-            width,
-            max_sequence_length,
-            sp,
-            use_system_prompt=False,
-            is_t2i=False,
-        ):
-            captured["format"] = {
-                "prompt": prompt,
-                "negative_prompt": negative_prompt,
-                "num_frames": num_frames,
-                "frame_rate": frame_rate,
-                "height": height,
-                "width": width,
-                "use_system_prompt": use_system_prompt,
-                "is_t2i": is_t2i,
-            }
-            return _ids(2), _mask(), _ids(1), _mask()
-
-        def fake_prepare(height, width, num_frames, generator, latents=None):
-            assert latents is None
-            captured["prepare_calls"].append((height, width, num_frames, generator.initial_seed()))
-            return torch.zeros(1, 2, 1, 1, 1)
-
-        def fake_diffuse(**kwargs):
-            captured["diffuse_calls"].append(kwargs)
-            outputs = [kwargs["latents"] + len(captured["diffuse_calls"])]
-            if kwargs.get("action_latents") is not None:
-                outputs.append(kwargs["action_latents"] + 3.0)
-            if kwargs.get("sound_latents") is not None:
-                outputs.append(kwargs["sound_latents"] + 2.0)
-            return outputs[0] if len(outputs) == 1 else tuple(outputs)
-
-        pipeline._format_and_tokenize_prompts = fake_format
-        pipeline._prepare_latents = fake_prepare
-
-        def fake_set_flow_shift(target):
-            captured.setdefault("flow_shifts", []).append(target)
-            pipeline._current_flow_shift = float(target)
-
-        pipeline._set_flow_shift = fake_set_flow_shift
-        pipeline.diffuse = fake_diffuse
-        pipeline._decode_latents = lambda latents: latents
-        return captured
-
     @pytest.mark.parametrize(
         ("prompt", "sampling_params", "expected"),
         [
@@ -4392,7 +4415,7 @@ class TestForwardRouting:
         expected,
     ) -> None:
         pipeline = make_cosmos3_pipeline()
-        captured = self._install_forward_stubs(pipeline)
+        captured = _install_forward_stubs(pipeline)
 
         output = pipeline.forward(make_request_batch(prompt, sampling_params))
 
@@ -4464,7 +4487,7 @@ class TestForwardRouting:
         pipeline = make_cosmos3_pipeline()
         pipeline.od_config = self._t2i_od_config(**od_config_kwargs)
         assert pipeline._can_batch_t2i_outputs()
-        self._install_forward_stubs(pipeline)
+        _install_forward_stubs(pipeline)
         events = self._record_t2i_events(pipeline)
 
         output = pipeline.forward(
@@ -4500,7 +4523,7 @@ class TestForwardRouting:
     def test_t2i_outputs_use_request_noise_per_image(self, make_cosmos3_pipeline, additional_config) -> None:
         pipeline = make_cosmos3_pipeline()
         pipeline.od_config = self._t2i_od_config(additional_config=additional_config)
-        self._install_forward_stubs(pipeline)
+        _install_forward_stubs(pipeline)
         events = self._record_t2i_events(pipeline)
         # One noise tensor per image, stacked in draw order; the seed is a different one.
         noise = torch.cat(self._serial_t2i_draws(3, seed=123), dim=0)
@@ -4540,7 +4563,7 @@ class TestForwardRouting:
     ) -> None:
         pipeline = make_cosmos3_pipeline()
         pipeline.od_config = self._t2i_od_config(**od_config_kwargs)
-        self._install_forward_stubs(pipeline)
+        _install_forward_stubs(pipeline)
         events = self._record_t2i_events(pipeline)
         if fallback == "batch_invariant":
             monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -4574,7 +4597,7 @@ class TestForwardRouting:
 
     def test_t2i_single_output_unchanged(self, make_cosmos3_pipeline) -> None:
         pipeline = make_cosmos3_pipeline()
-        self._install_forward_stubs(pipeline)
+        _install_forward_stubs(pipeline)
         events = self._record_t2i_events(pipeline)
 
         output = pipeline.forward(
@@ -4590,7 +4613,7 @@ class TestForwardRouting:
 
     def test_forward_i2v_sound_and_action_routes(self, make_cosmos3_pipeline) -> None:
         pipeline = make_cosmos3_pipeline()
-        captured = self._install_forward_stubs(pipeline)
+        captured = _install_forward_stubs(pipeline)
         image_tensor = torch.zeros(1, 3, 16, 16)
         velocity_mask = torch.ones(1, 1, 1, 1, 1)
 
@@ -4689,7 +4712,7 @@ class TestForwardRouting:
 
         pipeline = make_cosmos3_pipeline()
         pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=4)
-        captured = self._install_forward_stubs(pipeline)
+        captured = _install_forward_stubs(pipeline)
         video_latents = torch.zeros(1, 2, 1, 1, 1)
         velocity_mask = torch.ones(1, 1, 1, 1, 1)
         condition_latents = torch.zeros_like(video_latents)
@@ -4835,7 +4858,7 @@ class TestForwardRouting:
         pipeline = make_cosmos3_pipeline()
         pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, sound_gen=True, sound_dim=3)
         # Stub generation so a request that passes validation returns instead of failing later.
-        self._install_forward_stubs(pipeline)
+        _install_forward_stubs(pipeline)
 
         with pytest.raises(ValueError, match=message):
             pipeline.forward(make_request_batch(prompt, sampling_params))

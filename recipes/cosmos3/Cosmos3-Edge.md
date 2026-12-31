@@ -102,8 +102,11 @@ the standard scheduler. Both profiles use one image, one output, 20 fps,
 guidance 1, ten steps and sixteen 10D actions. Set `action_mode="policy"`,
 `domain_name="libero"`, `action_chunk_size=16` and
 `native_frame_size=[height, width, content_height, content_width]`.
-Use `return_video=false` to skip video decoding.
+Use `return_video=false` to skip video decoding. Omit `policy_profile` for
+RoboLab requests using `robot_obs` or `observation`. Both native LIBERO
+profiles are rejected on that route before sampling.
 
+The profile fixes the schedule and its parameters. Conflicting overrides are rejected.
 For position fraction q, HAS uses hit time h = 0.9 * (1 - q^0.6) and local
 time max(0, (t - h) / (1 - h)). Each action uses its own time embedding and
 Euler step size. Once the local time is zero, subsequent updates leave the

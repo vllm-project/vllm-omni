@@ -2370,7 +2370,7 @@ class Cosmos3VFMTransformer(nn.Module):
     # -- Forward -------------------------------------------------------------
 
     def _embed_timestep(self, timestep: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        """Compute the shared diffusion timestep in FP32 before the model-dtype cast."""
+        """Embed diffusion timesteps in FP32 before the model-dtype cast."""
         with torch.autocast(timestep.device.type, enabled=False):
             embedding = self.time_embedder((timestep * self.timestep_scale).float())
         return embedding.to(dtype)
@@ -2984,12 +2984,9 @@ class Cosmos3VFMTransformer(nn.Module):
                 if action_timesteps is not None:
                     if action_timesteps.shape != hidden_action.shape[:2]:
                         raise ValueError("action_timesteps must have shape [B, T_action]")
-                    with torch.autocast(current_omni_platform.device_type, enabled=False):
-                        action_time_embed = (
-                            self.time_embedder((action_timesteps.reshape(-1) * self.timestep_scale).float())
-                            .reshape(*hidden_action.shape[:2], -1)
-                            .to(hidden_action.dtype)
-                        )
+                    action_time_embed = self._embed_timestep(action_timesteps.reshape(-1), hidden_action.dtype).reshape(
+                        *hidden_action.shape[:2], -1
+                    )
                 if action_noisy_mask is None:
                     hidden_action = hidden_action + action_time_embed
                 else:
