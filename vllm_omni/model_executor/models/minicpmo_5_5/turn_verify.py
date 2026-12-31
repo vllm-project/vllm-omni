@@ -19,7 +19,12 @@ from typing import Any
 
 from vllm.logger import init_logger
 
+from vllm_omni.entrypoints.client_request_state import InternalAttemptCancelled
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID, TURN_TTS_STOP_IDS
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+    MINICPMO55_ARCH,
+    MINICPMO55_VERIFIED_DRAFT_START_KEY,
+)
 
 logger = init_logger(__name__)
 
@@ -72,6 +77,47 @@ def _stage0_max_model_len(engine_client: Any) -> int | None:
         if isinstance(val, int) and val > 0:
             return int(val)
     return None
+
+
+def _stage0_attr(engine_client: Any, attr: str) -> Any:
+    stage_configs = getattr(engine_client, "stage_configs", None) or ()
+    if not stage_configs:
+        return None
+    stage0 = stage_configs[0]
+    for owner in (
+        getattr(stage0, "model_config", None),
+        getattr(stage0, "engine_args", None),
+        stage0,
+    ):
+        val = getattr(owner, attr, None)
+        if val is not None:
+            return val
+    if isinstance(stage0, Mapping):
+        for key in ("model_config", "engine_args"):
+            block = stage0.get(key)
+            if isinstance(block, Mapping) and block.get(attr) is not None:
+                return block[attr]
+        if stage0.get(attr) is not None:
+            return stage0[attr]
+    return None
+
+
+def _is_turn_tts_eligible(engine_client: Any, output_modalities: Sequence[str] | None) -> bool:
+    if output_modalities is not None and "audio" not in output_modalities:
+        return False
+    stage_configs = getattr(engine_client, "stage_configs", None) or ()
+    if len(stage_configs) < 2:
+        return False
+    engine = getattr(engine_client, "engine", None)
+    pipeline = getattr(engine, "pipeline_config", None)
+    if pipeline is not None and getattr(pipeline, "model_type", None) != "minicpmo_5_5_turn":
+        return False
+    if _stage0_attr(engine_client, "session_mode") == "duplex":
+        return False
+    model_arch = _stage0_attr(engine_client, "model_arch")
+    if model_arch is not None and model_arch != MINICPMO55_ARCH:
+        return False
+    return True
 
 
 def _is_verify_enabled(request: Any, engine_client: Any) -> bool:
@@ -190,9 +236,12 @@ def maybe_create_turn_greedy_verify_generator(
     sampling_params_list: Sequence[Any],
     entry_stage_id: int,
     generate_fn: Callable[[Any, list[Any]], AsyncGenerator[Any, None]],
+    output_modalities: Sequence[str] | None = None,
 ) -> AsyncGenerator[Any, None] | None:
     """Return a lossless verify-with-fallback generator when eligible, else ``None``."""
     if entry_stage_id != 0 or not sampling_params_list or tokenizer is None:
+        return None
+    if not _is_turn_tts_eligible(engine_client, output_modalities):
         return None
     if not _is_verify_enabled(request, engine_client):
         return None
@@ -245,6 +294,7 @@ def maybe_create_turn_greedy_verify_generator(
 
     verify_prompt = dict(engine_prompt)
     verify_prompt["prompt_token_ids"] = prefix + draft
+    verify_prompt[MINICPMO55_VERIFIED_DRAFT_START_KEY] = len(prefix)
 
     verify_sp_list = list(sampling_params_list)
     verify_sp0 = sp0.clone() if hasattr(sp0, "clone") else copy(sp0)
@@ -287,6 +337,11 @@ def maybe_create_turn_greedy_verify_generator(
                     )
                     break
         finally:
+            if verified is False:
+                try:
+                    await verify_gen.athrow(InternalAttemptCancelled())
+                except (StopAsyncIteration, InternalAttemptCancelled):
+                    pass
             await verify_gen.aclose()
 
         if verified is True:

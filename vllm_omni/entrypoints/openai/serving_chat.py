@@ -29,6 +29,7 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
     make_tool_call_id,
 )
+from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from vllm_omni.config.pipeline_registry import legacy_pipeline_capabilities
 from vllm_omni.config.stage_config import PipelineCapabilities, PipelineConfig
@@ -345,6 +346,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if isinstance(pipeline, PipelineConfig):
             return pipeline.capabilities
         return legacy_pipeline_capabilities(model_arch)
+
+    def _chat_generate_hook(self) -> Callable[..., AsyncGenerator[Any, None] | None] | None:
+        engine = getattr(self.engine_client, "engine", None)
+        pipeline = getattr(engine, "pipeline_config", None)
+        hook_path = pipeline.chat_generate_hook if isinstance(pipeline, PipelineConfig) else None
+        if not hook_path:
+            return None
+        return resolve_obj_by_qualname(hook_path)
 
     def _chat_reference_audio_key(self) -> str | None:
         for stage in getattr(self.engine_client, "stage_configs", []) or []:
@@ -1134,19 +1143,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         watermarking=request.watermarking,
                     )
 
-                from vllm_omni.model_executor.models.minicpmo_5_5.turn_verify import (
-                    maybe_create_turn_greedy_verify_generator,
-                )
-
-                generator = maybe_create_turn_greedy_verify_generator(
-                    engine_client=self.engine_client,
-                    request=request,
-                    tokenizer=tokenizer,
-                    engine_prompt=engine_prompt,
-                    sampling_params_list=sampling_params_list,
-                    entry_stage_id=entry_stage_id,
-                    generate_fn=_start_generate,
-                )
+                generator = None
+                if (generate_hook := self._chat_generate_hook()) is not None:
+                    generator = generate_hook(
+                        engine_client=self.engine_client,
+                        request=request,
+                        tokenizer=tokenizer,
+                        engine_prompt=engine_prompt,
+                        sampling_params_list=sampling_params_list,
+                        entry_stage_id=entry_stage_id,
+                        output_modalities=output_modalities,
+                        generate_fn=_start_generate,
+                    )
                 if generator is None:
                     generator = _start_generate(engine_prompt, sampling_params_list)
 

@@ -649,6 +649,9 @@ class PipelineConfig:
     # loaded from vllm_omni/deploy; None uses DeployConfig defaults.
     default_deploy_config_name: str | None = None
     chat_template: str | None = None
+    # Optional dotted path of a model-owned chat generation hook invoked by
+    # OpenAI chat serving before falling back to ``engine_client.generate``.
+    chat_generate_hook: str | None = None
     # Global CLI spelling -> (stage id, stage-local spelling).
     stage_cli_aliases: dict[str, tuple[int, str]] = field(default_factory=dict)
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)

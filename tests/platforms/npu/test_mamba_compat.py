@@ -166,6 +166,18 @@ def test_apply_fast_gdn_state_index_patch_rebinds_and_delegates_non_npu(monkeypa
     assert orig_calls == ["gather", "scatter"]
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("flag", ["0", "false", "no", "off"])
+def test_apply_fast_gdn_state_index_patch_respects_env_opt_out(monkeypatch, flag):
+    from vllm_omni.platforms.npu.mamba_compat import (
+        _FAST_GDN_STATE_INDEX_ENV,
+        apply_fast_gdn_state_index_patch,
+    )
+
+    monkeypatch.setenv(_FAST_GDN_STATE_INDEX_ENV, flag)
+    assert apply_fast_gdn_state_index_patch() is False
+
+
 def _make_padded_state(
     num_states: int,
     state_shape: tuple[int, ...],

@@ -456,7 +456,10 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     if graph.qualified is False:
         return baseline()
     shadow = graph.qualified is None
-    if tuple(live.metadata) != graph.layer_names or live.sampler["params"] != graph.params:
+    live_sampler = getattr(live, "sampler", None)
+    live_params = live_sampler.get("params") if isinstance(live_sampler, dict) else None
+    graph_params = getattr(graph, "params", live_params)
+    if tuple(live.metadata) != graph.layer_names or live_params != graph_params:
         return baseline()
     graph.bind(live)
     saved = graph.snapshot_kv() if shadow else None

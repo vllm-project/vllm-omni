@@ -465,16 +465,17 @@ class OmniBase(PDDisaggregationMixin):
         try:
             if req_state is None or req_state.metrics is None:
                 return
-            if str(request_id) not in req_state.metrics.e2e_done:
-                self._record_request_failure_once(request_id, reason)
-            if self.log_stats:
-                # Emit per-request orchestrator timing (including e2e_total_ms)
-                # before dropping request state.
-                req_state.metrics.log_timing_summary()
-            if self.enable_execution_summary:
-                req_state.metrics.log_execution_summary(
-                    request_id, req_state.external_request_id, req_state.failure_reason
-                )
+            if not getattr(req_state, "suppress_failure_accounting", False):
+                if str(request_id) not in req_state.metrics.e2e_done:
+                    self._record_request_failure_once(request_id, reason)
+                if self.log_stats:
+                    # Emit per-request orchestrator timing (including e2e_total_ms)
+                    # before dropping request state.
+                    req_state.metrics.log_timing_summary()
+                if self.enable_execution_summary:
+                    req_state.metrics.log_execution_summary(
+                        request_id, req_state.external_request_id, req_state.failure_reason
+                    )
         except Exception:
             logger.exception(
                 "[%s] Failed to build/log summary for req=%s",

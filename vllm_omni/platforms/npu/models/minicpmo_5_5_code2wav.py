@@ -3,10 +3,13 @@
 """Ascend replay of MiniCPM-o 5.5 streaming Flow and causal HiFT with per-turn history."""
 
 import torch
+from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.model_executor.models.minicpmo_5_5.causal_graphs import _Flow, _istft, _prepare_hift
 from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+logger = init_logger(__name__)
 
 
 class _NPUFlow(_Flow):
@@ -29,8 +32,15 @@ class _NPUFlow(_Flow):
 def _install_npu_hift_graphs(decoder, *, max_graphs: int, hift_fp16: bool) -> NPUExactGraphRunner | None:
     """Capture causal HiFT decode chunks on NPU and widen the streaming block to 50 mel frames."""
     hift = decoder.hift
+    if max_graphs <= 0:
+        decoder.bounded_vocoder.model = _prepare_hift(hift, hift_fp16=False)
+        return None
     istft_params = getattr(hift, "istft_params", None)
     if not (isinstance(istft_params, dict) and callable(getattr(hift, "decode", None))):
+        logger.warning_once(
+            "Skipping MiniCPM-o 5.5 causal HiFT NPU graphs (missing istft_params or decode); "
+            "keeping eager HiFT in FP32."
+        )
         decoder.bounded_vocoder.model = _prepare_hift(hift, hift_fp16=False)
         return None
 
@@ -42,7 +52,7 @@ def _install_npu_hift_graphs(decoder, *, max_graphs: int, hift_fp16: bool) -> NP
     model._istft = lambda magnitude, phase: _istft(magnitude.float(), phase.float(), model.stft_window, hop)
     decode = model.decode
     hift_runner = NPUExactGraphRunner(
-        max_graphs=max(max_graphs, 16),
+        max_graphs=max_graphs,
         component_name="MiniCPM-o 5.5 causal HiFT",
         disable_config_hint="set code2wav_enable_npu_graph=false",
         use_shared_pool=False,
@@ -77,6 +87,7 @@ def enable_causal_flow_graphs(
     max_graphs: int,
     *,
     hift_fp16: bool = False,
+    hift_max_graphs: int | None = None,
 ) -> NPUExactGraphRunner:
     """Capture steady-state Flow and HiFT chunks. The native decoder still owns setup, trimming and final flush."""
     runner = NPUExactGraphRunner(
@@ -90,7 +101,12 @@ def enable_causal_flow_graphs(
     if decoder.flow.decoder.estimator.t_embedder.frequency_embedding_size % 2:
         return runner
 
+    resolved_hift_max_graphs = max_graphs if hift_max_graphs is None else hift_max_graphs
     with set_default_torch_dtype(torch.float32):
-        _install_npu_hift_graphs(decoder, max_graphs=max_graphs, hift_fp16=hift_fp16)
+        _install_npu_hift_graphs(
+            decoder,
+            max_graphs=resolved_hift_max_graphs,
+            hift_fp16=hift_fp16,
+        )
         _NPUFlow(decoder, runner).install(decoder)
     return runner

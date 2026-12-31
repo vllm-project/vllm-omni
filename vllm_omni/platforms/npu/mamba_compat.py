@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ascend Mamba allocator compatibility, installed before engine construction."""
 
+import os
 from typing import Any
 
 
@@ -59,18 +60,29 @@ def _install_ascend_mamba_prefill_end_compat() -> None:
 
 
 _FAST_STATE_IO_BLOCK_SIZE = 8192
+_FAST_GDN_STATE_INDEX_ENV = "VLLM_OMNI_NPU_FAST_GDN_STATE_INDEX"
+
+
+def _fast_gdn_state_index_enabled() -> bool:
+    raw = os.environ.get(_FAST_GDN_STATE_INDEX_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def apply_fast_gdn_state_index_patch() -> bool:
     """Replace vllm-ascend's masked scalar GDN gather/scatter kernels on NPU.
 
     Upstream ``_gather_ssm_states_kernel`` passes ``mask=mask & has_initial_state``
-    with ``other=0.0`` to ``tl.load``. On Triton-Ascend this disables contiguous
-    DMA bursts and slows GDN prefill state gather by 60x-340x on 910B2 (12-55 ms
-    per layer across 30 GDN layers). Hoisting the scalar ``has_initial_state``
-    check into a branch around the vector load/store restores full DMA bandwidth
-    (~0.15 ms per layer) with bit-identical results.
+    with ``other=0.0`` to ``tl.load``. On Triton-Ascend (CANN 9.3 / 910B2) this
+    disables contiguous DMA bursts and slows GDN prefill state gather from ~0.3 ms
+    to ~11 ms at B=16 and ~46 ms at B=64 across 30 GDN layers. Hoisting the scalar
+    ``has_initial_state`` check into a branch around the vector load/store restores
+    full DMA bandwidth (~0.22-0.30 ms per layer) with bit-identical results.
+    Set ``VLLM_OMNI_NPU_FAST_GDN_STATE_INDEX=0`` to retain the upstream kernels.
     """
+    if not _fast_gdn_state_index_enabled():
+        return False
     try:
         import math
 

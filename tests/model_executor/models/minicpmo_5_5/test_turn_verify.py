@@ -7,10 +7,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType, StagePipelineConfig
+from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.entrypoints.client_request_state import InternalAttemptCancelled
+from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID, TURN_TTS_STOP_IDS
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+    MINICPMO55_ARCH,
+    MINICPMO55_VERIFIED_DRAFT_START_KEY,
+    MINICPMO_5_5_AUDIO_PIPELINE,
+    MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+    MINICPMO_5_5_TURN_PIPELINE,
+)
 from vllm_omni.model_executor.models.minicpmo_5_5.turn_verify import (
     maybe_create_turn_greedy_verify_generator,
 )
@@ -88,12 +101,25 @@ class _FakeTokenizer:
         return "".join(chr(i) for i in ids)
 
 
-def _engine_client(*, enabled: bool = True, max_model_len: int = 4096) -> Any:
+def _engine_client(
+    *,
+    enabled: bool = True,
+    max_model_len: int = 4096,
+    pipeline_config: Any = MINICPMO_5_5_TURN_PIPELINE,
+    session_mode: str = "turn",
+    model_arch: str = MINICPMO55_ARCH,
+    num_stages: int = 3,
+) -> Any:
     stage0 = SimpleNamespace(
         runtime_config=SimpleNamespace(additional_config={"minicpmo_turn_greedy_verbatim_verify": enabled}),
-        model_config=SimpleNamespace(max_model_len=max_model_len),
+        model_config=SimpleNamespace(
+            max_model_len=max_model_len,
+            session_mode=session_mode,
+            model_arch=model_arch,
+        ),
     )
-    return SimpleNamespace(stage_configs=[stage0])
+    stages = [stage0, *[SimpleNamespace(stage_id=i) for i in range(1, num_stages)]]
+    return SimpleNamespace(stage_configs=stages, engine=SimpleNamespace(pipeline_config=pipeline_config))
 
 
 def _request(
@@ -141,10 +167,10 @@ async def test_turn_verify_hit_patches_copy_without_mutating_shared_output():
         finished=True,
         audio="pcm",
     )
-    seen_calls: list[tuple[list[int], _FakeSamplingParams]] = []
+    seen_calls: list[tuple[dict[str, Any], _FakeSamplingParams]] = []
 
     async def fake_generate(prompt, sp_list):
-        seen_calls.append((list(prompt["prompt_token_ids"]), sp_list[0]))
+        seen_calls.append((dict(prompt), sp_list[0]))
         yield shared_text_out
         yield audio_out
 
@@ -161,7 +187,8 @@ async def test_turn_verify_hit_patches_copy_without_mutating_shared_output():
     items = [item async for item in gen]
 
     assert len(seen_calls) == 1
-    assert seen_calls[0][0] == prefix + draft
+    assert seen_calls[0][0]["prompt_token_ids"] == prefix + draft
+    assert seen_calls[0][0][MINICPMO55_VERIFIED_DRAFT_START_KEY] == len(prefix)
     assert seen_calls[0][1].max_tokens == 1
     assert seen_calls[0][1].prompt_logprobs == 1
     assert seen_calls[0][1].prompt_logprob_start == len(prefix) - 1
@@ -389,3 +416,266 @@ async def test_turn_verify_respects_max_tokens_budget_boundary(max_tokens: int):
         assert items[0].outputs[0].token_ids == draft + [TURN_TTS_STOP_IDS[0]]
         assert items[0].outputs[0].text == "hi"
         assert items[0].outputs[0].finish_reason == "stop"
+
+
+def test_serving_chat_dispatches_turn_verify_only_for_minicpmo55_turn_pipeline():
+    unrelated_pipeline = PipelineConfig(
+        model_type="unrelated_omni",
+        model_arch="UnrelatedOmniModel",
+        stages=(
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="llm",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            ),
+        ),
+    )
+
+    def _hook_for(pipeline: Any) -> Any:
+        serving = OmniOpenAIServingChat.__new__(OmniOpenAIServingChat)
+        serving.engine_client = SimpleNamespace(engine=SimpleNamespace(pipeline_config=pipeline))
+        return serving._chat_generate_hook()
+
+    assert _hook_for(MINICPMO_5_5_TURN_PIPELINE) is maybe_create_turn_greedy_verify_generator
+    assert _hook_for(MINICPMO_5_5_AUDIO_PIPELINE) is None
+    assert _hook_for(MINICPMO_5_5_THINKER_ONLY_PIPELINE) is None
+    assert _hook_for(MINICPMO_4_5_PIPELINE) is None
+    assert _hook_for(unrelated_pipeline) is None
+    assert _hook_for(None) is None
+
+
+def test_turn_verify_rejects_non_55_duplex_thinker_only_and_text_only_requests():
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    req = _request("hi", ctk={"minicpmo_verify_draft": True})
+
+    def noop(prompt, sp_list):
+        raise AssertionError("generate_fn should not be called")
+
+    # Non-5.5 model architecture or pipeline is rejected even with matching token 248100.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(pipeline_config=MINICPMO_4_5_PIPELINE, model_arch="UnrelatedModel"),
+            request=req,
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # Duplex pipeline / session mode is rejected.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(pipeline_config=MINICPMO_5_5_AUDIO_PIPELINE, session_mode="duplex"),
+            request=req,
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # Single-stage thinker-only deployment is rejected.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(pipeline_config=MINICPMO_5_5_THINKER_ONLY_PIPELINE, num_stages=1),
+            request=req,
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # Text-only request (audio modality disabled) is rejected so Stage 0 is never the final e2e stage.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=req,
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            output_modalities=["text"],
+            generate_fn=noop,
+        )
+        is None
+    )
+
+
+def _make_async_omni_for_accounting(aborted_ids: list[str], *, stages: list[Any]) -> AsyncOmni:
+    omni = AsyncOmni.__new__(AsyncOmni)
+    for stage in stages:
+        stage.stage_type = "llm"
+    omni.output_modalities = ["text", "audio"]
+    omni.request_states = {}
+    omni.log_stats = False
+    omni.enable_execution_summary = False
+    omni._idle_timeout_s = None
+    omni._sleeping_tags = None
+    omni._interaction_reservations = {}
+    omni.prom_metrics = MagicMock()
+    omni.mod_metrics = None
+    omni.transfer_metrics = None
+    omni.default_sampling_params_list = [_FakeSamplingParams() for _ in stages]
+    counter = {"n": 0}
+
+    def _unique_id(ext_id: str) -> str:
+        counter["n"] += 1
+        return f"{ext_id}-attempt-{counter['n']}"
+
+    omni._get_unique_request_id = _unique_id
+    omni._wait_for_admission = AsyncMock()
+    omni._release_generate_admission = AsyncMock()
+    omni._final_output_handler = MagicMock()
+    omni.resolve_sampling_params_list = lambda sp_list, allow_delta_coercion=True: list(sp_list)
+    omni._compute_final_stage_id = lambda modalities: 2
+    omni._compute_final_output_stage_ids = lambda modalities: [0, 2]
+    omni._resolve_transfer_replica = lambda *a, **kw: None
+    omni._get_pd_separation_pair = lambda: None
+    omni._submit_tracked = AsyncMock(return_value=False)
+    omni._publish_request_gauges = MagicMock()
+    omni._cancel_input_pump = MagicMock()
+    omni._drain_interaction_error_tasks = AsyncMock()
+    omni._arm_idle_sleep = MagicMock()
+
+    async def _abort(req_id: str, timeout: float = 0.0) -> None:
+        aborted_ids.append(req_id)
+
+    omni._abort_internal_requests = _abort
+    omni.engine = SimpleNamespace(
+        num_stages=len(stages),
+        pipeline_config=MINICPMO_5_5_TURN_PIPELINE,
+        stage_configs=stages,
+        add_request_async=AsyncMock(),
+    )
+    return omni
+
+
+@pytest.mark.asyncio
+async def test_turn_verify_miss_does_not_record_client_disconnect_and_counts_success_once():
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    draft = [ord("h"), ord("i")]
+    aborted_ids: list[str] = []
+    stages = _engine_client(enabled=True).stage_configs
+    omni = _make_async_omni_for_accounting(aborted_ids, stages=stages)
+    attempt = {"count": 0}
+
+    async def fake_process_results(request_id, metrics, final_stage_id, req_start_ts, wall_start_ts):
+        attempt["count"] += 1
+        if attempt["count"] == 1:
+            # Verify attempt: Stage 0 emits a mismatched text output while Stage 2 audio is still in flight.
+            yield _FakeOutput(
+                prompt_token_ids=prefix + draft,
+                outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]])],
+                prompt_logprobs=[
+                    None,
+                    None,
+                    None,
+                    _lp_rank1(draft[0]),
+                    {draft[1]: SimpleNamespace(rank=2), 999: SimpleNamespace(rank=1)},
+                ],
+                final_output_type="text",
+                finished=True,
+            )
+            # Downstream audio stage has not completed yet (metrics.e2e_done is still empty).
+            yield _FakeOutput(prompt_token_ids=[], outputs=[], final_output_type="audio", finished=True, audio="stale")
+        else:
+            # Fallback attempt succeeds across Stage 0 text and Stage 2 audio.
+            yield _FakeOutput(
+                prompt_token_ids=prefix,
+                outputs=[_FakeCompletion(token_ids=[99, TURN_TTS_STOP_IDS[0]], text="ok")],
+                final_output_type="text",
+                finished=True,
+            )
+            metrics.e2e_done.add(str(request_id))
+            omni.prom_metrics.request_succeeded(0.1, finished_reason="stop")
+            yield _FakeOutput(prompt_token_ids=[], outputs=[], final_output_type="audio", finished=True, audio="pcm")
+
+    omni._process_orchestrator_results = fake_process_results
+
+    def start_generate(prompt_arg, sp_list_arg):
+        return omni.generate(
+            prompt=prompt_arg,
+            request_id="ext-req-1",
+            sampling_params_list=sp_list_arg,
+            output_modalities=["text", "audio"],
+        )
+
+    gen = maybe_create_turn_greedy_verify_generator(
+        engine_client=omni,
+        request=_request("hi"),
+        tokenizer=_FakeTokenizer(),
+        engine_prompt={"prompt_token_ids": list(prefix)},
+        sampling_params_list=[_FakeSamplingParams(), _FakeSamplingParams(), _FakeSamplingParams()],
+        entry_stage_id=0,
+        output_modalities=["text", "audio"],
+        generate_fn=start_generate,
+    )
+    assert gen is not None
+    items = [item async for item in gen]
+
+    assert [item.final_output_type for item in items] == ["text", "audio"]
+    assert items[0].outputs[0].text == "ok"
+    assert items[1].audio == "pcm"
+    assert aborted_ids == ["ext-req-1-attempt-1"]
+    assert omni.request_states == {}
+    omni.prom_metrics.request_failed.assert_not_called()
+    omni.prom_metrics.inc_requests_failed.assert_not_called()
+    assert omni.prom_metrics.request_succeeded.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_turn_verify_client_disconnect_still_records_failure():
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    draft = [ord("h"), ord("i")]
+    aborted_ids: list[str] = []
+    stages = _engine_client(enabled=True).stage_configs
+    omni = _make_async_omni_for_accounting(aborted_ids, stages=stages)
+
+    async def fake_process_results(request_id, metrics, final_stage_id, req_start_ts, wall_start_ts):
+        # Verify hit: yield text, then pause before Stage 2 audio finishes.
+        yield _FakeOutput(
+            prompt_token_ids=prefix + draft,
+            outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]])],
+            prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+            final_output_type="text",
+            finished=True,
+        )
+        yield _FakeOutput(prompt_token_ids=[], outputs=[], final_output_type="audio", finished=True, audio="pcm")
+
+    omni._process_orchestrator_results = fake_process_results
+
+    def start_generate(prompt_arg, sp_list_arg):
+        return omni.generate(
+            prompt=prompt_arg,
+            request_id="ext-req-2",
+            sampling_params_list=sp_list_arg,
+            output_modalities=["text", "audio"],
+        )
+
+    gen = maybe_create_turn_greedy_verify_generator(
+        engine_client=omni,
+        request=_request("hi"),
+        tokenizer=_FakeTokenizer(),
+        engine_prompt={"prompt_token_ids": list(prefix)},
+        sampling_params_list=[_FakeSamplingParams(), _FakeSamplingParams(), _FakeSamplingParams()],
+        entry_stage_id=0,
+        output_modalities=["text", "audio"],
+        generate_fn=start_generate,
+    )
+    assert gen is not None
+    first = await anext(gen)
+    assert first.outputs[0].text == "hi"
+    # Client disconnects before audio finishes -> must still record client_disconnect.
+    await gen.aclose()
+
+    assert aborted_ids == ["ext-req-2-attempt-1"]
+    omni.prom_metrics.request_failed.assert_called_once()
+    omni.prom_metrics.inc_requests_failed.assert_called_once_with("client_disconnect")
+    assert issubclass(InternalAttemptCancelled, BaseException)

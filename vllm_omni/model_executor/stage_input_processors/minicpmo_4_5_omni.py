@@ -1196,6 +1196,7 @@ def llm2tts(
     spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
     turn_tts_bos_id: int = 151703,
     turn_tts_end_ids: tuple[int, ...] = (151704, 151645),
+    verified_draft_start_key: str | None = None,
 ):
     """Build Talker conditioning for ordinary and full-duplex streaming."""
     if not source_outputs:
@@ -1210,8 +1211,14 @@ def llm2tts(
     multi_modal_data = {}
     reference_audio_by_request_id = {}
     live_markers = {}
+    verified_draft_starts = {}
     for llm_output, p in zip(llm_outputs, prompt):
         live_markers[llm_output.request_id] = _minicpmo45_live_marker(p)
+        if verified_draft_start_key is not None:
+            if isinstance(p, Mapping):
+                verified_draft_starts[llm_output.request_id] = p.get(verified_draft_start_key)
+            else:
+                verified_draft_starts[llm_output.request_id] = getattr(p, verified_draft_start_key, None)
         if isinstance(p, dict):
             multi_modal_data[llm_output.request_id] = p.get("multi_modal_data", None)
         else:
@@ -1317,22 +1324,20 @@ def llm2tts(
         for idx_t in range(search_start, len(full_token_ids)):
             if full_token_ids[idx_t] == tts_bos_id:
                 tts_bos_idx = idx_t + 1
+        verified_draft_start = verified_draft_starts.get(llm_output.request_id)
         if (
             tts_bos_idx is None
             and not is_native_duplex_handoff
             and tts_bos_id is not None
+            and type(verified_draft_start) is int
+            and 0 < verified_draft_start <= prompt_token_ids_len
+            and prompt_token_ids[verified_draft_start - 1] == tts_bos_id
             and len(llm_output_ids) == 1
             and llm_output_ids[0] in tts_end_ids
         ):
-            # One-pass verified turn prompts include the candidate reply after an
-            # unclosed <|tts_bos|> inside prompt_token_ids and emit only the stop token.
-            for idx_t in range(prompt_token_ids_len - 1, -1, -1):
-                tok = prompt_token_ids[idx_t]
-                if tok in tts_end_ids:
-                    break
-                if tok == tts_bos_id:
-                    tts_bos_idx = idx_t + 1
-                    break
+            # One-pass verified turn prompts carry an explicit marker pointing
+            # right after <|tts_bos|> inside prompt_token_ids and emit only the stop token.
+            tts_bos_idx = verified_draft_start
         if tts_bos_idx is None and not is_native_duplex_handoff and llm_output_ids:
             # Audio routing is a model-stage concern, not an OpenAI serving
             # default. Plain chat templates do not include <|tts_bos|>; in

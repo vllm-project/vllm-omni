@@ -13,6 +13,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_P
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_STOP_IDS
 
 MINICPMO55_ARCH = "MiniCPMO55OmniForConditionalGeneration"
+MINICPMO55_VERIFIED_DRAFT_START_KEY = "_minicpmo55_verified_draft_start"
 
 
 def _is_o55(config: object) -> bool:
@@ -72,6 +73,9 @@ MINICPMO_5_5_TURN_PIPELINE = replace(
     model_type="minicpmo_5_5_turn",
     default_deploy_config_name=None,
     duplex_plugin=None,
+    chat_generate_hook=(
+        "vllm_omni.model_executor.models.minicpmo_5_5.turn_verify.maybe_create_turn_greedy_verify_generator"
+    ),
     stages=(
         replace(
             MINICPMO_5_5_AUDIO_PIPELINE.stages[0],

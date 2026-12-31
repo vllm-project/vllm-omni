@@ -326,6 +326,17 @@ def _install_sliced_prompt_logprobs(worker: Any) -> None:
         needs = needs & includes_prompt & ~resumed_after_prompt
         if not np.any(needs):
             return {}
+        # Delegate unchanged requests directly to upstream unless at least one
+        # active request skips prefix rows via prompt_logprob_start.
+        if not np.any(plp_start[needs] > computed_prefill[needs]):
+            return original(
+                logits_fn,
+                hidden_states,
+                input_batch,
+                all_token_ids,
+                num_computed_tokens,
+                prompt_lens,
+            )
 
         pos_after_step = computed_prefill + input_batch.num_scheduled_tokens
         is_prompt_chunked = pos_after_step < batch_prompt_lens
@@ -341,6 +352,7 @@ def _install_sliced_prompt_logprobs(worker: Any) -> None:
             req_num = int(num_plp[i])
             start_idx = int(query_start_loc_np[i])
             end_idx = int(query_start_loc_np[i + 1])
+            assert start_idx < end_idx, f"start_idx ({start_idx}) >= end_idx ({end_idx})"
             if not req_chunked:
                 end_idx -= 1
             start_idx += max(int(plp_start[i]) - int(computed_prefill[i]), 0)

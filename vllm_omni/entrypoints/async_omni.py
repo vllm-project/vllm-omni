@@ -44,7 +44,7 @@ from vllm_omni.engine.messages import (
 )
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
-from vllm_omni.entrypoints.client_request_state import ClientRequestState
+from vllm_omni.entrypoints.client_request_state import ClientRequestState, InternalAttemptCancelled
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import (
@@ -612,6 +612,15 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
             logger.debug(f"[AsyncOmni] Request {request_id} completed")
 
+        except InternalAttemptCancelled:
+            state = self.request_states.get(request_id)
+            if state is not None:
+                state.suppress_failure_accounting = True
+            with anyio.CancelScope(shield=True):
+                if request_id in self.request_states:
+                    await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
+            logger.debug("[AsyncOmni] Request %s cancelled for internal retry.", request_id)
+            return
         except (asyncio.CancelledError, GeneratorExit):
             self._record_request_failure_once(request_id, reason="client_disconnect")
             # ASGI cancellation also affects subsequent awaits. Shield the
