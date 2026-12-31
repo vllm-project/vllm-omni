@@ -363,13 +363,13 @@ def test_duplex_cuda_numa_binding_checks_stage_locality_and_overrides(
     monkeypatch.setattr(duplex_omni_engine.os, "cpu_count", lambda: 2)
     orig_path = duplex_omni_engine.Path
 
-    class _FakePath(type(Path())):
-        def exists(self):
-            if str(self) == "/sys/devices/system/node/node1":
-                return True
-            return orig_path(self).exists()
+    def _fake_path(*args):
+        path = orig_path(*args)
+        if path.as_posix() == "/sys/devices/system/node/node1":
+            return SimpleNamespace(exists=lambda: True)
+        return path
 
-    monkeypatch.setattr(duplex_omni_engine, "Path", _FakePath)
+    monkeypatch.setattr(duplex_omni_engine, "Path", _fake_path)
     monkeypatch.setattr(current_platform, "get_all_device_numa_nodes", lambda: nodes)
 
     path = str(get_deploy_config_path(_DEPLOY))
