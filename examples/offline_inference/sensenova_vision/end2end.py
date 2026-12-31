@@ -194,7 +194,7 @@ def parse_args() -> argparse.Namespace:
         choices=["pil", "raw_tensor"],
         default="pil",
         help="Image output format: 'pil' (8-bit PNG, default) or 'raw_tensor' "
-        "(raw float32 HxWx3 VAE tensors, upstream output_raw_tensor=True; saved as .npy).",
+        "(raw float32 HxWx3 VAE tensors saved as .npy). Reconstruction always uses raw tensors.",
     )
     p.add_argument("--height", type=int, default=None, help="Image height (image-output modes).")
     p.add_argument("--width", type=int, default=None, help="Image width (image-output modes).")
@@ -210,7 +210,7 @@ def parse_args() -> argparse.Namespace:
         "--num-views",
         type=int,
         default=None,
-        help="recon3d: number of output views to decode (default 4, upstream num_output_vae).",
+        help="Number of reconstruction views to decode (defaults to the number of input images).",
     )
     p.add_argument(
         "--cfg-text-scale",

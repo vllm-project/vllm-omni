@@ -1,11 +1,11 @@
 # SenseNova-Vision: Online serving
 
-OpenAI-compatible chat completions API for
-[`sensenova/SenseNova-Vision-7B-MoT`](https://huggingface.co/sensenova/SenseNova-Vision-7B-MoT),
-served by `vllm-omni`. The server exposes the full SenseNova-Vision modality
-matrix through the standard chat API: text2text, img2text, text2img, img2img,
-dense perception, multi-view camera pose, recon3d, and the
-`caption_generate` segmentation-image mode.
+Use the OpenAI-compatible chat completions API for
+[SenseNova-Vision-7B-MoT](https://huggingface.co/sensenova/SenseNova-Vision-7B-MoT).
+The client supports text and image generation, image editing, visual questions,
+dense prediction, detection, OCR, multi-view camera pose and grounded segmentation.
+Use the [offline example](../../offline_inference/sensenova_vision/README.md)
+for multi-view 3D reconstruction or to retrieve a caption and mask together.
 
 ## Launch the Server
 
@@ -27,9 +27,9 @@ vllm serve RzZ/SenseNova-Vision-7B-MoT \
     --deploy-config vllm_omni/deploy/sensenova_vision.yaml
 ```
 
-The two-stage deploy config (Thinker + DiT sharing GPU 0) defaults to
-`vllm_omni/deploy/sensenova_vision.yaml`; point `DEPLOY_CONFIG` at a custom YAML to
-change the topology or device layout.
+The default deployment runs the autoregressive model and diffusion model on GPU 0.
+Set `DEPLOY_CONFIG=vllm_omni/deploy/sensenova_vision_single_stage.yaml` to run
+both text and image generation in one diffusion worker.
 
 Keep `step_execution: false` for both deployments. Streaming returns a
 single final result.
@@ -96,7 +96,9 @@ cat <<EOF > payload.json
       {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,${IMAGE_BASE64}"}}
     ]
   }],
-  "modalities": ["text"]
+  "modalities": ["text"],
+  "chat_template_kwargs": {"sensenova_plain": true},
+  "extra_args": {"sensenova_vision_mode": "understanding"}
 }
 EOF
 
@@ -105,9 +107,16 @@ curl http://localhost:8092/v1/chat/completions \
   -d @payload.json
 ```
 
-### Caption-conditioned segmentation image (caption_generate)
+### Dense prediction (img2dense)
 
 For dense predictions and grounded segmentation, omit `--height` and `--width` to keep the output aligned with the resized input. Forcing a square output on a rectangular input can distort the prediction.
+
+```bash
+python openai_chat_client.py --modality img2dense --dense-task depth \
+    --image-url /path/to/photo.jpg --output depth.png
+```
+
+### Caption-conditioned segmentation image (caption_generate)
 
 ```bash
 python openai_chat_client.py \
@@ -147,6 +156,8 @@ python openai_chat_client.py \
 | :------- | :------ | :---------- |
 | `--prompt` / `-p` | per-mode default | Text prompt |
 | `--output` / `-o` | `sensenova_vision_output.png` | Output file path (image results) |
+| `--text-output` | `None` | Optional output file for text results |
+| `--dense-task` | `depth` | Select `depth`, `normal` or `segmentation` for `img2dense` |
 | `--server` / `-s` | `http://localhost:8092` | Server URL |
 | `--image-url` / `-i` | `None` | Input image URL or local path for image-conditioned tasks |
 | `--modality` / `-m` | `text2img` | `text2img`, `img2img`, `img2text`, `text2text`, `img2dense`, `dense_detection`, `dense_OCR`, `multi-img2text`, `mixed` |

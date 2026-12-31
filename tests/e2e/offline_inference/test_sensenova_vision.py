@@ -36,7 +36,7 @@ pytestmark = [
     pytest.mark.parametrize(
         "omni_runner",
         [
-            (MODEL_NAME, get_deploy_config_path("ci/sensenova_vision.yaml")),
+            (MODEL_NAME, get_deploy_config_path("sensenova_vision.yaml")),
             (MODEL_NAME, get_deploy_config_path("sensenova_vision_single_stage.yaml")),
         ],
         ids=["two-stage", "single-stage"],

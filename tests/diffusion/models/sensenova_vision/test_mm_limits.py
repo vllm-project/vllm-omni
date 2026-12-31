@@ -48,6 +48,7 @@ from vllm.multimodal.parse import MultiModalDataItems
 
 from tests.helpers.sensenova_vision import make_sensenova_tokenizer
 from vllm_omni.model_executor.models.bagel import bagel as bagel_module
+from vllm_omni.model_executor.models.bagel import model_state as bagel_state
 from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import (
     OmniSenseNovaVisionForConditionalGeneration,
     OmniSenseNovaVisionMultiModalProcessor,
@@ -63,15 +64,12 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, pytest.mark.cpu]
 
 @pytest.mark.parametrize(("views", "start"), [(2, 0), (10, 0), (2, 2), (2, 9)])
 def test_route_scheduled_views(mocker, views, start):
-    from vllm_omni.model_executor.models.bagel.model_state import BagelModelState
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-
     model = _model_stub()
     model._ropes_pending = []
     model._ropes_metadata = {}
     model._image_token_id = 1
     model._img2img_token_id = 2
-    mocker.patch.object(BagelModelState, "__init__", return_value=None)
+    mocker.patch.object(bagel_state.BagelModelState, "__init__", return_value=None)
     state = model.create_omni_model_state(None, None, torch.device("cpu"))
     mask = torch.tensor([True] * 3 + [False] + [True] * 3)
     features = [
@@ -84,7 +82,7 @@ def test_route_scheduled_views(mocker, views, start):
     tokens = [3] + [2] * (7 * views) + [4]
     positions, delta = model.get_mrope_input_positions(tokens, features)
     packed = torch.cat([torch.tensor([[0, 1]]), positions[:, start:]], dim=1)
-    mocker.patch.object(OmniModelState, "prepare_inputs", return_value={"positions": packed})
+    mocker.patch.object(bagel_state.OmniModelState, "prepare_inputs", return_value={"positions": packed})
     counts = [2, len(tokens) - start]
     batch = SimpleNamespace(
         req_ids=["text", "views"],
@@ -112,7 +110,6 @@ def test_route_scheduled_views(mocker, views, start):
 
 def test_view_window_clips_patches_and_skips_decode(mocker):
     from vllm_omni.model_executor.models.sensenova_vision.model_state import ScheduledViews, SenseNovaVisionModelState
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
     state = object.__new__(SenseNovaVisionModelState)
     feature = SimpleNamespace(modality="img2img", identifier="view", mm_position=PlaceholderRange(1, 10))
@@ -124,7 +121,7 @@ def test_view_window_clips_patches_and_skips_decode(mocker):
         num_computed_tokens_np=[2, 11],
         num_scheduled_tokens=[3, 1],
     )
-    mocker.patch.object(OmniModelState, "prepare_inputs", return_value={"positions": torch.zeros(1, 4)})
+    mocker.patch.object(bagel_state.OmniModelState, "prepare_inputs", return_value={"positions": torch.zeros(1, 4)})
     layouts = state.prepare_inputs(batch, None)["img2img_layouts"]
     assert layouts == [ScheduledViews([(0, 3)], (64, 48), 5), None]
 

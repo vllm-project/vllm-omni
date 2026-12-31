@@ -4,6 +4,9 @@ This example demonstrates how to deploy image-to-image models for online image e
 
 Supported models include Qwen-Image-Edit, BAGEL, and other image-to-image pipelines.
 
+For SenseNova-Vision editing and grounded segmentation, use the
+[SenseNova-Vision client](../sensenova_vision/README.md) to format the task prompts and preserve the input aspect ratio.
+
 For **multi-image** input editing, use **Qwen-Image-Edit-2509** (QwenImageEditPlusPipeline) and send multiple images in the user message content.
 
 ## Start Server

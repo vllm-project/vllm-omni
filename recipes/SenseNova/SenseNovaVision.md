@@ -19,8 +19,7 @@ matrix with `--modality` flags, official per-mode default prompts, and
 client-side decoders for dense and 3D outputs. The online example
 (`examples/online_serving/sensenova_vision/openai_chat_client.py`) covers image
 understanding and image generation through the OpenAI chat completions API.
-For the single-stage server's `mixed` / `caption_generate` request behavior,
-see the online limitation below.
+Use the offline example for reconstruction and for paired caption and mask output.
 
 ## References
 
@@ -185,23 +184,10 @@ python examples/offline_inference/sensenova_vision/end2end.py \
 Outputs are written to `--output` with deterministic names (`text2img_0.png`,
 `img2text_0.txt`, `img2dense_0_depth.npy`, `recon3d_0_view0.npy`, ...).
 
-By default, the example saves images as 8-bit PNG files. Offline evaluation of dense/recon3d
-can opt into the raw VAE tensors (the official
-`inferencer.decode_image(..., output_raw_tensor=True)` float output) with
-`--output-type raw_tensor`: the pipeline then returns raw float32 HxWx3
-arrays, saved as `.npy` instead of `.png`. The dense decoders
-(`decode_depth` / `decode_normal` / `decode_segmentation` / `decode_point_map`)
-accept both representations — raw arrays in `[-1, 1]` VAE space are
-range-remapped so the decoded maps match the 8-bit path exactly and keep full
-float precision:
-
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality recon3d \
-  --output-type raw_tensor \
-  --image-path /path/to/view1.png /path/to/view2.png /path/to/view3.png \
-  --output /tmp/sensenova_vision
-```
+Generated images default to 8-bit PNG. For `img2dense`, pass
+`--output-type raw_tensor` to save the float32 VAE output before image
+conversion. Reconstruction always uses raw tensors so XYZ coordinates
+retain their full range. The example saves one point map per input view by default.
 
 The OpenAI-compatible server always requests PIL images and is unaffected by
 the offline-only flag.
@@ -239,7 +225,10 @@ vllm serve RzZ/SenseNova-Vision-7B-MoT \
   --deploy-config vllm_omni/deploy/sensenova_vision.yaml
 ```
 
-Send a mixed text + image request with the Python client:
+Request a grounded segmentation mask. Omit `--height` and `--width` for dense
+predictions and grounded segmentation so the output follows the resized input.
+The client requests `modalities: ["image"]`. Use the offline `mixed` example
+when you also need the generated caption.
 
 ```bash
 cd examples/online_serving/sensenova_vision
@@ -249,21 +238,6 @@ python openai_chat_client.py \
   --prompt "Please briefly describe the contents of the image. Please respond with interleaved segmentation masks for the corresponding parts of the answer." \
   --output /tmp/sensenova_vision_mixed.png
 ```
-
-##### `gcg_seg` / `mixed` single-stage workaround
-
-The single-stage chat handler currently treats any request whose output
-`modalities` include `"text"` as a text-only response. A true mixed request
-(`['image', 'text']`) therefore completes the image denoising stage but
-serializes only the text response, dropping the returned image.
-
-The bundled client works around this by sending `mixed` requests with
-`modalities: ["image"]`. The generated segmentation image is consequently
-returned and saved to `--output`. This workaround does **not** return the
-intermediate caption in the OpenAI response, so `--text-output` is not created
-for this case. Returning both artifacts requires a serving-layer mixed-response
-implementation; no core serving behavior is changed by this recipe/client
-workaround.
 
 Image understanding (img2text):
 
@@ -336,6 +310,7 @@ curl http://localhost:8092/v1/chat/completions \
     "max_tokens": 1,
     "height": 1024,
     "width": 1024,
+    "extra_args": {"sensenova_vision_mode": "generate"},
     "num_inference_steps": 25,
     "seed": 42
   }' | jq -r '.choices[]?.message.content[]? | select(.image_url.url) | .image_url.url' \

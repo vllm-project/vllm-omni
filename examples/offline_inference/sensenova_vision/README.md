@@ -172,14 +172,14 @@ defaults and assembles captions and multi-view outputs in `forward()`.
 understanding output. For `text2img`, `img2img`, `img2dense` and `recon3d`,
 the example sets stage 0 `max_tokens=1` so diffusion uses the prompt alone.
 
-By default, the example saves images as 8-bit PNG files. For offline evaluation of
-`img2dense` / `recon3d` you can opt into the raw VAE tensors (the official
-`inferencer.decode_image(..., output_raw_tensor=True)` float output) with
-`--output-type raw_tensor`: the pipeline returns raw float32 HxWx3 arrays,
-saved as `.npy` instead of `.png`, and the decoders are range-aware
-(`decode_point_map` passes raw arrays through, `decode_depth` /
-`decode_normal` / `decode_segmentation` remap `[-1, 1]` VAE space to byte
-scale before decoding, so the maps match the 8-bit path exactly).
+The example saves generated images as 8-bit PNG files by default. For
+`img2dense`, pass `--output-type raw_tensor` to save the float32 VAE output
+as a NumPy array before conversion to a display image. The dense decoders
+accept both formats.
+
+`recon3d` always requests raw tensors to preserve the full range of XYZ
+coordinates. By default it returns one point map per input image. Set
+`--num-views` to request additional views.
 
 Generation knobs mirror the SenseNovaVision per-mode `BASE_PARAMS`: `--steps`,
 `--seed`, `--height`, `--width`, `--cfg-text-scale`, `--cfg-img-scale`,
