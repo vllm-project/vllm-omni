@@ -20,6 +20,17 @@ from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("mode", [minicpmo_runner.CUDAGraphMode.NONE, minicpmo_runner.CUDAGraphMode.FULL_DECODE_ONLY])
+def test_non_full_modes_keep_capture_sizes(mode):
+    compilation = SimpleNamespace(
+        cudagraph_mode=mode,
+        prefill_cudagraph_capture_token_sizes=[8, 16, 512],
+        cudagraph_capture_sizes=[8, 16, 512],
+    )
+    assert not minicpmo_runner._configure_prefill_buckets(SimpleNamespace(compilation_config=compilation))
+    assert compilation.prefill_cudagraph_capture_token_sizes == compilation.cudagraph_capture_sizes == [8, 16, 512]
+
+
 @pytest.mark.parametrize(
     "sizes", [[1, 2, 4, *range(8, 257, 8)], [1, 2, 4, *range(8, 100, 8), 101], [*range(8, 1025, 8)]]
 )
@@ -30,7 +41,9 @@ def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
         cudagraph_capture_sizes=sizes,
     )
     parallel = SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=1)
-    minicpmo_runner._align_prefill_graphs(SimpleNamespace(compilation_config=compilation, parallel_config=parallel))
+    minicpmo_runner._configure_prefill_buckets(
+        SimpleNamespace(compilation_config=compilation, parallel_config=parallel)
+    )
     buckets = compilation.prefill_cudagraph_capture_token_sizes
     assert len(buckets) <= len(sizes)
     assert buckets == compilation.cudagraph_capture_sizes
@@ -51,7 +64,7 @@ def test_coordinated_padding_bypasses_aligned_prefill(dp, pcp):
         ),
         parallel_config=SimpleNamespace(data_parallel_size=dp, prefill_context_parallel_size=pcp),
     )
-    assert minicpmo_runner._align_prefill_graphs(config) == range(1, 513)
+    assert minicpmo_runner._configure_prefill_buckets(config) == range(1, 513)
     assert config.compilation_config.prefill_cudagraph_capture_token_sizes == [16, 31, 32, 512]
     assert config.compilation_config.cudagraph_capture_sizes == [16, 31, 32, 512]
 
@@ -94,7 +107,7 @@ def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, si
             decode_cudagraph_capture_request_sizes=[32, 64] if oversized else [1, 3],
         ),
     )
-    runner._eager_prefill_sizes = minicpmo_runner._align_prefill_graphs(config)
+    runner._eager_prefill_sizes = minicpmo_runner._configure_prefill_buckets(config)
     dense = sizes[-1] == 256
     if not dense:
         assert config.compilation_config.prefill_cudagraph_capture_token_sizes == sizes

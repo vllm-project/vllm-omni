@@ -444,9 +444,11 @@ def test_npu_deploy_can_enable_fused_batch_decode(monkeypatch, tmp_path) -> None
     assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is True
 
 
-def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "npu")
+@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_turn.yaml"])
+def test_single_card_npu_mrv2_profile(monkeypatch, deploy_name) -> None:
+    config, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
     thinker, talker, vocoder = stages
+    assert thinker.yaml_engine_args["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
     assert thinker.yaml_engine_args["worker_cls"] == talker.yaml_engine_args["worker_cls"] == MINICPMO_NPU_AR_WORKER

@@ -105,7 +105,7 @@ def _install_talker_static_kernel_blacklist() -> None:
     logger.info(prefix)
 
 
-def _align_prefill_graphs(config: VllmConfig) -> frozenset[int] | range:
+def _configure_prefill_buckets(config: VllmConfig) -> frozenset[int] | range:
     compilation = config.compilation_config
     if compilation.cudagraph_mode != CUDAGraphMode.FULL:
         return frozenset()
@@ -151,10 +151,8 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         cfg = kwargs.get("vllm_config") or (args[0] if args else None)
         if cfg is not None:
             install_minicpmo_shared_kv(cfg)
-            if (cfg.additional_config or {}).get(
-                "align_prefill_graphs"
-            ) is True and cfg.model_config.model_stage == "llm":
-                self._eager_prefill_sizes = _align_prefill_graphs(cfg)
+            if cfg.model_config.model_stage == "llm":
+                self._eager_prefill_sizes = _configure_prefill_buckets(cfg)
         architectures = getattr(getattr(cfg, "model_config", None), "architectures", None) or []
         if cfg is not None and is_minicpmo_talker(cfg):
             _install_talker_static_kernel_blacklist()
