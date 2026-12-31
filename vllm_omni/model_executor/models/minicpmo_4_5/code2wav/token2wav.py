@@ -3886,6 +3886,19 @@ class BatchedToken2Wav(nn.Module):
             for row, shared in zip(active_rows, shared_att, strict=True):
                 new_flow[row]["estimator_att_cache"] = shared
 
+        def next_state(row: int, hift_cache: dict[str, torch.Tensor]) -> BatchedToken2WavState:
+            att = new_flow[row]["estimator_att_cache"]
+            return BatchedToken2WavState(
+                flow_cache=new_flow[row],
+                hift_cache=hift_cache,
+                prompt_origin=states[row].origin_for_history(att)
+                if discard_final and self._setup_cache_size > 0
+                else None,
+                prompt_att_generation=self._next_prompt_att_generation(
+                    features[row] if isinstance(features, list) else features, att, states[row].prompt_att_generation
+                ),
+            )
+
         audios: list[torch.Tensor | None] = [None] * batch_size
         next_states: list[BatchedToken2WavState | None] = [None] * batch_size
         hift_wrapper = self.hift_graph_wrapper
@@ -3949,11 +3962,6 @@ class BatchedToken2Wav(nn.Module):
                         "mel_frames": int(old_mel_len + group_mel.shape[2]),
                         "ragged_rows": rows,
                     },
-                    prompt_att_generation=self._next_prompt_att_generation(
-                        features[row] if isinstance(features, list) else features,
-                        new_flow[row]["estimator_att_cache"],
-                        states[row].prompt_att_generation,
-                    ),
                 )
                 speech, source, next_mel = self._hift_from_parts(old_mel, group_mel, old_source)
                 if old_speech.shape[-1] > 0:
@@ -3983,14 +3991,9 @@ class BatchedToken2Wav(nn.Module):
                     if discard_final and last_chunk:
                         next_states[row] = states[row]
                         continue
-                    next_states[row] = BatchedToken2WavState(
-                        flow_cache=new_flow[row],
-                        prompt_origin=(
-                            states[row].origin_for_history(new_flow[row]["estimator_att_cache"])
-                            if discard_final and self._setup_cache_size > 0
-                            else None
-                        ),
-                        hift_cache={
+                    next_states[row] = next_state(
+                        row,
+                        {
                             name: (
                                 value[group_row : group_row + 1]
                                 if batch_snapshot
@@ -4051,14 +4054,9 @@ class BatchedToken2Wav(nn.Module):
                         row_next_mel = torch.cat(
                             (old_mel[group_row : group_row + 1, :, -(keep - row_len) :], row_chunk_mel), dim=2
                         )
-                    next_states[row] = BatchedToken2WavState(
-                        flow_cache=new_flow[row],
-                        prompt_origin=(
-                            states[row].origin_for_history(new_flow[row]["estimator_att_cache"])
-                            if discard_final and self._setup_cache_size > 0
-                            else None
-                        ),
-                        hift_cache={
+                    next_states[row] = next_state(
+                        row,
+                        {
                             "mel": row_next_mel.detach().clone(),
                             "source": row_source[..., -self.source_cache_len :].detach().clone(),
                             "speech": row_speech[..., -self.source_cache_len :].detach().clone(),

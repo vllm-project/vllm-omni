@@ -798,6 +798,7 @@ def test_decode_ragged_batch_shares_prompt_suffix_single_and_mixed_voices(monkey
         att_s = m_next_s[row].flow_cache["estimator_att_cache"]
         assert isinstance(att_s, SharedPromptAttCache)
         assert att_s.prompt.data_ptr() == shared._prompt_att_caches[feat.cache_key].data_ptr()
+        assert m_next_s[row].prompt_att_generation == shared._prompt_att_generations[feat.cache_key]
         torch.testing.assert_close(att_s.materialize(), m_next_u[row].flow_cache["estimator_att_cache"], rtol=0, atol=0)
 
     # can_merge_state_shapes accepts mixed SharedPromptAttCache and Tensor rows

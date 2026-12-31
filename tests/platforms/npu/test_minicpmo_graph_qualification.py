@@ -311,6 +311,22 @@ def _make_fused_batch():
     return runner, descriptor, inputs, batch
 
 
+def test_prepare_request_allow_full_vocab_gate():
+    eos = 1
+    full_vocab_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    talker = SimpleNamespace(
+        _request_audio_states={"r1": {"step": 2}},
+        _request_host_codec_states={"r1": {"step": 2, "history": [10, 20], "params": full_vocab_params}},
+        _deferred_cleanup_ids=set(),
+        _codec_eos_id=eos,
+    )
+    info = {"req_id": "r1"}
+    assert talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=False) is None
+    live = talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=True)
+    assert live is not None
+    assert live.request_id == "r1"
+
+
 def test_a5_fused_batch_bounds_sampling_variants_and_reuses_hits(monkeypatch):
     monkeypatch.setattr(talker_fused_batch, "is_a5", lambda: True)
     runner, descriptor, inputs, batch = _make_fused_batch()

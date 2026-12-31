@@ -350,24 +350,6 @@ def test_blocks_forward_chunk_causal_npu_matches_eager_dit():
     torch.testing.assert_close(got_att_init, ref_att_init, atol=1e-5, rtol=1e-5)
 
 
-def test_prepare_request_allow_full_vocab_gate():
-    from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import prepare_request
-
-    eos = 1
-    full_vocab_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
-    talker = SimpleNamespace(
-        _request_audio_states={"r1": {"step": 2}},
-        _request_host_codec_states={"r1": {"step": 2, "history": [10, 20], "params": full_vocab_params}},
-        _deferred_cleanup_ids=set(),
-        _codec_eos_id=eos,
-    )
-    info = {"req_id": "r1"}
-    assert prepare_request(talker, info, 0, allow_full_vocab=False) is None
-    live = prepare_request(talker, info, 0, allow_full_vocab=True)
-    assert live is not None
-    assert live.request_id == "r1"
-
-
 def test_whole_euler_multi_width_sets_tail_query_width(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
@@ -394,7 +376,7 @@ def test_whole_euler_multi_width_sets_tail_query_width(monkeypatch):
         max_graphs=64,
         _cache={},
         _slot_graphs={},
-        device=torch.device("npu"),
+        device=SimpleNamespace(type="npu"),
         dtype=torch.float16,
         _euler_dtype=torch.float32,
         _ensure_graph=entry,
