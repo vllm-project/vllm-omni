@@ -427,12 +427,8 @@ def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
     assert good_add.result.result() == (True, good_add.descriptor)
 
 
-def test_encoder_producer_mixin_dispatch_spans_mrope_and_engine_args(monkeypatch):
-    class Base:
-        def get_mrope_input_positions(self, input_tokens, mm_features=None, **kwargs):
-            return torch.full((3, len(input_tokens)), 7, dtype=torch.long), 42
-
-    class DummyProducer(EncoderProducerMixin, Base):
+def test_encoder_producer_mixin_dispatch_spans_and_engine_args(monkeypatch):
+    class DummyProducer(EncoderProducerMixin):
         def __init__(self):
             self.config = SimpleNamespace(hidden_size=4)
             self._init_encoder_producer()
@@ -451,17 +447,6 @@ def test_encoder_producer_mixin_dispatch_spans_mrope_and_engine_args(monkeypatch
     assert producer.calls == [("vision", [1, 2]), ("other", [4])]
     assert w1.spans and w2.spans is None
     assert w1.descriptor is not None and w2.descriptor is not None
-
-    duplex_feature = SimpleNamespace(data={"duplex_slot": SimpleNamespace(data=torch.tensor([0]))})
-    positions, delta = producer.get_mrope_input_positions([1, 2, 3, 4], mm_features=[duplex_feature])
-    assert delta == 0 and positions.shape == (3, 4)
-    torch.testing.assert_close(positions[0], torch.arange(4, dtype=torch.long))
-    torch.testing.assert_close(positions[2], torch.arange(4, dtype=torch.long))
-
-    normal_feature = SimpleNamespace(data={"image_grid_thw": SimpleNamespace(data=torch.tensor([[1, 2, 2]]))})
-    fallback_pos, fallback_delta = producer.get_mrope_input_positions([1, 2, 3], mm_features=[normal_feature])
-    assert fallback_delta == 42
-    torch.testing.assert_close(fallback_pos, torch.full((3, 3), 7, dtype=torch.long))
 
     args = SimpleNamespace(
         model="m",

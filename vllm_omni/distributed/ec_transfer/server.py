@@ -141,18 +141,6 @@ class EncoderProducerMixin:
             return param.new_empty((0, hidden))
         return torch.empty((0, hidden))
 
-    def get_mrope_input_positions(
-        self,
-        input_tokens: list[int],
-        mm_features: list[Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[torch.Tensor, int]:
-        """Return linear M-RoPE positions for synthetic ``duplex_slot`` encoder requests."""
-        if mm_features and all(f.data is not None and "duplex_slot" in f.data for f in mm_features):
-            seq_len = len(input_tokens)
-            return torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(3, seq_len).clone(), 0
-        return super().get_mrope_input_positions(input_tokens, mm_features, **kwargs)  # type: ignore[misc]
-
     def embed_multimodal(self, *, duplex_slot=None, **kwargs):
         if duplex_slot is None:
             return super().embed_multimodal(**kwargs)  # type: ignore[misc]
@@ -587,61 +575,3 @@ def serve_encoder_engine(
                     path.unlink(missing_ok=True)
         finally:
             engine.shutdown()
-
-
-def _load_registered_model_cls(registry: Any, architectures: Iterable[str]) -> type[Any]:
-    for arch in architectures:
-        model_cls = registry._try_load_model_cls(arch)
-        if model_cls is not None:
-            return model_cls
-    raise ValueError(f"Could not resolve model architecture from {list(architectures)!r}")
-
-
-def _create_generic_engine(args: Any, transfer: ECTransferConfig) -> EngineCore:
-    from vllm.model_executor.models.registry import ModelRegistry
-    from vllm.transformers_utils.config import get_config
-    from vllm.v1.executor.uniproc_executor import UniProcExecutor
-
-    from vllm_omni.engine.arg_utils import register_omni_models_to_vllm
-
-    from .stateless import make_generic_encoder_producer, resolve_external_encoder_spec
-
-    register_omni_models_to_vllm()
-    if args.target_arch:
-        target_cls = _load_registered_model_cls(ModelRegistry, [args.target_arch])
-        spec = resolve_external_encoder_spec(target_cls, args.model_stage)
-    else:
-        hf_config = get_config(args.model, trust_remote_code=args.trust_remote_code, revision=args.revision)
-        architectures = getattr(hf_config, "architectures", None) or []
-        outer_cls = _load_registered_model_cls(ModelRegistry, architectures)
-        spec = resolve_external_encoder_spec(outer_cls, args.model_stage)
-        target_cls = _load_registered_model_cls(ModelRegistry, [spec.model_arch]) if spec.model_arch else outer_cls
-    producer_cls = make_generic_encoder_producer(target_cls, spec)
-    ModelRegistry.register_model(producer_cls.__name__, producer_cls)
-    # Generic stateless encoders stay eager (no LM CUDA graphs or model-specific tower graphs).
-    overrides: dict[str, Any] = {"enforce_eager": True}
-    if spec.limit_mm_per_prompt is not None:
-        overrides["limit_mm_per_prompt"] = dict(spec.limit_mm_per_prompt)
-    engine_args = build_encoder_engine_args(
-        args,
-        transfer,
-        model_arch=producer_cls.__name__,
-        model_stage=args.model_stage or spec.model_stage or "thinker",
-        **overrides,
-    )
-    return EngineCore(engine_args.create_engine_config(), UniProcExecutor, collect_stats=False)
-
-
-def main() -> None:
-    """Universal CLI entrypoint for stateless ``SupportsMultiModal`` encoder engines."""
-    parser = add_encoder_server_args(
-        argparse.ArgumentParser(description=__doc__),
-        default_max_num_batched_tokens=32768,
-    )
-    parser.add_argument("--target-arch", default=None, help="Model architecture to host in the encoder-only engine.")
-    parser.add_argument("--model-stage", default=None, help="Stage name (e.g. 'thinker') for multi-stage models.")
-    serve_encoder_engine(parser.parse_args(), _create_generic_engine)
-
-
-if __name__ == "__main__":
-    main()

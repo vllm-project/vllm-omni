@@ -23,7 +23,7 @@ from vllm_omni.config.stage_config import (
     merge_pipeline_deploy,
 )
 from vllm_omni.config.yaml_util import to_dict
-from vllm_omni.distributed.ec_transfer.client import uses_external_encoder
+from vllm_omni.distributed.ec_transfer.client import parse_external_encoder_settings
 from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
 from vllm_omni.platforms import current_omni_platform
 
@@ -31,12 +31,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def _consumer_uses_external_encoder(additional_config: dict | None) -> bool:
-    return uses_external_encoder(
+    encoder_config, encoder_endpoints = parse_external_encoder_settings(
         SimpleNamespace(
             additional_config=additional_config,
             parallel_config=SimpleNamespace(tensor_parallel_size=1),
         )
     )
+    return encoder_config is not None or bool(encoder_endpoints)
 
 
 @pytest.mark.parametrize(
@@ -52,12 +53,8 @@ def _consumer_uses_external_encoder(additional_config: dict | None) -> bool:
         ({"enabled": True, "endpoints": ["/tmp/e.sock", "/tmp/e.sock"]}, "distinct absolute"),
         ({"enabled": True, "config": {}, "endpoints": ["/tmp/e.sock"]}, "both config and endpoints"),
         ({"enabled": False, "config": {}, "endpoints": ["/tmp/e.sock"]}, "both config and endpoints"),
-        ({"enabled": True, "prefetch": "yes"}, "prefetch must be a boolean"),
-        ({"enabled": True, "prefetch_batch_tokens": 0}, "prefetch_batch_tokens"),
-        ({"enabled": True, "prefetch_batch_tokens": True}, "prefetch_batch_tokens"),
         ({"enabled": True, "rpc_timeout_s": 0}, "rpc_timeout_s"),
         ({"enabled": True, "rpc_timeout_s": float("nan")}, "rpc_timeout_s"),
-        ({"enabled": True, "defer_seconds": -0.1}, "defer_seconds"),
     ],
 )
 def test_external_encoder_config_validation_rejects_invalid_values(raw, match) -> None:
@@ -115,9 +112,6 @@ def test_packaged_minicpmo_yaml_disables_external_encoder_by_default_and_toggles
         "duplex_encoder_config",
         "duplex_encoder_endpoints",
         "duplex_encoder_rpc_timeout_s",
-        "duplex_encoder_prefetch",
-        "duplex_encoder_prefetch_batch_tokens",
-        "duplex_encoder_defer_seconds",
     ):
         assert key not in default_additional
     assert _consumer_uses_external_encoder(default_additional) is False
@@ -172,9 +166,6 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
                         "external_encoder": {
                             "enabled": False,
                             "config": {"gpu_memory_utilization": 0.08},
-                            "prefetch": True,
-                            "prefetch_batch_tokens": 3584,
-                            "defer_seconds": 0.08,
                             "rpc_timeout_s": 10.0,
                         },
                     }
@@ -193,9 +184,6 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
 
     expected = {
         "duplex_encoder_config": {"gpu_memory_utilization": 0.08},
-        "duplex_encoder_prefetch": True,
-        "duplex_encoder_prefetch_batch_tokens": 3584,
-        "duplex_encoder_defer_seconds": 0.08,
         "duplex_encoder_rpc_timeout_s": 25.0,
     }
     assert typed.stage_by_id(0).runtime_config.additional_config == expected
@@ -211,7 +199,6 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
         "stage_0_external_encoder": {
             "enabled": True,
             "endpoints": ["/tmp/ext-e/0.sock"],
-            "prefetch": False,
         }
     }
     typed_ep = VllmOmniConfig.from_pipeline_config(
@@ -219,15 +206,12 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
     )
     legacy_stages_ep = merge_pipeline_deploy(pipeline, load_deploy_config(base_path))
     legacy_stages_ep[0].runtime_overrides = {
-        "external_encoder": {"enabled": True, "endpoints": ["/tmp/ext-e/0.sock"], "prefetch": False}
+        "external_encoder": {"enabled": True, "endpoints": ["/tmp/ext-e/0.sock"]}
     }
     legacy_ep_cfg = legacy_stages_ep[0].to_omegaconf()
 
     expected_ep = {
         "duplex_encoder_endpoints": ["/tmp/ext-e/0.sock"],
-        "duplex_encoder_prefetch": False,
-        "duplex_encoder_prefetch_batch_tokens": 3584,
-        "duplex_encoder_defer_seconds": 0.08,
         "duplex_encoder_rpc_timeout_s": 10.0,
     }
     assert typed_ep.stage_by_id(0).runtime_config.additional_config == expected_ep

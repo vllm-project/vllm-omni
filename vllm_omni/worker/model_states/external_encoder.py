@@ -1,21 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Request-local failure isolation and async prefetch hooks for external encoders."""
+"""Request-local failure isolation for external multimodal encoders."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
+import torch
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
-from vllm_omni.distributed.ec_transfer.prefetch import validate_mm_embeddings
 from vllm_omni.distributed.ec_transfer.transport import detach_shared_storage
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+
+
+def _validate_mm_embeddings(outputs: Sequence[torch.Tensor], rows: Sequence[int]) -> None:
+    """Validate an encoder RPC before publishing any of its results to the encoder cache."""
+    if len(outputs) != len(rows):
+        raise EncoderBatchRejectedError(f"Expected {len(rows)} embeddings, got {len(outputs)}")
+    for tensor, expected in zip(outputs, rows, strict=True):
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2 or tensor.shape[0] != expected:
+            shape = getattr(tensor, "shape", None)
+            raise EncoderBatchRejectedError(f"Expected a 2D embedding with {expected} rows, got {shape}")
 
 
 class _EncoderInput(NamedTuple):
@@ -26,74 +37,19 @@ class _EncoderInput(NamedTuple):
 
 
 class ExternalEncoderModelState(OmniModelState):
-    """Keep failed external encoder RPCs out of the shared embedding cache.
-
-    For standard stateless ``SupportsMultiModal`` models that set
-    ``uses_external_encoder = True`` without a custom streaming runtime, this
-    state also owns the generic ``StatelessEncoderClient`` lifecycle (launching
-    or connecting to the encoder engine, background prefetch, exact token-count
-    forwarding, and teardown). Stateful models (such as MiniCPM-o) continue to
-    manage their own runtime while reusing the request-local error isolation.
-    """
+    """Keep failed external encoder RPCs out of the shared embedding cache."""
 
     _missing_cache_keys: set[str] | None = None
     _encoder_errors: dict[int, str] | None = None
     _recovery_idle = False
     _encoder_cache_epoch = 0
     _missing_input_reason = "Missing encoder input after an earlier failure"
-    _external_encoder_client: Any = None
-
-    def __init__(self, vllm_config, model, encoder_cache, device) -> None:
-        super().__init__(vllm_config, model, encoder_cache, device)
-        self._external_encoder_client = None
-        if getattr(model, "uses_external_encoder", False):
-            from vllm_omni.distributed.ec_transfer.stateless import (
-                StatelessEncoderClient,
-                resolve_external_encoder_spec,
-            )
-
-            spec = resolve_external_encoder_spec(model, getattr(model, "model_stage", None))
-            client = StatelessEncoderClient(vllm_config, spec, device=device)
-            self._external_encoder_client = client
-            for target in self._client_targets():
-                target.external_encoder_client = client
-
-    def _client_targets(self):
-        yield self.model
-        inner = getattr(self.model, "model", None)
-        if inner is not None and inner is not self.model and getattr(inner, "uses_encoder_engine", False):
-            yield inner
-
-    @property
-    def external_encoder_client(self) -> Any:
-        return self._external_encoder_client
-
-    def _get_prefetcher(self) -> Any:
-        client = self._external_encoder_client
-        return None if client is None else client.prefetcher
-
-    def close(self) -> None:
-        client = self._external_encoder_client
-        self._external_encoder_client = None
-        if client is not None:
-            for target in self._client_targets():
-                if getattr(target, "external_encoder_client", None) is client:
-                    target.external_encoder_client = None
-            client.close()
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> None:
         """Keep failed cache reservations until eviction, scanning only while referenced."""
-        prefetcher = self._get_prefetcher()
         if scheduler_output.encoder_cache_epoch != self._encoder_cache_epoch:
             self._encoder_cache_epoch = scheduler_output.encoder_cache_epoch
             self._missing_cache_keys = None
-            if prefetcher is not None:
-                prefetcher.clear()
-        elif prefetcher is not None:
-            if scheduler_output.finished_req_ids:
-                prefetcher.finish_requests(scheduler_output.finished_req_ids)
-            if scheduler_output.free_encoder_mm_hashes:
-                prefetcher.discard_hashes(scheduler_output.free_encoder_mm_hashes)
 
         missing = self._missing_cache_keys
         if not missing:
@@ -215,9 +171,8 @@ class ExternalEncoderModelState(OmniModelState):
             self._encode_mm_groups(items, retry_errors)
 
     def _encode_mm_groups(self, items: list[_EncoderInput], retry_errors: dict[str, str] | None) -> None:
-        client = self._external_encoder_client
         offset = 0
-        for modality, size, kwargs in group_and_batch_mm_kwargs(
+        for _modality, size, kwargs in group_and_batch_mm_kwargs(
             [item.kwargs for item in items], device="cpu", pin_memory=False
         ):
             batch = items[offset : offset + size]
@@ -225,11 +180,8 @@ class ExternalEncoderModelState(OmniModelState):
             keys = [item.key for item in batch]
             rows = [item.rows for item in batch]
             try:
-                if client is None:
-                    outputs = self.model.embed_multimodal(**kwargs)
-                else:
-                    outputs = client.encode_mm_inputs(modality, kwargs, num_tokens=sum(rows))
-                validate_mm_embeddings(outputs, rows)
+                outputs = self.model.embed_multimodal(**kwargs)
+                _validate_mm_embeddings(outputs, rows)
                 owned = [detach_shared_storage(tensor) for tensor in outputs]
                 del outputs
             except EncoderRequestError as exc:
@@ -242,8 +194,6 @@ class ExternalEncoderModelState(OmniModelState):
                     self._retry_rejected_inputs(batch, retry_errors)
                 continue
             self.encoder_cache.encoder_outputs.update(zip(keys, owned, strict=True))
-            if client is not None and client.prefetcher is not None:
-                client.prefetcher.discard_hashes(keys)
 
     def _retry_rejected_inputs(self, batch: list[_EncoderInput], retry_errors: dict[str, str]) -> None:
         """Split only the rejected RPC, by request first and then by distinct feature."""
@@ -268,10 +218,6 @@ class ExternalEncoderModelState(OmniModelState):
             inputs = self._recover_inputs(inputs, input_batch)
         elif not inputs:
             return super().prepare_inputs_embeds(inputs, input_batch, req_states)
-
-        prefetcher = self._get_prefetcher()
-        if prefetcher is not None and inputs:
-            prefetcher.claim_scheduled(inputs, self.encoder_cache)
 
         retry_errors: dict[str, str] = {}
         if inputs:

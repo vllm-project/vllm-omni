@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import replace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -19,7 +19,6 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
-from vllm_omni.distributed.ec_transfer.prefetch import ExternalMMFeaturePrefetcher
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.worker.model_states.external_encoder import ExternalEncoderModelState
 
@@ -236,75 +235,30 @@ def test_earlier_failed_shared_media_keeps_its_reason_when_unrelated_batch_fails
     }
 
 
-def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_closes(state):
+def test_execute_mm_encoder_detaches_packed_embedding_storage(state):
     cache = state.encoder_cache
-    prefetched_img = replace(_image("prefetched"), mm_position=PlaceholderRange(offset=0, length=6))
-    sync_img = replace(_image("sync"), mm_position=PlaceholderRange(offset=6, length=10))
-    cache.add_request("r1", [prefetched_img, sync_img])
+    img = replace(_image("sync"), mm_position=PlaceholderRange(offset=0, length=10))
+    cache.add_request("r1", [img])
 
-    claimed_tensor = torch.full((6, 2), 3.0)
     packed = torch.arange(32, dtype=torch.float32).view(16, 2)
     sync_view = packed.split([10, 6])[0]
-    calls = []
-    client = Mock()
-    client.prefetcher = Mock()
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.return_value = [sync_view]
 
-    def fake_claim(inputs, enc_cache):
-        assert inputs == {"r1": [0, 1]}
-        enc_cache.encoder_outputs["prefetched"] = claimed_tensor
-
-    client.prefetcher.claim_scheduled.side_effect = fake_claim
-
-    def fake_encode(modality, kwargs, *, num_tokens=None):
-        calls.append((modality, kwargs["pixel_values"].device.type, num_tokens))
-        return [sync_view]
-
-    client.encode_mm_inputs.side_effect = fake_encode
-    state._external_encoder_client = client
-    state.model.external_encoder_client = client
-
-    state.prepare_inputs_embeds({"r1": [0, 1]}, _batch("r1"), None)
-    # Only the unclaimed "sync" feature runs synchronously, preserves its exact length (10),
-    # and detaches from the larger packed storage before entering EncoderCache.
-    assert calls == [("image", "cpu", 10)]
-    torch.testing.assert_close(cache.encoder_outputs["prefetched"], claimed_tensor)
+    state.prepare_inputs_embeds({"r1": [0]}, _batch("r1"), None)
     cached_sync = cache.encoder_outputs["sync"]
     torch.testing.assert_close(cached_sync, sync_view)
     assert cached_sync.untyped_storage().nbytes() == cached_sync.nbytes
     assert cached_sync.untyped_storage().data_ptr() != packed.untyped_storage().data_ptr()
 
-    client.prefetcher.discard_hashes.assert_called_once_with(["sync"])
-    client.prefetcher.discard_hashes.reset_mock()
-    step = SchedulerOutput.make_empty()
-    step.finished_req_ids = {"cancelled"}
-    step.free_encoder_mm_hashes = ["prefetched"]
-    state.get_request_lifecycle(step)
-    client.prefetcher.discard_hashes.assert_called_once_with(["prefetched"])
-    client.prefetcher.finish_requests.assert_called_once_with({"cancelled"})
 
-    step2 = SchedulerOutput.make_empty()
-    step2.encoder_cache_epoch = state._encoder_cache_epoch + 1
-    state.get_request_lifecycle(step2)
-    client.prefetcher.clear.assert_called_once()
-
-    state.close()
-    client.close.assert_called_once()
-    assert state.external_encoder_client is None
-    assert state.model.external_encoder_client is None
-
-
-@pytest.mark.parametrize("model_owned", [False, True], ids=["stateless", "minicpmo"])
-def test_later_rpc_failure_preserves_successful_shared_media(state, model_owned):
+def test_later_rpc_failure_preserves_successful_shared_media(state):
     cache = state.encoder_cache
     audio = replace(_image("a"), modality="audio")
     cache.add_request("image", [_image("i")])
     cache.add_request("audio", [audio])
     cache.add_request("shared", [replace(audio, data=None)])
-    if model_owned:
-        encode = state.model._duplex_data_plane_helper().multimodal_embeddings
-    else:
-        state._external_encoder_client = Mock(prefetcher=None)
-        encode = state._external_encoder_client.encode_mm_inputs
+    encode = state.model._duplex_data_plane_helper().multimodal_embeddings
     encode.side_effect = [[torch.ones(1, 2)], EncoderRequestError("image timeout")]
 
     batch = _batch("image", "audio", "shared")
@@ -314,53 +268,35 @@ def test_later_rpc_failure_preserves_successful_shared_media(state, model_owned)
     assert mask.tolist() == [True, False, False]
     assert reasons == {"image": "image timeout"}
     assert encode.call_count == 2
-    if not model_owned:
-        assert [call.args[0] for call in encode.call_args_list] == ["audio", "image"]
     torch.testing.assert_close(cache.encoder_outputs["a"], torch.ones(1, 2))
     assert state._missing_cache_keys == {"i"}
 
 
-@pytest.mark.parametrize("prefetch", [False, True])
-def test_embedding_clone_oom_is_request_local(state, monkeypatch, prefetch, request):
+def test_embedding_clone_oom_is_request_local(state):
     class UncopyableView(torch.Tensor):
         def clone(self, *args, **kwargs):
             raise torch.OutOfMemoryError("out of memory")
 
-    image = _image("i")
-    state.encoder_cache.add_request("image", [image])
+    state.encoder_cache.add_request("image", [_image("i")])
     state.encoder_cache.add_request("text", [])
     packed = torch.ones(2, 2)
     view = packed[:1].as_subclass(UncopyableView)
-    client = state._external_encoder_client = Mock(prefetcher=None)
-    client.encode_mm_inputs.return_value = [view]
-    if prefetch:
-        monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
-        client.prefetcher = ExternalMMFeaturePrefetcher(lambda *_: [view], "cpu", max_tokens_per_batch=1)
-        request.addfinalizer(client.prefetcher.close)
-        client.prefetcher.prefetch_request(Mock(request_id="image", mm_features=[image]))
-        client.prefetcher._executor.submit(lambda: None).result(timeout=5)
-        client.encode_mm_inputs.return_value = [torch.ones(1, 2)]
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.return_value = [view]
 
     batch = _batch("image", "text")
     state.prepare_inputs_embeds({"image": [0]}, batch, None)
     state.run_preprocess(batch, {})
-    client.encode_mm_inputs.assert_called_once()
-    if prefetch:
-        assert state.get_request_errors() is None
-        assert set(state.encoder_cache.encoder_outputs) == {"i"}
-        assert not client.prefetcher._entries
-        assert client.prefetcher._retained_tokens == 0
-    else:
-        mask, reasons = state.get_request_errors()
-        assert mask.tolist() == [True, False]
-        assert "Failed to copy" in reasons["image"]
-        assert not state.encoder_cache.encoder_outputs
+    rpc.assert_called_once()
+    mask, reasons = state.get_request_errors()
+    assert mask.tolist() == [True, False]
+    assert "Failed to copy" in reasons["image"]
+    assert not state.encoder_cache.encoder_outputs
 
 
-def test_stateless_sync_counts_interleaved_embeddings(state):
-    client = Mock(prefetcher=None)
-    client.encode_mm_inputs.side_effect = [[torch.ones(4, 2)], [torch.ones(6, 2)]]
-    state._external_encoder_client = client
+def test_interleaved_embeddings_validate_per_modality_rows(state):
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.side_effect = [[torch.ones(4, 2)], [torch.ones(6, 2)]]
     positions = torch.arange(12)
     features = [
         replace(_image(modality), modality=modality, mm_position=PlaceholderRange(0, 12, is_embed=mask))
@@ -368,18 +304,15 @@ def test_stateless_sync_counts_interleaved_embeddings(state):
     ]
     state.encoder_cache.add_request("av", features)
     state.execute_mm_encoder({"av": [0, 1]})
-    assert [(call.args[0], call.kwargs["num_tokens"]) for call in client.encode_mm_inputs.call_args_list] == [
-        ("audio", 4),
-        ("video", 6),
-    ]
+    assert rpc.call_count == 2
+    assert state.encoder_cache.encoder_outputs["audio"].shape == (4, 2)
     assert state.encoder_cache.encoder_outputs["video"].shape == (6, 2)
 
 
 @pytest.mark.parametrize("shape", [(2, 2), (1, 1, 2)])
-def test_stateless_invalid_embedding_is_request_local(state, shape):
-    client = Mock(prefetcher=None)
-    client.encode_mm_inputs.return_value = [torch.ones(shape)]
-    state._external_encoder_client = client
+def test_invalid_embedding_is_request_local(state, shape):
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.return_value = [torch.ones(shape)]
     state.encoder_cache.add_request("image", [_image("bad")])
     state.encoder_cache.add_request("text", [])
     batch = _batch("image", "text")
@@ -402,8 +335,8 @@ def test_split_retry_preserves_cached_modality_without_recording_stale_error(sta
     cache.add_request("shared_audio", [replace(audio, data=None)])
     cache.add_request("good_img", [img_ok])
 
-    client = Mock(prefetcher=None)
-    client.encode_mm_inputs.side_effect = [
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.side_effect = [
         # Initial batch: audio succeeds, batched images rejected.
         [torch.ones(1, 2)],
         EncoderBatchRejectedError("bad image batch"),
@@ -412,7 +345,6 @@ def test_split_retry_preserves_cached_modality_without_recording_stale_error(sta
         # Split retry for "good_img": succeeds.
         [torch.full((1, 2), 2.0)],
     ]
-    state._external_encoder_client = client
 
     batch = _batch("mixed", "shared_audio", "good_img")
     batch.prefill_len_np[0] = 2
@@ -433,9 +365,8 @@ def test_sync_uses_only_scheduled_features_and_preserves_prompt_embeds(state, mo
 
     cache = state.encoder_cache
     cache.encoder_outputs = LookupOnlyCache(resident=torch.ones(1, 2))
-    client = Mock(prefetcher=None)
-    client.encode_mm_inputs.return_value = [torch.ones(3, 2)]
-    state._external_encoder_client = client
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.return_value = [torch.ones(3, 2)]
     monkeypatch.setattr("vllm.v1.worker.gpu.mm.encoder_runner.async_tensor_h2d", lambda t, device: t)
     prompt = torch.zeros(1, 2)
     data = MultiModalKwargsItem({"embedding": MultiModalFieldElem(data=prompt, field=MultiModalBatchedField())})
@@ -447,30 +378,23 @@ def test_sync_uses_only_scheduled_features_and_preserves_prompt_embeds(state, mo
     ]
     cache.add_request("mixed", features)
     state.execute_mm_encoder({"mixed": [0, 1, 2, 3]})
-    assert client.encode_mm_inputs.call_args.kwargs["num_tokens"] == 3
+    rpc.assert_called_once()
     assert cache.encoder_outputs["prompt"] is prompt
     assert cache.encoder_outputs["new"].shape == (3, 2)
 
 
-def test_stateless_sync_aligns_token_counts_per_emitted_feature_with_reused_uuid(state):
+def test_sync_aligns_expected_rows_per_emitted_feature_with_reused_uuid(state):
     cache = state.encoder_cache
     first = replace(_image("reused"), mm_position=PlaceholderRange(offset=0, length=4))
     second_shared_none = replace(_image("reused"), data=None, mm_position=PlaceholderRange(offset=0, length=8))
     cache.add_request("r1", [first])
     cache.add_request("r2", [second_shared_none])
 
-    calls = []
-    client = Mock(prefetcher=None)
-
-    def fake_encode(modality, kwargs, *, num_tokens=None):
-        calls.append((modality, num_tokens))
-        return [torch.ones(num_tokens, 2)]
-
-    client.encode_mm_inputs.side_effect = fake_encode
-    state._external_encoder_client = client
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.return_value = [torch.ones(4, 2)]
 
     state.execute_mm_encoder({"r1": [0], "r2": [0]})
-    assert calls == [("image", 4)]
+    rpc.assert_called_once()
     assert cache.encoder_outputs["reused"].shape == (4, 2)
 
 
@@ -478,19 +402,28 @@ def test_rejected_singleton_does_not_split_unrelated_modality(state):
     from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
 
     cache = state.encoder_cache
-    cache.add_request("bad", [replace(_image("a"), modality="audio")])
+    audio_elem = MultiModalFieldElem(data=torch.ones(1), field=MultiModalBatchedField(keep_on_cpu=True))
+    audio_feat = MultiModalFeatureSpec(
+        data=MultiModalKwargsItem({"audio_features": audio_elem}),
+        modality="audio",
+        identifier="a",
+        mm_position=PlaceholderRange(offset=0, length=1),
+    )
+    cache.add_request("bad", [audio_feat])
     for name in ("one", "two"):
         cache.add_request(name, [_image(name)])
-    client = state._external_encoder_client = Mock(prefetcher=None)
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
     calls = []
 
-    def encode(modality, kwargs, *, num_tokens):
-        calls.append((modality, num_tokens))
-        if modality == "audio":
+    def encode(kwargs):
+        if "audio_features" in kwargs:
+            calls.append(("audio", len(kwargs["audio_features"])))
             raise EncoderBatchRejectedError("bad audio")
-        return [torch.ones(1, 2)] * num_tokens
+        count = len(kwargs["pixel_values"])
+        calls.append(("image", count))
+        return [torch.ones(1, 2)] * count
 
-    client.encode_mm_inputs.side_effect = encode
+    rpc.side_effect = encode
     batch = _batch("bad", "one", "two")
     state.prepare_inputs_embeds({rid: [0] for rid in batch.req_ids}, batch, None)
     state.run_preprocess(batch, {})
@@ -507,13 +440,12 @@ def test_single_request_rejected_batch_splits_per_feature(state):
     img_bad = replace(_image("bad_img"), mm_position=PlaceholderRange(offset=2, length=2))
     cache.add_request("single", [img_ok, img_bad])
 
-    client = Mock(prefetcher=None)
-    client.encode_mm_inputs.side_effect = [
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.side_effect = [
         EncoderBatchRejectedError("combined batch exceeds budget"),
         [torch.full((2, 2), 3.0)],
         EncoderBatchRejectedError("bad_img invalid"),
     ]
-    state._external_encoder_client = client
 
     batch = _batch("single")
     batch.prefill_len_np[0] = 4
@@ -525,4 +457,4 @@ def test_single_request_rejected_batch_splits_per_feature(state):
     assert reasons == {"single": "bad_img invalid"}
     assert set(cache.encoder_outputs) == {"ok_img"}
     assert state._missing_cache_keys == {"bad_img"}
-    assert client.encode_mm_inputs.call_count == 3
+    assert rpc.call_count == 3

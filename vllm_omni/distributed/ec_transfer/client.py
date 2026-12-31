@@ -22,7 +22,6 @@ from vllm.logger import init_logger
 
 from vllm_omni.config.external_encoder import (
     validate_encoder_endpoints,
-    validate_encoder_int,
     validate_encoder_number,
     validate_managed_encoder_config,
 )
@@ -67,37 +66,12 @@ def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | 
     return encoder_config, validate_encoder_endpoints(endpoints, field_name="duplex_encoder_endpoints")
 
 
-def uses_external_encoder(vllm_config: Any, *, encoder_only: bool = False) -> bool:
-    """Return True when *vllm_config* enables an external encoder for this consumer stage."""
-    if encoder_only:
-        return False
-    encoder_config, encoder_endpoints = parse_external_encoder_settings(vllm_config)
-    enabled = encoder_config is not None or bool(encoder_endpoints)
-    if enabled:
-        from vllm_omni.platforms import current_omni_platform
-
-        if not current_omni_platform.is_cuda():
-            raise ValueError("An independent encoder engine requires a CUDA consumer stage")
-    return enabled
-
-
-def parse_encoder_number(
-    additional_config: Mapping[str, Any] | None,
-    key: str,
-    default: float,
-    *,
-    allow_zero: bool = False,
-) -> float:
-    return validate_encoder_number((additional_config or {}).get(key, default), field_name=key, allow_zero=allow_zero)
-
-
-def parse_encoder_int(additional_config: Mapping[str, Any] | None, key: str, default: int) -> int:
-    return validate_encoder_int((additional_config or {}).get(key, default), field_name=key)
-
-
 def parse_encoder_rpc_timeout(additional_config: Mapping[str, Any] | None) -> float:
     """Read and validate the per-RPC deadline for encoder requests."""
-    return parse_encoder_number(additional_config, "duplex_encoder_rpc_timeout_s", DEFAULT_RPC_TIMEOUT_S)
+    return validate_encoder_number(
+        (additional_config or {}).get("duplex_encoder_rpc_timeout_s", DEFAULT_RPC_TIMEOUT_S),
+        field_name="duplex_encoder_rpc_timeout_s",
+    )
 
 
 def resolve_tp_group(vllm_config: Any) -> Any:

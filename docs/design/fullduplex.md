@@ -76,23 +76,21 @@ Stage 0 exposes a first-class `external_encoder` deploy YAML block
 (`ExternalEncoderConfig` in `vllm_omni/config/external_encoder.py`) that stays
 inactive when `enabled: false` and lowers into Stage 0 `additional_config`
 (`duplex_encoder_config`, `duplex_encoder_endpoints`,
-`duplex_encoder_rpc_timeout_s`, `duplex_encoder_prefetch`,
-`duplex_encoder_prefetch_batch_tokens`, `duplex_encoder_defer_seconds`) when
-`enabled: true`. Direct `additional_config` keys remain accepted for
-compatibility. Stage 0 supports two ways to place a native encoder engine on a
-CUDA host.
+`duplex_encoder_rpc_timeout_s`) when `enabled: true`. Direct
+`additional_config` keys remain accepted for compatibility. Stage 0 supports
+two ways to place a native encoder engine on a CUDA host.
 
 - [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
   sets `external_encoder.enabled: true` with `external_encoder.config` (or
   legacy `additional_config.duplex_encoder_config`). The single-rank
   Thinker launches one E process on its own GPU, passes the checkpoint and
   dtype, then verifies the device UUID. For MiniCPM-o, managed E inherits
-  Stage 0's `enforce_eager` and audio and vision CUDA graph settings (generic
-  stateless encoders stay eager). Streaming audio graph batch
-  sizes default to the session capacity because one encoder request can
-  contain audio from several sessions. E returns its private socket path
-  over a control socket. Closing the control connection stops E and removes
-  its temporary EC directory. An empty `config: {}` selects the E defaults.
+  Stage 0's `enforce_eager` and audio and vision CUDA graph settings.
+  Streaming audio graph batch sizes default to the session capacity because
+  one encoder request can contain audio from several sessions. E returns its
+  private socket path over a control socket. Closing the control connection
+  stops E and removes its temporary EC directory. An empty `config: {}`
+  selects the E defaults.
 - `external_encoder.endpoints` (or legacy
   `additional_config.duplex_encoder_endpoints`) lists one or more separately
   launched encoder engines. The operator owns their lifetime.
@@ -138,46 +136,6 @@ the RPC for the remaining sessions fails.
 E drops audio history for rejected batches, including failures before
 scheduler admission. On shutdown the Thinker interrupts pending RPCs
 before joining its workers, stopping the managed E and freeing IPC memory.
-
-Generic stateless encoders (`StatelessEncoderClient` and `ExternalEncoderSpec`)
-group inputs by modality and charge each item for its embedding rows. For
-interleaved audio and video, each modality counts only its own positions.
-Calls without a known row count, including profiling, run alone. When
-other work is submitted in the same batch, they reserve the full token
-budget. The server drains earlier requests before submitting an uncounted
-request and waits for it to finish before admitting more work. This keeps
-it isolated even when vLLM increases the encoder compute budget to fit a
-large media item. A sole request needs only one placeholder token. Each
-producer request has a unique key. E drops its local tensor after publishing
-the result or handling a failure, so the placeholder count does not control
-how long the tensor stays resident. Completed work releases its input
-payload before the connection waits for the next message.
-
-The generic producer splits a batched 3D tensor into one 2D
-view per item. The transport always presents a 2D tensor to vLLM and
-preserves each item's original shape for validation on the worker.
-The worker checks the item count, rank and expected embedding rows before
-publishing each RPC. A later timeout leaves earlier successful RPCs usable,
-even when different fields split a single modality into multiple RPCs.
-
-The prefetcher skips resident encoder cache keys and shared memory handles
-that the worker has yet to resolve. It shares a pending result only when
-the identifier, modality and embedding count match.
-Queued, running and completed unclaimed features share a token budget equal
-to the scheduler's `encoder_cache_size`, with a separate limit of 512 entries.
-A feature larger than `duplex_encoder_prefetch_batch_tokens` bypasses prefetch
-without evicting other entries. The worker encodes it synchronously, as it
-does for features that cannot fit after eviction.
-Finishing or aborting the last request immediately removes its unclaimed
-features from lookup. A running RPC keeps its reservation until it returns,
-including when it fails. The engine prefers model hooks for request
-prefetch, readiness and completion. It uses the corresponding prefetcher
-method for each missing hook. With prefetch disabled, the generic client
-installs no readiness hook on the scheduler.
-Because the items in one RPC can share a packed tensor, the prefetcher
-keeps the full RPC charge until it releases or transfers the last item.
-A claimed feature stays visible until its result enters the cache. Eviction
-and reset make the key eligible for prefetch again.
 
 Ordinary multimodal chat requests can share a duplex Thinker. MiniCPM-o
 reserves E's full token budget for each chat batch and drains earlier duplex

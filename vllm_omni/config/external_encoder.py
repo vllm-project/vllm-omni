@@ -14,36 +14,21 @@ ALLOWED_MANAGED_ENCODER_CONFIG_KEYS = frozenset(
     {"max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "ec_transfer_config"}
 )
 
-_ALLOWED_EXTERNAL_ENCODER_KEYS = frozenset(
-    {"enabled", "config", "endpoints", "prefetch", "prefetch_batch_tokens", "rpc_timeout_s", "defer_seconds"}
-)
+_ALLOWED_EXTERNAL_ENCODER_KEYS = frozenset({"enabled", "config", "endpoints", "rpc_timeout_s"})
 
 _MANAGED_CONFIG_KEY = "duplex_encoder_config"
 _ENDPOINTS_KEY = "duplex_encoder_endpoints"
-_SCALAR_ADDITIONAL_KEYS: tuple[tuple[str, str], ...] = (
-    ("rpc_timeout_s", "duplex_encoder_rpc_timeout_s"),
-    ("prefetch", "duplex_encoder_prefetch"),
-    ("prefetch_batch_tokens", "duplex_encoder_prefetch_batch_tokens"),
-    ("defer_seconds", "duplex_encoder_defer_seconds"),
-)
+_SCALAR_ADDITIONAL_KEYS: tuple[tuple[str, str], ...] = (("rpc_timeout_s", "duplex_encoder_rpc_timeout_s"),)
 _ALL_EXTERNAL_ENCODER_ADDITIONAL_KEYS = frozenset(
     {_MANAGED_CONFIG_KEY, _ENDPOINTS_KEY, *(target for _, target in _SCALAR_ADDITIONAL_KEYS)}
 )
 
 
-def validate_encoder_number(value: Any, *, field_name: str, allow_zero: bool = False) -> float:
-    """Validate a finite positive (or non-negative) numeric encoder option."""
-    if type(value) not in (int, float) or not math.isfinite(value) or (value < 0 if allow_zero else value <= 0):
-        qualifier = "non-negative" if allow_zero else "positive"
-        raise ValueError(f"{field_name} must be a finite {qualifier} number")
+def validate_encoder_number(value: Any, *, field_name: str) -> float:
+    """Validate a finite positive numeric encoder option."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{field_name} must be a finite positive number")
     return float(value)
-
-
-def validate_encoder_int(value: Any, *, field_name: str) -> int:
-    """Validate a positive integer encoder option (rejecting booleans)."""
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"{field_name} must be a positive integer")
-    return value
 
 
 def validate_managed_encoder_config(config: Any, *, field_name: str = _MANAGED_CONFIG_KEY) -> None:
@@ -87,10 +72,7 @@ class ExternalEncoderConfig:
     enabled: bool = False
     config: dict[str, Any] | None = None
     endpoints: tuple[str, ...] | None = None
-    prefetch: bool | None = None
-    prefetch_batch_tokens: int | None = None
     rpc_timeout_s: float | None = None
-    defer_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -106,18 +88,9 @@ class ExternalEncoderConfig:
             object.__setattr__(self, "endpoints", validated_endpoints)
         if self.config is not None and self.endpoints is not None:
             raise ValueError("external_encoder cannot set both config and endpoints")
-        if self.prefetch is not None and not isinstance(self.prefetch, bool):
-            raise ValueError("external_encoder.prefetch must be a boolean")
-        if self.prefetch_batch_tokens is not None:
-            validate_encoder_int(self.prefetch_batch_tokens, field_name="external_encoder.prefetch_batch_tokens")
         if self.rpc_timeout_s is not None:
             timeout = validate_encoder_number(self.rpc_timeout_s, field_name="external_encoder.rpc_timeout_s")
             object.__setattr__(self, "rpc_timeout_s", timeout)
-        if self.defer_seconds is not None:
-            defer = validate_encoder_number(
-                self.defer_seconds, field_name="external_encoder.defer_seconds", allow_zero=True
-            )
-            object.__setattr__(self, "defer_seconds", defer)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize back into a plain mapping suitable for overlay merging."""
@@ -126,14 +99,8 @@ class ExternalEncoderConfig:
             data["config"] = copy.deepcopy(self.config)
         if self.endpoints is not None:
             data["endpoints"] = list(self.endpoints)
-        if self.prefetch is not None:
-            data["prefetch"] = self.prefetch
-        if self.prefetch_batch_tokens is not None:
-            data["prefetch_batch_tokens"] = self.prefetch_batch_tokens
         if self.rpc_timeout_s is not None:
             data["rpc_timeout_s"] = self.rpc_timeout_s
-        if self.defer_seconds is not None:
-            data["defer_seconds"] = self.defer_seconds
         return data
 
     def to_additional_config(self) -> dict[str, Any]:

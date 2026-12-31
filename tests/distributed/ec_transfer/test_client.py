@@ -20,11 +20,8 @@ from vllm_omni.distributed.ec_transfer.client import (
     EncoderEndpoint,
     client_safe_error,
     launch_local_encoder,
-    parse_encoder_int,
-    parse_encoder_number,
     parse_encoder_rpc_timeout,
     parse_external_encoder_settings,
-    uses_external_encoder,
     validate_encoder_config,
 )
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
@@ -52,16 +49,11 @@ def test_validate_encoder_config_rejects_invalid_options(config):
         validate_encoder_config(config)
 
 
-def test_parse_encoder_settings_and_numeric_options(monkeypatch):
+def test_parse_encoder_settings_and_numeric_options():
     for bad_timeout in (0, -1, True, "10", float("nan"), float("inf")):
         with pytest.raises(ValueError, match="duplex_encoder_rpc_timeout_s"):
             parse_encoder_rpc_timeout({"duplex_encoder_rpc_timeout_s": bad_timeout})
-    assert parse_encoder_number({"defer": 0}, "defer", 0.08, allow_zero=True) == 0.0
-    with pytest.raises(ValueError, match="non-negative"):
-        parse_encoder_number({"defer": -0.1}, "defer", 0.08, allow_zero=True)
-    for bad_int in (0, -1, True, "3584"):
-        with pytest.raises(ValueError, match="batch_tokens"):
-            parse_encoder_int({"batch_tokens": bad_int}, "batch_tokens", 2048)
+    assert parse_encoder_rpc_timeout({"duplex_encoder_rpc_timeout_s": 25}) == 25.0
 
     vc_ok = SimpleNamespace(
         additional_config={"duplex_encoder_endpoints": ["/run/e0.sock", "/run/e1.sock"]},
@@ -83,11 +75,6 @@ def test_parse_encoder_settings_and_numeric_options(monkeypatch):
         )
         with pytest.raises(ValueError, match="single-rank Thinker"):
             parse_external_encoder_settings(vc_conflict)
-
-    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.is_cuda", lambda: False)
-    assert uses_external_encoder(vc_ok, encoder_only=True) is False
-    with pytest.raises(ValueError, match="CUDA consumer stage"):
-        uses_external_encoder(vc_ok)
 
 
 def test_tp_client_contacts_encoder_on_leader_only_and_broadcasts_results_and_errors(monkeypatch):
