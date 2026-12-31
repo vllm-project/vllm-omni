@@ -14,11 +14,13 @@ autoregressive generation.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import suppress
 from copy import copy
 from typing import Any
 
 from vllm.logger import init_logger
 
+from vllm_omni.errors import DiscardedAttempt
 from vllm_omni.model_executor.models.minicpmo_4_5.config import parse_bool_flag
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID, TURN_TTS_STOP_IDS
 
@@ -314,6 +316,8 @@ def maybe_create_turn_greedy_verify_generator(
                         len(draft),
                         list(getattr(item.outputs[0], "token_ids", ()) or ()) if getattr(item, "outputs", None) else [],
                     )
+                    with suppress(DiscardedAttempt, StopAsyncIteration):
+                        await verify_gen.athrow(DiscardedAttempt())
                     break
         finally:
             await verify_gen.aclose()

@@ -930,6 +930,84 @@ async def test_async_omni_llm_diffusion_yields_text_stream_then_image(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["miss", "disconnect", "error"])
+async def test_async_omni_turn_verification_accounting(monkeypatch, outcome):
+    from tests.model_executor.models.minicpmo_5_5.test_turn_verify import (
+        _engine_client,
+        _FakeOutput,
+        _FakeSamplingParams,
+        _FakeTokenizer,
+        _request,
+    )
+    from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID
+    from vllm_omni.model_executor.models.minicpmo_5_5.turn_verify import maybe_create_turn_greedy_verify_generator
+
+    def enqueue(engine, msg):
+        if len(engine.submitted) == 2:
+            _enqueue_outputs(engine, msg, stage_specs=[_stage_spec(1, payloads=["audio"], finished=True)])
+
+    engine = FakeAsyncOmniEngine(
+        stage_metadata=[
+            _stage_meta(stage_type="llm", final_output=True, final_output_type="text"),
+            _stage_meta(stage_type="llm", final_output=True, final_output_type="audio"),
+        ],
+        on_add_request=enqueue,
+    )
+    _patch_engine(monkeypatch, engine)
+    app = AsyncOmni("dummy-model")
+    app.prom_metrics = MagicMock()
+    process = app._process_orchestrator_results
+
+    async def results(*args, **kwargs):
+        if len(engine.submitted) == 1:
+            if outcome == "error":
+                raise RuntimeError("verification failed")
+            yield _FakeOutput(prompt_token_ids=[], outputs=[], finished=True)
+            return
+        async for item in process(*args, **kwargs):
+            yield item
+
+    monkeypatch.setattr(app, "_process_orchestrator_results", results)
+
+    def generate(prompt, params):
+        return app.generate(prompt=prompt, request_id="turn", output_modalities=["text", "audio"])
+
+    try:
+        if outcome == "miss":
+            stream = maybe_create_turn_greedy_verify_generator(
+                engine_client=_engine_client(),
+                request=_request("hi"),
+                tokenizer=_FakeTokenizer(),
+                engine_prompt={"prompt_token_ids": [1, 2, TURN_TTS_BOS_ID]},
+                sampling_params_list=[_FakeSamplingParams()],
+                entry_stage_id=0,
+                generate_fn=generate,
+            )
+            assert stream is not None
+            assert [(item.stage_id, item.outputs[0].text) async for item in stream] == [(1, "audio")]
+            assert len(engine.submitted) == 2
+            app.prom_metrics.request_succeeded.assert_called_once()
+            app.prom_metrics.request_failed.assert_not_called()
+            app.prom_metrics.inc_requests_failed.assert_not_called()
+        else:
+            generation = generate("hello", [])
+            if outcome == "disconnect":
+                await anext(generation)
+                await generation.aclose()
+            else:
+                with pytest.raises(RuntimeError, match="verification failed"):
+                    await anext(generation)
+            app.prom_metrics.request_failed.assert_called_once()
+            app.prom_metrics.inc_requests_failed.assert_called_once_with(
+                "client_disconnect" if outcome == "disconnect" else "stage_error"
+            )
+        assert engine.aborted == [[engine.submitted[0]["request_id"]]]
+        assert not app.request_states
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_async_omni_abort_yields_terminal_from_requested_final_stage(monkeypatch: pytest.MonkeyPatch):
     stage_metadata = [
         _stage_meta(stage_type="llm", final_output=False, final_output_type=None),

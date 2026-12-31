@@ -300,7 +300,6 @@ def run_padded_npu_batch_graph(
                 with torch.npu.graph(graph, **({"pool": pool} if pool is not None else {})):
                     static_outputs = capture_fn(*static_inputs)
                 torch.npu.synchronize()
-                # Replay once before publishing so a broken first replay never registers a bucket.
                 graph.replay()
                 outputs = tuple(out[:orig_batch].clone() for out in static_outputs)
                 graphs[key] = (graph, static_inputs, static_outputs)

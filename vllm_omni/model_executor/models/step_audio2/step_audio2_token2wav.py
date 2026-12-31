@@ -641,8 +641,6 @@ class StepAudio2Token2WavCore(nn.Module):
         tok = self.audio_tokenizer
 
         def _hoist_freqs_cis() -> None:
-            # freqs_cis ships as a CPU buffer and the forward does
-            # ``self.freqs_cis.to(x.device)`` every call — hoist once before capture.
             enc = tok.encoder
             if enc.freqs_cis.device != self.device:
                 enc.freqs_cis = enc.freqs_cis.to(self.device)

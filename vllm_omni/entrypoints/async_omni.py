@@ -48,6 +48,7 @@ from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import (
+    DiscardedAttempt,
     OmniClientError,
     WeightUpdateConflictError,
     WeightUpdateUnavailableError,
@@ -620,8 +621,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
             logger.debug(f"[AsyncOmni] Request {request_id} completed")
 
-        except (asyncio.CancelledError, GeneratorExit):
-            self._record_request_failure_once(request_id, reason="client_disconnect")
+        except (asyncio.CancelledError, GeneratorExit) as exc:
+            if isinstance(exc, DiscardedAttempt):
+                if state := self.request_states.get(request_id):
+                    state.attempt_discarded = True
+            else:
+                self._record_request_failure_once(request_id, reason="client_disconnect")
             # ASGI cancellation also affects subsequent awaits. Shield the
             # bounded engine abort before removing the local request state.
             with anyio.CancelScope(shield=True):
