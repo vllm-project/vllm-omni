@@ -288,6 +288,7 @@ async def test_sample_replay_accepts_a_session_without_native_commit(tmp_path) -
         prepared=PreparedSample(pcm=pcm, frames=(), duration=1.0, ref_audio=None, ref_audio_sha256=None),
         additional_headers={"X-Test": "replay"},
         session_factory=open_session,
+        backend="test-replay",
     )
 
     assert calls == ["configure", "stream", "finish", "close"]
@@ -296,6 +297,11 @@ async def test_sample_replay_accepts_a_session_without_native_commit(tmp_path) -
     assert result.metadata["input_committed"] is False
     assert result.audio_bytes == len(output_audio)
     assert result.request_metrics[0]["response_id"] == "r1"
+    assert result.metadata["backend"] == "test-replay"
+    assert runner._cached_response_backend(result.output) == "test-replay"
+
+    with pytest.raises(ValueError, match="backend='test-replay'"):
+        await runner.generate_sample(_sample(), url="unused", model="test-model", ref_audio=None, output_root=tmp_path)
 
 
 async def test_padding_stops_when_the_drain_finishes() -> None:

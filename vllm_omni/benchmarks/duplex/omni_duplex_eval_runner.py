@@ -237,7 +237,7 @@ def _cached_response_backend(output: Path) -> str:
     if not isinstance(meta, dict):
         raise ValueError(f"cannot read backend from {meta_path}: metadata must be a JSON object")
     backend = meta.get("backend", BACKEND_REALTIME)
-    if backend not in BACKENDS:
+    if not isinstance(backend, str) or not backend.strip():
         raise ValueError(f"{meta_path} records unsupported backend={backend!r}")
     return str(backend)
 
@@ -1433,6 +1433,8 @@ async def generate_sample(
     ``duplex_metrics.json``; they are not written into meta.
     ``server_vad`` uses one detector frame per append, overriding the native
     ``unit_ms`` setting while keeping the decoded video samples unchanged.
+    A custom session factory must supply a distinct backend name for its
+    artifacts, separate from both built-in transports.
     An existing sample is reused only when its metadata records the same
     ``backend`` and ``mix`` and, for proactive-reminder samples, the response
     carries ``chunks``. Metadata written before these fields were recorded
@@ -1449,10 +1451,11 @@ async def generate_sample(
         raise ValueError(f"turn_detection must be one of {TURN_DETECTION_MODES}")
     if mix not in MIX_MODES:
         raise ValueError(f"mix must be one of {MIX_MODES}")
-    if backend not in BACKENDS:
+    if session_factory is not None:
+        if not backend.strip() or backend in BACKENDS:
+            raise ValueError("A custom replay session requires a distinct backend name")
+    elif backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}")
-    if session_factory is not None and backend == BACKEND_LIVE:
-        raise ValueError("Live sessions do not use a replay session factory")
     if backend == BACKEND_LIVE:
         if turn_detection != TURN_DETECTION_NONE:
             raise ValueError("Live sessions use the model's native turn-taking; turn_detection must be 'none'")
@@ -1656,7 +1659,7 @@ async def generate_sample(
         "fps": fps,
         "unit_ms": unit_ms,
         "model": model,
-        "backend": BACKEND_REALTIME,
+        "backend": backend,
         "turn_detection": turn_detection,
         "frame_transport": frame_transport,
         "admission_retry_count": admission.retry_count,

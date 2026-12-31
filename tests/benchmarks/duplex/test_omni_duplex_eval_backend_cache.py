@@ -106,3 +106,25 @@ def test_live_input_is_padded_to_a_whole_unit():
     assert len(padded) == 64_000
     assert padded[:32_002] == b"\x01" * 32_002
     assert padded[32_002:] == b"\x00" * (64_000 - 32_002)
+
+
+async def test_custom_session_cannot_reuse_native_artifact(tmp_path):
+    _write_artifact(tmp_path, backend=runner.BACKEND_REALTIME)
+
+    def unexpected_session(*args):
+        raise AssertionError("Cache validation must precede session creation")
+
+    for name, message in [
+        (runner.BACKEND_REALTIME, "distinct backend"),
+        ("custom", "backend='openai-realtime-duplex'"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            await runner.generate_sample(
+                _sample(),
+                url="unused",
+                model="test-model",
+                ref_audio=None,
+                output_root=tmp_path,
+                session_factory=unexpected_session,
+                backend=name,
+            )
