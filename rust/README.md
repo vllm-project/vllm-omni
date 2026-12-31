@@ -64,14 +64,15 @@ cargo test --locked -p rust-omni --features connectors
   cp "$CARGO_TARGET_DIR/release/librust_omni.so" "$CARGO_TARGET_DIR/release/_omni_connector.so"
 )
 export PYTHONPATH="$PWD/target/connector/release${PYTHONPATH:+:$PYTHONPATH}"
-"$PYO3_PYTHON" -P -c 'import _omni_connector as m; assert m.ABI_VERSION == 2'
+"$PYO3_PYTHON" -P -c 'import _omni_connector as m; assert m.ABI_VERSION == 3'
 "$PYO3_PYTHON" -PS check_shm_interop.py
 ```
 
 Make this directory available to each worker and set `shm_backend: rust`
 in the `SharedMemoryConnector` extra options. Python remains the default.
-Build from the workers' checkout. An explicit Rust selection requires ABI 2
-and all entry points, even when a caller only uses the byte transport.
+Build from the workers' checkout. An explicit Rust selection requires ABI 3
+and the transport and worker payload entry points. The KV manager also
+requires `kv_pack` and `kv_unpack`.
 
 The extension entry points live with the [transport](rust-omni/src/distributed/omni_connectors/)
 in `rust-omni`. The Python caller copies the mutable encode
@@ -83,6 +84,11 @@ to their own serializer and use the [autoregressive merge](rust-native/src/conne
 Python and msgspec retain MessagePack framing and the other hooks.
 Rust keeps the GIL when accessing mutable tensor data. Keep the source
 unchanged until packing finishes because other Torch threads can still write.
+
+For [KV transfers](rust-native/src/connector/kv.rs), Torch selects the
+requested blocks on the source device. Python builds the JSON header.
+Rust packs the selected bytes and validates the frame before restoring
+independent CPU tensors. Custom metadata must be JSON-serializable.
 
 Python manages locks, scope lifetime and wakeups.
 In locked mode Python creates and unlinks each segment to preserve
@@ -101,11 +107,13 @@ The [Rust workflow](../.github/workflows/rust.yml) runs on changes to
 `rust/` or the workflow itself. Native Linux x86_64 and ARM64 runners each
 build and test the workspace twice, first with default features and then
 with `rust-frontend/python-hooks` enabled against CPython 3.12.
-Both runners also test the connector and import the extension in a fresh interpreter.
-The [wire check](check_shm_interop.py) exchanges bytes in both directions
-with a Python standard library peer in both layouts. It checks lengths,
-duplicate atomic publication and a second read after unlink. Full vLLM
-worker execution needs a separate environment with Torch and vLLM.
+Both runners import the extension in a fresh interpreter and check its
+exported symbols. The [wire check](check_shm_interop.py) exchanges bytes
+in both directions with a Python standard library peer in both layouts.
+It checks lengths, duplicate atomic publication and a second read after
+unlink. It also checks empty KV frames, placeholder layers and malformed
+frames without Torch. Tensor interoperability tests require a separate
+environment with Torch and vLLM.
 
 ## Extend the workspace
 

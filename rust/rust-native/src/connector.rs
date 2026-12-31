@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyBytesMethods, PyInt, PySlice, PySliceMethods};
 
+mod kv;
 mod merge;
 mod tensor;
 
@@ -14,7 +15,8 @@ pub use tensor::restore_tensor;
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tensor::encode_tensor, m)?)?;
     m.add_function(wrap_pyfunction!(tensor::decode_tensor, m)?)?;
-    m.add_function(wrap_pyfunction!(merge::merge_payload, m)?)
+    m.add_function(wrap_pyfunction!(merge::merge_payload, m)?)?;
+    kv::register(m)
 }
 
 pub fn write_bytes(

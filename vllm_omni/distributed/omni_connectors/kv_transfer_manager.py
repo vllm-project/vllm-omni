@@ -377,8 +377,12 @@ class OmniKVTransferManager:
         self.config = config
         self._connector: OmniConnectorBase | Literal[False] | None = None
         cfg = config.connector_config
-        if not config.need_send_cache and cfg and _requires_shm_backend(cfg.get("type"), cfg):
-            current_omni_platform.get_shared_memory_connector_cls()._load_shm_backend(cfg)
+        if cfg and cfg.get("shm_backend") == "rust" and cfg.get("type") != "SharedMemoryConnector":
+            raise ValueError("shm_backend='rust' requires SharedMemoryConnector")
+        if cfg and _requires_shm_backend(cfg.get("type"), cfg):
+            native = current_omni_platform.get_shared_memory_connector_cls()._load_shm_backend(cfg)
+            if not all(callable(getattr(native, name, None)) for name in ("kv_pack", "kv_unpack")):
+                raise RuntimeError("The _omni_connector extension lacks KV support")
 
         # Pre-calculate send stages (from_stage, to_stage)
         self.send_stages = (
@@ -623,7 +627,7 @@ class OmniKVTransferManager:
         from .connectors.shm_connector import SharedMemoryConnector
 
         connector = self.connector
-        if type(connector) is not SharedMemoryConnector or connector._rust is None:
+        if type(connector) is not SharedMemoryConnector or connector._rust is None or connector.supports_raw_data:
             raise RuntimeError("Expected the native SharedMemoryConnector")
         return connector._rust
 
@@ -789,6 +793,9 @@ class OmniKVTransferManager:
 
     def _serialize_transfer_payload(self, kv_data: KVCacheTransferData) -> torch.Tensor | bytes | dict[str, Any]:
         """Serialize KV transfer data using the connector's fastest supported path."""
+        if (native := self._native_shm()) is not None:
+            descriptors, chunks, _, _ = kv_data._build_tensors_desc(cpu=False)
+            return native.kv_pack(kv_data._build_header_bytes(descriptors), descriptors, chunks)
         if getattr(self.connector, "supports_raw_data", False):
             try:
                 return kv_data.to_gpu_tensor()
@@ -1560,7 +1567,12 @@ class OmniKVTransferManager:
                             return None, 0
                     elif isinstance(raw_data, (bytes, bytearray)):
                         try:
-                            data = KVCacheTransferData.from_bytes(raw_data)
+                            if native is None:
+                                data = KVCacheTransferData.from_bytes(raw_data)
+                            else:
+                                frame = bytes(raw_data)
+                                header, _ = KVCacheTransferData._load_header_from_memoryview(memoryview(frame))
+                                data = native.kv_unpack(frame, header, _SAFE_TORCH_DTYPES)
                         except Exception as exc:
                             if native is None:
                                 raise

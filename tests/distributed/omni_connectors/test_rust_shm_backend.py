@@ -58,8 +58,8 @@ def test_python_never_imports_extension(monkeypatch):
         (None, None, "Invalid shm_backend"),
         ("other", None, "Invalid shm_backend"),
         ("rust", None, "_omni_connector"),
-        ("rust", SimpleNamespace(ABI_VERSION=1), "ABI 2"),
-        ("rust", SimpleNamespace(ABI_VERSION=2), "ABI 2"),
+        ("rust", SimpleNamespace(ABI_VERSION=2), "ABI 3"),
+        ("rust", SimpleNamespace(ABI_VERSION=3), "ABI 3"),
     ],
 )
 def test_configuration_failures_propagate(monkeypatch, backend, module, match):

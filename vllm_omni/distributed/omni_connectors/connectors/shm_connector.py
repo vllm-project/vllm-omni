@@ -95,12 +95,12 @@ class SharedMemoryConnector(OmniConnectorBase):
         )
         if (
             type(version) is not int
-            or version != 2
+            or version != 3
             or not isinstance(claimed, type)
             or not issubclass(claimed, OSError)
             or not all(callable(getattr(module, name, None)) for name in methods)
         ):
-            raise RuntimeError("shm_backend='rust' requires _omni_connector ABI 2")
+            raise RuntimeError("shm_backend='rust' requires _omni_connector ABI 3")
         return module
 
     def _shm_name(self, key: str) -> str:

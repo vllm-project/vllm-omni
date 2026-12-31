@@ -54,7 +54,7 @@ connectors:
 
 The default `python` backend needs no extension. Build `_omni_connector`
 from the same checkout as the workers. An explicit `rust` selection fails
-at startup without the standard Linux connector and the matching ABI 2
+at startup without the standard Linux connector and the matching ABI 3
 entry points. To switch back, set `shm_backend: python` or remove the option.
 
 The two backends can exchange the same serialized payloads. Keep the layout
@@ -67,11 +67,10 @@ scoped directory.
 
 For worker-to-worker payloads, MRv2 uses Rust tensor hooks with the existing
 MessagePack format. Torch prepares dense CPU tensors for packing. Restored
-tensors have independent, writable storage. Direct connector callers and
-synchronous diffusion receivers using the KV manager keep their existing
-serializer. An autoregressive worker commits merged fields only after the
-Rust merge succeeds. A merge failure leaves the previous fields intact
-and reports a permanent error for that request.
+tensors have independent, writable storage. Direct connector callers keep
+their existing serializer. An autoregressive worker commits merged fields
+only after the Rust merge succeeds. A merge failure leaves the previous
+fields intact and reports a permanent error for that request.
 
 In either layout, a Rust read before the segment is available returns
 `None`. Once the reader has unlinked the payload, a read or decode failure
@@ -91,6 +90,28 @@ until consumption. Reusing a key while a previous read or cleanup can
 still run can remove the new payload. In the locked layout, use processes
 sharing a multiprocessing resource tracker. Independently started Python
 processes can have separate trackers that unlink a segment on process exit.
+
+### KV frames over native SHM
+
+With `shm_backend: rust`, the KV manager uses the same compact header and
+tensor order as the Python sender. Torch gathers the requested blocks and
+truncates the token sequence on the source device. Python builds the JSON
+header. Rust calls blocking `.cpu()` on the selected byte views, then packs
+one immutable frame. The sender must keep the source tensors stable until
+packing returns. The Python interpreter lock cannot fence device writers.
+
+All frames are prepared before the first publication. Several destination
+keys may share one immutable frame. Each physical key has one consumer.
+The receiver validates tensor offsets, lengths, dtypes and shapes before
+restoring independent writable CPU storage. The manager places tensors on
+the requested device. A failed pack does not retry with a dictionary, and
+a failed decode after consumption cannot retry the same key.
+
+Python and Rust peers can exchange compact frames with matching SHM layouts.
+The default Python path, device-buffer providers and pooled reads retain
+their existing behavior. CPU tests cover single-rank transfers and codec
+cases such as sliced tensors. They do not establish device performance or
+validate an accelerator deployment.
 
 ## Notes
 

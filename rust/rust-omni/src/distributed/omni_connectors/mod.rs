@@ -51,7 +51,7 @@ fn read_claimed(py: Python<'_>, (file, length): (File, usize)) -> PyResult<Bound
 
 #[pymodule]
 fn _omni_connector(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("ABI_VERSION", 2)?;
+    m.add("ABI_VERSION", 3)?;
     rust_native::connector::register(m)?;
     m.add("ClaimedError", m.py().get_type::<ClaimedError>())?;
     m.add_function(wrap_pyfunction!(locked_write, m)?)?;

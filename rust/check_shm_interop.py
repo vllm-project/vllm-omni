@@ -3,6 +3,7 @@
 
 import fcntl
 import hashlib
+import json
 import os
 import unittest
 from contextlib import closing
@@ -63,6 +64,42 @@ class ShmInterop(unittest.TestCase):
             self.check_payload(reader.read())
         with self.assertRaises(FileNotFoundError):
             shm.consume_atomic(directory, name)
+
+
+def kv_frame(layers, descriptors, body=b""):
+    header = {"rid": "r", "bids": [], "meta": {}, "nl": layers, "td": descriptors}
+    data = json.dumps(header, separators=(",", ":")).encode()
+    return len(data).to_bytes(4, "big") + data + body, header
+
+
+class KVFrames(unittest.TestCase):
+    def test_empty_and_placeholders(self):
+        slots = [{"n": "key_cache_0", "x": True}, {"n": "value_cache_0", "x": True}]
+        for layers, descriptors in ((0, []), (1, slots)):
+            with self.subTest(layers=layers):
+                prefix, header = kv_frame(layers, descriptors)
+                frame = shm.kv_pack(prefix, descriptors, [])
+                self.assertEqual(frame, prefix)
+                result = shm.kv_unpack(frame, header, {})
+                self.assertEqual(result["request_id"], "r")
+                self.assertEqual(result["layer_blocks"], {"key_cache": [None] * layers, "value_cache": [None] * layers})
+
+    def test_invalid_frames(self):
+        prefix, header = kv_frame(0, [])
+        slot = {"n": "value_cache_0", "x": True}
+        tensor = {"n": "key_cache_0", "o": 0, "b": 4, "d": "float32", "s": [1]}
+        cases = [
+            ("truncated KV header", (prefix[:3], header)),
+            ("invalid KV header length", (prefix[:-1], header)),
+            ("invalid KV layer count", kv_frame(1, [])),
+            ("invalid or duplicate KV layer", kv_frame(1, [slot, slot])),
+            ("invalid KV tensor offset", kv_frame(1, [{**tensor, "o": 1}, slot])),
+            ("truncated KV tensor", kv_frame(1, [tensor, slot], b"\0" * 3)),
+            ("trailing KV data", kv_frame(0, [], b"x")),
+        ]
+        for reason, (frame, parsed) in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                shm.kv_unpack(frame, parsed, {})
 
 
 if __name__ == "__main__":
