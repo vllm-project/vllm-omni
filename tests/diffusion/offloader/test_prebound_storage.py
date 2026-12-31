@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU tensor regressions for opt-in prebinding and zero-copy ownership transfer."""
 
+import weakref
+
 import pytest
 import torch
 from torch import nn
@@ -188,6 +190,49 @@ def test_alias_outside_selected_blocks_is_preserved():
     assert storage.prebind_blocks([first], pin_memory=False, owner=nn.ModuleList([first, outside])) == 0
     assert first.weight is outside.weight
     assert_values(first, original)
+
+
+@pytest.mark.parametrize(("outside_offset", "overlaps"), [(8, True), (16, False)], ids=["overlap", "adjacent"])
+def test_distinct_storage_ranges_outside_selected_blocks(outside_offset, overlaps):
+    backing = bytearray(32)
+    first, outside = nn.Module(), nn.Module()
+    first.register_buffer("weight", torch.frombuffer(backing, dtype=torch.float32, count=4))
+    outside.register_buffer("weight", torch.frombuffer(backing, dtype=torch.float32, count=4, offset=outside_offset))
+    owner = nn.ModuleList([first, outside])
+    original_ptr = first.weight.data_ptr()
+    assert outside.weight.data_ptr() == original_ptr + outside_offset
+
+    expected = 0 if overlaps else 1
+    assert storage.prebind_blocks([first], pin_memory=False, owner=owner) == expected
+    if overlaps:
+        assert first.weight.data_ptr() == original_ptr
+        first.weight[2] = 42
+        assert outside.weight[0].item() == 42
+    else:
+        assert first.weight.data_ptr() != original_ptr
+
+
+def test_old_storage_released_before_allocating_next_block(monkeypatch):
+    first, second = nn.Linear(4, 2, bias=False), nn.Linear(4, 2, bias=False)
+    old_storage = weakref.ref(first.weight.untyped_storage())
+    owner = nn.ModuleList([first, second])
+    before = [snapshot(block) for block in owner]
+    original_empty = torch.empty
+    allocations = 0
+
+    def check_lifetime(*args, **kwargs):
+        nonlocal allocations
+        allocations += 1
+        if allocations == 2:
+            assert old_storage() is None
+        return original_empty(*args, **kwargs)
+
+    assert old_storage() is not None
+    monkeypatch.setattr(torch, "empty", check_lifetime)
+    assert storage.prebind_blocks(owner, pin_memory=False, owner=owner) == 2
+    assert allocations == 2
+    for block, original in zip(owner, before, strict=True):
+        assert_values(block, original)
 
 
 @pytest.mark.parametrize(

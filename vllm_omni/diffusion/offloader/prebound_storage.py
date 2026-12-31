@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from itertools import chain
 
 import torch
 from torch import nn
@@ -40,6 +40,79 @@ def release_prebound_storage(block: nn.Module) -> None:
         delattr(block, _STORAGE_ATTRIBUTE)
 
 
+def _is_cpu_strided_tensor(tensor: torch.Tensor) -> bool:
+    return (
+        tensor.device.type == "cpu"
+        and not hasattr(tensor, "to_local")
+        and not torch.nn.parameter.is_lazy(tensor)
+        and tensor.layout is torch.strided
+    )
+
+
+def _can_prebind_tensor(tensor: torch.Tensor, disjoint_ptrs: set[int]) -> bool:
+    if not (
+        _is_cpu_strided_tensor(tensor)
+        and not tensor.is_quantized
+        and tensor.numel() != 0
+        and tensor._base is None
+        and tensor.storage_offset() == 0
+        and tensor.is_contiguous()
+    ):
+        return False
+    storage = tensor.untyped_storage()
+    return storage.nbytes() == tensor.numel() * tensor.element_size() and storage.data_ptr() in disjoint_ptrs
+
+
+def _disjoint_storage_ptrs(owner: nn.Module) -> set[int]:
+    """Return storage pointers with CPU byte ranges disjoint from all others."""
+    ranges: list[tuple[int, int]] = []
+    for _, tensor in chain(owner.named_parameters(remove_duplicate=False), owner.named_buffers(remove_duplicate=False)):
+        if not _is_cpu_strided_tensor(tensor):
+            continue
+        storage = tensor.untyped_storage()
+        size = storage.nbytes()
+        if size:
+            start = storage.data_ptr()
+            ranges.append((start, start + size))
+
+    disjoint = {start for start, _ in ranges}
+    furthest_start = furthest_end = 0
+    ranges.sort()
+    for start, end in ranges:
+        if start < furthest_end:
+            disjoint.discard(furthest_start)
+            disjoint.discard(start)
+        if end > furthest_end:
+            furthest_start, furthest_end = start, end
+    return disjoint
+
+
+def _prebind_block(block: nn.Module, *, pin_memory: bool) -> None:
+    """Keep rollback references local to the block being rebound."""
+    grouped = group_named_tensors_by_dtype(dict(block.named_parameters()), dict(block.named_buffers()))
+    flats = {}
+    layouts = {}
+    bindings = []
+    for dtype, weights in grouped.items():
+        flat = torch.empty(sum(value.numel() for _, value in weights), dtype=dtype, device="cpu", pin_memory=pin_memory)
+        offset = 0
+        for name, value in weights:
+            view = flat.narrow(0, offset, value.numel()).view(value.shape)
+            view.copy_(value.detach())
+            bindings.append((value, view, value.data))
+            offset += value.numel()
+        flats[dtype] = flat
+        layouts[dtype] = tuple((name, tuple(value.shape), value.stride()) for name, value in weights)
+    try:
+        for target, view, _ in bindings:
+            set_tensor_storage(target, view)
+        setattr(block, _STORAGE_ATTRIBUTE, PreboundStorage(flats, layouts))
+    except BaseException:
+        for target, _, original in bindings:
+            set_tensor_storage(target, original)
+        raise
+
+
 def prebind_blocks(blocks: Iterable[nn.Module], *, pin_memory: bool, owner: nn.Module) -> int:
     """Preserve initialized values, rebinding eligible blocks transactionally."""
     inventories = [
@@ -49,59 +122,16 @@ def prebind_blocks(blocks: Iterable[nn.Module], *, pin_memory: bool, owner: nn.M
         )
         for block in blocks
     ]
-    counts = Counter(
-        tensor.untyped_storage().data_ptr()
-        for _, tensor in list(owner.named_parameters(remove_duplicate=False))
-        + list(owner.named_buffers(remove_duplicate=False))
-        if tensor.device.type == "cpu"
-        and not hasattr(tensor, "to_local")
-        and not torch.nn.parameter.is_lazy(tensor)
-        and tensor.layout is torch.strided
-        and not tensor.is_quantized
-    )
+    if not inventories:
+        return 0
+    disjoint = _disjoint_storage_ptrs(owner)
     prepared = 0
     for block, named in inventories:
         if get_prebound_storage(block) is not None or not named:
             continue
-        if any(
-            tensor.device.type != "cpu"
-            or hasattr(tensor, "to_local")
-            or torch.nn.parameter.is_lazy(tensor)
-            or tensor.layout is not torch.strided
-            or tensor.is_quantized
-            or tensor.numel() == 0
-            or tensor._base is not None
-            or tensor.storage_offset() != 0
-            or not tensor.is_contiguous()
-            or tensor.untyped_storage().nbytes() != tensor.numel() * tensor.element_size()
-            or counts[tensor.untyped_storage().data_ptr()] != 1
-            for _, tensor in named
-        ):
+        if not all(_can_prebind_tensor(tensor, disjoint) for _, tensor in named):
             continue
-        grouped = group_named_tensors_by_dtype(dict(block.named_parameters()), dict(block.named_buffers()))
-        flats = {}
-        layouts = {}
-        bindings = []
-        for dtype, weights in grouped.items():
-            flat = torch.empty(
-                sum(value.numel() for _, value in weights), dtype=dtype, device="cpu", pin_memory=pin_memory
-            )
-            offset = 0
-            for name, value in weights:
-                view = flat.narrow(0, offset, value.numel()).view(value.shape)
-                view.copy_(value.detach())
-                bindings.append((value, view, value.data))
-                offset += value.numel()
-            flats[dtype] = flat
-            layouts[dtype] = tuple((name, tuple(value.shape), value.stride()) for name, value in weights)
-        try:
-            for target, view, _ in bindings:
-                set_tensor_storage(target, view)
-            setattr(block, _STORAGE_ATTRIBUTE, PreboundStorage(flats, layouts))
-        except BaseException:
-            for target, _, original in bindings:
-                set_tensor_storage(target, original)
-            raise
+        _prebind_block(block, pin_memory=pin_memory)
         prepared += 1
     return prepared
 
