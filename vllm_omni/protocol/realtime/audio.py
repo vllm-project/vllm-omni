@@ -147,8 +147,9 @@ class PCM16InputStream:
     duration at once, at most 1.25 ms late, instead of holding its end back
     until the next append.
 
-    Only accepted audio moves the stream on. An append that the session refuses
-    or drops leaves no trace: the next one continues the last accepted one.
+    Audio that the session accepts moves the stream on, and so does audio that
+    it hears but does not buffer, such as silence. An append that it refuses
+    leaves no trace: the next one continues the last accepted one.
 
     ``carried_samples`` is how many samples at the start of the last result can
     still hold the append before it. A check of one append's own audio skips them.

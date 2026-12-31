@@ -2436,12 +2436,12 @@ class DuplexSessionRunner:
                 else:
                     duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
                     self._emit_events(discard_pending_input_audio(projector, duration_ms))
-                await self._maybe_commit_vad_turn(vad_result)
+                await self._end_dropped_segment(vad_result, video_only=video_only, ends_append=ends_append)
                 return
             if action == "continue_output":
                 duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
                 self._emit_events(discard_pending_input_audio(projector, duration_ms))
-                await self._maybe_commit_vad_turn(vad_result)
+                await self._end_dropped_segment(vad_result, video_only=video_only, ends_append=ends_append)
                 return
             if action == "listen":
                 buffer_overlap_audio = bool(decision.get("buffer_audio", True))
@@ -2469,7 +2469,7 @@ class DuplexSessionRunner:
                 # ``has_audio`` so a discarded VAD JPEG cannot become committable.
                 _restore_buffer_flags(projector, buffer_flags)
                 self._emit_silence_or_noise_listen(event)
-                await self._maybe_commit_vad_turn(vad_result)
+                await self._end_dropped_segment(vad_result, video_only=video_only, ends_append=ends_append)
                 return
         if overlap_policy.should_force_listen_for_auto_response_overlap(event, payload, auto_responds=auto_responds):
             payload["force_listen"] = True
@@ -2480,7 +2480,7 @@ class DuplexSessionRunner:
             )
             return
         if not buffer_overlap_audio:
-            await self._maybe_commit_vad_turn(vad_result)
+            await self._end_dropped_segment(vad_result, video_only=video_only, ends_append=ends_append)
             return
         session.mark_user_input_activity()
         speech_since_commit = model_state.speech_since_commit or overlap_policy.input_looks_like_speech(
@@ -2595,6 +2595,18 @@ class DuplexSessionRunner:
         if tail is None or not tail.done():
             return True
         return not tail.cancelled() and tail.exception() is None and tail.result() is not False
+
+    async def _end_dropped_segment(
+        self, vad_result: TurnDetectionResult | None, *, video_only: bool, ends_append: bool
+    ) -> None:
+        """Finish a segment that the session heard but does not buffer.
+
+        The microphone goes on, and so does the turn detector, so the next
+        append continues this one.
+        """
+        if not video_only:
+            self.run.input_stream.accept(complete=ends_append)
+        await self._maybe_commit_vad_turn(vad_result)
 
     async def _maybe_commit_vad_turn(self, vad_result: TurnDetectionResult | None) -> None:
         """Commit at the detected boundary, before later audio can enter the buffer."""

@@ -1481,15 +1481,19 @@ for queue updates and the final validity check before delivery.
   add no samples. It starts with the filter's look-ahead as silence. Each
   append therefore still completes its units at once, with the audio at most
   1.25 ms late.
-    - The state moves on when the input buffer takes an append. One that the
-      front end, the admission check or the runner refuses, or that is dropped
-      as silence, leaves no trace: the next append continues the last accepted
-      one. An append kept only in part ends the stream.
+    - The state moves on when the input buffer takes an append. It also moves
+      on when the session hears an append but does not buffer it, such as
+      silence, or speech over a reply that is to be ignored: the microphone
+      goes on, and so does turn detection. An append that the front end, the
+      admission check or the runner refuses leaves no trace: the next one
+      continues the last accepted one. One refused only in part ends the
+      stream.
     - A client commit that leaves the buffer empty starts a new stream. So does
-      whatever empties it without a commit: a clear, `input.cancel`, a barge-in
-      that drops the input, and a reply that ends on a sound too short for a
-      turn. An interruption that keeps the input keeps the stream, and so does
-      a server VAD commit, because the microphone goes on.
+      whatever discards the buffered input: a clear, `input.cancel`, a barge-in
+      that drops the input, and a sound too short for a turn that is committed
+      during a reply or still buffered when the reply ends. An interruption
+      that keeps the input keeps the stream, and so does any other server VAD
+      commit, because the microphone goes on.
     - A change of sample rate, an append in `pcm_f32le`, audio inside a
       conversation item (a complete clip, converted on its own) and the first
       append after a resume start a new stream too.

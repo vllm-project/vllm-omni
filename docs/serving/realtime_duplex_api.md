@@ -2275,10 +2275,12 @@ PCM16 and G.711 appends at another rate are resampled to 16 kHz as one
 continuous stream, so the append size does not change the result. The only
 exception is an append shorter than one 16 kHz sample, which still counts as
 one. The audio reaches the model at most 1.25 ms late. An append that is
-refused on arrival or dropped as silence leaves no trace in the next one. A
-client commit that leaves no audio buffered, a change of sample rate, an
-append in `pcm_f32le`, a resumed connection, and anything that discards
-buffered input, such as a clear, start a new stream and drop that last part.
+refused on arrival leaves no trace in the next one. One that is heard but not
+used, such as silence, or speech over a reply that is to be ignored, still
+continues the stream. A client commit that leaves no audio buffered, a change
+of sample rate, an append in `pcm_f32le`, a resumed connection, and anything
+that discards buffered input, such as a clear, start a new stream and drop that
+last part.
 
 #### Client to server
 

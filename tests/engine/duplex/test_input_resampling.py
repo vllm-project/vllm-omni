@@ -31,6 +31,7 @@ from tests.engine.duplex.test_session_runner_nemotron_voicechat import (
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.messages import ResumeDuplexSessionMessage
+from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult, TurnDetectionSegment
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import decode_pcm_f32le
 from vllm_omni.protocol.duplex import convert_input_audio_with_rate
@@ -97,14 +98,19 @@ def _reply(h, *, samples: int = 2400, **output: object):
     return h.deliver_and_settle(tts_output(h.stage0_request_id(), text="hi", samples=samples, **output), stage_id=1)
 
 
+async def _barge_in_on_speech(h) -> None:
+    h.session.config.overlap_policy = "barge_in_on_speech"
+
+
 def _samples(unit: bytes) -> np.ndarray:
     return np.frombuffer(unit, dtype="<f4")
 
 
-async def _verdict(second: np.ndarray, rate: int, hints: dict[str, object]) -> object:
+async def _verdict(second: np.ndarray, rate: int, hints: dict[str, object], **session: object) -> object:
     """Send one second of audio. Return whether the model is told that it is speech."""
     h = await _open()
     try:
+        h.envelope.note_session_payload(session)
         await _send(h, _wire(second.tobytes(), rate=rate, **hints))
         return h.port.submissions[0].prompt["model_intermediate_buffer"]["duplex"]["payload"]["is_speech"]
     finally:
@@ -201,14 +207,87 @@ async def test_an_invalid_append_does_not_end_the_stream(invalid, error: str) ->
 
 @both_front_ends
 @pytest.mark.asyncio
-async def test_an_append_dropped_as_silence_leaves_no_trace_in_the_next_one(append) -> None:
-    before, dropped, after = append(_pcm16(LOUD)), append(_pcm16(QUIET)), append(_pcm16(-LOUD))
+async def test_an_append_dropped_as_silence_continues_the_stream(append) -> None:
+    """The control calls the quiet second speech, so its unit holds all three seconds."""
+    before, quiet, after = append(_pcm16(LOUD)), _pcm16(QUIET), append(_pcm16(-LOUD))
     commit = commands.Commit(create_response=True)
 
-    control = await _heard(before, after, commit, auto_response=False)
+    [control], _ = await _heard(before, append(quiet, is_speech=True), after, commit, auto_response=False)
+    [heard], _ = await _heard(before, append(quiet), after, commit, auto_response=False)
 
-    assert await _heard(before, dropped, after, commit, auto_response=False) == control
-    assert _samples(control[0][0]).size == 32_000
+    second = 4 * 16_000
+    assert len(control) == 3 * second
+    assert heard == control[:second] + control[2 * second :]
+
+
+class _DeafDetector:
+    """Records what it hears and never finds speech, so a session that waits for turns drops every append."""
+
+    def __init__(self) -> None:
+        self.heard = b""
+
+    def segment_steps(self, audio: bytes, *, fmt: str, sample_rate_hz: int | None):
+        yield from ()
+        self.heard += audio
+        silence = TurnDetectionResult(is_speech=False, speech_active=False)
+        return [TurnDetectionSegment(base64.b64encode(audio).decode(), silence)]
+
+    def reset(self) -> None:
+        pass
+
+
+@both_front_ends
+@pytest.mark.asyncio
+async def test_turn_detection_hears_one_stream_in_the_audio_it_drops(append) -> None:
+    audio = np.random.default_rng(0).integers(-LOUD, LOUD, RATE // 5, dtype="<i2").tobytes()
+    whole, split = _DeafDetector(), _DeafDetector()
+    size = 2 * RATE // 50
+
+    await _heard(append(audio), detector=whole, auto_response=False)
+    units, errors = await _heard(
+        *(append(audio[i : i + size]) for i in range(0, len(audio), size)), detector=split, auto_response=False
+    )
+
+    assert (units, errors) == ([], [])
+    assert len(whole.heard) == 4 * 16_000 // 5
+    assert split.heard == whole.heard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hints",
+    [{"overlap": "drop"}, {"overlap": "continue"}, {"turn_controller_event": "backchannel"}],
+    ids=["drop", "continue", "backchannel"],
+)
+async def test_turn_detection_hears_one_stream_in_the_audio_dropped_during_a_reply(hints: dict[str, object]) -> None:
+    audio = np.random.default_rng(0).integers(-LOUD, LOUD, RATE // 5, dtype="<i2").tobytes()
+
+    async def nothing_is_buffered(h) -> None:
+        assert h.session.active_response_id is not None
+        assert not h.runner.model_state.audio_buffer.has_pending()
+
+    async def heard(size: int) -> bytes:
+        detector = _DeafDetector()
+        pieces = [_typed(audio[i : i + size], hints=hints) for i in range(0, len(audio), size)]
+        _, errors = await _heard(
+            _wire(_pcm16(LOUD)), _reply, _barge_in_on_speech, *pieces, nothing_is_buffered, detector=detector
+        )
+        assert errors == []
+        return detector.heard
+
+    assert await heard(2 * RATE // 50) == await heard(len(audio))
+
+
+@pytest.mark.asyncio
+async def test_a_camera_frame_dropped_during_a_reply_does_not_let_a_refused_append_in() -> None:
+    camera = commands.AppendAudio(video_frames=("ZnJhbWU=",), hints={"overlap": "drop"})
+    refused = _typed(_pcm16(-LOUD, 2000), is_speech=True, hints={"overlap": "listen"})
+    before = [_typed(_pcm16(LOUD)), _reply, _barge_in_on_speech]
+    after = [camera, _typed(_pcm16(0), is_speech=True, hints={"overlap": "listen"}), commands.Commit()]
+
+    control, _ = await _heard(*before, *after, limit=120_000)
+
+    assert await _heard(*before, refused, *after, limit=120_000) == (control, ["input_backpressure"])
 
 
 @both_front_ends
@@ -363,20 +442,53 @@ async def test_a_new_connection_does_not_continue_audio_queued_behind_a_native_f
         assert [bool(frame.any()) for frame in frames] == [True, True, False]
 
 
+class _SilenceFirstDetector(_SplitDetector):
+    """Calls the first second of a longer append silence."""
+
+    def process_segments(self, audio: bytes, *, fmt: str, sample_rate_hz: int | None):
+        first, rest = super().process_segments(audio, fmt=fmt, sample_rate_hz=sample_rate_hz)
+        silence = TurnDetectionResult(is_speech=False, speech_active=False)
+        return [TurnDetectionSegment(first.audio, silence), rest] if rest.audio else [first]
+
+
 @pytest.mark.asyncio
-async def test_an_append_kept_only_in_part_ends_the_stream() -> None:
-    """The detector splits two seconds after the first, and the limit has no room for the rest."""
+@pytest.mark.parametrize(
+    ("detector", "append_ms", "limit", "kept"),
+    [(_SplitDetector(), 2000, 100_000, 16_000), (_SilenceFirstDetector(), 6000, 300_000, 0)],
+    ids=["kept", "dropped"],
+)
+async def test_an_append_refused_only_in_part_ends_the_stream(detector, append_ms: int, limit: int, kept: int) -> None:
+    """The detector splits an append after one second, and the limit has no room for the rest."""
     units, errors = await _heard(
-        _typed(_pcm16(LOUD, 2000), is_speech=True),
+        _typed(_pcm16(LOUD, append_ms), is_speech=True),
         _typed(_pcm16(0, 20), is_speech=True),
         commands.Commit(create_response=True),
-        limit=100_000,
-        detector=_SplitDetector(),
+        limit=limit,
+        detector=detector,
         auto_response=False,
     )
 
     assert errors == ["input_backpressure"]
-    assert not _samples(units[0])[16_000:].any()
+    assert not _samples(units[0])[kept:].any()
+
+
+@pytest.mark.asyncio
+async def test_an_append_submitted_only_in_part_ends_the_stream() -> None:
+    """While the model is busy with the first second, the limit has no room for the second one."""
+
+    async def loud_while_the_model_is_busy(h) -> None:
+        h.port.submit_gate = asyncio.Event()
+        h.submit(_typed(_pcm16(LOUD, 2000), is_speech=True))
+        await h.settle(timeout_s=0.5)
+        h.port.submit_gate.set()
+        await h.settle()
+
+    units, errors = await _heard(
+        loud_while_the_model_is_busy, _typed(_pcm16(0), is_speech=True), limit=100_000, detector=_SplitDetector()
+    )
+
+    assert errors == ["input_backpressure"]
+    assert [bool(_samples(unit).any()) for unit in units] == [True, False]
 
 
 @pytest.mark.asyncio
@@ -442,6 +554,12 @@ async def test_the_sample_rate_does_not_change_the_speech_verdict(
 ) -> None:
     """The front end judges 16 kHz audio itself. The session judges the rest once it has resampled it."""
     assert await _verdict(np.full(rate, level, dtype="<i2"), rate, hints) is is_speech
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [16_000, 48_000])
+async def test_the_session_sets_the_silence_level_at_every_rate(rate: int) -> None:
+    assert await _verdict(np.full(rate, LOUD, dtype="<i2"), rate, {}, overlap_silence_rms=0.5) is False
 
 
 @pytest.mark.asyncio
