@@ -826,7 +826,6 @@ class BatchedToken2Wav(nn.Module):
                         )
                         else None,
                         row_offsets=self._row_offset_merge,
-                        arena_rows_from_graph_grid=bool(cfm_graph_cfg.get("arena_rows_from_graph_grid", False)),
                         att_copy_max_bytes=self._att_copy_max_bytes,
                         max_companions=3
                         if cfm_graph_cfg.get("max_companions") is None
@@ -835,13 +834,12 @@ class BatchedToken2Wav(nn.Module):
                     logger.info(
                         "Whole-Euler CFM device graph enabled "
                         "(max_graphs=%d, max_serial_batch=%d, max_graph_batch=%s, "
-                        "micro_batch_size=%d, arena_rows=%s, query_bucket_frames=%s, offset_bucket_frames=%d, "
+                        "micro_batch_size=%d, query_bucket_frames=%s, offset_bucket_frames=%d, "
                         "fused_body=%s, precomputed_modulation=%s)",
                         max_graphs,
                         max_serial_batch,
                         str(max_graph_batch),
                         micro_batch_size,
-                        getattr(self._whole_euler_graph_wrapper, "_arena_rows", None),
                         str(query_bucket_frames),
                         self._whole_euler_graph_wrapper.offset_bucket_frames,
                         self._ragged_fused_body,

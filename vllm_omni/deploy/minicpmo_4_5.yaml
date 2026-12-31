@@ -90,9 +90,8 @@ connectors:
       # CUDA reference and flow tuning is scoped in platforms.cuda.connectors.
       token2wav_n_timesteps: 5
       # Opt-in hierarchical cache: share immutable voice prompt attention cache
-      # across sessions and size the Whole-Euler arena by graph tier.
+      # across sessions.
       cfm_prompt_att_sharing: false
-      cfm_arena_rows_from_graph_grid: false
 
 stages:
   - stage_id: 0

@@ -57,43 +57,6 @@ def test_shared_prompt_attention_cache_is_bit_exact_and_range_copyable():
         SharedPromptAttCache(torch.zeros(2, 2, 2, 1, 3, 4), torch.zeros(2, 2, 2, 1, 5, 4))
 
 
-def test_whole_euler_plan_groups_handles_grid_without_singleton(monkeypatch):
-    block0 = SimpleNamespace(
-        conv=SimpleNamespace(in_channels=2, out_channels=2, block=[None, SimpleNamespace(causal_padding=(4, 0))]),
-        attn=SimpleNamespace(num_heads=2, head_dim=4),
-    )
-    estimator = SimpleNamespace(blocks=[block0], parameters=lambda: iter((torch.empty(0),)))
-
-    monkeypatch.setenv("VLLM_OMNI_CFM_GRAPH_GRID", "16")
-    wrapper_16 = WholeEulerCFMGraphWrapper(estimator=estimator, micro_batch_size=32, pad_max_rows=2)
-    assert wrapper_16._graph_batches() == [16]
-    assert wrapper_16._plan_groups(1) == [(16, 1)]
-    assert wrapper_16._plan_groups(17) == [(16, 16), (16, 1)]
-
-    monkeypatch.setenv("VLLM_OMNI_CFM_GRAPH_GRID", "4")
-    wrapper_4 = WholeEulerCFMGraphWrapper(estimator=estimator, micro_batch_size=4, pad_max_rows=1)
-    assert wrapper_4._graph_batches() == [4]
-    assert wrapper_4._plan_groups(1) == [(4, 1)]
-
-
-def test_whole_euler_arena_rows_from_graph_grid_and_env(monkeypatch):
-    """Verify that VLLM_OMNI_CFM_GRAPH_GRID pins graph batches and decouples arena rows."""
-    monkeypatch.setenv("VLLM_OMNI_CFM_GRAPH_GRID", "1,4,8,16")
-    block0 = SimpleNamespace(
-        conv=SimpleNamespace(in_channels=2, out_channels=2, block=[None, SimpleNamespace(causal_padding=(4, 0))]),
-        attn=SimpleNamespace(num_heads=2, head_dim=4),
-    )
-    estimator = SimpleNamespace(blocks=[block0], parameters=lambda: iter((torch.empty(0),)))
-    wrapper = WholeEulerCFMGraphWrapper(
-        estimator=estimator,
-        micro_batch_size=32,
-        arena_rows_from_graph_grid=True,
-    )
-    # Sizes above micro_batch_size are dropped; largest pinned size in grid becomes arena rows
-    assert wrapper._graph_batches() == [1, 4, 8, 16]
-    assert wrapper._arena_rows == 16
-
-
 def test_secondary_cfm_attention_copy_splits_strided_history_by_solver_step():
     source = torch.arange(5 * 2 * 8 * 4, dtype=torch.float32).reshape(5, 2, 8, 4)[:, :, ::2, :]
     arena = torch.full((5, 2, 7, 4), -1.0)

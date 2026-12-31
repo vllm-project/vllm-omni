@@ -3,7 +3,6 @@
 
 import functools
 import itertools
-import os
 import time
 import weakref
 from collections import Counter
@@ -1728,7 +1727,6 @@ class WholeEulerCFMGraphWrapper:
         segmented_att_copy_max_bytes: int = 0,
         att_slots: int = 0,
         row_offsets: bool = False,
-        arena_rows_from_graph_grid: bool = False,
         att_copy_max_bytes: int = 0,
         max_companions: int = 3,
     ) -> None:
@@ -1778,31 +1776,6 @@ class WholeEulerCFMGraphWrapper:
         if pad_max_rows is None:
             pad_max_rows = self.micro_batch_size // 4
         self.pad_max_rows = max(0, int(pad_max_rows))
-        self.arena_rows_from_graph_grid = bool(arena_rows_from_graph_grid)
-        # Parse VLLM_OMNI_CFM_GRAPH_GRID once at initialization
-        grid_raw = os.environ.get("VLLM_OMNI_CFM_GRAPH_GRID")
-        if grid_raw:
-            try:
-                parsed_grid = sorted({int(x) for x in grid_raw.split(",") if x.strip()})
-                filtered_batches = [b for b in parsed_grid if 0 < b <= self.micro_batch_size]
-                self._configured_graph_batches: list[int] = filtered_batches or [self.micro_batch_size]
-            except Exception:
-                logger.warning("Failed to parse VLLM_OMNI_CFM_GRAPH_GRID=%r; using powers of two", grid_raw)
-                self._configured_graph_batches = self._default_graph_batches()
-        else:
-            self._configured_graph_batches = self._default_graph_batches()
-
-        if self.arena_rows_from_graph_grid:
-            self._arena_rows = max(self._configured_graph_batches)
-            if self._arena_rows >= self.micro_batch_size:
-                logger.warning(
-                    "cfm_arena_rows_from_graph_grid is enabled, but the effective graph grid max (%d) "
-                    "is not smaller than micro_batch_size (%d); no arena memory will be saved",
-                    self._arena_rows,
-                    self.micro_batch_size,
-                )
-        else:
-            self._arena_rows = self.micro_batch_size
         # Largest steady cache length a caller announced; sizes the arena storage.
         self._att_capacity = 0
         self._reserved_frames = 0
@@ -1961,7 +1934,8 @@ class WholeEulerCFMGraphWrapper:
 
         return cur_x
 
-    def _default_graph_batches(self) -> list[int]:
+    def _graph_batches(self) -> list[int]:
+        """Native graph batch sizes: the powers of two below ``micro_batch_size``, and it."""
         sizes = []
         size = 1
         while size < self.micro_batch_size:
@@ -1969,14 +1943,6 @@ class WholeEulerCFMGraphWrapper:
             size *= 2
         sizes.append(self.micro_batch_size)
         return sizes
-
-    def _graph_batches(self) -> list[int]:
-        """Native graph batch sizes: the powers of two below ``micro_batch_size``, and it.
-
-        ``VLLM_OMNI_CFM_GRAPH_GRID`` (comma-separated sizes) pins them instead;
-        sizes above ``micro_batch_size`` are dropped.
-        """
-        return self._configured_graph_batches
 
     def _plan_groups(self, batch_size: int) -> list[tuple[int, int]]:
         """``(graph_batch, rows)`` replays that cover ``batch_size`` requests.
@@ -2002,8 +1968,6 @@ class WholeEulerCFMGraphWrapper:
                 break
             down_candidates = [size for size in sizes if size <= remainder]
             if not down_candidates:
-                # Configured grids without a singleton tier (e.g. VLLM_OMNI_CFM_GRAPH_GRID=16)
-                # must still handle batches smaller than the minimum tier (such as setup_batch).
                 groups.append((up, remainder))
                 break
             down = max(down_candidates)
@@ -2168,7 +2132,7 @@ class WholeEulerCFMGraphWrapper:
         # adding its width on top of the steady offset would hold ~300 frames
         # per row that nothing uses.
         capacity = max(offset + query_cap, max(offset, self._att_capacity) + 2 * self.query_bucket_frames)
-        rows = getattr(self, "_arena_rows", self.micro_batch_size)
+        rows = self.micro_batch_size
         if self.att_slots:
             # Streaming chunks run from the slot pool; the arena only holds
             # what reaches it (the prompt solve or fallback), not a steady batch.
