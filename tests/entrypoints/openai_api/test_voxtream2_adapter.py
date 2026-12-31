@@ -8,6 +8,7 @@ import pytest
 
 from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
 from vllm_omni.entrypoints.openai.tts_adapters.voxtream2 import Voxtream2Adapter
+from vllm_omni.model_executor.models.voxtream2 import voxtream2_utils
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -76,3 +77,25 @@ def test_remote_reference_audio_is_owned_and_cleaned(tmp_path):
     assert temporary_audio.path.is_file()
     temporary_audio.close()
     assert not temporary_audio.path.exists()
+
+
+def test_failed_reference_audio_write_is_cleaned(tmp_path, monkeypatch):
+    def fail_write(path, *args, **kwargs):
+        with open(path, "wb") as output:
+            output.write(b"partial")
+        raise OSError("partial write")
+
+    async def resolve_ref_audio(ref_audio):
+        return [0.0, 0.1, -0.1, 0.0], 16_000
+
+    monkeypatch.setattr(voxtream2_utils.sf, "write", fail_write)
+    with pytest.raises(OSError, match="partial write"):
+        asyncio.run(
+            voxtream2_utils.prepare_voxtream2_ref_audio_path(
+                "https://example.com/ref.wav",
+                resolve_ref_audio=resolve_ref_audio,
+                uploaded_speakers_dir=tmp_path,
+            )
+        )
+
+    assert list(tmp_path.iterdir()) == []

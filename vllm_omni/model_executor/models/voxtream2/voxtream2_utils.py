@@ -166,5 +166,9 @@ async def prepare_voxtream2_ref_audio_path(
         dir=str(uploaded_speakers_dir),
     )
     os.close(fd)
-    sf.write(tmp_path, ref_audio_wav, sr, format="WAV")
+    try:
+        sf.write(tmp_path, ref_audio_wav, sr, format="WAV")
+    except Exception:
+        os.unlink(tmp_path)
+        raise
     return tmp_path, TemporaryVoxtream2Audio(tmp_path)
