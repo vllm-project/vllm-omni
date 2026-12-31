@@ -8,7 +8,7 @@ import pytest
 
 from vllm_omni.worker import triton_attention_warmup
 from vllm_omni.worker.triton_attention_warmup import warm_up_triton_attention_prefill
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.warmup import is_warmup_request
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -96,7 +96,7 @@ def test_lone_prefill_reserves_native_kv_cache_groups(monkeypatch):
     for block_size in (8, 16):
         spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
         groups.append(KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)}))
-    disabled = []
+    disabled: list[bool] = []
     reservations = []
     outputs = []
     runner = SimpleNamespace(

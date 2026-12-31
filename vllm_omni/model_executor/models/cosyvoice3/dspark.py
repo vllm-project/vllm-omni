@@ -79,16 +79,18 @@ def ras_probabilities(
             1, history.clamp(0, logits.shape[-1] - 1).long(), valid.to(torch.int32)
         )
         rejected = (counts >= win_size * tau_r) & valid.any(dim=-1, keepdim=True)
-        # Sum in fp64: 1 - p(j) loses the remaining mass when a logit dominates.
         probability = full.double()
         initial = nucleus.double()
+        dominant = sorted_ids[:, :1]
+        redraw_logits = scores.scatter(1, dominant, -torch.inf)
+        has_other = torch.isfinite(redraw_logits).any(dim=-1, keepdim=True)
+        redraw_logits = torch.where(has_other, redraw_logits, scores)
+        redraw_dominant = rejected.gather(1, dominant) & has_other
         remaining = probability.sum(dim=-1, keepdim=True) - probability
-        dominant = probability.argmax(dim=-1, keepdim=True)
-        other_mass = probability.scatter(1, dominant, 0).sum(dim=-1, keepdim=True)
-        remaining = remaining.scatter(1, dominant, other_mass)
-        redraw_weight = torch.where(rejected & (remaining > 0), initial / remaining.clamp_min(1e-300), 0.0)
-        unchanged = initial.masked_fill(rejected & (remaining > 0), 0)
+        redraw_weight = torch.where(rejected.scatter(1, dominant, False), initial / remaining.clamp_min(1e-300), 0.0)
+        unchanged = initial.masked_fill(rejected.scatter(1, dominant, redraw_dominant), 0)
         result = unchanged + probability * (redraw_weight.sum(dim=-1, keepdim=True) - redraw_weight)
+        result += redraw_logits.softmax(dim=-1).double() * initial.gather(1, dominant) * redraw_dominant
         result = result.clamp_min(0)
         result = (result / result.sum(dim=-1, keepdim=True)).to(full.dtype)
     else:
@@ -137,10 +139,9 @@ def ras_verification_logits(
 
     states = sampler.sampling_states
     rows = expanded_idx_mapping.long()
-    top_k, top_p, _ = states.get_top_k_top_p(
+    top_k, top_p = states.get_top_k_top_p(
         expanded_idx_mapping,
         idx_mapping_np,
-        logits.shape[-1],
     )
     if top_k is None:
         top_k = torch.full_like(rows, default_top_k, dtype=torch.int32)

@@ -264,13 +264,25 @@ def thinker2talker_async_chunk(
         if max_tokens is not None:
             expected_total = logical_prompt_len + int(max_tokens)
 
-    new_positions = 1
+    next_stage_prompt_len: int | None = 1
     if native_talker:
-        # A timeline of length L needs L-1 engine positions (the NeMo loop
-        # starts at t=1), so grow by new_len - previous_len against a baseline
-        # of logical_prompt_len for the first chunk. Under the duplex drip
-        # above this is exactly 1 per chunk.
-        new_positions = max(len(timeline) - max(last_len, logical_prompt_len), 1)
+        if is_duplex:
+            # The duplex native talker prewarms its placeholder prompt to
+            # hf_overrides.async_chunk_prewarm_prompt_len (== talker_init_len)
+            # so the speaker-prompt prefill runs as one chunked prefill at
+            # session start. Emitting next_stage_prompt_len=1 would cause
+            # MRv2's scheduling coordinator to shrink those uncomputed
+            # placeholders to 1 before step 0, dripping the prefill one
+            # position per 80 ms frame. Leaving it unset preserves the
+            # prewarmed prompt length across coalesced chunks and multi-step
+            # chunked prefill, while legacy chunk transfer still appends one
+            # placeholder per chunk via ids.prompt=[0].
+            next_stage_prompt_len = None
+        else:
+            # A timeline of length L needs L-1 engine positions (the NeMo loop
+            # starts at t=1), so grow by new_len - previous_len against a
+            # baseline of logical_prompt_len for the first chunk.
+            next_stage_prompt_len = max(len(timeline) - max(last_len, logical_prompt_len), 1)
 
     return OmniPayloadStruct(
         ids=IdsStruct(all=timeline, prompt=[0]),
@@ -280,9 +292,10 @@ def thinker2talker_async_chunk(
             finished=torch.tensor(bool(is_finished and not is_duplex), dtype=torch.bool),
             num_processed_tokens=logical_prompt_len,
             # Vendored talker: one placeholder position per chunk (it drains
-            # all new timeline tokens model-side). Native talker: one position
-            # PER NEW TOKEN (see native_talker above).
-            next_stage_prompt_len=new_positions,
+            # all new timeline tokens model-side). Native talker: unset in
+            # duplex so MRv2 keeps the prewarmed speaker-prompt length; one
+            # position per new token otherwise.
+            next_stage_prompt_len=next_stage_prompt_len,
             codec_streaming=is_duplex,
             request_id=request_id if is_duplex else None,
             expected_total_tokens=expected_total,
@@ -340,11 +353,6 @@ def talker2code2wav_async_chunk(
         pending_prompt_len = state.get("nvc_prompt_len")
     if not isinstance(codes, torch.Tensor) or codes.numel() == 0:
         if not stream_finished:
-            # Returning ``None`` at a resumable segment boundary makes the
-            # generic chunk adapter synthesize ``is_segment_finished=True``.
-            # Stage 2 then stops polling after the first 80 ms wake.  An
-            # explicit non-terminal empty payload consumes this connector
-            # sequence number without closing the long-lived codec stream.
             if codec_streaming:
                 return _empty_streaming_payload(request_id=request_id)
             return None
@@ -578,9 +586,6 @@ def talker2code2wav_full_payload(
     audio = audio[max(int(prompt_len) - 1, 0) :]
     if audio.shape[0] == 0:
         return _empty_finished_payload()
-    # 2-D [frames, Q] payload: the chunk/full-payload transfer adapters route
-    # >=2-D tensors through the payload channel (1-D would be coerced into
-    # prompt token ids and dropped from the info merge).
     return OmniPayloadStruct(
         codes=CodesStruct(audio=audio.detach().to(dtype=torch.long, device="cpu")),
         meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),

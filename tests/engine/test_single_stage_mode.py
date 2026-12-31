@@ -1093,6 +1093,20 @@ class TestSingleStageInitialization:
         assert [replica.stage_cfg.runtime.devices for replica in replicas] == ["0", "1"]
         assert [replica.metadata.runtime_cfg for replica in replicas] == [{"devices": "0"}, {"devices": "1"}]
 
+    def test_distributed_llm_allows_intra_replica_dp(self, mocker: MockerFixture):
+        runtime = self._build_runtime([_make_stage_cfg(0)], stage_id_filter=0)
+        config = mocker.Mock()
+        config.parallel_config.data_parallel_size = 2
+        plan = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=config)
+        mocker.patch.object(runtime, "_prepare_stage_plans", return_value=[plan])
+        mocker.patch.object(runtime, "_start_omni_master_server")
+        initialize = mocker.patch.object(runtime, "_initialize_stage_replicas", return_value={})
+        mocker.patch.object(runtime, "_finalize_initialized_stages")
+
+        runtime.initialize()
+
+        initialize.assert_called_once()
+
     def test_initialize_stages_calls_master_server_only_in_single_stage_mode(self, mocker: MockerFixture):
         import vllm_omni.engine.stage_runtime as runtime_mod
 
