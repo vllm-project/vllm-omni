@@ -1175,29 +1175,36 @@ def test_sample_decision_batch_matches_single_row_and_flags_nonfinite():
     assert batched[3] == sampler.decision(logits[3], opts[3], [], None) == sampler.listen
 
 
+@pytest.mark.parametrize(("seed", "expected"), [(0, 2), (1, 5)])
+def test_sample_text_batch_bf16_boundary_is_shift_invariant(seed, expected):
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    options = DuplexOptions(temperature=1.0, top_k=3, top_p=1.0, sampling_dtype="model")
+    logits = torch.full((2, 10), -torch.inf, dtype=torch.bfloat16)
+    logits[:, [sampler.chunk_eos, 5]] = 0
+    logits[1] += 256
+    generators = [torch.Generator().manual_seed(seed) for _ in range(2)]
+    assert sampler.sample_text_batch(logits, [0, 1], options, [[], []], (), generators) == [expected, expected]
+    assert torch.equal(generators[0].get_state(), generators[1].get_state())
+
+
 def test_sample_text_batch_respects_chunk_eos_penalties_ties_and_generators():
     sampler = UnitSampler(
         listen=0, speak=1, chunk_eos=2, turn_eos=3, forbidden=(4,), controls=frozenset({0, 1, 2, 3, 4})
     )
     opts = DuplexOptions(temperature=0.7, top_k=3, top_p=0.9, repetition_penalty=1.2, repetition_window_size=4)
 
-    # Row 0: dominant chunk_eos -> always selects chunk_eos.
-    # Row 1: repetition penalty flips winner from token 7 (5.0 / 2.0 = 2.5) to token 6 (3.5),
-    #        while forbidden token 4 (logit 100.0) is masked out.
-    # Row 2: exact top-k boundary tie at k=3 -> returns None for safe single-row fallback.
-    # Row 3: NaN logits -> returns None for safe single-row fallback.
     opts_pen = DuplexOptions(
         temperature=0.05, top_k=3, top_p=0.9, repetition_penalty=2.0, repetition_window_size=4, length_penalty=2.0
     )
     logits = torch.linspace(-20.0, -15.0, 10, dtype=torch.float32).repeat(4, 1)
     logits[0, sampler.chunk_eos] = 20.0
     logits[0, 5] = 1.0
-    logits[1, 4] = 100.0  # forbidden
-    logits[1, sampler.turn_eos] = 5.0  # length_penalty=2.0 -> 2.5 < token 6 (3.5)
-    logits[1, 7] = 5.0  # in history -> 5.0 / 2.0 = 2.5 < token 6 (3.5)
+    logits[1, 4] = 100.0
+    logits[1, sampler.turn_eos] = 5.0
+    logits[1, 7] = 5.0
     logits[1, 6] = 3.5
     logits[1, 8] = 0.0
-    logits[2, 5:10] = 5.0  # 4-way tie across top-k=3 boundary after penalizing token 5
+    logits[2, 5:10] = 5.0
     logits[3, 5] = float("nan")
 
     gens = [torch.Generator().manual_seed(10 + i) for i in range(4)]
@@ -1207,7 +1214,6 @@ def test_sample_text_batch_respects_chunk_eos_penalties_ties_and_generators():
     assert out[2] is None
     assert out[3] is None
 
-    # float32 + top_k=1 returns None to preserve greedy _draw without consuming generator state.
     g_greedy = torch.Generator().manual_seed(7)
     before_state = g_greedy.get_state().clone()
     assert sampler.sample_text_batch(
@@ -1215,13 +1221,11 @@ def test_sample_text_batch_respects_chunk_eos_penalties_ties_and_generators():
     ) == [None]
     assert torch.equal(g_greedy.get_state(), before_state)
 
-    # model sampling_dtype preserves bfloat16 logits cleanly.
     bf_logits = torch.linspace(-20.0, -10.0, 10, dtype=torch.bfloat16).unsqueeze(0)
     bf_logits[0, 6] = 12.0
     bf_opts = DuplexOptions(temperature=0.5, top_k=3, top_p=0.5, sampling_dtype="model")
     assert sampler.sample_text_batch(bf_logits, [0], bf_opts, [[]], (), [torch.Generator().manual_seed(1)]) == [6]
 
-    # Verify per-row generator isolation: identical rows + identical seeds produce identical draws.
     torch.manual_seed(0)
     row_logits = torch.randn(1, 16, dtype=torch.float32)
     row_logits[0, sampler.chunk_eos] = -10.0

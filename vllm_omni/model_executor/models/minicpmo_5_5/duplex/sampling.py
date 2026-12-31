@@ -339,9 +339,7 @@ class UnitSampler:
         values.index_fill_(1, _control_index(blocked, device), -torch.inf)
 
         row_max = values.max(dim=-1).values
-        # Exact marginal probability of drawing chunk_eos from softmax(values).
-        lse = torch.logsumexp(values, dim=-1)
-        p_ce = torch.exp(values[:, self.chunk_eos] - lse)
+        p_ce = values.softmax(-1)[:, self.chunk_eos]
 
         values.index_fill_(1, _control_index((self.chunk_eos, *self.forbidden), device), -torch.inf)
 
@@ -350,7 +348,6 @@ class UnitSampler:
             dedup = [sorted(set(h[-win:])) if h else [] for h in histories]
             max_h = max((len(h) for h in dedup), default=0)
             if max_h > 0:
-                # Pad with chunk_eos (already -inf and never in history) to prevent index collisions.
                 pad_tok = self.chunk_eos
                 ids_grid = [h + [pad_tok] * (max_h - len(h)) for h in dedup]
                 valid_grid = [[True] * len(h) + [False] * (max_h - len(h)) for h in dedup]
@@ -375,7 +372,6 @@ class UnitSampler:
         needs_cpu_probs = any(gen is None or gen.device.type == "cpu" for gen in generators)
         probs_cpu = probs_final.cpu() if needs_cpu_probs else None
         idx_cpu = ti.cpu()
-        # Pack scalar per-row status into one compact D2H transfer.
         meta_cpu = torch.stack((p_ce.float(), finite_ok.float(), has_tie.float()), dim=-1).cpu().tolist()
 
         results: list[int | None] = []
