@@ -202,15 +202,20 @@ def test_mhc_token_limits(monkeypatch, rows, supported):
         assert model._use_npu_mhc_kernels(s) is supported
 
 
+@pytest.mark.parametrize("rows", [65540, 87384])
 @torch.inference_mode()
-def test_mhc_pre_mix_above_65535_matches_eager():
+def test_mhc_pre_mix_above_65535_matches_eager(rows):
     from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
 
-    rows = 65540
     torch.manual_seed(42)
     s = torch.randn(rows, 4, 6144, dtype=torch.bfloat16, device="npu")
     gates = torch.randn(rows, 4, dtype=torch.bfloat16, device="npu")
-    expected = torch.einsum("tn,tnc->tc", gates.float(), s.float()).to(torch.bfloat16)
+    expected = torch.empty((rows, 6144), dtype=torch.bfloat16, device="npu")
+    for start in range(0, rows, 16384):
+        end = min(start + 16384, rows)
+        expected[start:end] = torch.einsum("tn,tnc->tc", gates[start:end].float(), s[start:end].float()).to(
+            torch.bfloat16
+        )
     actual = mhc_kernels.mhc_pre_mix(s, gates)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
