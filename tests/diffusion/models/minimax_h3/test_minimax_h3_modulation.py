@@ -371,9 +371,45 @@ class _CompactFakeNpuTensor(torch.Tensor):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    "opt_in,part,expected",
+    [
+        (None, "Ascend910_9382", "tiled"),
+        ("0", "Ascend910_9382", "tiled"),
+        ("true", "Ascend910_9382", "tiled"),
+        ("1", "Ascend910_9382", "compact"),
+        ("1", "Ascend910C", "whole_row"),
+    ],
+)
+def test_compact_dispatch_requires_explicit_opt_in_and_supported_part(monkeypatch, opt_in, part, expected):
+    mod = indexed_modulation
+    if opt_in is None:
+        monkeypatch.delenv("VLLM_OMNI_NPU_COMPACT_MODULATION", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_NPU_COMPACT_MODULATION", opt_in)
+    monkeypatch.setattr(mod, "_NPU_COMPACT_DISABLED", False)
+    monkeypatch.setattr(mod, "_NPU_TILED_SOC_VERIFIED", {})
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda index: part), raising=False)
+    monkeypatch.setattr(mod, "_supports_eagle_indexed_gate_norm_modulate", lambda *args: False)
+    launch = Mock()
+    monkeypatch.setattr(mod, "_launch_row_chunks", launch)
+    x = torch.zeros(2, 5376, dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    indices = torch.zeros(2, dtype=torch.long).as_subclass(_CompactFakeNpuTensor)
+    _indexed_gate_rms_norm_scale_shift_impl(x, x, x, x[0], x, x, indices, 1e-6)
+    kernels = {
+        "tiled": mod._indexed_gate_rms_norm_scale_shift_npu_kernel,
+        "compact": mod._indexed_gate_rms_norm_scale_shift_compact_npu_kernel,
+        "whole_row": mod._indexed_gate_rms_norm_scale_shift_kernel,
+    }
+    launch.assert_called_once()
+    assert launch.call_args.args[0] is kernels[expected]
+
+
+@pytest.mark.cpu
 def test_compact_npu_guard_accepts_strided_chunk6_adaln_and_rejects_bad_layout(monkeypatch):
     from vllm_omni.diffusion.layers import indexed_modulation as mod
 
+    monkeypatch.setenv("VLLM_OMNI_NPU_COMPACT_MODULATION", "1")
     monkeypatch.setattr(mod, "_NPU_COMPACT_DISABLED", False)
     monkeypatch.setattr(mod, "_npu_tiled_soc_verified", lambda device: True)
     h = 5376
@@ -398,6 +434,7 @@ def test_compact_npu_guard_accepts_strided_chunk6_adaln_and_rejects_bad_layout(m
 def test_compact_npu_dispatch_and_launch_failure_fallback(monkeypatch):
     from vllm_omni.diffusion.layers import indexed_modulation as mod
 
+    monkeypatch.setenv("VLLM_OMNI_NPU_COMPACT_MODULATION", "1")
     monkeypatch.setattr(mod, "_NPU_COMPACT_DISABLED", False)
     monkeypatch.setattr(mod, "_supports_eagle_indexed_gate_norm_modulate", lambda dev, h: False)
     monkeypatch.setattr(mod, "_npu_tiled_soc_verified", lambda dev: True)
@@ -437,6 +474,7 @@ def test_compact_npu_dispatch_and_launch_failure_fallback(monkeypatch):
 def test_compact_npu_retries_all_rows_after_a_late_chunk_failure(monkeypatch):
     mod = indexed_modulation
     monkeypatch.setattr(mod, "_MAX_1D_GRID_SIZE", 3)
+    monkeypatch.setenv("VLLM_OMNI_NPU_COMPACT_MODULATION", "1")
     monkeypatch.setattr(mod, "_NPU_COMPACT_DISABLED", False)
     monkeypatch.setattr(mod, "_supports_eagle_indexed_gate_norm_modulate", lambda *args: False)
     monkeypatch.setattr(mod, "_npu_tiled_soc_verified", lambda device: True)

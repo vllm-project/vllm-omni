@@ -10,6 +10,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -454,11 +455,12 @@ def _can_use_npu_compact_gate_rms_mod(
     scale: torch.Tensor,
     hidden_size: int,
 ) -> bool:
-    """Restrict compact dispatch to the existing tiled SoC allowlist and supported layouts."""
+    """Check compact opt-in, device, dtype, and layout."""
     return (
         not _NPU_COMPACT_DISABLED
         and hidden_size == 3 * _NPU_TILED_BLOCK
         and residual.device.type == "npu"
+        and envs.VLLM_OMNI_NPU_COMPACT_MODULATION
         and residual.dtype == torch.bfloat16
         and branch.dtype == torch.bfloat16
         and residual.stride(-1) == 1
@@ -494,7 +496,7 @@ def _npu_tiled_soc_verified(device: torch.device) -> bool:
     verified = name.startswith(_NPU_TILED_VERIFIED_SOC_PREFIXES)
     _NPU_TILED_SOC_VERIFIED[index] = verified
     logger.info(
-        "NPU modulation kernel: part '%s' uses the %s kernel",
+        "NPU modulation kernel: part '%s' defaults to the %s kernel",
         name,
         "tiled" if verified else "whole-row",
     )
