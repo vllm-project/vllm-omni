@@ -210,14 +210,19 @@ def _from_torch() -> list[Device]:
     if musa:
         return musa
 
-    if torch.cuda.is_available():
-        kind = "rocm" if getattr(torch.version, "hip", None) else "cuda"
-        count = torch.accelerator.device_count()
-        devices = []
-        for index in range(count):
-            properties = torch.cuda.get_device_properties(index)
-            devices.append(Device(kind=kind, name=properties.name, total_mib=properties.total_memory // (1024 * 1024)))
-        return devices
+    try:
+        if torch.cuda.is_available():
+            kind = "rocm" if getattr(torch.version, "hip", None) else "cuda"
+            count = torch.accelerator.device_count()
+            devices = []
+            for index in range(count):
+                properties = torch.cuda.get_device_properties(index)
+                devices.append(
+                    Device(kind=kind, name=properties.name, total_mib=properties.total_memory // (1024 * 1024))
+                )
+            return devices
+    except Exception as exc:
+        logger.debug("CUDA/ROCm probe failed: %s", exc)
 
     for kind in ("npu", "xpu"):
         devices = _torch_devices(torch, kind)

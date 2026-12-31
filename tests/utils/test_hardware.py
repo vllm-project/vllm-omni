@@ -155,6 +155,22 @@ def test_torch_probe_failure_degrades_to_cpu(monkeypatch):
     assert (device.kind, device.total_mib) == ("cpu", 32 * hardware.MIB_PER_GIB)
 
 
+def test_cuda_probe_failure_degrades_to_cpu(monkeypatch):
+    """A broken or older torch CUDA stack must not crash doctor."""
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: True),
+        version=types.SimpleNamespace(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(hardware, "_from_nvidia_smi", lambda: [])
+    monkeypatch.setattr(hardware.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(hardware, "_cpu_memory_mib", lambda: 32 * hardware.MIB_PER_GIB)
+
+    (device,) = hardware.detect_devices()
+
+    assert (device.kind, device.total_mib) == ("cpu", 32 * hardware.MIB_PER_GIB)
+
+
 def test_hidden_gpu_falls_through_to_the_cpu(monkeypatch):
     """With every card hidden, doctor must describe the machine it can actually use."""
     monkeypatch.setattr(hardware, "_from_nvidia_smi", lambda: [])

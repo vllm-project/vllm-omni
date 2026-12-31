@@ -139,7 +139,7 @@ No variant documents a minimum in this band; 3 already fit at 8 GiB or below.
 | 160 | `openbmb/MiniCPM-o-5_5` | thinker | bf16 | cuda | h100, h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
 | 160 | `openbmb/MiniCPM-o-5_5` | turn | bf16 | cuda | h100, h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
 | 202 | `MiniMaxAI/MiniMax-H3` | default | bf16 | not declared | - | T2VA - Text, FL2VA - First Frame, FL2VA - First + Last, Ref2VA - Image, Ref2VA - Image + Audio, Ref2VA - Video / Mixed | <gh-file:recipes/models/MiniMaxAI/MiniMax-H3.yaml> |
-| 240 | `openbmb/MiniCPM-o-5_5` | duplex | bf16 | cuda | h100, h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
+| 240 | `openbmb/MiniCPM-o-5_5` | duplex | bf16 | cuda | h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
 | 424 | `sand-ai/MAGI-2` | nvfp4 | nvfp4 | cuda | b200, b300, rtx_pro_6000_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |
 | 670 | `sand-ai/MAGI-2` | fp8 | fp8 | cuda | h100, h200, b200, b300, rtx_pro_6000_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |
 | 685 | `sand-ai/MAGI-2` | mxfp8 | mxfp8 | cuda | h100, h200, b200, b300, rtx_pro_6000_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |

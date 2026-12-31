@@ -1111,7 +1111,6 @@
     ],
     "memory_kind": "dedicated",
     "hardware": [
-      "h100",
       "h200",
       "b200",
       "gb200",
