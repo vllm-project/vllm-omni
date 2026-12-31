@@ -171,6 +171,21 @@ def test_encoder_rejects_invalid_initial_sample_rate(sample_rate) -> None:
     assert encoder.audio_sample_rate is None
 
 
+def test_encoder_rejects_audio_before_first_video_frame() -> None:
+    encoder = FragmentedMP4VideoEncoder(fps=24)
+    empty = np.empty((3, 0, 16, 16), dtype=np.uint8)
+    with pytest.raises(ValueError, match="before the first video frame"):
+        encoder.encode(empty, _sine(2400, rate=24000), audio_sample_rate=24000)
+    assert encoder.audio_sample_rate is None
+
+    stream = encoder.encode(_frames(6), _sine(8000), audio_sample_rate=32000)
+    stream += encoder.close()
+    assert encoder.audio_sample_rate == 32000
+    streams, frames, samples = _probe(stream)
+    assert (streams, frames) == (2, 6)
+    assert 8000 <= samples <= 8000 + 2 * 1024
+
+
 def test_encoder_rejects_late_audio_before_advancing_video() -> None:
     encoder = FragmentedMP4VideoEncoder(fps=24)
     stream = encoder.encode(_frames(17))

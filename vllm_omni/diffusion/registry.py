@@ -298,6 +298,7 @@ _DIFFUSION_MODELS = {
         "pipeline_gr00t",
         "Gr00tN1d7Pipeline",
     ),
+    "DM1FlashPipeline": ("dm1_flash", "pipeline_dm1_flash", "DM1FlashPipeline"),
     "Pi0Pipeline": (
         "pi.pi0",
         "pipeline_pi0",
@@ -452,6 +453,11 @@ _DIFFUSION_MODELS = {
         "magi2",
         "pipeline_magi2",
         "Magi2Pipeline",
+    ),
+    "Magi2VideoPipeline": (
+        "magi2",
+        "pipeline",
+        "Magi2VideoPipeline",
     ),
     "KyutaiAuraPipeline": (
         "kyutai_aura",
@@ -627,6 +633,7 @@ _NO_CACHE_ACCELERATION = {
     # DiT-style ``.transformer`` block list, so cache_dit / tea_cache cannot apply
     # to it; list it here so a stray cache_backend override disables gracefully
     # instead of erroring.
+    "DM1FlashPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     # SAM3 is a single forward pass with no denoising steps to cache.
@@ -922,6 +929,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "MingImagePipeline": "get_ming_image_post_process_func",
     "MingImageDiffusionPipeline": "get_ming_image_post_process_func",
     "InternVLAA1Pipeline": "get_internvla_a1_post_process_func",
+    "DM1FlashPipeline": "get_dm1_flash_post_process_func",
     "Pi0Pipeline": "get_pi0_post_process_func",
     "Pi05Pipeline": "get_pi05_post_process_func",
     "LongCatImageEditPipeline": "get_longcat_image_post_process_func",
@@ -945,6 +953,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "SanaVideoPipeline": "get_sana_video_post_process_func",
     "SanaImageToVideoPipeline": "get_sana_video_i2v_post_process_func",
     "Magi2Pipeline": "get_magi2_post_process_func",
+    "Magi2VideoPipeline": "get_magi2_video_post_process_func",
     "KyutaiAuraPipeline": "get_kyutai_aura_post_process_func",
     "SeedVR2Pipeline": "get_seedvr2_post_process_func",
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
@@ -1007,6 +1016,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "InvokerRenderPipeline": "get_invoker_render_pre_process_func",
     "OmniGen2Pipeline": "get_omnigen2_pre_process_func",
     "HeliosPipeline": "get_helios_pre_process_func",
+    "Magi2VideoPipeline": "get_magi2_video_pre_process_func",
     "HeliosPyramidPipeline": "get_helios_pre_process_func",
     "HunyuanVideo15ImageToVideoPipeline": "get_hunyuan_video_15_i2v_pre_process_func",
     "LingBotVideoPipeline": "get_lingbot_video_pre_process_func",

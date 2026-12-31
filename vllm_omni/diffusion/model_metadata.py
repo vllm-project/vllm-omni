@@ -89,6 +89,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "LTX2TextToAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
+    "DM1FlashPipeline": DiffusionModelMetadata(final_output_type="actions"),
     "Praxis1Pipeline": DiffusionModelMetadata(final_output_type="actions"),
     "HyNomasPipeline": DiffusionModelMetadata(final_output_type="video"),
     "HyNomasModularPipeline": DiffusionModelMetadata(final_output_type="video"),
@@ -206,6 +207,16 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
+        final_output_type="video",
+    ),
+    # The released MAGI-2: a first frame plus ordered image / video / audio
+    # references (``ref_N`` in the prompt); MAX_REFERENCE_IMAGES in
+    # magi2/references.py, and one more image for the first frame.
+    "Magi2VideoPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        supports_latent_mask_editing=True,
+        max_multimodal_image_inputs=51,
+        supports_mixed_reference_inputs=True,
         final_output_type="video",
     ),
     "KyutaiAuraPipeline": DiffusionModelMetadata(

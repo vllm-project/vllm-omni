@@ -160,6 +160,17 @@ as a contiguous batch-by-KV-head tensor with identical values.
 Unsupported metadata must not silently switch a quantized call to SDPA.
 See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
 
+MAGI-2 selects RF-v2 for BF16 by default and RF-v3 for mixed precision.
+It uses mode 0 for BF16 and mode 6 for mixed precision with external sinks.
+Generic RainFusion retains its existing precision defaults.
+MAGI-2 uses the standard self-attention config and keeps its THD
+custom kernel, distributed execution and sink normalization. With RainFusion
+selected, only the trimmed self-attention block delegates to MindIE-SD
+through the same RainFusion function as MiniMax-H3 and Wan. The MAGI-2
+pipeline resolves a single RainFusionConfig at initialization. The shared
+function delegates RF-v2 and RF-v3 kernel selection to MindIE-SD. Generic
+RainFusion keeps its equal-head input checks and single output.
+
 ## Model integration contract
 
 Each diffusion attention call declares a stable role and, when appropriate, a

@@ -16,12 +16,10 @@ Test pipeline mode (e.g. test-merge.yml, test-nightly.yml, test-weekly.yml):
     prefixes). Filtering applies on **PR label** uploads and on post-merge
     release-line L3 uploads (``main`` or a ``release/vX.Y.Z`` branch). Scheduled
     release-line uploads that pass ``--all`` (NIGHTLY/WEEKLY) or ``--e2e``
-    keep every selected job and still strip
-    the field. A diff limited to the pipeline YAML being uploaded or to paths
-    under ``source_filter_fallback`` keeps every job, even if a job lists a
-    shared path. For mixed diffs, narrow coverage only when a non-fallback file
-    matches a job-key prefix; unrelated files must not reduce fallback coverage.
-    List used shared helpers in job dependencies so mixed diffs retain their consumers.
+    keep full coverage of the selected tests. CUDA Ready routes the CPU
+    tests by directory and runs only the Simple Test group on an unmatched diff.
+    Other pipelines keep every job for edits to their own YAML or to paths
+    under source_filter_fallback unless a different path selects a job.
   - Expand uploader-only ``mirror_hardwares`` into ``agents`` (+ optional ``image``
     for NPU) + ``plugins`` + ``retry`` (see ci_mirror_hardwares.yml).
   - ``automatic_shard: true`` is uploader-only. Before planning, the uploader
@@ -700,6 +698,7 @@ def _process_test_steps(
     changed_files: list[str] | None,
     *,
     expand_mirror_hardwares: bool = True,
+    disable_fail_fast: bool = False,
 ) -> list[Any]:
     """Drop steps by ``source_file_dependencies`` when *changed_files* is set; always strip that field."""
     processed: list[Any] = []
@@ -722,6 +721,7 @@ def _process_test_steps(
                 nested,
                 changed_files,
                 expand_mirror_hardwares=expand_mirror_hardwares,
+                disable_fail_fast=disable_fail_fast,
             )
             if not kept_nested:
                 _log(f"omit empty group {_get_step_label(step)!r}")
@@ -732,6 +732,8 @@ def _process_test_steps(
             continue
 
         leaf = {key: value for key, value in step.items() if key != "source_file_dependencies"}
+        if disable_fail_fast:
+            leaf.pop("cancel_on_build_failing", None)
         # AMD nightly filtering uses this mode. It must not plan CUDA shards or
         # download timing artifacts; the CUDA uploader does that while rendering.
         if not expand_mirror_hardwares:
@@ -792,12 +794,18 @@ def _render_test_pipeline(
         return doc
     if e2e_only:
         steps = _select_e2e_group_steps(steps)
-    changed_files = _apply_source_filter_fallback(
+    steps, changed_files = _select_source_steps(
         steps,
         changed_files,
         pipeline_path=pipeline_path,
     )
-    steps = _process_test_steps(steps, changed_files)
+    weekly_ready_e2e = (
+        e2e_only
+        and os.environ.get("WEEKLY") == "1"
+        and pipeline_path is not None
+        and pipeline_path.name == "test-ready.yml"
+    )
+    steps = _process_test_steps(steps, changed_files, disable_fail_fast=weekly_ready_e2e)
     return {**doc, "steps": steps}
 
 
@@ -844,16 +852,27 @@ def _source_filter_fallback_reason(
     return None
 
 
-def _apply_source_filter_fallback(
+CUDA_SIMPLE_GROUP = "Simple Test"
+
+
+def _select_source_steps(
     steps: list[Any],
     changed_files: list[str] | None,
     *,
     pipeline_path: Path | None,
     extra_fallback_prefixes: tuple[str, ...] = (),
-) -> list[str] | None:
-    """Keep all jobs for routing-only diffs unless another changed path selects a job."""
+) -> tuple[list[Any], list[str] | None]:
+    """Apply the upload's fallback before expanding hardware and planning shards."""
     if changed_files is None or pipeline_path is None:
-        return changed_files
+        return steps, changed_files
+    if pipeline_path.parts[-2:] == ("cuda", "test-ready.yml"):
+        if _any_source_dependency_match(steps, changed_files):
+            return steps, changed_files
+        groups = [step for step in steps if isinstance(step, dict) and step.get("group") == CUDA_SIMPLE_GROUP]
+        if not groups:
+            raise ValueError(f"missing {CUDA_SIMPLE_GROUP!r} fallback group in {pipeline_path}")
+        _log("no CUDA Ready source matches; run the Simple Test group")
+        return groups, None
 
     bypass = _source_filter_fallback_reason(
         changed_files,
@@ -861,7 +880,7 @@ def _apply_source_filter_fallback(
         extra_fallback_prefixes=extra_fallback_prefixes,
     )
     if bypass is None:
-        return changed_files
+        return steps, changed_files
 
     pipeline_rel = _repo_relative_posix(pipeline_path)
     fallback_prefixes = [*_source_filter_fallback_prefixes(), *extra_fallback_prefixes]
@@ -869,10 +888,10 @@ def _apply_source_filter_fallback(
         path for path in changed_files if path != pipeline_rel and not _match_source_file([path], fallback_prefixes)
     ]
     if _any_source_dependency_match(steps, non_fallback_files):
-        return changed_files
+        return steps, changed_files
 
     _log(f"keep all jobs (no non-fallback source_file_dependencies match; bypassed by {bypass})")
-    return None
+    return steps, None
 
 
 def filter_pipeline_by_source_dependencies(
@@ -886,7 +905,7 @@ def filter_pipeline_by_source_dependencies(
     steps = doc.get("steps")
     if not isinstance(steps, list):
         return doc
-    changed_files = _apply_source_filter_fallback(
+    steps, changed_files = _select_source_steps(
         steps,
         changed_files,
         pipeline_path=pipeline_path,
@@ -912,10 +931,8 @@ def _changed_files_for_source_filter(
 
     ``--all`` / ``--e2e`` disable filtering (scheduled NIGHTLY/WEEKLY full
     uploads and weekly E2E sweeps). Post-merge release-line L3 (``main`` or
-    ``release/vX.Y.Z``) and PR-label uploads filter against the commit/PR diff. Pipeline YAML /
-    ``source_filter_fallback`` matches are applied later in
-    ``_render_test_pipeline`` when no non-fallback file matches a job-key prefix.
-    Otherwise, normal filtering uses all changed files, including shared helpers.
+    ``release/vX.Y.Z``) and PR-label uploads filter against the commit/PR diff. The
+    uploader applies pipeline-specific fallbacks after selecting the test tier.
     """
     if force_all or e2e_only:
         return None
@@ -1128,7 +1145,7 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
     missing = None
     for part in selectors:
         try:
-            resolved.append(_resolve_comment_job(part, bootstrap_path, required_tier=required_tier))
+            resolved.extend(_resolve_comment_jobs(part, bootstrap_path, required_tier=required_tier))
         except _MissingJobError as exc:
             if required_tier is None:
                 raise
@@ -1168,9 +1185,9 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
     return yaml.safe_dump({**metadata[0], "steps": [*images.values(), *jobs]}, sort_keys=False, width=4096)
 
 
-def _resolve_comment_job(
+def _resolve_comment_jobs(
     selector: str, bootstrap_path: Path, *, required_tier: str | None = None
-) -> tuple[str, dict[str, Any], Path, dict[str, Any]]:
+) -> list[tuple[str, dict[str, Any], Path, dict[str, Any]]]:
     platform = _get_bootstrap_platform(bootstrap_path)
     tiers = (required_tier,) if required_tier is not None else _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
@@ -1194,6 +1211,8 @@ def _resolve_comment_job(
                     step.pop("depends_on")
                     matches.append((doc, path, step))
                 continue
+            if platform == "cuda" and tier == "ready" and selector == entry["group"] == CUDA_SIMPLE_GROUP:
+                matches.append((doc, path, entry))
             for step in entry.get("steps", []):
                 if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
                     matches.append((doc, path, step))
@@ -1205,7 +1224,8 @@ def _resolve_comment_job(
             f"multiple {platform.upper()} PR steps match {selector!r}; "
             "use a unique step key or prefix the label with its tier/"
         )
-    return selector, *matches[0]
+    doc, path, match = matches[0]
+    return [(selector, doc, path, job) for job in match.get("steps", [match])]
 
 
 def _render_comment_job(
