@@ -248,6 +248,33 @@ def test_dynamic_caption_configuration(tmp_path, scene, mode, valid):
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        {"enable_cpu_offload": True},
+        {"enable_layerwise_offload": True},
+        {"enable_distributed_layerwise_offload": True},
+        {"enable_submodule_offload": True},
+        {"diffusion_offload_config": {"mode": "module", "components": ["dit"]}},
+        {"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}},
+    ],
+)
+def test_resolved_offload_requires_resident_weights(tmp_path, options):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import validate_config
+
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        enforce_eager=True,
+        max_num_seqs=1,
+        diffusion_attention_config={"default": {"backend": "TORCH_SDPA"}},
+        **options,
+    )
+    assert config.cpu_offload_enabled
+    with pytest.raises(ValueError, match="requires resident weights"):
+        validate_config(config)
+
+
+@pytest.mark.parametrize(
     "frames,session,start,end",
     [
         (4, "one", 0, False),

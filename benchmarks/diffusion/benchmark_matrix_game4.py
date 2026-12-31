@@ -87,6 +87,17 @@ def load_captions(path: Path | None, frames: int) -> dict[int, str]:
     raise ValueError("Caption file does not cover the requested frames")
 
 
+def validate_output_paths(args: argparse.Namespace) -> None:
+    """Reject output aliases before rendering or overwriting source artifacts."""
+    for output in (args.output.with_suffix(".npy"), args.output.with_suffix(".json")):
+        for source in (args.input, args.captions, args.compare):
+            if source is not None and (
+                output.resolve() == source.resolve()
+                or (output.exists() and source.exists() and output.samefile(source))
+            ):
+                raise ValueError(f"Output {output} aliases source artifact {source}")
+
+
 def peak_memory() -> dict[str, float]:
     return {
         "peak_allocated_gib": torch.accelerator.max_memory_allocated() / 1024**3,
@@ -230,6 +241,7 @@ def main() -> None:
     import vllm
 
     args = arguments()
+    validate_output_paths(args)
     video = np.load(args.input, mmap_mode="r")
     if (
         video.dtype != np.uint8

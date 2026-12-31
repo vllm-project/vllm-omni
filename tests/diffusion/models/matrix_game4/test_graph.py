@@ -12,9 +12,17 @@ from vllm_omni.diffusion.models.matrix_game4.graph import MatrixGraph
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
 
+@pytest.fixture(params=["default", "side"])
+def caller_stream(request):
+    api = torch.get_device_module()
+    stream = api.default_stream() if request.param == "default" else torch.Stream()
+    with api.stream(stream):
+        yield torch.accelerator.current_stream()
+
+
 @torch.inference_mode()
 @pytest.mark.parametrize("num_tokens", [405, 920])
-def test_graph_preserves_caller_stream_state_and_owned_outputs(num_tokens):
+def test_graph_preserves_caller_stream_state_and_owned_outputs(num_tokens, caller_stream):
     with set_current_vllm_config(VllmConfig()):
         caller = torch.accelerator.current_stream()
         state = torch.zeros(16, device="cuda")
@@ -26,6 +34,8 @@ def test_graph_preserves_caller_stream_state_and_owned_outputs(num_tokens):
 
         graph = MatrixGraph(advance, (state,), num_tokens=num_tokens)
         assert torch.accelerator.current_stream() == caller
+        assert graph.stream != caller
+        assert graph.stream != torch.get_device_module().default_stream()
         outputs = []
         for value in (1, 2, 3):
             outputs.append(graph(torch.full_like(state, value)))
@@ -37,7 +47,7 @@ def test_graph_preserves_caller_stream_state_and_owned_outputs(num_tokens):
 
 
 @torch.inference_mode()
-def test_decoder_graph_continuation():
+def test_decoder_graph_continuation(caller_stream):
     from vllm_omni.diffusion.models.matrix_game4.codec import MatrixCodec
     from vllm_omni.diffusion.models.wan2_2.taew2_2 import TAEW2DecodeState
 
@@ -61,6 +71,7 @@ def test_decoder_graph_continuation():
         outputs = [codec.decode_stream(value) for _ in range(3)]
         assert [v.item() for v in outputs] == [2.0, 3.0, 4.0]
         assert codec.decoder_state.frames_decoded == codec.decoder_state.chunks_decoded == 4
+        assert torch.accelerator.current_stream() == caller_stream
         codec.graphs["decode"].close()
 
 

@@ -1702,6 +1702,7 @@ class OmniDiffusionConfig:
         from vllm_omni.diffusion.weight_management.startup import is_unified
 
         offload_strategy = OffloadStrategy.NONE if is_unified(self) else materialize_legacy_offload_flags(self)
+        self._cpu_offload_enabled = offload_strategy is not OffloadStrategy.NONE
         # Match vLLM's config flow: parse entrypoint shorthands before the
         # config object is built, and keep a single runtime truth source.
         self.diffusion_attention_config = build_attention_config(self.diffusion_attention_config)
@@ -1904,6 +1905,11 @@ class OmniDiffusionConfig:
                     model_id,
                     self.model,
                 )
+
+    @property
+    def cpu_offload_enabled(self) -> bool:
+        """Whether the resolved configuration offloads weights to the CPU."""
+        return self._cpu_offload_enabled
 
     @property
     def is_single_file(self) -> bool:

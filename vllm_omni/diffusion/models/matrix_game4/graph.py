@@ -8,7 +8,6 @@ import torch
 from vllm.compilation.cuda_graph import CUDAGraphOptions
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.forward_context import BatchDescriptor
-from vllm.utils.torch_utils import current_stream
 
 from vllm_omni.platforms import current_omni_platform
 
@@ -23,9 +22,9 @@ class MatrixGraph:
     def __init__(
         self, run: Callable[..., torch.Tensor], preserve: tuple[torch.Tensor, ...] = (), *, num_tokens: int = 1
     ):
-        caller = torch.accelerator.current_stream()
-        self.stream = current_stream()
-        torch.accelerator.set_stream(caller)
+        # Capture must own a non-default stream even when the caller uses the
+        # default stream. Looking up the current stream does not create one.
+        self.stream = torch.Stream(device=torch.accelerator.current_stream().device)
         self.config = get_current_vllm_config()
         wrapper = current_omni_platform.get_graph_wrapper_cls()
         self.wrapper = wrapper(

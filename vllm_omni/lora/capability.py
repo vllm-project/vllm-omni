@@ -513,6 +513,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "LongCatVideoAvatarPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "MOSSImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Magi2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "MatrixGame4Pipeline": _not_capable("requires resident weights and rejects LoRA; no merged-LoRA contract"),
     "MingImageDiffusionPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "MingImageLayeredDiffusionPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "MingImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
