@@ -8,6 +8,7 @@ from functools import partial
 
 import pytest
 from prometheus_client import REGISTRY, CollectorRegistry, Counter, Gauge, generate_latest, multiprocess, values
+from pytest_mock import MockerFixture
 
 from vllm_omni.metrics import OmniPrometheusMetrics
 from vllm_omni.metrics import definitions as defs
@@ -360,28 +361,37 @@ class TestRequestLifecycleGauges:
         assert _sample_value(out, 'vllm_omni:num_requests_running{model_name="lifecycle-test-3"}') == 1.0
         assert _sample_value(out, 'vllm_omni:num_requests_waiting{model_name="lifecycle-test-3"}') == 2.0
 
-    def test_waiting_counter_change_refreshes_request_gauges(self, registry: CollectorRegistry) -> None:
+    def test_constructor_registers_waiting_counter_callback(
+        self, registry: CollectorRegistry, mocker: MockerFixture
+    ) -> None:
         from vllm_omni.entrypoints.omni_base import OmniBase
-        from vllm_omni.metrics.prometheus import OmniPrometheusMetrics, OmniRequestCounter
+        from vllm_omni.metrics.prometheus import OmniRequestCounter
 
         waiting_counter = OmniRequestCounter()
-
-        class _MetricsEngine:
-            def __init__(self, waiting: OmniRequestCounter) -> None:
-                self._running_counter = OmniRequestCounter()
-                self._engines_waiting_counter = waiting
-
-        obj = object.__new__(OmniBase)
-        obj.engine = _MetricsEngine(waiting_counter)
-        obj.prom_metrics = OmniPrometheusMetrics(model_name="lifecycle-test-4")
+        engine = mocker.Mock(
+            _running_counter=OmniRequestCounter(),
+            _engines_waiting_counter=waiting_counter,
+            stage_configs=[],
+            num_stages=0,
+            default_sampling_params_list=[],
+            async_chunk=False,
+        )
+        mocker.patch.object(OmniBase, "_create_engine", return_value=engine)
+        mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", return_value="lifecycle-test-4")
+        obj = OmniBase(model="lifecycle-test-4", output_modalities=["image"], log_stats=True)
         obj.request_states = {f"req-{index}": object() for index in range(3)}
 
         for _ in range(3):
             obj.engine._running_counter.increment()
-        waiting_counter.set_change_callback(lambda _value: obj._publish_request_gauges(len(obj.request_states)))
         obj._publish_request_gauges(3)
         waiting_counter.set(2)
 
         out = generate_latest(registry).decode()
         assert _sample_value(out, 'vllm_omni:num_requests_running{model_name="lifecycle-test-4"}') == 1.0
         assert _sample_value(out, 'vllm_omni:num_requests_waiting{model_name="lifecycle-test-4"}') == 2.0
+
+        waiting_counter.set(0)
+
+        out = generate_latest(registry).decode()
+        assert _sample_value(out, 'vllm_omni:num_requests_running{model_name="lifecycle-test-4"}') == 3.0
+        assert _sample_value(out, 'vllm_omni:num_requests_waiting{model_name="lifecycle-test-4"}') == 0.0
