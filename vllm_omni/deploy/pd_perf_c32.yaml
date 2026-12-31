@@ -1,6 +1,6 @@
 # MRv2 perf (2026-11-30): PD, max_num_seqs=32 on P and D. P(4-7)->D(8-11)->DiT(12-15)
 # P->D via MooncakeStoreConnector (master 50051); D->DiT via SharedMemoryConnector.
-# DiT records KV but self-computes (cat images).
+# DiT reuses the prompt KV from D over SharedMemoryConnector.
 pipeline: hunyuan_image3_pd
 async_chunk: false
 trust_remote_code: true

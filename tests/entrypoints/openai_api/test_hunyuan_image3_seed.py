@@ -19,9 +19,7 @@ def serving_chat():
     return object.__new__(OmniOpenAIServingChat)
 
 
-@pytest.mark.parametrize(
-    "pipeline_name", ["HUNYUAN_IMAGE3_PIPELINE", "HUNYUAN_IMAGE3_AR_PIPELINE", "HUNYUAN_IMAGE3_PD_PIPELINE"]
-)
+@pytest.mark.parametrize("pipeline_name", ["HUNYUAN_IMAGE3_PIPELINE", "HUNYUAN_IMAGE3_PD_PIPELINE"])
 @pytest.mark.parametrize("request_seed", [43, 0, None])
 def test_hunyuan_request_seed_uses_real_pipeline_ownership(serving_chat, pipeline_name, request_seed):
     from vllm_omni.config.omni_config import BaseVllmOmniStageConfig

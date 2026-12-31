@@ -9,6 +9,7 @@ vLLM can also probe the optional Mooncake EP backend for CUDA fused MoE.
 That independent probe must not load the KV connector.
 """
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -17,7 +18,6 @@ import pytest
 
 import vllm_omni.distributed as distributed
 from vllm_omni.distributed import omni_connectors
-from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -28,28 +28,29 @@ _LAZY_NAMES = (
 )
 
 
-def _run(code: str) -> subprocess.CompletedProcess:
+def _run(code: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(code)],
         capture_output=True,
         text=True,
         timeout=600,
+        env=env,
     )
 
 
 @pytest.mark.parametrize("module_name", ["vllm_omni", "vllm_omni.distributed"])
 def test_import_keeps_mooncake_connectors_lazy(module_name):
-    # NPU startup deliberately preloads the store before the vLLM patch chain
-    # to avoid the libmooncake_py.so dlopen conflict.  Those two modules are the
-    # only allowed imports; the connector wrappers themselves must stay lazy.
-    preloaded = repr({"mooncake.store", "mooncake._store"}) if current_omni_platform.is_npu() else "set()"
+    # The NPU PD bootstrap path intentionally preloads mooncake.store before the
+    # patch chain; strip its env marker so this guards ordinary/non-PD imports.
+    env = os.environ.copy()
+    env.pop("VLLM_MOONCAKE_BOOTSTRAP_PORT", None)
     proc = _run(
-        f"""
+        env=env,
+        code=f"""
         import importlib
         import sys
 
         ep_probe = {{"mooncake", "mooncake._ep", "mooncake.ep"}}
-        preloaded = {preloaded}
         connector_modules = (".mooncake_store_connector", ".mooncake_transfer_engine_connector")
         attempted_imports = []
 
@@ -65,13 +66,12 @@ def test_import_keeps_mooncake_connectors_lazy(module_name):
 
         sys.meta_path.insert(0, WatchConnectorImports())
         importlib.import_module({module_name!r})
-        attempted_imports = [name for name in attempted_imports if name not in preloaded]
-        leaked = [name for name in sys.modules if is_connector(name) and name not in preloaded]
+        leaked = [name for name in sys.modules if is_connector(name)]
         assert not attempted_imports and not leaked, (
             f"importing {module_name} attempted Mooncake connectors {{attempted_imports}} and loaded {{leaked}}"
         )
         print("OK")
-        """
+        """,
     )
     assert proc.returncode == 0, proc.stderr
     assert "OK" in proc.stdout

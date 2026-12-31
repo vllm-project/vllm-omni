@@ -1355,6 +1355,7 @@ async def test_pd_decode_replays_processed_prefill_prompt(orchestrator_factory) 
         assert decode_request.model_intermediate_buffer == {"image_span": [4, 8]}
         assert decode_request.additional_information is not None
         assert decode_request.additional_information.entries["meta.height"].scalar_data == 512
+        assert req_state.pd_prefill_prompt is None
         assert decode_request.sampling_params.extra_args["kv_transfer_params"] == {
             "transfer_id": "xfer-req-pd-replay",
             "remote_bootstrap_addr": "127.0.0.1:25201",

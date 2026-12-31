@@ -23,7 +23,6 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
-from vllm_omni.core.sched.output import OmniNewRequestData
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.orchestrator import Orchestrator
 from vllm_omni.engine.pd_continuation import (
@@ -32,7 +31,6 @@ from vllm_omni.engine.pd_continuation import (
     PDContinuation,
     apply_pd_sampling_intent,
     apply_pd_sampling_intent_to_pair,
-    initial_output_tokens,
     prepend_initial_output,
     validate_pd_sampling,
 )
@@ -75,11 +73,6 @@ def test_consumer_history_extends_sequence_without_claiming_kv_ready(length):
     req.num_computed_tokens = length  # Connector acknowledgement.
     assert req.all_token_ids[req.num_computed_tokens] == 791
     assert req.num_tokens - req.num_computed_tokens == 1
-    data = OmniNewRequestData.from_request(req, ([1],))
-    assert data.prompt_token_ids == list(range(length))
-    assert data.initial_output_token_ids == [791]
-    data.initial_output_token_ids.append(42)
-    assert list(req.output_token_ids) == [791]
 
 
 def test_continuation_survives_wire_and_request_clone():
@@ -156,13 +149,11 @@ def test_history_is_preserved_after_recompute_preemption():
     req = _request()
     req.append_output_token_ids([1217, 596])
     req.num_computed_tokens = 0
-    assert initial_output_tokens(req) == [791, 1217, 596]
-    assert OmniNewRequestData.from_request(req, ([2, 3],)).initial_output_token_ids == [791, 1217, 596]
+    assert list(req.output_token_ids) == [791, 1217, 596]
 
 
 def test_non_pd_history_and_outputs_are_unchanged():
     req = OmniRequest("normal", [1, 2], SamplingParams(), None)
-    assert initial_output_tokens(req) == []
     assert prepend_initial_output(req, [791], False) == [791]
     assert req.num_output_tokens == 0
 

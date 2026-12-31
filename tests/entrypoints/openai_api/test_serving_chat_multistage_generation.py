@@ -504,8 +504,8 @@ def test_build_multistage_generation_inputs_tokenizer_path_emits_prompt_token_id
         assert img_count == n, f"N={n}: expected {n} <img> token ids in prompt_token_ids, got {img_count}"
 
 
-def test_build_multistage_generation_inputs_hunyuan_default_builds_prompt_tokens(serving_chat):
-    """Default Hunyuan API requests must also use the Hunyuan prompt builder.
+def test_build_multistage_generation_inputs_hunyuan_pd_default_builds_prompt_tokens(serving_chat):
+    """Default Hunyuan PD API requests must also use the Hunyuan prompt builder.
 
     Omitting all prompt knobs used to bypass ``build_prompt_tokens``. AR then
     tokenized raw text (no BOS/system/user/Assistant prefix) while DiT always
@@ -533,12 +533,15 @@ def test_build_multistage_generation_inputs_hunyuan_default_builds_prompt_tokens
     engine = SimpleNamespace(
         stage_configs=[
             SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="llm", is_comprehension=False),
             SimpleNamespace(stage_type="diffusion", is_comprehension=False),
         ],
         default_sampling_params_list=[
             SamplingParams(temperature=0.0),
+            SamplingParams(temperature=0.0),
             OmniDiffusionSamplingParams(),
         ],
+        _pd_separation_pair=(0, 1),
     )
     serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
     tokenizer = FakeTokenizer()
@@ -621,8 +624,112 @@ def test_build_multistage_generation_inputs_hunyuan_explicit_stops_replace_model
     assert sampling_params_list[0].max_tokens == 1024
 
 
-def test_build_multistage_generation_inputs_hunyuan_default_reference_prompt_tokens(serving_chat):
-    """Default image-editing requests keep the task's ``think`` AR default."""
+def test_build_multistage_generation_inputs_hunyuan_nonpd_request_sampling_overrides(serving_chat):
+    """Non-PD Hunyuan AR stages honor explicit request sampling overrides."""
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(max_tokens=1024, temperature=0.0, stop_token_ids=[7]),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
+    _, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="draw a cat",
+        extra_body={"max_tokens": 3, "temperature": 1.0, "stop_token_ids": []},
+        reference_images=[],
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+
+    assert sampling_params_list[0].max_tokens == 3
+    assert sampling_params_list[0].temperature == 1.0
+    assert sampling_params_list[0].stop_token_ids == []
+    assert getattr(sampling_params_list[1], "stop_token_ids", None) is None
+
+
+def test_build_multistage_generation_inputs_hunyuan_pd_request_sampling_overrides(serving_chat):
+    """PD Hunyuan applies request sampling controls to both AR stages."""
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="llm", is_comprehension=False),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(max_tokens=1024, temperature=0.0, stop_token_ids=[7]),
+            SamplingParams(
+                max_tokens=1024,
+                temperature=0.0,
+                stop_token_ids=[7],
+                extra_args={"pd_resume_from_prefill": True},
+            ),
+            OmniDiffusionSamplingParams(),
+        ],
+        _pd_separation_pair=(0, 1),
+    )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
+    _, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="draw a cat",
+        extra_body={"max_tokens": 3, "temperature": 1.0, "stop_token_ids": []},
+        reference_images=[],
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+
+    for index in (0, 1):
+        assert sampling_params_list[index].max_tokens == 3
+        assert sampling_params_list[index].temperature == 1.0
+        assert sampling_params_list[index].stop_token_ids == []
+    assert getattr(sampling_params_list[2], "stop_token_ids", None) is None
+
+
+@pytest.mark.parametrize(
+    ("extra_body", "match"),
+    [
+        ({"max_tokens": 0}, "max_tokens"),
+        ({"max_tokens": "many"}, "max_tokens"),
+        ({"temperature": -1}, "temperature"),
+        ({"temperature": "hot"}, "temperature"),
+        ({"temperature": float("nan")}, "temperature"),
+    ],
+)
+def test_build_multistage_generation_inputs_rejects_invalid_hunyuan_sampling_overrides(serving_chat, extra_body, match):
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(max_tokens=1024, temperature=0.0, stop_token_ids=[7]),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
+    with pytest.raises(ValueError, match=match):
+        OmniOpenAIServingChat._build_multistage_generation_inputs(
+            serving_chat,
+            engine=engine,
+            prompt="draw a cat",
+            extra_body=extra_body,
+            reference_images=[],
+            gen_params=OmniDiffusionSamplingParams(),
+        )
+
+
+def test_build_multistage_generation_inputs_hunyuan_pd_default_reference_prompt_tokens(serving_chat):
+    """Default PD image-editing requests keep the task's ``think`` AR default."""
     from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import build_prompt_tokens
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
@@ -643,12 +750,15 @@ def test_build_multistage_generation_inputs_hunyuan_default_reference_prompt_tok
     engine = SimpleNamespace(
         stage_configs=[
             SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="llm", is_comprehension=False),
             SimpleNamespace(stage_type="diffusion", is_comprehension=False),
         ],
         default_sampling_params_list=[
             SamplingParams(temperature=0.0),
+            SamplingParams(temperature=0.0),
             OmniDiffusionSamplingParams(),
         ],
+        _pd_separation_pair=(0, 1),
     )
     serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
     tokenizer = FakeTokenizer()
@@ -666,6 +776,35 @@ def test_build_multistage_generation_inputs_hunyuan_default_reference_prompt_tok
     assert engine_prompt["prompt_token_ids"] == expected.token_ids
     assert engine_prompt["use_system_prompt"] == "en_unified"
     assert engine_prompt["bot_task"] == "think"
+
+
+def test_build_multistage_generation_inputs_hunyuan_nonpd_default_reference_prompt_unchanged(serving_chat):
+    """Non-PD default image editing keeps its existing raw-prompt path."""
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(temperature=0.0),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
+    engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="edit me",
+        extra_body={},
+        reference_images=[Image.new("RGB", (32, 32), color="red")],
+        gen_params=OmniDiffusionSamplingParams(),
+    )
+
+    assert "prompt_token_ids" not in engine_prompt
+    assert "use_system_prompt" not in engine_prompt
+    assert "bot_task" not in engine_prompt
 
 
 @pytest.mark.parametrize(
@@ -696,6 +835,7 @@ def test_build_multistage_generation_inputs_matches_prompt_builder_bot_task_defa
             OmniDiffusionSamplingParams(),
         ],
     )
+    serving_chat._multistage_model_class_name = "HunyuanImage3ForCausalMM"
     engine_prompt, _ = OmniOpenAIServingChat._build_multistage_generation_inputs(
         serving_chat,
         engine=engine,

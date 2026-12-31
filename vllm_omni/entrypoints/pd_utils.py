@@ -21,6 +21,15 @@ _DEFAULT_MOONCAKE_BOOTSTRAP_PORT = 25201
 logger = logging.getLogger(__name__)
 
 
+def get_pd_decode_stage_index(engine: Any) -> int | None:
+    """Return the Decode stage index when engine is PD-disaggregated, else ``None``."""
+    get_pair = getattr(engine, "_get_pd_separation_pair", None)
+    pair = get_pair() if callable(get_pair) else getattr(engine, "_pd_separation_pair", None)
+    if pair is None:
+        return None
+    return pair[1]
+
+
 class PDDisaggregationMixin:
     """Mixin supplying PD disaggregation helpers to OmniBase."""
 

@@ -1125,20 +1125,6 @@ class TestPDYAMLConfig:
             assert list(decode_request.output_token_ids) == [791]
             assert list(decode_request.all_token_ids) == [101, 102, 103, 791]
 
-    def test_nonpd_yaml_connectors_match_runtime_constraints(self):
-        from pathlib import Path
-
-        import yaml
-
-        base = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy"
-        for name in ("nonpd_greedy.yaml", "nonpd_random.yaml", "nonpd_perf_c32.yaml"):
-            cfg = yaml.safe_load((base / name).read_text())
-            assert cfg["pipeline"] == "hunyuan_image_3_moe"
-            ar_stage, dit_stage = cfg["stages"]
-            assert ar_stage["omni_kv_config"]["send_connector_config"]["type"] == "SharedMemoryConnector"
-            assert dit_stage["omni_kv_config"].get("send_connector_config") is None
-            assert "pd_resume_from_prefill" not in ar_stage["default_sampling_params"].get("extra_args", {})
-
 
 class TestPrefillStopNeutralization:
     """Tests that _prepare_prefill_sampling_params neutralizes stop

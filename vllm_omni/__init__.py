@@ -15,6 +15,8 @@ Architecture:
   processing
 """
 
+import os
+
 # We import version early, because it will warn if vLLM / vLLM Omni
 # are not using the same major + minor version (if vLLM is installed).
 # We should do this before applying patch, because vLLM imports might
@@ -22,13 +24,13 @@ Architecture:
 # mooncake-transfer-engine 0.3.14: dlopen of libmooncake_py.so
 # segfaults once vllm_omni's patch chain has loaded conflicting NPU symbols
 # (repro: import vllm_omni; import mooncake).  Preload mooncake before the
-# patch chain runs so every vllm_omni process (APIServer + workers) on the
-# Ascend NPU has the store .so mapped with a still-clean symbol table.
-# Optional dependency / other platforms: mooncake is not touched.
+# patch chain runs when a Mooncake deployment advertises its bootstrap port,
+# so PD workers on the Ascend NPU map the store .so with a still-clean symbol
+# table. Optional dependency / other platforms: mooncake is not touched.
 try:
     from vllm_omni.platforms import current_omni_platform
 
-    if current_omni_platform.is_npu():
+    if current_omni_platform.is_npu() and os.environ.get("VLLM_MOONCAKE_BOOTSTRAP_PORT"):
         import mooncake  # noqa: F401
         import mooncake.store  # noqa: F401
         from mooncake.store import MooncakeDistributedStore, ReplicateConfig  # noqa: F401

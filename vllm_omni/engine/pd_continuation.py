@@ -137,13 +137,6 @@ def validate_pd_sampling(params) -> None:
         raise ValueError("PD first-token continuation does not yet transfer grammar state")
 
 
-def initial_output_tokens(request) -> list[int]:
-    """Only continuation requests can arrive at a worker with output history."""
-    if getattr(request, "pd_continuation", None) is None:
-        return []
-    return list(request.output_token_ids)
-
-
 def prepend_initial_output(request, token_ids: list[int], stopped: bool) -> list[int]:
     """Emit imported output once, without appending it to model history twice."""
     if getattr(request, "pd_output_prefix_pending", False) and (token_ids or stopped):

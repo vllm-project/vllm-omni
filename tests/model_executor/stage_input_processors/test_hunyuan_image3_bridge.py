@@ -121,6 +121,9 @@ def test_ar2diffusion_forwards_custom_system_prompt_body():
 
 
 def test_ar2diffusion_forwards_bot_task_for_dynamic_system_prompt():
+    from vllm_omni.diffusion.models.hunyuan_image3.request_layout import extract_hunyuan_prompt_inputs
+    from vllm_omni.diffusion.models.hunyuan_image3.system_prompt import get_system_prompt
+
     result = ar2diffusion(
         [_source_output([100], text="thought")],
         prompt=[{"prompt": "edit", "use_system_prompt": "dynamic", "bot_task": "think"}],
@@ -129,3 +132,13 @@ def test_ar2diffusion_forwards_bot_task_for_dynamic_system_prompt():
     assert result is not None
     assert result["use_system_prompt"] == "dynamic"
     assert result["bot_task"] == "think"
+
+    prompts, _, system_prompt, _, bot_task = extract_hunyuan_prompt_inputs(
+        [result],
+        {},
+        request_id="req-bridge-think",
+        allow_cond_image=True,
+    )
+    assert prompts == ["edit"]
+    assert bot_task == "think"
+    assert system_prompt == get_system_prompt("dynamic", "think", None).strip()

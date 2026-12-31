@@ -213,6 +213,8 @@ def _ensure_pd_transfer_state(scheduler: Any) -> None:
     a scheduler via ``__new__`` to exercise only upstream scheduling. Lazily
     filling the defaults keeps PD state from leaking into those non-PD paths.
     """
+    if getattr(scheduler, "_pd_transfer_state_ready", False):
+        return
     defaults: dict[str, Any] = {
         "requests_needing_kv_transfer": {},
         "waiting_for_transfer_free": set(),
@@ -222,10 +224,12 @@ def _ensure_pd_transfer_state(scheduler: Any) -> None:
         "_omits_kv_transfer_cache": {},
         "_kv_wait_start_ts": {},
         "_pd_completed_outputs": [],
+        "_pd_request_ids": {},
     }
     for name, value in defaults.items():
         if not hasattr(scheduler, name):
             setattr(scheduler, name, value)
+    scheduler._pd_transfer_state_ready = True
 
 
 class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
@@ -383,6 +387,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
         self._pd_completed_outputs: list[tuple[int, OmniEngineCoreOutput]] = []
+        self._pd_request_ids: dict[str, None] = {}
+        self._pd_transfer_state_ready = True
 
     def add_request(self, request: Request) -> None:
         if request.request_id in getattr(self, "_overflowed_streaming_requests", ()):
@@ -405,6 +411,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # by the worker-layer pipeline (pd_kv_y3), so the scheduler must treat
         # the whole prompt as computed and skip re-prefill.
         if is_pd_resume:
+            pd_ids = getattr(self, "_pd_request_ids", None)
+            if pd_ids is None:
+                pd_ids = {}
+                self._pd_request_ids = pd_ids
+            pd_ids[request.request_id] = None
             request.num_computed_tokens = request.pd_continuation.prompt_len
             # The producer already appended y1 to output_token_ids.  If y1 is
             # by itself terminal (max_tokens=1, EOS, stop token or stop string),
@@ -620,7 +631,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         Its result is emitted in update_from_output, after the transfer-only
         worker execution, rather than being mistaken for an abort.
         """
-        if not any(getattr(req, "pd_continuation", None) is not None for req in self.requests.values()):
+        if not self._pd_continuation_requests():
             return
         _skipped_waiting = getattr(self, "skipped_waiting", None)
         queues = (self.waiting,) if _skipped_waiting is None else (self.waiting, _skipped_waiting)
@@ -1760,6 +1771,20 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             request._pd_kv_pending = True
             request._pd_kv_receive_started = False
 
+    def _pd_continuation_requests(self) -> list[tuple[str, Request]]:
+        """Return active PD continuation requests without scanning non-PD queues."""
+        pd_ids = getattr(self, "_pd_request_ids", None)
+        if pd_ids is None:
+            return [
+                (rid, req) for rid, req in self.requests.items() if getattr(req, "pd_continuation", None) is not None
+            ]
+        pd_requests: list[tuple[str, Request]] = []
+        for rid in pd_ids:
+            req = self.requests.get(rid)
+            if req is not None and getattr(req, "pd_continuation", None) is not None:
+                pd_requests.append((rid, req))
+        return pd_requests
+
     def _pd_kv_pending_requests(self) -> list[Request]:
         """Requests waiting for the worker to confirm their prompt KV."""
         pending: list[Request] = []
@@ -1789,6 +1814,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         reports the receive as started, later pending polls overlap ordinary
         decode and do not come through this path.
         """
+        if not self._pd_continuation_requests():
+            return None
         pending = self._pd_kv_pending_requests()
         if not pending:
             return None
@@ -2022,17 +2049,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             checkpoint_ops = []
 
         # Wrap in omni scheduler output to carry transfer metadata.
+        pd_requests = self._pd_continuation_requests()
         omni_output = self._wrap_omni_scheduler_output(
             scheduler_output,
             finished_requests_needing_kv_transfer=finished_reqs,
-            requests_needing_kv_recv=[
-                rid for rid, r in self.requests.items() if getattr(r, "pd_continuation", None) is not None
-            ],
-            pd_kv_expected_seq_lens={
-                rid: r.pd_continuation.prompt_len
-                for rid, r in self.requests.items()
-                if getattr(r, "pd_continuation", None) is not None
-            },
+            requests_needing_kv_recv=[rid for rid, _ in pd_requests],
+            pd_kv_expected_seq_lens={rid: req.pd_continuation.prompt_len for rid, req in pd_requests},
         )
         if parked := getattr(self, "_parked_duplex_req_ids", None):
             omni_output.parked_duplex_req_ids = parked - omni_output.finished_req_ids
@@ -3472,6 +3494,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         """Mark a request as finished and free its resources."""
         assert request.is_finished()
         _ensure_pd_transfer_state(self)
+        pd_ids = getattr(self, "_pd_request_ids", None)
+        if pd_ids is not None:
+            pd_ids.pop(request.request_id, None)
         self._record_full_payload_discard(request)
 
         terminal_rows = getattr(self, "_minicpmo45_terminal_rows", None)

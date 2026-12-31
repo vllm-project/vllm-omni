@@ -3734,6 +3734,7 @@ class OrchestratorBase:
                 validate_pd_sampling(params)
                 request.pd_continuation = PDContinuation.from_output(output, request.prompt_token_ids)
                 decode_requests = [request]
+                req_state.pd_prefill_prompt = None
             else:
                 params = self._build_pd_decode_params(req_id, params, req_state.pd_prefill_prompt)
                 original_prompt = req_state.prompt
@@ -3751,6 +3752,7 @@ class OrchestratorBase:
                         )
                     decode_inputs.append({"prompt_token_ids": list(prompt_token_ids)})
 
+                req_state.pd_prefill_prompt = None
                 decode_requests = []
                 for decode_input in decode_inputs:
                     request = build_engine_core_request_from_tokens(

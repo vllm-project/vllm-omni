@@ -423,6 +423,42 @@ def test_build_add_request_message_prepares_mooncake_prefill_params(mocker: Mock
     assert decode_params.max_tokens == 8 and decode_params.extra_args is None
 
 
+def test_build_add_request_message_prepares_nonzero_pd_prefill_stage(mocker: MockerFixture):
+    engine = object.__new__(AsyncOmniEngine)
+    stage0_params = SamplingParams(max_tokens=8)
+    decode_default = SamplingParams(max_tokens=16, temperature=0.0, extra_args={"pd_resume_from_prefill": True})
+    engine.default_sampling_params_list = [stage0_params, decode_default, decode_default]
+    engine._pd_pair = (1, 2)
+    engine.stage_metadata = [
+        StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm"),
+        StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm"),
+        StageRuntimeInfo(final_output=True, final_output_type="image", stage_type="llm"),
+    ]
+    engine.supported_tasks = ("generate",)
+
+    input_processor = mocker.Mock()
+    input_processor.process_inputs.return_value = _make_engine_core_request()
+    engine.input_processor = input_processor
+    engine.output_processors = [mocker.Mock(), mocker.Mock(), mocker.Mock()]
+
+    msg = engine._build_add_request_message(
+        request_id="req-pd-nonzero",
+        prompt={"prompt_token_ids": [1, 2, 3]},
+        sampling_params_list=[stage0_params, decode_default, decode_default],
+        final_stage_id=2,
+    )
+
+    prefill = msg.sampling_params_list[1]
+    decode = msg.sampling_params_list[2]
+    assert prefill.max_tokens == 16
+    assert prefill.stop == [] and prefill.detokenize is False
+    assert prefill.extra_args["pd_prefill_one_token"] is True
+    assert prefill.extra_args["kv_transfer_params"]["do_remote_decode"] is True
+    assert decode.max_tokens == 16
+    assert decode.extra_args["pd_resume_from_prefill"] is True
+    assert msg.sampling_params_list[0] is stage0_params
+
+
 @pytest.mark.parametrize("intent_carrier", ["prefill", "decode"])
 def test_build_add_request_message_applies_pd_sampling_intent_before_prefill(mocker: MockerFixture, intent_carrier):
     engine = object.__new__(AsyncOmniEngine)

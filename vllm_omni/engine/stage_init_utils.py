@@ -510,52 +510,29 @@ def _inject_inferred_kv_tp_topology(
     if current_tp is None:
         return
 
-    current_tp_int = int(current_tp)
+    peer_stage_id = None
+    from_tp = None
+    to_tp = None
+    if str(omni_from_stage) == str(stage_id):
+        peer_stage_id = omni_to_stage
+        from_tp = current_tp
+        to_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
+    elif str(omni_to_stage) == str(stage_id):
+        peer_stage_id = omni_from_stage
+        from_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
+        to_tp = current_tp
+    elif need_recv and engine_input_source:
+        peer_stage_id = engine_input_source[0]
+        from_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
+        to_tp = current_tp
 
-    def _peer_tp(peer_stage_id: Any) -> int | None:
-        if peer_stage_id is None:
-            return None
-        peer_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
-        return None if peer_tp is None else int(peer_tp)
-
-    # Send edge: current stage -> omni_to_stage.
-    send_pair: tuple[int, int] | None = None
-    if need_send and omni_to_stage is not None and str(omni_to_stage) != str(stage_id):
-        to_tp = _peer_tp(omni_to_stage)
-        if to_tp is not None:
-            send_pair = (current_tp_int, to_tp)
-
-    # Receive edge: upstream stage -> current stage.
-    recv_pair: tuple[int, int] | None = None
-    if need_recv:
-        recv_peer_stage_id: Any = None
-        if engine_input_source:
-            recv_peer_stage_id = engine_input_source[0]
-        elif omni_to_stage is not None and str(omni_to_stage) == str(stage_id):
-            recv_peer_stage_id = omni_from_stage
-        elif str(omni_from_stage) == str(stage_id):
-            try:
-                recv_peer_stage_id = int(stage_id) - 1
-            except (TypeError, ValueError):
-                recv_peer_stage_id = None
-        from_tp = _peer_tp(recv_peer_stage_id)
-        if from_tp is not None:
-            recv_pair = (from_tp, current_tp_int)
-
-    if send_pair is None and recv_pair is None:
+    if from_tp is None or to_tp is None:
         return
 
     if not isinstance(rank_mapping, dict):
         rank_mapping = {}
-    legacy_pair = send_pair if send_pair is not None else recv_pair
-    assert legacy_pair is not None
-    rank_mapping.setdefault("from_tp", int(legacy_pair[0]))
-    rank_mapping.setdefault("to_tp", int(legacy_pair[1]))
-    if send_pair is not None and recv_pair is not None:
-        rank_mapping.setdefault("send_from_tp", int(send_pair[0]))
-        rank_mapping.setdefault("send_to_tp", int(send_pair[1]))
-        rank_mapping.setdefault("recv_from_tp", int(recv_pair[0]))
-        rank_mapping.setdefault("recv_to_tp", int(recv_pair[1]))
+    rank_mapping.setdefault("from_tp", int(from_tp))
+    rank_mapping.setdefault("to_tp", int(to_tp))
 
     if hasattr(omni_kv, "__setitem__"):
         omni_kv["rank_mapping"] = rank_mapping

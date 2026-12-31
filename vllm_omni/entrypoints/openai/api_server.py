@@ -2661,13 +2661,6 @@ async def _generate_images(
                 extra_body["return_stage_metrics"] = request.return_stage_metrics
             for extra_key, extra_value in (request.model_extra or {}).items():
                 extra_body.setdefault(extra_key, extra_value)
-            # bridge client sampling intent into extra_params so the
-            # engine request carries it in sampling_params.extra_args (the AR /
-            # PD pipelines read intent from there).
-            if "temperature" in extra_body:
-                bridge = extra_body.setdefault("extra_params", {})
-                if isinstance(bridge, dict) and "temperature" not in bridge:
-                    bridge["temperature"] = extra_body["temperature"]
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=request.prompt,
                 extra_body=extra_body,

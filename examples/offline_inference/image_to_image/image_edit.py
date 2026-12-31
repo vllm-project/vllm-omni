@@ -101,6 +101,7 @@ from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.entrypoints.openai.stage_params import clone_sampling_params
+from vllm_omni.entrypoints.pd_utils import get_pd_decode_stage_index
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_extras import (
     build_image_to_image_prompt,
@@ -111,23 +112,6 @@ from vllm_omni.model_extras import (
     should_init_extra_args_for_non_diffusion_stages,
 )
 from vllm_omni.platforms import current_omni_platform
-
-
-def _pd_decode_stage_index(engine) -> int | None:
-    """Return the Decode stage index when engine is PD-disaggregated, else None.
-
-    Detecting the pair here (instead of inside _apply_ar_stage_inputs) keeps
-    the example model-agnostic: only engines that actually split the AR stage
-    (P -> D) report a pair, and only then do the shared scripts name the
-    Decode stage for Hunyuan stop ids.
-    """
-    get_pair = getattr(engine, "_get_pd_separation_pair", None)
-    pair = get_pair() if callable(get_pair) else getattr(engine, "_pd_separation_pair", None)
-    if pair is None:
-        return None
-    # pair = (prefill_stage_id, decode_stage_id); the decode stage is the
-    # target of the AR stop tokens (prefill stops after one sample).
-    return pair[1]
 
 
 def _apply_ar_stage_inputs(
@@ -736,7 +720,7 @@ def main():
             trust_remote_code=args.trust_remote_code,
             validate_tokenizer=get_ar_tokenizer_validator(model_class_name),
             allow_tokenizer_fallback=args.allow_tokenizer_fallback,
-            pd_decode_stage_index=_pd_decode_stage_index(omni),
+            pd_decode_stage_index=get_pd_decode_stage_index(omni),
         )
 
     outputs = omni.generate(prompt_dict, sampling_params_list=sampling_params_list)

@@ -5,6 +5,7 @@ import asyncio
 import base64
 import copy
 import json
+import math
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
@@ -3836,29 +3837,44 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         system_prompt_type: str | None = None
         build_kwargs: dict[str, Any] = {}
         ar_stop_token_ids: list[int] | None = None
+        comprehension_idx = self._find_comprehension_stage_index(stage_configs)
+        get_pd_pair = getattr(engine, "_get_pd_separation_pair", None)
+        pd_pair = get_pd_pair() if callable(get_pd_pair) else getattr(engine, "_pd_separation_pair", None)
+        ar_seed_indices: set[int] = set()
+        if comprehension_idx is not None:
+            ar_seed_indices.add(comprehension_idx)
+        if pd_pair is not None and pd_pair[0] == comprehension_idx:
+            ar_seed_indices.add(pd_pair[1])
+        # Models that return prompt-grid information also budget stage 0,
+        # even when that stage is not the comprehension stage.
+        ar_budget_indices = set(ar_seed_indices)
+        if ar_prompt_info is not None:
+            ar_budget_indices.add(0)
         # HunyuanImage3's DiT always applies its chat template.  Building the
         # AR prompt from that same template only when extra_body carries a
         # prompt knob left the default (plain T2I) path tokenized as raw text,
         # so AR lacked the BOS/system/user prefix and could not match the DiT
-        # layout or its transferred KV.  With a tokenizer available, build the
-        # default Hunyuan prompt too; the per-task default remains plain T2I
-        # (no trigger) and ``think`` for image editing.
+        # layout or its transferred KV.  Build the default Hunyuan prompt for
+        # PD requests too; non-PD keeps its existing default tokenization when
+        # no prompt knob is provided.
         hunyuan_model_class = model_class_name in (
             "HunyuanImage3ForCausalMM",
             "HunyuanImage3Pipeline",
         )
-        hunyuan_default_prompt = hunyuan_model_class and tokenizer is not None
+        hunyuan_default_prompt = (
+            hunyuan_model_class and tokenizer is not None and pd_pair is not None and pd_pair[0] == comprehension_idx
+        )
+        pd_request_overrides = pd_pair is not None or hunyuan_model_class
         # Explicit stop_token_ids replace Hunyuan's model-derived stops.  This
         # is the opt-out needed by fixed-length/throughput runs
         # (``stop_token_ids=[]``); normal requests keep the ratio/<answer>
         # stops selected by the prompt builder.
-        explicit_ar_stop_token_ids: list[int] | None = None
         if (
             hunyuan_model_class
             and isinstance(extra_body, dict)
             and isinstance(extra_body.get("stop_token_ids"), (list, tuple))
         ):
-            explicit_ar_stop_token_ids = [int(token_id) for token_id in extra_body["stop_token_ids"]]
+            ar_stop_token_ids = [int(token_id) for token_id in extra_body["stop_token_ids"]]
 
         if (
             bot_task is not None
@@ -3906,9 +3922,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 ar_image_size = f"{width}x{height}"
             # Keep stop-token resolution aligned with the prompt builder's
             # per-task bot_task default (plain T2I, ``think`` for image
-            # editing), but let an explicit caller stop list replace the
-            # model-derived stops instead of being overwritten by them.
-            if not (hunyuan_model_class and explicit_ar_stop_token_ids is not None):
+            # editing), unless the caller already supplied an explicit list.
+            if ar_stop_token_ids is None:
                 ar_stop_kwargs: dict[str, Any] = {}
                 if "bot_task" in build_kwargs:
                     ar_stop_kwargs["bot_task"] = build_kwargs["bot_task"]
@@ -3929,7 +3944,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         # DiT rebuild a different prefix from the one AR tokenized. Match the
         # prompt builder's per-task default: image editing defaults to
         # "think", text-to-image defaults to plain (no bot_task).
-        if build_kwargs:
+        if hunyuan_model_class and build_kwargs:
             effective_bot_task = build_kwargs.get("bot_task", "think" if reference_images else None)
             if effective_bot_task is not None:
                 engine_prompt["bot_task"] = effective_bot_task
@@ -3961,16 +3976,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if engine_prompt_data is not None:
             engine_prompt["multi_modal_data"] = engine_prompt_data
 
-        comprehension_idx = self._find_comprehension_stage_index(stage_configs)
-
-        ar_seed_indices: set[int] = set()
-        if comprehension_idx is not None:
-            ar_seed_indices.add(comprehension_idx)
-        get_pd_pair = getattr(engine, "_get_pd_separation_pair", None)
-        pd_pair = get_pd_pair() if callable(get_pd_pair) else getattr(engine, "_pd_separation_pair", None)
-        if pd_pair is not None and pd_pair[0] == comprehension_idx:
-            ar_seed_indices.add(pd_pair[1])
-
         sampling_params_list = build_stage_sampling_params_list(
             stage_configs,
             default_params_list,
@@ -3989,25 +3994,29 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # AR stop tokens: use stage_type=="llm" instead of comprehension_idx
             # (None for DictConfig where is_comprehension is nested in engine_args).
-            if stage_type == "llm":
-                if hunyuan_model_class and explicit_ar_stop_token_ids is not None:
-                    setattr(default_stage_params, "stop_token_ids", list(explicit_ar_stop_token_ids))
-                elif ar_stop_token_ids is not None:
-                    setattr(default_stage_params, "stop_token_ids", ar_stop_token_ids)
+            if stage_type == "llm" and ar_stop_token_ids is not None:
+                setattr(default_stage_params, "stop_token_ids", ar_stop_token_ids)
 
             # A prompt-grid budget (below) is request-specific; the builder
             # cap later in this iteration only applies when it did not fire.
             ar_budget_applied = False
-            # An explicit request max_tokens applies to every AR stage in the
-            # continuation, independent of prompt-grid envelopes.
+            # An explicit request max_tokens applies to Hunyuan/PD AR stages,
+            # independent of prompt-grid envelopes.
             if (
-                request_max_tokens is not None
+                pd_request_overrides
+                and request_max_tokens is not None
                 and str(request_max_tokens).strip() != ""
                 and stage_type == "llm"
-                and idx in ar_seed_indices
+                and idx in ar_budget_indices
                 and hasattr(default_stage_params, "max_tokens")
             ):
-                default_stage_params.max_tokens = int(request_max_tokens)
+                try:
+                    request_max_tokens = int(request_max_tokens)
+                except (TypeError, ValueError):
+                    raise ValueError("max_tokens must be a positive integer") from None
+                if request_max_tokens < 1:
+                    raise ValueError("max_tokens must be a positive integer")
+                default_stage_params.max_tokens = request_max_tokens
                 ar_budget_applied = True
             if stage_type == "llm" and idx == 0 and ar_prompt_info is not None:
                 if should_init_extra_args_for_non_diffusion_stages(model_class_name):
@@ -4026,17 +4035,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 ar_width = int((ar_prompt_info.get("ar_width") or [0])[0])
                 ar_height = int((ar_prompt_info.get("ar_height") or [0])[0])
                 ar_grid_budget = ar_grid_max_tokens(ar_width, ar_height)
-                if (
-                    not ar_budget_applied
-                    and request_max_tokens is not None
-                    and str(request_max_tokens).strip() != ""
-                    and hasattr(default_stage_params, "max_tokens")
-                ):
-                    default_stage_params.max_tokens = int(request_max_tokens)
-                    ar_budget_applied = True
-                elif (
-                    not ar_budget_applied and ar_grid_budget is not None and hasattr(default_stage_params, "max_tokens")
-                ):
+                if not ar_budget_applied and ar_grid_budget is not None and hasattr(default_stage_params, "max_tokens"):
                     default_stage_params.max_tokens = ar_grid_budget
                     ar_budget_applied = True
 
@@ -4056,8 +4055,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             if idx in ar_seed_indices and seed is not None and hasattr(default_stage_params, "seed"):
                 default_stage_params.seed = seed
-            # Mirror the client sampling intent onto the PD AR
-            # stages (P prefill and D decode both live in ar_seed_indices).
+            # Mirror the client sampling intent onto Hunyuan/PD AR stages.
             # Random AR streams stay reproducible across the P->D split: v0.34
             # MRv2 samples with a (seed, pos) Philox stream, and both sides
             # share the seed and a position-continuous sampling history.
@@ -4066,8 +4064,24 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 _ar_ep = extra_body.get("extra_params")
                 if isinstance(_ar_ep, dict):
                     _ar_temp = _ar_ep.get("temperature")
-            if _ar_temp is not None and idx in ar_seed_indices and hasattr(default_stage_params, "temperature"):
+            if (
+                pd_request_overrides
+                and _ar_temp is not None
+                and idx in ar_seed_indices
+                and hasattr(default_stage_params, "temperature")
+            ):
+                try:
+                    _ar_temp = float(_ar_temp)
+                except (TypeError, ValueError):
+                    raise ValueError("temperature must be a finite non-negative number") from None
+                if not math.isfinite(_ar_temp) or _ar_temp < 0:
+                    raise ValueError("temperature must be a finite non-negative number")
                 default_stage_params.temperature = _ar_temp
+                if _ar_temp <= 1e-5:
+                    # Match SamplingParams.__post_init__'s greedy invariant.
+                    default_stage_params.top_p = 1.0
+                    default_stage_params.top_k = 0
+                    default_stage_params.min_p = 0.0
 
             # Inject target_h/w into AR stage for M-RoPE position pre-computation
             # (e.g. GLM-Image). max_tokens is the deploy default unless a request

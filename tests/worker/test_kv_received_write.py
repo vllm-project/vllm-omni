@@ -417,7 +417,7 @@ def test_cache_kv_block_ids_clears_finished_receive_ids():
         scheduled_cached_reqs=None,
     )
 
-    runner._cache_kv_block_ids(scheduler_output)
+    runner._cache_kv_block_ids(scheduler_output, set())
 
     assert "req" not in runner._kv_req_block_ids
     assert "req" not in runner._kv_recv_req_ids
@@ -439,12 +439,56 @@ def test_cache_kv_block_ids_clears_preempted_receive_ids():
         scheduled_cached_reqs=None,
     )
 
-    runner._cache_kv_block_ids(scheduler_output)
+    runner._cache_kv_block_ids(scheduler_output, set())
 
     assert "req" not in runner._kv_req_block_ids
     assert "req" not in runner._kv_recv_req_ids
     assert "req" not in runner._pd_recv_started
     assert canceled == [("req", {"retain_if_started": True})]
+
+
+def test_cache_kv_block_ids_only_tracks_pd_receive_requests():
+    runner = object.__new__(OmniARModelRunner)
+    runner._kv_req_block_ids = {}
+    runner._kv_recv_req_ids = set()
+    runner._pd_recv_started = set()
+    scheduler_output = SimpleNamespace(
+        finished_req_ids=(),
+        preempted_req_ids=(),
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id="pd", block_ids=[[1, 2]]),
+            SimpleNamespace(req_id="ordinary", block_ids=[[3, 4]]),
+        ],
+        scheduled_cached_reqs=None,
+    )
+
+    runner._cache_kv_block_ids(scheduler_output, {"pd"})
+
+    assert runner._kv_req_block_ids == {"pd": ([1, 2],)}
+
+
+def test_cache_kv_block_ids_ignores_non_pd_finished_requests():
+    runner = object.__new__(OmniARModelRunner)
+    runner._kv_req_block_ids = {"pd": ([1, 2],)}
+    runner._kv_recv_req_ids = {"pd"}
+    runner._pd_recv_started = {"pd"}
+    canceled = []
+    runner.kv_transfer_manager = SimpleNamespace(
+        cancel_pd_receive=lambda *args, **kwargs: canceled.append((args, kwargs))
+    )
+    scheduler_output = SimpleNamespace(
+        finished_req_ids=["ordinary"],
+        preempted_req_ids=(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=None,
+    )
+
+    runner._cache_kv_block_ids(scheduler_output, set())
+
+    assert runner._kv_req_block_ids == {"pd": ([1, 2],)}
+    assert runner._kv_recv_req_ids == {"pd"}
+    assert runner._pd_recv_started == {"pd"}
+    assert canceled == []
 
 
 def _receive_scheduler_output(req_id: str, block_groups=None):
@@ -902,6 +946,41 @@ def test_execute_model_receive_only_uses_tp_aggregated_status(monkeypatch):
 
     assert output.pd_kv_ready_req_ids == set()
     assert output.pd_kv_failed_req_ids == {"req": "tp_peer_failed"}
+
+
+def test_execute_model_sender_aggregates_extraction_ack_without_model_config_pd_role(monkeypatch):
+    runner = _runner_for_receive([], None)
+    runner.model = SimpleNamespace(flush_pending_metadata=None)
+    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner.execute_model_state = None
+    runner._handle_kv_transfer_pre = lambda _scheduler_output: setattr(runner, "_kv_extracted_req_ids", ["finished"])
+    runner._apply_hybrid_checkpoint_ops = lambda *args, **kwargs: None
+    collected = []
+
+    def fake_collect(*, extracted, receive_only, ready, pending, failed):
+        collected.append((extracted, receive_only, ready, pending, failed))
+        return extracted, set(), set(), {}
+
+    runner._collect_pd_kv_status = fake_collect
+    monkeypatch.setattr(
+        OmniGPUModelRunner,
+        "execute_model",
+        lambda self, scheduler_output, *args, **kwargs: SimpleNamespace(req_ids=[]),
+    )
+    scheduler_output = SimpleNamespace(
+        finished_req_ids=(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=None,
+        requests_needing_kv_recv=[],
+        pd_receive_only_req_ids=set(),
+        num_scheduled_tokens={},
+        finished_requests_needing_kv_transfer={"finished": {}},
+    )
+
+    runner.execute_model(scheduler_output)
+
+    assert collected == [(["finished"], set(), set(), set(), {})]
+    assert runner._kv_extracted_req_ids == ["finished"]
 
 
 def test_drop_pd_receive_rows_removes_unready_views():

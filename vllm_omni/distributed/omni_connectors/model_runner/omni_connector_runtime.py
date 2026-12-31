@@ -124,10 +124,6 @@ class _OmniConnectorRuntimeMixin:
     _next_stage_id: int
     _from_tp: int
     _to_tp: int
-    _send_from_tp: int | None
-    _send_to_tp: int | None
-    _recv_from_tp: int | None
-    _recv_to_tp: int | None
     _local_rank: int
     _custom_process_func_path: str | None
     _custom_process_func: Any
@@ -238,50 +234,25 @@ class _OmniConnectorRuntimeMixin:
 
         # -- heterogeneous TP rank support --
         rank_cfg = self._parse_rank_mapping(model_config)
-        has_directional_cfg = any(
-            key in rank_cfg for key in ("send_from_tp", "send_to_tp", "recv_from_tp", "recv_to_tp")
-        )
         if self._kv_transfer_manager is not None:
-            send_topology = getattr(self._kv_transfer_manager, "send_topology", None)
-            if send_topology is None:
-                send_topology = getattr(self._kv_transfer_manager, "tp_topology", None)
-            recv_topology = getattr(self._kv_transfer_manager, "recv_topology", None)
-            if recv_topology is None:
-                recv_topology = send_topology
-
-            def _topology_mapping(topology: Any) -> tuple[int, int, int] | None:
-                mapping = (
-                    getattr(topology, "source_tp_size", None),
-                    getattr(topology, "target_tp_size", None),
-                    getattr(topology, "local_rank", None),
-                )
-                if all(isinstance(value, int) for value in mapping):
-                    return (int(mapping[0]), int(mapping[1]), int(mapping[2]))
-                return None
-
-            send_mapping = _topology_mapping(send_topology)
-            recv_mapping = _topology_mapping(recv_topology)
-            if send_mapping is not None:
-                rank_cfg["from_tp"] = send_mapping[0]
-                rank_cfg["to_tp"] = send_mapping[1]
-                rank_cfg["local_rank"] = send_mapping[2]
-            if recv_mapping is not None:
-                rank_cfg["local_rank"] = recv_mapping[2]
+            topology = getattr(self._kv_transfer_manager, "tp_topology", None)
+            effective_mapping = (
+                getattr(topology, "source_tp_size", None),
+                getattr(topology, "target_tp_size", None),
+                getattr(topology, "local_rank", None),
+            )
             if (
-                send_mapping is not None
-                and recv_mapping is not None
-                and (has_directional_cfg or send_mapping[:2] != recv_mapping[:2])
+                isinstance(effective_mapping[0], int)
+                and isinstance(effective_mapping[1], int)
+                and isinstance(effective_mapping[2], int)
             ):
-                rank_cfg["send_from_tp"] = send_mapping[0]
-                rank_cfg["send_to_tp"] = send_mapping[1]
-                rank_cfg["recv_from_tp"] = recv_mapping[0]
-                rank_cfg["recv_to_tp"] = recv_mapping[1]
+                rank_cfg = {
+                    "from_tp": effective_mapping[0],
+                    "to_tp": effective_mapping[1],
+                    "local_rank": effective_mapping[2],
+                }
         self._from_tp: int = rank_cfg["from_tp"]
         self._to_tp: int = rank_cfg["to_tp"]
-        self._send_from_tp: int | None = rank_cfg.get("send_from_tp")
-        self._send_to_tp: int | None = rank_cfg.get("send_to_tp")
-        self._recv_from_tp: int | None = rank_cfg.get("recv_from_tp")
-        self._recv_to_tp: int | None = rank_cfg.get("recv_to_tp")
         self._local_rank: int = rank_cfg["local_rank"]
         if self._kv_transfer_manager is not None and not synchronous:
             self._kv_transfer_manager.kv_send_key_builder = self.get_rank_aware_kv_send_keys
@@ -653,8 +624,7 @@ class _OmniConnectorRuntimeMixin:
     def _parse_rank_mapping(model_config: Any) -> dict[str, int]:
         """Parse rank_mapping from connector config (optional).
 
-        Returns ``{"from_tp": int, "to_tp": int, "local_rank": int}`` plus any
-        optional ``send_*`` / ``recv_*`` per-direction fields.
+        Returns ``{"from_tp": int, "to_tp": int, "local_rank": int}``.
         When ``rank_mapping`` is absent, assumes 1:1 homogeneous mapping.
         """
         connector_config = getattr(model_config, "stage_connector_config", None)
@@ -674,11 +644,7 @@ class _OmniConnectorRuntimeMixin:
         except (ValueError, TypeError):
             pass
 
-        parsed: dict[str, int] = {"from_tp": from_tp, "to_tp": to_tp, "local_rank": local_rank}
-        for key in ("send_from_tp", "send_to_tp", "recv_from_tp", "recv_to_tp"):
-            if key in rank_mapping:
-                parsed[key] = int(rank_mapping[key])
-        return parsed
+        return {"from_tp": from_tp, "to_tp": to_tp, "local_rank": local_rank}
 
     # ------------------------------------------------------------------ #
     #  KV cache  (delegates to OmniKVTransferManager)
@@ -788,19 +754,6 @@ class _OmniConnectorRuntimeMixin:
     #  Rank-aware KV transfer routing
     # ------------------------------------------------------------------ #
 
-    def _effective_kv_tp(self, *, send: bool) -> tuple[int, int]:
-        """Return the TP pair for one edge, falling back to legacy fields."""
-        if send:
-            from_tp = getattr(self, "_send_from_tp", None)
-            to_tp = getattr(self, "_send_to_tp", None)
-        else:
-            from_tp = getattr(self, "_recv_from_tp", None)
-            to_tp = getattr(self, "_recv_to_tp", None)
-        return (
-            self._from_tp if from_tp is None else from_tp,
-            self._to_tp if to_tp is None else to_tp,
-        )
-
     def get_rank_aware_kv_keys(
         self,
         req_id: str,
@@ -813,8 +766,7 @@ class _OmniConnectorRuntimeMixin:
         For heterogeneous TP receive, the local rank is the target rank and must
         fetch one or more source-rank shards keyed as ``from_rank -> to_rank``.
         """
-        recv_from_tp, recv_to_tp = self._effective_kv_tp(send=False)
-        if recv_from_tp <= 1 and recv_to_tp <= 1:
+        if self._from_tp <= 1 and self._to_tp <= 1:
             resolved_to_stage = self._next_stage_id if to_stage is None else to_stage
             return [f"omni_{from_stage}_to_{resolved_to_stage}_kv_cache_{req_id}"]
 
@@ -832,14 +784,13 @@ class _OmniConnectorRuntimeMixin:
 
     def get_kv_target_ranks_for_send(self) -> list[int]:
         """Determine which target ranks this local rank should send KV shards to."""
-        from_tp, to_tp = self._effective_kv_tp(send=True)
-        self._validate_kv_tp_topology(from_tp, to_tp)
-        if from_tp == to_tp:
+        self._validate_kv_tp_topology()
+        if self._from_tp == self._to_tp:
             return [self._local_rank]
-        if from_tp > to_tp:
-            tp_ratio = from_tp // to_tp
+        if self._from_tp > self._to_tp:
+            tp_ratio = self._from_tp // self._to_tp
             return [self._local_rank // tp_ratio]
-        tp_ratio = to_tp // from_tp
+        tp_ratio = self._to_tp // self._from_tp
         base_rank = self._local_rank * tp_ratio
         return [base_rank + i for i in range(tp_ratio)]
 
@@ -851,8 +802,7 @@ class _OmniConnectorRuntimeMixin:
         chunk_id: int = 0,
     ) -> list[str]:
         """Build send-side connector keys for this rank's KV shard(s)."""
-        send_from_tp, send_to_tp = self._effective_kv_tp(send=True)
-        if send_from_tp <= 1 and send_to_tp <= 1:
+        if self._from_tp <= 1 and self._to_tp <= 1:
             resolved_to_stage = self._next_stage_id if to_stage is None else to_stage
             return [f"omni_{from_stage}_to_{resolved_to_stage}_kv_cache_{req_id}"]
 
@@ -908,11 +858,10 @@ class _OmniConnectorRuntimeMixin:
 
     def _slice_rank_sharded_kv_payload(self, payload: dict[str, Any] | None) -> dict[str, Any] | None:
         """Slice a duplicated source-rank KV shard for ``from_tp < to_tp`` cases."""
-        recv_from_tp, recv_to_tp = self._effective_kv_tp(send=False)
-        if payload is None or recv_from_tp >= recv_to_tp:
+        if payload is None or self._from_tp >= self._to_tp:
             return payload
 
-        tp_ratio = recv_to_tp // recv_from_tp
+        tp_ratio = self._to_tp // self._from_tp
         shard_index = self._local_rank % tp_ratio
         layer_blocks = payload.get("layer_blocks") if isinstance(payload, dict) else None
         if not isinstance(layer_blocks, dict):
@@ -947,17 +896,15 @@ class _OmniConnectorRuntimeMixin:
     #  Heterogeneous TP rank support
     # ------------------------------------------------------------------ #
 
-    def _validate_kv_tp_topology(self, from_tp: int | None = None, to_tp: int | None = None) -> None:
+    def _validate_kv_tp_topology(self) -> None:
         """Reject heterogeneous TP mappings that cannot be routed losslessly."""
-        if from_tp is None or to_tp is None:
-            from_tp, to_tp = self._effective_kv_tp(send=True)
-        if from_tp <= 0 or to_tp <= 0:
-            raise ValueError(f"Invalid KV TP mapping: from_tp={from_tp}, to_tp={to_tp}")
-        larger = max(from_tp, to_tp)
-        smaller = min(from_tp, to_tp)
+        if self._from_tp <= 0 or self._to_tp <= 0:
+            raise ValueError(f"Invalid KV TP mapping: from_tp={self._from_tp}, to_tp={self._to_tp}")
+        larger = max(self._from_tp, self._to_tp)
+        smaller = min(self._from_tp, self._to_tp)
         if larger % smaller != 0:
             raise ValueError(
-                f"KV TP mapping must be divisible for rank-aware routing: from_tp={from_tp}, to_tp={to_tp}"
+                f"KV TP mapping must be divisible for rank-aware routing: from_tp={self._from_tp}, to_tp={self._to_tp}"
             )
 
     def get_kv_remote_ranks(self) -> list[int]:
@@ -968,16 +915,15 @@ class _OmniConnectorRuntimeMixin:
         - ``from_tp < to_tp``: multiple to-ranks read from the same from-rank
         - ``from_tp == to_tp``: 1:1 mapping
         """
-        recv_from_tp, recv_to_tp = self._effective_kv_tp(send=False)
-        self._validate_kv_tp_topology(recv_from_tp, recv_to_tp)
-        if recv_from_tp == recv_to_tp:
+        self._validate_kv_tp_topology()
+        if self._from_tp == self._to_tp:
             return [self._local_rank]
 
-        if recv_from_tp > recv_to_tp:
-            tp_ratio = recv_from_tp // recv_to_tp
+        if self._from_tp > self._to_tp:
+            tp_ratio = self._from_tp // self._to_tp
             return [self._local_rank * tp_ratio + i for i in range(tp_ratio)]
         else:
-            tp_ratio = recv_to_tp // recv_from_tp
+            tp_ratio = self._to_tp // self._from_tp
             return [self._local_rank // tp_ratio]
 
     def is_data_transfer_rank(self) -> bool:

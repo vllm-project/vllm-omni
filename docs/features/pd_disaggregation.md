@@ -15,15 +15,15 @@ stage 0; AR decode D, stage 1; DiT, stage 2), and
 (temperature=1.0, seed=43). The NPU layout uses four devices per stage:
 4-7, 8-11, and 12-15. P and D transfer the prompt KV over MooncakeStoreConnector
 (single-host master at 127.0.0.1:50051); D and DiT use SharedMemoryConnector on
-the same host. The non-PD counterpart is `vllm_omni/deploy/nonpd_greedy.yaml`
-(plus `nonpd_random.yaml`, and the performance variants
-`pd_perf_c32.yaml` / `nonpd_perf_c32.yaml`).
+the same host. Use the existing non-PD Hunyuan deployment
+`vllm_omni/deploy/hunyuan_image_3_moe.yaml` as the baseline; the performance
+variant is `vllm_omni/deploy/pd_perf_c32.yaml`.
 
 This deployment uses the Omni connector plane only. Native vLLM KV connectors
 are not supported: their engine-to-engine handshake does not fit the Omni
 stage orchestrator, and this change adds no NPU adapter for them.
 
-On current main, Mooncake keys are soft-pinned until expiration and the
+In the current implementation, Mooncake keys are soft-pinned until expiration and the
 connector does not delete them after receive. The supplied examples use a 1 GiB
 segment, which is sufficient for the short validation runs but can fill after
 roughly 40 long-lived PD requests. For load tests or long-running deployments,
@@ -53,8 +53,8 @@ of D's effective parameters after request overrides. For random sampling,
 `(seed, position)` Philox stream, so P and D share the configured seed and D
 continues at the correct sampling position without per-rank generator-state
 handoff. The shipped PD configs pin D's default seed (42 for greedy/perf, 43
-for random), and the non-PD example configs also pin default seeds. An explicit
-request seed (including 0) overrides the configured default.
+for random). An explicit request seed (including 0) overrides the configured
+default.
 
 P and D require `async_scheduling: false`. Continuation supports one completion (`n=1`), matching TP layouts
 and device types, PP/CP size 1, and non-resumable input. Speculative decoding,

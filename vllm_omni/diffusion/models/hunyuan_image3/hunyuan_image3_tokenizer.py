@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import os
 import random
 import warnings
 from collections import defaultdict
@@ -1211,11 +1210,7 @@ class TokenizerWrapper:
             image_base_size=image_base_size,
             drop_think=drop_think,
         )
-        if (
-            validate_ar_kv_prefix
-            and batch_ar_token_ids is not None
-            and os.environ.get("VLLM_OMNI_HUNYUAN_VALIDATE_AR_KV", "1") != "0"
-        ):
+        if validate_ar_kv_prefix and batch_ar_token_ids is not None:
             # Conditional rows precede CFG rows. Check identity, not just
             # length, before either dense KV injection or native KV admission.
             for i, ar_tokens in enumerate(batch_ar_token_ids):

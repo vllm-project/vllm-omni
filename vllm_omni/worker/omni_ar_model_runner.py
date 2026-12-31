@@ -541,10 +541,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 }
                 for rid in receive_only - received - current_pending - set(current_failed):
                     current_failed[rid] = "receive_unavailable"
-            is_pd_stage = getattr(getattr(self, "model_config", None), "pd_role", None) is not None
-            if receive_only or (
-                is_pd_stage and getattr(scheduler_output, "finished_requests_needing_kv_transfer", None)
-            ):
+            # Only a PD producer populates finished_requests_needing_kv_transfer,
+            # so its presence is the scoreboard signal for the TP-wide extraction
+            # acknowledgement. The runner's ModelConfig has no pd_role field.
+            if receive_only or getattr(scheduler_output, "finished_requests_needing_kv_transfer", None):
                 extracted, received, current_pending, current_failed = self._collect_pd_kv_status(
                     extracted=getattr(self, "_kv_extracted_req_ids", None),
                     receive_only=receive_only,
@@ -1351,8 +1351,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
     # KV transfer
     # ------------------------------------------------------------------
 
-    def _cache_kv_block_ids(self, scheduler_output) -> None:
-        """Track the physical block table of requests that have a PD continuation."""
+    def _cache_kv_block_ids(self, scheduler_output, request_ids: set[str]) -> None:
+        """Track physical block tables only for requests awaiting PD KV receipt."""
         cache = getattr(self, "_kv_req_block_ids", None)
         if cache is None:
             cache = {}
@@ -1362,7 +1362,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
         manager = getattr(self, "kv_transfer_manager", None)
         finished_ids = set(getattr(scheduler_output, "finished_req_ids", ()) or ())
         preempted_ids = set(getattr(scheduler_output, "preempted_req_ids", ()) or ())
-        for rid in sorted(finished_ids | preempted_ids):
+        relevant_ids = set(cache)
+        if recv is not None:
+            relevant_ids.update(recv)
+        if started is not None:
+            relevant_ids.update(started)
+        for rid in sorted((finished_ids | preempted_ids) & relevant_ids):
             cache.pop(rid, None)
             if recv is not None:
                 recv.discard(rid)
@@ -1375,7 +1380,11 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     # A pending continuation may be re-admitted after preemption;
                     # retain an already-started receive so it can reuse the payload.
                     manager.cancel_pd_receive(rid, retain_if_started=True)
+        if not request_ids:
+            return
         for nr in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
+            if nr.req_id not in request_ids:
+                continue
             bids = getattr(nr, "block_ids", None)
             if bids:
                 cache[nr.req_id] = tuple([int(x) for x in g] for g in bids)
@@ -1384,7 +1393,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             rids = list(getattr(cached, "req_ids", []) or [])
             new_bids = getattr(cached, "new_block_ids", None) or []
             for idx, rid in enumerate(rids):
-                if idx >= len(new_bids) or not new_bids[idx]:
+                if rid not in request_ids or idx >= len(new_bids) or not new_bids[idx]:
                     continue
                 old = cache.get(rid)
                 if old is None:
@@ -1638,8 +1647,6 @@ class OmniARModelRunner(OmniGPUModelRunner):
         silently, so the scheduler can fail the request instead of wedging it
         at the receive-only admission gate.
         """
-        self._cache_kv_block_ids(scheduler_output)
-        recv = set(getattr(self, "_kv_recv_req_ids", set()))
         scheduled = set(getattr(scheduler_output, "num_scheduled_tokens", {}) or {})
         needed: list[str] = []
         seen: set[str] = set()
@@ -1651,6 +1658,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 if rid not in seen:
                     seen.add(rid)
                     needed.append(rid)
+        self._cache_kv_block_ids(scheduler_output, seen)
+        recv = set(getattr(self, "_kv_recv_req_ids", set()))
         targets = [rid for rid in needed if rid in scheduled]
         pending = [rid for rid in targets if rid not in recv]
         if not pending:

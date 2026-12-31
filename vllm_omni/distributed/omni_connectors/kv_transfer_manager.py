@@ -154,14 +154,6 @@ class OmniKVCacheConfig:
     pd_receive_max_workers: int = 4
     from_tp: int = 1
     to_tp: int = 1
-    # Optional per-direction TP topology overrides.  A middle pipeline stage
-    # can both receive from an upstream stage and send to a downstream stage
-    # with different TP sizes; when unset, both directions fall back to
-    # ``from_tp``/``to_tp`` for backward compatibility.
-    recv_from_tp: int | None = None
-    recv_to_tp: int | None = None
-    send_from_tp: int | None = None
-    send_to_tp: int | None = None
     enable_kv_async_prefetch: bool = False
     kv_prefetch_min_free_mem_ratio: float = 0.0
     # Hunyuan PD's send path opts into the strict Ascend/dim-2 layout parser;
@@ -424,35 +416,16 @@ class OmniKVTransferManager:
         )
 
         local_rank = get_local_tp_rank()
-        detected_tp: int | None = None
 
-        def _resolve_tp(from_tp: int | None, to_tp: int | None) -> tuple[int, int]:
-            nonlocal detected_tp
-            # Direction fields fall back to legacy from_tp/to_tp.
-            resolved_from = config.from_tp if from_tp is None else int(from_tp)
-            resolved_to = config.to_tp if to_tp is None else int(to_tp)
-            # Preserve the historical auto-detection when both sides default.
-            if resolved_from <= 1 and resolved_to <= 1:
-                if detected_tp is None:
-                    detected_tp = get_tp_world_size()
-                return detected_tp, detected_tp
-            return resolved_from, resolved_to
+        if config.from_tp <= 1 and config.to_tp <= 1:
+            detected_tp = get_tp_world_size()
+            from_tp = detected_tp
+            to_tp = detected_tp
+        else:
+            from_tp = config.from_tp
+            to_tp = config.to_tp
 
-        send_from_tp, send_to_tp = _resolve_tp(config.send_from_tp, config.send_to_tp)
-        recv_from_tp, recv_to_tp = _resolve_tp(config.recv_from_tp, config.recv_to_tp)
-
-        self._send_topo = KVTPTopology(
-            source_tp_size=send_from_tp,
-            target_tp_size=send_to_tp,
-            local_rank=local_rank,
-        )
-        self._recv_topo = KVTPTopology(
-            source_tp_size=recv_from_tp,
-            target_tp_size=recv_to_tp,
-            local_rank=local_rank,
-        )
-        # Backward-compatible alias for callers that assume a single edge.
-        self._tp_topo = self._send_topo
+        self._tp_topo = KVTPTopology(source_tp_size=from_tp, target_tp_size=to_tp, local_rank=local_rank)
 
         # Injectable hooks (compatible with PR #2677 OmniConnectorModelRunnerMixin).
         self.kv_send_key_builder: Callable | None = None
@@ -496,18 +469,8 @@ class OmniKVTransferManager:
 
     @property
     def tp_topology(self) -> KVTPTopology:
-        """Return the send-edge topology (backward-compatible accessor)."""
-        return self._send_topo
-
-    @property
-    def send_topology(self) -> KVTPTopology:
-        """Return the effective topology for this stage's send edge."""
-        return self._send_topo
-
-    @property
-    def recv_topology(self) -> KVTPTopology:
-        """Return the effective topology for this stage's receive edge."""
-        return self._recv_topo
+        """Return the effective topology after config and runtime detection."""
+        return self._tp_topo
 
     @property
     def topo_config(self) -> _TransferTopoConfig:
@@ -529,12 +492,6 @@ class OmniKVTransferManager:
         rank_mapping = cfg.get("rank_mapping", {})
         if not isinstance(rank_mapping, dict):
             rank_mapping = {}
-        legacy_from_tp = int(rank_mapping.get("from_tp", 1))
-        legacy_to_tp = int(rank_mapping.get("to_tp", 1))
-        recv_from_tp = int(rank_mapping.get("recv_from_tp") or legacy_from_tp)
-        recv_to_tp = int(rank_mapping.get("recv_to_tp") or legacy_to_tp)
-        send_from_tp = int(rank_mapping.get("send_from_tp") or legacy_from_tp)
-        send_to_tp = int(rank_mapping.get("send_to_tp") or legacy_to_tp)
 
         return cls(
             OmniKVCacheConfig(
@@ -548,12 +505,8 @@ class OmniKVTransferManager:
                 need_send_cache=cfg.get("need_send_cache", False),
                 recv_timeout=cfg.get("recv_timeout", 30.0),
                 pd_receive_max_workers=max(1, int(cfg.get("pd_receive_max_workers", 4) or 1)),
-                from_tp=legacy_from_tp,
-                to_tp=legacy_to_tp,
-                recv_from_tp=recv_from_tp,
-                recv_to_tp=recv_to_tp,
-                send_from_tp=send_from_tp,
-                send_to_tp=send_to_tp,
+                from_tp=int(rank_mapping.get("from_tp", 1)),
+                to_tp=int(rank_mapping.get("to_tp", 1)),
                 enable_kv_async_prefetch=async_prefetch,
                 kv_prefetch_min_free_mem_ratio=cfg.get("kv_prefetch_min_free_mem_ratio", 0.0),
                 strict_kv_layout=bool(cfg.get("strict_kv_layout", False)),
@@ -672,7 +625,7 @@ class OmniKVTransferManager:
                         zmq_port = kv_zmq_port(
                             base_port,
                             stage_int,
-                            self._send_topo.local_rank,
+                            self._tp_topo.local_rank,
                             replica_id=replica_id,
                         )
 
@@ -798,14 +751,7 @@ class OmniKVTransferManager:
                 world=world,
             )
 
-        tp_active = (
-            self._tp_topo.source_tp_size > 1
-            or self._tp_topo.target_tp_size > 1
-            or self._send_topo.source_tp_size > 1
-            or self._send_topo.target_tp_size > 1
-            or self._recv_topo.source_tp_size > 1
-            or self._recv_topo.target_tp_size > 1
-        )
+        tp_active = self._tp_topo.source_tp_size > 1 or self._tp_topo.target_tp_size > 1
 
         # CFG/SP groups may legitimately be uninitialized on pure-TP or
         # world-only distributed paths; treat that as "not active" (size 1)
@@ -901,7 +847,7 @@ class OmniKVTransferManager:
 
     def _slice_transfer_data_for_target(self, kv_data: KVCacheTransferData, target_rank: int) -> KVCacheTransferData:
         """Pre-slice sender payload for one target rank when sender TP < receiver TP."""
-        topo = self._send_topo
+        topo = self._tp_topo
         ratio = topo.target_tp_size // topo.source_tp_size
         offset_in_sender = target_rank % ratio
         metadata = dict(kv_data.metadata) if isinstance(kv_data.metadata, dict) else {}
@@ -1126,8 +1072,8 @@ class OmniKVTransferManager:
 
         # --- Default sender: offset to match this receiver's corresponding sender rank ---
         zmq_port = base_zmq_port
-        if zmq_port is not None and self._recv_topo.local_rank > 0:
-            zmq_port = int(zmq_port) + self._recv_topo.local_rank * KV_RANK_PORT_STRIDE
+        if zmq_port is not None and self._tp_topo.local_rank > 0:
+            zmq_port = int(zmq_port) + self._tp_topo.local_rank * KV_RANK_PORT_STRIDE
 
         if self.config.connector_config:
             self.config.connector_config["sender_host"] = sender_host
@@ -1147,7 +1093,7 @@ class OmniKVTransferManager:
             sender_host,
             base_zmq_port,
             zmq_port,
-            self._recv_topo.local_rank,
+            self._tp_topo.local_rank,
         )
 
     def handle_finished_requests_kv_transfer(
@@ -1326,7 +1272,7 @@ class OmniKVTransferManager:
 
         kv_data.request_id = transfer_req_id
         serialization_start = time.perf_counter()
-        topo = self._send_topo
+        topo = self._tp_topo
         send_keys = build_rank_aware_send_keys(
             transfer_req_id, from_stage, to_stage, topo, hook=self.kv_send_key_builder
         )
@@ -1356,6 +1302,7 @@ class OmniKVTransferManager:
 
         serialization_ms = (time.perf_counter() - serialization_start) * 1000
         logger.info("KV cache serialized for %s in %.1f ms", transfer_req_id, serialization_ms)
+
         transfer_start = time.perf_counter()
         total_size = 0
         all_succeeded = True
@@ -1726,7 +1673,7 @@ class OmniKVTransferManager:
         poll_interval = 0.01
         max_poll_interval = 0.5
 
-        topo = self._recv_topo
+        topo = self._tp_topo
         recv_key_pairs = build_rank_aware_recv_keys(
             request_id, from_stage, to_stage, topo, hook=self.kv_recv_key_builder
         )
@@ -1747,6 +1694,7 @@ class OmniKVTransferManager:
             to_stage,
             len(recv_key_pairs),
         )
+
         try:
             while True:
                 link_start = time.perf_counter()
