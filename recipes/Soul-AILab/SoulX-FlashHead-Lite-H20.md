@@ -10,9 +10,8 @@ returns a complete MP4. This recipe targets one NVIDIA H20.
 ## When to use this recipe
 
 Use it when the audio is already available, for example to animate an
-illustrated presenter reading a recorded line. Supply a complete recording
-with each request. Appending live microphone data to a running request is
-outside this pipeline's scope.
+illustrated presenter reading a recorded line. For voice generated during playback,
+use the [incremental audio example](../../examples/offline_inference/speech_to_video/README.md#incremental-flashhead-audio).
 
 ## Supported model contract
 
@@ -223,4 +222,4 @@ delay. A playback buffer cannot compensate for sustained throughput below
 | [Ulysses](../../docs/design/feature/sequence_parallel.md) | For two GPUs, set `parallel_config={"ulysses_degree": 2}`. Each rank processes part of the spatial grid of every frame. The degree must divide 256 spatial tokens and 12 heads. |
 | [Cache-DiT](../../docs/design/feature/cache_dit.md) | Optional, one GPU, `max_num_seqs=1`. The four default warmup steps leave no cache hits. Shortening warmup and relaxing the threshold may degrade motion consistency. This recipe leaves it off. |
 | [Feature combinations](../../docs/user_guide/feature_compatibility.md) | Tensor, pipeline and ring parallelism, LoRA, quantization and offload are unsupported. |
-| Variants | Lite only. The Pro transformer and its VAE use a different architecture. |
+| Variants | This recipe uses Lite. Pro uses a separate transformer and Wan VAE. |

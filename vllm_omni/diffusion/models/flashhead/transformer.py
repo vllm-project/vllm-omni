@@ -3,7 +3,7 @@
 # Adapted from Soul-AILab/SoulX-FlashHead (8ca0f753, Apache-2.0) and
 # sgl-project/sglang-omni (a4c04b84, Apache-2.0) for batched inference.
 # Copyright 2024-2025 The Alibaba Wan Team Authors and Soul AI Lab.
-"""FlashHead Lite audio-conditioned video transformer."""
+"""FlashHead audio-conditioned video transformer."""
 
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -16,7 +16,6 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, ForwardPattern
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
 
-_TEMPORAL_STRIDE = 8
 _AUDIO_WINDOW = 5
 _AUDIO_LAYERS = 12
 _AUDIO_CHANNELS = 768
@@ -179,18 +178,19 @@ class _Head(nn.Module):
 
 
 class _AudioProjection(nn.Module):
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, temporal_stride: int) -> None:
         super().__init__()
+        self.temporal_stride = temporal_stride
         width = _AUDIO_LAYERS * _AUDIO_CHANNELS
         self.proj1 = nn.Linear(_AUDIO_WINDOW * width, _AUDIO_HIDDEN)
-        self.proj1_vf = nn.Linear((_AUDIO_WINDOW + _TEMPORAL_STRIDE - 1) * width, _AUDIO_HIDDEN)
+        self.proj1_vf = nn.Linear((_AUDIO_WINDOW + temporal_stride - 1) * width, _AUDIO_HIDDEN)
         self.proj2 = nn.Linear(_AUDIO_HIDDEN, _AUDIO_HIDDEN)
         self.proj3 = nn.Linear(_AUDIO_HIDDEN, _AUDIO_TOKENS * dim)
         self.norm = nn.LayerNorm(dim)
 
     def forward(self, audio: torch.Tensor) -> torch.Tensor:
         first = self.proj1(audio[:, :1].flatten(2))
-        groups = audio[:, 1:].unflatten(1, (-1, _TEMPORAL_STRIDE))
+        groups = audio[:, 1:].unflatten(1, (-1, self.temporal_stride))
         mid = _AUDIO_WINDOW // 2
         windows = torch.cat((groups[:, :, 0, : mid + 1], groups[:, :, 1:-1, mid], groups[:, :, -1, mid:]), dim=2)
         rest = self.proj1_vf(windows.flatten(2))
@@ -200,7 +200,7 @@ class _AudioProjection(nn.Module):
 
 
 class FlashHeadTransformer(nn.Module):
-    """Lite denoiser. The caller owns each request's motion history."""
+    """FlashHead denoiser. The caller owns each request's motion history."""
 
     _cache_dit_adapter_config = CacheDiTAdapterConfig(block_forward_patterns={"blocks": ForwardPattern.Pattern_3})
     _sp_plan = {
@@ -217,51 +217,54 @@ class FlashHeadTransformer(nn.Module):
         if (
             config.get("_class_name") != "WanModelAudioProject"
             or config.get("has_image_input") is not False
-            or tuple(config["patch_size"]) != (1, 1, 1)
-            or tuple(config["vae_stride"]) != (_TEMPORAL_STRIDE, 32, 32)
+            or (tuple(config["patch_size"]), tuple(config["vae_stride"]))
+            not in (((1, 1, 1), (8, 32, 32)), ((1, 2, 2), (4, 8, 8)))
             or config["in_dim"] != 2 * config["out_dim"]
         ):
-            raise ValueError("Expected a FlashHead Lite Model_Lite configuration")
+            raise ValueError("Expected a FlashHead Model_Lite or Model_Pro configuration")
         dim, heads, eps = config["dim"], config["num_heads"], config["eps"]
         self.freq_dim = config["freq_dim"]
         if heads < 1 or dim % (heads * 2) or dim // heads < 6 or self.freq_dim < 2 or self.freq_dim % 2:
-            raise ValueError("FlashHead Lite requires even head and time embedding dimensions")
+            raise ValueError("FlashHead requires even head and time embedding dimensions")
         self.spatial_tokens = _SpatialTokens(dim // heads)
-        self.patch_embedding = nn.Conv3d(config["in_dim"], dim, kernel_size=1)
+        patch = tuple(config["patch_size"])
+        self.patch_size = patch[1]
+        self.out_dim = config["out_dim"]
+        self.patch_embedding = nn.Conv3d(config["in_dim"], dim, kernel_size=patch, stride=patch)
         self.time_embedding = nn.Sequential(nn.Linear(self.freq_dim, dim), nn.SiLU(), nn.Linear(dim, dim))
         self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim * 6))
         self.blocks = nn.ModuleList(
             _FlashHeadBlock(dim, heads, config["ffn_dim"], eps, i) for i in range(config["num_layers"])
         )
-        self.head = _Head(dim, config["out_dim"], eps)
-        self.audio_proj = _AudioProjection(dim)
+        self.head = _Head(dim, self.out_dim * self.patch_size**2, eps)
+        self.audio_proj = _AudioProjection(dim, config["vae_stride"][0])
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         seen: set[str] = set()
         for name, tensor in weights:
             if name in seen:
-                raise ValueError(f"Duplicate FlashHead Lite weight {name!r}")
+                raise ValueError(f"Duplicate FlashHead weight {name!r}")
             seen.add(name)
             if name in _UNUSED_WEIGHTS:
                 continue
             if name not in params:
-                raise ValueError(f"Unexpected FlashHead Lite weight {name!r}")
+                raise ValueError(f"Unexpected FlashHead weight {name!r}")
             param = params[name]
             if not tensor.is_floating_point():
-                raise ValueError(f"FlashHead Lite {name!r} must be floating point, got {tensor.dtype}")
+                raise ValueError(f"FlashHead {name!r} must be floating point, got {tensor.dtype}")
             if param.shape != tensor.shape:
-                raise ValueError(f"FlashHead Lite {name!r} has shape {tensor.shape}, expected {param.shape}")
+                raise ValueError(f"FlashHead {name!r} has shape {tensor.shape}, expected {param.shape}")
             default_weight_loader(param, tensor)
         missing = params.keys() - seen
         if missing:
-            raise ValueError(f"Missing FlashHead Lite weights: {sorted(missing)[:5]}")
+            raise ValueError(f"Missing FlashHead weights: {sorted(missing)[:5]}")
         return set(params)
 
     def prepare_audio(self, audio: torch.Tensor, reference: torch.Tensor) -> _AudioKV:
         """The audio keys and values are invariant across the four denoising steps of one chunk."""
         batch, _, frames, _, _ = reference.shape
-        audio_frames = 1 + (frames - 1) * _TEMPORAL_STRIDE
+        audio_frames = 1 + (frames - 1) * self.audio_proj.temporal_stride
         if audio.shape != (batch, audio_frames, _AUDIO_WINDOW, _AUDIO_LAYERS, _AUDIO_CHANNELS):
             raise ValueError(f"Expected {audio_frames} five-frame Wav2Vec2 windows per request, got {audio.shape}")
         context = self.audio_proj(audio.to(reference)).flatten(0, 1)
@@ -271,11 +274,14 @@ class FlashHeadTransformer(nn.Module):
         self, x: torch.Tensor, timestep: torch.Tensor, audio_kv: _AudioKV, reference: torch.Tensor
     ) -> torch.Tensor:
         """Predict flow for [B, C, T, H, W] latents and one or B timestep values."""
-        if x.ndim != 5 or x.shape != reference.shape or x.shape[1] != self.head.head.out_features:
-            raise ValueError("FlashHead Lite expects matching video and reference latents [B, C, T, H, W]")
+        if x.ndim != 5 or x.shape != reference.shape or x.shape[1] != self.out_dim:
+            raise ValueError("FlashHead expects matching video and reference latents [B, C, T, H, W]")
         batch, _, frames, height, width = x.shape
+        p = self.patch_size
+        if height % p or width % p:
+            raise ValueError("FlashHead latent dimensions must be divisible by the patch size")
         if timestep.ndim != 1 or timestep.shape[0] not in (1, batch):
-            raise ValueError("FlashHead Lite expects one shared timestep or one per request")
+            raise ValueError("FlashHead expects one shared timestep or one per request")
 
         hidden, cos, sin = self.spatial_tokens(self.patch_embedding(torch.cat((x, reference), dim=1)))
         hidden = hidden.flatten(1, 2)
@@ -284,4 +290,9 @@ class FlashHeadTransformer(nn.Module):
         modulation = self.time_projection(t).unflatten(1, (6, -1))
         for block in self.blocks:
             hidden = block(hidden, audio_kv=audio_kv, modulation=modulation, rope=rope)
-        return self.head(hidden, t, frames).movedim(-1, 1).unflatten(3, (height, width))
+        flow = self.head(hidden, t, frames)
+        if p == 1:
+            return flow.movedim(-1, 1).unflatten(3, (height, width))
+        # Pro predicts the two spatial patch axes before the channels.
+        flow = flow.reshape(batch, frames, height // p, width // p, p, p, self.out_dim)
+        return flow.permute(0, 6, 1, 2, 4, 3, 5).reshape_as(x)

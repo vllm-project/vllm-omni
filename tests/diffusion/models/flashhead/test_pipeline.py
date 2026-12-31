@@ -262,3 +262,44 @@ def test_audio_context_rolls_after_eight_seconds(pipeline):
     for i in (8, 9, 10):
         stop = (i + 1) * CHUNK_SAMPLES
         np.testing.assert_array_equal(state.extra["avatar"].context(i), waveform[stop - CONTEXT_SAMPLES : stop])
+
+
+def test_live_audio_wait_and_rejoin_match_complete_soundtrack(pipeline):
+    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+
+    full = _request(2 * CHUNK_SAMPLES + 641)
+    wave, rate = full.prompt["multi_modal_data"]["audio"]
+    live = _request(CHUNK_SAMPLES)
+    live.sampling_params.extra_args = {"flashhead_live": True}
+    live.prompt["multi_modal_data"]["audio"] = (wave[:CHUNK_SAMPLES], rate)
+    state = pipeline.prepare_encode(_state(live))
+    config = Mock(model_class_name="WanModelAudioProject")
+    coordinator = InteractionCoordinator.build(pipeline, config)
+    packets = [_step(pipeline, state)[0]]
+    assert pipeline.ar_diffusion_step_wait(state) is not None
+
+    def send(seq, samples, eos):
+        payload = {"seq": seq, "pcm": samples.astype("<f4").tobytes(), "eos": eos}
+        coordinator.enqueue_parts(
+            state, parts=[("audio", payload)], event_id=str(seq), received_at=0.0, transition_chunks=None
+        )
+
+    with pytest.raises(ValueError, match="ordered"):
+        send(2, wave[-641:], True)
+    with pytest.raises(ValueError, match="short"):
+        send(1, wave[-641:], False)
+    send(1, wave[CHUNK_SAMPLES : 2 * CHUNK_SAMPLES], False)
+    pipeline.ar_diffusion_resume_step(state, "interaction")
+    send(2, wave[-641:], True)
+    with pytest.raises(ValueError, match="queued"):
+        send(3, wave[-641:], True)
+    packets.append(_step(pipeline, state)[0])
+    assert pipeline.ar_diffusion_step_wait(state) is None
+    packets.append(_step(pipeline, state)[0])
+    assert [out.finished for out in packets] == [False, False, True]
+    assert state.extra["avatar"].audio.size == CONTEXT_SAMPLES
+    expected = pipeline(DiffusionRequestBatch(requests=[full])).output["payload"]
+    for key in ("audio", "video"):
+        np.testing.assert_array_equal(np.concatenate([out.output["payload"][key] for out in packets]), expected[key])
+    pipeline.release_step_request(state)
+    assert "audio_stream" not in state.extra

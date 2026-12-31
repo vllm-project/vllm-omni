@@ -413,6 +413,10 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "transformer_config_subfolder_resolver": lambda *, model, revision=None: "Model_Lite",
         "reference_image_size_resolver": _always_preserve_reference_image_size,
     },
+    "FlashHeadProPipeline": {
+        "transformer_config_subfolder_resolver": lambda *, model, revision=None: "Model_Pro",
+        "reference_image_size_resolver": _always_preserve_reference_image_size,
+    },
     "WanVACEPipeline": {
         "extra_body_params": VACE_EXTRA_BODY_PARAMS,
         "extra_output_params": VACE_EXTRA_OUTPUT_PARAMS,

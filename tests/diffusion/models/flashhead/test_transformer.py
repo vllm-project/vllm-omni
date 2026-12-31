@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CPU tests for the Lite checkpoint layout and independent video requests."""
+"""CPU tests for the FlashHead checkpoint layout and independent video requests."""
 
 import pytest
 import torch
@@ -146,3 +146,18 @@ def test_reject_incompatible_checkpoint_and_request_shapes(model):
         model(x, torch.zeros(3), kv, x)
     with pytest.raises(ValueError, match="matching"):
         model(x, torch.zeros(1), kv, x[:1])
+
+
+@torch.inference_mode()
+def test_pro_uses_four_frame_audio_windows_and_unpacks_spatial_patches(model):
+    config = dict(_CONFIG, patch_size=[1, 2, 2], vae_stride=[4, 8, 8])
+    pro = lite.FlashHeadTransformer(config).eval()
+    x = torch.randn(2, 4, 9, 4, 6)
+    audio = torch.randn(2, 33, 5, 2, 4)
+    kv = pro.prepare_audio(audio, x)
+    pro.head.head.weight.zero_()
+    pro.head.head.bias.copy_(torch.arange(16))
+    actual = pro(x, torch.tensor([1000.0]), kv, x)
+    patch = torch.arange(16, dtype=x.dtype).view(2, 2, 4).permute(2, 0, 1)
+    expected = patch[:, None].repeat(2, 1, 9, 2, 3)
+    torch.testing.assert_close(actual, expected)

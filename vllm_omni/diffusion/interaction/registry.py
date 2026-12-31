@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from vllm_omni.diffusion.interaction.modality_handlers.base import InteractionHandler
 from vllm_omni.diffusion.interaction.modality_handlers.camera import SE3DeltaCameraHandler
+from vllm_omni.diffusion.interaction.modality_handlers.flashhead import FlashHeadAudioHandler
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptInteractionHandler
 from vllm_omni.diffusion.interaction.modality_handlers.taomate_h3_prompt import TaoMateH3PromptInteractionHandler
 from vllm_omni.diffusion.models.abot_world.interaction import (
@@ -27,6 +28,8 @@ from vllm_omni.diffusion.models.invoker_render.interaction import InvokerProxyIn
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 
 STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
+    "WanModelAudioProject": {"audio": FlashHeadAudioHandler},
+    "FlashHeadProPipeline": {"audio": FlashHeadAudioHandler},
     "InvokerRenderPipeline": {InvokerProxyInteraction.modality: InvokerProxyInteraction},
     "HyNomasPipeline": {
         "prompt": HyNomasPromptInteractionHandler,

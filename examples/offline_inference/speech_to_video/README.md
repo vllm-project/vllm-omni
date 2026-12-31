@@ -3,6 +3,100 @@
 For **SoulX-FlashHead Lite**, follow the [Python example in the H20 recipe](../../../recipes/Soul-AILab/SoulX-FlashHead-Lite-H20.md#generate-locally)
 to generate a 25 fps video from one portrait and one recording.
 
+## Incremental FlashHead audio
+
+Use the helper below with an AsyncOmni engine configured with
+`step_execution=True` and `diffusion_streaming_output=True`. Supply an async
+iterator of pairs `(mono_float32_samples, last)` at 16 kHz. Mark the last
+nonempty fragment with `last=True`, even when it ends at a chunk boundary.
+
+```python
+from contextlib import aclosing
+# Save the helper below as flashhead_live.py.
+from flashhead_live import animate
+
+async with aclosing(animate(engine, request_id, portrait, tts_fragments)) as stream:
+    async for result in stream:
+        await play(result.images[0], result.multimodal_output["audio"])
+```
+
+Lite starts after 15,360 samples (0.96 s) or the end of a shorter utterance.
+For Pro, load `Model_Pro` and `VAE_Wan/Wan2.1_VAE.pth` from the same snapshot,
+set `model_class_name="FlashHeadProPipeline"` on the engine and pass `pro=True`
+to `animate`. A Pro chunk spans 17,920 samples (1.12 s). These are audio
+durations, not latency guarantees.
+
+The example requests the next audio chunk after yielding the previous video.
+A waiting stream still occupies a request slot. Set `max_num_seqs` for the
+expected number of concurrent speakers. Closing the generator on disconnect
+releases the request. This is a Python example. HTTP still takes a recording.
+
+<details><summary>Python helper for incremental audio</summary>
+
+```python
+"""Feed mono 16 kHz TTS fragments to an AsyncOmni FlashHead request."""
+
+import asyncio
+from collections.abc import AsyncIterable
+from contextlib import aclosing
+
+import numpy as np
+
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+
+async def packets(source: AsyncIterable[tuple[np.ndarray, bool]], size: int):
+    buffer = np.empty(size, dtype="<f4")
+    used = 0
+    async for samples, last in source:
+        if samples.ndim != 1 or not samples.size or not np.isfinite(samples).all():
+            raise ValueError("Expected a nonempty, finite mono waveform")
+        while samples.size:
+            n = min(size - used, samples.size)
+            buffer[used : used + n] = samples[:n]
+            used += n
+            samples = samples[n:]
+            final = last and not samples.size
+            if used == size or final:
+                yield buffer[:used].copy(), final
+                used = 0
+        if last:
+            return
+    raise ValueError("Mark the final audio fragment with last=True")
+
+
+async def animate(engine, request_id, image, source, *, pro=False, timeout=30):
+    """Use a unique request ID and close this generator if playback stops early."""
+    async with aclosing(packets(source, 17920 if pro else 15360)) as audio:
+        first, last = await asyncio.wait_for(anext(audio), timeout)
+        prompt = {"prompt": "", "multi_modal_data": {"image": image, "audio": (first, 16000)}}
+        params = OmniDiffusionSamplingParams(seed=42, extra_args={"flashhead_live": not last})
+        seq = 0
+        async with aclosing(engine.generate(prompt, params, request_id=request_id)) as results:
+            while True:
+                try:
+                    out = await asyncio.wait_for(anext(results), timeout)
+                except StopAsyncIteration:
+                    if not last:
+                        raise RuntimeError("Stream ended before the final audio packet") from None
+                    return
+                if not out.images:
+                    continue
+                yield out
+                if last:
+                    continue
+                chunk, last = await asyncio.wait_for(anext(audio), timeout)
+                seq += 1
+                packet = {"seq": seq, "pcm": chunk.tobytes(), "eos": last}
+                await engine.submit_interaction_async(
+                    request_id,
+                    interaction={"event_id": str(seq), "event": {"multi_modal_data": {"audio": packet}}},
+                )
+```
+
+</details>
+
+
 ## Wan2.2
 
 This example demonstrates how to generate talking-head videos from a reference image and an audio clip using the Wan2.2 Speech-to-Video (S2V) pipeline with vLLM-Omni's offline inference API.

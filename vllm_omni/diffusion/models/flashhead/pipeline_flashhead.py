@@ -22,6 +22,7 @@ from vllm.multimodal.media.audio import load_audio
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
+from vllm_omni.diffusion.interaction.modality_handlers.flashhead import AudioStream
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch
@@ -44,7 +45,7 @@ from vllm_omni.diffusion.models.interface import SupportAudioInput, SupportAudio
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
-from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.diffusion.worker.utils import StepRequestState, StepWait
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -84,13 +85,13 @@ def _check_sampling(sp: OmniDiffusionSamplingParams) -> None:
     if sp.num_outputs_per_prompt != 1:
         raise OmniClientError("FlashHead supports one output per request")
     if sp.height not in (None, VIDEO_SIZE) or sp.width not in (None, VIDEO_SIZE):
-        raise OmniClientError("FlashHead Lite requires 512 x 512")
+        raise OmniClientError("FlashHead requires 512 x 512")
     if sp.fps not in (None, FPS) or sp.frame_rate not in (None, FPS):
-        raise OmniClientError("FlashHead Lite requires 25 fps")
+        raise OmniClientError("FlashHead requires 25 fps")
     if sp.num_inference_steps not in (None, _STEPS) or sp.timesteps is not None or sp.sigmas is not None:
-        raise OmniClientError("FlashHead Lite uses the four distilled steps")
+        raise OmniClientError("FlashHead uses the four distilled steps")
     if sp.guidance_scale not in (None, 1.0) or sp.guidance_scale_2 not in (None, 1.0):
-        raise OmniClientError("FlashHead Lite does not use classifier-free guidance")
+        raise OmniClientError("FlashHead does not use classifier-free guidance")
     if sp.enable_frame_interpolation or sp.latents is not None:
         raise OmniClientError("FlashHead does not support frame interpolation or external latents")
 
@@ -101,10 +102,16 @@ def get_flashhead_pre_process_func(
     def pre_process(request: OmniDiffusionRequest) -> OmniDiffusionRequest:
         sp = request.sampling_params
         _check_sampling(sp)
+        live = (sp.extra_args or {}).get("flashhead_live", False)
+        if live:
+            if not (od_config.step_execution and od_config.streaming_output) or sp.streaming_buffer_seconds is not None:
+                raise OmniClientError("Live FlashHead requires unpaced streaming step execution")
         prompt = request.prompt
         media = prompt.get("multi_modal_data") if isinstance(prompt, Mapping) else None
         audio = media.get("audio") if isinstance(media, dict) else None
         if isinstance(audio, str):
+            if live:
+                raise OmniClientError("Live FlashHead requires a waveform, not a file")
             try:
                 if not Path(audio).is_file():
                     raise ValueError("Expected a local audio file")
@@ -159,14 +166,18 @@ class _Avatar:
     noise: torch.Generator
     posterior: torch.Generator
     pending: torch.Tensor | None = None
+    live: bool = False
+    chunk_samples: int = CHUNK_SAMPLES
 
     def context(self, index: int) -> np.ndarray:
-        start = index * CHUNK_SAMPLES
+        start = 0 if self.live else index * self.chunk_samples
         return self.audio[start : start + CONTEXT_SAMPLES]
 
     def soundtrack(self, index: int) -> np.ndarray:
-        start = CONTEXT_SAMPLES - CHUNK_SAMPLES + index * CHUNK_SAMPLES
-        count = min(CHUNK_SAMPLES, self.samples - index * CHUNK_SAMPLES)
+        if self.live:
+            index = 0
+        start = CONTEXT_SAMPLES - self.chunk_samples + index * self.chunk_samples
+        count = min(self.chunk_samples, self.samples - index * self.chunk_samples)
         return self.audio[start : start + count]
 
 
@@ -192,24 +203,30 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
     denoise_step_updates_state: ClassVar[bool] = True
     dummy_run_num_frames: ClassVar[int] = 0
 
+    chunk_samples = CHUNK_SAMPLES
+    motion_frames = MOTION_FRAMES
+    spatial_stride = 32
+    num_latent_frames = 5
+    transformer_folder = "Model_Lite"
+
     def __init__(self, *, od_config: OmniDiffusionConfig):
         super().__init__()
         parallel = od_config.parallel_config
         if parallel.world_size != parallel.ulysses_degree or parallel.use_hsdp:
-            raise ValueError("FlashHead Lite supports single-device or pure Ulysses parallelism")
+            raise ValueError("FlashHead supports single-device or pure Ulysses parallelism")
         if parallel.ulysses_degree > 1:
-            spatial = (VIDEO_SIZE // 32) ** 2
+            spatial = (VIDEO_SIZE // self.spatial_stride) ** 2
             heads = od_config.tf_model_config.get("num_heads")
             if spatial % parallel.ulysses_degree or heads % parallel.ulysses_degree:
                 raise ValueError("The Ulysses degree must divide spatial tokens per frame and attention heads")
         if od_config.step_execution and not od_config.streaming_output:
             raise ValueError("FlashHead step execution requires streaming_output=True")
         if od_config.offload_enabled or od_config.quantization_config or od_config.lora_path:
-            raise ValueError("FlashHead Lite does not support offloading, quantization or LoRA")
+            raise ValueError("FlashHead does not support offloading, quantization or LoRA")
         if od_config.cache_backend not in (None, "none", "cache_dit"):
-            raise ValueError("FlashHead Lite supports only the cache_dit backend")
+            raise ValueError("FlashHead supports only the cache_dit backend")
         if od_config.cache_backend == "cache_dit" and (od_config.max_num_seqs != 1 or parallel.world_size > 1):
-            raise ValueError("FlashHead Lite requires one device and max_num_seqs=1 with Cache-DiT")
+            raise ValueError("FlashHead requires one device and max_num_seqs=1 with Cache-DiT")
         self.device = get_local_device()
         model = od_config.model
         if not model:
@@ -218,7 +235,7 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=model,
                 revision=od_config.revision,
-                subfolder="Model_Lite",
+                subfolder=self.transformer_folder,
                 prefix="transformer.",
                 fall_back_to_pt=False,
                 allow_patterns_overrides=["diffusion_pytorch_model.safetensors"],
@@ -227,19 +244,7 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
         self.transformer = FlashHeadTransformer(od_config.tf_model_config.to_dict()).to(
             device=self.device, dtype=od_config.dtype
         )
-        self.vae, info = from_pretrained_with_prefetch(
-            AutoencoderKLLTXVideo.from_pretrained,
-            model,
-            subfolder="VAE_LTX",
-            prefetch_list=["VAE_LTX"],
-            revision=od_config.revision,
-            local_files_only=Path(model).is_dir(),
-            use_safetensors=True,
-            torch_dtype=od_config.dtype,
-            output_loading_info=True,
-        )
-        _check_load("VAE_LTX", info)
-        _use_lite_pixel_norm(self.vae)
+        self.vae = self._load_vae(od_config)
         self.vae.to(device=self.device).eval()
         path = od_config.model_config.get("wav2vec2_path")
         if path is not None and not Path(path).is_dir():
@@ -268,6 +273,23 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
         t = torch.linspace(1, 0, _STEPS + 1, dtype=torch.float32, device=self.device)
         self.register_buffer("schedule", 5 * t / (1 + 4 * t) * 1000, persistent=False)
 
+    def _load_vae(self, od_config: OmniDiffusionConfig) -> nn.Module:
+        model = od_config.model
+        vae, info = from_pretrained_with_prefetch(
+            AutoencoderKLLTXVideo.from_pretrained,
+            model,
+            subfolder="VAE_LTX",
+            prefetch_list=["VAE_LTX"],
+            revision=od_config.revision,
+            local_files_only=Path(model).is_dir(),
+            use_safetensors=True,
+            torch_dtype=od_config.dtype,
+            output_loading_info=True,
+        )
+        _check_load("VAE_LTX", info)
+        _use_lite_pixel_norm(vae)
+        return vae
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         names = self.transformer.load_weights((name.removeprefix("transformer."), w) for name, w in weights)
         return {f"transformer.{name}" for name in names}
@@ -279,6 +301,9 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
     def prepare_encode(self, state: StepRequestState, **kwargs) -> StepRequestState:
         _check_sampling(state.sampling)
         image, wave = _media(state)
+        live = (state.sampling.extra_args or {}).get("flashhead_live", False)
+        if not isinstance(live, bool) or (live and wave.size != self.chunk_samples):
+            raise OmniClientError(f"Live FlashHead requires an initial {self.chunk_samples}-sample packet")
         generator = state.sampling.generator
         if generator is None:
             seed = state.sampling.seed
@@ -294,12 +319,17 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
             raise OmniClientError(str(exc)) from exc
         reference = self._encode(portrait.repeat(1, 1, GENERATED_FRAMES, 1, 1), posterior)
         state.latents = reference
-        state.total_chunks = (len(wave) + CHUNK_SAMPLES - 1) // CHUNK_SAMPLES
+        state.total_chunks = (len(wave) + self.chunk_samples - 1) // self.chunk_samples
         state.timesteps = torch.arange(state.total_chunks, dtype=torch.float32)
+        if live:
+            state.total_chunks = None
+            state.extra["audio_stream"] = AudioStream(self.chunk_samples)
         state.chunk_num_steps = 1
         state.extra["avatar"] = _Avatar(
-            audio=np.pad(wave, (CONTEXT_SAMPLES - CHUNK_SAMPLES, (-len(wave)) % CHUNK_SAMPLES)),
+            audio=np.pad(wave, (CONTEXT_SAMPLES - self.chunk_samples, (-len(wave)) % self.chunk_samples)),
             samples=len(wave),
+            live=live,
+            chunk_samples=self.chunk_samples,
             motion=reference[:, :, :1],
             colors=portrait_color_stats(portrait),
             noise=generator,
@@ -312,12 +342,39 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
         count = len(avatar.soundtrack(state.chunk_index))
         return ChunkMediaSpec(
             num_media_frames=(count + _SAMPLES_PER_FRAME - 1) // _SAMPLES_PER_FRAME,
-            num_latent_frames=5,
+            num_latent_frames=self.num_latent_frames,
             fps=float(FPS),
         )
 
     def prepare_next_chunk(self, state: StepRequestState) -> None:
         state.step_in_chunk = 0
+
+        stream: AudioStream | None = state.extra.get("audio_stream")
+        if stream is None:
+            return
+        stream.waiting = stream.pending is None
+        if stream.pending is None:
+            return
+        wave, stream.ended = stream.pending
+        stream.pending = None
+        avatar: _Avatar = state.extra["avatar"]
+        # Keep just the causal context. Roll into a new array so returned samples cannot alias it.
+        avatar.audio = np.roll(avatar.audio, -self.chunk_samples)
+        avatar.audio[-self.chunk_samples :] = 0
+        avatar.audio[-self.chunk_samples :][: wave.size] = wave
+        avatar.samples = wave.size
+        state.step_index = 0
+        if stream.ended:
+            state.total_chunks = state.chunk_index + 1
+
+    def ar_diffusion_step_wait(self, state: StepRequestState) -> StepWait | None:
+        stream = state.extra.get("audio_stream")
+        return StepWait() if stream is not None and stream.waiting else None
+
+    def ar_diffusion_resume_step(self, state: StepRequestState, reason: str) -> None:
+        if reason != "interaction" or state.extra["audio_stream"].pending is None:
+            raise RuntimeError("Expected a FlashHead audio packet to resume the stream")
+        self.prepare_next_chunk(state)
 
     def _refresh_cache(self) -> None:
         refresh = getattr(self, "_cache_dit_refresh_for_schedule", None)
@@ -325,6 +382,7 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
             refresh(self, self.schedule[:-1], verbose=False)
 
     def release_step_request(self, state: StepRequestState) -> None:
+        state.extra.pop("audio_stream", None)
         if state.extra.pop("avatar", None) is not None:
             self._refresh_cache()
 
@@ -368,6 +426,10 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
         self._predict(input_batch.latents, input_batch.states)
         return {state.request_id: None for state in input_batch.states}
 
+    def _decode(self, z: torch.Tensor) -> torch.Tensor:
+        latents = z * self.vae.latents_std.view(1, -1, 1, 1, 1) + self.vae.latents_mean.view(1, -1, 1, 1, 1)
+        return self.vae.decode(latents).sample
+
     def post_decode(self, state: StepRequestState, **kwargs) -> DiffusionOutput:
         avatar: _Avatar = state.extra["avatar"]
         z = avatar.pending
@@ -376,12 +438,11 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
         avatar.pending = None
         index = state.chunk_index
         finished = index + 1 == state.total_chunks
-        latents = z * self.vae.latents_std.view(1, -1, 1, 1, 1) + self.vae.latents_mean.view(1, -1, 1, 1, 1)
-        frames = match_colors(self.vae.decode(latents).sample, *avatar.colors)
+        frames = match_colors(self._decode(z), *avatar.colors)
         if not finished:
-            avatar.motion = self._encode(frames[:, :, -MOTION_FRAMES:], avatar.posterior)
+            avatar.motion = self._encode(frames[:, :, -self.motion_frames :], avatar.posterior)
         count = self.peek_chunk_media(state).num_media_frames
-        video = output_frames(frames)[0, :count].cpu().numpy()
+        video = output_frames(frames, self.motion_frames)[0, :count].cpu().numpy()
         state.chunk_index += 1
         return DiffusionOutput(
             output=_envelope(video, avatar.soundtrack(index)),
@@ -395,6 +456,8 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
             return DiffusionOutput(output=None)
         if request.num_reqs != 1:
             raise OmniClientError("Use step execution with streaming output to batch FlashHead requests")
+        if (request.sampling_params.extra_args or {}).get("flashhead_live"):
+            raise OmniClientError("Live FlashHead requires step execution")
         state = self.prepare_encode(StepRequestState(request.request_id, request.sampling_params, request.prompts[0]))
         frames = []
         while not state.request_denoise_completed:
@@ -403,5 +466,5 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
             frames.append(result.output["payload"]["video"])
             self.prepare_next_chunk(state)
         avatar: _Avatar = state.extra["avatar"]
-        start = CONTEXT_SAMPLES - CHUNK_SAMPLES
+        start = CONTEXT_SAMPLES - self.chunk_samples
         return DiffusionOutput(output=_envelope(np.concatenate(frames), avatar.audio[start : start + avatar.samples]))

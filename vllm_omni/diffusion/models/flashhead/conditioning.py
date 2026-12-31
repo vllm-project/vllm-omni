@@ -3,7 +3,7 @@
 # Adapted from Soul-AILab/SoulX-FlashHead (8ca0f753, Apache-2.0) and
 # sgl-project/sglang-omni (a4c04b84, Apache-2.0) for batched inference.
 # Copyright 2024-2025 The Alibaba Wan Team Authors and Soul AI Lab.
-"""Portrait, streaming audio and color conditioning for FlashHead Lite."""
+"""Portrait, streaming audio and color conditioning for FlashHead."""
 
 import math
 from collections.abc import Sequence
@@ -137,7 +137,7 @@ def match_colors(video: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> 
     return _from_lab((lab - lab.mean(dim=(2, 3), keepdim=True)) * (std / spread) + mean)
 
 
-def output_frames(video: torch.Tensor) -> torch.Tensor:
-    """Discard the nine motion frames and truncate to RGB bytes [B, 24, H, W, 3]."""
-    pixels = ((video[:, :, MOTION_FRAMES:].float() + 1) / 2).clamp(0, 1) * 255
+def output_frames(video: torch.Tensor, motion_frames: int = MOTION_FRAMES) -> torch.Tensor:
+    """Discard motion history and return RGB bytes [B, frames, H, W, 3]."""
+    pixels = ((video[:, :, motion_frames:].float() + 1) / 2).clamp(0, 1) * 255
     return pixels.permute(0, 2, 3, 4, 1).to(torch.uint8).contiguous()

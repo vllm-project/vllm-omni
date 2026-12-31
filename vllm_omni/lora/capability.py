@@ -551,6 +551,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "WanI2VDMD2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanImageToVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanModelAudioProject": _not_capable("FlashHead Lite has no merged-LoRA weight mapping"),
+    "FlashHeadProPipeline": _not_capable("FlashHead Pro has no merged-LoRA weight mapping"),
     "WanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanS2VPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanT2VDMD2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
