@@ -49,5 +49,4 @@ class FlashHeadAudioHandler(InteractionHandler):
         stream.sequence += 1
 
     def apply_at_chunk_boundary(self, state: StepRequestState, **kwargs):
-        # prepare_next_chunk consumes at most one packet, after the previous audio is returned.
         return None

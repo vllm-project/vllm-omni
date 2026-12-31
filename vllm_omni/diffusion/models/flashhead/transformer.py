@@ -293,6 +293,5 @@ class FlashHeadTransformer(nn.Module):
         flow = self.head(hidden, t, frames)
         if p == 1:
             return flow.movedim(-1, 1).unflatten(3, (height, width))
-        # Pro predicts the two spatial patch axes before the channels.
         flow = flow.reshape(batch, frames, height // p, width // p, p, p, self.out_dim)
         return flow.permute(0, 6, 1, 2, 4, 3, 5).reshape_as(x)

@@ -166,7 +166,7 @@ that do not belong in the shared contract should be stored in `state.extra`.
 Queueing and lifecycle metadata remain in the scheduler's request state.
 
 Current native pipelines that explicitly enable step execution include
-Qwen-Image, BAGEL, HunyuanImage3, Helios, MAGI-2 and SoulX-FlashHead Lite. Step execution alone does not
+Qwen-Image, BAGEL, HunyuanImage3, Helios, MAGI-2 and SoulX-FlashHead Lite and Pro. Step execution alone does not
 imply continuous-batching support: Qwen-Image accepts batched step states.
 BAGEL accepts batched step states for image generation with its default,
 think-mode, and single-stage deploy configs. Only the diffusion stage uses the
@@ -191,9 +191,10 @@ transformer cache at admission and preserves it over subsequent ticks of the
 same request. The pipeline discards residuals when the request retires,
 including after an abort. This relies on exactly one active request.
 
-SoulX-FlashHead Lite can batch requests at different audio positions. One
+SoulX-FlashHead Lite and Pro can batch requests at different audio positions. One
 tick completes all four denoising iterations for a chunk. The batch shares
 the denoiser while each request keeps its motion context and random generators.
+A live request waits between chunks when its next audio packet has not arrived. The scheduler can continue serving other active requests.
 The optional Cache-DiT backend limits execution to one request and one GPU.
 The pipeline refreshes residuals before each chunk because its audio changes.
 

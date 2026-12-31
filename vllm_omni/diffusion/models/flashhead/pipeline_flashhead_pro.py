@@ -38,13 +38,11 @@ class FlashHeadProPipeline(FlashHeadLitePipeline):
         with torch.device("meta"):
             vae = AutoencoderKLWan()
         vae.load_state_dict(convert_wan_vae_to_diffusers(weights), strict=True, assign=True)
-        # The Wan checkpoint stores normalization statistics in its config.
         vae.latents_mean = torch.tensor(vae.config.latents_mean, device=self.device, dtype=od_config.dtype)
         vae.inv_std = 1.0 / torch.tensor(vae.config.latents_std, device=self.device, dtype=od_config.dtype)
         return vae.to(dtype=od_config.dtype)
 
     def _encode(self, frames: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
-        # Wan uses the posterior mean for both the reference and motion history.
         z = self.vae.encode(frames).latent_dist.mode()
         return (z - self.vae.latents_mean.view(1, -1, 1, 1, 1)) * self.vae.inv_std.view(1, -1, 1, 1, 1)
 

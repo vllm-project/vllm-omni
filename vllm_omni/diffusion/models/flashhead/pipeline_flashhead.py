@@ -157,7 +157,7 @@ def _media(state: StepRequestState) -> tuple[Image.Image, np.ndarray]:
 
 @dataclass
 class _Avatar:
-    """One finite soundtrack and the state that must survive a scheduler boundary."""
+    """Request-local audio context, motion history and random generators."""
 
     audio: np.ndarray
     samples: int
@@ -358,7 +358,6 @@ class FlashHeadLitePipeline(nn.Module, InteractionMixin, SupportImageInput, Supp
         wave, stream.ended = stream.pending
         stream.pending = None
         avatar: _Avatar = state.extra["avatar"]
-        # Keep just the causal context. Roll into a new array so returned samples cannot alias it.
         avatar.audio = np.roll(avatar.audio, -self.chunk_samples)
         avatar.audio[-self.chunk_samples :] = 0
         avatar.audio[-self.chunk_samples :][: wave.size] = wave

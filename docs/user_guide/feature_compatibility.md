@@ -224,7 +224,8 @@ Constraints on the packed path:
 
 ### Partial Support
 
-- **SoulX-FlashHead Lite** accepts the entire audio clip at submission. Enable step execution together with `diffusion_streaming_output=True` to receive up to 24 frames and the corresponding audio per step. Ulysses splits the spatial tokens of each frame. Cache-DiT requires one GPU and `max_num_seqs=1`. Its default four warmup steps cover a whole chunk. The synchronous HTTP endpoint returns one MP4. See the [H20 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Soul-AILab/SoulX-FlashHead-Lite-H20.md).
+- **SoulX-FlashHead Lite** accepts a recording or incremental Python audio. Enable step execution together with `diffusion_streaming_output=True` to receive up to 24 frames and the corresponding audio per step. Ulysses splits the spatial tokens of each frame. Cache-DiT requires one GPU and `max_num_seqs=1`. Its default four warmup steps cover a whole chunk. The synchronous HTTP endpoint returns one MP4. See the [H20 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Soul-AILab/SoulX-FlashHead-Lite-H20.md).
+- **SoulX-FlashHead Pro** uses the Wan VAE and emits up to 28 frames per chunk. Both variants accept incremental 16 kHz speech through AsyncOmni with streaming step execution. Pro was tested on one GPU without Cache-DiT.
 
 - **Tensor Parallelism — Text Encoder Not Sharded**: TP currently only shards the DiT blocks. Each TP rank retains a **full copy of the text encoder weights**, leading to significant GPU memory overhead proportional to TP degree. Tracked in [Issue #771](https://github.com/vllm-project/vllm-omni/issues/771).
 
