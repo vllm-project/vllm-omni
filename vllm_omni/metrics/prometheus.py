@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from collections.abc import Callable
 from threading import Lock
 
 from prometheus_client import Counter, Gauge, Histogram
@@ -60,7 +61,7 @@ _request_queue_wait_family = Histogram(
 _stage_waiting_requests_family = Gauge(
     defs.STAGE_WAITING_REQUESTS,
     "Sum of the latest scheduler waiting snapshots across a stage's replicas; "
-    "diffusion snapshots update when outputs arrive.",
+    "diffusion snapshots update on queue changes and when outputs arrive.",
     labelnames=list(defs.DIFFUSION_LABELS),
 )
 _num_inference_steps_family = Histogram(
@@ -306,9 +307,21 @@ class OmniRequestCounter:
 
     def __init__(self) -> None:
         self.value = 0
+        self._change_callback: Callable[[int], None] | None = None
+
+    def set_change_callback(self, callback: Callable[[int], None] | None) -> None:
+        """Register a callback invoked after the counter changes."""
+        self._change_callback = callback
+
+    def set(self, value: int) -> None:
+        if value == self.value:
+            return
+        self.value = value
+        if self._change_callback is not None:
+            self._change_callback(value)
 
     def increment(self) -> None:
-        self.value += 1
+        self.set(self.value + 1)
 
     def decrement(self) -> None:
-        self.value = max(0, self.value - 1)
+        self.set(max(0, self.value - 1))

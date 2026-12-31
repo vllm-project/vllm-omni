@@ -49,7 +49,7 @@ from vllm_omni.engine.stage_init_deadline import wait_for_engine_startup_with_de
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.errors import client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-from vllm_omni.metrics.utils import diffusion_exception_metrics
+from vllm_omni.metrics.utils import diffusion_exception_metrics, diffusion_scheduler_waiting_metrics
 from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
@@ -170,6 +170,12 @@ class StageDiffusionProc:
         """Load model metadata from HuggingFace and populate od_config fields."""
         self._od_config.enrich_config()
 
+    def _require_engine(self) -> DiffusionEngine:
+        engine = self._engine
+        if engine is None:
+            raise RuntimeError("StageDiffusionProc engine is not initialized")
+        return engine
+
     # ------------------------------------------------------------------
     # Request processing
     # ------------------------------------------------------------------
@@ -185,6 +191,7 @@ class StageDiffusionProc:
         payload_sender_info: dict[str, Any] | None = None,
     ) -> OmniRequestOutput:
         """Build a diffusion request and consume DiffusionEngine.step_streaming() to completion."""
+        engine = self._require_engine()
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
 
         request = OmniDiffusionRequest(
@@ -199,7 +206,7 @@ class StageDiffusionProc:
         # Non-streaming callers share the streaming engine path but only
         # return the final output.
         result = None
-        async for results in self._engine.step_streaming(request):
+        async for results in engine.step_streaming(request):
             output = results[0]
             if is_diffusion_request_started_output(output) and on_request_started is not None:
                 if not output.request_id:
@@ -223,6 +230,7 @@ class StageDiffusionProc:
         payload_sender_info: dict[str, Any] | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Process a streaming diffusion request and yield the results from DiffusionEngine.step_streaming()."""
+        engine = self._require_engine()
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
 
         request = OmniDiffusionRequest(
@@ -234,7 +242,7 @@ class StageDiffusionProc:
             payload_sender_info=payload_sender_info,
         )
 
-        async for results in self._engine.step_streaming(request):  # pyright: ignore[reportOptionalMemberAccess]
+        async for results in engine.step_streaming(request):
             result = results[0]
             if not result.request_id:
                 result.request_id = request_id
@@ -256,13 +264,13 @@ class StageDiffusionProc:
         LoRA methods remap arguments and post-process results to match
         the contract that ``AsyncOmni`` provides.
         """
+        engine = self._require_engine()
         if method in ("weight_sharing_quiesce", "weight_sharing_drain"):
             if method == "weight_sharing_quiesce":
                 self._sharing_quiesced = True
             else:
-                assert self._engine is not None
                 for request_id in list(self._active_tasks or {}):
-                    self._engine.abort(request_id)
+                    engine.abort(request_id)
             active = list((self._active_tasks or {}).values())
             if active:
                 await asyncio.gather(*active)
@@ -270,8 +278,7 @@ class StageDiffusionProc:
         # Feedback only changes condition-protected host state and must not
         # wait behind an executor RPC for the current GPU chunk.
         if method in ("update_streaming_playback", "track_streaming_interaction", "release_streaming_output"):
-            assert self._engine is not None
-            return getattr(self._engine, method)(*args, **(kwargs or {}))
+            return getattr(engine, method)(*args, **(kwargs or {}))
 
         loop = asyncio.get_running_loop()
 
@@ -291,10 +298,9 @@ class StageDiffusionProc:
                 raise
 
         if method == "profile":
-            assert self._engine is not None
             is_start = args[0] if args else True
             profile_prefix = args[1] if len(args) > 1 else None
-            return await run_executor(partial(self._engine.profile, is_start, profile_prefix, **(kwargs or {})))
+            return await run_executor(partial(engine.profile, is_start, profile_prefix, **(kwargs or {})))
 
         if method == "add_lora":
             # Reconstruct LoRARequest after IPC if needed.
@@ -305,7 +311,7 @@ class StageDiffusionProc:
                 if not isinstance(lora_request, LoRARequest):
                     lora_request = msgspec.convert(lora_request, LoRARequest)
             results = await run_executor(
-                self._engine.collective_rpc,
+                engine.collective_rpc,
                 "add_lora",
                 timeout,
                 (),
@@ -316,7 +322,7 @@ class StageDiffusionProc:
 
         if method == "remove_lora":
             results = await run_executor(
-                self._engine.collective_rpc,
+                engine.collective_rpc,
                 "remove_lora",
                 timeout,
                 args,
@@ -327,7 +333,7 @@ class StageDiffusionProc:
 
         if method == "list_loras":
             results = await run_executor(
-                self._engine.collective_rpc,
+                engine.collective_rpc,
                 "list_loras",
                 timeout,
                 (),
@@ -344,7 +350,7 @@ class StageDiffusionProc:
         if method == "pin_lora":
             lora_id = args[0] if args else kwargs.get("adapter_id")
             results = await run_executor(
-                self._engine.collective_rpc,
+                engine.collective_rpc,
                 "pin_lora",
                 timeout,
                 (),
@@ -356,7 +362,7 @@ class StageDiffusionProc:
         # Fall back to DiffusionEngine.collective_rpc for all other methods
         # (e.g. worker extension RPCs like "test_extension_name").
         return await run_executor(
-            self._engine.collective_rpc,
+            engine.collective_rpc,
             method,
             timeout,
             args,
@@ -435,6 +441,7 @@ class StageDiffusionProc:
 
         encoder = OmniMsgpackEncoder()
         decoder = OmniMsgpackDecoder()
+        engine = self._require_engine()
 
         tasks: dict[str, asyncio.Task] = {}
         # Expose the live task dict so :attr:`queue_length` (used by the
@@ -561,12 +568,36 @@ class StageDiffusionProc:
 
         rpc_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
 
+        scheduler_metrics_queue: asyncio.Queue[int] = asyncio.Queue(maxsize=1)
+
+        def _queue_scheduler_metrics(n_waiting: int) -> None:
+            try:
+                scheduler_metrics_queue.put_nowait(n_waiting)
+            except asyncio.QueueFull:
+                scheduler_metrics_queue.get_nowait()
+                scheduler_metrics_queue.put_nowait(n_waiting)
+
+        engine.set_scheduler_waiting_callback(_queue_scheduler_metrics)
+
+        async def _scheduler_metrics_worker() -> None:
+            while True:
+                n_waiting = await scheduler_metrics_queue.get()
+                await response_socket.send(
+                    encoder.encode(
+                        {
+                            "type": "metrics",
+                            "metrics": diffusion_scheduler_waiting_metrics(n_waiting),
+                        }
+                    )
+                )
+
         async def _rpc_worker() -> None:
             while True:
                 await _dispatch_rpc(await rpc_queue.get())
 
         # Preserve ordinary RPC order while recv handles playback and aborts.
         rpc_task = asyncio.create_task(_rpc_worker(), name="diffusion-rpc-worker")
+        metrics_task = asyncio.create_task(_scheduler_metrics_worker(), name="diffusion-scheduler-metrics")
 
         try:
             while True:
@@ -577,7 +608,7 @@ class StageDiffusionProc:
                 fatal_task: asyncio.Task = asyncio.ensure_future(fatal_event.wait())
                 try:
                     done, pending = await asyncio.wait(
-                        [recv_task, fatal_task, rpc_task],
+                        [recv_task, fatal_task, rpc_task, metrics_task],
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
@@ -588,6 +619,8 @@ class StageDiffusionProc:
                                 await waiter
                 if rpc_task in done:
                     await rpc_task
+                if metrics_task in done:
+                    await metrics_task
                 if fatal_event.is_set():
                     raise RuntimeError(
                         "StageDiffusionProc executor reported permanent failure; tearing down the diffusion subprocess."
@@ -616,7 +649,7 @@ class StageDiffusionProc:
                     for rid in msg.get("request_ids", []):
                         # Let the request task consume the terminal abort
                         # output so it can publish the scheduler snapshot.
-                        self._engine.abort(rid)
+                        engine.abort(rid)
 
                 elif msg_type == "collective_rpc":
                     if msg["method"] in (
@@ -641,7 +674,7 @@ class StageDiffusionProc:
 
                 elif msg_type == "get_load":
                     try:
-                        sched = getattr(self._engine, "scheduler", None) if self._engine else None
+                        sched = getattr(engine, "scheduler", None)
                         if sched is None:
                             waiting, running = 0, 0
                             waiting_ids: list[str] = []
@@ -677,10 +710,12 @@ class StageDiffusionProc:
             raise
 
         finally:
+            engine.set_scheduler_waiting_callback(None)
             rpc_task.cancel()
+            metrics_task.cancel()
             for task in tasks.values():
                 task.cancel()
-            await asyncio.gather(rpc_task, *tasks.values(), return_exceptions=True)
+            await asyncio.gather(rpc_task, metrics_task, *tasks.values(), return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Lifecycle

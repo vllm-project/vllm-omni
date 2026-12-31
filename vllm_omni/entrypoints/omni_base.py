@@ -236,6 +236,16 @@ class OmniBase(PDDisaggregationMixin):
             watermark_config=watermark_config,
             **kwargs,
         )
+        waiting_counter = getattr(self.engine, "_engines_waiting_counter", None)
+        if waiting_counter is not None:
+            owner_ref = weakref.ref(self)
+
+            def _refresh_request_gauges(_value: int) -> None:
+                owner = owner_ref()
+                if owner is not None:
+                    owner._publish_request_gauges(len(owner.request_states))
+
+            waiting_counter.set_change_callback(_refresh_request_gauges)
         self._shutdown_called = False
         self._weak_finalizer = weakref.finalize(self, _weak_shutdown_engine, self.engine)
         et = time.time()
