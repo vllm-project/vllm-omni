@@ -2907,49 +2907,44 @@ def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_term
         assert plane._native_requests["bad"].skip_chunk_send is True
 
 
-def test_get_processor_request_state_synchronizes_with_deferred_cleanup():
+def test_get_processor_request_state_synchronizes_with_deferred_cleanup(monkeypatch):
     plane = _real_cleanup_plane()
     plane._request_ids_mapping["internal"] = "external"
     ming3_state = plane.get_processor_request_state("_ming3_chunk_state")
     ming3_state.update({"internal": object(), "external": object(), "other": object()})
+    plane._pending_save_counts["external"] = 1
     plane.cleanup_finished_request("internal")
-    assert list(plane._ming3_chunk_state) == ["other"]
+    assert set(ming3_state) == {"external", "other"}
 
-    errors: list[BaseException] = []
-    stop = threading.Event()
+    lock = plane._lock
+    registering = threading.Event()
+    cleanup_waiting = threading.Event()
 
-    def register_worker():
-        try:
-            for i in range(200):
-                state = plane.get_processor_request_state(f"_dyn_state_{i}")
-                state["ext-key"] = i
-        except BaseException as exc:
-            errors.append(exc)
-        finally:
-            stop.set()
+    class ContendedLock:
+        def __enter__(self) -> None:
+            if lock.acquire(blocking=False):
+                registering.set()
+                if not cleanup_waiting.wait(timeout=5):
+                    lock.release()
+                    pytest.fail("Deferred cleanup did not contend with registration")
+            else:
+                cleanup_waiting.set()
+                if not lock.acquire(timeout=5):
+                    pytest.fail("Registration did not release the lock")
 
-    def cleanup_worker():
-        try:
-            while not stop.is_set():
-                with plane._lock:
-                    plane._clear_send_state_key("ext-key")
-        except BaseException as exc:
-            errors.append(exc)
+        def __exit__(self, *_exc: object) -> None:
+            lock.release()
 
-    t_reg = threading.Thread(target=register_worker)
-    t_clean = threading.Thread(target=cleanup_worker)
-    t_clean.start()
-    t_reg.start()
-    t_reg.join(timeout=5)
-    t_clean.join(timeout=5)
+    monkeypatch.setattr(plane, "_lock", ContendedLock())
+    plane._dyn_state = {"external": object(), "other": object()}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        registration = pool.submit(plane.get_processor_request_state, "_dyn_state")
+        assert registering.wait(timeout=5), "Registration did not take the lock"
+        plane._decrement_pending_save_count("external")
 
-    assert not t_reg.is_alive()
-    assert not t_clean.is_alive()
-    assert errors == []
-    with plane._lock:
-        plane._clear_send_state_key("ext-key")
-    for i in range(200):
-        assert "ext-key" not in getattr(plane, f"_dyn_state_{i}")
+    assert registration.result() is plane._dyn_state
+    assert list(ming3_state) == ["other"]
+    assert list(plane._dyn_state) == ["other"]
 
 
 def _wait_for_consumer_chunk(
