@@ -64,6 +64,38 @@ PY
 export VLLM_OMNI_FISH_KVCACHE_ATTN=0
 ```
 
+#### Fused Fast AR
+
+`fish_speech_fused_fast_ar` runs the Fast AR (the residual codes of each frame)
+with fused Triton kernels, which start far fewer GPU jobs per frame. It must be
+`true` or `false`, and it is off by default. To turn it on, save this overlay
+and pass its path to `--deploy-config`; `base_config` is resolved relative to
+the overlay, so either save it beside the bundled deploy files or use an
+absolute path:
+
+```yaml
+base_config: fish_qwen3_omni.yaml
+connectors:
+  connector_of_shared_memory:
+    extra:
+      fish_speech_fused_fast_ar: true
+```
+
+- It was tested on an RTX PRO 6000 (server, vLLM 0.36.0,
+  `fish_qwen3_omni_high_concurrency_single_gpu.yaml`) and an L4 (kernel tests).
+  Other GPUs and configs were not tested.
+- It needs an NVIDIA CUDA GPU, Triton, BF16 weights, and a Slow AR and Fast AR
+  of the same width. Otherwise the server starts with the original path and logs
+  the reason once.
+- The server always samples the Fast AR at temperature 0.8, top-k 30 and top-p
+  0.9. A request's temperature and seed do not reach it, with the setting on or
+  off.
+- Code that calls the Fast AR module directly with sampling off or temperature 0
+  gets the original path. With a seed, a direct call gives different codes than
+  with the setting off, because the random numbers are drawn differently.
+- It keeps folded copies of two projections per layer and its own cache, about
+  0.5 GB more GPU memory on the Slow AR stage.
+
 #### Command
 
 ```bash
@@ -75,7 +107,6 @@ Notes:
 - `--omni` is required.
 - The default deploy config `vllm_omni/deploy/fish_qwen3_omni.yaml` is loaded
   automatically by model registry (HF `model_type=fish_qwen3_omni`).
-
 
 #### Verification
 
@@ -90,6 +121,7 @@ curl -X POST http://localhost:8091/v1/audio/speech \
         "response_format": "wav"
     }' --output output.wav
 ```
+
 [output.wav](https://github.com/user-attachments/files/27134970/output.wav)
 
 Voice cloning:
@@ -104,10 +136,9 @@ curl -X POST http://localhost:8091/v1/audio/speech \
         "ref_text": "Transcript of the reference audio."
     }' --output cloned.wav
 ```
+
 [reference.wav](https://github.com/user-attachments/files/27134971/reference.wav) <br>
 [cloned.wav](https://github.com/user-attachments/files/27134969/cloned.wav)
-
-
 
 #### Notes
 
