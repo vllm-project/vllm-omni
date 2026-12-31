@@ -164,8 +164,14 @@ class OmniSchedulingCoordinator:
             return
 
         for req_id in chunk_ready_req_ids:
-            if req_id not in self._credited_in_cycle and self._chunk_credits.get(req_id, 0) > 0:
+            if (
+                req_id not in self._credited_in_cycle
+                and req_id not in chunk_finished_req_ids
+                and self._chunk_credits.get(req_id, 0) > 0
+            ):
                 self._chunk_credits[req_id] += 1
+        for req_id in chunk_finished_req_ids:
+            self._chunk_credits.pop(req_id, None)
         self._credited_in_cycle.clear()
 
         self.finished_requests.update(chunk_finished_req_ids)
@@ -398,6 +404,7 @@ class OmniSchedulingCoordinator:
             if self.receives_chunks:
                 if update.replace_prompt:
                     self._chunk_credits.pop(req_id, None)
+                    self._credited_in_cycle.discard(req_id)
                     self.requests_with_ready_chunks.discard(req_id)
                 if update.segment_finished:
                     self._chunk_credits.pop(req_id, None)

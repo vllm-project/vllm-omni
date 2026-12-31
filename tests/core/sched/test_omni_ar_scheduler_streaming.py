@@ -162,6 +162,164 @@ def test_native_talker_waiting_for_prompt_consumes_boundary_without_decode(reque
         assert sched._resume_chunk_receivers == {req_id}
 
 
+def test_native_talker_waiting_for_prompt_ignores_late_decode_span_credits():
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_scheduler(stage_id=1)
+    req = _make_request()
+    req.resumable = True
+    req._omni_waiting_native_prompt = True
+    req.num_computed_tokens = 4
+    req_id = req.request_id
+    sched._native_resumable = True
+    sched.requests = {req_id: req}
+    sched.waiting = []
+    sched.running = []
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        chunk_ready_req_ids={req_id},
+        request_metadata={req_id: SchedulingMetadataUpdate(chunk_step_credits=3)},
+    )
+
+    sched._consume_pending_connector_output("ar")
+
+    assert req_id not in sched.input_coordinator.requests_with_ready_chunks
+    assert req_id not in sched.input_coordinator._chunk_credits
+
+
+def test_scheduler_inbox_coalesces_chunk_step_credits_across_multiple_outputs():
+    import threading
+
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_scheduler(stage_id=1)
+    req = _make_request()
+    req_id = req.request_id
+    sched.requests = {req_id: req}
+    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.running = [req]
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched._omni_connector_output_inbox = Queue()
+    sched._omni_connector_inbox_lock = threading.Lock()
+    # Plain prefill chunk (1) + 3-token span (3) + 2-token span (2) + plain chunk (1) = 7 credits.
+    sched._omni_connector_output_inbox.put(OmniConnectorOutput(chunk_ready_req_ids={req_id}))
+    sched._omni_connector_output_inbox.put(
+        OmniConnectorOutput(
+            chunk_ready_req_ids={req_id},
+            request_metadata={req_id: SchedulingMetadataUpdate(chunk_step_credits=3)},
+        )
+    )
+    sched._omni_connector_output_inbox.put(
+        OmniConnectorOutput(
+            chunk_ready_req_ids={req_id},
+            request_metadata={req_id: SchedulingMetadataUpdate(chunk_step_credits=2)},
+        )
+    )
+    sched._latest_omni_connector_output = OmniConnectorOutput(chunk_ready_req_ids={req_id})
+
+    sched._consume_pending_connector_output("ar")
+
+    assert sched.input_coordinator._chunk_credits[req_id] == 7
+    assert req_id in sched.input_coordinator.requests_with_ready_chunks
+
+
+def test_resume_native_chunk_receiver_requires_explicit_reset_segment_readiness():
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import SchedulingMetadataUpdate
+
+    sched = _make_scheduler(stage_id=1)
+    req = _make_request()
+    req.resumable = True
+    req_id = req.request_id
+    sched._native_resumable = True
+    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched._resume_chunk_receivers = set()
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched.input_coordinator.update_request_metadata(
+        {req_id: req}, {req_id: SchedulingMetadataUpdate(chunk_step_credits=3)}
+    )
+
+    assert sched._resume_native_chunk_receiver(req) is True
+    assert req_id not in sched.input_coordinator._chunk_credits
+    assert req_id not in sched.input_coordinator.requests_with_ready_chunks
+    assert req_id not in sched.input_coordinator.segment_finished_req_ids
+    assert req._omni_waiting_native_prompt is True
+
+    # Non-conforming coordinator without reset_segment_readiness fails loudly (no silent skip).
+    sched.input_coordinator = SimpleNamespace(
+        receives_chunks=True,
+        segment_finished_req_ids=set(),
+        requests_with_ready_chunks=set(),
+    )
+    with pytest.raises(AttributeError):
+        sched._resume_native_chunk_receiver(req)
+
+
+def test_fresh_resumable_request_keeps_initial_credits_and_inbox_preserves_metadata():
+    import threading
+
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_scheduler(stage_id=1)
+    req = _make_request()
+    req.resumable = True
+    req.num_computed_tokens = 0
+    req_id = req.request_id
+    sched._native_resumable = True
+    sched.requests = {req_id: req}
+    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.waiting.add_request(req)
+    sched.running = []
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched._omni_connector_output_inbox = Queue()
+    sched._omni_connector_inbox_lock = threading.Lock()
+    sched._omni_connector_output_inbox.put(
+        OmniConnectorOutput(
+            chunk_ready_req_ids={req_id},
+            request_metadata={req_id: SchedulingMetadataUpdate(resize_prompt_to=5, duplex_perf_chunk=(1, 4))},
+        )
+    )
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        chunk_ready_req_ids={req_id},
+        request_metadata={req_id: SchedulingMetadataUpdate(chunk_step_credits=3)},
+    )
+
+    sched._consume_pending_connector_output("ar")
+
+    # Fresh resumable request (without _omni_waiting_native_prompt=True) preserves credits and metadata.
+    assert sched.input_coordinator._chunk_credits[req_id] == 4
+    assert req.num_prompt_tokens == 5
+    assert getattr(req, "_omni_duplex_perf_chunk", None) == (1, 4)
+
+
+def test_credited_update_without_chunk_ready_still_enforces_max_model_len():
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_scheduler(stage_id=1)
+    req = _make_request()
+    req_id = req.request_id
+    sched.max_model_len = 8
+    sched.requests = {req_id: req}
+    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.waiting.add_request(req)
+    sched.running = []
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched._finish_oversized_prompt = MagicMock()
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        request_metadata={req_id: SchedulingMetadataUpdate(resize_prompt_to=12, chunk_step_credits=1)},
+    )
+
+    sched._consume_pending_connector_output("ar")
+
+    sched._finish_oversized_prompt.assert_called_once_with(req, 12)
+    assert req_id not in sched.input_coordinator._chunk_credits
+    assert req_id not in sched.input_coordinator.requests_with_ready_chunks
+
+
 @pytest.mark.parametrize("async_chunk", [True, False])
 @pytest.mark.parametrize("model_mode", ["ar", "generation"])
 def test_native_terminal_skip_finishes_without_scheduling_prompt(route_scheduler_factory, async_chunk, model_mode):

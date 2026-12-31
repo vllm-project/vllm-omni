@@ -580,7 +580,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             ready.update(
                 req_id
                 for req_id, update in output.request_metadata.items()
-                if update.input_terminal or update.segment_finished
+                if update.input_terminal or update.segment_finished or update.chunk_step_credits > 0
             )
         return ready
 
@@ -653,10 +653,60 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         stage_recv_req_ids: set[str] = set()
         for output in connector_outputs:
             for req_id, update in output.request_metadata.items():
+                if update.segment_finished and update.chunk_step_credits > 0:
+                    update = replace(update, chunk_step_credits=0)
                 previous = request_metadata.get(req_id)
-                if previous is not None and previous.replace_prompt:
-                    update = replace(update, replace_prompt=True, resize_prompt_to=previous.resize_prompt_to)
+                if previous is not None:
+                    merged_kwargs: dict[str, Any] = {}
+                    if not update.replace_prompt:
+                        if previous.replace_prompt:
+                            merged_kwargs["replace_prompt"] = True
+                        if update.resize_prompt_to is None and previous.resize_prompt_to is not None:
+                            merged_kwargs["resize_prompt_to"] = previous.resize_prompt_to
+                        if update.prompt_token_ids is None and previous.prompt_token_ids is not None:
+                            merged_kwargs["prompt_token_ids"] = previous.prompt_token_ids
+                        if update.duplex_perf_chunk is None and previous.duplex_perf_chunk is not None:
+                            merged_kwargs["duplex_perf_chunk"] = previous.duplex_perf_chunk
+                        if previous.input_terminal and not update.input_terminal:
+                            merged_kwargs["input_terminal"] = True
+                        if previous.skip_generation and not update.skip_generation:
+                            merged_kwargs["skip_generation"] = True
+                    if update.segment_finished:
+                        if update.chunk_step_credits > 0:
+                            merged_kwargs["chunk_step_credits"] = 0
+                    elif not update.replace_prompt and (
+                        previous.chunk_step_credits > 0 or update.chunk_step_credits > 0
+                    ):
+                        prior_credits = (
+                            previous.chunk_step_credits
+                            if previous.chunk_step_credits > 0
+                            else (1 if req_id in chunk_ready_req_ids else 0)
+                        )
+                        new_credits = (
+                            update.chunk_step_credits
+                            if update.chunk_step_credits > 0
+                            else (1 if req_id in output.chunk_ready_req_ids and not update.input_terminal else 0)
+                        )
+                        merged_kwargs["chunk_step_credits"] = prior_credits + new_credits
+                    if merged_kwargs:
+                        update = replace(update, **merged_kwargs)
+                elif (
+                    update.chunk_step_credits > 0
+                    and not update.replace_prompt
+                    and not update.segment_finished
+                    and req_id in chunk_ready_req_ids
+                ):
+                    update = replace(update, chunk_step_credits=update.chunk_step_credits + 1)
                 request_metadata[req_id] = update
+            for req_id in output.chunk_ready_req_ids:
+                if req_id in output.request_metadata or req_id in output.chunk_finished_req_ids:
+                    continue
+                previous = request_metadata.get(req_id)
+                if previous is not None and previous.chunk_step_credits > 0 and not previous.segment_finished:
+                    request_metadata[req_id] = replace(
+                        previous,
+                        chunk_step_credits=previous.chunk_step_credits + 1,
+                    )
             chunk_ready_req_ids.update(output.chunk_ready_req_ids)
             chunk_finished_req_ids.update(output.chunk_finished_req_ids)
             stage_recv_req_ids.update(output.stage_recv_req_ids)
@@ -683,7 +733,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
         max_model_len = getattr(self, "max_model_len", 0)
         if model_mode == "ar" and max_model_len:
-            for req_id in chunk_ready_req_ids | stage_recv_req_ids:
+            credited_req_ids = {rid for rid, u in request_metadata.items() if u.chunk_step_credits > 0}
+            for req_id in chunk_ready_req_ids | stage_recv_req_ids | credited_req_ids:
                 request = self.requests[req_id]
                 input_update = request_metadata.get(req_id)
                 prompt_length = request.num_prompt_tokens
@@ -728,6 +779,15 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                     else:
                         self._resume_chunk_receivers.add(req_id)
                     continue
+                elif (
+                    model_mode == "ar"
+                    and getattr(request, "_omni_waiting_native_prompt", False)
+                    and update.chunk_step_credits > 0
+                ):
+                    # A codec may reach EOS before the upstream segment marker
+                    # arrives; late decode spans must not grant credits or wake
+                    # the receiver before a replacement prompt arrives.
+                    request_metadata[req_id] = replace(update, chunk_step_credits=0)
                 if update.input_terminal:
                     request.resumable = False
         if model_mode == "ar" and getattr(self, "_native_resumable", False):

@@ -2337,7 +2337,13 @@ def test_async_chunk_ar_credits_coalesce_without_recounting_accumulated_meta():
 
     chunks = iter(
         [
-            ({"embed": {"prefill": torch.ones(4, 2)}, "meta": {"finished": False}}, 64),
+            (
+                {
+                    "embed": {"prefill": torch.ones(4, 2)},
+                    "meta": {"finished": False, "next_stage_prompt_len": 4, "duplex_perf_chunk": [2, 7]},
+                },
+                64,
+            ),
             (
                 {
                     "embed": {"decode": torch.ones(3, 2)},
@@ -2360,18 +2366,34 @@ def test_async_chunk_ar_credits_coalesce_without_recounting_accumulated_meta():
     host._omni_connector = connector
 
     try:
-        # Chunk 0 (plain prefill) + Chunk 1 (3-token span) coalesce before drain -> 1 + 3 = 4 credits.
+        # Chunk 0 (plain prefill with resize_prompt_to & duplex_perf_chunk) + Chunk 1 (3-token span)
+        # preserve earlier metadata fields and coalesce 1 + 3 = 4 credits.
         assert host._poll_single_request("r1") is True
-        assert host._local_request_metadata.get("r1") is None
+        assert host._local_request_metadata["r1"] == SchedulingMetadataUpdate(
+            resize_prompt_to=4,
+            duplex_perf_chunk=(2, 7),
+        )
         assert host._poll_single_request("r1") is True
-        assert host._local_request_metadata["r1"] == SchedulingMetadataUpdate(chunk_step_credits=4)
+        assert host._local_request_metadata["r1"] == SchedulingMetadataUpdate(
+            resize_prompt_to=4,
+            duplex_perf_chunk=(2, 7),
+            chunk_step_credits=4,
+        )
 
-        # Chunk 2 (2-token span) arrives before drain -> 4 + 2 = 6 credits.
+        # Chunk 2 (2-token span) arrives before drain -> 4 + 2 = 6 credits, preserving prior metadata.
         assert host._poll_single_request("r1") is True
-        assert host._local_request_metadata["r1"] == SchedulingMetadataUpdate(chunk_step_credits=6)
+        assert host._local_request_metadata["r1"] == SchedulingMetadataUpdate(
+            resize_prompt_to=4,
+            duplex_perf_chunk=(2, 7),
+            chunk_step_credits=6,
+        )
 
         drained = host.get_omni_connector_output()
-        assert drained.request_metadata["r1"] == SchedulingMetadataUpdate(chunk_step_credits=6)
+        assert drained.request_metadata["r1"] == SchedulingMetadataUpdate(
+            resize_prompt_to=4,
+            duplex_perf_chunk=(2, 7),
+            chunk_step_credits=6,
+        )
 
         # Finish-only sentinel must not recount stale decode_span metadata from _send_side_request_payload.
         assert host._poll_single_request("r1") is True

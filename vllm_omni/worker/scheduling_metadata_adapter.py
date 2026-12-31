@@ -73,17 +73,26 @@ class DefaultSchedulingMetadataAdapter:
         )
 
     @staticmethod
-    def _extract_chunk_step_credits(meta: Mapping[str, object], *, model_mode: str) -> int:
+    def _unwrap_scalar(value: object) -> object:
+        item = getattr(value, "item", None)
+        if not callable(item):
+            return value
+        numel = getattr(value, "numel", None)
+        if callable(numel):
+            return item() if numel() == 1 else None
+        size = getattr(value, "size", None)
+        if isinstance(size, int):
+            return item() if size == 1 else None
+        return value
+
+    @classmethod
+    def _extract_chunk_step_credits(cls, meta: Mapping[str, object], *, model_mode: str) -> int:
         if model_mode != "ar":
             return 0
-        decode_span = meta.get("decode_span")
-        if hasattr(decode_span, "item"):
-            decode_span = decode_span.item()
+        decode_span = cls._unwrap_scalar(meta.get("decode_span"))
         if not bool(decode_span):
             return 0
-        value = meta.get("committed_token_count")
-        if hasattr(value, "item"):
-            value = value.item()
+        value = cls._unwrap_scalar(meta.get("committed_token_count"))
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
     @staticmethod

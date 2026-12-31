@@ -859,3 +859,10 @@ def test_chunk_step_credits_settled_on_segment_finished_and_resumable_reset():
     coord.process_pending_chunks(MockQueue(), running2, set(), set())
     assert running2 == []
     assert req2.status == RequestStatus.WAITING_FOR_CHUNK
+
+    # Case 3: chunk_finished_req_ids settles residual credits without incrementing them.
+    req3 = _make_request("r3", status=RequestStatus.RUNNING)
+    coord.update_request_metadata({"r3": req3}, {"r3": SchedulingMetadataUpdate(chunk_step_credits=3)})
+    coord.process_pending_chunks(MockQueue(), [req3], {"r3"}, {"r3"})
+    assert "r3" in coord.finished_requests
+    assert "r3" not in coord._chunk_credits

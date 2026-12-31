@@ -1583,13 +1583,28 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     # A boundary-only message must retire without decoding a dummy codec frame.
                     update = replace(update or SchedulingMetadataUpdate(), prompt_token_ids=())
                 if update is not None:
+                    if (not payload_consumable or update.segment_finished) and update.chunk_step_credits > 0:
+                        update = replace(update, chunk_step_credits=0)
                     previous = self._local_request_metadata.get(req_id)
                     if previous is not None:
                         merged_kwargs: dict[str, Any] = {}
-                        if previous.replace_prompt and not update.replace_prompt:
-                            merged_kwargs["replace_prompt"] = True
-                            merged_kwargs["resize_prompt_to"] = previous.resize_prompt_to
-                        if not update.replace_prompt and (
+                        if not update.replace_prompt:
+                            if previous.replace_prompt:
+                                merged_kwargs["replace_prompt"] = True
+                            if update.resize_prompt_to is None and previous.resize_prompt_to is not None:
+                                merged_kwargs["resize_prompt_to"] = previous.resize_prompt_to
+                            if update.prompt_token_ids is None and previous.prompt_token_ids is not None:
+                                merged_kwargs["prompt_token_ids"] = previous.prompt_token_ids
+                            if update.duplex_perf_chunk is None and previous.duplex_perf_chunk is not None:
+                                merged_kwargs["duplex_perf_chunk"] = previous.duplex_perf_chunk
+                            if previous.input_terminal and not update.input_terminal:
+                                merged_kwargs["input_terminal"] = True
+                            if previous.skip_generation and not update.skip_generation:
+                                merged_kwargs["skip_generation"] = True
+                        if update.segment_finished:
+                            if update.chunk_step_credits > 0:
+                                merged_kwargs["chunk_step_credits"] = 0
+                        elif not update.replace_prompt and (
                             previous.chunk_step_credits > 0 or update.chunk_step_credits > 0
                         ):
                             prior_credits = (
@@ -1608,13 +1623,14 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     elif (
                         update.chunk_step_credits > 0
                         and not update.replace_prompt
+                        and not update.segment_finished
                         and req_id in self._finished_load_reqs
                     ):
                         update = replace(update, chunk_step_credits=update.chunk_step_credits + 1)
                     self._local_request_metadata[req_id] = update
                 elif payload_consumable:
                     previous = self._local_request_metadata.get(req_id)
-                    if previous is not None and previous.chunk_step_credits > 0:
+                    if previous is not None and previous.chunk_step_credits > 0 and not previous.segment_finished:
                         self._local_request_metadata[req_id] = replace(
                             previous,
                             chunk_step_credits=previous.chunk_step_credits + 1,

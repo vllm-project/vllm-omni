@@ -148,6 +148,13 @@ def test_default_adapter_extracts_ar_decode_span_chunk_credits() -> None:
         )
         is None
     )
+    assert (
+        DefaultSchedulingMetadataAdapter().extract(
+            {"meta": {"decode_span": torch.tensor([True, True]), "committed_token_count": torch.tensor([2, 3])}},
+            model_mode="ar",
+        )
+        is None
+    )
 
 
 def test_resolve_accepts_an_adapter_instance() -> None:
