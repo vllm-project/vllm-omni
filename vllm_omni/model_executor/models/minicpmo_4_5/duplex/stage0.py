@@ -741,11 +741,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                 p_embeds.append(embed)
                 p_tokens.append(token_id)
             if ref_audio is not None:
+                self._last_ref_audio_used_streaming = False
                 try:
-                    ref_audio_embeds, is_streaming_path = self._stage_ref_audio_embeddings(ref_audio, state=state)
+                    ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
                 except EncoderRequestError as exc:
                     state.encoder_error = str(exc)
                     return
+                is_streaming_path = bool(getattr(self, "_last_ref_audio_used_streaming", False))
                 if ref_audio_embeds is not None:
                     ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
                     placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
@@ -2168,7 +2170,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         ref_audio: NDArray[np.float32],
         *,
         state: _MiniCPMO45Stage0SessionState | None = None,
-    ) -> tuple[torch.Tensor | None, bool]:
+    ) -> torch.Tensor | None:
+        self._last_ref_audio_used_streaming = False
         process_audio = getattr(self.processor, "process_audio", None)
         if callable(process_audio):
             batch_feature = process_audio([ref_audio])
@@ -2180,26 +2183,26 @@ class MiniCPMO45Stage0DuplexRuntime:
                     try:
                         chunk_length = getattr(getattr(target, "config", None), "audio_chunk_length", None)
                         if chunk_length is not None:
-                            return (
-                                self._cat_nested_tensors(get_audio_embedding(batch_feature, chunk_length=chunk_length)),
-                                False,
+                            return self._cat_nested_tensors(
+                                get_audio_embedding(batch_feature, chunk_length=chunk_length)
                             )
                     except TypeError:
                         pass
-                    return self._cat_nested_tensors(get_audio_embedding(batch_feature)), False
+                    return self._cat_nested_tensors(get_audio_embedding(batch_feature))
                 # The split vLLM stage0 wrapper ports official
                 # get_audio_embedding(chunk_length=...) as
                 # get_audio_hidden_states (chunk_length comes from config).
                 get_hidden = getattr(target, "get_audio_hidden_states", None)
                 if callable(get_hidden):
-                    return self._cat_nested_tensors(get_hidden(batch_feature)), False
+                    return self._cat_nested_tensors(get_hidden(batch_feature))
         # The split vLLM stage0 wrapper may only expose the streaming encoder
         # path.  Use it as a fallback so the server-resolved reference audio is
         # still represented in the same system context location as official
         # MiniCPM-o prepare().
+        self._last_ref_audio_used_streaming = True
         processor = state.streaming_processor if state is not None else self.processor
         batch_feature = self._streaming_audio_feature(ref_audio, 0, processor)
-        return self._stage_audio_embeddings(batch_feature, state=state), True
+        return self._stage_audio_embeddings(batch_feature, state=state)
 
     @staticmethod
     def _cat_nested_tensors(value: object) -> torch.Tensor | None:
