@@ -397,6 +397,8 @@ skip_covered = true
 
 [tool.typos.default]
 extend-ignore-identifiers-re = [
+    # Daily-Omni video ID used by the DFlash speech regression.
+    "^0izHOfrwPn4$",
     # Canonical PyTorch CUDA device property.
     "^shared_memory_per_block_optin$",
     ".*_thw",
