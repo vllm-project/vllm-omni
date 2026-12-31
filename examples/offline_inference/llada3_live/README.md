@@ -1,7 +1,7 @@
 # LLaDA3.0-Live continuous speech
 
 Install vLLM-Omni with vLLM 0.36.0 and set `MODEL_ROOT` to the local
-checkpoint containing both `thinker/` and `talker/`. All profiles use
+checkpoint containing both `thinker/` and `talker/`. All native profiles use
 vLLM's BailingMoE V3 decoder. The native Talker reads config.json,
 tokenizer.json and model.safetensors directly from talker/. Neither stage
 executes checkpoint code or requires a checkout of the reference model.
@@ -17,6 +17,28 @@ The Talker defaults to CPU to leave GPU 0 for the Thinker. Pass
 `--talker-device cuda:1` for a dedicated second GPU. When playing live,
 clear buffered audio on a SpeechEvent epoch change. Close the async generator
 on disconnect. Each runtime serves one conversation at a time.
+
+## Experimental checkpoint SelfSpec
+
+For a single conversation, put the audited [official HF source](https://github.com/inclusionAI/LLaDA3.0-Live/tree/978590d/hf)
+on `PYTHONPATH` so that `import llada_live_thinker` works. The optional
+`--thinker self_spec` and `--thinker ar` modes use the same local BF16 CUDA
+Thinker and the native Talker. The default `--thinker native` uses AsyncOmni.
+Only the checkpoint backend loads the bidirectional preview convolutions.
+Its greedy verifier commits the accepted prefix and the final im_end before
+reading more audio. Do not resend im_end on that path.
+
+```bash
+python examples/offline_inference/llada3_live/speech.py "$MODEL_ROOT" input.wav reply.wav --thinker self_spec
+python examples/offline_inference/llada3_live/compare_self_spec.py "$MODEL_ROOT" input.wav > paired.jsonl
+```
+
+The comparison uses complete 400 ms blocks of mono PCM16 at 16 kHz. It
+restores the committed AR cache before each speculative step, records both
+outputs, and reports maximum absolute cache differences for matching tokens.
+It measures individual steps including audio encoding. Free-running sessions
+can diverge after small numerical differences. This backend does not enable
+speculative scheduling in the native Duplex Plugin.
 
 ## Deployment profiles
 
@@ -50,15 +72,15 @@ from pathlib import Path
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 from vllm_omni.engine.duplex.events import AudioDelta, ErrorEvent
 
+
 async def conversation(root, microphone, play):
     engine = DuplexOmni(
         model=str(Path(root) / "thinker"),
         deploy_config=str(Path("vllm_omni/deploy/llada3_live_speech.yaml").resolve()),
     )
     try:
-        async with await engine.open_session(
-            {"modalities": ["audio", "text"], "response_format": "pcm"}
-        ) as session:
+        async with await engine.open_session({"modalities": ["audio", "text"], "response_format": "pcm"}) as session:
+
             async def receive():
                 async for event in session.events():
                     if isinstance(event, AudioDelta):
@@ -127,6 +149,18 @@ generation has already finished on the server.
 
 Set `LLADA_LIVE_SPEECH_ROOT` and run `test_llada3_live_talker_graph_replay`
 in the same test file to compare eager and graph PCM across turns.
+
+### Experimental fixed-slot Talker
+
+Select `llada3_live_speech_slots.yaml` to use four Stage 1 slots. The
+worker preallocates about 188 MiB per slot for backbone, MTP and waveform
+KV in FP32, plus convolution histories and graph buffers. Each non-tail
+batch replays one graph, with independent request RNGs and 50 uniforms per
+residual codebook. Batches containing a tail split at codec-0 sampling so
+EOS rows do not advance acoustic state. KV compaction retains the speaker
+prefix and 32 recent MTP frames. The waveform ring holds 72 frames.
+Long sampled utterances can diverge from the segmented graph profile.
+Keep the original speech profiles for exact regression comparisons.
 
 ### Reference checks
 

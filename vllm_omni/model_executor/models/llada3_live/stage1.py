@@ -40,6 +40,7 @@ class LLaDA3LiveTalkerStage(nn.Module):
         self.path = Path(vllm_config.model_config.model).resolve().parent / "talker"
         self.device = vllm_config.device_config.device
         self._graphs = vllm_config.additional_config.get("llada_cuda_graphs", False)
+        self._slots = vllm_config.additional_config.get("llada_talker_slots", False)
         self._limit = vllm_config.scheduler_config.max_num_seqs
         self.requests: dict[str, _Request] = {}
 
@@ -58,14 +59,22 @@ class LLaDA3LiveTalkerStage(nn.Module):
 
         with set_default_torch_dtype(torch.float32):
             self.model.capture_graphs = self._graphs and self.model.freq.is_cuda and current_omni_platform.is_cuda()
+            if self._slots:
+                from .speech_slots import SpeechSlots
+
+                self.model.slots = SpeechSlots(self.model.freq, min(self._limit, 4))
+                if self.model.capture_graphs:
+                    self.model.slots.capture(self.model)
             warmup = self.model.begin("chinese")
             warmup.append("你好。", True)
             warmup.step()
-            self.model.warm_batches(self._limit)
+            if not self._slots:
+                self.model.warm_batches(self._limit)
             self.model.begin("english")
 
     def release_auxiliary_graphs(self):
         self.model.capture_graphs = False
+        self.model.slots = None
         self.model._graphs.clear()
         self.model._prefixes.clear()
 

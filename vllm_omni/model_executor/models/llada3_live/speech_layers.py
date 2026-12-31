@@ -32,7 +32,7 @@ class Weights(nn.Module):
     def gated(self, x, gate, up):
         return F.silu(self.linear(x, gate)) * self.linear(x, up)
 
-    def transformer(self, x, prefix, cos, sin, bias, kv, *, decoder=False, capture=None):
+    def transformer(self, x, prefix, cos, sin, bias, kv, *, decoder=False, capture=None, slots=None):
         """Pre-norm transformer shared by the Talker and waveform decoder."""
         b, t = x.shape[:2]
         dim, heads, eps = (64, 16, 1e-5) if decoder else (128, 8, 1e-6)
@@ -47,11 +47,14 @@ class Weights(nn.Module):
         k = rotate(k.transpose(1, 2), cos, sin, dim // 2)
         if capture is not None:
             capture.pause(q, k, v)
-        k = torch.cat((kv[0], k), 2)
-        v = torch.cat((kv[1], v), 2)
-        if decoder:
-            k, v = k[:, :, -72:], v[:, :, -72:]
-        z = self.attention(q, k, v, bias, dim, 16 // heads)
+        if slots is not None:
+            z = slots.attention(q, k, v)
+        else:
+            k = torch.cat((kv[0], k), 2)
+            v = torch.cat((kv[1], v), 2)
+            if decoder:
+                k, v = k[:, :, -72:], v[:, :, -72:]
+            z = self.attention(q, k, v, bias, dim, 16 // heads)
         if capture is not None:
             capture.resume(z)
         z = self.linear(z, attn + "o_proj")
@@ -93,16 +96,19 @@ class TextEmbedding(Weights):
 
 
 class CodecBackbone(Weights):
-    def forward(self, x, bias, cos, sin, *past, capture=None):
+    def forward(self, x, bias, cos, sin, *past, capture=None, slots=None):
         # All three position tracks are identical for audio-only text synthesis.
         cos, sin = cos[:, :1], sin[:, :1]
-        seq = x.shape[1]
-        offsets = torch.arange(seq, device=x.device) + past[0].shape[2]
-        blocked = torch.arange(bias.shape[-1], device=x.device)[None, :] > offsets[:, None]
-        bias = bias + blocked.to(x.dtype) * -1e4
+        if slots is None:
+            seq = x.shape[1]
+            offsets = torch.arange(seq, device=x.device) + past[0].shape[2]
+            blocked = torch.arange(bias.shape[-1], device=x.device)[None, :] > offsets[:, None]
+            bias = bias + blocked.to(x.dtype) * -1e4
         cache = []
         for i in range(28):
-            x, k, v = self.transformer(x, f"model.layers.{i}", cos, sin, bias, past[2 * i : 2 * i + 2], capture=capture)
+            x, k, v = self.transformer(
+                x, f"model.layers.{i}", cos, sin, bias, past[2 * i : 2 * i + 2], capture=capture, slots=slots
+            )
             cache.extend((k, v))
         x = self.norm(x, "model.norm")
         return x, self.linear(x, "codec_head"), *cache
@@ -123,7 +129,7 @@ class Temporal(Weights):
         )
         return z.transpose(1, 2).reshape(q.shape[0], q.shape[2], 16 * dim)
 
-    def layer(self, h, idx, code, extra, cos, sin, mask, past, capture=None):
+    def layer(self, h, idx, code, extra, cos, sin, mask, past, capture=None, slots=None):
         p = f"mtp.shared.{idx}." if idx < 4 else f"mtp.residual.{idx - 4}."
         e = torch.zeros_like(h) if code is None else F.embedding(code, self[p + "embedding.weight"])
         if extra is not None:
@@ -141,10 +147,13 @@ class Temporal(Weights):
         q, k = temporal_rotate(q, cos, sin), temporal_rotate(k, cos, sin)
         if capture is not None:
             capture.pause(q, k, v)
-        if past:
-            k = torch.cat((past[0], k), 2)
-            v = torch.cat((past[1], v), 2)
-        z = self.attention(q, k, v, mask, 128, 2)
+        if slots is not None:
+            z = slots.attention(q, k, v)
+        else:
+            if past:
+                k = torch.cat((past[0], k), 2)
+                v = torch.cat((past[1], v), 2)
+            z = self.attention(q, k, v, mask, 128, 2)
         if capture is not None:
             capture.resume(z)
         h = h + self.linear(z * g.sigmoid(), a + "out")
@@ -189,10 +198,12 @@ class AcousticDecoder(Temporal):
         sin,
         *past,
         capture=None,
+        slots=None,
+        wave_slots=None,
     ):
         h = self.linear(hidden, "mtp.hidden_projection")
         extra = self.linear(detail, "mtp.detail_projection")
-        mask = self.visible_mask(pos, previous, valid)
+        mask = None if slots is not None else self.visible_mask(pos, previous, valid)
         cache = []
         codes = [codec0]
         main = torch.zeros_like(detail)
@@ -208,13 +219,25 @@ class AcousticDecoder(Temporal):
                 mask,
                 past[2 * i : 2 * i + 2],
                 capture=capture,
+                slots=slots,
             )
             cache.extend((k, v))
             if i >= 4:
                 j = i - 4
                 z = self.norm(h, f"mtp.residual.{j}.final_norm")
                 values, ids = self.linear(z, f"mtp.heads.{j}").topk(50, -1)
-                pick = (values * inv_temp.unsqueeze(-1) + gumbel[:, j : j + 1]).argmax(-1, keepdim=True)
+                if slots is not None and values.is_cuda:
+                    from vllm_omni.model_executor.models.qwen3_tts.code_predictor_sampling import (
+                        sample_code_topk_gumbel,
+                    )
+
+                    # The vocabulary is already the ordered top 50.
+                    pick = sample_code_topk_gumbel(values[:, 0], gumbel[:, j], 0, 1 / 0.7)[:, None]
+                elif slots is not None:
+                    noise = -torch.log(-torch.log(gumbel[:, j : j + 1]))
+                    pick = (values * (1 / 0.7) + noise).argmax(-1, keepdim=True)
+                else:
+                    pick = (values * inv_temp.unsqueeze(-1) + gumbel[:, j : j + 1]).argmax(-1, keepdim=True)
                 code = ids.gather(-1, pick).squeeze(-1)
                 codes.append(code)
                 emb = F.embedding(code, self[f"feedback.embeddings.{j}.weight"])
@@ -224,6 +247,9 @@ class AcousticDecoder(Temporal):
                     side = side + emb
         full = torch.stack(codes, -1)
         feedback = F.embedding(codec0, self["model.codec_embedding.weight"]) + main
+        if slots is not None:
+            wave, *state = self.decoder(full, frame, bias, past, slots=wave_slots)
+            return full, feedback, side, wave, *state
         wave, *state = self.decoder(full, frame, bias, past[38:])
         return full, feedback, side, wave, *cache, *state
 
@@ -263,7 +289,8 @@ class WaveDecoder(Weights):
         b = (-self[p + ".beta"]).exp()[None, :, None]
         return x + (x * a).sin().square() * b
 
-    def forward(self, codes, frame, bias, states):
+    def forward(self, codes, frame, bias, states, *, slots=None):
+        offset = 16 if slots is None else 0
         first = F.embedding(codes[:, :, 0], self["rvq_first"])
         rest = F.embedding(codes[:, :, 1:] + self.offsets, self["rvq_rest"]).sum(2)
         x = F.conv1d(first.transpose(1, 2), self["quantizer.rvq_first.output_proj.weight"])
@@ -271,7 +298,7 @@ class WaveDecoder(Weights):
         kv, convs, overlaps = [], [], []
 
         def causal(value, p, dilation=1, groups=1):
-            old = states[16 + len(convs)]
+            old = states[offset + len(convs)]
             joined = torch.cat((old, value), -1)
             convs.append(joined[:, :, -old.shape[-1] :])
             return self.conv(joined, p, dilation, groups)
@@ -290,8 +317,10 @@ class WaveDecoder(Weights):
                 bias,
                 states[2 * i : 2 * i + 2],
                 decoder=True,
+                slots=slots,
             )
-            kv.extend((k, v))
+            if slots is None:
+                kv.extend((k, v))
         x = self.norm(x, "pre_transformer.norm", 1e-5)
         x = self.linear(x, "pre_transformer.output_proj", True).transpose(1, 2)
         for i in range(2):
@@ -308,7 +337,7 @@ class WaveDecoder(Weights):
             x = self.upsample(self.snake(x, p + "0"), p + "1.conv", rate)
             # Overlap carries samples from the preceding frame without a second bias.
             overlaps.append(x[:, :, -rate:] - self[p + "1.conv.bias"][None, :, None])
-            x = torch.cat((x[:, :, :rate] + states[33 + i], x[:, :, rate:-rate]), -1)
+            x = torch.cat((x[:, :, :rate] + states[offset + 17 + i], x[:, :, rate:-rate]), -1)
             for j, dilation in enumerate((1, 3, 9)):
                 r = p + str(j + 2) + "."
                 z = causal(self.snake(x, r + "act1"), r + "conv1.conv", dilation)

@@ -700,13 +700,15 @@ def test_duplex_mel_wire_roundtrip(config):
             apply_audio(Encoder(), torch.nn.Identity(), embeds, dict(payload, mel=broken), 0)
 
 
-@pytest.mark.parametrize("sessions", [1, 4])
-def test_native_speech_deploy(sessions):
+@pytest.mark.parametrize("sessions,slots", [(1, False), (4, False), (4, True)])
+def test_native_speech_deploy(sessions, slots):
     from tests.helpers.stage_config import get_deploy_config_path
     from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
     from vllm_omni.model_executor.models.llada3_live.pipeline import LLADA3_LIVE_SPEECH_PIPELINE
 
     name = "llada3_live_speech_batch.yaml" if sessions > 1 else "llada3_live_speech.yaml"
+    if slots:
+        name = "llada3_live_speech_slots.yaml"
     deploy = load_deploy_config(get_deploy_config_path(name))
     stages = merge_pipeline_deploy(LLADA3_LIVE_SPEECH_PIPELINE, deploy)
     assert deploy.duplex_session.max_sessions == sessions
@@ -723,6 +725,7 @@ def test_native_speech_deploy(sessions):
     assert not thinker["async_scheduling"]
     assert thinker["additional_config"]["llada_cuda_graphs"]
     assert talker["additional_config"]["llada_cuda_graphs"]
+    assert talker["additional_config"].get("llada_talker_slots", False) is slots
 
 
 def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
@@ -756,3 +759,45 @@ def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
     model.release_auxiliary_graphs()
     kda_graph.KDAGraphs.return_value.release.assert_called_once_with()
     assert audio.graphs is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ar", "self_spec"])
+@pytest.mark.parametrize("bad_commit", [False, True])
+async def test_checkpoint_greedy_stream(config, mode, bad_commit):
+    from vllm_omni.model_executor.models.llada3_live.self_spec import CheckpointThinker
+
+    tokenizer = Tokenizer()
+    session = ThinkerSession(config, tokenizer, capacity=1024, system_prompt="test")
+    closed = []
+
+    class Backend:
+        prompt = {"text": "test"}
+        protocol = SimpleNamespace(system_ids=session.protocol.system)
+        audio = SimpleNamespace(seen=0)
+
+        def step(self, samples, prefix):
+            ids, _ = session.protocol.chunk(self.audio.seen == 0, prefix)
+            self.audio.seen += 1
+            return dict(token_ids=[134, 129], cache_tokens=len(session.tokens) + len(ids) + 2 + int(bad_commit))
+
+        def close(self):
+            closed.append(True)
+
+    def open_session(tok, **kwargs):
+        assert tok is tokenizer
+        assert kwargs == dict(capacity=1024, mode=mode, sampling="greedy", system_prompt="test")
+        return Backend()
+
+    async def chunks():
+        for feedback in ("", "feedback"):
+            yield np.zeros(6400, dtype=np.float32), feedback
+
+    engine = CheckpointThinker(SimpleNamespace(new_duplex_session=open_session), mode)
+    output = stream_thinker(engine, "request", session, chunks())
+    if bad_commit:
+        with pytest.raises(ValueError, match="cache boundary"):
+            await anext(output)
+    else:
+        assert [d.state async for d in output] == ["listen", "listen"]
+    assert closed == [True] and session.closed

@@ -70,9 +70,10 @@ def sample_codec0_with_seg(
     top_k: int,
     top_p: float,
     repetition_penalty: float,
-    generator: torch.Generator,
+    generator: torch.Generator | None,
+    exponential: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    x = logits[0, 0].float()
+    x = logits[0, 0].float() if exponential is None else logits[:, 0].float()
     if repetition_penalty != 1.0 and seen_mask is not None:
         penalized = torch.where(x < 0, x * repetition_penalty, x / repetition_penalty)
         x = torch.where(seen_mask, penalized, x)
@@ -95,12 +96,17 @@ def sample_codec0_with_seg(
     if 0.0 < top_p < 1.0:
         cum = torch.cumsum(probs, dim=-1)
         keep = (cum - probs) <= top_p
-        keep[0] = True
+        keep[..., 0] = True
         probs = torch.where(keep, probs, torch.zeros_like(probs))
-        probs = probs / probs.sum()
+        probs = probs / probs.sum(-1, keepdim=True)
 
-    pick = torch.multinomial(probs, 1, generator=generator)
-    return idx.gather(-1, pick).reshape(1, 1)
+    if exponential is None:
+        pick = torch.multinomial(probs, 1, generator=generator)
+    else:
+        # Single-sample multinomial uses an exponential race. Draw outside
+        # capture so every row advances its own generator before the MTP draws.
+        pick = (probs / exponential).argmax(-1, keepdim=True)
+    return idx.gather(-1, pick).view(-1, 1)
 
 
 def _pieces(text, offset, chinese):
@@ -145,6 +151,7 @@ class SpeechDecoder(nn.Module):
         self._prefixes = OrderedDict()
         self.capture_graphs = False
         self._graphs = {}
+        self.slots = None
 
     def _run(self, module, *args):
         if not self.capture_graphs or (module is self.backbone and args[0].size(1) != 1):
@@ -240,7 +247,8 @@ class SpeechStream:
         self.cache, self.mtp = model._prefix(speaker, language, instruct)
         self.prefix = self.cache[0].size(2) - 1
         self.anchor = self.prefix + 64
-        self.wave = [model.freq.new_zeros(shape) for _, shape in waveform_states()]
+        self.slot = model.slots.acquire(self) if getattr(model, "slots", None) is not None else None
+        self.wave = [] if self.slot is not None else [model.freq.new_zeros(shape) for _, shape in waveform_states()]
         self.detail = model.freq.new_zeros((1, 1, 2048))
         self.feedback = model.codec_bos
         self.generator = torch.Generator(device=model.freq.device).manual_seed(seed)
@@ -299,6 +307,8 @@ class SpeechStream:
     def _compact(self, recent):
         self.cache = _trim(self.cache, self.anchor + 1, recent, "half")
         self.mtp = _trim(self.mtp, self.prefix, 32, "interleaved")
+        if self.slot is not None:
+            self.model.slots.install(self.slot, self.cache, self.mtp)
 
     def _advance(self):
         if not self.fragments:
@@ -338,7 +348,11 @@ class SpeechStream:
 
     def _accept(self, result):
         _, self.feedback, self.detail, wav, *state = result
-        self.mtp, self.wave = state[:38], state[38:]
+        if self.slot is None:
+            self.mtp, self.wave = state[:38], state[38:]
+        else:
+            pool = self.model.slots
+            self.mtp = pool.view(pool.mtp, self.slot, self.mtp[0].size(2) + 1)
         pcm = wav[0].float()
         self.frames += 1
         self.segment_frame += 1
@@ -424,8 +438,60 @@ def step_batch(streams):
     return _step_group(streams)
 
 
+def _slot_rows(model, streams, args, *, codec):
+    pool = model.slots
+    device = model.freq.device
+    slots = index_to_device([s.slot for s in streams], device)
+    if codec:
+        lengths = [s.cache[0].size(2) for s in streams]
+        inputs = (torch.cat(args), slots, index_to_device(lengths, device), model.freq)
+        hidden, logits = pool.run(pool.backbone, model.backbone, inputs)
+        return [
+            (hidden[r : r + 1], logits[r : r + 1], *pool.view(pool.codec, s.slot, lengths[r] + 1))
+            for r, s in enumerate(streams)
+        ]
+    lengths = [s.mtp[0].size(2) for s in streams]
+    frames = [s.frames for s in streams]
+    inputs = (
+        *(torch.cat(col) for col in zip(*args, strict=True)),
+        slots,
+        index_to_device(lengths, device),
+        index_to_device(frames, device),
+        model.freq,
+    )
+    outputs = pool.run(pool.acoustic, model.acoustic, inputs)
+    return list(zip(*(x.split(1) for x in outputs), strict=True))
+
+
+def _slot_frame(model, streams, inputs):
+    pool = model.slots
+    device = model.freq.device
+    lengths = [s.cache[0].size(2) for s in streams]
+    seen = [list(s.seen) + [2048] * (128 - len(s.seen)) for s in streams]
+    args = (
+        torch.cat(inputs),
+        torch.cat([s.detail for s in streams]),
+        index_to_device([s.slot for s in streams], device),
+        index_to_device(lengths, device),
+        index_to_device([s.mtp[0].size(2) for s in streams], device),
+        index_to_device([s.frames for s in streams], device),
+        index_to_device([i for row in seen for i in row], device).view(len(streams), 128),
+        torch.cat([model.freq.new_empty((1, 30)).exponential_(generator=s.generator) for s in streams]),
+        torch.cat([model.freq.new_empty((1, 15, 50)).uniform_(1e-6, 1 - 1e-6, generator=s.generator) for s in streams]),
+    )
+    outputs = pool.run(pool.frame, model, args)
+    selected = outputs[0][:, 0, 0].tolist()
+    for i, s in enumerate(streams):
+        s.cache = pool.view(pool.codec, s.slot, lengths[i] + 1)
+        s.seen.append(selected[i])
+        yield s._accept([x[i : i + 1] for x in outputs])
+
+
 def _step_group(streams):
     model = streams[0].model
+    slotted = streams[0].slot is not None
+    if any((s.slot is not None) != slotted for s in streams):
+        return [_step_group([s])[0] for s in streams]
     frames = [None] * len(streams)
     active = list(range(len(streams)))
     while active:
@@ -439,10 +505,20 @@ def _step_group(streams):
             value = s._next_input()
             if value is not None:
                 ready.append(i)
-                inputs.append(model._backbone_args(s.feedback + value, s.cache))
+                inputs.append(s.feedback + value if slotted else model._backbone_args(s.feedback + value, s.cache))
         if not ready:
             break
-        outputs = _run_rows(model, model.backbone, inputs)
+        # Only tail rows may sample segment EOS. Keep those batches split
+        # so EOS consumes neither residual RNG nor acoustic state.
+        if slotted and not any(streams[i].tail for i in ready):
+            pcm = _slot_frame(model, [streams[i] for i in ready], inputs)
+            for i, frame in zip(ready, pcm, strict=True):
+                frames[i] = frame
+            break
+        if slotted:
+            outputs = _slot_rows(model, [streams[i] for i in ready], inputs, codec=True)
+        else:
+            outputs = _run_rows(model, model.backbone, inputs)
         active, emitting, acoustic = [], [], []
         codes = [streams[i]._sample(row[1]) for i, row in zip(ready, outputs, strict=True)]
         # Synchronize EOS decisions once per group, keeping RNGs independent.
@@ -456,9 +532,16 @@ def _step_group(streams):
             else:
                 s.seen.append(selected)
                 emitting.append(i)
-                acoustic.append(s._acoustic_args(hidden, code))
+                if slotted:
+                    uniforms = hidden.new_empty((1, 15, 50)).uniform_(1e-6, 1 - 1e-6, generator=s.generator)
+                    acoustic.append((hidden, code, s.detail, uniforms))
+                else:
+                    acoustic.append(s._acoustic_args(hidden, code))
         if emitting:
-            results = _run_rows(model, model.acoustic, acoustic)
+            if slotted:
+                results = _slot_rows(model, [streams[i] for i in emitting], acoustic, codec=False)
+            else:
+                results = _run_rows(model, model.acoustic, acoustic)
             for i, result in zip(emitting, results, strict=True):
                 frames[i] = streams[i]._accept(result)
     return frames

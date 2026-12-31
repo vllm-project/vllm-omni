@@ -18,6 +18,13 @@ async def stream_thinker(
     engine, request_id: str, session: ThinkerSession, chunks: AsyncIterable[tuple[np.ndarray, str]]
 ) -> AsyncIterator[Decision]:
     """Consume (normalized mono PCM, feedback) pairs. One call owns one session."""
+    from .self_spec import CheckpointThinker
+
+    if isinstance(engine, CheckpointThinker):
+        async with aclosing(engine.stream(session, chunks)) as decisions:
+            async for decision in decisions:
+                yield decision
+        return
     ready = asyncio.Event()
     params = SamplingParams(
         temperature=0,
