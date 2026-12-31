@@ -190,6 +190,19 @@ steps:
     depends_on: upload-nightly-pipeline
     if: build.env("OMNI_TTS_DIAGNOSTICS") == "1"
     steps:
+      - label: ":mag: TTS · First audio trace"
+        key: tts-first-audio-2gpu
+        mirror_hardwares: h100_2
+        timeout_in_minutes: 60
+        retry:
+          automatic: false
+          manual:
+            allowed: false
+        artifact_paths:
+          - tts-first/**/*.json
+          - tts-first/**/trace-*.jsonl
+        commands:
+          - python3 tools/nightly/tts_diagnostics/run.py first tts-first --execute
       - label: ":mag: TTS · Stage 0 token budget crossover"
         key: tts-stage0-crossover-2gpu
         mirror_hardwares: h100_2

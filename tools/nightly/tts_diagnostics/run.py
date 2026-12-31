@@ -7,9 +7,11 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from importlib.metadata import version
 from pathlib import Path
 
@@ -33,6 +35,18 @@ def save(path, value):
 
 
 def cases(kind):
+    if kind == "first":
+        for block, order in enumerate((("voicedesign", "customvoice"), ("customvoice", "voicedesign")), 1):
+            for model in order:
+                modes = ("on", "off") if (model == "voicedesign") == (block == 1) else ("off", "on")
+                for mode in modes:
+                    config = json.loads((ROOT / "qwen-h100.json").read_text())[model]
+                    config["server_params"]["serve_args"] = {
+                        "deploy-config": str(ROOT / ARMS["A"]),
+                        "revision": VERSIONS[model],
+                    }
+                    yield f"{block}-{model}-{mode}", [config]
+        return
     if kind == "original":
         yield "original", json.loads((ROOT / "original-h100.json").read_text())
         return
@@ -110,17 +124,50 @@ def check_results(folder, case):
         raise ValueError(f"Missing results {list(expected)}")
 
 
+def instrument(work):
+    for name in ("vllm_omni", "tests", "benchmarks", "tools"):
+        shutil.copytree(name, work / name, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    shutil.copy2("pyproject.toml", work)
+    subprocess.run(["git", "apply", str(ROOT / "first.patch")], cwd=work, check=True)
+    shutil.copy2(ROOT / "first_probe.py", work / "vllm_omni/_c64_probe.py")
+
+
+def check_trace(folder, enabled):
+    indices = {16: [], 64: []}
+    for path in folder.glob("trace-*.jsonl"):
+        if not enabled:
+            raise ValueError("Unexpected trace on a control")
+        with path.open() as stream:
+            for line in stream:
+                label, record = json.loads(line)
+                if label == "C64NET":
+                    indices[record["concurrency"]].append(record["index"])
+    if enabled and any(sorted(items) != list(range(128)) for items in indices.values()):
+        raise ValueError(f"Incomplete client trace in {folder.name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=["stage0", "original"])
+    parser.add_argument("kind", choices=["stage0", "original", "first"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
-    cards = 2 if args.kind == "stage0" else 1
+    if args.kind == "first":
+        with tempfile.TemporaryDirectory(prefix="tts-first-") as tmp:
+            work = Path(tmp)
+            instrument(work)
+            return launch(args, work)
+    return launch(args, Path.cwd())
+
+
+def launch(args, work):
+    cards = 1 if args.kind == "original" else 2
     output = args.output.resolve()
     output.mkdir()
     devices = device_info(cards) if args.execute else None
     paths = [*ROOT.glob("*.json"), *ROOT.glob("*.yaml"), ROOT / "run.py"]
+    if args.kind == "first":
+        paths.extend([ROOT / "first.patch", ROOT / "first_probe.py"])
     paths.extend(Path("benchmarks/build_dataset").glob("seed_tts_*/en/meta.lst"))
     digests = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     save(output / "manifest.json", {"execute": args.execute, "devices": devices, "sources": digests})
@@ -150,11 +197,18 @@ def main():
         if device_info(cards) != devices:
             raise RuntimeError("Allocation or software changed")
         env = dict(os.environ, BENCHMARK_DIR=str(folder), VLLM_ALLOW_LONG_MAX_MODEL_LEN="1", VLLM_USE_MODELSCOPE="0")
-        rc = subprocess.run(cmd, env=env, check=False).returncode
+        if args.kind == "first":
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(work), env.get("PYTHONPATH")]))
+            env["QTTS_C64_TRACE"] = "1" if name.endswith("-on") else "0"
+            env["QTTS_C64_TRACE_DIR"] = str(folder)
+            env.pop("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", None)
+        rc = subprocess.run(cmd, env=env, cwd=work, check=False).returncode
         save(folder / "status.json", {"command": cmd, "exit": rc, "devices": devices})
         if rc not in (0, 42):
             return rc
         check_results(folder, configs[0])
+        if args.kind == "first":
+            check_trace(folder, name.endswith("-on"))
         status = status or rc
     return status
 

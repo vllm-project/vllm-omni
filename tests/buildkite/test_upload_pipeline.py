@@ -181,6 +181,22 @@ def test_comment_selects_multiple_jobs(monkeypatch, bootstrap, body, expected):
     assert [step["depends_on"] for step in steps[image_count:]] == [expected[index % image_count] for index in range(2)]
 
 
+def test_tts_first_audio_is_one_allocation_without_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = "/ci-cuda nightly/tts-first-audio-2gpu"
+    code, uploads, _ = _comment_upload(monkeypatch, CUDA_BOOTSTRAP_STEPS, body)
+    assert code == 0
+    (upload,) = uploads
+    image, trace = yaml.safe_load(upload)["steps"]
+    assert image["key"] == trace["depends_on"] == "image-build"
+    assert trace["key"] == "tts-first-audio-2gpu"
+    assert trace["agents"]["queue"] == "mithril-h100-pool"
+    assert _gpu_limit(trace) == 2
+    assert trace["timeout_in_minutes"] == 60
+    assert trace["retry"] == {"automatic": False, "manual": {"allowed": False}}
+    assert trace["artifact_paths"] == ["tts-first/**/*.json", "tts-first/**/trace-*.jsonl"]
+    assert trace["commands"][-1] == "python3 tools/nightly/tts_diagnostics/run.py first tts-first --execute"
+
+
 def test_tts_diagnostics_are_opt_in_and_bound_retries(monkeypatch: pytest.MonkeyPatch) -> None:
     pipeline = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))
     group = next(g for g in pipeline["steps"] if g.get("key") == "tts-performance-diagnostics")

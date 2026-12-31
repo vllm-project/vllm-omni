@@ -1,0 +1,279 @@
+diff --git a/vllm_omni/benchmarks/patch/patch.py b/vllm_omni/benchmarks/patch/patch.py
+index 1285130..c7a3940 100644
+--- a/vllm_omni/benchmarks/patch/patch.py
++++ b/vllm_omni/benchmarks/patch/patch.py
+@@ -49,6 +49,7 @@ from vllm.benchmarks.lib.endpoint_request_func import (
+ from vllm.logger import init_logger
+ from vllm.tokenizers import TokenizerLike
+
++from vllm_omni import _c64_probe as probe
+ from vllm_omni.benchmarks.audio_continuity import compute_continuity_stats
+ from vllm_omni.benchmarks.audio_utils import assemble_wav_bytes_from_pcm
+ from vllm_omni.benchmarks.c3.serving import (
+@@ -475,6 +476,7 @@ def _build_benchmark_session(
+     )
+     return aiohttp.ClientSession(
+         connector=connector,
++        trace_configs=probe.http_configs() if probe.ENABLED else None,
+         trust_env=True,
+         timeout=aiohttp.ClientTimeout(total=_omni_request_timeout_s()),
+     )
+@@ -3533,8 +3535,13 @@ async def async_request_openai_audio_speech(
+     chunk_sizes: list[int] = []
+     response_end_s: float | None = None
+     try:
+-        async with session.post(url=api_url, json=payload, headers=headers) as response:
++        marks = {} if probe.ENABLED and hasattr(request_func_input, "_c64_task") else None
++        if probe.ENABLED:
++            post = time.perf_counter()
++        async with session.post(url=api_url, json=payload, headers=headers, trace_request_ctx=marks) as response:
+             if response.status == 200:
++                if probe.ENABLED:
++                    received = time.perf_counter()
+                 sample_rate, channels = _stream_pcm_format_from_headers(response.headers, sample_rate, channels)
+                 async for chunk in response.content.iter_any():
+                     if not chunk:
+@@ -3725,6 +3732,11 @@ async def async_request_openai_audio_speech(
+                 response_end_s=response_end_s,
+             )
+
++    if probe.ENABLED and output.success and chunk_arrival_times_s:
++        probe.client(
++            request_func_input, response.headers.get(probe.HEADER), st, post, received, st + chunk_arrival_times_s[0], marks
++        )
++
+     if pbar:
+         pbar.update(1)
+     return output
+@@ -5044,7 +5056,11 @@ async def benchmark(
+     semaphore = _async_limiter(max_concurrency)
+
+     async def limited_request_func(request_func_input, session, pbar):
++        if probe.ENABLED:
++            entered = time.perf_counter()
+         async with semaphore:
++            if probe.ENABLED:
++                request_func_input._c64_gate = (entered, time.perf_counter())
+             return await request_func(request_func_input=request_func_input, session=session, pbar=pbar)
+
+     probe_outputs: list[MixRequestFuncOutput] = []
+@@ -5152,6 +5168,9 @@ async def benchmark(
+                 request_func_input = bind_realtime_video(request, request_func_input)
+                 attach_long_video(request, request_func_input)
+                 request_func_inputs.append(request_func_input)
++                if probe.ENABLED:
++                    request_func_input._c64_concurrency = max_concurrency
++                    request_func_input._c64_task = (len(tasks), time.perf_counter())
+                 tasks.append(
+                     asyncio.create_task(
+                         limited_request_func(
+diff --git a/vllm_omni/core/sched/omni_ar_scheduler.py b/vllm_omni/core/sched/omni_ar_scheduler.py
+index 70f35d1..0cda00d 100644
+--- a/vllm_omni/core/sched/omni_ar_scheduler.py
++++ b/vllm_omni/core/sched/omni_ar_scheduler.py
+@@ -28,6 +28,7 @@ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+
++from vllm_omni import _c64_probe as probe
+ from vllm_omni.core.sched.dtps_scheduler import _DEFAULT_DIT_LOAD_THRESHOLD, DTPSScheduler
+ from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer, set_request_perf_chunk
+ from vllm_omni.core.sched.fast_allocate import install_decode_allocate_fast_path
+@@ -1661,6 +1662,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
+         scheduler_output: SchedulerOutput,
+         model_runner_output: ModelRunnerOutput,
+     ) -> dict[int, EngineCoreOutputs]:
++        if probe.ENABLED:
++            probe.updated(self, scheduler_output, "s0")
+         sampled_token_ids = model_runner_output.sampled_token_ids
+         logprobs = model_runner_output.logprobs
+         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
+diff --git a/vllm_omni/core/sched/omni_generation_scheduler.py b/vllm_omni/core/sched/omni_generation_scheduler.py
+index 9856b39..8dfdf2e 100644
+--- a/vllm_omni/core/sched/omni_generation_scheduler.py
++++ b/vllm_omni/core/sched/omni_generation_scheduler.py
+@@ -23,6 +23,7 @@ from vllm.v1.metrics.perf import PerfStats
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+
++from vllm_omni import _c64_probe as probe
+ from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer, set_request_perf_chunk
+ from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
+ from vllm_omni.core.sched.output import OmniCachedRequestData, OmniNewRequestData
+@@ -502,6 +503,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
+         self._drop_aborted_queued_requests()
+         self._requeue_completed_native_chunks()
+         self._process_pending_omni_inputs(model_mode="generation")
++        if probe.ENABLED:
++            probe.ready(self)
+         if getattr(self, "_generation_defer_batch", False):
+             token_budget = 0
+         max_regular = getattr(self, "_generation_max_regular_batch", 0)
+@@ -863,6 +866,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
+         model_runner_output: OmniModelRunnerOutput,
+     ) -> dict[int, EngineCoreOutputs]:
+         """Update scheduler state and finish completed one-shot work."""
++        if probe.ENABLED:
++            probe.updated(self, scheduler_output, "s1")
+         sampled_token_ids = model_runner_output.sampled_token_ids
+         logprobs = model_runner_output.logprobs
+         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
+diff --git a/vllm_omni/core/sched/omni_scheduler_mixin.py b/vllm_omni/core/sched/omni_scheduler_mixin.py
+index 39122eb..dede421 100644
+--- a/vllm_omni/core/sched/omni_scheduler_mixin.py
++++ b/vllm_omni/core/sched/omni_scheduler_mixin.py
+@@ -33,6 +33,7 @@ from vllm.v1.metrics.stats import SchedulerStats
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+
++from vllm_omni import _c64_probe as probe
+ from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
+ from vllm_omni.core.sched.omni_scheduling_coordinator import (
+     OmniSchedulingCoordinator,
+@@ -1033,6 +1034,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
+         self._pending_chunk_commits = []
+         self._resume_chunk_receivers = set()
+         OmniSchedulerMixin._duplex_stage_work_recorder(self).step_begin(scheduler_output, getattr(self, "requests", {}))
++        if probe.ENABLED:
++            probe.scheduled(self, scheduler_output)
+         return scheduler_output
+
+     def _duplex_stage_work_recorder(self) -> DuplexStageWorkRecorder:
+@@ -1420,6 +1423,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
+         A new request id also has its async-chunk prewarm payload moved into
+         scheduler state (see ``_take_async_chunk_prewarm``).
+         """
++        if probe.ENABLED:
++            probe.add(self, request)
+         # Review P2-1 reject gate: the K-step in-model codec sampler has no
+         # reader for logit_bias / allowed_token_ids (the talker_codec_sample
+         # filter implements censoring/penalties/temperature/min-p/top-k/top-p
+diff --git a/vllm_omni/engine/orchestrator.py b/vllm_omni/engine/orchestrator.py
+index 3554a7b..1722c81 100644
+--- a/vllm_omni/engine/orchestrator.py
++++ b/vllm_omni/engine/orchestrator.py
+@@ -43,6 +44,7 @@ from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
+ from vllm.v1.engine.exceptions import EngineDeadError
+ from vllm.v1.metrics.stats import IterationStats
+
++from vllm_omni import _c64_probe as probe
+ from vllm_omni.core.sched.omni_scheduling_coordinator import (
+     uses_native_mrv2_data_plane,
+     uses_native_resumable_speech,
+@@ -414,6 +416,8 @@ class OrchestratorRequestState:
+     request_artifact_dirs: set[str] = field(default_factory=set)
+     native_kv_transfer_id: str | None = None
+     # First-frame delivery and final-stage outputs use different channels.
++    _trace_created: float = field(default_factory=lambda: _time.perf_counter() if probe.ENABLED else 0.0, init=False)
++    _trace_first: float = field(default=0.0, init=False)
+     upstream_first_audio: bool = False
+     pending_upstream_first_audio: tuple[int, OmniEngineCoreOutput] | None = None
+     pending_first_audio_outputs: list[tuple[int, int, Any]] = field(default_factory=list)
+@@ -1408,6 +1412,9 @@ class OrchestratorBase:
+                 if not isinstance(audio, torch.Tensor) or audio.numel() == 0:
+                     await self._handle_stage_error(stage_id, eco, error="Invalid or empty first-audio payload")
+                     continue
++                if probe.ENABLED:
++                    req_state._trace_first = _time.perf_counter()
++                    req_state._trace_samples = audio.numel()
+                 req_state.pending_upstream_first_audio = (stage_id, eco)
+                 await self._flush_upstream_first_audio(req_state)
+                 continue
+@@ -1445,9 +1452,22 @@ class OrchestratorBase:
+             return
+         req_state.pending_upstream_first_audio = None
+         req_state.upstream_first_audio = True
++        if probe.ENABLED:
++            flush_start = _time.perf_counter()
+         try:
+             processed = await pool.process_llm_raw_outputs(replica_id, OmniEngineCoreOutputs(outputs=[first_output]))
+             await self._handle_processed_outputs(codec_stage, replica_id, processed)
++            if probe.ENABLED:
++                event = dict(
++                    key=probe.tag(req_state.request_id),
++                    source=source_stage,
++                    codec=codec_stage,
++                    samples=req_state._trace_samples,
++                    upstream=probe.ms(req_state._trace_created, req_state._trace_first),
++                    pending=probe.ms(req_state._trace_first, flush_start),
++                    flush=probe.ms(flush_start, _time.perf_counter()),
++                )
++                probe.emit("C64ROUTE", event)
+         except EngineDeadError as error:
+             await self._handle_dead_replica(codec_stage, replica_id, error)
+             return
+diff --git a/vllm_omni/entrypoints/async_omni.py b/vllm_omni/entrypoints/async_omni.py
+index 8ee075c..d976b38 100644
+--- a/vllm_omni/entrypoints/async_omni.py
++++ b/vllm_omni/entrypoints/async_omni.py
+@@ -34,6 +34,7 @@ from vllm.renderers.inputs.preprocess import extract_prompt_components
+ from vllm.sampling_params import RequestOutputKind, SamplingParams
+ from vllm.tasks import SupportedTask
+
++from vllm_omni import _c64_probe as probe
+ from vllm_omni.diffusion.data import CuMemTag, OmniACK, OmniSleepTask, OmniWakeTask
+ from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+ from vllm_omni.engine.messages import (
+@@ -431,6 +432,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
+         # Append a random UUID suffix to the request_id to ensure it is unique
+         # and non-empty, similar to vLLM's input processor. The suffix is used
+         # only for internal tracking throughout the request's life.
++        if probe.ENABLED:
++            generate_start = time.perf_counter()
+         external_request_id = request_id
+         request_id = self._get_unique_request_id(external_request_id)
+
+@@ -560,6 +563,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
+                 )
+                 await first_chunk_submitted
+             else:
++                if probe.ENABLED:
++                    submit_start = time.perf_counter()
+                 revoked_submit = await self._submit_tracked(
+                     request_id,
+                     lambda: self.engine.add_request_async(
+@@ -589,6 +594,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
+             stage_first_ts = cast(list[float | None], req_state.metrics.stage_first_ts)
+             stage_first_ts[0] = submit_ts
+             req_start_ts[request_id] = submit_ts
++            if probe.ENABLED and not streaming_input:
++                probe.submit(request_id, generate_start, submit_start)
+             if admitting:
+                 await self._release_generate_admission()
+                 admitting = False
+diff --git a/vllm_omni/entrypoints/openai/serving_speech.py b/vllm_omni/entrypoints/openai/serving_speech.py
+index 7b77685..dbb58c4 100644
+--- a/vllm_omni/entrypoints/openai/serving_speech.py
++++ b/vllm_omni/entrypoints/openai/serving_speech.py
+@@ -40,6 +40,7 @@ from vllm.sampling_params import RequestOutputKind, SamplingParams
+ from vllm.utils import random_uuid
+ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
+
++from vllm_omni import _c64_probe as probe
+ from vllm_omni.config.speech_cache import SpeechCacheConfig
+ from vllm_omni.config.stage_config import StagePipelineConfig
+ from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, StreamingAudioResampler, create_wav_header
+@@ -3160,6 +3161,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
+                 # Pull the first chunk before sending headers: the body has no
+                 # self-describing format for pcm and the rate/channel count is
+                 # model-native (not always 24 kHz mono), so the headers state it.
++                if probe.ENABLED:
++                    prepared = time.perf_counter()
+                 body = await _PrimedAudioStream.start(
+                     self._generate_audio_chunks(
+                         generator,
+@@ -3174,10 +3177,13 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
+                         stream_flag="true" if request.stream else "false",
+                     )
+                 )
++                stream_headers = _audio_format_headers(audio_format)
++                if probe.ENABLED:
++                    stream_headers[probe.HEADER] = probe.headers(request_id, request_start_s, prepared)
+                 return _SpeechStreamingResponse(
+                     body,
+                     media_type=media_type,
+-                    headers=_audio_format_headers(audio_format),
++                    headers=stream_headers,
+                 )
+
+             if request.is_sse_stream():
