@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -216,3 +217,135 @@ class NPUExactGraphRunner:
             operation,
         )
         return eager_outputs
+
+
+def prepare_aclnn_graph_runtime(component_name: str) -> None:
+    """Select graph-capturable ACLNN kernels before NPU graph capture."""
+    if os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
+        raise RuntimeError(
+            f"{component_name} NPUGraph capture is incompatible with "
+            "ASCEND_LAUNCH_BLOCKING=1; unset it or set it to 0 before startup."
+        )
+    torch.npu.config.allow_internal_format = False
+    torch.npu.set_compile_mode(jit_compile=False)
+    logger.info("Configured %s NPUGraph runtime (allow_internal_format=False, jit_compile=False)", component_name)
+
+
+@dataclass(frozen=True)
+class PaddedGraphAttrs:
+    """Attribute names on an owner object storing padded NPUGraph state."""
+
+    graphs: str
+    failed: str
+    lock: str
+    done: str
+    pool: str
+    replay_calls: str
+    eager_calls: str
+    max_buckets: str
+    default_max_buckets: int = 2
+
+
+def _pad_batch_dim(tensor: torch.Tensor, target_batch: int) -> torch.Tensor:
+    orig_batch = int(tensor.shape[0])
+    if target_batch <= orig_batch:
+        return tensor.clone()
+    pad_slice = tensor[:1].expand(target_batch - orig_batch, *(-1 for _ in range(tensor.ndim - 1)))
+    return torch.cat((tensor, pad_slice), dim=0).contiguous()
+
+
+def run_padded_npu_batch_graph(
+    owner: object,
+    attrs: PaddedGraphAttrs,
+    *,
+    device: torch.device,
+    component_name: str,
+    runtime_name: str,
+    frames: int,
+    inputs: tuple[torch.Tensor, ...],
+    capture_fn: Callable[..., tuple[torch.Tensor, ...]],
+    eager_fn: Callable[[], tuple[torch.Tensor, ...]],
+    before_capture: Callable[[], None] | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Capture/replay power-of-2 batch-padded NPUGraphs with lock and stream-event sync."""
+    orig_batch = int(inputs[0].shape[0])
+    graph_batch = 1 << (orig_batch - 1).bit_length() if device.type == "npu" and 1 < orig_batch <= 8 else orig_batch
+    key: int | tuple[int, int] = frames if graph_batch == 1 else (graph_batch, frames)
+
+    graphs, failed = getattr(owner, attrs.graphs), getattr(owner, attrs.failed)
+    with getattr(owner, attrs.lock):
+        entry = graphs.get(key)
+        if entry is None:
+            max_buckets = getattr(owner, attrs.max_buckets, attrs.default_max_buckets)
+            if device.type != "npu" or key in failed or len(graphs) >= max_buckets:
+                setattr(owner, attrs.eager_calls, getattr(owner, attrs.eager_calls) + 1)
+                return eager_fn()
+            prepare_aclnn_graph_runtime(runtime_name)
+            stream = torch.npu.current_stream(device)
+            done = getattr(owner, attrs.done, None)
+            if done is not None:
+                stream.wait_event(done)
+            try:
+                if before_capture is not None:
+                    before_capture()
+                static_inputs = tuple(_pad_batch_dim(t, graph_batch) for t in inputs)
+                for _ in range(2):
+                    capture_fn(*static_inputs)
+                torch.npu.synchronize()
+                pool = getattr(owner, attrs.pool, None)
+                if pool is None and hasattr(torch.npu, "graph_pool_handle"):
+                    pool = torch.npu.graph_pool_handle()
+                    setattr(owner, attrs.pool, pool)
+                graph = torch.npu.NPUGraph()
+                with torch.npu.graph(graph, **({"pool": pool} if pool is not None else {})):
+                    static_outputs = capture_fn(*static_inputs)
+                torch.npu.synchronize()
+                # Replay once before publishing so a broken first replay never registers a bucket.
+                graph.replay()
+                outputs = tuple(out[:orig_batch].clone() for out in static_outputs)
+                graphs[key] = (graph, static_inputs, static_outputs)
+                replays = getattr(owner, attrs.replay_calls) + 1
+                setattr(owner, attrs.replay_calls, replays)
+                setattr(owner, attrs.done, stream.record_event())
+                logger.info(
+                    "%s graph captured for batch=%d frames=%d (replays so far: %d, eager calls: %d)",
+                    component_name,
+                    graph_batch,
+                    frames,
+                    replays,
+                    getattr(owner, attrs.eager_calls),
+                )
+                return outputs
+            except Exception as exc:  # noqa: BLE001
+                failed.add(key)
+                logger.warning(
+                    "%s graph capture failed for batch=%d frames=%d (%s); falling back to eager for this bucket",
+                    component_name,
+                    graph_batch,
+                    frames,
+                    exc,
+                )
+                return eager_fn()
+
+        stream = torch.npu.current_stream(device) if device.type == "npu" else None
+        done = getattr(owner, attrs.done, None)
+        if stream is not None and done is not None:
+            stream.wait_event(done)
+        graph, static_inputs, static_outputs = entry
+        for static_t, cur_t in zip(static_inputs, inputs, strict=True):
+            static_t[:orig_batch].copy_(cur_t)
+            if graph_batch > orig_batch:
+                static_t[orig_batch:].copy_(cur_t[:1])
+        graph.replay()
+        outputs = tuple(out[:orig_batch].clone() for out in static_outputs)
+        setattr(owner, attrs.done, stream.record_event() if stream is not None else None)
+        replays = getattr(owner, attrs.replay_calls) + 1
+        setattr(owner, attrs.replay_calls, replays)
+        if replays in (1, 10, 100, 1000):
+            logger.info(
+                "%s graph replay #%d (eager calls so far: %d)",
+                component_name,
+                replays,
+                getattr(owner, attrs.eager_calls),
+            )
+        return outputs

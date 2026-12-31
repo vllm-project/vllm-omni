@@ -43,29 +43,21 @@ from vllm_omni.model_executor.models.step_audio2.step_audio2_constants import (
     STEP_AUDIO2_DEFAULT_PROMPT_WAV,
     STREAM_SOURCE_CACHE_LEN,
 )
+from vllm_omni.platforms.npu.graph_tools import PaddedGraphAttrs, run_padded_npu_batch_graph
 
 logger = init_logger(__name__)
 
-
-def _prepare_s3_quantize_graph_runtime() -> None:
-    """Select graph-capturable ACLNN kernels before S3 quantize capture.
-
-    Mirrors ``prepare_code2wav_graph_runtime`` (minicpmo_4_5_code2wav) and
-    ``_prepare_moss_codec_graph_runtime``: the NPU platform keeps
-    ``allow_internal_format`` on for quantized LLM kernels, but NPUGraph
-    capture of the conv kernels requires it off, plus ``jit_compile=False``.
-    Configure it right here, only when capture is actually enabled, so
-    this path never relies on another stage having done it.
-    """
-    if os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
-        raise RuntimeError(
-            "S3 quantize NPUGraph capture is incompatible with "
-            "ASCEND_LAUNCH_BLOCKING=1; unset it or set it to 0 before startup."
-        )
-    npu = torch.npu
-    npu.config.allow_internal_format = False
-    npu.set_compile_mode(jit_compile=False)
-    logger.info("Configured S3 quantize NPUGraph runtime (allow_internal_format=False, jit_compile=False)")
+_S3_GRAPH_ATTRS = PaddedGraphAttrs(
+    graphs="_s3_graphs",
+    failed="_s3_failed",
+    lock="_s3_graph_lock",
+    done="_s3_graph_done",
+    pool="_s3_graph_pool",
+    replay_calls="_s3_replay_calls",
+    eager_calls="_s3_eager_calls",
+    max_buckets="_max_s3_graphs",
+    default_max_buckets=2,
+)
 
 
 # Long-audio boundary of s3tokenizer's quantize() (max_frames = 3000 in
@@ -644,124 +636,36 @@ class StepAudio2Token2WavCore(nn.Module):
         """S3 quantize (short audio, device tensors) with an NPU graph.
 
         Equivalent to ``encoder + quantizer.encode`` (the library else-branch),
-        but replays a captured graph: eager is ~13ms on NPU while the output
-        is input-length invariant (61..249 frames all ~11ms) — launch-bound.
-        Graph replay is ~6ms with bit-identical tokens.  Eager fallback
-        off-NPU / on capture failure / bucket overflow.
+        but replays a captured graph with eager fallback off-NPU / on capture
+        failure / bucket overflow.
         """
         if self._s3_cuda_graph is not None:
             return self._s3_cuda_graph(mels, mels_lens)
         tok = self.audio_tokenizer
-        orig_batch = int(mels.shape[0])
-        frames = int(mels.shape[2])
-        graph_batch = (
-            1 << (orig_batch - 1).bit_length() if self.device.type == "npu" and 1 < orig_batch <= 8 else orig_batch
+
+        def _hoist_freqs_cis() -> None:
+            # freqs_cis ships as a CPU buffer and the forward does
+            # ``self.freqs_cis.to(x.device)`` every call — hoist once before capture.
+            enc = tok.encoder
+            if enc.freqs_cis.device != self.device:
+                enc.freqs_cis = enc.freqs_cis.to(self.device)
+
+        def _run_eager() -> tuple[torch.Tensor, torch.Tensor]:
+            h, code_len = tok.encoder(mels, mels_lens)
+            return tok.quantizer.encode(h), code_len
+
+        return run_padded_npu_batch_graph(
+            self,
+            _S3_GRAPH_ATTRS,
+            device=self.device,
+            component_name="S3 quantize",
+            runtime_name="S3 quantize",
+            frames=int(mels.shape[2]),
+            inputs=(mels, mels_lens),
+            capture_fn=lambda static_mels, static_lens: self._s3_encode_graphable(tok, static_mels, static_lens),
+            eager_fn=_run_eager,
+            before_capture=_hoist_freqs_cis,
         )
-        key: int | tuple[int, int] = frames if graph_batch == 1 else (graph_batch, frames)
-        with self._s3_graph_lock:
-            entry = self._s3_graphs.get(key)
-            if entry is None:
-                max_s3 = getattr(self, "_max_s3_graphs", self._MAX_S3_GRAPHS)
-                if self.device.type != "npu" or key in self._s3_failed or len(self._s3_graphs) >= max_s3:
-                    # Eager on freshly allocated tensors: no shared static
-                    # buffers are touched, so no event chaining is needed
-                    # (chaining here would re-serialize replicas for nothing).
-                    self._s3_eager_calls += 1
-                    h, code_len = tok.encoder(mels, mels_lens)
-                    code = tok.quantizer.encode(h)
-                    return code, code_len
-                # Events only exist on NPU; on other devices the lock alone
-                # is enough (single stream per process).
-                # Capture needs graph-capturable ACLNN kernels; self-configure
-                # here instead of relying on the Code2Wav stage having done it.
-                _prepare_s3_quantize_graph_runtime()
-                stream = torch.npu.current_stream(self.device) if self.device.type == "npu" else None
-                if stream is not None and self._s3_graph_done is not None:
-                    stream.wait_event(self._s3_graph_done)
-                try:
-                    enc = tok.encoder
-                    # freqs_cis ships as a CPU buffer and the forward does
-                    # ``self.freqs_cis.to(x.device)`` every call — that H2D copy
-                    # blocks graph capture, so hoist it once.
-                    if enc.freqs_cis.device != self.device:
-                        enc.freqs_cis = enc.freqs_cis.to(self.device)
-                    # The captured graph owns its inputs, so they cannot alias
-                    # the caller's per-request tensors.
-                    if graph_batch > orig_batch:
-                        pad = graph_batch - orig_batch
-                        static_mels = torch.cat((mels, mels[:1].expand(pad, -1, -1)), dim=0).contiguous()
-                        static_lens = torch.cat((mels_lens, mels_lens[:1].expand(pad)), dim=0).contiguous()
-                    else:
-                        static_mels = mels.clone()
-                        static_lens = mels_lens.clone()
-                    for _ in range(2):
-                        self._s3_encode_graphable(tok, static_mels, static_lens)
-                    torch.npu.synchronize()
-                    pool = getattr(self, "_s3_graph_pool", None)
-                    if pool is None and hasattr(torch.npu, "graph_pool_handle"):
-                        pool = self._s3_graph_pool = torch.npu.graph_pool_handle()
-                    graph = torch.npu.NPUGraph()
-                    graph_kwargs = {"pool": pool} if pool is not None else {}
-                    with torch.npu.graph(graph, **graph_kwargs):
-                        static_code, code_len = self._s3_encode_graphable(tok, static_mels, static_lens)
-                    torch.npu.synchronize()
-                    entry = (graph, static_mels, static_lens, static_code, code_len)
-                    # Captured kernels are recorded, not executed, so
-                    # static_code and code_len still hold uninitialized
-                    # pool memory here (the warmup results above went to
-                    # temporary tensors). Replay once so this request
-                    # gets the same real result the replay path produces.
-                    # The entry is published only after the replay+clone
-                    # succeeded: a failed first replay must not leave the
-                    # bucket registered, or later same-length requests
-                    # would replay a broken graph instead of falling back.
-                    graph.replay()
-                    code = static_code[:orig_batch].clone()
-                    code_len = entry[4][:orig_batch].clone()
-                    self._s3_graphs[key] = entry
-                    self._s3_replay_calls += 1
-                    self._s3_graph_done = stream.record_event() if stream is not None else None
-                    logger.info(
-                        "S3 quantize graph captured for batch=%d frames=%d (replays so far: %d, eager calls: %d)",
-                        graph_batch,
-                        frames,
-                        self._s3_replay_calls,
-                        self._s3_eager_calls,
-                    )
-                    return code, code_len
-                except Exception as exc:  # noqa: BLE001
-                    self._s3_failed.add(key)
-                    logger.warning(
-                        "S3 quantize graph capture failed for batch=%d frames=%d (%s); "
-                        "falling back to eager for this bucket",
-                        graph_batch,
-                        frames,
-                        exc,
-                    )
-                    h, code_len = tok.encoder(mels, mels_lens)
-                    code = tok.quantizer.encode(h)
-                    return code, code_len
-            stream = torch.npu.current_stream(self.device) if self.device.type == "npu" else None
-            if stream is not None and self._s3_graph_done is not None:
-                stream.wait_event(self._s3_graph_done)
-            graph, static_mels, static_lens, static_code, static_len = entry
-            static_mels[:orig_batch].copy_(mels)
-            static_lens[:orig_batch].copy_(mels_lens)
-            if graph_batch > orig_batch:
-                static_mels[orig_batch:].copy_(mels[:1])
-                static_lens[orig_batch:].copy_(mels_lens[:1])
-            graph.replay()
-            code = static_code[:orig_batch].clone()
-            code_len = static_len[:orig_batch].clone()
-            self._s3_graph_done = stream.record_event() if stream is not None else None
-            self._s3_replay_calls += 1
-            if self._s3_replay_calls in (1, 10, 100, 1000):
-                logger.info(
-                    "S3 quantize graph replay #%d (eager calls so far: %d)",
-                    self._s3_replay_calls,
-                    self._s3_eager_calls,
-                )
-            return code, code_len
 
     @staticmethod
     def _prepare_prompt_cpu(prompt_wav: str):

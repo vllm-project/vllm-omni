@@ -3955,43 +3955,53 @@ class BatchedToken2Wav(nn.Module):
                 group_chunk_width = int(key[1])
                 is_ragged_hift = False
 
+            if len(rows) == 1 and not is_ragged_hift:
+                # A single-row group reuses the per-row view instead of
+                # materializing a one-element concatenation.
+                group_mel = chunk_mel[rows[0] : rows[0] + 1, :, :group_chunk_width]
+            else:
+                mel_parts = []
+                for row, row_len in zip(rows, row_lens, strict=True):
+                    part = chunk_mel[row : row + 1, :, :row_len]
+                    pad = group_chunk_width - row_len
+                    if pad > 0:
+                        part = torch.cat((part, part[:, :, -1:].expand(-1, -1, pad)), dim=2)
+                    mel_parts.append(part)
+                group_mel = mel_parts[0] if len(mel_parts) == 1 else torch.cat(mel_parts, dim=0)
+
+            self._watchdog.phase(
+                "decode/hift",
+                {
+                    "batch_size": len(rows),
+                    "mel_frames": int(old_mel_len + group_mel.shape[2]),
+                    "ragged_rows": rows,
+                },
+            )
+            speech, source, next_mel = self._hift_from_parts(old_mel, group_mel, old_source)
+            if old_speech.shape[-1] > 0:
+                window = self.speech_window.to(device=speech.device, dtype=speech.dtype)
+                speech = self._fade_in_out(speech, old_speech, window)
             if not is_ragged_hift:
                 last_chunk = row_lasts[0]
-                if len(rows) == 1:
-                    # A single-row group reuses the per-row view instead of
-                    # materializing a one-element concatenation.
-                    group_mel = chunk_mel[rows[0] : rows[0] + 1, :, :group_chunk_width]
-                else:
-                    group_mel = torch.cat(
-                        [chunk_mel[row : row + 1, :, :group_chunk_width] for row in rows],
-                        dim=0,
-                    )
-                self._watchdog.phase(
-                    "decode/hift",
-                    {
-                        "batch_size": len(rows),
-                        "mel_frames": int(old_mel_len + group_mel.shape[2]),
-                        "ragged_rows": rows,
-                    },
-                )
-                speech, source, next_mel = self._hift_from_parts(old_mel, group_mel, old_source)
-                if old_speech.shape[-1] > 0:
-                    window = self.speech_window.to(device=speech.device, dtype=speech.dtype)
-                    speech = self._fade_in_out(speech, old_speech, window)
+                emitted = speech if last_chunk else speech[..., : -self.source_cache_len]
+                output_samples = int(emitted.shape[-1])
+            else:
+                output_samples = int(speech.shape[-1])
+            self._watchdog.phase(
+                "decode/output_copy",
+                {
+                    "batch_size": len(rows),
+                    "audio_samples": output_samples,
+                    "ragged_rows": rows,
+                },
+            )
+
+            if not is_ragged_hift:
                 next_hift = {
                     "mel": next_mel,
                     "source": source[..., -self.source_cache_len :].detach(),
                     "speech": speech[..., -self.source_cache_len :].detach(),
                 }
-                emitted = speech if last_chunk else speech[..., : -self.source_cache_len]
-                self._watchdog.phase(
-                    "decode/output_copy",
-                    {
-                        "batch_size": len(rows),
-                        "audio_samples": int(emitted.shape[-1]),
-                        "ragged_rows": rows,
-                    },
-                )
                 batch_snapshot = emitted.device.type in {"cuda", "npu"} and len(rows) > 1
                 if batch_snapshot:
                     emitted = emitted.float()
@@ -4014,35 +4024,7 @@ class BatchedToken2Wav(nn.Module):
                         },
                     )
             else:
-                mel_parts = []
-                for row, row_len in zip(rows, row_lens, strict=True):
-                    part = chunk_mel[row : row + 1, :, :row_len]
-                    pad = group_chunk_width - row_len
-                    if pad > 0:
-                        part = torch.cat((part, part[:, :, -1:].expand(-1, -1, pad)), dim=2)
-                    mel_parts.append(part)
-                group_mel = mel_parts[0] if len(mel_parts) == 1 else torch.cat(mel_parts, dim=0)
-                self._watchdog.phase(
-                    "decode/hift",
-                    {
-                        "batch_size": len(rows),
-                        "mel_frames": target_width,
-                        "ragged_rows": rows,
-                    },
-                )
-                speech, source, _ = self._hift_from_parts(old_mel, group_mel, old_source)
-                if old_speech.shape[-1] > 0:
-                    window = self.speech_window.to(device=speech.device, dtype=speech.dtype)
-                    speech = self._fade_in_out(speech, old_speech, window)
                 hop = int(speech.shape[-1]) // target_width
-                self._watchdog.phase(
-                    "decode/output_copy",
-                    {
-                        "batch_size": len(rows),
-                        "audio_samples": int(speech.shape[-1]),
-                        "ragged_rows": rows,
-                    },
-                )
                 for group_row, (row, row_len, row_last) in enumerate(zip(rows, row_lens, row_lasts, strict=True)):
                     row_total_mel = old_mel_len + row_len
                     row_pad = target_width - row_total_mel

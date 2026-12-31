@@ -637,7 +637,6 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
     ],
 )
 def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, replica_route, session_mode, mismatch):
-    monkeypatch.setattr(talker_batched_decode, "is_a5", lambda: False)
     monkeypatch.setattr(torch.npu, "Stream", lambda: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: None)
     tokens = rows * 16

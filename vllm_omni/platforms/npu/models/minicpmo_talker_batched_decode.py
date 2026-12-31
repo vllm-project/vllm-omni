@@ -11,7 +11,6 @@ from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
-from vllm_omni.platforms.npu import is_a5
 from vllm_omni.platforms.npu.attention import static_shape_decode
 from vllm_omni.platforms.npu.attention.static_shape_backend import (
     OmniStaticShapeAttentionBackendImpl,
@@ -208,35 +207,11 @@ def _compare_frame(actual, reference, kv, expected_kv, slots):
     return hidden_ok, kv_ok
 
 
-_A5_ROW_BUCKETS = (1, 4, 8, 16, 32, 48, 64)
-_A5_CAPACITIES = (512, 1024, 2048)
-
-
-def _tensor_allclose_dev(a: torch.Tensor, b: torch.Tensor, *, atol: float = 0.2, rtol: float = 0.05) -> torch.Tensor:
-    a_f, b_f = a.float(), b.float()
-    return torch.isfinite(a_f).all() & torch.isfinite(b_f).all() & ((a_f - b_f).abs() <= atol + rtol * b_f.abs()).all()
-
-
-def _compare_frame_approx(actual, reference, kv, expected_kv, slots):
-    if actual.shape != reference.shape:
-        return False, False
-    hidden_ok = _tensor_allclose_dev(actual, reference)
-    if not expected_kv:
-        return bool(hidden_ok.item()), True
-    kv_checks = [
-        _tensor_allclose_dev(cache.index_select(0, slots), old) for old, cache in zip(expected_kv, kv, strict=True)
-    ]
-    kv_ok = torch.stack(kv_checks).all()
-    hidden_res, kv_res = torch.stack((hidden_ok, kv_ok)).tolist()
-    return bool(hidden_res), bool(kv_res)
-
-
 def prepare(runner, talker, model_inputs, input_batch, width):
     rows = input_batch.num_reqs
-    a5_bucket = is_a5() and 1 <= rows <= 64 and width in (13, 16)
-    if (width != 16 and not a5_bucket) or input_batch.has_prefill or (not 2 <= rows <= 16 and not a5_bucket):
+    if width != 16 or input_batch.has_prefill or not 2 <= rows <= 16:
         return None
-    if 8 < rows < 16 and not split_turn_enabled(runner) and not a5_bucket:
+    if 8 < rows < 16 and not split_turn_enabled(runner):
         return None
     if model_inputs.get("intermediate_tensors") is not None:
         return None
@@ -244,9 +219,7 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     if spans != [(i * width, (i + 1) * width) for i in range(rows)]:
         return None
     infos = model_inputs.get("model_intermediate_buffer") or []
-    if len(infos) != rows or any(
-        not isinstance(item, dict) or (not a5_bucket and item.get("native_duplex")) for item in infos
-    ):
+    if len(infos) != rows or any(not isinstance(item, dict) or item.get("native_duplex") for item in infos):
         return None
     metadata = runner.model_state.attn_metadata
     if not isinstance(metadata, dict) or not metadata:
@@ -261,9 +234,8 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     ):
         return None
 
+    full_capacity = SHORT_CONTEXT
     model_len = runner.model_config.max_model_len
-    a5_capacities = tuple(cap for cap in _A5_CAPACITIES if cap <= model_len) or (min(SHORT_CONTEXT, model_len),)
-    full_capacity = a5_capacities[-1] if a5_bucket else SHORT_CONTEXT
     hybrid = hybrid_enabled(runner)
     if model_len != full_capacity and not hybrid:
         return None
@@ -272,32 +244,38 @@ def prepare(runner, talker, model_inputs, input_batch, width):
         return None
     block = runner.vllm_config.cache_config.block_size
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
-    graph_rows = static_shape_decode.select_bucket(rows, _A5_ROW_BUCKETS) if a5_bucket else rows
     if (
         block != 128
         or embeds is None
         or embeds.dtype != torch.bfloat16
-        or embeds.shape[0] < max(rows * width, graph_rows)
+        or embeds.shape[0] < rows * width
         or positions is None
         or positions.ndim != 1
-        or positions.shape[0] < max(rows * width, graph_rows)
+        or positions.shape[0] < rows * width
         or first.slot_mapping.ndim != 1
-        or first.slot_mapping.numel() < max(rows * width, graph_rows)
+        or first.slot_mapping.numel() < rows * width
         or first.block_tables.shape[0] < rows
+        or first.block_tables.shape[1] < full_capacity // block
         or first.seq_lens_device.numel() < rows
     ):
         return None
     wide_rows = embeds.shape[0]
-    if not a5_bucket and rows == 16 and wide_rows != rows * width:
+    if rows == 16 and wide_rows != rows * width:
         return None
+    if not hasattr(runner, "_talker_compact_graphs"):
+        runner._talker_compact_graphs = {}
+        runner._talker_compact_ready = set()
+        runner._talker_compact_rejected = set()
+        runner._talker_compact_warmup = torch.npu.Stream()
+        runner._talker_compact_capture_stream = torch.npu.Stream()
+        runner._talker_compact_shared_capture_pool = torch.npu.graph_pool_handle()
+    graphs = runner._talker_compact_graphs
+    ready = runner._talker_compact_ready
+    rejected = runner._talker_compact_rejected
     # The host length includes all slots reserved by this K-step.
     preferred = full_capacity
-    use_wide_projections = not a5_bucket
     # Keep one capture per enabled large batch and let longer contexts use the reference path.
-    if a5_bucket:
-        if length is not None:
-            preferred = static_shape_decode.select_bucket(length, a5_capacities)
-    elif rows > 8:
+    if rows > 8:
         extra = getattr(runner.vllm_config, "additional_config", None)
         short_capacity: int | None = full_capacity
         if isinstance(extra, dict):
@@ -315,24 +293,9 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     elif length is not None:
         preferred = static_shape_decode.select_bucket(length, (128, 256, full_capacity))
     candidate_capacities = (preferred, full_capacity) if preferred != full_capacity else (full_capacity,)
-    valid_capacities = tuple(
-        cap for cap in candidate_capacities if cap >= block and first.block_tables.shape[1] >= cap // block
-    )
-    if not valid_capacities:
-        return None
-    if not hasattr(runner, "_talker_compact_graphs"):
-        runner._talker_compact_graphs = {}
-        runner._talker_compact_ready = set()
-        runner._talker_compact_rejected = set()
-        runner._talker_compact_warmup = torch.npu.Stream()
-        runner._talker_compact_capture_stream = torch.npu.Stream()
-        runner._talker_compact_shared_capture_pool = torch.npu.graph_pool_handle()
-    graphs = runner._talker_compact_graphs
-    ready = runner._talker_compact_ready
-    rejected = runner._talker_compact_rejected
-    for capacity in valid_capacities:
+    for capacity in candidate_capacities:
         # The captured projections must use the same M as the reference.
-        graph_key = (graph_rows, 0 if a5_bucket else wide_rows, capacity)
+        graph_key = (rows, wide_rows, capacity)
         qualification = graph_key
         if qualification not in rejected:
             break
@@ -348,19 +311,16 @@ def prepare(runner, talker, model_inputs, input_batch, width):
                 metadata,
                 embeds,
                 positions,
-                graph_rows,
+                rows,
                 capacity,
                 wide_rows,
-                use_wide_projections=use_wide_projections,
             )
         except ValueError:
             rejected.add(qualification)
-            logger.exception("[talker-compact-decode] unsupported geometry rows=%d", graph_rows)
+            logger.exception("[talker-compact-decode] unsupported geometry rows=%d", rows)
             return None
     if tuple(compact.metadata) != tuple(metadata):
         return None
-    if a5_bucket and getattr(runner, "_talker_compact_a5_verified", False) and qualification not in rejected:
-        ready.add(qualification)
     # Keep the complete first K-step on the reference path while comparing
     # every frame; only subsequent steps may use the qualified graph.
     shadow = qualification not in ready
@@ -389,9 +349,7 @@ def prepare(runner, talker, model_inputs, input_batch, width):
         expected_kv = [cache.index_select(0, slots) for cache in compact.kv]
         try:
             actual = compact.replay()[:rows]
-            if a5_bucket:
-                hidden_ok, kv_ok = _compare_frame_approx(actual, reference, compact.kv, expected_kv, slots)
-            elif rows > 8:
+            if rows > 8:
                 hidden_ok, kv_ok = _compare_frame(actual, reference, compact.kv, expected_kv, slots)
             else:
                 hidden_ok = torch.equal(actual, reference)
@@ -417,11 +375,8 @@ def prepare(runner, talker, model_inputs, input_batch, width):
             )
         elif frame == width - 1 and qualification not in ready:
             ready.add(qualification)
-            if a5_bucket:
-                runner._talker_compact_a5_verified = True
             logger.info(
-                "[talker-compact-decode] shadow %s all frames rows=%d capacity=%d",
-                "approx" if a5_bucket else "exact",
+                "[talker-compact-decode] shadow exact all frames rows=%d capacity=%d",
                 rows,
                 capacity,
             )

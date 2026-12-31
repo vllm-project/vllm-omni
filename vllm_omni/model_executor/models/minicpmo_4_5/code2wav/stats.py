@@ -15,19 +15,18 @@ These counters are diagnostic only. They are off unless
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from collections import Counter
 from collections.abc import Callable
-
-from vllm.logger import init_logger
 
 CODE2WAV_STATS_ENV = "VLLM_OMNI_CODE2WAV_STATS"
 
 _FLUSH_EVERY = 200
 _TOP_BUCKETS = 6
 
-logger = init_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 def _env_flag(name: str) -> bool:

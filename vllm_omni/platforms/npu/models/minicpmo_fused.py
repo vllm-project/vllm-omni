@@ -542,15 +542,18 @@ def fused_body_accepts(attn_mask: torch.Tensor | None, att_cache_buffer: torch.T
     return attn_mask is None or int(attn_mask.shape[-1]) == int(att_cache_buffer.shape[-2])
 
 
-def _prepare_dit_body_npu(
+def _run_dit_body_npu(
     estimator: nn.Module,
     estimator_input: torch.Tensor,
     time_embedding: torch.Tensor,
     cnn_cache,
     cnn_cache_buffer: torch.Tensor,
+    make_block_attn,
+    *,
     modulation: torch.Tensor | None = None,
-):
-    """Shared input projection, modulation, initial LayerNorm, and CNN cache setup."""
+    lengths: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Shared DiT input proj, modulation, block loop, CNN cache writeback, and output proj."""
     x = estimator.in_proj(estimator_input.transpose(1, 2))
     rows, frames, channels = x.shape
     if modulation is None:
@@ -571,11 +574,56 @@ def _prepare_dit_body_npu(
         and conv1.in_channels == conv2.in_channels
         and all(b.conv.block[1].kernel_size == b.conv.block[6].kernel_size == conv1.kernel_size for b in blocks)
     )
+    staging = x.new_empty((depth, 2, rows, width, split)) if staged else None
+    rows_index: torch.Tensor | None = None
+    if staged and lengths is not None:
+        offsets = torch.arange(rows, device=x.device, dtype=lengths.dtype) * (width + frames)
+        rows_index = ((offsets + lengths)[:, None] + torch.arange(width, device=x.device, dtype=lengths.dtype)).reshape(
+            -1
+        )
+    cache_index: dict[int, torch.Tensor] = {}
+
     first = modulation[0]
     hidden = F.layer_norm(x, (channels,), first[_SCALE_MSA], first[_SHIFT_MSA], blocks[0].norm1.eps)
     if hidden.dtype != x.dtype:
         hidden = hidden.to(x.dtype)
-    return x, rows, frames, blocks, depth, width, split, old, staged, modulation, hidden
+
+    block_attn = make_block_attn(x, rows, frames)
+    for block_index, block in enumerate(blocks):
+        x_att = block_attn(block_index, block, hidden)
+        last = block_index + 1 == depth
+        next_eps = estimator.final_layer.norm_final.eps if last else blocks[block_index + 1].norm1.eps
+        x, hidden, history, history2, block_width, in_ch = _conv_mlp_block_npu(
+            block,
+            x,
+            x_att,
+            modulation[block_index],
+            modulation[block_index + 1],
+            next_eps,
+            None if old is None else old[block_index],
+            frames,
+        )
+        if staging is not None:
+            if rows_index is not None:
+                torch.index_select(history.view(-1, split), 0, rows_index, out=staging[block_index, 0].view(-1, split))
+                torch.index_select(history2.view(-1, split), 0, rows_index, out=staging[block_index, 1].view(-1, split))
+            else:
+                staging[block_index, 0].copy_(history[:, -width:, :])
+                staging[block_index, 1].copy_(history2[:, -width:, :])
+        elif lengths is not None:
+            if block_width not in cache_index:
+                cache_index[block_width] = causal_cache_index(lengths, block_width)
+            cnn_out = cnn_cache_buffer[block_index]
+            cnn_out[:, :in_ch].copy_(gather_causal_cache(history, cache_index[block_width]))
+            cnn_out[:, in_ch:].copy_(gather_causal_cache(history2, cache_index[block_width]))
+        elif block_width > 0:
+            cnn_out = cnn_cache_buffer[block_index]
+            cnn_out[:, :in_ch].copy_(history[:, -block_width:, :].transpose(1, 2))
+            cnn_out[:, in_ch:].copy_(history2[:, -block_width:, :].transpose(1, 2))
+
+    if staging is not None:
+        cnn_cache_buffer.unflatten(2, (2, split)).copy_(staging.permute(0, 2, 1, 4, 3))
+    return estimator.final_layer.linear(hidden).transpose(1, 2)
 
 
 def blocks_forward_chunk_fused_npu(
@@ -591,85 +639,39 @@ def blocks_forward_chunk_fused_npu(
     modulation: torch.Tensor | None = None,
     slots: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """``BatchedToken2Wav._blocks_forward_chunk_ragged`` scheduled for Ascend.
-
-    The CUDA fused body's math with AddLayerNorm residual updates, packed QKV,
-    im2col convolutions with biased GEMMs, and frames-major CNN caches that are
-    transposed once per body instead of per block.
-    """
+    """``BatchedToken2Wav._blocks_forward_chunk_ragged`` scheduled for Ascend."""
     if slots is not None:
         raise RuntimeError("MiniCPM NPU fused body does not support the CFM attention slot pool")
     if not fused_body_accepts(attn_mask, att_cache_buffer):
         raise RuntimeError("NPU fused body mask does not match the captured cache layout")
-    if isinstance(valid_lengths, torch.Tensor):
-        lengths = valid_lengths
-    else:
-        lengths = torch.tensor((*valid_lengths, *valid_lengths), device=estimator_input.device, dtype=torch.long)
-
-    x, rows, frames, blocks, depth, width, split, old, staged, modulation, hidden = _prepare_dit_body_npu(
-        estimator, estimator_input, time_embedding, cnn_cache, cnn_cache_buffer, modulation=modulation
+    lengths = (
+        valid_lengths
+        if isinstance(valid_lengths, torch.Tensor)
+        else torch.tensor((*valid_lengths, *valid_lengths), device=estimator_input.device, dtype=torch.long)
     )
-    if staged:
-        staging = x.new_empty((depth, 2, rows * width, split))
-        offsets = torch.arange(rows, device=x.device, dtype=lengths.dtype) * (width + frames)
-        rows_index = (offsets + lengths)[:, None] + torch.arange(width, device=x.device, dtype=lengths.dtype)
-        rows_index = rows_index.reshape(-1)
-    cache_index: dict[int, torch.Tensor] = {}
 
-    shared_fia_mask: torch.Tensor | None = None
-    if (
-        attn_mask is not None
-        and x.dtype == att_cache_buffer[0][0].dtype
-        and _can_use_a5_fia(att_cache_buffer[0][0], att_cache_buffer[0][0], att_cache_buffer[0][1], attn_mask)
-    ):
+    def make_block_attn(x: torch.Tensor, rows: int, frames: int):
+        shared_fia_mask: torch.Tensor | None = None
         kv0_k, kv0_v = att_cache_buffer[0][0], att_cache_buffer[0][1]
-        full_k, _ = _a5_fia_full_k(kv0_k, kv0_v)
-        shared_fia_mask = _build_a5_fia_mask(
-            attn_mask,
-            batch=rows,
-            q_len=frames,
-            live_k=int(kv0_k.shape[-2]),
-            full_k=full_k,
-        )
-    for block_index, block in enumerate(blocks):
-        mod = modulation[block_index]
-        x_att = attention_npu(
-            block.attn,
-            hidden,
-            att_cache[block_index],
-            attn_mask,
-            att_cache_buffer[block_index],
-            fia_mask=shared_fia_mask,
+        if attn_mask is not None and x.dtype == kv0_k.dtype and _can_use_a5_fia(kv0_k, kv0_k, kv0_v, attn_mask):
+            full_k, _ = _a5_fia_full_k(kv0_k, kv0_v)
+            shared_fia_mask = _build_a5_fia_mask(
+                attn_mask, batch=rows, q_len=frames, live_k=int(kv0_k.shape[-2]), full_k=full_k
+            )
+        return lambda i, block, hidden: attention_npu(
+            block.attn, hidden, att_cache[i], attn_mask, att_cache_buffer[i], fia_mask=shared_fia_mask
         )
 
-        last = block_index + 1 == depth
-        next_eps = estimator.final_layer.norm_final.eps if last else blocks[block_index + 1].norm1.eps
-        x, hidden, history, history2, block_width, in_ch = _conv_mlp_block_npu(
-            block,
-            x,
-            x_att,
-            mod,
-            modulation[block_index + 1],
-            next_eps,
-            None if old is None else old[block_index],
-            frames,
-        )
-
-        if staged:
-            torch.index_select(history.view(-1, split), 0, rows_index, out=staging[block_index, 0])
-            torch.index_select(history2.view(-1, split), 0, rows_index, out=staging[block_index, 1])
-        else:
-            if block_width not in cache_index:
-                cache_index[block_width] = causal_cache_index(lengths, block_width)
-            cnn_out = cnn_cache_buffer[block_index]
-            cnn_out[:, :in_ch].copy_(gather_causal_cache(history, cache_index[block_width]))
-            cnn_out[:, in_ch:].copy_(gather_causal_cache(history2, cache_index[block_width]))
-
-    if staged:
-        cnn_cache_buffer.unflatten(2, (2, split)).copy_(
-            staging.view(depth, 2, rows, width, split).permute(0, 2, 1, 4, 3)
-        )
-    return estimator.final_layer.linear(hidden).transpose(1, 2)
+    return _run_dit_body_npu(
+        estimator,
+        estimator_input,
+        time_embedding,
+        cnn_cache,
+        cnn_cache_buffer,
+        make_block_attn,
+        modulation=modulation,
+        lengths=lengths,
+    )
 
 
 def blocks_forward_chunk_causal_npu(
@@ -682,87 +684,49 @@ def blocks_forward_chunk_causal_npu(
     cnn_cache_buffer: torch.Tensor,
     att_cache_buffer: torch.Tensor,
 ) -> torch.Tensor:
-    """Fused Ascend DiT body for CosyVoice2's streaming ``blocks_forward_chunk``.
+    """Fused Ascend DiT body for CosyVoice2's streaming ``blocks_forward_chunk``."""
 
-    Matches ``cosyvoice2.flow.decoder_dit.DiT.blocks_forward_chunk`` with
-    packed-QKV GEMM, A5 FP16 FIA (when eligible), im2col conv GEMMs,
-    ``npu_add_layer_norm``, and frames-major CNN cache staging while keeping
-    CosyVoice2's packed ``[K | V]`` ``att_cache`` layout intact.
-    """
-    x, rows, frames, blocks, depth, width, split, old, staged, modulation, hidden = _prepare_dit_body_npu(
-        estimator, x, t, cnn_cache, cnn_cache_buffer
-    )
-    if staged:
-        staging = x.new_empty((depth, 2, rows, width, split))
+    def make_block_attn(proj_x: torch.Tensor, rows: int, frames: int):
+        cached_kv_len = 0 if att_cache is None or att_cache[0] is None else int(att_cache[0].shape[2])
+        total_kv_len = frames + cached_kv_len
+        shared_expanded_mask = _expand_attn_mask_for_npu(mask, frames, total_kv_len) if mask is not None else None
+        shared_fia_mask: torch.Tensor | None = None
+        if shared_expanded_mask is not None and _can_use_a5_fia(
+            proj_x.unsqueeze(1), proj_x.unsqueeze(1), proj_x.unsqueeze(1), shared_expanded_mask
+        ):
+            shared_fia_mask = _build_a5_fia_mask(
+                shared_expanded_mask, batch=rows, q_len=frames, live_k=total_kv_len, full_k=total_kv_len
+            )
 
-    cached_kv_len = 0 if att_cache is None or att_cache[0] is None else int(att_cache[0].shape[2])
-    total_kv_len = frames + cached_kv_len
-    shared_expanded_mask = _expand_attn_mask_for_npu(mask, frames, total_kv_len) if mask is not None else None
-    shared_fia_mask: torch.Tensor | None = None
-    if shared_expanded_mask is not None and _can_use_a5_fia(
-        x.unsqueeze(1), x.unsqueeze(1), x.unsqueeze(1), shared_expanded_mask
-    ):
-        shared_fia_mask = _build_a5_fia_mask(
-            shared_expanded_mask,
-            batch=rows,
-            q_len=frames,
-            live_k=total_kv_len,
-            full_k=total_kv_len,
-        )
-    for block_index, block in enumerate(blocks):
-        mod = modulation[block_index]
-        attn = block.attn
-        qkv = _packed_qkv_linear(attn, hidden)
-        q, k, v = qkv.chunk(3, dim=-1)
-        q = attn.q_norm(attn.to_heads(q))
-        k = attn.k_norm(attn.to_heads(k))
-        v = attn.to_heads(v)
-        if q.dtype != v.dtype:
-            q = q.to(v.dtype)
-        if k.dtype != v.dtype:
-            k = k.to(v.dtype)
-        block_att_cache = None if att_cache is None else att_cache[block_index]
-        if block_att_cache is not None:
-            k_old, v_old = block_att_cache.chunk(2, dim=-1)
-            if k_old.dtype != k.dtype:
-                k_old = k_old.to(k.dtype)
-                v_old = v_old.to(v.dtype)
-            k = torch.cat((k, k_old), dim=2)
-            v = torch.cat((v, v_old), dim=2)
-        kv_len = int(k.shape[2])
-        new_att = torch.cat((k, v), dim=-1)
-        att_cache_buffer[block_index][:, :, :kv_len, :].copy_(new_att)
-        if kv_len == total_kv_len:
-            out = _sdpa_npu(q, k, v, shared_expanded_mask, fia_mask=shared_fia_mask)
-        else:
-            expanded_mask = _expand_attn_mask_for_npu(mask, frames, kv_len) if mask is not None else None
-            out = _sdpa_npu(q, k, v, expanded_mask)
-        x_att = F.linear(
-            out.transpose(1, 2).reshape(rows * frames, -1),
-            attn.proj.weight,
-            attn.proj.bias,
-        ).view(rows, frames, -1)
+        def block_attn(block_index: int, block: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+            attn = block.attn
+            q, k, v = _packed_qkv_linear(attn, hidden).chunk(3, dim=-1)
+            q = attn.q_norm(attn.to_heads(q))
+            k = attn.k_norm(attn.to_heads(k))
+            v = attn.to_heads(v)
+            if q.dtype != v.dtype:
+                q = q.to(v.dtype)
+            if k.dtype != v.dtype:
+                k = k.to(v.dtype)
+            block_att_cache = None if att_cache is None else att_cache[block_index]
+            if block_att_cache is not None:
+                k_old, v_old = block_att_cache.chunk(2, dim=-1)
+                if k_old.dtype != k.dtype:
+                    k_old = k_old.to(k.dtype)
+                    v_old = v_old.to(v.dtype)
+                k = torch.cat((k, k_old), dim=2)
+                v = torch.cat((v, v_old), dim=2)
+            kv_len = int(k.shape[2])
+            att_cache_buffer[block_index][:, :, :kv_len, :].copy_(torch.cat((k, v), dim=-1))
+            if kv_len == total_kv_len:
+                out = _sdpa_npu(q, k, v, shared_expanded_mask, fia_mask=shared_fia_mask)
+            else:
+                expanded_mask = _expand_attn_mask_for_npu(mask, frames, kv_len) if mask is not None else None
+                out = _sdpa_npu(q, k, v, expanded_mask)
+            return F.linear(out.transpose(1, 2).reshape(rows * frames, -1), attn.proj.weight, attn.proj.bias).view(
+                rows, frames, -1
+            )
 
-        last = block_index + 1 == depth
-        next_eps = estimator.final_layer.norm_final.eps if last else blocks[block_index + 1].norm1.eps
-        x, hidden, history, history2, block_width, in_ch = _conv_mlp_block_npu(
-            block,
-            x,
-            x_att,
-            mod,
-            modulation[block_index + 1],
-            next_eps,
-            None if old is None else old[block_index],
-            frames,
-        )
-        if staged:
-            staging[block_index, 0].copy_(history[:, -width:, :])
-            staging[block_index, 1].copy_(history2[:, -width:, :])
-        elif block_width > 0:
-            cnn_out = cnn_cache_buffer[block_index]
-            cnn_out[:, :in_ch].copy_(history[:, -block_width:, :].transpose(1, 2))
-            cnn_out[:, in_ch:].copy_(history2[:, -block_width:, :].transpose(1, 2))
+        return block_attn
 
-    if staged:
-        cnn_cache_buffer.unflatten(2, (2, split)).copy_(staging.permute(0, 2, 1, 4, 3))
-    return estimator.final_layer.linear(hidden).transpose(1, 2)
+    return _run_dit_body_npu(estimator, x, t, cnn_cache, cnn_cache_buffer, make_block_attn)

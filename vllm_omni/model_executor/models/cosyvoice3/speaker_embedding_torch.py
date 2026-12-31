@@ -26,29 +26,21 @@ from onnx import numpy_helper
 from vllm.logger import init_logger
 
 from vllm_omni.model_executor.models.indextts2.utils.campplus.dtdnn import CAMPPlus
+from vllm_omni.platforms.npu.graph_tools import PaddedGraphAttrs, run_padded_npu_batch_graph
 
 logger = init_logger(__name__)
 
-
-def _prepare_speaker_embedding_graph_runtime() -> None:
-    """Select graph-capturable ACLNN kernels before CAM++ graph capture.
-
-    Mirrors ``prepare_code2wav_graph_runtime`` (minicpmo_4_5_code2wav) and
-    ``_prepare_moss_codec_graph_runtime``: the NPU platform keeps
-    ``allow_internal_format`` on for quantized LLM kernels, but NPUGraph
-    capture of the conv kernels requires it off, plus ``jit_compile=False``.
-    Configure it right here, only when capture is actually enabled, so
-    this path never relies on another stage having done it.
-    """
-    if os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
-        raise RuntimeError(
-            "CAM++ speaker-embedding NPUGraph capture is incompatible with "
-            "ASCEND_LAUNCH_BLOCKING=1; unset it or set it to 0 before startup."
-        )
-    npu = torch.npu
-    npu.config.allow_internal_format = False
-    npu.set_compile_mode(jit_compile=False)
-    logger.info("Configured CAM++ speaker-embedding NPUGraph runtime (allow_internal_format=False, jit_compile=False)")
+_CAMPPLUS_GRAPH_ATTRS = PaddedGraphAttrs(
+    graphs="_graphs",
+    failed="_graph_failed",
+    lock="_graph_lock",
+    done="_graph_done",
+    pool="_graph_pool",
+    replay_calls="_replay_calls",
+    eager_calls="_eager_calls",
+    max_buckets="_max_graph_buckets",
+    default_max_buckets=2,
+)
 
 
 class CampplusTorch:
@@ -99,94 +91,18 @@ class CampplusTorch:
     def encode_batch(self, batch: torch.Tensor) -> torch.Tensor:
         """Encode ``[B, T, 80]`` device-resident fbank features -> ``[B, 192]`` embeddings."""
         batch = batch.float()
-        orig_batch = int(batch.shape[0])
-        frames = int(batch.shape[1])
-        graph_batch = (
-            1 << (orig_batch - 1).bit_length() if self.device.type == "npu" and 1 < orig_batch <= 8 else orig_batch
+        (out,) = run_padded_npu_batch_graph(
+            self,
+            _CAMPPLUS_GRAPH_ATTRS,
+            device=self.device,
+            component_name="CAM++",
+            runtime_name="CAM++ speaker-embedding",
+            frames=int(batch.shape[1]),
+            inputs=(batch,),
+            capture_fn=lambda static_in: (self.model(static_in),),
+            eager_fn=lambda: (self.model(batch),),
         )
-        key: int | tuple[int, int] = frames if graph_batch == 1 else (graph_batch, frames)
-        with self._graph_lock:
-            entry = self._graphs.get(key)
-            if entry is None:
-                max_buckets = getattr(self, "_max_graph_buckets", self._MAX_GRAPH_BUCKETS)
-                if self.device.type != "npu" or key in self._graph_failed or len(self._graphs) >= max_buckets:
-                    # Eager on freshly allocated tensors: no shared static
-                    # buffers are touched, so no event chaining is needed
-                    # (chaining here would re-serialize replicas for nothing).
-                    self._eager_calls += 1
-                    return self.model(batch)
-                # Events only exist on NPU; on other devices the lock alone
-                # is enough (single stream per process).
-                # Capture needs graph-capturable ACLNN kernels; self-configure
-                # here instead of relying on the Code2Wav stage having done it.
-                _prepare_speaker_embedding_graph_runtime()
-                stream = torch.npu.current_stream(self.device) if self.device.type == "npu" else None
-                if stream is not None and self._graph_done is not None:
-                    stream.wait_event(self._graph_done)
-                try:
-                    if graph_batch > orig_batch:
-                        static_in = torch.cat(
-                            (batch, batch[:1].expand(graph_batch - orig_batch, -1, -1)), dim=0
-                        ).contiguous()
-                    else:
-                        static_in = batch.clone()
-                    for _ in range(2):
-                        self.model(static_in)
-                    torch.npu.synchronize()
-                    pool = getattr(self, "_graph_pool", None)
-                    if pool is None and hasattr(torch.npu, "graph_pool_handle"):
-                        pool = self._graph_pool = torch.npu.graph_pool_handle()
-                    graph = torch.npu.NPUGraph()
-                    graph_kwargs = {"pool": pool} if pool is not None else {}
-                    with torch.npu.graph(graph, **graph_kwargs):
-                        static_out = self.model(static_in)
-                    torch.npu.synchronize()
-                    entry = (graph, static_in, static_out)
-                    # Captured kernels are recorded, not executed, so
-                    # static_out still holds uninitialized pool memory
-                    # here (the warmup results above went to temporary
-                    # tensors). Replay once so this request gets the same
-                    # real result the replay path produces. The entry is
-                    # published only after the replay+clone succeeded: a
-                    # failed first replay must not leave the bucket
-                    # registered, or later same-length requests would
-                    # replay a broken graph instead of falling back.
-                    graph.replay()
-                    out = static_out[:orig_batch].clone()
-                    self._graphs[key] = entry
-                    self._replay_calls += 1
-                    self._graph_done = stream.record_event() if stream is not None else None
-                    logger.info(
-                        "CAM++ graph captured for batch=%d frames=%d (replays so far: %d, eager calls: %d)",
-                        graph_batch,
-                        frames,
-                        self._replay_calls,
-                        self._eager_calls,
-                    )
-                    return out
-                except Exception as exc:  # noqa: BLE001
-                    self._graph_failed.add(key)
-                    logger.warning(
-                        "CAM++ graph capture failed for batch=%d frames=%d (%s); falling back to eager for this bucket",
-                        graph_batch,
-                        frames,
-                        exc,
-                    )
-                    return self.model(batch)
-            stream = torch.npu.current_stream(self.device) if self.device.type == "npu" else None
-            if stream is not None and self._graph_done is not None:
-                stream.wait_event(self._graph_done)
-            graph, static_in, static_out = entry
-            static_in[:orig_batch].copy_(batch)
-            if graph_batch > orig_batch:
-                static_in[orig_batch:].copy_(batch[:1])
-            graph.replay()
-            out = static_out[:orig_batch].clone()
-            self._graph_done = stream.record_event() if stream is not None else None
-            self._replay_calls += 1
-            if self._replay_calls in (1, 10, 100, 1000):
-                logger.info("CAM++ graph replay #%d (eager calls so far: %d)", self._replay_calls, self._eager_calls)
-            return out
+        return out
 
 
 def _fused_conv2d(old: nn.Module, mod: str, by_mod: dict) -> nn.Module:
