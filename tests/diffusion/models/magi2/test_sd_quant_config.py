@@ -31,6 +31,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.fixture(autouse=True)
 def platform(mocker, monkeypatch):
+    mocker.patch("vllm_omni.platforms.npu.is_a5", return_value=True)
     fake = mocker.Mock()
     fake.is_npu.return_value = True
     fake.get_torch_device.return_value = torch.device("cpu")
@@ -402,6 +403,20 @@ def test_backend_preflight(mocker, monkeypatch):
     agree.assert_called_once_with(group, True)
 
 
+def test_registered_backend_on_non_a5(mocker, monkeypatch):
+    path = "mindiesd.layers.mhmoe"
+    backend = mocker.Mock()
+    common = mocker.Mock()
+    common.is_op_backend_available.return_value = True
+    monkeypatch.setitem(sys.modules, path, backend)
+    monkeypatch.setitem(sys.modules, path + ".mhmoe_common", common)
+    mocker.patch("vllm_omni.platforms.npu.is_a5", return_value=False)
+    assert not pipeline._use_sd_bf16_moe(Magi2ParallelGroup(None, 1, 0))
+    with pytest.raises(RuntimeError, match="Ascend 950"):
+        pipeline._check_preview_moe_backend(_mixed())
+    common.is_op_backend_available.assert_not_called()
+
+
 @pytest.fixture
 def preview_startup(tmp_path, mocker, monkeypatch, platform):
     platform.device_type = "meta"
@@ -426,6 +441,18 @@ def preview_startup(tmp_path, mocker, monkeypatch, platform):
         pin_cpu_memory=False,
     )
     return od, plan
+
+
+def test_preview_cross_card_uses_native_experts(preview_startup, mocker):
+    od, _ = preview_startup
+    mocker.patch.object(pipeline, "get_head_group_layout", return_value=mocker.sentinel.layout)
+    probe = mocker.patch.object(pipeline, "_use_sd_bf16_moe", return_value=True)
+    transformer = pipeline.Magi2Pipeline(od).transformer
+    assert not transformer.layers[1].mlp.fuse_shared
+    probe.assert_not_called()
+    od.quantization_config = _mixed()
+    with pytest.raises(ValueError, match="cross-card expert"):
+        pipeline.Magi2Pipeline(od)
 
 
 def test_preview_bf16_startup_without_sd(preview_startup):

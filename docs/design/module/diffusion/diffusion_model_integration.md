@@ -178,8 +178,10 @@ boundary for that case. Calls without a residual still use `npu_rms_norm`.
 
 Preview checks the [MindIE-SD d256 operators](https://gitcode.com/Ascend/MindIE-SD/blob/d82eda8123b861ea3e43b3848aa5672799d05830/mindiesd/layers/mhmoe/local_moe_ffn.py)
 before allocating the transformer. For unquantized weights, all ranks
-must agree that the BF16 operator is available. Otherwise the whole
-group uses the existing native NPU MoE and separate shared projections.
+must run on Ascend 950 (A5) and agree that the BF16 operator is
+available. Otherwise the group uses native NPU MoE and separate shared
+projections. Cross-card expert gathering keeps the native BF16 layout
+and rejects quantized weights before transformer construction.
 Quantized configurations require the operators for all selected expert
 precisions. Errors after backend selection propagate.
 Base keeps its own dispatch. See the [Preview precision policy](../../../user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950)
@@ -219,7 +221,11 @@ Acceleration requires a MindIE-SD build that includes
 The older `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
 `channel_rms_norm_act`. Installations without this operator use PyTorch.
 
-With a compatible build, eager NPU inference calls
+Ascend A2 and A3 use the native PyTorch path even when MindIE-SD provides
+the operator. The 512-channel kernel can exceed the unified buffer on A3.
+The decoder also uses PyTorch if it cannot identify the device as A5.
+
+On Ascend A5 with a compatible build, eager NPU inference calls
 `channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects
 the fused kernel or its PyTorch implementation for each call. The kernel
 targets BF16 NCTHW tensors with 64, 128, 256 or 512 channels. It rounds

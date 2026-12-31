@@ -38,6 +38,10 @@ def local_moe_op(mixed: bool):
 
 def check_local_moe_backend(mixed: bool) -> None:
     """Check the d256 implementation before allocating the Preview transformer."""
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        raise RuntimeError("MAGI-2 Preview fused MindIE-SD MoE requires Ascend 950 (A5)")
     local_moe_op(mixed)
     from mindiesd.layers.mhmoe.mhmoe_common import is_op_backend_available
 

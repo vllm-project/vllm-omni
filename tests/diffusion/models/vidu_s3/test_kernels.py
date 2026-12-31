@@ -10,11 +10,9 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
+_A2 = pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
 _A5 = pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
-_ASCEND = [
-    pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
-    _A5,
-]
+_ASCEND = [_A2, _A5]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
@@ -277,6 +275,129 @@ def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
     actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
     shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device))
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
+
+
+def _native_g16_moe_batched(x, weight, group_scale, channel_scale, inv_smooth, routing, *, gather):
+    import torch.nn.functional as F
+    import torch_npu
+
+    if gather:
+        x = x.index_select(0, routing.token_indices.long())
+    offsets = routing.row_offsets.cpu().tolist()
+    expert_count = group_scale.shape[0]
+    result = x.new_empty((x.shape[0], channel_scale.shape[-1]))
+    for first in range(0, expert_count, 16):
+        stop = min(first + 16, expert_count)
+        start_row, stop_row = offsets[first], offsets[stop]
+        if stop_row == start_row:
+            continue
+        active = [expert for expert in range(first, stop) if offsets[expert] < offsets[expert + 1]]
+        members = torch.tensor(active, dtype=torch.int64, device=x.device)
+        values = x[start_row:stop_row]
+        inverse = inv_smooth.index_select(0, routing.expert_indices[start_row:stop_row].long())[:, : x.shape[-1]]
+        values = (values.float() * inverse).bfloat16().contiguous()
+        if values.shape[-1] != inv_smooth.shape[-1]:
+            values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
+        scale = (
+            (group_scale.index_select(0, members).float() * channel_scale.index_select(0, members)[..., None])
+            .transpose(1, 2)
+            .contiguous()
+            .bfloat16()
+        )
+        weights = weight.index_select(0, members).contiguous()
+        ends = torch.tensor([offsets[e + 1] - start_row for e in active], dtype=torch.int64, device=x.device)
+        result[start_row:stop_row].copy_(
+            torch_npu.npu_grouped_matmul(
+                [values],
+                [weights],
+                antiquant_scale=[scale],
+                group_list=ends,
+                group_type=0,
+                split_item=2,
+                group_list_type=0,
+                output_dtype=torch.bfloat16,
+            )[0]
+        )
+    return result
+
+
+def _native_g16_weight(packed: torch.Tensor) -> torch.Tensor:
+    experts, channels, half_k = packed.shape
+    padded_k = half_k * 2
+    native = torch.zeros(experts, padded_k, channels // 8, dtype=torch.int32)
+    shifts = 4 * torch.arange(8, dtype=torch.int64)
+    for k in range(padded_k):
+        block, within = divmod(k, 128)
+        column = 64 * block + within % 64
+        nibbles = (packed[..., column].to(torch.int32) >> (4 if within >= 64 else 0)) & 15
+        signed = torch.where(nibbles < 8, nibbles, -(nibbles & 7)) & 15
+        native[:, k, :] = (signed.view(experts, channels // 8, 8).to(torch.int64) << shifts).sum(-1).to(torch.int32)
+    return native
+
+
+@pytest.mark.parametrize("device", [_A2], indirect=True)
+def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
+    from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
+    from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
+
+    generator = torch.Generator().manual_seed(23)
+    width, columns, experts, tokens = 128, 96, 72, 2100
+    x = torch.randn(tokens, width, generator=generator, dtype=torch.bfloat16)
+    packed, groups, channel, smooth, expanded = (
+        torch.stack(parts) for parts in zip(*[_pro_weights(columns, width, generator) for _ in range(experts)])
+    )
+    native_weight = _native_g16_weight(packed)
+    used = torch.tensor([0, 1, 2, 3, 60, 61, 62, 63, 64, 65, 66, 67])
+    indices = used[torch.randint(0, len(used), (tokens, 2), generator=generator)]
+    indices[1, 1] = -1
+    indices[3, 0] = 2**32
+    indices[3, 1] = -1
+    weights = torch.rand(indices.shape, generator=generator)
+    expected = torch.zeros(tokens, columns)
+    for token, expert_slots in enumerate(indices.tolist()):
+        for slot, expert in enumerate(expert_slots):
+            if 0 <= expert < experts:
+                values = (x[token : token + 1].float() * smooth[expert, :width]).bfloat16().float()
+                dequant = expanded[expert].float() * channel[expert][:, None]
+                expected[token] += (values @ dequant.T)[0] * weights[token, slot]
+    counts = [0] * experts
+    for expert_slots in indices.tolist():
+        for expert in expert_slots:
+            counts[expert if 0 <= expert < experts else 0] += 1
+    assert max(counts[4:60]) == 0 and max(counts[68:]) == 0
+
+    for native in (True, False):
+        routing = dispatch(indices.to(device), experts, native_g16=native)
+        assert routing.row_offsets.cpu().tolist() == [0, *accumulate(counts)]
+        assert routing.reverse_indices[3].cpu().tolist() == [-1, -1]
+        routed = native_g16_moe(
+            x.to(device),
+            native_weight.to(device),
+            groups.to(device),
+            channel.to(device),
+            smooth.to(device),
+            routing,
+            gather=True,
+        )
+        if native:
+            batched = _native_g16_moe_batched(
+                x.to(device),
+                native_weight.to(device),
+                groups.to(device),
+                channel.to(device),
+                smooth.to(device),
+                routing,
+                gather=True,
+            )
+            torch.testing.assert_close(routed.cpu(), batched.cpu(), rtol=0, atol=0)
+        actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
+        shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device), native_g16=native)
+        torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.05, atol=0.1)
+        if native:
+            fused = actual
+        else:
+            torch.testing.assert_close(fused.cpu(), actual.cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", _ASCEND, indirect=True)

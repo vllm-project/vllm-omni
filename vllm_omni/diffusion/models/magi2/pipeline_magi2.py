@@ -39,6 +39,12 @@ from PIL import Image
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
+    enable_cross_card_experts,
+    get_head_group_layout,
+    prepare_cross_card_context,
+    resolve_layout,
+)
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import (
@@ -376,11 +382,23 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             "Use layer offload instead: diffusion_offload_config={'mode': 'layer', "
             "'components': ['dit']}, or the legacy --enable-layerwise-offload."
         )
-    if layerwise_offload and configured_world_size != 1:
+    num_head_groups = int(getattr(od_config, "mh_moe_num_head_groups", 0) or 0)
+    cross_card_layout = (
+        num_head_groups > 0
+        and current_omni_platform.is_npu()
+        and tp_size == 1
+        and dp_size == 1
+        and cfg_size == 1
+        and sp_size > 1
+        and resolve_layout(
+            MAGI2_PREVIEW_CONFIG.moe.num_heads, MAGI2_PREVIEW_CONFIG.moe.num_experts, sp_size, num_head_groups
+        ).cards_per_group
+        > 1
+    )
+    if layerwise_offload and configured_world_size != 1 and not cross_card_layout:
         raise ValueError(
-            "MAGI-2 ordinary layerwise offload is a single-worker path; "
-            f"got world_size={configured_world_size}. Use distributed layerwise "
-            "offload for multi-worker layouts."
+            "MAGI-2 ordinary layerwise offload is a single-worker path unless cross-card experts are "
+            f"enabled on their supported NPU layout; got world_size={configured_world_size}."
         )
     if layerwise_offload and getattr(parallel, "use_hsdp", False):
         raise ValueError("MAGI-2 ordinary layerwise offload cannot be combined with HSDP")
@@ -772,12 +790,16 @@ class Magi2Pipeline(
                 "resident/layerwise path."
             )
         kv_quant_dtype = _resolve_kv_quant_dtype(od_config)
+        prepare_cross_card_context(od_config, model_config.moe.num_heads, model_config.moe.num_experts)
+        cross_card = get_head_group_layout() is not None
+        if cross_card and quant_config is not None:
+            raise ValueError("Preview cross-card expert gathering supports only unquantized weights")
         if current_omni_platform.is_npu():
             group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
             model_config = replace(
                 model_config,
                 npu=_npu_options(od_config, group, self.device_str),
-                use_sd_bf16_moe=quant_config is None and _use_sd_bf16_moe(group),
+                use_sd_bf16_moe=quant_config is None and not cross_card and _use_sd_bf16_moe(group),
             )
             if quant_config is not None:
                 _check_preview_moe_backend(quant_config)
@@ -805,6 +827,7 @@ class Magi2Pipeline(
             install_magi2_preload_cpu_guard(self.transformer)
         else:
             self.transformer = build_transformer()
+        enable_cross_card_experts(od_config, self.transformer)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,

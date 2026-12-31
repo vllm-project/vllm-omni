@@ -95,7 +95,11 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
-from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
+from vllm_omni.diffusion.worker.chunk_executor import (
+    advance_chunk,
+    get_chunk_consensus_world_group,
+    sync_chunk_step_decision,
+)
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin
@@ -662,10 +666,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
+        device = getattr(self, "device", None)
+        is_cpu_device = device is not None and getattr(device, "type", str(device).split(":", 1)[0]) == "cpu"
+        memory_profiler = DeviceMemoryProfiler() if not is_cpu_device else nullcontext()
         # Built inline: ``load_class_methods`` executes this method with a
         # whitelisted namespace, so module-level helpers are not reachable here.
         with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
-            with DeviceMemoryProfiler() as m:
+            with memory_profiler as profiler:
                 self.pipeline = model_loader.load_model(
                     load_device=load_device,
                     load_format=load_format,
@@ -676,13 +683,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if initialize_lora is not None and getattr(self.pipeline, "requires_early_lora_init", False) is True:
                     initialize_lora()
         time_after_load = time.perf_counter()
+        consumed_memory = profiler.consumed_memory if profiler is not None else 0
 
         logger.info(
             "Model loading took %.4f GiB and %.6f seconds",
-            m.consumed_memory / GiB_bytes,
+            consumed_memory / GiB_bytes,
             time_after_load - time_before_load,
         )
-        self.model_memory_usage = int(m.consumed_memory)
+        self.model_memory_usage = int(consumed_memory)
         logger.info("Model runner: Model loaded successfully.")
         if self._execution_summary_enabled():
             self._execution_runtime = worker_runtime(self.pipeline)
@@ -1050,7 +1058,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if sampling_params.generator is None and sampling_params.seed is not None:
             if sampling_params.generator_device is not None:
                 gen_device = sampling_params.generator_device
-            elif self.device.type == "cpu":
+            elif getattr(self.device, "type", str(self.device).split(":", 1)[0]) == "cpu":
                 gen_device = "cpu"
             else:
                 gen_device = self.device
@@ -1200,6 +1208,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         attention_schedule_trace = (
             AttentionScheduleTrace() if summary_enabled and (attention_schedule or sigma_schedule) else None
         )
+
+        device = getattr(self, "device", None)
+        is_cpu_device = device is not None and getattr(device, "type", str(device).split(":", 1)[0]) == "cpu"
+        record_output_peak_memory = record_output_peak_memory and not is_cpu_device
 
         with _inference_context(od_config):
             for req in reqs:
@@ -1884,7 +1896,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
             )
             if self._groups_chunk_steps(scheduler_output):
-                output = self._execute_grouped_chunk(scheduler_output, run_step)
+                output = self._execute_grouped_chunk(scheduler_output, partial(run_step, agree_grouped_step=True))
             else:
                 output = run_step(scheduler_output)
             self._apply_step_wait(scheduler_output, output)
@@ -2001,12 +2013,19 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             num_waiting_reqs=scheduler_output.num_waiting_reqs,
             use_mixfusion=scheduler_output.use_mixfusion,
         )
+
+        def _release_grouped_request(req_id: str) -> None:
+            self.release_step_requests([req_id])
+            if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER:
+                self.remove_diffusion_kv_requests([req_id])
+
         return advance_chunk(
             request_id,
             self.state_cache,
             output,
             partial(run_step, continuation),
             previous_step=previous_step_in_chunk,
+            release_request=_release_grouped_request,
         )
 
     def _step_execution_batch(self, states: Sequence[StepRequestState]) -> ExecutionBatch:
@@ -2032,9 +2051,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         *,
         record_output_peak_memory: bool,
         in_diffusion_kv_memory_profile: bool = False,
+        agree_grouped_step: bool = False,
     ) -> BatchRunnerOutput:
         """Run the denoise step after metadata admission and row installation."""
 
+        world_group = get_chunk_consensus_world_group() if agree_grouped_step else None
         with _inference_context(self.od_config), ExitStack() as stack:
             pipeline = self.pipeline
             assert pipeline is not None, "Model not loaded. Call load_model() first."
@@ -2059,6 +2080,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             states, input_batch, runner_output_list = self._prepare_batch_inputs(
                 states, new_request_ids, getattr(scheduler_output, "use_mixfusion", False)
             )
+            grouped_aborted = False
             if input_batch is None:
                 return BatchRunnerOutput.from_list(runner_output_list)
             attn_metadata: dict[str, Any] = {}
@@ -2128,6 +2150,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     for req_idx, req in enumerate(states):
                         if req.latents is None:
                             raise RuntimeError(f"Stepwise request {req.request_id} has no latent state.")
+                        scheduler_exc: Exception | None = None
+                        should_decode = False
+                        streaming_media_duration = 0.0
+                        streaming_next_media_duration = 0.0
                         try:
                             if sample_results is not None:
                                 error = sample_results[req.request_id]
@@ -2148,22 +2174,81 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             else:
                                 should_decode = req.denoise_completed
 
-                            streaming_media_duration = 0.0
-                            streaming_next_media_duration = 0.0
                             if should_decode:
                                 if getattr(req.sampling, "streaming_buffer_seconds", None) is not None:
                                     streaming_media_duration = (
                                         cast(SupportsInteractionApply, pipeline).peek_chunk_media(req).duration_s
                                     )
                                 clear_pipeline_stage_durations(pipeline)
-                                with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
-                                    result = pipeline.post_decode(req)
-                                if result is not None:
-                                    result = self._prepare_output_for_transport(result, req.sampling)
-                                    self._attach_stepwise_metadata(
-                                        req,
-                                        result,
+                        except Exception as exc:
+                            if world_group is not None and isinstance(exc, DiffusionRequestAbortedError):
+                                raise
+                            scheduler_exc = exc
+
+                        if world_group is not None:
+                            any_decode, any_skip_decode, any_scheduler_failed = sync_chunk_step_decision(
+                                world_group,
+                                local_proceed=scheduler_exc is None and should_decode,
+                                local_failed=scheduler_exc is not None,
+                            )
+                            if any_scheduler_failed and scheduler_exc is None:
+                                grouped_aborted = True
+                                runner_output_list.append(
+                                    RunnerOutput(request_id=req.request_id, step_index=req.step_index, finished=True)
+                                )
+                                continue
+                            if not any_scheduler_failed and any_decode and any_skip_decode:
+                                scheduler_exc = RuntimeError(
+                                    f"Stepwise chunk decode diverged across ranks for request {req.request_id}"
+                                )
+
+                        try:
+                            if scheduler_exc is not None:
+                                raise scheduler_exc
+                            result: DiffusionOutput | None = None
+                            if should_decode:
+                                decode_exc: Exception | None = None
+                                try:
+                                    with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
+                                        result = pipeline.post_decode(req)
+                                    if result is not None and result.error is None:
+                                        result = self._prepare_output_for_transport(result, req.sampling)
+                                        self._attach_stepwise_metadata(req, result)
+                                except Exception as exc:
+                                    if world_group is not None and isinstance(exc, DiffusionRequestAbortedError):
+                                        raise
+                                    decode_exc = exc
+
+                                local_decode_failed = decode_exc is not None or (
+                                    result is not None and result.error is not None
+                                )
+                                if agree_grouped_step and local_decode_failed:
+                                    grouped_aborted = True
+                                # Post-decode boundary hooks and stage-payload publishing run collectives,
+                                # so every rank must agree that decode succeeded before entering them.
+                                if world_group is not None:
+                                    _, _, any_decode_failed = sync_chunk_step_decision(
+                                        world_group,
+                                        local_proceed=not local_decode_failed,
+                                        local_failed=local_decode_failed,
                                     )
+                                    if any_decode_failed:
+                                        grouped_aborted = True
+                                        if decode_exc is not None:
+                                            raise decode_exc
+                                        runner_output_list.append(
+                                            RunnerOutput(
+                                                request_id=req.request_id,
+                                                step_index=req.step_index,
+                                                finished=True,
+                                                result=result if local_decode_failed else None,
+                                            )
+                                        )
+                                        continue
+                                elif decode_exc is not None:
+                                    raise decode_exc
+
+                                if result is not None and result.error is None:
                                     if supports_interaction_apply(pipeline) and not req.request_denoise_completed:
                                         if getattr(req.sampling, "streaming_buffer_seconds", None) is not None:
                                             req.pending_chunk_boundary = True
@@ -2174,15 +2259,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                             with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
                                                 pipe.apply_interaction_at_chunk_boundary(req)
                                                 pipe.prepare_next_chunk(req)
-                            else:
-                                result = None
                             # finished should be computed after post_decode() advanced chunk_index
                             finished = (
                                 req.request_denoise_completed
                                 if self.od_config.streaming_output
                                 else req.denoise_completed
                             )
-                            if finished and result is not None:
+                            if finished and result is not None and result.error is None:
                                 self._maybe_empty_cache_before_stage_end([req], [result])
                                 self._maybe_send_stage_payload([req], [result])  # type: ignore[list-item]
                             runner_output_list.append(
@@ -2196,9 +2279,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
                         except Exception as per_req_exc:
-                            if check_abort and isinstance(per_req_exc, DiffusionRequestAbortedError):
+                            if (world_group is not None or check_abort) and isinstance(
+                                per_req_exc, DiffusionRequestAbortedError
+                            ):
                                 raise
-                            self.state_cache.pop(req.request_id, None)
+                            if agree_grouped_step:
+                                grouped_aborted = True
+                            else:
+                                self.state_cache.pop(req.request_id, None)
                             logger.error(
                                 "Stepwise per-request error for %s: %s",
                                 req.request_id,
@@ -2214,6 +2302,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
 
+                    if agree_grouped_step and grouped_aborted:
+                        return BatchRunnerOutput.from_list(runner_output_list)
                     if isinstance(noise_pred, list):
                         expected = len(states)
                         if len(noise_pred) != expected:
