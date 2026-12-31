@@ -2194,6 +2194,14 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/
     - .buildkite/npu/test-npu-ready.yml
 
+  lingbot_va_regression_a5:
+    - vllm_omni/diffusion/models/lingbot_va/
+    - vllm_omni/diffusion/models/lingbot_va_pipeline_config.py
+    - vllm_omni/platforms/npu/models/lingbot_va.py
+    - vllm_omni/entrypoints/openpi/
+    - tests/diffusion/models/lingbot_va/
+    - .buildkite/npu/test-npu-ready.yml
+
   diffusion_minimax_h3_image_diffusers_accuracy:
     - *test_infrastructure
     - *diffusion_runtime

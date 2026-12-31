@@ -52,6 +52,51 @@ REQUIRED_POLICY_SERVER_CONFIG: dict[str, Any] = {
     "n_external_cameras": 1,
 }
 
+VIDEO_OUTPUT_FIELDS = (
+    "return_frames",
+    "return_trajectory_decoded",
+    "return_trajectory_latents",
+)
+UNSUPPORTED_MODE_FLAGS: dict[str, str] = {
+    "return_video": "video output",
+    "output_video": "video output",
+    "return_logprobs": "log-prob output",
+    "return_log_probs": "log-prob output",
+    "logprobs": "log-prob output",
+    "log_probs": "log-prob output",
+    "live_weight_update": "live weight update",
+    "weight_update": "live weight update",
+    "update_weights": "live weight update",
+}
+
+
+def _is_mode_requested(value: object) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "none", "off"}
+    return bool(value)
+
+
+def _reject_unsupported_modes(params: Any, extra: Mapping[str, Any], robot_obs: object) -> None:
+    requested = [
+        f"sampling_params.{field} (video output)"
+        for field in VIDEO_OUTPUT_FIELDS
+        if _is_mode_requested(getattr(params, field, None))
+    ]
+    for source, mapping in (("extra_args", extra), ("robot_obs", robot_obs)):
+        if not isinstance(mapping, Mapping):
+            continue
+        requested.extend(
+            f"{source}.{key} ({capability})"
+            for key, capability in UNSUPPORTED_MODE_FLAGS.items()
+            if _is_mode_requested(mapping.get(key))
+        )
+    if requested:
+        raise ValueError("LingBot-VA does not support requested mode(s): " + ", ".join(requested))
+
 
 def _matches_expected(actual: object, expected: object) -> bool:
     if isinstance(expected, bool):
@@ -135,6 +180,7 @@ class LingBotVAPipeline(nn.Module):
         extra = params.extra_args or {}
         if not isinstance(extra, Mapping):
             raise ValueError("LingBot-VA sampling_params.extra_args must be a mapping.")
+        _reject_unsupported_modes(params, extra, extra.get("robot_obs"))
         session_id = extra.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("LingBot-VA requires a non-empty session_id to isolate robot episodes.")

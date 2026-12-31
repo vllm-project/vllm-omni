@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import asyncio
 import copy
 from types import SimpleNamespace
 
@@ -165,6 +166,82 @@ def test_forward_dummy_run_returns_valid_shape_without_backend_work() -> None:
     assert output.output["actions"].dtype == np.float32
     assert not output.output["actions"].any()
     assert backend.ops == []
+
+
+@pytest.mark.parametrize(
+    ("flag", "match"),
+    [
+        ("return_video", "video output"),
+        ("output_video", "video output"),
+        ("logprobs", "log-prob output"),
+        ("log_probs", "log-prob output"),
+        ("return_logprobs", "log-prob output"),
+        ("return_log_probs", "log-prob output"),
+        ("live_weight_update", "live weight update"),
+        ("weight_update", "live weight update"),
+        ("update_weights", "live weight update"),
+    ],
+)
+@pytest.mark.parametrize("source", ["robot_obs", "extra_args"])
+def test_pipeline_rejects_unsupported_mode_flags_before_native_work(flag: str, match: str, source: str) -> None:
+    pipeline, backend = _pipeline()
+    obs = _reset_obs()
+    extra = {"session_id": SESSION, "reset": True, "robot_obs": obs}
+    if source == "robot_obs":
+        obs[flag] = True
+    else:
+        extra[flag] = True
+    with pytest.raises(ValueError, match=match):
+        pipeline.forward(_request(extra, seed=100))
+    assert backend.ops == []
+    assert pipeline._adapter.snapshot().phase is LingBotSlotPhase.EMPTY
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["return_frames", "return_trajectory_decoded", "return_trajectory_latents"],
+)
+def test_pipeline_rejects_unsupported_video_sampling_fields(field: str) -> None:
+    pipeline, backend = _pipeline()
+    batch = _request({"session_id": SESSION, "reset": True, "robot_obs": _reset_obs()}, seed=100)
+    setattr(batch.sampling_params, field, True)
+    with pytest.raises(ValueError, match="video output"):
+        pipeline.forward(batch)
+    assert backend.ops == []
+    assert pipeline._adapter.snapshot().phase is LingBotSlotPhase.EMPTY
+
+
+def test_unsupported_mode_rejection_does_not_mutate_existing_session() -> None:
+    pipeline, backend = _pipeline()
+    first = pipeline.forward(_request({"session_id": SESSION, "reset": True, "robot_obs": _reset_obs()}, seed=100))
+    snapshot = pipeline._adapter.snapshot()
+    ops = list(backend.ops)
+    obs = _feedback_obs(first.output["actions"])
+    obs["return_video"] = True
+    with pytest.raises(ValueError, match="video output"):
+        pipeline.forward(_request({"session_id": SESSION, "reset": False, "robot_obs": obs}))
+    assert pipeline._adapter.snapshot() == snapshot
+    assert backend.ops == ops
+    second = pipeline.forward(
+        _request({"session_id": SESSION, "reset": False, "robot_obs": _feedback_obs(first.output["actions"])})
+    )
+    assert second.output["actions"].shape == (16, 7)
+
+
+def test_weight_update_is_rejected_when_deploy_config_disables_transfer() -> None:
+    from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+
+    pipeline_config = OMNI_PIPELINES["lingbot_va"]
+    assert all(getattr(stage, "weight_transfer_config", None) is None for stage in pipeline_config.stages)
+    omni = object.__new__(AsyncOmni)
+    omni.engine = SimpleNamespace(
+        stage_configs=pipeline_config.stages,
+        stage_pools=(SimpleNamespace(stage_vllm_config=None, stage_client=None),),
+    )
+    assert omni.weight_transfer_enabled is False
+    with pytest.raises(RuntimeError, match="No stage has weight transfer enabled"):
+        asyncio.run(omni.start_weight_update("lingbot-update-1"))
 
 
 def test_forward_close_session_returns_empty_chunk_and_clears_worker() -> None:
