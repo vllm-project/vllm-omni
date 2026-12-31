@@ -14,13 +14,6 @@ function(omni_catlass_library target source)
     set_source_files_properties(${source} PROPERTIES LANGUAGE ASC)
     add_library(${target} SHARED ${source})
     target_include_directories(${target} PRIVATE "${OMNI_CATLASS_INCLUDE}" "${CATLASS_ROOT}/include")
-    if("ATTENTION" IN_LIST ARGN)
-        set(fai "${CATLASS_ROOT}/examples/${OMNI_FA_EXAMPLE}")
-        if(NOT EXISTS "${fai}/${OMNI_FA_SOURCE}")
-            message(FATAL_ERROR "CATLASS ${OMNI_FA_EXAMPLE} is required for BF16 attention on ${CATLASS_ARCH}")
-        endif()
-        target_include_directories(${target} PRIVATE "${fai}")
-    endif()
     target_compile_definitions(${target} PRIVATE CATLASS_ARCH=${CATLASS_ARCH} K_MAX_SHAPE_DIM=0)
     target_compile_options(${target} PRIVATE --npu-arch=dav-${CATLASS_ARCH} -O2 -std=c++17
         -Wno-ignored-attributes -Wno-unused-value -Wno-macro-redefined

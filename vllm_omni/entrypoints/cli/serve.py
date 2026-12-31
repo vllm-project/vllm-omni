@@ -411,7 +411,7 @@ class OmniServeCommand(CLISubcommand):
                 "--monokernel",
                 action="store_true",
                 default=False,
-                help="Enable the model's specialized MonoKernel decode path.",
+                help="Enable the model's specialized MonoKernel inference path.",
             )
         omni_config_group.add_argument(
             "--omni",

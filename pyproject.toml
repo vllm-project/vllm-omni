@@ -3,6 +3,7 @@ requires = [
     "setuptools>=77.0.3,<81.0.0",
     "wheel",
     "setuptools-scm>=8.0",
+    "filelock>=3.12",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -195,6 +196,7 @@ Documentation = "https://vllm-omni.readthedocs.io"
 
 [project.scripts]
 vllm-omni = "vllm_omni.entrypoints.cli.main:main"
+vllm-omni-build-monokernel = "vllm_omni.platforms.npu.monokernel.build:main"
 
 # Register vllm-omni's model registrations on every vllm subprocess. vllm
 # auto-loads anything advertised under `vllm.general_plugins` in its own
@@ -210,6 +212,7 @@ include-package-data = false
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["vllm_omni*"]
+exclude = ["vllm_omni.platforms.npu.third_party.catlass*"]
 
 [tool.setuptools.package-data]
 "vllm_omni" = [

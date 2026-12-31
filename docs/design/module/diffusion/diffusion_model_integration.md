@@ -192,19 +192,26 @@ The decoder keeps its original PyTorch path when the operator cannot be
 imported, on other devices, with gradients enabled and during `torch.compile`
 tracing. Errors from the operator propagate.
 
-## Qwen-Image-2.1 decode on Ascend
+## Qwen-Image-2.1 prefill and decode on Ascend
 
-The [optional CATLASS build](../../../getting_started/installation/npu.md)
-provides the BF16 `catlass` plan. Use `--monokernel --enforce-eager`
-to enable it. The model selects its executor once. Every worker must
-have a supported Ascend 910B grid and a matching 2201 library. Sequence
-parallel workers check readiness together before decode. An incompatible
-device or library fails initialization. The executor chooses a callable
-on each decode pass based on the current request.
-Prefill creates the original prefix KV cache. If the executor returns
+The [NPU installation guide](../../../getting_started/installation/npu.md)
+describes how to enable the BF16 `catlass` plan with
+`--monokernel --enforce-eager`. The model selects its executor once.
+During initialization, workers load a prebuilt library or build the
+selected target from local sources in a shared cache. Sequence-parallel
+workers check readiness together. An incompatible Ascend 910B grid or
+missing 2201 entry point fails initialization.
+
+The executor selects a callable for each forward pass. On one device
+or with strict Ulysses and a replicated prefix, eligible prefill runs
+CATLASS projections and MLPs around the model's block-causal attention.
+It publishes the per-layer prefix KV after all blocks finish. Ulysses
+exchanges target rows and gathers prefix heads as in native prefill.
+If the executor returns
 `None`, the regular loop passes each block its own cache. Cache-DiT
 still receives the full list. Passing one cache per native block avoids
 specializing a regional compile graph for every layer index.
+
 Single-device split decode submits pre-attention,
 FlashAttention and post-attention in order on one stream. Request geometry
 owns RoPE, metadata and workspace. The model drops packed weights on

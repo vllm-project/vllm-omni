@@ -679,6 +679,28 @@ class QwenImage21Attention(nn.Module):
         )
         return torch.cat([prefix_output, target_output], dim=1)
 
+    def ulysses_prefill(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        metadata: AttentionMetadata | None,
+        prefix_len: int,
+        *,
+        prefix_sharded: bool = False,
+    ) -> torch.Tensor:
+        """Attend over local [prefix, target shard] QKV using per-layer metadata."""
+        # A replicated prefix joins the target after all-to-all, exactly once.
+        # Only explicitly sequence-sharded prefixes participate in the exchange.
+        if metadata is None:
+            metadata = AttentionMetadata()
+        metadata.joint_query = query[:, :prefix_len]
+        metadata.joint_key = key[:, :prefix_len]
+        metadata.joint_value = value[:, :prefix_len]
+        metadata.joint_strategy = "front"
+        metadata.joint_sharded = prefix_sharded
+        return self.attn(query[:, prefix_len:], key[:, prefix_len:], value[:, prefix_len:], metadata)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -780,18 +802,8 @@ class QwenImage21Attention(nn.Module):
         if sp_prefix_len > 0 and self.prefix_attn is not None and block_causal:
             attn_output = self._ring_prefill(query, key, value, metadata, sp_prefix_len)
         elif sp_prefix_len > 0:
-            # Ulysses joint attention: the prefix joins as front tensors, so the full sequence is only
-            # assembled after the all-to-all. It is replicated across SP ranks normally; when the model
-            # sharded it, each rank holds its own rows and the joint tensors take the all-to-all too.
-            if metadata is None:
-                metadata = AttentionMetadata()
-            metadata.joint_query = query[:, :sp_prefix_len]
-            metadata.joint_key = key[:, :sp_prefix_len]
-            metadata.joint_value = value[:, :sp_prefix_len]
-            metadata.joint_strategy = "front"
-            metadata.joint_sharded = sp_prefix_sharded
-            attn_output = self.attn(
-                query[:, sp_prefix_len:], key[:, sp_prefix_len:], value[:, sp_prefix_len:], metadata
+            attn_output = self.ulysses_prefill(
+                query, key, value, metadata, sp_prefix_len, prefix_sharded=sp_prefix_sharded
             )
         elif cached_key is not None:
             if query.device.type == "xpu":
@@ -1759,12 +1771,13 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         per_block_cache = kv_cache is not None and not self._cache_dit_wrapped_blocks()
         executor = getattr(self, "_monokernel", None)
         step = None
-        if is_decode and per_block_cache and executor is not None:
+        if per_block_cache and executor is not None and (is_decode or not (has_padding or sp_prefix_sharded)):
             step = executor.plan(
                 self.parallel_config,
                 joint_hidden_states,
                 attn_metadata,
-                kv_cache[0][cache_branch]["key"].shape[1],
+                kv_cache[0][cache_branch]["key"].shape[1] if is_decode else prefix_len,
+                prefill=not is_decode,
                 has_lora=_dynamic_lora_wrappers_present(self),
             )
         prepared_modulation = None
@@ -1786,8 +1799,12 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 and is_decode
                 and (not sp_active or step is not None)
             )
-            if decode_broadcast:
-                scale1, gate1, scale2, gate2 = (value[:-1].unsqueeze(1) for value in (scale1, gate1, scale2, gate2))
+            if decode_broadcast or step is not None:
+                # Prefill keeps both modulation rows. The plan selects the t=0
+                # row for the prefix without expanding four [B, sequence, H] tensors.
+                scale1, gate1, scale2, gate2 = (
+                    (value[:-1] if is_decode else value).unsqueeze(1) for value in (scale1, gate1, scale2, gate2)
+                )
                 prepared_modulation = (1 + scale1, gate1.tanh(), 1 + scale2, gate2.tanh())
             else:
                 prepared_modulation = (
@@ -1796,7 +1813,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                     1 + _select_modulation_rows(scale2, local_mask),
                     _select_modulation_rows(gate2, local_mask).tanh(),
                 )
-            if getattr(self, "_pointwise_contract_allowed", False):
+            if step is None and getattr(self, "_pointwise_contract_allowed", False):
                 # Native unquantized linear/norm operations preserve dtype,
                 # device and dense row layout. Validate the shared gates once
                 # per step, instead of repeating it at every pointwise call.

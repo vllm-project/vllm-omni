@@ -95,29 +95,39 @@ def test_each_block_gets_its_own_layer_cache():
     assert all("key" in layer["cond"] for layer in cache)
 
 
-@pytest.mark.parametrize("use_step", [False, True])
-def test_monokernel_only_plans_decode_and_preserves_cache_dispatch(use_step):
+@pytest.mark.parametrize("use_prefill", [False, True])
+@pytest.mark.parametrize("use_decode", [False, True])
+def test_monokernel_plans_each_step_and_preserves_cache_dispatch(use_prefill, use_decode):
     transformer = _tiny_transformer(num_layers=3)
     assert transformer._monokernel is None
     seen = []
     for block in transformer.transformer_blocks:
         block.register_forward_pre_hook(lambda _m, _a, kwargs: seen.append(kwargs["kv_cache"]), with_kwargs=True)
 
-    step = Mock(side_effect=lambda blocks, x, *args: x)
+    def prefill(blocks, x, freqs, modulation, cache, branch, metadata, *_):
+        assert metadata is not None
+        for entry in cache:
+            # Two text tokens followed by a 2 x 2 target in _prefill_and_decode.
+            entry[branch] = {"key": x.new_zeros(1, 2, 2, 8), "value": x.new_zeros(1, 2, 2, 8)}
+        return x
+
+    decode = Mock(side_effect=lambda blocks, x, *args: x)
     executor = Mock()
-    executor.plan.return_value = step if use_step else None
+    executor.plan.side_effect = [prefill if use_prefill else None, decode if use_decode else None]
     transformer._monokernel = executor
     cache = _prefill_and_decode(transformer)
 
-    executor.plan.assert_called_once()
-    assert executor.plan.call_args.args[3] == cache[0]["cond"]["key"].shape[1]
-    assert len(seen) == (3 if use_step else 6)
+    first, following = executor.plan.call_args_list
+    assert first.kwargs["prefill"] and not following.kwargs["prefill"]
+    assert first.args[3] == following.args[3] == cache[0]["cond"]["key"].shape[1] == 2
+    assert first.args[1].shape[1] == 6 and following.args[1].shape[1] == 4
+    assert len(seen) == 3 * (2 - use_prefill - use_decode)
     assert all(got is cache[index % 3] for index, got in enumerate(seen))
-    if use_step:
-        step.assert_called_once()
-        assert step.call_args.args[4] is cache
+    if use_decode:
+        decode.assert_called_once()
+        assert decode.call_args.args[4] is cache
     else:
-        step.assert_not_called()
+        decode.assert_not_called()
     transformer.release_captured_graphs()
     executor.invalidate.assert_called_once_with()
 

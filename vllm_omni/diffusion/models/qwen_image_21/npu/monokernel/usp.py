@@ -4,25 +4,19 @@
 
 import copy
 
-import torch
-
 from vllm_omni.platforms.npu.monokernel.ulysses import UlyssesExchange
 
-from .bf16.binding import HEAD_DIM, HEADS, DecodePlan
-
-_PRE, _POST, _BRIDGE = range(3)
-_NCDHW = 30
+from .bf16.binding import _BRIDGE, _POST, _PRE, ExternalAttentionPlan
 
 
-class SequencePlan(DecodePlan):
+class SequencePlan(ExternalAttentionPlan):
     """One rank's target shard. All ranks must select the same execution mode."""
 
     def __init__(self, library, freqs, prefix_len, *, mode="bridge", peers=0, ulysses_group=None):
-        super().__init__(library, freqs, prefix_len, _sp=True)
+        super().__init__(library, freqs, prefix_len)
         if mode not in ("split", "bridge", "packed", "overlap"):
             raise ValueError(f"unknown CATLASS mode {mode}")
         self.mode = mode
-        self.qkv = torch.empty((3, 1, self.m, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
         self.exchange = None
         self.peers = 0
         self.chunks = 1
@@ -34,25 +28,8 @@ class SequencePlan(DecodePlan):
                 ulysses_group = get_sp_group().ulysses_group
             self.peers = peers
             self.exchange = UlyssesExchange(self.qkv, peers, self.chunks, ulysses_group)
-        self._sp = self._bind("q21_launch_sp", 4)
-
-    def _run(self, phase, x, current, next_weights, mod, attn=None):
-        y = x if phase == _PRE else torch.empty_like(x)
-        tensors = (
-            x,
-            next_weights.qkv,
-            *current[1:5],
-            *next_weights[5:],
-            *mod,
-            self.rope,
-            attn,
-            self.qkv,
-            self.meta,
-            self.workspace,
-            y,
-        )
-        self._submit(self._sp, (self.m, phase, self.peers, self.chunks), tensors)
-        return y
+        self._phase = self._bind("q21_launch_sp", 4)
+        self._dimensions = (self.peers, self.chunks)
 
     def __call__(self, x, blocks, weights, modulation, prefixes, metadata=None):
         if self.exchange is not None and metadata is not None:
@@ -77,9 +54,7 @@ class SequencePlan(DecodePlan):
                 out = block.attn.attn(q, k, v, md).contiguous()
             else:
                 out = self.exchange(key, value)
-            if self.get_format(out) == _NCDHW:
-                out = out.view(1, self.m, HEADS, HEAD_DIM).clone()
-            self._check(out, (1, self.m, HEADS, HEAD_DIM))
+            out = self._attention_output(out)
             if self.mode == "split" or i + 1 == len(weights):
                 x = self._run(_POST, x, w, w, modulation, out)
             else:

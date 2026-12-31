@@ -3,15 +3,29 @@
 The NPU package supplies device code and Python runtime helpers. Each
 model builds only its own translation unit. See the
 [Qwen-Image-2.1 implementation](../../../diffusion/models/qwen_image_21/npu/monokernel/README.md)
-for a three-launch decode plan.
+for joint prefill and three-launch decode.
+
+## Package and load
+
+The NPU [source preparation step](../third_party/prepare.py) selects the
+CATLASS release for NPU wheel builds and editable installs. It stages the
+headers, licenses and notices. Set `CATLASS_ROOT` to
+use a local checkout. The [builder](build.py) uses local files exclusively.
+
+Register a model and precision in `TARGETS` and add its native files to
+`pyproject.toml` package data. Call `ensure_library(target, arch)` from
+the selected plan after checking model and device compatibility. It returns
+a packaged library or builds the requested target in a user-writable cache.
+The CLI and workers share the same lock and cache. See the
+[NPU installation guide](../../../../docs/getting_started/installation/npu.md)
+for the commands and cache location.
 
 ## Compose a model
 
 1. Define the model's layout, weight mapping, attention contract and
    launch boundaries beside its transformer. Include
    [cmake/catlass.cmake](cmake/catlass.cmake) and call
-   `omni_catlass_library(target block.cpp ATTENTION)`. Omit `ATTENTION`
-   for a model that delegates attention to the framework.
+   `omni_catlass_library(target block.cpp)`.
 2. Choose device functions in [include/monokernel](include/monokernel).
    `primitives/` contains BF16 GEMM, FlashAttention, normalization, RoPE,
    residual and SwiGLU operations. `pipeline/` handles communication
@@ -46,11 +60,13 @@ The projection and residual helper can update the residual in place and
 optionally emit a normalized input for the next projection.
 
 The current QKV helper uses 128-wide heads. The model chooses the prefix
-layout and output addresses. For CATLASS example 23 FlashAttention,
-allocate `AttentionMeta` and `page_count(m+p)` int32 entries and use
-the scratch size returned by `plan_attention<Heads>`. This implementation
-requires an unmasked sequence, equal Q and KV head counts and contiguous
-128-token pages.
+layout and output addresses. The A2 [dense FlashAttention adapter](include/monokernel/arch/atlas_a2/attention.hpp)
+uses the CATLASS QK and PV blocks, online softmax and output rescaling
+from example 23. It accepts one unmasked BF16 sequence in BSND format
+with equal Q and KV head counts and 128 elements per head. Store the
+prefix and target in contiguous K and V tensors. Call `plan_attention`
+to fill `AttentionMeta` and size the scratch, then launch
+`flash_attention<Heads>` with the same head count used by QKV.
 
 ## Hardware and streams
 
@@ -61,8 +77,7 @@ but the worker always checks the actual device and the library's
 `omni_monokernel_arch()` value before launching kernels.
 
 [CMake](cmake/catlass.cmake) uses the same target for `CATLASS_ARCH`
-and `--npu-arch=dav-<target>`. The [2201 build settings](arch/2201.cmake)
-select CATLASS example 23. The [device policy](include/monokernel/arch/atlas_a2/policy.hpp)
+and `--npu-arch=dav-<target>`. The [device policy](include/monokernel/arch/atlas_a2/policy.hpp)
 binds GEMM dispatch, tile sizes, row groups and grid limits. The shared
 Vector helpers derive the UB limit from the selected architecture tag.
 For another architecture, provide its own policy and attention adapter,
@@ -71,5 +86,6 @@ after testing the kernels. Ascend 950 (3510) is currently unsupported.
 
 Resolve the current torch-npu stream and flush framework
 submissions before using raw CANN launchers. The single-device Qwen
-binding synchronizes once before its three calls. The sequence-parallel
-path uses the raw stream getter when available and synchronizes otherwise.
+decode binding synchronizes once before its three calls. Prefill and
+sequence-parallel decode use the raw stream getter when available and
+synchronize otherwise.

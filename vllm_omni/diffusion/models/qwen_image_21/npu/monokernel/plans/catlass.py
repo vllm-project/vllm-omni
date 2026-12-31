@@ -14,19 +14,29 @@ from ..weights import BlockWeights
 
 
 def default_library(arch: str) -> Path:
-    return Path(__file__).parents[1] / "bf16" / arch / "libqwen21_block.so"
+    from vllm_omni.platforms.npu.monokernel.build import ensure_library
+
+    return ensure_library("qwen_image_21:bf16", arch)
 
 
 class CatlassExecutor:
     def __init__(self, library=None, *, precision="bf16", chunk_sizes=None):
         if precision != "bf16":
-            raise NotImplementedError(f"Qwen-Image-2.1 fused decode supports BF16 only, got {precision!r}")
+            raise NotImplementedError(f"Qwen-Image-2.1 CATLASS supports BF16 only, got {precision!r}")
         self.library = library
         self._custom_chunks = chunk_sizes is not None
         self.weights = None
 
+    @staticmethod
+    def _supports_prefill(parallel) -> bool:
+        return parallel.sequence_parallel_size == 1 or (
+            parallel.ulysses_degree == parallel.sequence_parallel_size
+            and parallel.ring_degree == 1
+            and parallel.ulysses_mode == "strict"
+        )
+
     def require_library(self, parallel) -> None:
-        """Fail together at model construction before any rank enters decode."""
+        """Fail together at model construction before any rank enters inference."""
         error = None
         try:
             arch, _ = device_config(torch.npu.current_device())
@@ -36,6 +46,8 @@ class CatlassExecutor:
             symbols = ["q21_plan_v2", "q21_launch_pre_v2", "q21_launch_fa_v2", "q21_launch_post_v2"]
             if parallel.sequence_parallel_size > 1:
                 symbols.append("q21_launch_sp_v2")
+            if self._supports_prefill(parallel):
+                symbols.append("q21_launch_prefill_v2")
             for symbol in symbols:
                 getattr(library, symbol)
         except (OSError, AttributeError, RuntimeError, ValueError) as exc:
@@ -45,10 +57,9 @@ class CatlassExecutor:
             reason = str(error) if error is not None else "another worker failed its device or library check"
             raise RuntimeError(
                 f"Qwen-Image-2.1 MonoKernel unavailable: {reason}. "
-                "For a supported device, source CANN, set CATLASS_ROOT and run "
-                "'python tools/build_monokernel.py qwen_image_21:bf16' "
-                "from the editable checkout, then restart all workers. "
-                "To use regular decode, omit --monokernel and monokernel_plan."
+                "For a supported device, source CANN and run "
+                "'vllm-omni-build-monokernel qwen_image_21:bf16', then restart all workers. "
+                "To use regular inference, omit --monokernel and monokernel_plan."
             ) from error
 
     @staticmethod
@@ -67,11 +78,13 @@ class CatlassExecutor:
     def invalidate(self) -> None:
         self.weights = None
 
-    def plan(self, parallel, x, metadata, prefix_len, *, has_lora=False):
-        mode = self._select(parallel, x, metadata, prefix_len, has_lora=has_lora)
+    def plan(self, parallel, x, metadata, prefix_len, *, prefill=False, has_lora=False):
+        mode = self._select(parallel, x, metadata, prefix_len, prefill=prefill, has_lora=has_lora)
+        if mode == "prefill":
+            return partial(self._run_prefill, prefix_len)
         return None if mode is None else partial(self._run, mode)
 
-    def _select(self, parallel, x, metadata, prefix_len, *, has_lora=False):
+    def _select(self, parallel, x, metadata, prefix_len, *, prefill=False, has_lora=False):
         if has_lora:
             self.weights = None
             return None
@@ -80,10 +93,15 @@ class CatlassExecutor:
             or x.dtype != torch.bfloat16
             or x.shape[0] != 1
             or x.shape[2] != HIDDEN
-            or not supports_length(x.shape[1], prefix_len)
+            or not supports_length(x.shape[1], 0 if prefill else prefix_len)
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
         ):
+            return None
+        if prefill:
+            # Prefill already contains the prefix. Do not count it twice.
+            if self._supports_prefill(parallel) and isinstance(prefix_len, int) and 0 <= prefix_len < x.shape[1]:
+                return "prefill"
             return None
         if parallel.sequence_parallel_size == 1:
             return "single" if metadata is None else None
@@ -100,13 +118,24 @@ class CatlassExecutor:
             return "bridge"
         return "packed"
 
+    def _prepare(self, blocks, freqs):
+        if self.weights is None:
+            self.weights = [BlockWeights.from_block(block).pack() for block in blocks]
+        return freqs.squeeze(0) if freqs.ndim == 3 else freqs
+
+    def _run_prefill(self, prefix_len, blocks, x, freqs, modulation, cache, branch, metadata, geometry, parallel):
+        from ..bf16.prefill import PrefillPlan
+
+        # Joint scratch is used once. Only prefix KV and packed weights persist.
+        plan = PrefillPlan(self.library, self._prepare(blocks, freqs), prefix_len)
+        return plan(
+            x, blocks, self.weights, modulation, cache, branch, metadata, ulysses=parallel.sequence_parallel_size > 1
+        )
+
     def _run(self, mode, blocks, x, freqs, modulation, cache, branch, metadata, geometry, parallel):
         prefixes = [(entry[branch]["key"], entry[branch]["value"]) for entry in cache]
         p = prefixes[0][0].shape[1]
-        if freqs.ndim == 3 and freqs.shape[0] == 1:
-            freqs = freqs[0]
-        if self.weights is None:
-            self.weights = [BlockWeights.from_block(block).pack() for block in blocks]
+        freqs = self._prepare(blocks, freqs)
         key = (mode, p, x.shape[1], torch.npu.current_stream(x.device))
         cached = geometry.get("catlass") if geometry is not None else None
         if cached is not None and cached[0] == key:

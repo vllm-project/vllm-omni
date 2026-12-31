@@ -38,10 +38,14 @@ CATLASS_DEVICE void write_heads(AscendC::LocalTensor<BF> src, GM_ADDR dst, GM_AD
 
 struct QkvOutput {
     GlobalPtr q, k, v, prefixK, prefixV;
-    uint32_t p, m, peers, chunks, start;
+    uint32_t p, m, peers, chunks, start, cacheRows;
 
     CATLASS_DEVICE void store(AscendC::LocalTensor<BF> src, uint32_t token, uint32_t side) const {
         GM_ADDR dest = side == 0 ? q : (side == 1 ? k : v);
+        // Prefill writes the same rotated K and unmodified V to the persistent
+        // per-layer cache and the joint QKV buffer consumed by attention.
+        if (side != 0 && start + token < cacheRows)
+            AscendC::DataCopy(gm(side == 1 ? prefixK : prefixV)[(start + token) * H], src, H);
         write_heads<H>(src, dest, q, start + token + (side == 0 ? 0 : p), side, m, peers, chunks);
     }
 
@@ -63,15 +67,18 @@ struct QkvOutput {
 CATLASS_DEVICE void pre_attention(uint32_t m, uint32_t p, GM_ADDR x, GM_ADDR wQkv, GM_ADDR normQ,
                                   GM_ADDR normK, GM_ADDR scale1, GM_ADDR rope, GM_ADDR prefixK,
                                   GM_ADDR prefixV, GM_ADDR meta, GM_ADDR h, GM_ADDR q, GM_ADDR k, GM_ADDR v,
-                                  bool normalized, uint32_t peers, uint32_t chunks) {
+                                  bool normalized, uint32_t peers, uint32_t chunks, uint32_t cacheRows = 0) {
     GM_ADDR qkv = h + 2ULL * m * H;
     if (!normalized) {
         if constexpr (g_coreType == AscendC::AIV) {
-            norm_scale<H>(x, scale1, h, m);
+            if (cacheRows)
+                norm_scale<H>(x, scale1 + H * sizeof(BF), h, cacheRows);
+            const uint64_t off = uint64_t(cacheRows) * H * sizeof(BF);
+            norm_scale<H>(x + off, scale1, h + off, m - cacheRows);
         }
         from_vector();
     }
-    QkvOutput output{q, k, v, prefixK, prefixV, p, m, peers, chunks, 0};
+    QkvOutput output{q, k, v, prefixK, prefixV, p, m, peers, chunks, 0, cacheRows};
     if constexpr (g_coreType == AscendC::AIV) {
         if (p)
             output.copy_prefix();
@@ -87,16 +94,18 @@ CATLASS_DEVICE void pre_attention(uint32_t m, uint32_t p, GM_ADDR x, GM_ADDR wQk
 
 CATLASS_DEVICE void post_attention(uint32_t m, GM_ADDR x, GM_ADDR attn, GM_ADDR wOut, GM_ADDR wGate,
                                    GM_ADDR wUp, GM_ADDR wDown, GM_ADDR gate1, GM_ADDR scale2, GM_ADDR gate2,
-                                   GM_ADDR h, GM_ADDR y, GM_ADDR nextScale) {
+                                   GM_ADDR h, GM_ADDR y, GM_ADDR nextScale, uint32_t prefixRows = 0) {
     GM_ADDR gate = h + uint64_t(m) * H * sizeof(BF);
     for (uint32_t start = 0; start < m; start += WindowRows) {
         const uint32_t rows = m - start < WindowRows ? m - start : WindowRows;
         const uint64_t off = uint64_t(start) * H * sizeof(BF);
         GM_ADDR norm = h + off;
         GM_ADDR up = gate + uint64_t(rows) * Expansion * H * sizeof(BF);
-        ProjectionResidual<H>{gate, x + off, gate1, y + off, scale2, norm}.run(attn + off, wOut, rows, H);
+        const uint32_t prefix = prefixRows > start ? prefixRows - start : 0;
+        ProjectionResidual<H>{gate, x + off, gate1, y + off, scale2, norm, prefix}.run(attn + off, wOut, rows, H);
         GateUpSwiGLU<H, Expansion * H, H>{gate, up}.run(norm, wGate, wUp, rows);
-        ProjectionResidual<H>{norm, y + off, gate2, y + off, nextScale, norm}.run(gate, wDown, rows, Expansion * H);
+        ProjectionResidual<H>{norm, y + off, gate2, y + off, nextScale, norm, prefix}.run(
+            gate, wDown, rows, Expansion * H);
     }
 }
 } // namespace q21

@@ -34,40 +34,51 @@ vLLM-Omni supports NPU through the vLLM Ascend Plugin (vllm-ascend). This is a c
 
 ### Optional Qwen-Image-2.1 BF16 MonoKernel
 
-A normal install, including `python -m pip install -e .`, skips CATLASS.
-You can run the regular model immediately. To build the optional kernel,
-point `CATLASS_ROOT` at a compatible [CATLASS source tree](https://gitcode.com/cann/catlass)
-that includes FlashAttention example 23. Local edits are supported.
-The tested combination is CANN 9.1.0 and CATLASS commit
-`41bf90da655bba3c66d0acd7e00abe33960ecfd6`. The build does not check the Git revision.
+NPU source installs and wheel builds fetch [CATLASS v2.3.0](https://gitcode.com/cann/catlass/tree/v2.3.0)
+with Git. They stage headers, licenses and notices
+under `vllm_omni/platforms/npu/third_party/catlass/`. Editable installs
+put these files in the checkout. Regular wheels include them alongside the
+Omni C++ sources and CMake files. Other platforms skip CATLASS.
 
-From the root of your editable vLLM-Omni checkout, run
+Use the NPU installation commands above. Set `VLLM_OMNI_TARGET_DEVICE=npu`
+when build isolation hides torch-npu. For an offline source build, set
+`CATLASS_ROOT` to a complete local CATLASS checkout before running pip.
+Installing a prebuilt NPU wheel and starting the model require no CATLASS
+download. CATLASS is distributed for Huawei AI processors under the
+[CANN Open Software License Agreement 2.0](https://gitcode.com/cann/catlass/blob/v2.3.0/LICENSE).
+Keep the bundled license and third-party notices when redistributing it.
+
+By default, installation compiles no kernels. With `--monokernel`, the
+Qwen-Image-2.1 `catlass` plan checks for a precompiled library at model
+initialization. On a cache miss it builds just the selected BF16 library
+using the local CANN toolkit, CMake and, when available, Ninja. This
+requires Ascend 910B (architecture 2201). Ascend 950 requires a separate
+3510 implementation.
+
+To warm the cache before starting workers, run the following in the
+serving environment.
 
 ```bash
 source /usr/local/Ascend/cann/set_env.sh
-export CATLASS_ROOT=/path/to/catlass
-python tools/build_monokernel.py qwen_image_21:bf16
+vllm-omni-build-monokernel qwen_image_21:bf16
 ```
 
-The builder detects the current NPU through torch-npu. To build for a
-910B without a visible device, append `--arch 2201`. The command-line
-option takes precedence over `VLLM_OMNI_MONOKERNEL_ARCH`, then detection.
-Only 910B is supported. Ascend 950DT and 950PR require a separate 3510
-implementation. Selecting 2201 on another host produces a 910B binary.
+The checkout shortcut `python tools/build_monokernel.py qwen_image_21:bf16`
+uses the same builder. Without a visible NPU, append `--arch 2201`.
+The CLI option takes precedence over `VLLM_OMNI_MONOKERNEL_ARCH` and
+automatic detection. Runtime always checks the actual device.
 
-Repeat the same command after editing native code. CMake reuses
-`build/monokernel/qwen21_block/2201/` and prefers Ninja when available.
-The block compiles as a single translation unit. Changing an included
-header such as `gemm.hpp` rebuilds the block. Edits to Python or unrelated
-headers skip native compilation. The tool installs the library under
-`npu/monokernel/bf16/2201/libqwen21_block.so` in the model directory.
-Rebuild once if your library is directly under `bf16/` or lacks the
-`q21_plan_v2` entry point for windowed projection scratch.
-Restart workers to load it. No pip reinstall is needed.
-Use a fresh build directory after changing the CANN toolchain.
+The default cache is `$XDG_CACHE_HOME/vllm-omni/monokernel` or
+`~/.cache/vllm-omni/monokernel`. Set `VLLM_OMNI_MONOKERNEL_CACHE` to
+override it. Workers sharing a cache and installation serialize the first
+build with a file lock. All supported image sizes share one library.
+Restart workers after native edits. CMake reuses its build directory
+and recompiles the affected translation units. Qwen has one translation
+unit, so editing an included header such as `gemm.hpp` rebuilds that block.
+Python edits skip native compilation. Set `CATLASS_ROOT` at runtime to
+develop against a local tree in place of bundled sources or a prebuilt library.
 
-To package the kernel in a platform wheel instead, use the same
-`CATLASS_ROOT` and run
+To include a compiled library in a wheel, specify the targets explicitly.
 
 ```bash
 VLLM_OMNI_TARGET_DEVICE=npu \
@@ -77,10 +88,8 @@ python -m pip wheel . --no-deps
 ```
 
 The same variables work with `pip install .` and `pip install -e .`.
-The build selector accepts comma-separated targets. The only registered
-target is currently `qwen_image_21:bf16`. Unknown targets and missing
-build prerequisites fail the requested build. One library handles all
-supported image sizes. Installing a prebuilt wheel never runs the compiler.
+An editable prebuild warms the user cache. The selector accepts comma-separated
+targets. Currently only `qwen_image_21:bf16` is registered.
 
 Enable the split plan for Qwen-Image-2.1-Turbo with the default attention
 configuration. Set `MODEL` to the checkpoint directory.
@@ -96,16 +105,20 @@ In Python, set `od_config.enforce_eager = True` and
 
 Omit both the switch and plan name to run ordinary inference. An explicit
 request checks the actual device family, available cores, binary architecture
-and required symbols on every worker. Any failure stops model initialization.
-The build override has no effect on runtime selection. Inference never
-invokes a compiler.
+and required symbols on every worker. A build or load failure stops
+initialization across SP ranks. No compilation happens in the decode loop.
 
 Use Ascend 910B with at least 20 Cube and 40 Vector cores, batch size 1,
 TP1 and static BF16 weights. Packing 32 layers costs about 13 GiB per
 rank plus workspace. Disable LoRA, offload, quantization and cache
-acceleration. Step 0 computes prefix KV on the regular path. Eligible
-decode layers run pre-attention, CATLASS FlashAttention and post-attention
-on one stream. Single-device masked decode uses the regular path.
+acceleration. On one device or with pure strict Ulysses and a replicated
+prefix, CATLASS runs the prefill projections and MLP around the model's
+original block-causal attention and writes the prefix KV cache. With
+Ulysses, Omni exchanges the target tokens and gathers the prefix heads.
+Other SP layouts and masked padding use the regular prefill path.
+Eligible single-device decode layers run pre-attention,
+CATLASS FlashAttention and post-attention on one stream. Masked
+single-device decode uses the regular path.
 
 For large untiled images, the pipeline may release packed weights before
 VAE decode and rebuild them on the next eligible request. To reduce VAE
