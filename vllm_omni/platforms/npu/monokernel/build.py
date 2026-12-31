@@ -14,7 +14,6 @@ from pathlib import Path
 
 from filelock import FileLock
 
-# setup.py also runs this module in isolation, before torch or vLLM is installed.
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 BUNDLED = HERE.parent / "third_party/catlass"
@@ -32,7 +31,6 @@ def resolve_arch(arch: str | None = None) -> str:
 def _cache_dir(source: Path, arch: str, catlass: Path) -> Path:
     base = Path(os.getenv("XDG_CACHE_HOME", "~/.cache")) / "vllm-omni/monokernel"
     base = Path(os.getenv("VLLM_OMNI_MONOKERNEL_CACHE", base)).expanduser()
-    # CMake caches absolute paths. Keep checkouts and CANN toolchains separate.
     cann = Path(os.environ["ASCEND_HOME_PATH"]).resolve() if os.getenv("ASCEND_HOME_PATH") else None
     identity = (source, catlass, platform.machine(), cann, os.getenv("CMAKE_GENERATOR"))
     digest = hashlib.sha256(repr(identity).encode()).hexdigest()[:16]
@@ -57,19 +55,24 @@ def _fingerprint(source: Path, catlass: Path) -> str:
 
 
 def _publish(binary: Path, output: Path) -> None:
-    # Never relink a shared object mapped by running workers.
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         os.replace(shutil.copy2(binary, tmp), output)
 
 
-def _compile(source: Path, build: Path, catlass: Path, arch: str, target: str) -> None:
+def _compile(source: Path, build: Path, catlass: Path, arch: str, target: str, fingerprint: str) -> None:
     configure = ["cmake", "-S", str(source), "-B", str(build)]
     if not (build / "CMakeCache.txt").exists() and not os.getenv("CMAKE_GENERATOR") and shutil.which("ninja"):
         configure.extend(["-G", "Ninja"])
     try:
         subprocess.check_call(
-            [*configure, f"-DCATLASS_ROOT={catlass}", f"-DCATLASS_ARCH={arch}", "-DCMAKE_BUILD_TYPE=Release"]
+            [
+                *configure,
+                f"-DCATLASS_ROOT={catlass}",
+                f"-DCATLASS_ARCH={arch}",
+                f"-DOMNI_MONOKERNEL_SOURCE_ID={fingerprint}",
+                "-DCMAKE_BUILD_TYPE=Release",
+            ]
         )
         subprocess.check_call(["cmake", "--build", str(build), "--target", target])
     except subprocess.CalledProcessError as exc:
@@ -91,7 +94,7 @@ def build_monokernel(extension: str, output: Path | None = None, *, catlass_root
         fingerprint = _fingerprint(source, catlass)
         if not (binary.is_file() and stamp.is_file() and stamp.read_text() == fingerprint):
             stamp.unlink(missing_ok=True)
-            _compile(source, build, catlass, arch, lib.removeprefix("lib"))
+            _compile(source, build, catlass, arch, lib.removeprefix("lib"), fingerprint)
             _publish(build / binary.name, binary)
             stamp.write_text(fingerprint)
         if output is not None:

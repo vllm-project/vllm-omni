@@ -43,7 +43,6 @@ def test_sp_requires_sp_entry_point(monkeypatch, b2):
     del library.q21_launch_prefill_v2
     with pytest.raises(RuntimeError, match="q21_launch_prefill_v2"):
         stack.require_library(sp)
-    # Ring uses its original prefill and only needs the SP decode entry.
     sp.ulysses_degree, sp.ring_degree = 1, 2
     stack.require_library(sp)
     monkeypatch.setattr(stack, "_all_ranks", lambda parallel, available: False)
@@ -245,7 +244,6 @@ def test_joint_prefill_uses_native_attention_within_the_plan():
     single = SimpleNamespace(sequence_parallel_size=1)
     x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(1, 131072, 4096))
     mask = object()
-    # The prefix is already part of x, unlike decode.
     assert executor.plan(single, x, mask, 65536, prefill=True).func == executor._run_prefill
     assert executor.plan(single, x, mask, 65536) is None
     assert executor.plan(single, x, None, 0, prefill=True).func == executor._run_prefill

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Check the optional source build without a device, CANN or CATLASS."""
 
+import os
 import runpy
 import shutil
 import subprocess
@@ -149,7 +150,7 @@ def test_build_only_requested_block(build, monkeypatch, tmp_path, checkout):
     runpy.run_path(script, run_name="__main__")
     assert (cache / "libqwen21_block.so").read_bytes() == b"fixture"
     assert len(calls) == 2
-    (tmp_path / BF16 / "block.cpp").write_text("// edit")
+    (tmp_path / BF16 / "block.cpp").write_text("int value;")
     runpy.run_path(script, run_name="__main__")
     assert calls[2][:5] == configure[:5]
     assert "-G" not in calls[2]
@@ -195,9 +196,17 @@ def test_lazy_build_retries_and_shares_cache(build, tmp_path, monkeypatch, check
     (tmp_path / BF16 / "binding.py").touch()
     assert resolve(TARGET, "2201") == binaries[0]
     assert len(calls) == 4
-    (tmp_path / PREPARE.parent / "catlass/include/catlass/catlass.hpp").write_text("// edit")
+    stamp = binaries[0].parent / "sources.sha256"
+    previous = stamp.read_text()
+    assert f"-DOMNI_MONOKERNEL_SOURCE_ID={previous}" in calls[2]
+    header = tmp_path / PREPARE.parent / "catlass/include/catlass/catlass.hpp"
+    before = header.stat()
+    header.write_text("int value;")
+    os.utime(header, ns=(before.st_atime_ns, before.st_mtime_ns))
     resolve(TARGET, "2201")
     assert len(calls) == 6
+    assert stamp.read_text() != previous
+    assert f"-DOMNI_MONOKERNEL_SOURCE_ID={stamp.read_text()}" in calls[4]
     monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path / "other-cann"))
     assert resolve(TARGET, "2201") != binaries[0]
     assert len(calls) == 8

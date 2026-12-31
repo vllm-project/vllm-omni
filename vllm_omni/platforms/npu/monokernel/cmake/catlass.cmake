@@ -14,7 +14,8 @@ function(omni_catlass_library target source)
     set_source_files_properties(${source} PROPERTIES LANGUAGE ASC)
     add_library(${target} SHARED ${source})
     target_include_directories(${target} PRIVATE "${OMNI_CATLASS_INCLUDE}" "${CATLASS_ROOT}/include")
-    target_compile_definitions(${target} PRIVATE CATLASS_ARCH=${CATLASS_ARCH} K_MAX_SHAPE_DIM=0)
+    target_compile_definitions(${target} PRIVATE CATLASS_ARCH=${CATLASS_ARCH} K_MAX_SHAPE_DIM=0
+        OMNI_MONOKERNEL_SOURCE_ID="${OMNI_MONOKERNEL_SOURCE_ID}")
     target_compile_options(${target} PRIVATE --npu-arch=dav-${CATLASS_ARCH} -O2 -std=c++17
         -Wno-ignored-attributes -Wno-unused-value -Wno-macro-redefined
         ${OMNI_ARCH_OPTIONS})

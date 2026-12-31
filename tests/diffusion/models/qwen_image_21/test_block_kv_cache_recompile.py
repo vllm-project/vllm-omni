@@ -107,7 +107,6 @@ def test_monokernel_plans_each_step_and_preserves_cache_dispatch(use_prefill, us
     def prefill(blocks, x, freqs, modulation, cache, branch, metadata, *_):
         assert metadata is not None
         for entry in cache:
-            # Two text tokens followed by a 2 x 2 target in _prefill_and_decode.
             entry[branch] = {"key": x.new_zeros(1, 2, 2, 8), "value": x.new_zeros(1, 2, 2, 8)}
         return x
 

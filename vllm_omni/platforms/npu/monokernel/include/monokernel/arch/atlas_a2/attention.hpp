@@ -12,12 +12,9 @@ struct AttentionMeta {
 };
 
 namespace dense_fa {
-// The A2 FAI blocks accumulate four 128-column K/V tiles per online softmax.
 constexpr uint32_t kTile = 128;
 constexpr uint32_t kTilesPerGroup = 4;
 constexpr uint32_t kColumns = kTilesPerGroup * kTile;
-// QK(i) and softmax(i) run ahead of PV(i - 2) and rescale(i - 2).
-// Keep all three scores, probabilities and partial outputs live until consumed.
 constexpr uint32_t kLead = 2;
 constexpr uint32_t kSlots = kLead + 1;
 constexpr uint32_t kScores = kTile * kColumns;
@@ -53,7 +50,6 @@ CATLASS_DEVICE void events() {
     }
 }
 
-// Prime and drain the producer slots used by the CATLASS FAI blocks.
 template <bool Init>
 CATLASS_DEVICE void pipeline_events() {
     if constexpr (g_coreType == AscendC::AIC) {
@@ -72,8 +68,6 @@ inline uint64_t plan_attention(AttentionMeta &meta, uint32_t m, uint32_t p) {
     return dense_fa::kScoreBytes + dense_fa::kProbBytes + dense_fa::kOutputBytes;
 }
 
-// Unmasked BSND with one sequence, equal head counts and head dimension 128.
-// The prefix is already contiguous with target K/V, so no page lookup is needed.
 template <uint32_t Heads>
 CATLASS_DEVICE void flash_attention(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out, GM_ADDR meta, GM_ADDR tmp) {
     using namespace dense_fa;
@@ -115,7 +109,6 @@ CATLASS_DEVICE void flash_attention(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out
                     const uint32_t j = i - kLead, slot = j % kSlots;
                     uint32_t page = j * kTilesPerGroup;
                     const uint32_t cols = extent(kColumns, kv - j * kColumns);
-                    // PV waits for softmaxReady internally, after staging V.
                     pv(probs[slot * kScores], gm(v)[head], partial[slot * kOutput], unusedTable, Row(rows, kColumns),
                        Row(kColumns, pitch), GemmCoord(rows, kTile, cols), page, pages, pageSize, kv, pitch,
                        softmaxReady);
@@ -124,7 +117,7 @@ CATLASS_DEVICE void flash_attention(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out
             }
         }
     } else {
-        Softmax softmax(resource, 0.08838834764831845f); // 1 / sqrt(128)
+        Softmax softmax(resource, 0.08838834764831845f);
         Rescale rescale(resource);
         for (uint32_t task = core; task < tasks; task += AscendC::GetBlockNum()) {
             const uint32_t first = task / Heads * kTile, head = task % Heads * kTile;

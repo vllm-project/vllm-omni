@@ -690,8 +690,6 @@ class QwenImage21Attention(nn.Module):
         prefix_sharded: bool = False,
     ) -> torch.Tensor:
         """Attend over local [prefix, target shard] QKV using per-layer metadata."""
-        # A replicated prefix joins the target after all-to-all, exactly once.
-        # Only explicitly sequence-sharded prefixes participate in the exchange.
         if metadata is None:
             metadata = AttentionMetadata()
         metadata.joint_query = query[:, :prefix_len]
@@ -1800,8 +1798,6 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 and (not sp_active or step is not None)
             )
             if decode_broadcast or step is not None:
-                # Prefill keeps both modulation rows. The plan selects the t=0
-                # row for the prefix without expanding four [B, sequence, H] tensors.
                 scale1, gate1, scale2, gate2 = (
                     (value[:-1] if is_decode else value).unsqueeze(1) for value in (scale1, gate1, scale2, gate2)
                 )

@@ -5,9 +5,9 @@
 On a single device or with strict Ulysses, [PrefillPlan](bf16/prefill.py)
 processes the joint sequence of text, reference images and local target
 tokens. The prefix uses the zero timestep and the target uses the sampled
-timestep. Each kernel
-selects the appropriate modulation row at the prefix boundary. The model's
-original attention handles the block-causal mask or image spans.
+timestep. Each kernel selects the appropriate modulation row at the prefix
+boundary. The model's original attention handles the block-causal mask
+or image spans.
 
 ```text
 Pre(0) → attention(0) → [Post(i) + Pre(i+1) → attention(i+1)] × 31 → Post(31)
@@ -18,6 +18,9 @@ block's pre-attention work. The 32-layer stack uses 33 CATLASS launches
 and 32 model attention calls. Pre writes the prefix keys after RoPE and
 the unmodified values directly into per-layer buffers. The plan publishes
 them to the cache after the stack completes and releases the joint scratch.
+Each layer allocates its own 4-D storage for the two prefix views. Splitting
+a 5-D allocation would retain an NCDHW descriptor that torch-npu rejects
+when decode reads K and V.
 
 Ring, hybrid and advanced Ulysses prefill, sharded prefixes, masked
 padding, batches larger than one and requests without a per-layer KV

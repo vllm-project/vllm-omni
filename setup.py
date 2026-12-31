@@ -25,7 +25,6 @@ ROOT = Path(__file__).resolve().parent
 
 
 class BuildNPU(build):
-    # PEP 660 runs build subcommands individually and can swallow build_py errors.
     sub_commands = [("build_npu_sources", None), *build.sub_commands]
 
 
@@ -79,8 +78,6 @@ class BuildMonoKernels(build_ext):
 
     def copy_extensions_to_source(self) -> None:
         if self.editable_mode:
-            # An editable install prewarms the worker cache. A source-tree .so
-            # would bypass dependency checks after subsequent edits.
             return
         for ext in self.extensions:
             Path(self.get_ext_fullpath(ext.name)).parent.mkdir(parents=True, exist_ok=True)
@@ -317,7 +314,6 @@ if __name__ == "__main__":
     options = {}
     if device == "npu":
         commands.update(build=BuildNPU, build_npu_sources=BuildNPUSources)
-        # Keep staged CATLASS sources out of later wheels for other platforms.
         options["build"] = {"build_base": "build/npu"}
     if extensions:
         commands["build_ext"] = BuildMonoKernels

@@ -20,6 +20,13 @@ The CLI and workers share the same lock and cache. See the
 [NPU installation guide](../../../../docs/getting_started/installation/npu.md)
 for the commands and cache location.
 
+Editable installs prebuild into the worker cache when requested. CMake
+uses a separate directory per source tree, CATLASS path, architecture and
+toolchain path. The native source digest is also a compile definition so a
+header restored with an older timestamp still invalidates the target.
+Unchanged inputs skip CMake. Publishing a replacement library atomically
+keeps existing workers on their mapped copy until restart.
+
 ## Compose a model
 
 1. Define the model's layout, weight mapping, attention contract and
@@ -67,6 +74,12 @@ with equal Q and KV head counts and 128 elements per head. Store the
 prefix and target in contiguous K and V tensors. Call `plan_attention`
 to fill `AttentionMeta` and size the scratch, then launch
 `flash_attention<Heads>` with the same head count used by QKV.
+
+Each online softmax group spans four 128-column KV tiles. QK and softmax
+can process group `i` while PV and rescaling finish group `i - 2`. Three
+slots per core keep scores, probabilities and partial outputs live until
+the consumers finish. The CATLASS PV block stages V before it waits for
+the corresponding softmax result.
 
 ## Hardware and streams
 

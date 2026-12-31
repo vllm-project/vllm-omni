@@ -8,7 +8,6 @@
 namespace omni::npu {
 template <uint32_t Hidden, bool Center = true> struct ProjectionResidual {
     GlobalPtr proj, residual, gate, y, scale, norm;
-    // Optional second modulation row for the leading tokens in this window.
     uint32_t prefixRows = 0;
 
     CATLASS_DEVICE void apply(uint32_t begin, uint32_t end, uint32_t row) const {

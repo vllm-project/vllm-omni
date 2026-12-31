@@ -42,8 +42,6 @@ struct QkvOutput {
 
     CATLASS_DEVICE void store(AscendC::LocalTensor<BF> src, uint32_t token, uint32_t side) const {
         GM_ADDR dest = side == 0 ? q : (side == 1 ? k : v);
-        // Prefill writes the same rotated K and unmodified V to the persistent
-        // per-layer cache and the joint QKV buffer consumed by attention.
         if (side != 0 && start + token < cacheRows)
             AscendC::DataCopy(gm(side == 1 ? prefixK : prefixV)[(start + token) * H], src, H);
         write_heads<H>(src, dest, q, start + token + (side == 0 ? 0 : p), side, m, peers, chunks);

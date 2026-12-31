@@ -30,8 +30,6 @@ extern "C" CATLASS_GLOBAL void q21_post(uint64_t ffts, uint32_t m, GM_ADDR x, GM
 }
 
 enum Phase : uint32_t { Pre = 0, Post = 1, Bridge = 2 };
-// The first launch produces QKV, each bridge finishes one block and starts
-// the next, and the final launch only consumes the last attention result.
 extern "C" CATLASS_GLOBAL void q21_prefill(uint64_t ffts, uint32_t m, uint32_t phase, uint32_t prefix,
                                            GM_ADDR x, GM_ADDR wQkv, GM_ADDR wOut, GM_ADDR wGate, GM_ADDR wUp,
                                            GM_ADDR wDown, GM_ADDR normQ, GM_ADDR normK, GM_ADDR scale1,

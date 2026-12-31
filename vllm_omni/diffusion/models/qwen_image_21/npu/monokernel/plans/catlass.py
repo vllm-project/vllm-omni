@@ -99,7 +99,6 @@ class CatlassExecutor:
         ):
             return None
         if prefill:
-            # Prefill already contains the prefix. Do not count it twice.
             if self._supports_prefill(parallel) and isinstance(prefix_len, int) and 0 <= prefix_len < x.shape[1]:
                 return "prefill"
             return None
@@ -126,7 +125,6 @@ class CatlassExecutor:
     def _run_prefill(self, prefix_len, blocks, x, freqs, modulation, cache, branch, metadata, geometry, parallel):
         from ..bf16.prefill import PrefillPlan
 
-        # Joint scratch is used once. Only prefix KV and packed weights persist.
         plan = PrefillPlan(self.library, self._prepare(blocks, freqs), prefix_len)
         return plan(
             x, blocks, self.weights, modulation, cache, branch, metadata, ulysses=parallel.sequence_parallel_size > 1

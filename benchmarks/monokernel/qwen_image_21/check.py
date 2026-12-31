@@ -103,7 +103,6 @@ def check_prefill(library, weights, packed, rand, prefix):
     plan = PrefillPlan(library, freqs, prefix)
     x = rand(1, length, 4096)
     mod = tuple(1 + rand(2, 1, 4096) if i % 2 == 0 else rand(2, 1, 4096).tanh() for i in range(4))
-    # Text is causal. All target queries can see the full sequence.
     rows = torch.arange(length)
     keep = (rows[:, None] >= rows) | (rows[:, None] >= prefix)
     md = AttentionMetadata(attn_mask=keep[None, None].to(x.device))
@@ -127,7 +126,6 @@ def check_prefill(library, weights, packed, rand, prefix):
             print(f"cache {name}", end=" ")
             check_close(single[0]["cond"][name], tensor)
 
-    # Compare a bridge with two separate blocks, including both layers' caches.
     second = plan(first, [block], [packed], mod, single[1:], "cond", md)
     plan.workspace.fill_(0xFF)
     joint = [{}, {}]
@@ -138,7 +136,6 @@ def check_prefill(library, weights, packed, rand, prefix):
         for name in ("key", "value"):
             torch.testing.assert_close(a["cond"][name], b["cond"][name], rtol=0, atol=0)
 
-    # Exercise the actual decode binding, including torch-npu's KV format check.
     decode = DecodePlan(library, freqs[prefix:], prefix)
     kv = joint[0]["cond"]
     target = x[:, prefix:].contiguous()
@@ -183,7 +180,6 @@ def main():
         weights = load_weights(args.transformer, args.layer)
     prepared = weights.pack()
     if args.prefill:
-        # Exercise both sides of a 384-row group and a 4608-row projection window.
         for prefix in (0, 28, 383, 384, 385, 4128, 4607, 4608, 4609):
             check_prefill(args.library, weights, prepared, rand, prefix)
         return
@@ -218,7 +214,6 @@ def main():
         actual = plan(x, prepared, mod, k, v)
         torch.npu.synchronize()
         check_close(actual, expected)
-        # A partial KV group must never depend on a previous launch's scratch.
         plan.workspace.fill_(0xFF)
         replay = plan(x, prepared, mod, k, v)
         torch.testing.assert_close(actual, replay, atol=0, rtol=0)

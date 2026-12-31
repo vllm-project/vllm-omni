@@ -290,7 +290,6 @@ tmp_test
 
 # Auto-generated version file (created by setuptools_scm during build)
 vllm_omni/_version.py
-# NPU editable installs stage the selected CATLASS release here.
 /vllm_omni/platforms/npu/third_party/catlass/
 # output files
 *.wav
