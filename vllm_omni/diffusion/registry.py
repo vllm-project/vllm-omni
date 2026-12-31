@@ -167,6 +167,11 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3_image",
         "MiniMaxH3ImagePipeline",
     ),
+    "PH3ImageModularPipeline": (
+        "p_image_oss",
+        "pipeline_p_image_oss",
+        "PImageOSSPipeline",
+    ),
     "AuKPipeline": (
         "auk",
         "pipeline_auk",
@@ -448,6 +453,11 @@ _DIFFUSION_MODELS = {
         "pipeline_magi2",
         "Magi2Pipeline",
     ),
+    "Magi2VideoPipeline": (
+        "magi2",
+        "pipeline",
+        "Magi2VideoPipeline",
+    ),
     "KyutaiAuraPipeline": (
         "kyutai_aura",
         "pipeline_kyutai_aura",
@@ -632,6 +642,7 @@ _NO_CACHE_ACCELERATION = {
     "Cosmos3NanoSimTransferPipeline",
     "TaoMateH3Pipeline",
     "TaoMateR1Pipeline",
+    "PH3ImageModularPipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
     "CausVidWanPipeline",
@@ -897,6 +908,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "MiniMaxH3ModularPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3DecoderPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ImagePipeline": "get_minimax_h3_image_post_process_func",
+    "PH3ImageModularPipeline": "get_p_image_oss_post_process_func",
     "AuKPipeline": "get_auk_post_process_func",
     "StableAudioPipeline": "get_stable_audio_post_process_func",
     "StableAudio3Pipeline": "get_stable_audio_3_post_process_func",
@@ -938,6 +950,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "SanaVideoPipeline": "get_sana_video_post_process_func",
     "SanaImageToVideoPipeline": "get_sana_video_i2v_post_process_func",
     "Magi2Pipeline": "get_magi2_post_process_func",
+    "Magi2VideoPipeline": "get_magi2_video_post_process_func",
     "KyutaiAuraPipeline": "get_kyutai_aura_post_process_func",
     "SeedVR2Pipeline": "get_seedvr2_post_process_func",
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
@@ -1000,6 +1013,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "InvokerRenderPipeline": "get_invoker_render_pre_process_func",
     "OmniGen2Pipeline": "get_omnigen2_pre_process_func",
     "HeliosPipeline": "get_helios_pre_process_func",
+    "Magi2VideoPipeline": "get_magi2_video_pre_process_func",
     "HeliosPyramidPipeline": "get_helios_pre_process_func",
     "HunyuanVideo15ImageToVideoPipeline": "get_hunyuan_video_15_i2v_pre_process_func",
     "LingBotVideoPipeline": "get_lingbot_video_pre_process_func",
@@ -1016,6 +1030,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",
     "PAN2ModularPipeline": "get_pan2_pre_process_func",
+    "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",
+    "MiniMaxH3ModularPipeline": "get_minimax_h3_pre_process_func",
 }
 
 

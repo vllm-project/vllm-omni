@@ -1,11 +1,7 @@
-# Target vLLM v0.35.0 (release tag at the commit below).
-# The published vllm/vllm-openai:v0.35.0 image ships Python 3.14, which
-# vLLM-Omni (requires-python <3.14) does not support yet, so the digest-pinned
-# v0.34.0 image (Python 3.12) stays as the builder/runtime base and its vLLM is
-# replaced by the exact release wheel from the commit-scoped index. Package
-# identity is verified below. Move the base once Omni supports Python 3.14.
-ARG VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
-ARG VLLM_VERSION=0.35.0
+# Keep the digest-pinned v0.34.0 base for its Python 3.12 environment.
+# Replace the bundled vLLM with the pinned v0.36.0 wheel below.
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=770a0d5eab903ce8c34f7fd24334cb190dabae94
+ARG VLLM_VERSION=0.36.0
 # CUDA variant directory of https://wheels.vllm.ai/<commit>/. It selects which
 # build of vLLM's compiled extensions is installed; the commit publishes cu132
 # for x86_64 and aarch64 and no cu130 index.
@@ -160,6 +156,11 @@ print(json.dumps({
     "driver_proc_visible": Path("/proc/driver/nvidia/version").exists(),
 }))
 PY
+
+RUN uv pip install --target /opt/minicpmo-5-5 --no-deps 'minicpmo-utils==2.0.2' \
+    && rm -rf /opt/minicpmo-5-5/s3tokenizer \
+    && PYTHONPATH=/opt/minicpmo-5-5 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
+       "import s3tokenizer, stepaudio2; from stepaudio2 import Token2wav; assert '/opt/minicpmo-5-5' not in s3tokenizer.__file__, s3tokenizer.__file__; assert '/opt/minicpmo-5-5' in stepaudio2.__file__, stepaudio2.__file__; assert Token2wav is not None"
 
 # The final stage just copies the working dir on top of the
 # dependencies image. This uses --link so that we can skip

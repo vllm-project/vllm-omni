@@ -7,14 +7,17 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Queue
 from types import SimpleNamespace
 from typing import Any
 
+import msgspec
 import pytest
 import torch
 from vllm import SamplingParams
 
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
+from vllm_omni.distributed.omni_connectors.connectors import mooncake_transfer_engine_connector as mooncake
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
@@ -1643,7 +1646,8 @@ def test_nonreply_tp_rank_releases_terminal_without_materializing_output(plane, 
     worker.worker = SimpleNamespace(sample_tokens=lambda: deferred)
     worker.rank, worker.use_async_scheduling, worker.worker_response_mq = 1, False, None
     monkeypatch.setattr(multiproc_executor, "get_watch_dog", lambda: SimpleNamespace(feed=lambda: None))
-    worker._execute_worker_rpc(("sample_tokens", (), {}, 0))
+    # Upstream's RPC request tuple leads with the call id.
+    worker._execute_worker_rpc((0, "sample_tokens", (), {}, 0))
     plane.request_terminal({request.req_id})
 
     assert not plane._native_outputs_in_flight
@@ -1712,6 +1716,197 @@ def test_native_snapshot_distinguishes_fresh_samples_from_ledger_tail(plane):
     assert first.sampled_token_ids == [2150]
 
 
+def test_release_skips_connectors_without_prefix_cleanup(plane):
+    plane._omni_connector = SimpleNamespace()
+    plane._request_ids_mapping = {}
+    plane.register_request(_new_request())
+    assert plane.release_shm_resources(["internal", "unknown"]) == 0
+    assert not plane._deferred_shm_releases
+
+
+@pytest.fixture
+def mooncake_plane(plane, mocker, request):
+    engine = mocker.patch.object(mooncake, "TransferEngine").return_value
+    engine.initialize.return_value = engine.register_memory.return_value = 0
+    cls = mooncake.MooncakeTransferEngineConnector
+    mocker.patch.object(cls, "_init_listener")
+    mocker.patch.object(cls, "_notify_listener")
+    blocks = getattr(request, "param", 1)
+    config = {"host": "127.0.0.1", "memory_pool_device": "cpu:0", "memory_pool_size": blocks * 4096}
+    with cls(config) as connector:
+        plane.__dict__.update(_omni_connector=connector, _stage_id=0, _request_ids_mapping={})
+        yield plane, connector
+
+
+@pytest.fixture
+def pull_for_a() -> bytes:
+    key = mooncake.MooncakeTransferEngineConnector._make_key("a_0_0", "0", "1")
+    return msgspec.msgpack.encode(mooncake.MooncakeAgentMetadata("127.0.0.1", 1234, key, [1], [4]))
+
+
+def test_release_reclaims_unread_mooncake_buffer_before_ttl(mooncake_plane):
+    plane, connector = mooncake_plane
+    data = torch.arange(128, dtype=torch.uint8)
+    assert connector.put("0", "1", "a_0_0", data)[0]
+    assert not connector.put("0", "1", "b_0_0", data)[0]
+    assert plane.release_shm_resources(["a"]) == 1
+    assert plane.release_shm_resources(["a", "unknown"]) == 0
+    assert connector.put("0", "1", "b_0_0", data)[0]
+
+
+def test_mooncake_release_before_late_pull(mooncake_plane, pull_for_a):
+    plane, connector = mooncake_plane
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert plane.release_shm_resources(["a"]) == 1
+    assert connector.put("0", "1", "b_0_0", torch.ones(1))[0]
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+    connector._handle_pull_request(responses, "", b"id", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_ERROR
+    connector.engine.batch_transfer_sync_write.assert_not_called()
+    assert not connector.allocator.free_blocks
+
+
+def test_mooncake_release_waits_for_terminal_publication(mooncake_plane):
+    plane, connector = mooncake_plane
+    plane.register_request(_new_request())
+    assert plane.release_shm_resources(["internal"]) == 0
+    assert connector.put("0", "1", "external_0_0", torch.ones(1))[0]
+    plane._cleanup_finished_entries(["internal"])
+    assert not connector._local_buffers
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+def test_mooncake_release_preserves_external_owner(mooncake_plane):
+    plane, connector = mooncake_plane
+    offset = connector.allocator.alloc(128)
+    with mooncake.ManagedBuffer(connector.allocator, offset, 128, connector.pool) as borrowed:
+        assert connector.put("0", "1", "a_0_0", borrowed)[0]
+        assert plane.release_shm_resources(["a"]) == 1
+        assert not connector._local_buffers
+        assert not connector.allocator.free_blocks
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+@pytest.mark.parametrize("mooncake_plane", [6], indirect=True)
+def test_mooncake_release_matches_only_own_chunks(mooncake_plane):
+    plane, connector = mooncake_plane
+    for key in ("a@b_0_0", "a@b_0_12", "a@b_0_other_0_0", "a@b_1_0", "other_0_0"):
+        assert connector.put("0", "1", key, torch.ones(1))[0]
+    assert connector.put("1", "2", "a@b_0_0", torch.ones(1))[0]
+    assert plane.release_shm_resources(["a@b"]) == 2
+    assert set(connector._local_buffers) == {"a@b_0_other_0_0@0_1", "a@b_1_0@0_1", "other_0_0@0_1", "a@b_0_0@1_2"}
+
+
+@pytest.mark.parametrize("mooncake_plane", [2], indirect=True)
+@pytest.mark.parametrize("status", [0, -1, RuntimeError("write failed")])
+def test_mooncake_release_during_pull(mooncake_plane, pull_for_a, status):
+    plane, connector = mooncake_plane
+    started, finish = threading.Event(), threading.Event()
+
+    def write(*args):
+        started.set()
+        assert finish.wait(timeout=5)
+        if isinstance(status, Exception):
+            raise status
+        return status
+
+    connector.engine.batch_transfer_sync_write.side_effect = write
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert connector.put("0", "1", "a_0_1", torch.ones(1))[0]
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pull = executor.submit(connector._handle_pull_request, responses, "", b"id", pull_for_a)
+        try:
+            assert started.wait(timeout=5)
+            duplicate: Queue[tuple[bytes, bytes]] = Queue()
+            connector._handle_pull_request(duplicate, "", b"retry", pull_for_a)
+            assert duplicate.get_nowait()[1] == mooncake.TRANS_ERROR
+            assert connector.engine.batch_transfer_sync_write.call_count == 1
+            connector.cleanup("a_0_0", "0", "1")
+            assert plane.release_shm_resources(["a"]) == 1
+            assert connector.allocator.free_blocks == [(4096, 4096)]
+            assert connector.put("0", "1", "b_0_0", torch.ones(1))[0]
+        finally:
+            finish.set()
+        pull.result(timeout=5)
+    assert responses.get_nowait()[1] == (mooncake.TRANS_DONE if status == 0 else mooncake.TRANS_ERROR)
+    assert plane.release_shm_resources(["a"]) == 0
+    assert connector.allocator.free_blocks == ([(0, 4096)] if status == 0 else [])
+    assert "b_0_0@0_1" in connector._local_buffers
+
+
+@pytest.mark.parametrize("failure", [-1, RuntimeError("write failed")])
+def test_mooncake_retry_after_failed_pull_releases_once(mooncake_plane, pull_for_a, mocker, failure):
+    plane, connector = mooncake_plane
+    free = mocker.spy(connector.allocator, "free")
+    connector.engine.batch_transfer_sync_write.side_effect = [failure, 0]
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+
+    connector._handle_pull_request(responses, "", b"id", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_ERROR
+    assert plane.release_shm_resources(["a"]) == 0
+    free.assert_not_called()
+
+    connector._handle_pull_request(responses, "", b"retry", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_DONE
+    assert plane.release_shm_resources(["a"]) == 0
+    assert not connector._local_buffers
+    free.assert_called_once_with(0, 4)
+
+
+@pytest.mark.parametrize("cleanup_first", ["ttl", "explicit"])
+def test_mooncake_cleanup_before_request_release(mooncake_plane, mocker, cleanup_first):
+    plane, connector = mooncake_plane
+    free = mocker.spy(connector.allocator, "free")
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert connector._unread_chunks
+
+    if cleanup_first == "ttl":
+        clock = mocker.patch.object(mooncake, "_time_mod")
+        clock.monotonic.return_value = time.monotonic() + connector.buffer_ttl_seconds + 1
+        connector._cleanup_stale_buffers()
+    else:
+        connector.cleanup("a_0_0", "0", "1")
+
+    assert not connector._unread_chunks
+    assert not connector._local_buffers
+    assert plane.release_shm_resources(["a"]) == 0
+    free.assert_called_once()
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+def test_mooncake_release_and_ttl_reclaim_once(mooncake_plane):
+    plane, connector = mooncake_plane
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    connector.buffer_ttl_seconds = 1e-9
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        sweep = executor.submit(connector._cleanup_stale_buffers)
+        plane.release_shm_resources(["a"])
+        sweep.result(timeout=5)
+    assert plane.release_shm_resources(["a"]) == 0
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+@pytest.mark.parametrize("mooncake_plane", [2], indirect=True)
+def test_mooncake_duplicate_put_cannot_replace_active_source(mooncake_plane, pull_for_a):
+    plane, connector = mooncake_plane
+    data = torch.ones(1)
+    assert connector.put("0", "1", "a_0_0", data)[0]
+
+    duplicate = []
+
+    def write(*args):
+        duplicate.append(connector.put("0", "1", "a_0_0", data)[0])
+        return 0
+
+    connector.engine.batch_transfer_sync_write.side_effect = write
+    connector._handle_pull_request(Queue(), "", b"id", pull_for_a)
+    assert duplicate == [False]
+    assert plane.release_shm_resources(["a"]) == 0
+    assert connector.allocator.free_blocks == [(0, 8192)]
+
+
 def test_release_reclaims_segments_no_downstream_stage_consumed(plane):
     """A text-only request never runs the Talker, so the producer must unlink."""
     ext_id = f"release_{uuid.uuid4().hex}"
@@ -1741,6 +1936,114 @@ def test_release_reclaims_segments_no_downstream_stage_consumed(plane):
     finally:
         downstream.close()
         connector.close()
+
+
+@pytest.fixture
+def nixl_sender_cls(monkeypatch):
+    """NixlConnector with the optional NIXL dependency stubbed out."""
+    import sys
+    import types
+
+    class _FakeNixlAgent:
+        def __init__(self, name, config=None):
+            self.name = name
+            self.registered = []
+
+        def get_reg_descs(self, regions, memory_type):
+            return ("reg", tuple(regions), memory_type)
+
+        def register_memory(self, descs, backends=None):
+            self.registered.append(descs)
+
+        def deregister_memory(self, descs):
+            if descs in self.registered:
+                self.registered.remove(descs)
+
+        def get_agent_metadata(self):
+            return f"agent-metadata-{self.name}".encode()
+
+    stub = types.ModuleType("vllm.distributed.nixl_utils")
+    setattr(stub, "NixlWrapper", _FakeNixlAgent)
+    setattr(stub, "nixl_agent_config", None)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.nixl_utils", stub)
+
+    from vllm_omni.distributed.omni_connectors.connectors.nixl_connector import NixlConnector
+
+    return NixlConnector
+
+
+def test_release_reclaims_unread_nixl_payloads_when_request_finishes(plane, nixl_sender_cls):
+    from vllm_omni.distributed.omni_connectors.connectors.nixl_connector import (
+        _GET_META_MSG,
+        _META_NOT_FOUND,
+        _XFER_DONE_MSG,
+    )
+
+    ext_id = f"release_{uuid.uuid4().hex}"
+    other_id = f"release_{uuid.uuid4().hex}"
+    connector = nixl_sender_cls({"stage_id": 0, "role": "sender", "host": "127.0.0.1", "zmq_port": 0})
+    plane.__dict__.update(_omni_connector=connector, _stage_id=0, _request_ids_mapping={})
+    plane.register_request(_new_request(external_req_id=ext_id))
+    unread_key = f"{ext_id}_0_0"
+    claimed_key = f"{ext_id}_0_1"
+    sibling_keys = [f"{ext_id}_1_0", f"{other_id}_0_0"]
+    try:
+        for key in (unread_key, claimed_key, *sibling_keys):
+            assert connector.put("0", "1", key, torch.ones(2))[0]
+        reply = connector._handle_handshake_message(
+            _GET_META_MSG + msgspec.msgpack.encode({"key": claimed_key, "claim_id": "claim-1"})
+        )
+        assert reply != _META_NOT_FOUND
+        assert connector._pending[claimed_key].claims == {"claim-1"}
+        assert len(connector._agent.registered) == 4
+
+        assert plane.release_shm_resources([ext_id]) == 0
+        assert plane._deferred_shm_releases == {ext_id}
+        assert unread_key in connector._pending
+        assert len(connector._agent.registered) == 4
+
+        plane._cleanup_finished_entries(["internal"])
+
+        assert not plane._deferred_shm_releases
+        assert unread_key not in connector._pending
+        assert unread_key not in connector._published
+        assert claimed_key in connector._pending
+        assert connector._pending[claimed_key].claims == {"claim-1"}
+        for key in sibling_keys:
+            assert key in connector._pending
+        assert len(connector._agent.registered) == len(connector._registered_descs) == 3
+
+        generation = connector._pending[claimed_key].generation
+        connector._handle_handshake_message(
+            _XFER_DONE_MSG
+            + msgspec.msgpack.encode({"key": claimed_key, "generation": generation, "claim_id": "claim-1"})
+        )
+        assert claimed_key not in connector._pending
+        assert claimed_key not in connector._published
+        assert len(connector._agent.registered) == len(connector._registered_descs) == 2
+
+        late_key = f"{ext_id}_0_2"
+        assert connector.put("0", "1", late_key, torch.ones(2))[0]
+        assert plane.release_shm_resources([ext_id, "unknown"]) == 1
+        assert late_key not in connector._pending
+        assert not plane._deferred_shm_releases
+        assert len(connector._agent.registered) == len(connector._registered_descs) == 2
+    finally:
+        for pending in connector._pending.values():
+            pending.claims.clear()
+        connector.close()
+
+
+def test_release_ignores_connectors_without_prefix_cleanup(plane):
+    calls = []
+
+    class _ExactCleanupConnector:
+        def cleanup(self, request_id):
+            calls.append(request_id)
+
+    plane.__dict__.update(_omni_connector=_ExactCleanupConnector(), _stage_id=0, _request_ids_mapping={})
+    assert plane.release_shm_resources(["req"]) == 0
+    assert calls == []
 
 
 @pytest.mark.parametrize("typed_payload", [False, True])

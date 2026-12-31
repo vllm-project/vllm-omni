@@ -17,6 +17,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 from vllm_omni.diffusion.data import CuMemTag, OmniACK
 from vllm_omni.engine.messages import AddCompanionRequestMessage, ErrorMessage
 from vllm_omni.entrypoints.async_omni import CACHE_RESET_TIMEOUT_S, AsyncOmni
+from vllm_omni.entrypoints.openai.realtime.connection import OpenAIFullDuplexConnection
 
 pytestmark = [pytest.mark.core_model]
 
@@ -364,25 +365,33 @@ def test_sleep_waits_for_in_flight_generate_admission():
 @pytest.mark.cpu
 @pytest.mark.parametrize(("level", "stage_ids"), [(1, [0]), (2, None)])
 @pytest.mark.parametrize("legacy", [False, True])
-def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy):
+@pytest.mark.parametrize(
+    ("pipeline", "source", "flag"),
+    [
+        ("MiniMaxH3ImagePipeline", "additional_config", "minimax_h3_retain_resident_cores"),
+        ("Magi2VideoPipeline", "custom_pipeline_args", "magi2_dlo_retain_resident"),
+        ("Magi2VideoPipeline", "additional_config", "magi2_dlo_retain_resident"),
+    ],
+)
+def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy, pipeline, source, flag):
     from vllm_omni.config.config_factory import StageConfigFactory
 
     async def run() -> None:
         omni = _make_omni(stage_types=["diffusion", "llm"])
         options = {
-            "model_class_name": "MiniMaxH3ImagePipeline",
-            "additional_config": {"minimax_h3_retain_resident_cores": True},
+            "model_class_name": pipeline,
+            source: {flag: True},
         }
         if legacy:
             # Legacy stages can leave the pipeline class for the worker to resolve.
-            omni.engine.stage_configs[0].engine_args = {"additional_config": options["additional_config"]}
+            omni.engine.stage_configs[0].engine_args = {source: options[source]}
         else:
             stage = StageConfigFactory.create_typed_default_diffusion("unused", options).stage_by_id(0)
             omni.engine.stage_configs[0] = stage
 
         pending = asyncio.get_running_loop().create_future()
         omni._pending_submits = {"queued": pending}
-        with pytest.raises(ValueError, match="minimax_h3_retain_resident_cores.*sleep"):
+        with pytest.raises(ValueError, match=f"{flag}.*sleep"):
             await omni.sleep(level=level, stage_ids=stage_ids)
 
         assert omni._generation_admission_ready()
@@ -1560,7 +1569,8 @@ def test_abort_revokes_queue_parked_submit():
 
 
 @pytest.mark.cpu
-def test_revoked_submit_finishes_generate_as_abort():
+@pytest.mark.parametrize("realtime", [False, True])
+def test_revoked_submit_finishes_generate_as_abort(realtime: bool):
     """pause/sleep/abort revoking a parked submit must end generate() with a
     finished abort output — not a CancelledError the caller never asked for
     (the abort-retry RL client gathers over rollout batches, and a cancelled
@@ -1586,7 +1596,8 @@ def test_revoked_submit_finishes_generate_as_abort():
         submit_parked = asyncio.Event()
 
         async def parked_submit(*args, **kwargs):
-            await submit_parked.wait()
+            submit_parked.set()
+            await asyncio.Event().wait()
 
         omni.engine.add_request_async = parked_submit
 
@@ -1601,20 +1612,39 @@ def test_revoked_submit_finishes_generate_as_abort():
         omni._process_orchestrator_results = drain_until_finished
 
         outputs: list = []
+        prompt = {
+            "type": "multimodal",
+            "prompt_token_ids": [1],
+            "mm_hashes": {"audio": ["old", "new"]},
+            "mm_kwargs": {"audio": [None, object()]},
+        }
+        renderer = MagicMock()
+        if realtime:
+            connection = object.__new__(OpenAIFullDuplexConnection)
+            connection.chat_handler = SimpleNamespace(renderer=renderer)
+            submitted, cleanup = connection._track_mm_submission(prompt)
+        else:
+            submitted = asyncio.get_running_loop().create_future()
+        assert submitted is not None
 
         async def consume() -> None:
-            async for output in omni.generate("hi", sampling_params_list=[SimpleNamespace(max_tokens=1)]):
+            async for output in omni.generate(
+                prompt, sampling_params_list=[SimpleNamespace(max_tokens=1)], submitted=submitted
+            ):
                 outputs.append(output)
 
         task = asyncio.create_task(consume())
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(submit_parked.wait(), timeout=5)
         assert not task.done()
         assert len(omni._pending_submits) == 1
 
-        # pause_generation(mode="abort")/sleep()/abort() revoke the parked submit.
-        for pending in list(omni._pending_submits.values()):
-            pending.cancel()
+        await omni.pause_generation(mode="abort", clear_cache=False)
         await asyncio.wait_for(task, timeout=2)
+        assert await asyncio.wait_for(submitted, timeout=2) is None
+        if realtime:
+            cleanup()
+            cleanup()
+            renderer.queue_mm_cache_invalidations.assert_called_once_with(["new"])
 
         assert outputs, "revoked submit produced no terminal output"
         assert outputs[-1].finished

@@ -176,6 +176,10 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="image",
         attention_mask_free=True,
     ),
+    "PH3ImageModularPipeline": DiffusionModelMetadata(
+        final_output_type="image",
+        attention_mask_free=True,
+    ),
     # TaoMate-H3 is a text-prompted streaming model on the MiniMax-H3 packed
     # layout; alignment padding is a second packed document, as for H3.
     "TaoMateH3Pipeline": DiffusionModelMetadata(
@@ -202,6 +206,16 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
+        final_output_type="video",
+    ),
+    # The released MAGI-2: a first frame plus ordered image / video / audio
+    # references (``ref_N`` in the prompt); MAX_REFERENCE_IMAGES in
+    # magi2/references.py, and one more image for the first frame.
+    "Magi2VideoPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        supports_latent_mask_editing=True,
+        max_multimodal_image_inputs=51,
+        supports_mixed_reference_inputs=True,
         final_output_type="video",
     ),
     "KyutaiAuraPipeline": DiffusionModelMetadata(

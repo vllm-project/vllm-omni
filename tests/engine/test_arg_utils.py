@@ -128,6 +128,41 @@ def test_default_stage_id_is_concrete_int():
     assert cfg.stage_id == 0
 
 
+@pytest.mark.parametrize(
+    ("is_npu", "arch", "defer", "checkpoint_quant"),
+    [
+        (True, "HunyuanImage3ForCausalMM", True, None),
+        (True, "HunyuanImage3ForCausalMM", True, "ascend"),
+        (False, "HunyuanImage3ForCausalMM", False, None),
+        (True, "OtherModel", False, None),
+    ],
+)
+def test_hunyuan_ascend_moe_quantization(monkeypatch, tmp_path, is_npu, arch, defer, checkpoint_quant):
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: is_npu)
+    monkeypatch.setattr(OmniEngineArgs, "_ensure_omni_models_registered", lambda self: None)
+    args = OmniEngineArgs(
+        model=str(tmp_path),
+        model_arch=arch,
+        model_stage="AR",
+        quantization_config={"moe": {"weight": "int8_per_channel_static"}},
+    )
+    recipe = args.quantization_config
+    assert recipe is not None
+
+    def build_config(engine_args):
+        assert engine_args.quantization_config is (None if defer else recipe)
+        return SimpleNamespace(quantization=checkpoint_quant, quantization_config=engine_args.quantization_config)
+
+    monkeypatch.setattr(EngineArgs, "create_model_config", build_config)
+    monkeypatch.setattr(OmniModelConfig, "from_vllm_model_config", lambda model_config, **kwargs: model_config)
+    if checkpoint_quant:
+        with pytest.raises(ValueError, match="floating-point checkpoint weights"):
+            args.create_model_config()
+    else:
+        assert args.create_model_config().quantization_config is recipe
+    assert args.quantization_config is recipe
+
+
 def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
     """Keep pipeline-owned model fields intact through the engine adapter."""
     captured: dict[str, object] = {}
@@ -161,12 +196,14 @@ def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
         stage_id=1,
         requires_full_payload_input=True,
         supports_resumable_speech=True,
+        supports_local_pd_rotation=True,
         scheduling_metadata_adapter="pipeline.Adapter",
         worker_cls="test_connector_worker.ConnectorWorker",
     ).create_model_config()
 
     assert captured["requires_full_payload_input"] is True
     assert captured["supports_resumable_speech"] is True
+    assert captured["supports_local_pd_rotation"] is True
     assert captured["scheduling_metadata_adapter"] == "pipeline.Adapter"
 
 
@@ -316,6 +353,7 @@ def test_compute_hash_is_stable_across_launches(stage_id):
 def test_scheduler_window_policy_preserves_the_model_compile_key():
     config = OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config()
     assert "scheduler_window_policy" not in config.model_config.compile_factors()
+    assert "supports_local_pd_rotation" not in config.model_config.compile_factors()
     original = hash_config(config)
     config.model_config.scheduler_window_policy = (
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
