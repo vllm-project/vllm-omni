@@ -620,10 +620,6 @@ async def test_speech_bridge_interrupt(config, monkeypatch):
 
     deploy = load_deploy_config(get_deploy_config_path("llada3_live_speech.yaml"))
     assert len(merge_pipeline_deploy(pipeline, deploy)) == 2
-    batch = load_deploy_config(get_deploy_config_path("llada3_live_speech_batch.yaml"))
-    assert batch.duplex_session.max_sessions == 4
-    assert [s.max_num_seqs for s in batch.stages] == [4, 4]
-    assert len(merge_pipeline_deploy(pipeline, batch)) == 2
     plugin = load_duplex_plugin(pipeline.duplex_plugin, lambda *args: "audio" if args[0] is not None else None)
     plugin.configure_pipeline(pipeline)
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: Tokenizer())
@@ -704,23 +700,56 @@ def test_duplex_mel_wire_roundtrip(config):
             apply_audio(Encoder(), torch.nn.Identity(), embeds, dict(payload, mel=broken), 0)
 
 
-def test_thinker_packed_row_routing():
-    from vllm_omni.model_executor.models.llada3_live.thinker import LLaDA3LiveForConditionalGeneration as Thinker
+@pytest.mark.parametrize("sessions", [1, 4])
+def test_native_speech_deploy(sessions):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
+    from vllm_omni.model_executor.models.llada3_live.pipeline import LLADA3_LIVE_SPEECH_PIPELINE
 
-    calls = []
+    name = "llada3_live_speech_batch.yaml" if sessions > 1 else "llada3_live_speech.yaml"
+    deploy = load_deploy_config(get_deploy_config_path(name))
+    stages = merge_pipeline_deploy(LLADA3_LIVE_SPEECH_PIPELINE, deploy)
+    assert deploy.duplex_session.max_sessions == sessions
+    thinker, talker = [stage.yaml_engine_args for stage in stages]
+    assert thinker["max_num_seqs"] == talker["max_num_seqs"] == sessions
+    assert not thinker["enforce_eager"]
+    assert thinker["max_model_len"] == 4096
+    graphs = thinker["compilation_config"]
+    assert graphs["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+    assert graphs["decode_cudagraph_capture_request_sizes"] == list(range(1, sessions + 1))
+    for n in range(1, sessions + 1):
+        assert {17 * n, 18 * n}.issubset(graphs["prefill_cudagraph_capture_token_sizes"])
+    assert not thinker["enable_prefix_caching"]
+    assert not thinker["async_scheduling"]
+    assert thinker["additional_config"]["llada_cuda_graphs"]
+    assert talker["additional_config"]["llada_cuda_graphs"]
 
-    def kernels(embeds, positions, split, req_id, row, offset):
-        calls.append((req_id, row, offset, positions.tolist(), split))
-        return embeds
 
-    kernels.slots = {"a": [1], "b": [2]}
-    model = SimpleNamespace(_rows=[], _parity=True, _kernels=kernels)
+def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_omni import platforms
+    from vllm_omni.model_executor.models.llada3_live import audio_graph, thinker
+
+    cls = thinker.LLaDA3LiveForConditionalGeneration
+    audio = SimpleNamespace(graphs=None, conv1=SimpleNamespace(weight=SimpleNamespace(is_cuda=True)))
+    language = Mock()
+    monkeypatch.setattr(thinker, "AudioEncoder", lambda _: audio)
+    monkeypatch.setattr(thinker, "AudioProjector", lambda _: None)
+    monkeypatch.setattr(thinker, "BailingMoeV3ForCausalLM", lambda **_: language)
+    monkeypatch.setattr(audio_graph, "AudioGraphs", Mock(return_value=object()))
+    monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    config = Mock(additional_config={"llada_cuda_graphs": True})
+    model = cls(vllm_config=config)
+    model.capture_auxiliary_graphs()
+    model.capture_auxiliary_graphs()
+    audio_graph.AudioGraphs.assert_called_once_with(audio)
+    assert audio.graphs is not None
     x = torch.arange(4)[:, None]
-    for key, size in (("b", 1), ("a", 3)):
-        Thinker.preprocess(model, x[:size], x[:size], req_id=key, llada_audio={}, _omni_is_prefill=False)
-    result = Thinker.forward(model, None, torch.tensor([99, 5, 6, 7]), inputs_embeds=x)
-    assert torch.equal(result, x)
-    assert calls == [("b", 0, 0, [99], 0), ("a", 1, 1, [5, 6, 7], 0)]
-    assert not model._rows
-    Thinker.on_requests_finished(model, {"a"})
-    assert kernels.slots == {"b": [2]}
+    for key, row in (("a", x[:1]), ("b", x[1:])):
+        model.preprocess(row, row, req_id=key, llada_audio={}, _omni_is_prefill=False)
+    positions = torch.tensor([99, 5, 6, 7])
+    assert model(None, positions, inputs_embeds=x) is language.return_value
+    language.assert_called_once_with(None, positions, None, x)
+    model.release_auxiliary_graphs()
+    assert audio.graphs is None

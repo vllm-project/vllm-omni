@@ -55,7 +55,6 @@ class ThinkerSession:
             "prompt_token_ids": prefix + self.pending.ids,
             "model_intermediate_buffer": {
                 "llada_audio": {
-                    "prefix_length": len(prefix),
                     "offset": len(self.tokens) + self.pending.offset,
                     "prompt_length": len(self.tokens) + len(self.pending.ids),
                     "mel": torch.stack([*self.audio, self.pending.mel]).tolist(),
@@ -71,7 +70,6 @@ class ThinkerSession:
             "prompt_token_ids": prefix + chunk.ids,
             "model_intermediate_buffer": {
                 "llada_audio": {
-                    "prefix_length": len(prefix),
                     "offset_from_end": len(chunk.ids) - chunk.offset,
                     "mel": torch.stack([*self.audio, chunk.mel]).numpy().tobytes(),
                 }

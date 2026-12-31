@@ -1,15 +1,12 @@
 # LLaDA3.0-Live continuous speech
 
-Install vLLM-Omni with vLLM 0.36.0 and the HF dependencies of
-[inclusionAI/LLaDA3.0-Live](https://github.com/inclusionAI/LLaDA3.0-Live/tree/978590d/hf).
-Use a trusted local checkout at 978590d. Set MODEL_ROOT to the local checkpoint
-containing both thinker/ and talker/. Only the Thinker parity profile needs
-the checkout's CUDA kernels. The native Talker reads config.json, tokenizer.json
-and model.safetensors directly from talker/. It never executes checkpoint code.
-The same decoder runs in the standalone example and the Stage 1 worker.
+Install vLLM-Omni with vLLM 0.36.0 and set `MODEL_ROOT` to the local
+checkpoint containing both `thinker/` and `talker/`. All profiles use
+vLLM's BailingMoE V3 decoder. The native Talker reads config.json,
+tokenizer.json and model.safetensors directly from talker/. Neither stage
+executes checkpoint code or requires a checkout of the reference model.
 
 ```bash
-export PYTHONPATH="/path/to/LLaDA3.0-Live/hf:${PYTHONPATH}"
 python examples/offline_inference/llada3_live/speech.py "$MODEL_ROOT" \
   tests/assets/minicpmo_4_5/response_required_16k.wav reply.wav
 ```
@@ -25,15 +22,13 @@ on disconnect. Each runtime serves one conversation at a time.
 
 Pass the **thinker/** directory as the model to the engine.
 
-- `llada3_live_parity.yaml` runs greedy AR with the official arithmetic
-  kernels, TP1, eager execution, one sequence and a 4096-token context.
-  Set the same capacity on the HF reference. The final im_end of each block
-  is computed on the next input. Prefix caching and async scheduling must stay off.
-- `llada3_live_duplex.yaml` enables the Duplex Plugin with that same profile.
-  It accepts audio and emits **text only**. The example above runs Talker
-  alongside AsyncOmni in the client process. It is separate from the server.
-- `llada3_live_thinker_only.yaml` uses native Bailing kernels. BF16 rounding
-  can change later greedy decisions. Use the parity profile for comparisons.
+- `llada3_live_thinker_only.yaml` runs greedy AR with a 32768-token
+  engine limit. The standalone example caps its session at 4096 tokens.
+- `llada3_live_duplex.yaml` enables the text-only Duplex Plugin with a
+  4096-token limit. The speech profiles below use the same context limit.
+
+The final im_end of each block is computed on the next input. Keep prefix
+caching and async scheduling disabled to preserve audio and token history.
 
 The session has a fixed context limit. Start a new session before exhaustion.
 No automatic history truncation, speculative decoding or delegation execution
@@ -41,8 +36,7 @@ is enabled.
 
 ## Native two-stage Duplex session
 
-Use `llada3_live_speech.yaml` with the same checkout and local checkpoint
-layout. The Thinker runs on Stage 0. Stage 1 owns the codec backbone, temporal MTP
+Use `llada3_live_speech.yaml` with the local checkpoint. The Thinker runs on Stage 0. Stage 1 owns the codec backbone, temporal MTP
 and causal waveform decoder on GPU 0. A scheduled step emits at most one
 80 ms frame. If the next step needs text, the worker parks the request and
 retains its KV, convolution, overlap and sampling state. Interruption and
@@ -103,7 +97,11 @@ handler and call `open_session` for each client. Close each session on
 disconnect and call `engine.shutdown()` only after all clients have left.
 The default speech profile still admits one session.
 
-Stage 0 processes packed rows in order with separate KDA and MLA pages.
+Stage 0 sends the entire packed batch to vLLM's BailingMoE V3 decoder.
+vLLM handles KDA, MLA, fused MoE and all decoder cache pages. BF16
+rounding can change greedy tokens, turn boundaries and subsequent replies
+relative to the reference model.
+
 Stage 1 batches ready frames without waiting for slower clients. It captures
 graphs for batch sizes 1 through 4 and masks left padding for unequal KV
 lengths. Each request keeps its own RNG, waveform history and interrupt
@@ -112,14 +110,12 @@ to single-session execution.
 
 ### CUDA acceleration
 
-The speech profile enables model-owned graphs on both stages with
-`additional_config.llada_cuda_graphs`. Keep the engine in eager mode and
-TP at one. To compare eager execution, set this flag to false on both
-stages and retain `llada_hf_kernels: true` on Stage 0.
+The speech profiles use vLLM CUDA graphs for Bailing decode and piecewise
+graphs for prefill. To run Bailing eagerly, set `enforce_eager: true` on
+Stage 0. This leaves the audio encoder graphs enabled.
 
-Stage 0 uses the vLLM BailingMoE V3 model and scheduler cache pages.
-The parity path captures single-token decode and fixed KDA/MoE work in
-the regular audio block. Variable-width MLA stays eager. The audio encoder
+`additional_config.llada_cuda_graphs` controls audio encoder graphs on
+Stage 0 and Talker graphs on Stage 1 independently. The audio encoder
 captures each of the nine exact history lengths. Duplex sends contiguous
 FP32 Mel bytes without changing the client PCM protocol.
 
@@ -131,3 +127,13 @@ generation has already finished on the server.
 
 Set `LLADA_LIVE_SPEECH_ROOT` and run `test_llada3_live_talker_graph_replay`
 in the same test file to compare eager and graph PCM across turns.
+
+### Reference checks
+
+For test-only comparisons, add the [official HF checkout](https://github.com/inclusionAI/LLaDA3.0-Live/tree/978590d/hf)
+to `PYTHONPATH`. The optional `test_hf_continuous_parity` compares prompt
+construction and cache updates under forced tokens. With `LLADA_LIVE_MODEL`
+and `LLADA_LIVE_WAV` set, `test_llada3_live_greedy` checks exact per-block
+outputs against HF. This strict diagnostic can fail when native BF16
+decoding diverges. Use `test_llada3_live_speech_interrupt` for native
+continuous conversation and interruption coverage.

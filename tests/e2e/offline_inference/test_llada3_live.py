@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in greedy parity with a local Thinker and a 16 kHz mono PCM16 WAV.
+"""Opt-in strict HF comparison with a native Thinker and a 16 kHz mono PCM16 WAV.
 
 Put the official LLaDA3.0-Live/hf directory on PYTHONPATH and set
 LLADA_LIVE_MODEL to the thinker/ directory and LLADA_LIVE_WAV to a recording.
@@ -61,7 +61,7 @@ async def test_llada3_live_greedy():
         for frame in frames:
             yield frame, ""
 
-    engine = AsyncOmni(model=path, deploy_config=get_deploy_config_path("llada3_live_parity.yaml"))
+    engine = AsyncOmni(model=path, deploy_config=get_deploy_config_path("llada3_live_thinker_only.yaml"))
     try:
         count = 0
         async with asyncio.timeout(180):

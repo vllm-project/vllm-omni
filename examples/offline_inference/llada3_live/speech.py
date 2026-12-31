@@ -37,7 +37,7 @@ async def main(args):
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
     config = AutoConfig.from_pretrained(path, local_files_only=True, trust_remote_code=False)
     session = ThinkerSession(config, tokenizer, capacity=4096)
-    deploy = Path(vllm_omni.__file__).parent / "deploy/llada3_live_parity.yaml"
+    deploy = Path(vllm_omni.__file__).parent / "deploy/llada3_live_thinker_only.yaml"
     with wave.open(str(args.input), "rb") as source:
         if (source.getframerate(), source.getnchannels(), source.getsampwidth()) != (16000, 1, 2):
             raise ValueError("Expected 16 kHz mono PCM16 WAV")
