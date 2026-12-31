@@ -224,15 +224,30 @@ supported; submit the full prompt timeline in `session.start` and send
 
 ### Preparation
 
-Follow [Environment](#environment) and
-[Prepare a local snapshot](#prepare-a-local-snapshot) to assemble the Avatar
-Mini INT8 snapshot, download the
-[official example assets](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets),
-and export both local paths before starting the server and client:
+Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)
+to expose all eight Ascend NPUs (`0`–`7`) to the Ascend container with `av`,
+`soundfile`, `websockets`, and `ffmpeg`/`ffprobe` available. Review the
+[Vidu S3 Community Model License](../../vllm_omni/diffusion/models/vidu_s3/LICENSE.model.txt),
+accept the Gemma terms for `google/t5gemma-9b-9b-prefixlm-it`, and authenticate
+with `hf auth login`, then download the Avatar Mini INT8 snapshot and official
+sample inputs into local directories:
 
 ```bash
-export VIDU_MODEL=/path/to/Vidu-S3
-export VIDU_ASSETS=/path/to/Vidu-S3-assets
+export VIDU_MODEL="$PWD/vidu-s3"
+export VIDU_ASSETS="$PWD/vidu-s3-assets"
+mkdir -p "$VIDU_MODEL" "$VIDU_ASSETS"
+
+hf download GensPI/Vidu-S3 --local-dir "$VIDU_MODEL" \
+  --include 'model_index.json' 'lightvae/*' 'avatar-mini/backbone/quantized/*' \
+  'refiner/avatar/quantized/*' 'audio_vae/*'
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$VIDU_MODEL/local/video_vae"
+hf download google/t5gemma-9b-9b-prefixlm-it --local-dir "$VIDU_MODEL/local/text_encoder"
+hf download facebook/wav2vec2-base-960h --local-dir "$VIDU_MODEL/local/wav2vec"
+
+for f in avatar_example_image.png avatar_example_audio.wav avatar_example_prompt.json; do
+  curl -fsSL "https://raw.githubusercontent.com/shengshu-ai/Vidu-S3/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets/$f" \
+    -o "$VIDU_ASSETS/$f"
+done
 ```
 
 ### Start the server
@@ -265,7 +280,7 @@ session and inspect the saved MP4:
 
 ```bash
 python3 examples/online_serving/streaming_video_generation/streaming_video_client.py \
-  --host 127.0.0.1 --port 8000 --model vidu-s3-mini --no-helios-distilled-preset \
+  --host 127.0.0.1 --port 8000 --model vidu-s3-mini \
   --prompt "$(cat "$VIDU_ASSETS/avatar_example_prompt.json")" \
   --num-frames 721 --fps 24 --seed 42 \
   --extra-params "{\"image_path\":\"$VIDU_ASSETS/avatar_example_image.png\",\"audio_path\":\"$VIDU_ASSETS/avatar_example_audio.wav\",\"backbone_resolution\":\"384\",\"video_codec_options\":{\"preset\":\"ultrafast\",\"tune\":\"zerolatency\",\"threads\":\"4\"}}" \
