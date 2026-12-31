@@ -35,6 +35,7 @@ th {
 | `Alpamayo2EdgePolicy` + `Alpamayo2EdgePipeline` | Alpamayo 2 Edge | `nvidia/Alpamayo2-Edge` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/NVIDIA/Alpamayo2-Edge-H100.md) |
 | `Alpamayo2SuperPolicy` + `Alpamayo2SuperPipeline` | Alpamayo 2 Super | `nvidia/Alpamayo2-Super` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/NVIDIA/Alpamayo2-Super-H200.md) |
 | `Gr00tN1d7Pipeline` | GR00T N1.7 | `nvidia/GR00T-N1.7-3B` | ✅︎ | | | ✅︎ | — |
+| `HYV3SpeechForCausalLM` | [Hy-SimulMT](hy_simulmt.md) (speech translation) | `tencent/Hy-SimulMT-30B-A3B` | BF16 serving verified on an H200-class GPU. [Exact match on 1 of 4 clips](https://github.com/vllm-project/vllm-omni/pull/12827#issuecomment-8147038553) | | | | [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-SimulMT.md) |
 | `HunyuanImage3ForCausalMM` | HunyuanImage3.0 (DiT-only) | `tencent/HunyuanImage-3.0`, `tencent/HunyuanImage-3.0-Instruct` | ✅︎ | ✅︎ | ✅︎ | ✅︎ | — |
 | `QwenImagePipeline` | Qwen-Image | `Qwen/Qwen-Image` | ✅︎ | | | ✅︎ | [Published](https://recipes.vllm.ai/Qwen/Qwen-Image) |
 | `MiniMaxH3ImagePipeline` | MiniMax-H3-Image (text-to-image and editing, MI325X and MI350X) | `MiniMaxAI/MiniMax-H3-Image` | | ✅︎ | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3-Image-AMD.md) |
@@ -95,6 +96,7 @@ th {
 | `InvokerRenderPipeline` | Invoker-Render 1.0 proxy-to-video renderer (offline, file serving, and realtime streaming) | `inclusionAI/invoker-render-1.0` | Experimental | | | | [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/inclusionAI/Invoker-Render-H200.md) |
 | `Magi2Pipeline` | MAGI-2 native Preview-stage T2VA and I2VA (272p/540p) | `sand-ai/MAGI-2-preview` | ✅︎ | | ✅︎ | ✅︎ | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md) |
 | `DreamZeroPipeline` | DreamZero-DROID | `GEAR-Dreams/DreamZero-DROID` | ✅︎ | ✅︎ | ✅︎ | ✅︎ | — |
+| `DM1FlashPipeline` | DM1-Flash PiperX dual-arm TCP actions | `Dexmal/DM1-Flash` | Experimental | | | | [Recipe](gh-file:recipes/Dexmal/DM1-Flash-H200.md) |
 | `Pi0Pipeline` | π0 (Pi-Zero) VLA | `lerobot/pi0_base` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/lerobot/Pi0.md) |
 | `Pi05Pipeline` | π0.5 VLA | `lerobot/pi05_base` | ✅︎ | ✅︎ (MI325X online) | | ✅︎ | [H100](https://github.com/vllm-project/vllm-omni/blob/main/recipes/lerobot/Pi05.md), [AMD](https://github.com/vllm-project/vllm-omni/blob/main/recipes/lerobot/Pi05-AMD.md) |
 | `Sam3Pipeline` | SAM 3 / SAM 3.1 promptable image segmentation; SAM 3 video concept segmentation and tracking | `facebook/sam3.1`, `facebook/sam3` | ✅︎ | | | | [Image](https://github.com/vllm-project/vllm-omni/blob/main/recipes/facebook/SAM3.1-H200.md), [Video](https://github.com/vllm-project/vllm-omni/blob/main/recipes/facebook/SAM3-Video-H200.md) |
@@ -162,7 +164,7 @@ th {
 | `VoxtralTTSForConditionalGeneration` | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` | ✅︎ | ✅︎ | | | — |
 | `CovoAudioForConditionalGeneration` | Covo-Audio-Chat | `tencent/Covo-Audio-Chat` | ✅︎ | | | ✅︎ | — |
 | `MiniCPMO45OmniForConditionalGeneration` | MiniCPM-o 4.5 | `openbmb/MiniCPM-o-4_5` | ✅︎ | | ✅︎ | | [General](gh-file:recipes/OpenBMB/MiniCPM-o-4_5.md) · [950DT](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-NPU-950DT.md) |
-| `MiniCPMO55OmniForConditionalGeneration` | MiniCPM-o 5.5 (realtime duplex) | `openbmb/MiniCPM-o-5_5` | Experimental | | | | [H100](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) · [910B2](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md) · [950DT](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-950DT.md) |
+| `MiniCPMO55OmniForConditionalGeneration` | MiniCPM-o 5.5 (realtime duplex) | `openbmb/MiniCPM-o-5_5` | Experimental | | | | [H100](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) · [A100](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-A100.md) · [910B2](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md) · [950DT](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-950DT.md) · [RTX PRO 6000](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-RTX-PRO-6000.md) |
 | `MiniCPMO45OmniForConditionalGeneration` | Sage-Interaction (full duplex with native `<\|delegate\|>` over `/v1/realtime?duplex=1`) | `internlm/Sage-Interaction` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/InternLM/Sage-Interaction.md) |
 | `RealtimeVenusOmni` (MiniCPM-o 4.5 pipeline) | Realtime-Venus Omni | `inclusionAI/Realtime-Venus` (Omni subdirectory) | ✅︎ | | | | [Recipe](gh-file:recipes/inclusionAI/Realtime-Venus.md) |
 | `PersonaPlexTalkerForConditionalGeneration` | PersonaPlex (full duplex, 24 kHz speech in/out over `/v1/realtime?duplex=1`) | `nvidia/personaplex-7b-v1` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/NVIDIA/PersonaPlex.md) |

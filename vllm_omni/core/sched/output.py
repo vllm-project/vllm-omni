@@ -157,7 +157,11 @@ class OmniChunkCommit:
 
 @dataclass
 class OmniSchedulerOutput(SchedulerOutput):
-    """Scheduler output with omni-specific transfer metadata."""
+    """Scheduler output with omni-specific transfer metadata.
+
+    ``parked_duplex_req_ids`` identifies temporary Stage 0 row releases in
+    ``preempted_req_ids``, including sessions with an append already queued.
+    """
 
     finished_requests_needing_kv_transfer: dict[str, dict] = field(default_factory=dict)
     pending_input_registrations: list[OmniChunkRecvHandle] = field(default_factory=list)
@@ -175,3 +179,4 @@ class OmniSchedulerOutput(SchedulerOutput):
     duplex_carry_ops: list[WindowOperation] = field(default_factory=list)
     #: Atomic hybrid (KV + GDN/Mamba) checkpoint save/restore/release ops.
     omni_checkpoint_ops: list[HybridCheckpointOp] = field(default_factory=list)
+    parked_duplex_req_ids: set[str] = field(default_factory=set)

@@ -13,10 +13,12 @@ from tests.engine.duplex.test_session_runner_nemotron_voicechat import (
     error_codes,
     errors,
     generation,
+    open_nemotron_harness,
     open_timed_harness,
     output_item,
     prepare,
 )
+from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallOrigin, ToolCallState
@@ -34,12 +36,14 @@ async def test_plugin_gets_trusted_context_without_changing_native_candidate_or_
         assert origin.name and isinstance(origin.arguments, str)
         hints = {"name": "forged_name", "arguments": '{"forged":true}'} if forged_hints else {}
         submitted = output_item(call_id, **hints)
+        if forged_hints:
+            submitted["overlapped"] = True
         seen = []
         real_convert = h.runner.plugin.runtime_config_for_function_output
 
         def convert(config, current, prepared, **kwargs):
             seen.append(deepcopy(prepared))
-            expected_native_candidate = real_convert(config, deepcopy(current), submitted, **kwargs)
+            expected_native_candidate = real_convert(config, deepcopy(current), output_item(call_id, **hints), **kwargs)
             candidate = real_convert(config, current, prepared, **kwargs)
             assert candidate == expected_native_candidate
             # A plugin's writes to its preparation copy must not rewrite the
@@ -51,6 +55,7 @@ async def test_plugin_gets_trusted_context_without_changing_native_candidate_or_
         monkeypatch.setattr(h.runner.plugin, "runtime_config_for_function_output", convert)
         events = await h.run(commands.CreateItem(item=submitted))
         assert error_codes(events) == []
+        assert "overlapped" not in seen[0]
         assert seen[0].get("name") == origin.name
         assert seen[0].get("arguments") == origin.arguments
         assert seen[0]["call_id"] == call_id
@@ -156,3 +161,32 @@ async def test_missing_context_refusals_preserve_the_original_deadline(monkeypat
         assert error_codes(await answer(h, call_id)) == ["invalid_function_call_output"]
         # One notice for each call that timed out; no refused result was queued.
         assert generation(h) == 2
+
+
+@pytest.mark.asyncio
+async def test_undeclared_tool_names_reach_the_client_and_can_be_declined(monkeypatch):
+    async def decline(h, call_id):
+        item = next(
+            event.item
+            for event in h.events
+            if event.type == "response.output_item.done" and event.item.get("call_id") == call_id
+        )
+        assert item["name"] == "lookup"
+        call = h.runner.tool_calls.record(call_id)
+        assert call.origin.name == "lookup"
+        assert call.state is ToolCallState.PENDING
+        events = await h.run(commands.CancelFunctionCall(call_id=call_id, reason="failed"))
+        assert not error_codes(events)
+        assert call.state is ToolCallState.CANCELLED
+
+    tools = {"realtime_tools": [{"type": "function", "name": "get_time", "parameters": {"type": "object"}}]}
+    async with open_nemotron_harness(monkeypatch, extra_body=tools) as h:
+        await decline(h, await prepare(h))
+
+    h = await open_qwen(extra_body=tools)
+    try:
+        h.session.append_history_message({"role": "user", "content": "Look this up"})
+        await _publish_call(h, "probe", name="lookup")
+        await decline(h, "probe")
+    finally:
+        await h.manager.shutdown()

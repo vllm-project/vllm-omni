@@ -89,6 +89,12 @@ def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[s
         if not stage.final_output:
             continue
 
+        if (
+            stage.is_comprehension
+            and stage.final_output_type == "text"
+            and stage.stage_pipeline_config.supports_transcription
+        ):
+            tasks.add("transcription")
         output_types = {stage.final_output_type}
         audio_task = "speech"
         if isinstance(stage, VllmOmniDiffusionStageConfig):

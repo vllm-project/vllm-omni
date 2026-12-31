@@ -1944,7 +1944,7 @@ class DuplexSessionRunner:
             candidate = self.plugin.runtime_config_for_abandoned_tool_call(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
-                ToolCallAbandonment(settlement.origin, reason),
+                ToolCallAbandonment(settlement.origin, reason, overlapped=settlement.overlapped),
                 history_len=len(session.history),
             )
             if candidate is not None:
@@ -4046,7 +4046,10 @@ class DuplexSessionRunner:
                 unanswered_source_ids=unanswered_source_ids,
             )
             return
-        if session.capabilities.supports_text_only_turn:
+        if (
+            session.capabilities.supports_text_only_turn
+            or session.capabilities.function_call_output_continuation == "client_response_create"
+        ):
             runtime = session.runtime_config
             updated = self.plugin.prune_tool_followups(runtime, history_source_ids=session.history_source_ids)
             if updated is not None:
