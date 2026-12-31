@@ -520,6 +520,7 @@ class _CudaKStepBankEntry:
     state: dict
     slot: int
     signature: tuple | None = None
+    penalty_prefix: tuple[int, ...] = ()
 
 
 class _CudaKStepRequestBank:
@@ -629,12 +630,14 @@ def _cuda_kstep_pinned_buffer(model: Any, frames: int, rows: int) -> torch.Tenso
     cache = getattr(model, "_cuda_kstep_pinned", None)
     if cache is None:
         cache = model._cuda_kstep_pinned = {}
-    key = (frames, rows)
+    # Single-frame prefill is not captured. Its previous copy has been
+    # consumed before we get here, so all widths can share one buffer.
+    key = (frames, 0 if frames == 1 else rows)
     pinned = cache.get(key)
-    if pinned is None:
+    if pinned is None or pinned.shape[1] < rows:
         pinned = torch.empty(frames, rows, 3, dtype=torch.long, pin_memory=True)
         cache[key] = pinned
-    return pinned
+    return pinned if pinned.shape[1] == rows else pinned[:, :rows]
 
 
 def _apply_cuda_kstep_host_frames(
@@ -2406,7 +2409,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if workspace is None:
                 workspace = TalkerCudaKStepState.allocate(rows, int(frames), target)
                 cache[key] = workspace
-            workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
+            if workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude):
+                self._warmed_codec_prelude = (workspace.history.device, self._codec_eos_id)
         if target.type == "cuda" and torch.version.hip is None:
             from .ops.talker_frame_io import warmup_frame_io
 
@@ -2438,7 +2442,25 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
 
     def kstep_rows_ready(self, request_ids: Sequence[str]) -> bool:
         """Return whether every request has sampled its first codec frame."""
-        return all(self._request_audio_states.get(req_id, {}).get("step", 0) > 0 for req_id in request_ids)
+        states = self._request_audio_states
+        if all(states.get(req_id, {}).get("step", 0) > 0 for req_id in request_ids):
+            return True
+        # CUDA has committed the first frame, but its host counters are deferred
+        # until the next execute_model. Never wait on the copy just to draft.
+        pending = getattr(self, "_cuda_kstep_pending", None)
+        if pending is None:
+            return False
+        _, _, frames, rows, ids, *_ = pending
+        if frames <= 0:
+            return False
+        submitted = dict(zip(ids, rows))
+        retiring = getattr(self, "_deferred_cleanup_ids", ())
+        return all(
+            (state := states.get(req_id)) is not None
+            and req_id not in retiring
+            and (state.get("step", 0) > 0 or submitted.get(req_id) is state)
+            for req_id in request_ids
+        )
 
     def prepare_kstep_inputs(
         self,
@@ -2738,6 +2760,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         workspace = cache.get(key)
         if workspace is None:
             workspace = TalkerCudaKStepState.allocate(len(infos), frames, hidden.device)
+            # The prelude runs on one frame of float32 logits. Batch size only
+            # changes the launch grid, so reuse the successful decode warmup.
+            warmed = getattr(self, "_warmed_codec_prelude", None)
+            if frames == 1 and not native and warmed == (hidden.device, self._codec_eos_id):
+                workspace._native_prelude_eos = self._codec_eos_id
             cache[key] = workspace
         workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
         device = hidden.device
@@ -2777,6 +2804,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                         history = []
                     if isinstance(codes, torch.Tensor) and codes.numel():
                         history = codes.reshape(-1)[-HISTORY_WINDOW:].tolist()
+                        if not native:
+                            # A per-row step invalidates the device bank. The seed
+                            # affects repetition penalties but is not emitted audio.
+                            entry.penalty_prefix = tuple(history)
+                elif entry.penalty_prefix:
+                    history = [*entry.penalty_prefix, *history][-HISTORY_WINDOW:]
                 refresh.append((entry.slot, signature, [int(token) for token in history]))
                 entry.signature = signature
             temperature = _codec_float_param(state, "codec_temperature", self._codec_temperature)

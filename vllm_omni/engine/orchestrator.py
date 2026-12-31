@@ -833,6 +833,8 @@ class OrchestratorBase:
         """Read messages from the main thread via request_async_queue."""
         burst = 0
         while True:
+            if burst and self.request_async_queue.empty():
+                burst = 0
             msg = await self.request_async_queue.get()
             msg_type = msg.type
 
@@ -1844,6 +1846,7 @@ class OrchestratorBase:
                         drained = 0
                         await asyncio.sleep(0)
                 else:
+                    drained = 0
                     if pending_get is None:
                         pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
                     done, _ = await asyncio.wait(

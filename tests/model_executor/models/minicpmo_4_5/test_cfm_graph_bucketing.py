@@ -454,6 +454,8 @@ def test_companion_precapture_respects_capacity_and_memory(monkeypatch, limit, r
 
     def capture(self, *, graph_batch, query_cap, offset, x, **kw):
         key = wrapper._graph_key(graph_batch, query_cap, offset, x)
+        if self is wrapper:
+            self._stats["captures"] += 1
         self._cache[key] = ()
         return key
 
@@ -472,7 +474,7 @@ def test_companion_precapture_respects_capacity_and_memory(monkeypatch, limit, r
         return (create.call_count * (cost or 0), 0)
 
     monkeypatch.setattr(graphs, "_memory_snapshot", snapshot)
-    wrapper.precapture(
+    captured = wrapper.precapture(
         offsets=[100, 150],
         steady=150,
         channels=4,
@@ -481,6 +483,7 @@ def test_companion_precapture_respects_capacity_and_memory(monkeypatch, limit, r
         startup_batch_limit=limit,
         max_graph_bytes=1024,
     )
+    assert captured == 16 + retained
     assert len(wrapper._cache) == 16
     assert wrapper.stats_snapshot()["cache_size"] == 16 + retained
     discarded = int(cost is None or cost > 1024)

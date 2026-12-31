@@ -108,15 +108,23 @@ def test_default_is_event_driven_loop(monkeypatch, value, expected) -> None:
 @pytest.mark.parametrize("types", [("add_request",), ("streaming_update",), ("add_request", "streaming_update")])
 async def test_backlogged_admission_yields_to_output_reader(event_driven, types):
     queue: asyncio.Queue[SimpleNamespace | ShutdownRequestMessage] = asyncio.Queue()
-    for i in range(16):
-        queue.put_nowait(SimpleNamespace(type=types[i % len(types)], index=i))
-    queue.put_nowait(ShutdownRequestMessage())
+    queue.put_nowait(SimpleNamespace(type=types[0], index=-1))
+
+    def enqueue_burst():
+        for i in range(16):
+            queue.put_nowait(SimpleNamespace(type=types[i % len(types)], index=i))
+        queue.put_nowait(ShutdownRequestMessage())
+
     admitted = []
     progress = []
 
     async def dispatch(msg):
         if isinstance(msg, ShutdownRequestMessage):
             return False
+        if msg.index == -1:
+            # Let the handler block on an empty queue before the next burst.
+            asyncio.get_running_loop().call_soon(enqueue_burst)
+            return True
         admitted.append(msg.index)
         if len(admitted) == 1:
             asyncio.get_running_loop().call_soon(lambda: progress.append(len(admitted)))

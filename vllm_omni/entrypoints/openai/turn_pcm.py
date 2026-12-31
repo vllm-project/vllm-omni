@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Bounded decoding of mono PCM16 reference clips for Turn requests."""
 
+import binascii
 import struct
 
 import numpy as np
@@ -23,11 +24,16 @@ def decode_pcm_reference(connector: MediaConnector, uri: str) -> tuple[np.ndarra
         or connector.decoded_budget is not None
     ):
         return None
-    audio = AudioMediaIO()
     encoded = uri[len(_PREFIX) :]
-    audio._validate_base64_size(encoded)
-    data = pybase64.b64decode(encoded, validate=True)
-    audio._validate_encoded_size(len(data))
+    limit = AudioMediaIO().get_max_bytes()
+    if limit is not None and len(encoded) > 4 * ((limit + 2) // 3):
+        return None
+    try:
+        data = pybase64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if limit is not None and len(data) > limit:
+        return None
     if len(data) < _HEADER.size:
         return None
     rate = int.from_bytes(data[24:28], "little")

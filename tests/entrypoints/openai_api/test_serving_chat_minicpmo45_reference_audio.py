@@ -31,6 +31,7 @@ def test_turn_pcm_matches_connector_and_respects_limits(monkeypatch):
 
     import pybase64
     from vllm import envs
+    from vllm.multimodal.media.audio import AudioMediaIO
     from vllm.multimodal.media.connector import MediaConnector
 
     from vllm_omni.entrypoints.openai.turn_pcm import decode_pcm_reference
@@ -54,7 +55,12 @@ def test_turn_pcm_matches_connector_and_respects_limits(monkeypatch):
     assert tagged_pcm is not None
     np.testing.assert_array_equal(tagged_pcm[0], expected)
     assert decode_pcm_reference(connector, uri[:-4]) is None
+    assert decode_pcm_reference(connector, uri[:-1] + "!") is None
     assert decode_pcm_reference(MediaConnector(media_io_kwargs={"audio": {"audio_backend": "soundfile"}}), uri) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(AudioMediaIO, "get_max_bytes", lambda self: len(stream.getvalue()) - 1)
+        assert decode_pcm_reference(connector, uri) is None
+        assert decode_pcm_reference(connector, tagged_uri) is None
     monkeypatch.setattr(envs, "VLLM_MAX_AUDIO_DECODE_BYTES", 4)
     assert decode_pcm_reference(connector, uri) is None
 

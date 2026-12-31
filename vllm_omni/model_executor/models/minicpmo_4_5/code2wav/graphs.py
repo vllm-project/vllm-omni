@@ -2623,6 +2623,7 @@ class WholeEulerCFMGraphWrapper:
         x = torch.empty((1, int(channels), 1), device=self.device, dtype=self._euler_dtype)
         ensure = functools.partial(self._ensure_graph, x=x, spk_dim=int(spk_dim), fill=self._precapture_fill)
         before = self._stats["captures"]
+        retained_companions = 0
         for graph_batch, query_cap, offset in keys:
             memory_before, arena_before = _memory_snapshot(self.device), self.arena.att_bytes()
             if ensure(graph_batch=graph_batch, query_cap=query_cap, offset=offset) is None:
@@ -2684,7 +2685,8 @@ class WholeEulerCFMGraphWrapper:
                             (batch, width, offset),
                         )
                         break
-        return self._stats["captures"] - before
+                    retained_companions += 1
+        return self._stats["captures"] - before + retained_companions
 
     def replay(
         self,
