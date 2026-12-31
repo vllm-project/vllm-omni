@@ -4,17 +4,17 @@ meta:
   provider: "Qwen"
   description: "Unified text-to-image and image-conditioned generation. A 7.1B single-stream DiT with block-causal attention and an exact cross-step prefix KV cache, paired with a Qwen3-VL-8B text encoder and a 16x RGBA autoencoder."
   date_added: 2026-09-19
-  date_updated: 2026-09-19
+  date_updated: 2026-12-31
   tasks:
     - omni
   performance_headline: "One 7.1B DiT serves both text-to-image and editing; the prefix KV cache turns the text and reference-image portion of the sequence into a one-time cost instead of a per-step one"
   related_recipes:
     - Qwen/Qwen-Image
-  # Tri-state and fail-open: absent would mean "assumed to work everywhere",
-  # which claims more than leaving it out appears to. gb300 is the one profile
-  # with an end-to-end run behind it.
   hardware:
     gb300: verified
+    bw1100_144gb: supported
+  supported_variants:
+    bw1100_144gb: [bf16_hcu]
   default_hardware: gb300
 
 model:
@@ -106,6 +106,14 @@ variants:
     precision: bf16
     vram_minimum_gb: 40
     description: "Checkpoint precision. 33.1 GB of weights. Measured 34.0 GB peak on one GB300 at 1024x1024 with --vae-use-tiling (40 steps, CFG off); the contributors report ~40 GB on GB200. Sized by the repo formula (ceil(33.1 GB x 1.2) = 40), which the 34.0 GB measurement sits under."
+  bf16_hcu:
+    label: "BF16 (Hygon)"
+    precision: bf16
+    supported_hardware: [bw1100_144gb]
+    supported_frontends: [python]
+    vram_minimum_gb: 40
+    tp: 1
+    description: "Single-HCU text-to-image serving with an existing HCU/DTK installation."
   fp8:
     precision: fp8
     vram_minimum_gb: 40
@@ -117,7 +125,11 @@ variants:
 compatible_strategies:
   - single_node_tp
 
-hardware_overrides: {}
+hardware_overrides:
+  bw1100_144gb:
+    extra_env:
+      VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+    extra_args: ["--dtype", "bfloat16", "--vae-use-tiling", "--step-execution", "--max-num-seqs", "1"]
 
 strategy_overrides: {}
 
@@ -169,6 +181,16 @@ guide: |
   uv venv --python 3.12 --seed && source .venv/bin/activate
   uv pip install vllm==0.33.0 --torch-backend=cu130 && uv pip install -e .
   ```
+
+  ## Hygon BW1100 144 GB
+
+  For text-to-image generation, use one HCU in a DTK environment with
+  HCU-compatible builds of vLLM 0.33.0 and vLLM-Omni 0.33 already installed.
+  Skip the CUDA installation commands above. Select BF16 and use the
+  generated serve command. The tested diffusion backend was PyTorch SDPA.
+
+  Start with one request at a time. Use the text-to-image example below
+  with a 1024x1024 output, 40 steps and `true_cfg_scale=1.0`.
 
   ## Offline inference
 
