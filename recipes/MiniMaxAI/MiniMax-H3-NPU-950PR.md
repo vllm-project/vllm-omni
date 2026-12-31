@@ -311,15 +311,22 @@ Append to enable DiT block caching with TaylorSeer extrapolation — see the
 > on your own prompts before using it there.
 
 For the **BF16 DLO lossless configuration** on a four-card 950PR host, use the
-following first-order TaylorSeer profile **instead of the block above**; it was
-measured to keep higher fidelity than the built-in `quality="high"` preset while
-running faster:
+following first-order TaylorSeer profile **instead of the block above**; in our
+qualification below it gave higher measured fidelity than the built-in
+`quality="high"` preset (SSIM 0.9561 vs 0.9352). Its diffuse latency was also
+lower in that single run, but latency on 950PR varies strongly with temperature
+(see the notes below):
 
 ```bash
   --cache-backend cache_dit \
   --enable-cache-dit-summary \
   --cache-config '{"Fn_compute_blocks":1,"Bn_compute_blocks":0,"max_warmup_steps":4,"residual_diff_threshold":0.05,"max_continuous_cached_steps":2,"enable_taylorseer":true,"taylorseer_order":1}'
 ```
+
+On a ~86 GB HBM SKU, USP4 BF16 fits here because DLO keeps the DiT weights in
+host memory and only the active layer resides on device (see the DLO residency
+notes below). The `USP4 bf16 does not fit` note in *Known limitations* applies
+to non-DLO (resident-weight) configurations such as the Ref2VA setup above.
 
 Omit the `quality` field on requests to apply this server-level `--cache-config`;
 sending `quality=high` or `quality=lossless` overrides it per request. Order-1
@@ -331,8 +338,9 @@ with order-1 TaylorSeer dropped to SSIM 0.745 / PSNR 25.51 dB.
 ##### Four-card BF16 DLO Cache-DiT qualification evidence
 
 These are single bounded qualification runs per profile, not a benchmark sweep.
-Workload: FL2VA partition (`--task-type fl2va`), 1344x768, `num_frames=121`
-requested (124 frames aligned by the pipeline) at 24 FPS, 50 inference steps,
+Workload: FL2VA partition (`--task-type fl2va`), text-only prompt with no
+first/last frame (T2VA-style conditioning, no input image), 1344x768,
+`num_frames=121` requested (124 frames aligned by the pipeline) at 24 FPS, 50 inference steps,
 seed 2202, fixed prompt (`A cinematic shot of a red paper boat floating down a
 quiet stream.`), one request in flight. Parallelism and offload flags match the
 recommended lossless configuration above (`--usp 4`, text encoder TP 4, VAE
@@ -360,6 +368,16 @@ Evidence scope and reproducibility notes:
   container image), driver `25.7.rc1`. Startup logged an AclrtGetDeviceInfo
   driver/CANN version-mismatch warning. Re-verify latency and quality on the
   official image before treating these numbers as canonical.
+- Speedup column caveat: ratios above are single-pair diffuse-latency ratios,
+  not guaranteed speedups. Cooled runs (start max NPU temperature <=66 °C) of the
+  same order-1 profile measured 182.13 s, 196.74 s, and 216.70 s diffuse (all
+  with byte-identical output), and `high` measured 205.65 s in a separate run as
+  well as 225.04 s here, so cross-profile latencies overlap. Within a single
+  run, tqdm step-time estimates also rose from ~3.7 s/it in the first steps to
+  ~10 s/it (`lossless`), ~9 s/it (`high`), and ~8 s/it (order-1 profile) late in
+  the run; the longer-running `lossless` reference spent more time in a
+  thermally throttled state. The robust finding is the fidelity improvement at
+  identical settings, not a fixed speedup factor.
 - Thermal sensitivity on 950PR is large: in each row above, max NPU temperature
   was 64–66 °C at start and reached 98–99 °C at completion (end-of-request mean
   91.8–93.5 °C; peaks up to 106–108 °C in separate thermal traces). Under
