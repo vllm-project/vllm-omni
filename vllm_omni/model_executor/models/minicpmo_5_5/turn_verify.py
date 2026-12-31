@@ -20,6 +20,7 @@ from typing import Any
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.client_request_state import InternalAttemptCancelled
+from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID, TURN_TTS_STOP_IDS
 from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
     MINICPMO55_ARCH,
@@ -121,10 +122,15 @@ def _is_turn_tts_eligible(engine_client: Any, output_modalities: Sequence[str] |
 
 
 def _is_verify_enabled(request: Any, engine_client: Any) -> bool:
+    stage_enabled = read_bool_flag(
+        _stage0_additional_config(engine_client),
+        "minicpmo_turn_greedy_verbatim_verify",
+        False,
+    )
     ctk = getattr(request, "chat_template_kwargs", None)
-    if isinstance(ctk, Mapping) and "minicpmo_verify_draft" in ctk:
-        return bool(ctk["minicpmo_verify_draft"])
-    return bool(_stage0_additional_config(engine_client).get("minicpmo_turn_greedy_verbatim_verify", False))
+    if isinstance(ctk, Mapping):
+        return read_bool_flag(ctk, "minicpmo_verify_draft", stage_enabled)
+    return stage_enabled
 
 
 def _extract_last_user_text(messages: Any) -> str | None:

@@ -25,6 +25,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
     MINICPMO_5_5_TURN_PIPELINE,
 )
 from vllm_omni.model_executor.models.minicpmo_5_5.turn_verify import (
+    _is_verify_enabled,
     maybe_create_turn_greedy_verify_generator,
 )
 
@@ -103,15 +104,16 @@ class _FakeTokenizer:
 
 def _engine_client(
     *,
-    enabled: bool = True,
+    enabled: Any = True,
     max_model_len: int = 4096,
     pipeline_config: Any = MINICPMO_5_5_TURN_PIPELINE,
     session_mode: str = "turn",
     model_arch: str = MINICPMO55_ARCH,
     num_stages: int = 3,
 ) -> Any:
+    additional_config: dict[str, Any] = {} if enabled is None else {"minicpmo_turn_greedy_verbatim_verify": enabled}
     stage0 = SimpleNamespace(
-        runtime_config=SimpleNamespace(additional_config={"minicpmo_turn_greedy_verbatim_verify": enabled}),
+        runtime_config=SimpleNamespace(additional_config=additional_config),
         model_config=SimpleNamespace(
             max_model_len=max_model_len,
             session_mode=session_mode,
@@ -679,3 +681,52 @@ async def test_turn_verify_client_disconnect_still_records_failure():
     omni.prom_metrics.request_failed.assert_called_once()
     omni.prom_metrics.inc_requests_failed.assert_called_once_with("client_disconnect")
     assert issubclass(InternalAttemptCancelled, BaseException)
+
+
+@pytest.mark.parametrize("raw_false", [False, 0, "false", "0", "FALSE", " false "])
+def test_is_verify_enabled_parses_false_values_strictly(raw_false: Any):
+    req = _request("hi", ctk={"minicpmo_verify_draft": raw_false})
+    # Stage option unset: falsy/quoted-false request values must not enable verification.
+    assert _is_verify_enabled(req, _engine_client(enabled=None)) is False
+    # Stage option enabled: quoted-false request override must disable verification.
+    assert _is_verify_enabled(req, _engine_client(enabled=True)) is False
+    assert _is_verify_enabled(req, _engine_client(enabled="true")) is False
+    # Stage option itself parses quoted-false values strictly.
+    assert _is_verify_enabled(_request("hi"), _engine_client(enabled=raw_false)) is False
+
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+
+    def noop(prompt, sp_list):
+        raise AssertionError("generate_fn should not be called")
+
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=req,
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("raw_true", [True, 1, "true", "1", "TRUE", " true "])
+def test_is_verify_enabled_parses_true_values_strictly(raw_true: Any):
+    req = _request("hi", ctk={"minicpmo_verify_draft": raw_true})
+    assert _is_verify_enabled(req, _engine_client(enabled=None)) is True
+    assert _is_verify_enabled(req, _engine_client(enabled=False)) is True
+    assert _is_verify_enabled(_request("hi"), _engine_client(enabled=raw_true)) is True
+    # Explicit None in chat_template_kwargs falls back to the stage default.
+    none_req = _request("hi", ctk={"minicpmo_verify_draft": None})
+    assert _is_verify_enabled(none_req, _engine_client(enabled=raw_true)) is True
+
+
+@pytest.mark.parametrize("invalid", ["yes", "no", "invalid", "", 2])
+def test_is_verify_enabled_rejects_invalid_boolean_values(invalid: Any):
+    with pytest.raises(ValueError, match="minicpmo_verify_draft"):
+        _is_verify_enabled(_request("hi", ctk={"minicpmo_verify_draft": invalid}), _engine_client(enabled=False))
+    with pytest.raises(ValueError, match="minicpmo_turn_greedy_verbatim_verify"):
+        _is_verify_enabled(_request("hi"), _engine_client(enabled=invalid))
