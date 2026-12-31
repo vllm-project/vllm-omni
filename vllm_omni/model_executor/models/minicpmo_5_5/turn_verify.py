@@ -19,6 +19,7 @@ from typing import Any
 
 from vllm.logger import init_logger
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import parse_bool_flag
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID, TURN_TTS_STOP_IDS
 
 logger = init_logger(__name__)
@@ -91,9 +92,16 @@ def _stage0_supports_turn_verify(engine_client: Any) -> bool:
 
 def _is_verify_enabled(request: Any, additional_config: Mapping[str, Any]) -> bool:
     ctk = getattr(request, "chat_template_kwargs", None)
-    if isinstance(ctk, Mapping) and "minicpmo_verify_draft" in ctk:
-        return bool(ctk["minicpmo_verify_draft"])
-    return bool(additional_config.get("minicpmo_turn_greedy_verbatim_verify", False))
+    key = "minicpmo_verify_draft"
+    if isinstance(ctk, Mapping) and key in ctk:
+        value = ctk[key]
+    else:
+        key = "minicpmo_turn_greedy_verbatim_verify"
+        value = additional_config.get(key, False)
+    try:
+        return parse_bool_flag(value, key)
+    except ValueError:
+        return False
 
 
 def _extract_last_user_text(messages: Any) -> str | None:

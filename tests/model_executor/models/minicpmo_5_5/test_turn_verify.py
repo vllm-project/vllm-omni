@@ -98,7 +98,7 @@ class _FakeTokenizer:
 
 def _engine_client(
     *,
-    enabled: bool = True,
+    enabled: bool | str = True,
     max_model_len: int = 4096,
     model_arch: str = "MiniCPMO55OmniForConditionalGeneration",
     session_mode: str = "turn",
@@ -240,6 +240,32 @@ async def test_turn_verify_miss_aborts_and_falls_back():
     assert calls == [prefix + draft, prefix]
     assert len(items) == 1
     assert items[0].outputs[0].text == "ok"
+
+
+@pytest.mark.parametrize(
+    ("stage", "override", "enabled"),
+    [
+        ("false", None, False),
+        ("0", None, False),
+        ("true", None, True),
+        (True, "false", False),
+        (True, "0", False),
+        (True, "invalid", False),
+        (False, "1", True),
+    ],
+)
+def test_turn_verify_flag_precedence(stage, override, enabled):
+    ctk = {} if override is None else {"minicpmo_verify_draft": override}
+    gen = maybe_create_turn_greedy_verify_generator(
+        engine_client=_engine_client(enabled=stage),
+        request=_request("hi", ctk=ctk),
+        tokenizer=_FakeTokenizer(),
+        engine_prompt={"prompt_token_ids": [1, 2, TURN_TTS_BOS_ID]},
+        sampling_params_list=[_FakeSamplingParams()],
+        entry_stage_id=0,
+        generate_fn=lambda *_: pytest.fail("gating must not generate"),
+    )
+    assert (gen is not None) is enabled
 
 
 def test_turn_verify_gating_rejects_ineligible_requests():
