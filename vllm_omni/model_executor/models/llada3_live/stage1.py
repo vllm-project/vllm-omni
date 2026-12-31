@@ -3,6 +3,7 @@
 """GenerationModelRunner adapter for the native LLaDA Live streaming Talker."""
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -13,7 +14,15 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.utils.audio import float32_to_pcm16_bytes
 
 from .instruct import select_instruct
-from .speech_decode import SpeechDecoder
+from .speech_decode import SpeechDecoder, SpeechStream, step_batch
+
+
+@dataclass
+class _Request:
+    stream: SpeechStream | None = None
+    epoch: int = -1
+    ending: bool = False
+    pending: bool = False
 
 
 class LLaDA3LiveTalkerStage(nn.Module):
@@ -31,9 +40,8 @@ class LLaDA3LiveTalkerStage(nn.Module):
         self.path = Path(vllm_config.model_config.model).resolve().parent / "talker"
         self.device = vllm_config.device_config.device
         self._graphs = vllm_config.additional_config.get("llada_cuda_graphs", False)
-        self.owner = None
-        self.stream = None
-        self.pending = False
+        self._limit = vllm_config.scheduler_config.max_num_seqs
+        self.requests: dict[str, _Request] = {}
 
     def load_weights(self, weights):
         # The primary iterator belongs to thinker/. Read the sibling checkpoint
@@ -53,6 +61,7 @@ class LLaDA3LiveTalkerStage(nn.Module):
             warmup = self.model.begin("chinese")
             warmup.append("你好。", True)
             warmup.step()
+            self.model.warm_batches(self._limit)
             self.model.begin("english")
 
     def release_auxiliary_graphs(self):
@@ -70,56 +79,60 @@ class LLaDA3LiveTalkerStage(nn.Module):
         return model_outputs
 
     def get_pending_generation_request_ids(self):
-        return {self.owner} if self.pending else set()
+        return {key for key, req in self.requests.items() if req.pending}
 
     def on_requests_finished(self, finished_req_ids):
-        if self.owner in finished_req_ids:
-            self.stream = self.owner = None
-            self.pending = False
+        for key in finished_req_ids:
+            self.requests.pop(key, None)
 
-    def _step(self, unit):
-        if not self.pending:
-            self.epoch = unit["epoch"]
-            self.ending = unit["end"]
-            if unit["interrupt"]:
-                self.stream = None
-                return None
-            text = unit["text"]
-            if self.stream is None and text.strip():
-                lang = "chinese" if re.search(r"[\u3400-\u9fff]", text) else "english"
-                self.stream = self.model.begin(lang, select_instruct(unit["attributes"]))
-            if self.stream is None:
-                return None
-            self.stream.append(text, self.ending)
-
-        frame = self.stream.step()
-        self.pending = frame is not None
-        if frame is not None:
-            pcm = float32_to_pcm16_bytes(frame.cpu().numpy())
-            return torch.frombuffer(bytearray(pcm), dtype=torch.int16)
-        if self.stream.finished:
-            self.stream = None
-        return None
+    def _admit(self, req, unit):
+        req.epoch = unit["epoch"]
+        req.ending = unit["end"]
+        if unit["interrupt"]:
+            req.stream = None
+            req.pending = False
+            return
+        text = unit["text"]
+        if req.stream is None and text.strip():
+            lang = "chinese" if re.search(r"[\u3400-\u9fff]", text) else "english"
+            req.stream = self.model.begin(lang, select_instruct(unit["attributes"]))
+        if req.stream is not None:
+            req.stream.append(text, req.ending)
 
     def forward(self, input_ids=None, positions=None, runtime_additional_information=None, request_ids=None, **kwargs):
-        info = runtime_additional_information or kwargs.get("model_intermediate_buffer")
-        unit = info[0].get("llada_speech") if info else None
-        frame = None
-        # Only admission carries the bridge payload. Pending generation polls
-        # resume the same iterator without requiring a second copy of the text.
-        active = self.pending or unit is not None
-        if active:
-            (request_id,) = request_ids
-            if self.owner not in (None, request_id):
-                raise RuntimeError("LLaDA Talker requires a single active session")
-            self.owner = request_id
-            frame = self._step(unit)
+        info = runtime_additional_information or kwargs.get("model_intermediate_buffer") or []
+        rows, ready = [], []
+        for i, key in enumerate(request_ids or [None]):
+            unit = info[i].get("llada_speech") if i < len(info) and info[i] else None
+            req = self.requests.get(key)
+            if unit is not None and key is not None:
+                if req is None:
+                    req = self.requests[key] = _Request()
+                # A poll can carry the last admission again. Never append twice.
+                if not req.pending or unit["interrupt"]:
+                    self._admit(req, unit)
+            elif req is None or not req.pending:
+                req = _Request()
+            rows.append(req)
+            if req.stream is not None:
+                ready.append(i)
+
+        frames = [torch.empty(0, dtype=torch.int16) for _ in rows]
+        decoded = step_batch([rows[i].stream for i in ready])
+        for i, frame in zip(ready, decoded, strict=True):
+            req = rows[i]
+            req.pending = frame is not None
+            if frame is not None:
+                pcm = float32_to_pcm16_bytes(frame.cpu().numpy())
+                frames[i] = torch.frombuffer(bytearray(pcm), dtype=torch.int16)
+            elif req.stream.finished:
+                req.stream = None
         return OmniOutput(
             text_hidden_states=None,
             multimodal_outputs={
-                "model_outputs": [frame if frame is not None else torch.empty(0, dtype=torch.int16)],
-                "sr": [torch.tensor(24000)],
-                "meta.duplex_audio_cache_epoch": [torch.tensor(self.epoch if active else -1)],
-                "meta.turn_end": [torch.tensor(bool(active and self.ending and not self.pending))],
+                "model_outputs": frames,
+                "sr": [torch.tensor(24000) for _ in rows],
+                "meta.duplex_audio_cache_epoch": [torch.tensor(req.epoch) for req in rows],
+                "meta.turn_end": [torch.tensor(req.ending and not req.pending) for req in rows],
             },
         )

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+base_config: llada3_live_speech.yaml
+duplex_session:
+  max_sessions: 4
+stages:
+  - stage_id: 0
+    max_num_seqs: 4
+  - stage_id: 1
+    max_num_seqs: 4

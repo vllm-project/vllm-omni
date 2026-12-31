@@ -95,7 +95,22 @@ Thinker history. This does not rewind audio already played.
 Set `LLADA_LIVE_SPEECH_ROOT` to the directory containing both checkpoints
 to run the opt-in `test_llada3_live_speech_interrupt` regression.
 
-### Single-session CUDA acceleration
+### Concurrent speech sessions
+
+Use `llada3_live_speech_batch.yaml` to open up to four sessions on one
+`DuplexOmni` engine. Construct the engine once outside the conversation
+handler and call `open_session` for each client. Close each session on
+disconnect and call `engine.shutdown()` only after all clients have left.
+The default speech profile still admits one session.
+
+Stage 0 processes packed rows in order with separate KDA and MLA pages.
+Stage 1 batches ready frames without waiting for slower clients. It captures
+graphs for batch sizes 1 through 4 and masks left padding for unequal KV
+lengths. Each request keeps its own RNG, waveform history and interrupt
+epoch. Batched floating-point reductions may change sampled speech relative
+to single-session execution.
+
+### CUDA acceleration
 
 The speech profile enables model-owned graphs on both stages with
 `additional_config.llada_cuda_graphs`. Keep the engine in eager mode and

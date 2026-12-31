@@ -934,3 +934,20 @@ def test_pending_generation_stateless_chunks_keep_running_slot_and_do_not_oversu
     assert [req.req_id for req in step3.scheduled_new_reqs] == ["r1"]
     assert any(h.request_id == "r0" for h in step3.pending_input_registrations)
     assert not scheduler.input_coordinator.pending_chunk_registrations
+
+
+@pytest.mark.parametrize("queue", ["waiting", "kv_holding_waiting"])
+def test_parked_speech_prompt_is_not_replayed_with_ready_peer(queue):
+    sched = _make_scheduler(receives_chunks=False, max_num_seqs=2)
+    parked, ready = (_make_request(name, 1) for name in ("parked", "ready"))
+    parked.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    parked.num_computed_tokens = 1
+    sched.num_waiting_for_streaming_input = 1
+    sched.requests.update(parked=parked, ready=ready)
+    getattr(sched, queue).add_request(parked)
+    sched.waiting.add_request(ready)
+
+    assert sched.schedule().num_scheduled_tokens == {"ready": 1}
+    assert list(getattr(sched, queue)) == [parked]
+    assert parked.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert parked.num_computed_tokens == sched.num_waiting_for_streaming_input == 1

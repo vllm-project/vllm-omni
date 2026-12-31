@@ -84,7 +84,8 @@ async def test_llada3_live_greedy():
 @pytest.mark.skipif(not os.getenv("LLADA_LIVE_SPEECH_ROOT"), reason="requires local thinker/ and talker/ checkpoints")
 @pytest.mark.asyncio
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
-async def test_llada3_live_speech_interrupt():
+@pytest.mark.parametrize("batch", [False, True])
+async def test_llada3_live_speech_interrupt(batch):
     """Keep the same resident Thinker across interruption and the following reply."""
     from pathlib import Path
 
@@ -98,7 +99,8 @@ async def test_llada3_live_speech_interrupt():
     size = SAMPLES * 2
     data = read("response_required") + bytes(size * 8) + read("text_stream_number") + bytes(size * 17)
     root = Path(os.environ["LLADA_LIVE_SPEECH_ROOT"])
-    engine = DuplexOmni(model=str(root / "thinker"), deploy_config=get_deploy_config_path("llada3_live_speech.yaml"))
+    profile = "llada3_live_speech_batch.yaml" if batch else "llada3_live_speech.yaml"
+    engine = DuplexOmni(model=str(root / "thinker"), deploy_config=get_deploy_config_path(profile))
 
     async def check_session(data, *, interrupt):
         async with (
@@ -149,7 +151,11 @@ async def test_llada3_live_speech_interrupt():
     try:
         # A cold worker must emit both replies before testing barge-in.
         await check_session(data, interrupt=False)
-        await check_session(data + read("response_required") + bytes(size * 12), interrupt=True)
+        interrupted = check_session(data + read("response_required") + bytes(size * 12), interrupt=True)
+        if batch:
+            await asyncio.gather(interrupted, check_session(data, interrupt=False))
+        else:
+            await interrupted
     finally:
         engine.shutdown()
 
@@ -180,4 +186,4 @@ def test_llada3_live_talker_graph_replay():
     model.capture_graphs = True
     for i in (0, 1, 2, 0):
         np.testing.assert_array_equal(audio(cases[i]), expected[i])
-        assert set(model._graphs) == {model.backbone, model.acoustic}
+        assert set(model._graphs) == {(model.backbone, 1), (model.acoustic, 1)}

@@ -196,6 +196,8 @@ class LLaDA3LivePlugin(DuplexModelPlugin):
             supports_core_resumable_request=True,
             supports_independent_io_streams=True,
             supports_realtime_endpoint=True,
+            supports_multi_session=max_sessions > 1,
+            supports_multi_session_same_replica=max_sessions > 1,
             supports_session_lease=True,
             session_admission_mode="engine_managed",
             requires_model_runner_kv=True,

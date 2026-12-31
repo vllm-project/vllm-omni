@@ -9,9 +9,14 @@ from collections.abc import Iterable
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from transformers import PreTrainedTokenizerFast
 
+from vllm_omni.utils.device_copy import index_to_device
+
 from .speech_weights import Checkpoint, waveform_states
+
+_BATCH_SIZES = {1, 2, 3, 4}
 
 
 def rotate_delta(key: torch.Tensor, delta: torch.Tensor, layout: str) -> torch.Tensor:
@@ -146,11 +151,20 @@ class SpeechDecoder(nn.Module):
             return module(*args)
         from .speech_graph import SpeechGraph
 
-        if module not in self._graphs:
-            self._graphs[module] = SpeechGraph(module, args, codec=module is self.backbone)
-        return self._graphs[module].replay(module, args)
+        key = (module, args[0].size(0))
+        if key not in self._graphs:
+            self._graphs[key] = SpeechGraph(module, args, codec=module is self.backbone)
+        return self._graphs[key].replay(module, args)
 
-    def _backbone(self, values, cache):
+    def warm_batches(self, limit):
+        if not self.capture_graphs:
+            return
+        for module in (self.backbone, self.acoustic):
+            args = self._graphs[module, 1].inputs
+            for size in range(2, min(limit, max(_BATCH_SIZES)) + 1):
+                self._run(module, *(torch.cat([x] * size) for x in args))
+
+    def _backbone_args(self, values, cache):
         past = cache[0].size(2)
         length = values.size(1)
         positions = torch.arange(past - 1, past - 1 + length, device=values.device)
@@ -158,7 +172,10 @@ class SpeechDecoder(nn.Module):
         angles = torch.cat((angles, angles), -1)
         mask = values.new_zeros((1, 1, length, past + length))
         mask[..., 0] = -1e4  # Leading sentinel stays masked through reindexing.
-        hidden, logits, *updated = self._run(self.backbone, values, mask, angles.cos(), angles.sin(), *cache)
+        return values, mask, angles.cos(), angles.sin(), *cache
+
+    def _backbone(self, values, cache):
+        hidden, logits, *updated = self._run(self.backbone, *self._backbone_args(values, cache))
         return hidden, logits, updated
 
     def _prefix(self, speaker, language, instruct):
@@ -296,62 +313,54 @@ class SpeechStream:
         self.boundary = False
         self._reset_segment()
 
-    @torch.inference_mode()
     def step(self):
-        while not self.finished:
-            if self.frames >= (18000 if self.chinese else 22000):
-                raise ValueError("Talker frame budget exhausted")
-            value = self._next_input()
-            if value is None:
-                return None
-            hidden, logits, self.cache = self.model._backbone(self.feedback + value, self.cache)
-            allow = self.tail and self.segment_frame >= 2
-            mask = torch.zeros_like(logits[0, 0], dtype=torch.bool)
-            if self.seen:
-                mask[list(self.seen)] = True
-            code = sample_codec0_with_seg(
-                logits,
-                mask if self.seen else None,
-                allow_eos=allow and not self.fragments,
-                allow_seg_eos=allow and bool(self.fragments),
-                vocab_size=2048,
-                eos_id=2150,
-                seg_eos_id=2158,
-                temperature=0.7,
-                top_k=30,
-                top_p=0.9,
-                repetition_penalty=1.05,
-                generator=self.generator,
-            )
-            selected = int(code.item())
-            if selected in (2150, 2158):
-                self._advance()
-                continue
-            self.seen.append(selected)
-            pcm = self._decode(hidden, code)
-            self.frames += 1
-            self.segment_frame += 1
-            length = self.cache[0].size(2) - 1
-            if length >= self.anchor + 256 + 48:
-                self._compact(256)
-                self.segment_start = max(self.anchor, self.segment_start - (length - self.anchor - 256))
-            if self.tail:
-                self.silence = self.silence + 1 if pcm.square().mean().item() < 0.003**2 else 0
-                if self.silence >= 38:
-                    self._advance()
-            return pcm
-        return None
+        return step_batch([self])[0]
 
-    def _decode(self, hidden, code):
+    def _sample(self, logits):
+        allow = self.tail and self.segment_frame >= 2
+        mask = torch.zeros_like(logits[0, 0], dtype=torch.bool)
+        if self.seen:
+            mask[index_to_device(list(self.seen), logits.device)] = True
+        return sample_codec0_with_seg(
+            logits,
+            mask if self.seen else None,
+            allow_eos=allow and not self.fragments,
+            allow_seg_eos=allow and bool(self.fragments),
+            vocab_size=2048,
+            eos_id=2150,
+            seg_eos_id=2158,
+            temperature=0.7,
+            top_k=30,
+            top_p=0.9,
+            repetition_penalty=1.05,
+            generator=self.generator,
+        )
+
+    def _accept(self, result):
+        _, self.feedback, self.detail, wav, *state = result
+        self.mtp, self.wave = state[:38], state[38:]
+        pcm = wav[0].float()
+        self.frames += 1
+        self.segment_frame += 1
+        length = self.cache[0].size(2) - 1
+        if length >= self.anchor + 256 + 48:
+            self._compact(256)
+            self.segment_start = max(self.anchor, self.segment_start - (length - self.anchor - 256))
+        if self.tail:
+            self.silence = self.silence + 1 if pcm.square().mean().item() < 0.003**2 else 0
+            if self.silence >= 38:
+                self._advance()
+        return pcm
+
+    def _acoustic_args(self, hidden, code):
         size = self.mtp[0].size(2)
         noise = hidden.new_empty((1, 15, 50)).uniform_(1e-6, 1 - 1e-6, generator=self.generator)
-        pos = torch.tensor([[size]], device=hidden.device)
+        pos = index_to_device([size], hidden.device).view(1, 1)
         angle = pos.float()[..., None] * self.model.freq
         previous = torch.arange(size, device=hidden.device)[None]
         bias = hidden.new_zeros((1, 1, 1, 72))
         bias[..., : max(0, 71 - self.frames)] = -1e4
-        _, self.feedback, self.detail, wav, *state = self.model._run(
-            self.model.acoustic,
+        return (
             hidden,
             code,
             self.detail,
@@ -367,5 +376,89 @@ class SpeechStream:
             *self.mtp,
             *self.wave,
         )
-        self.mtp, self.wave = state[:38], state[38:]
-        return wav[0].float()
+
+
+def _run_rows(model, module, rows):
+    """Left-pad only history. Rotary positions and waveform state remain per row."""
+    if len(rows) == 1:
+        return [model._run(module, *rows[0])]
+    codec = module is model.backbone
+    first, count, output = (4, 56, 2) if codec else (12, 38, 4)
+    lengths = [row[first].size(2) for row in rows]
+    width = max(lengths)
+    packed = []
+    for row, length in zip(rows, lengths, strict=True):
+        pad = width - length
+        if pad:
+            row = list(row)
+            if codec:
+                row[1] = F.pad(row[1], (pad, 0), value=-1e4)
+            else:
+                row[6] = F.pad(row[6], (pad, 0))
+                row[7] = F.pad(row[7], (pad, 0), value=False)
+            for i in range(first, first + count):
+                row[i] = F.pad(row[i], (0, 0, pad, 0))
+        packed.append(row)
+    results = model._run(module, *(torch.cat(col) for col in zip(*packed, strict=True)))
+    # Drop padding before compaction or the next append, including after rows
+    # change order or leave the batch. New KV is always the rightmost entry.
+    return [
+        [
+            x[r : r + 1, :, width - length :] if output <= i < output + count else x[r : r + 1]
+            for i, x in enumerate(results)
+        ]
+        for r, length in enumerate(lengths)
+    ]
+
+
+@torch.inference_mode()
+def step_batch(streams):
+    """Advance each ready stream by at most one frame, preserving input order."""
+    if not streams:
+        return []
+    if len(streams) > 1:
+        from vllm_omni.model_executor.models.qwen3_tts.segmented_graph_wrapper import CUDAGraphDecoderWrapper
+
+        ranges = CUDAGraphDecoderWrapper._split_for_graph_buckets(len(streams), _BATCH_SIZES)
+        return [pcm for lo, hi in ranges for pcm in _step_group(streams[lo:hi])]
+    return _step_group(streams)
+
+
+def _step_group(streams):
+    model = streams[0].model
+    frames = [None] * len(streams)
+    active = list(range(len(streams)))
+    while active:
+        ready, inputs = [], []
+        for i in active:
+            s = streams[i]
+            if s.finished:
+                continue
+            if s.frames >= (18000 if s.chinese else 22000):
+                raise ValueError("Talker frame budget exhausted")
+            value = s._next_input()
+            if value is not None:
+                ready.append(i)
+                inputs.append(model._backbone_args(s.feedback + value, s.cache))
+        if not ready:
+            break
+        outputs = _run_rows(model, model.backbone, inputs)
+        active, emitting, acoustic = [], [], []
+        codes = [streams[i]._sample(row[1]) for i, row in zip(ready, outputs, strict=True)]
+        # Synchronize EOS decisions once per group, keeping RNGs independent.
+        selections = torch.cat(codes).flatten().tolist() if len(codes) > 1 else [codes[0].item()]
+        for i, (hidden, _, *cache), code, selected in zip(ready, outputs, codes, selections, strict=True):
+            s = streams[i]
+            s.cache = cache
+            if selected in (2150, 2158):
+                s._advance()
+                active.append(i)
+            else:
+                s.seen.append(selected)
+                emitting.append(i)
+                acoustic.append(s._acoustic_args(hidden, code))
+        if emitting:
+            results = _run_rows(model, model.acoustic, acoustic)
+            for i, result in zip(emitting, results, strict=True):
+                frames[i] = streams[i]._accept(result)
+    return frames

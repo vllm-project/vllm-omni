@@ -87,7 +87,7 @@ class ParityKernels:
                 self.attention.append(_CausalKDA(len(self.kda), a))
                 self.kda.append(a)
             self.mlp.append(_Experts(layer.mlp) if i else _Dense(layer.mlp))
-        self.slots = None
+        self.slots = {}
         self.graphs = {}
 
     def capture(self):
@@ -114,15 +114,16 @@ class ParityKernels:
             x = residual_norm(x, residual, self.norm)[0]
         return x, residual
 
-    def __call__(self, embeds, positions, split):
+    def __call__(self, embeds, positions, split, req_id, row, offset):
         ctx = get_forward_context()
         start = int(positions[0])
         end = start + len(embeds)
-        slots = ctx.slot_mapping[self.mla[0].layer_name][: len(embeds)].long()
+        slots = ctx.slot_mapping[self.mla[0].layer_name][offset : offset + len(embeds)].long()
         if start == 0:
-            self.slots = slots.clone()
-        elif self.slots is not None and len(self.slots) == start:
-            self.slots = torch.cat([self.slots, slots])
+            # The runner reuses its slot mapping buffer on the next step.
+            self.slots[req_id] = slots.clone()
+        elif req_id in self.slots and len(self.slots[req_id]) == start:
+            self.slots[req_id] = torch.cat([self.slots[req_id], slots])
         else:
             raise ValueError("Expected one contiguous, non-preempted stream")
 
@@ -132,7 +133,7 @@ class ParityKernels:
         cache = SimpleNamespace(conv=[], state=[], slots=torch.zeros(1, dtype=torch.int32, device=device))
         pages = []
         for a in self.kda:
-            idx = ctx.attn_metadata[a.prefix].non_spec_state_indices_tensor.reshape(-1)[:1].long()
+            idx = ctx.attn_metadata[a.prefix].non_spec_state_indices_tensor.reshape(-1)[row : row + 1].long()
             c, h = a.kv_cache
             if c.shape[-1] != 6144:
                 c = c.transpose(-1, -2)
@@ -140,7 +141,7 @@ class ParityKernels:
             cache.conv.append(c.index_select(0, idx) if start else c.new_zeros((1, 3, 6144)))
             cache.state.append(h.index_select(0, idx) if start else h.new_zeros((1, 16, 128, 128)))
         kv = [a.kv_cache.view(-1, 576) for a in self.mla]
-        cache.kv = torch.stack([k.index_select(0, self.slots) for k in kv])
+        cache.kv = torch.stack([k.index_select(0, self.slots[req_id]) for k in kv])
         # GPU kernels use a half-split rotary tail. The pool uses interleaved pairs.
         cache.kv = F.pad(cache.kv, (0, 0, 0, self.decode_width - end))
         tail = cache.kv[..., 512:]

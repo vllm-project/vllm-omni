@@ -538,13 +538,17 @@ async def test_talker_lifecycle(config, mode):
     assert session.closed and not talker.busy
 
 
-def test_native_talker_pending_and_interrupt():
+def test_native_talker_pending_and_interrupt(monkeypatch):
+    from vllm_omni.model_executor.models.llada3_live import stage1
+
+    monkeypatch.setattr(stage1, "step_batch", lambda streams: [s.step() for s in streams])
     from vllm_omni.model_executor.models.llada3_live.stage1 import LLaDA3LiveTalkerStage
 
     stage = LLaDA3LiveTalkerStage(
         vllm_config=SimpleNamespace(
             additional_config={},
             model_config=SimpleNamespace(model="/test/thinker", hf_config=None),
+            scheduler_config=SimpleNamespace(max_num_seqs=4),
             device_config=SimpleNamespace(device="cpu"),
         )
     )
@@ -578,7 +582,7 @@ def test_native_talker_pending_and_interrupt():
         assert stage(request_ids=["r"]).multimodal_outputs["model_outputs"][0].numel() == 0
         assert not stage.get_pending_generation_request_ids()
     assert not step("", True, True)["model_outputs"][0].numel()
-    assert stage.stream is None
+    assert stage.requests["r"].stream is None
     assert step("c", True)["model_outputs"][0].numel() == 1920
     tail = stage(request_ids=["r"]).multimodal_outputs
     assert tail["model_outputs"][0].shape == (1920,)
@@ -586,7 +590,20 @@ def test_native_talker_pending_and_interrupt():
     assert stage(request_ids=["r"]).multimodal_outputs["meta.turn_end"][0]
     assert calls == [["a", "b"], ["c"]]
     stage.on_requests_finished({"r"})
-    assert stage.owner is None
+    assert not stage.requests
+
+    def payload(text, epoch, interrupt=False):
+        return {"llada_speech": dict(text=text, end=True, interrupt=interrupt, epoch=epoch, attributes=[])}
+
+    stage(request_ids=["a", "b"], runtime_additional_information=[payload("d", 5), payload("e", 9)])
+    assert stage.get_pending_generation_request_ids() == {"a", "b"}
+    out = stage(request_ids=["b", "a"], runtime_additional_information=[{}, payload("", 6, True)]).multimodal_outputs
+    assert [x.numel() for x in out["model_outputs"]] == [1920, 0]
+    assert [x.item() for x in out["meta.duplex_audio_cache_epoch"]] == [9, 6]
+    assert [x.item() for x in out["meta.turn_end"]] == [False, True]
+    stage.on_requests_finished({"a"})
+    assert stage.get_pending_generation_request_ids() == {"b"}
+    assert stage(request_ids=["b"]).multimodal_outputs["meta.turn_end"][0]
 
 
 @pytest.mark.asyncio
@@ -603,6 +620,10 @@ async def test_speech_bridge_interrupt(config, monkeypatch):
 
     deploy = load_deploy_config(get_deploy_config_path("llada3_live_speech.yaml"))
     assert len(merge_pipeline_deploy(pipeline, deploy)) == 2
+    batch = load_deploy_config(get_deploy_config_path("llada3_live_speech_batch.yaml"))
+    assert batch.duplex_session.max_sessions == 4
+    assert [s.max_num_seqs for s in batch.stages] == [4, 4]
+    assert len(merge_pipeline_deploy(pipeline, batch)) == 2
     plugin = load_duplex_plugin(pipeline.duplex_plugin, lambda *args: "audio" if args[0] is not None else None)
     plugin.configure_pipeline(pipeline)
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: Tokenizer())
@@ -610,6 +631,8 @@ async def test_speech_bridge_interrupt(config, monkeypatch):
         DuplexSessionConfig(), model_config=SimpleNamespace(hf_config=config, tokenizer="local")
     )
     assert plugin.capabilities(max_sessions=1).supports_barge_in
+    assert not plugin.capabilities(max_sessions=1).supports_multi_session
+    assert plugin.capabilities(max_sessions=4).supports_multi_session_same_replica
     params = plugin.configure_sampling_params(runtime_config=runtime, defaults=(None, None))
     assert params[0].stop_token_ids == [129]
     plane = plugin.data_plane
@@ -679,3 +702,25 @@ def test_duplex_mel_wire_roundtrip(config):
     for broken in (b"", audio["mel"][:-1], audio["mel"] * 2):
         with pytest.raises(ValueError, match="mel window|Left8"):
             apply_audio(Encoder(), torch.nn.Identity(), embeds, dict(payload, mel=broken), 0)
+
+
+def test_thinker_packed_row_routing():
+    from vllm_omni.model_executor.models.llada3_live.thinker import LLaDA3LiveForConditionalGeneration as Thinker
+
+    calls = []
+
+    def kernels(embeds, positions, split, req_id, row, offset):
+        calls.append((req_id, row, offset, positions.tolist(), split))
+        return embeds
+
+    kernels.slots = {"a": [1], "b": [2]}
+    model = SimpleNamespace(_rows=[], _parity=True, _kernels=kernels)
+    x = torch.arange(4)[:, None]
+    for key, size in (("b", 1), ("a", 3)):
+        Thinker.preprocess(model, x[:size], x[:size], req_id=key, llada_audio={}, _omni_is_prefill=False)
+    result = Thinker.forward(model, None, torch.tensor([99, 5, 6, 7]), inputs_embeds=x)
+    assert torch.equal(result, x)
+    assert calls == [("b", 0, 0, [99], 0), ("a", 1, 1, [5, 6, 7], 0)]
+    assert not model._rows
+    Thinker.on_requests_finished(model, {"a"})
+    assert kernels.slots == {"b": [2]}

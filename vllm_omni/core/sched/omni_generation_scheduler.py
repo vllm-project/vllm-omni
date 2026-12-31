@@ -646,6 +646,13 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self.deferred_waiting.discard(request)
                 continue
 
+            # A parked streaming request still carries the last prompt.
+            # Scheduling another stream must not replay that consumed unit.
+            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+                request_queue.pop_request()
+                skipped_requests.add_request(request)
+                continue
+
             # async_chunk: wait for the first upstream chunk (don't start with placeholders).
             if async_chunk_transport and len(request.prompt_token_ids) == 0:
                 if self._is_done_receiving_chunks(request.request_id):

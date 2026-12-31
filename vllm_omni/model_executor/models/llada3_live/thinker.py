@@ -36,13 +36,11 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         self._graphs = self._parity and vllm_config.additional_config.get("llada_cuda_graphs", False)
         self._capacity = vllm_config.model_config.max_model_len if self._parity else None
         self._kernels = None
-        self._split = None
+        self._rows = []
         if self._parity and (
-            not vllm_config.model_config.enforce_eager
-            or vllm_config.scheduler_config.max_num_seqs != 1
-            or vllm_config.parallel_config.tensor_parallel_size != 1
+            not vllm_config.model_config.enforce_eager or vllm_config.parallel_config.tensor_parallel_size != 1
         ):
-            raise ValueError("HF parity kernels require eager TP1 execution with max_num_seqs=1")
+            raise ValueError("HF parity kernels require eager TP1 execution")
         self.audio_encoder = AudioEncoder(self.config.audio_config)
         self.multi_modal_projector = AudioProjector(self.config.audio_config)
         self.language_model = BailingMoeV3ForCausalLM(
@@ -79,11 +77,19 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
 
     def preprocess(self, input_ids, input_embeds=None, **info):
         embeds = self.embed_input_ids(input_ids) if input_embeds is None else input_embeds
-        self._split = 0 if "llada_audio" in info else None
+        if self._parity and "llada_audio" in info:
+            # Synthetic startup batches have no audio history and use native forward.
+            # The runner preprocesses rows in packed token order before forward.
+            self._rows.append(
+                (
+                    info["req_id"],
+                    len(input_ids),
+                    info["llada_audio"]["prefix_length"] if info["_omni_is_prefill"] else 0,
+                )
+            )
         if info["_omni_is_prefill"] and "llada_audio" in info:
             if self._parity and info["_omni_num_computed_tokens"] + len(input_ids) != info["_omni_prompt_len"]:
                 return input_ids, embeds, {"request_error": "HF parity requires an unsplit input block"}
-            self._split = info["llada_audio"]["prefix_length"]
             audio = info["llada_audio"]
             if "offset_from_end" in audio:
                 audio = dict(audio, offset=info["_omni_prompt_len"] - audio["offset_from_end"])
@@ -99,14 +105,27 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         return input_ids, embeds, {}
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
-        split, self._split = self._split, None
-        if self._parity and split is not None:
+        rows, self._rows = self._rows, []
+        if rows:
             if self._kernels is None:
                 from .hf_kernels import ParityKernels
 
                 self._kernels = ParityKernels(self.language_model, self._capacity)
-            return self._kernels(inputs_embeds, positions, split)
+            # HF KDA takes one recurrent state. Keep its reduction order and
+            # route each row to its own scheduler pages, even after reordering.
+            outputs = []
+            offset = 0
+            for row, (req_id, length, split) in enumerate(rows):
+                sl = slice(offset, offset + length)
+                outputs.append(self._kernels(inputs_embeds[sl], positions[sl], split, req_id, row, offset))
+                offset += length
+            return torch.cat(outputs) if len(outputs) > 1 else outputs[0]
         return self.language_model(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+    def on_requests_finished(self, finished_req_ids):
+        if self._kernels is not None:
+            for req_id in finished_req_ids:
+                self._kernels.slots.pop(req_id, None)
 
     def compute_logits(self, hidden_states):
         logits = self.language_model.compute_logits(hidden_states)
