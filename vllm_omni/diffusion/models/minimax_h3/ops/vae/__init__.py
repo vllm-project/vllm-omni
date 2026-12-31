@@ -212,7 +212,10 @@ def install_h3_vae_optimizations(
     """Install decoder operators for the selected backend once."""
     if device.type == "npu":
         if not is_a5(device):
-            return False
+            # The NPU kernels below (RMSNorm, RoPE/Eagle QKV prep, SwiGLU)
+            # run on A2/A3 as well; enable them by default there instead of
+            # leaving decoder blocks on decomposed eager elementwise ops.
+            return _install_npu_operators(decoder)
         config = get_current_diffusion_config_or_none()
         additional_config = config.additional_config if config is not None else None
         enabled = (additional_config or {}).get("video_vae_fused_ops", False)
