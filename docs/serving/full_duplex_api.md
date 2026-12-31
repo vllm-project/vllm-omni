@@ -202,41 +202,25 @@ All encoder modes use the standard `minicpmo_4_5.yaml`.
 ### Run MiniCPM-o E and PD on one GPU
 
 By default, `minicpmo_4_5.yaml` keeps both audio and vision towers inside the
-Thinker: Stage 0 sets `external_encoder.enabled: false` (alongside the preset
-managed encoder options) and CUDA `additional_config_defaults` sets
-`minicpmo_duplex_early_cpu_preprocessing: false` and
-`minicpmo_duplex_split_prefill_decode: false`.
+Thinker, with managed encoder separation (`duplex_encoder_config`), early CPU
+frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and local P/D
+rotation (`minicpmo_duplex_split_prefill_decode`) all disabled by default.
 
 To opt in to a managed audio/vision encoder (E) alongside the Thinker (PD) on
 one CUDA GPU (and optionally enable early CPU frame preparation and local P/D
-rotation), flip those flags in a deployment overlay or via `--stage-overrides`:
-
-```yaml
-base_config: minicpmo_4_5.yaml
-stages:
-  - stage_id: 0
-    external_encoder:
-      enabled: true
-    additional_config:
-      minicpmo_duplex_early_cpu_preprocessing: true
-      minicpmo_duplex_split_prefill_decode: true
-```
+rotation), set Stage 0 `additional_config` via `--stage-overrides` or a
+deployment overlay:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
-  --stage-overrides '{"0":{"external_encoder":{"enabled":true},"additional_config":{"minicpmo_duplex_early_cpu_preprocessing":true,"minicpmo_duplex_split_prefill_decode":true}}}'
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":1,"max_num_batched_tokens":16384,"gpu_memory_utilization":0.15},"minicpmo_duplex_early_cpu_preprocessing":true,"minicpmo_duplex_split_prefill_decode":true}}}'
 ```
 
-Each setting can be enabled independently. Turning on `external_encoder.enabled`
-uses the preset `config` declared in `minicpmo_4_5.yaml` (`max_num_seqs: 1`,
-`max_num_batched_tokens: 16384`, `gpu_memory_utilization: 0.15`,
-`rpc_timeout_s: 10.0`). Setting `external_encoder.endpoints` replaces the
-inherited managed `config` and selects external encoders instead. Keep
-`external_encoder.enabled: false` (or `external_encoder: null`) to keep both
-towers inside the Thinker. Direct `additional_config` keys
-(`duplex_encoder_config`, `duplex_encoder_endpoints`,
-`duplex_encoder_rpc_timeout_s`) remain accepted for backward compatibility.
+Each setting can be enabled independently. Explicit `duplex_encoder_endpoints`
+selects external encoders instead of a managed one. Leave
+`duplex_encoder_config` unset (or set it to `null`) to keep both towers inside
+the Thinker.
 
 The managed child inherits Stage 0's packed vision, fused layer, vision
 batch size, resampler limit, audio batching and tower attention settings.
@@ -247,10 +231,8 @@ capacity for sizing streaming audio graph batches. Set `enforce_eager: true`
 on Stage 0 to disable graph capture in the managed encoder. Separately
 launched encoder engines keep their eager default.
 
-An explicit `external_encoder: {enabled: true, config: {}}` (or legacy
-`"duplex_encoder_config": {}`) selects the underlying E engine defaults shown
-below. A partial object in a fresh config also uses these values for omitted
-keys.
+An explicit `"duplex_encoder_config": {}` selects the underlying E engine
+defaults shown below. A partial object also uses these values for omitted keys.
 
 | Encoder option | Default | Effect |
 | --- | --- | --- |
@@ -298,7 +280,7 @@ terminal with the standard deployment file.
 ```bash
 CUDA_VISIBLE_DEVICES=1 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
-  --stage-overrides '{"0":{"external_encoder":{"enabled":true,"endpoints":["/tmp/minicpmo-e/0.sock"]}}}'
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_endpoints":["/tmp/minicpmo-e/0.sock"]}}}'
 ```
 
 E uses one CUDA GPU per process. Set its `--max-num-seqs`,
@@ -315,9 +297,8 @@ failed connection loses its audio history, while sessions owned by other
 healthy replicas keep their history.
 
 For either encoder deployment, Stage 0 waits up to 10 seconds per online
-encoder RPC by default. Set `external_encoder.rpc_timeout_s` (or legacy
-`additional_config.duplex_encoder_rpc_timeout_s`) to a positive number of
-seconds. Increase it for slow
+encoder RPC by default. Set `duplex_encoder_rpc_timeout_s` in Stage 0's
+`additional_config` to a positive number of seconds. Increase it for slow
 encoders or large media batches. A stalled replica can delay other rows
 until the timeout. Stateless work can then try another replica. Audio is
 never replayed after a timeout. The managed encoder has a separate
