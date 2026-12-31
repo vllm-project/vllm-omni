@@ -816,3 +816,46 @@ def test_chunk_step_credits_preserve_coalesced_readiness_and_reset_on_replace_or
     coord.free_finished_request("r1")
     assert "r1" not in coord._chunk_credits
     assert "r1" not in coord.requests_with_ready_chunks
+
+
+def test_chunk_step_credits_settled_on_segment_finished_and_resumable_reset():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True)
+    req1 = _make_request("r1", status=RequestStatus.RUNNING)
+    req2 = _make_request("r2", status=RequestStatus.RUNNING)
+    requests = {"r1": req1, "r2": req2}
+
+    # Case 1: segment_finished drops residual credits (even if the terminal
+    # update carries chunk_step_credits) while keeping segment_finished_req_ids
+    # runnable until the segment drains and resets.
+    coord.update_request_metadata(requests, {"r1": SchedulingMetadataUpdate(chunk_step_credits=3)})
+    assert coord._chunk_credits["r1"] == 3
+    coord.update_request_metadata(
+        requests,
+        {"r1": SchedulingMetadataUpdate(segment_finished=True, chunk_step_credits=2)},
+    )
+    assert "r1" in coord.segment_finished_req_ids
+    assert "r1" not in coord._chunk_credits
+    assert "r1" not in coord._credited_in_cycle
+    assert coord._request_can_run(req1, set()) is True
+
+    # Resetting readiness for the next resumable segment leaves zero stale credits.
+    coord.reset_segment_readiness("r1")
+    assert "r1" not in coord.segment_finished_req_ids
+    assert "r1" not in coord.requests_with_ready_chunks
+    assert "r1" not in coord._chunk_credits
+    running1 = [req1]
+    coord.process_pending_chunks(MockQueue(), running1, set(), set())
+    assert running1 == []
+    assert req1.status == RequestStatus.WAITING_FOR_CHUNK
+
+    # Case 2: early downstream segment stop with unconsumed credits (before
+    # segment_finished arrives) must also be cleared by reset_segment_readiness.
+    coord.update_request_metadata(requests, {"r2": SchedulingMetadataUpdate(chunk_step_credits=3)})
+    assert coord._chunk_credits["r2"] == 3
+    coord.reset_segment_readiness("r2")
+    assert "r2" not in coord._chunk_credits
+    assert "r2" not in coord.requests_with_ready_chunks
+    running2 = [req2]
+    coord.process_pending_chunks(MockQueue(), running2, set(), set())
+    assert running2 == []
+    assert req2.status == RequestStatus.WAITING_FOR_CHUNK

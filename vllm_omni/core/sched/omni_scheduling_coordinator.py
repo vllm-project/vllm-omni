@@ -304,6 +304,13 @@ class OmniSchedulingCoordinator:
             handle for handle in self.pending_input_registrations if handle.request_id != request_id
         ]
 
+    def reset_segment_readiness(self, request_id: str) -> None:
+        """Clear segment-scoped readiness and residual credits before resuming a segment."""
+        self.segment_finished_req_ids.discard(request_id)
+        self.requests_with_ready_chunks.discard(request_id)
+        self._chunk_credits.pop(request_id, None)
+        self._credited_in_cycle.discard(request_id)
+
     def collect_timed_out_request_ids(
         self,
         timeout_s: float,
@@ -392,7 +399,10 @@ class OmniSchedulingCoordinator:
                 if update.replace_prompt:
                     self._chunk_credits.pop(req_id, None)
                     self.requests_with_ready_chunks.discard(req_id)
-                if update.chunk_step_credits > 0:
+                if update.segment_finished:
+                    self._chunk_credits.pop(req_id, None)
+                    self._credited_in_cycle.discard(req_id)
+                elif update.chunk_step_credits > 0:
                     existing = self._chunk_credits.get(req_id, 0)
                     if existing == 0 and req_id in self.requests_with_ready_chunks:
                         existing = 1
