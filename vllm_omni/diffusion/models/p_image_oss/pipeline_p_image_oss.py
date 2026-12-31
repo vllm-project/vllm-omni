@@ -64,6 +64,7 @@ _NUM_AUDIO_LATENTS = 2
 _AUDIO_CHANNELS = 2
 _PIXEL_GRID = 32
 _DEFAULT_SIZE = 2912
+_MAX_PROMPT_TOKENS = 4096
 
 
 def get_p_image_oss_post_process_func(od_config: OmniDiffusionConfig):
@@ -256,6 +257,8 @@ class PImageOSSPipeline(nn.Module, ProgressBarMixin):
     def _encode_prompt(self, prompt: str) -> torch.Tensor:
         """The ``[num_tokens, 5120]`` text rows of the DiT: float32 connector output cast to bf16."""
         ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        if len(ids) > _MAX_PROMPT_TOKENS:
+            raise OmniClientError(f"prompt must be at most {_MAX_PROMPT_TOKENS} tokens, got {len(ids)}")
         hidden_states = self.text_encoder.encode_ids(torch.tensor(ids, dtype=torch.long))
         embeds = self.text_connector(list(hidden_states.to(self.device)))
         return embeds.to(torch.bfloat16)

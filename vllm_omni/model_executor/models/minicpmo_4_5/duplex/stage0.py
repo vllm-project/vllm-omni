@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
@@ -24,6 +26,11 @@ from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.model_executor.common.streaming_slice import VirtualPaddedPrompt, expand_pad_embed, optional_int
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    has_colocated_npu_duplex_placement,
+    supports_npu_audio_batching_without_preparation,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -44,13 +51,7 @@ _MINICPMO45_FRAME_POOL_LOCK = Lock()
 _MINICPMO45_FRAME_POOLS: dict[tuple[int, bool], ThreadPoolExecutor] = {}
 _MAX_EARLY_FRAME_BATCHES = 32
 _MAX_VISION_CPU_WORKERS = 8
-
-
-def _optional_int(value: Any) -> int | None:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+_MINICPMO45_SHARED_CONTEXT_CACHE_MAX_SIZE = 32
 
 
 def _vision_cpu_budget() -> int:
@@ -401,6 +402,14 @@ class MiniCPMO45Stage0DuplexRuntime:
         # Built with the model, before its weights load and it switches to eval mode:
         # the streaming encoder's CUDA graphs are captured later, by build_audio_cuda_graph().
         self._audio_graph_attempted = False
+        # Cross-session Tier-0 immutable context embedding cache:
+        # (instructions, has_ref_audio, initial_user_text, ref_audio_hash) ->
+        #   (context_embeds, context_token_ids, prefix_embeds, prefix_token_ids,
+        #    suffix_embeds, suffix_token_ids, has_streaming_side_effects)
+        self._shared_context_cache: OrderedDict[
+            tuple[Any, ...],
+            tuple[list[Any], list[int], list[Any], list[int], list[Any], list[int], bool],
+        ] = OrderedDict()
         # Barge-in carry, as the scheduler decides it (``apply_carry_ops``): session_id -> the completed
         # window units an aborted Stage-0 request left, and units handed to a session's new request until
         # that request's state is created.
@@ -657,10 +666,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         runtime_config: dict[str, object],
     ) -> None:
         if "duplex_max_speak_tokens_per_chunk" in runtime_config:
-            speak_cap = _optional_int(runtime_config.get("duplex_max_speak_tokens_per_chunk"))
+            speak_cap = optional_int(runtime_config.get("duplex_max_speak_tokens_per_chunk"))
             state.max_speak_tokens_per_chunk = speak_cap if speak_cap is not None and speak_cap > 0 else None
         if "duplex_max_delegate_query_tokens" in runtime_config:
-            delegate_cap = _optional_int(runtime_config.get("duplex_max_delegate_query_tokens"))
+            delegate_cap = optional_int(runtime_config.get("duplex_max_delegate_query_tokens"))
             state.max_delegate_query_tokens = delegate_cap if delegate_cap is not None and delegate_cap > 0 else None
 
     def _prepare_session_context(
@@ -692,36 +701,88 @@ class MiniCPMO45Stage0DuplexRuntime:
         effective_instructions = (runtime_config or {}).get("instructions")
         if not (isinstance(effective_instructions, str) and effective_instructions):
             effective_instructions = session_config.get("instructions")
-        prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
-            effective_instructions,
-            ref_audio is not None,
-            initial_user_text,
-        )
-        for token_id in self._encode_text(prefix):
-            embed = self._embed_token(token_id)
-            state.context_embeds.append(embed)
-            state.context_token_ids.append(token_id)
-            state.context_prefix_embeds.append(embed)
-            state.context_prefix_token_ids.append(token_id)
-        if ref_audio is not None:
-            try:
-                ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
-            except EncoderRequestError as exc:
-                state.encoder_error = str(exc)
-                return
-            if ref_audio_embeds is not None:
-                ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
-                placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
-                state.context_embeds.append(ref_audio_embeds)
-                state.context_token_ids.extend(placeholder_ids)
-                state.context_prefix_embeds.append(ref_audio_embeds)
-                state.context_prefix_token_ids.extend(placeholder_ids)
-        for token_id in self._encode_text(suffix):
-            embed = self._embed_token(token_id)
-            state.context_embeds.append(embed)
-            state.context_token_ids.append(token_id)
-            state.context_suffix_embeds.append(embed)
-            state.context_suffix_token_ids.append(token_id)
+        enable_context_caching = bool((runtime_config or {}).get("duplex_context_caching", False))
+        cache_key = None
+        cached = None
+        if enable_context_caching:
+            ref_hash = None
+            if ref_audio is not None:
+                data = ref_audio.tobytes() if hasattr(ref_audio, "tobytes") else str(ref_audio).encode("utf-8")
+                ref_hash = hashlib.sha256(data).hexdigest()
+            cache_key = (effective_instructions, ref_audio is not None, initial_user_text, ref_hash)
+            if cache_key in self._shared_context_cache:
+                self._shared_context_cache.move_to_end(cache_key)
+                cached = self._shared_context_cache[cache_key]
+        if cached is not None:
+            c_embeds, c_tokens, p_embeds, p_tokens, s_embeds, s_tokens, is_streaming_path = cached
+            # Only replay side effects if the streaming fallback path was used
+            if ref_audio is not None and is_streaming_path:
+                try:
+                    self._stage_ref_audio_embeddings(ref_audio, state=state)
+                except EncoderRequestError as exc:
+                    state.encoder_error = str(exc)
+                    return
+            state.context_embeds.extend(c_embeds)
+            state.context_token_ids.extend(c_tokens)
+            state.context_prefix_embeds.extend(p_embeds)
+            state.context_prefix_token_ids.extend(p_tokens)
+            state.context_suffix_embeds.extend(s_embeds)
+            state.context_suffix_token_ids.extend(s_tokens)
+        else:
+            c_embeds, c_tokens = [], []
+            p_embeds, p_tokens = [], []
+            s_embeds, s_tokens = [], []
+            is_streaming_path = False
+            prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
+                effective_instructions,
+                ref_audio is not None,
+                initial_user_text,
+            )
+            for token_id in self._encode_text(prefix):
+                embed = self._embed_token(token_id)
+                c_embeds.append(embed)
+                c_tokens.append(token_id)
+                p_embeds.append(embed)
+                p_tokens.append(token_id)
+            if ref_audio is not None:
+                self._last_ref_audio_used_streaming = False
+                try:
+                    ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+                except EncoderRequestError as exc:
+                    state.encoder_error = str(exc)
+                    return
+                is_streaming_path = bool(getattr(self, "_last_ref_audio_used_streaming", False))
+                if ref_audio_embeds is not None:
+                    ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
+                    placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
+                    c_embeds.append(ref_audio_embeds)
+                    c_tokens.extend(placeholder_ids)
+                    p_embeds.append(ref_audio_embeds)
+                    p_tokens.extend(placeholder_ids)
+            for token_id in self._encode_text(suffix):
+                embed = self._embed_token(token_id)
+                c_embeds.append(embed)
+                c_tokens.append(token_id)
+                s_embeds.append(embed)
+                s_tokens.append(token_id)
+            if enable_context_caching and cache_key is not None:
+                if len(self._shared_context_cache) >= _MINICPMO45_SHARED_CONTEXT_CACHE_MAX_SIZE:
+                    self._shared_context_cache.popitem(last=False)
+                self._shared_context_cache[cache_key] = (
+                    c_embeds,
+                    c_tokens,
+                    p_embeds,
+                    p_tokens,
+                    s_embeds,
+                    s_tokens,
+                    is_streaming_path,
+                )
+            state.context_embeds.extend(c_embeds)
+            state.context_token_ids.extend(c_tokens)
+            state.context_prefix_embeds.extend(p_embeds)
+            state.context_prefix_token_ids.extend(p_tokens)
+            state.context_suffix_embeds.extend(s_embeds)
+            state.context_suffix_token_ids.extend(s_tokens)
         if isinstance(initial_user_text, str) and initial_user_text:
             # Seeded text is pending user content just like a speech append.
             # Otherwise the turn-ended latch forces its silent input clock to
@@ -1971,7 +2032,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         results: list[torch.Tensor | None] = [None] * len(requests)
         encoder = self._batched_audio_encoder()
         batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
-        native_cache = getattr(self, "_colocated_npu_duplex", False)
+        native_cache = self._use_native_audio_cache
         for index, request in enumerate(requests):
             chunk = (
                 self._batched_audio_chunk(request, native_cache=native_cache)
@@ -2024,6 +2085,15 @@ class MiniCPMO45Stage0DuplexRuntime:
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
         return results
 
+    @cached_property
+    def _use_native_audio_cache(self) -> bool:
+        if getattr(self, "_colocated_npu_duplex", False):
+            return True
+        vllm_config = getattr(getattr(self, "stage_model", None), "vllm_config", None)
+        if not has_colocated_npu_duplex_placement(getattr(vllm_config, "additional_config", None) or {}):
+            return False
+        return supports_npu_audio_batching_without_preparation()
+
     def _batched_audio_encoder(self) -> Callable[[list[Any]], tuple[list[Any], list[Any]]] | None:
         encoder = getattr(self, "_batched_audio_encoder_fn", False)
         if encoder is False:
@@ -2034,9 +2104,16 @@ class MiniCPMO45Stage0DuplexRuntime:
             supported = getattr(thinker, "supports_streaming_audio_batch", None)
             encoder = None
             if callable(batch) and callable(supported):
-                if getattr(self, "_colocated_npu_duplex", False):
+                if self._use_native_audio_cache:
                     if supported(native_cache=True):
                         encoder = partial(batch, native_cache=True)
+                        logger.info("MiniCPM-o duplex audio batching enabled with per-session native KV caches")
+                    else:
+                        logger.info(
+                            "MiniCPM-o duplex audio batching declined (duplex_audio_encoder_batching=%s, "
+                            "requires BF16 Whisper with SDPA on NPU). Encoding per session.",
+                            getattr(getattr(thinker, "config", None), "duplex_audio_encoder_batching", None),
+                        )
                 elif supported():
                     encoder = batch
             self._batched_audio_encoder_fn = encoder
@@ -2114,6 +2191,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         *,
         state: _MiniCPMO45Stage0SessionState | None = None,
     ) -> torch.Tensor | None:
+        self._last_ref_audio_used_streaming = False
         process_audio = getattr(self.processor, "process_audio", None)
         if callable(process_audio):
             batch_feature = process_audio([ref_audio])
@@ -2141,6 +2219,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         # path.  Use it as a fallback so the server-resolved reference audio is
         # still represented in the same system context location as official
         # MiniCPM-o prepare().
+        self._last_ref_audio_used_streaming = True
         processor = state.streaming_processor if state is not None else self.processor
         batch_feature = self._streaming_audio_feature(ref_audio, 0, processor)
         return self._stage_audio_embeddings(batch_feature, state=state)
@@ -2480,8 +2559,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     @staticmethod
     def _vision_prefetch_key(duplex: dict[str, Any]) -> tuple[str, int | None, int] | None:
         """``(session_id, epoch, seq)`` of an append, parsed like ``preprocess`` does; ``None`` if unkeyed."""
-        session_id, seq = str(duplex.get("session_id") or ""), _optional_int(duplex.get("seq"))
-        return (session_id, _optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
+        session_id, seq = str(duplex.get("session_id") or ""), optional_int(duplex.get("seq"))
+        return (session_id, optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
 
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
         """Dispatch frame preparation without blocking the stage socket on encoding."""
@@ -2627,3 +2706,136 @@ class MiniCPMO45Stage0DuplexRuntime:
         payload = duplex.get("payload")
         frames = payload.get("video_frames") if isinstance(payload, dict) else None
         return encoded if isinstance(frames, list) and tuple(frames) == frames_payload else None
+
+
+def recover_preempted_stage0_prompt(
+    helper: Any,
+    state: _MiniCPMO45Stage0SessionState,
+    duplex: dict[str, Any],
+    *,
+    prompt_len: int,
+    device: Any,
+    dtype: Any,
+) -> tuple[Any, list[int]] | None:
+    """Rebuild a full physical Stage-0 prompt after KV preemption resets ``token_offset`` to 0."""
+    import torch
+
+    cfg = duplex["runtime_config"]["duplex_window_config"]
+    rebuild: dict[str, Any] = {
+        "replace": True,
+        "mode": cfg["sliding_window_mode"],
+        "previous_token_ids": state.window_previous_ids,
+        "previous_marker_token_ids": state.window_previous_marker,
+        # Reserve surplus rows at the start of the pending unit so accepted
+        # prefix rows stay at their original positions.
+        "recompute": True,
+        "replacement_prompt_len": prompt_len,
+    }
+    parts = helper._window_replacement_parts(state, rebuild)
+    if parts is None:
+        return None
+    parts_embeds, rebuilt_ids = parts
+    restored = torch.cat(parts_embeds, dim=0).to(device=device, dtype=dtype)
+    state.prepared_inputs_embeds = restored
+    state.prepared_input_token_ids = rebuilt_ids
+    return restored, rebuilt_ids
+
+
+def align_first_stage0_header(
+    state: _MiniCPMO45Stage0SessionState,
+    *,
+    embeds: Any,
+    token_ids: list[int],
+    prompt_len: int,
+    start: int,
+    pad_token_id: int,
+    pad_embed_fn: Any,
+) -> tuple[Any, list[int], int]:
+    """Align the first unit's context header + unit body to ``open_input_start``.
+
+    Uses a single expanded 1-row pad embedding instead of embedding ``pad_len``
+    tokens on device, and updates ``state.prepared_inputs_embeds`` /
+    ``state.prepared_input_token_ids`` when padding is inserted.
+    """
+    import torch
+
+    pad_len = max(0, prompt_len - int(embeds.shape[0]))
+    if not pad_len:
+        return embeds, token_ids, 0
+
+    header_rows = len(state.context_token_ids)
+    header_padding = min(pad_len, max(0, start - header_rows))
+    unit_padding = pad_len - header_padding
+    parts = []
+    if header_padding:
+        parts.append(expand_pad_embed(pad_embed_fn, header_padding))
+    parts.append(embeds[:header_rows])
+    if unit_padding:
+        parts.append(expand_pad_embed(pad_embed_fn, unit_padding))
+    parts.append(embeds[header_rows:])
+    aligned_embeds = torch.cat(parts, dim=0)
+    aligned_ids = (
+        [pad_token_id] * header_padding
+        + token_ids[:header_rows]
+        + [pad_token_id] * unit_padding
+        + token_ids[header_rows:]
+    )
+    state.prepared_inputs_embeds = aligned_embeds
+    state.prepared_input_token_ids = aligned_ids
+    return aligned_embeds, aligned_ids, header_padding
+
+
+def record_stage0_replay_snapshot(
+    state: _MiniCPMO45Stage0SessionState,
+    duplex: dict[str, Any],
+    prompt: VirtualPaddedPrompt,
+    *,
+    seq: int | None,
+    start: int | None,
+    first_header: bool,
+    header_padding: int,
+    pad_embed_fn: Any,
+) -> None:
+    """Capture the runner-aligned unit slice and context header for replay/barge-in."""
+    if (
+        seq is None
+        or not state.window_enabled
+        or isinstance(start, bool)
+        or not isinstance(start, int)
+        or seq in state.replay_inputs
+    ):
+        return
+    # Use the positions the runner actually consumes, including reserved
+    # padding. A single physical slice can end inside an audio tensor.
+    if first_header:
+        prefix_len = min(start, header_padding + len(state.context_prefix_token_ids))
+        prefix_embeds, prefix_ids = prompt.slice_range(0, prefix_len, pad_embed_fn=pad_embed_fn)
+        suffix_embeds, suffix_ids = prompt.slice_range(prefix_len, start, pad_embed_fn=pad_embed_fn)
+        state.context_prefix_embeds = [prefix_embeds.clone()]
+        state.context_prefix_token_ids = prefix_ids
+        state.context_suffix_embeds = [suffix_embeds.clone()]
+        state.context_suffix_token_ids = suffix_ids
+        state.context_embeds = [*state.context_prefix_embeds, *state.context_suffix_embeds]
+        state.context_token_ids = state.context_prefix_token_ids + state.context_suffix_token_ids
+
+    rows = max(0, prompt.prompt_len - start)
+    tensor, ids = prompt.slice_range(start, prompt.prompt_len, pad_embed_fn=pad_embed_fn)
+    if rows == len(ids) == tensor.shape[0] and rows and state.pending_window_unit is not None:
+        if tensor.untyped_storage().nbytes() > 2 * tensor.numel() * tensor.element_size():
+            tensor = tensor.clone()
+        state.pending_window_unit.embeds = [tensor]
+        state.pending_window_unit.token_ids = ids
+        lengths = tuple(duplex.get("runtime_config", {}).get("duplex_tool_frame_lengths", ()))
+        state.replay_inputs[seq] = (
+            list(state.window_units),
+            start,
+            ids,
+            tensor,
+            lengths,
+            list(state.archived_tools),
+        )
+        state.replay_samples[seq] = (list(state.generated_tokens), [])
+        if len(state.replay_samples) > 2:
+            del state.replay_samples[min(state.replay_samples)]
+        if len(state.replay_inputs) > 2:
+            del state.replay_inputs[min(state.replay_inputs)]
