@@ -35,6 +35,7 @@ from vllm_omni.config.stage_config import (
     PipelineConfig,
 )
 from vllm_omni.diffusion.models.invoker_render.pipeline_config import INVOKER_RENDER_PIPELINE
+from vllm_omni.diffusion.models.lingbot_va_pipeline_config import LINGBOT_VA_PIPELINE
 from vllm_omni.diffusion.models.mossimage_pipeline_config import MOSS_IMAGE_PIPELINE
 from vllm_omni.diffusion.models.motubrain2_pipeline_config import MOTUBRAIN2_PIPELINE
 from vllm_omni.diffusion.models.physis.h3.pipeline_config import PHYSIS_H3_PIPELINE
@@ -270,6 +271,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "lfm3_audio_text": LFM3_AUDIO_TEXT_PIPELINE,
     "lfm3_omni": LFM3_OMNI_PIPELINE,
     "lfm3_omni_text": LFM3_OMNI_TEXT_PIPELINE,
+    "lingbot_va": LINGBOT_VA_PIPELINE,
     "lingbot_world": LINGBOT_WORLD_PIPELINE,
     # Public Ming-3.0-tts-tiny still serializes the former config name.
     "lingv3_tts": MING3_TTS_PIPELINE,

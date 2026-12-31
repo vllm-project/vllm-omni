@@ -91,6 +91,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "LTX2TextToAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "DM1FlashPipeline": DiffusionModelMetadata(final_output_type="actions"),
     "Praxis1Pipeline": DiffusionModelMetadata(final_output_type="actions"),
+    "LingBotVAPipeline": DiffusionModelMetadata(final_output_type="actions"),
     "HyNomasPipeline": DiffusionModelMetadata(final_output_type="video"),
     "HyNomasModularPipeline": DiffusionModelMetadata(final_output_type="video"),
     "SeedVR2Pipeline": DiffusionModelMetadata(supports_multimodal_inputs=True, final_output_type="video"),

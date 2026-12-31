@@ -533,6 +533,11 @@ _DIFFUSION_MODELS = {
         "pipeline_praxis1",
         "Praxis1Pipeline",
     ),
+    "LingBotVAPipeline": (
+        "lingbot_va",
+        "pipeline_lingbot_va",
+        "LingBotVAPipeline",
+    ),
     "PhysisH3Pipeline": ("physis.h3", "pipeline_physis_h3", "PhysisH3Pipeline"),
     "PhysisLTXPipeline": ("physis.ltx", "pipeline_physis_ltx", "PhysisLTXPipeline"),
     "PhysisWanPipeline": ("physis.wan", "pipeline_physis_wan", "PhysisWanPipeline"),
@@ -604,6 +609,8 @@ _NO_CACHE_ACCELERATION = {
     "Motubrain2Pipeline",
     # Praxis-1 jointly denoises video and actions in its own Euler window loop.
     "Praxis1Pipeline",
+    # LingBot-VA owns rolling transformer KV and streaming VAE caches across chunks.
+    "LingBotVAPipeline",
     # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
     "KyutaiAuraPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
