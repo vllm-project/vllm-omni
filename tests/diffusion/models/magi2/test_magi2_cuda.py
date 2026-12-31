@@ -777,9 +777,14 @@ def test_mhc_pre_dispatch_replicated_and_sharded_proj(monkeypatch):
 
 @hardware_test(res=_CUDA, num_cards=1)
 @torch.inference_mode()
-def test_mhc_mean_square_project_rejects_invalid_inputs():
+def test_mhc_mean_square_project_rejects_invalid_inputs(monkeypatch):
     s = _bf16(8, 4, 6144, seed=15)
     w = _fp32(24, 4 * 6144, seed=16)
+    assert mhc_kernels.mhc_mean_square_project_supported(s, w, 1)
+    assert not mhc_kernels.mhc_mean_square_project_supported(s.flatten(1), w, 1)
+    assert not mhc_kernels.mhc_mean_square_project_supported(s, w, 0)
+    assert not mhc_kernels.mhc_mean_square_project_supported(s, _fp32(73, 4 * 6144, seed=22), 3)
+    assert not mhc_kernels.mhc_mean_square_project_supported(s, _fp32(80, 4 * 6144, seed=17), 1)
     with pytest.raises(ValueError, match="unsupported"):
         mhc_kernels.mhc_mean_square_project(s.flatten(1), w, 1, [8])
     with pytest.raises(ValueError, match="unsupported"):
@@ -788,6 +793,20 @@ def test_mhc_mean_square_project_rejects_invalid_inputs():
         mhc_kernels.mhc_mean_square_project(s, _fp32(80, 4 * 6144, seed=17), 1, [8])
     with pytest.raises(ValueError, match="non-negative"):
         mhc_kernels.mhc_mean_square_project(s, _fp32(72, 4 * 6144, seed=18), 3, [10, -2, 0])
+
+    layer = modeling_module.Magi2HyperConnection(modeling_module.Magi2Config(), 3).cuda().eval()
+    layer.proj.weight = torch.nn.Parameter(_fp32(73, 4 * 6144, seed=23))
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+    hits: list[str] = []
+    orig = mhc_kernels.mhc_mean_square
+    monkeypatch.setattr(mhc_kernels, "mhc_mean_square", lambda *a, **kw: (hits.append("fallback"), orig(*a, **kw))[1])
+    monkeypatch.setattr(
+        mhc_kernels, "mhc_mean_square_project", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected"))
+    )
+    monkeypatch.setattr(layer.proj, "forward", lambda x, sizes: torch.zeros((x.shape[0], 24), device=x.device))
+    ctx = modeling_module.ForwardContext(torch.zeros(8, dtype=torch.long), 8, [8])
+    layer.pre(s, ctx)
+    assert hits == ["fallback"]
 
 
 @hardware_test(res=_CUDA, num_cards=1)

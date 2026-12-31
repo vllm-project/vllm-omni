@@ -294,6 +294,30 @@ def mhc_post_mix(s: torch.Tensor, branch: torch.Tensor, h_post: torch.Tensor, h_
     return out
 
 
+def mhc_mean_square_project_supported(
+    s: torch.Tensor,
+    weight: torch.Tensor,
+    num_modality: int = 1,
+) -> bool:
+    if (
+        not HAS_TRITON
+        or not s.is_cuda
+        or s.dtype != torch.bfloat16
+        or s.ndim != 3
+        or not s.is_contiguous()
+        or num_modality <= 0
+        or weight.device != s.device
+        or weight.dtype != torch.float32
+        or weight.ndim != 2
+    ):
+        return False
+    width = s.shape[1] * s.shape[2]
+    if width <= 0 or weight.shape[1] != width or weight.shape[0] % num_modality != 0:
+        return False
+    out_dim = weight.shape[0] // num_modality
+    return 0 < out_dim <= _MAX_PROJ_OUT_DIM
+
+
 def mhc_mean_square_project(
     s: torch.Tensor,
     weight: torch.Tensor,
@@ -360,6 +384,7 @@ __all__ = [
     "mhc_kernels_supported",
     "mhc_mean_square",
     "mhc_mean_square_project",
+    "mhc_mean_square_project_supported",
     "mhc_post_mix",
     "mhc_pre_mix",
     "mhc_sinkhorn",
