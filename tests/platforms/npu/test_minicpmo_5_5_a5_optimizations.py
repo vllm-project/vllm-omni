@@ -614,6 +614,265 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     assert static_layer_meta.seq_lens_list == [4]
 
 
+def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(monkeypatch):
+    import contextlib
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex import prefill as prefill_mod
+
+    class _FakeAttnState:
+        ChunkedPrefill = "ChunkedPrefill"
+        PrefillCacheHit = "PrefillCacheHit"
+
+    @dataclass
+    class _FakeAscendMetadata:
+        num_actual_tokens: int
+        causal: bool
+        attn_state: str
+        num_prefills: int
+        num_decodes: int
+        num_decode_tokens: int
+        actual_seq_lengths_q: list[int]
+        pcp_partitioned: bool
+        diffusion_causal: object
+        block_tables: torch.Tensor
+        slot_mapping: torch.Tensor
+        attn_mask: torch.Tensor
+        seq_lens_list: list[int]
+
+    class _FakeStream:
+        def __init__(self, device=None):
+            self.device = device
+
+        def wait_stream(self, other):
+            pass
+
+    captured_graphs: list[object] = []
+
+    class _FakeUpdatableGraph:
+        def __init__(self):
+            self.tasks = [object()]
+            self.replays = 0
+            self.reset_called = False
+            self._replay_fn = None
+            captured_graphs.append(self)
+
+        def resolve_tasks(self, src):
+            return src
+
+        def replay(self):
+            self.replays += 1
+            if self._replay_fn is not None:
+                self._replay_fn()
+
+        def update(self, stream, resolved):
+            pass
+
+        def reset(self):
+            self.reset_called = True
+
+    class _FakeNPU:
+        @staticmethod
+        def graph_pool_handle():
+            return "pool"
+
+        @staticmethod
+        def is_current_stream_capturing():
+            return False
+
+        @staticmethod
+        def current_stream(device=None):
+            return _FakeStream(device)
+
+        Stream = _FakeStream
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s):
+            yield
+
+        @staticmethod
+        @contextlib.contextmanager
+        def graph(g, **kw):
+            yield
+
+    extra_ctx = SimpleNamespace(capturing=False)
+    fake_ascend_root = types.ModuleType("vllm_ascend")
+    fake_extra_mod = types.ModuleType("vllm_ascend.ascend_forward_context")
+    fake_extra_mod._EXTRA_CTX = extra_ctx
+    fake_attn_mod = types.ModuleType("vllm_ascend.attention.attention_v1")
+    fake_attn_mod.AscendAttentionState = _FakeAttnState
+    fake_attn_mod.AscendMetadata = _FakeAscendMetadata
+    fake_ug_mod = types.ModuleType("vllm_ascend.compilation.updatable_graph")
+    fake_ug_mod.ContextSource = lambda meta: meta
+    fake_ug_mod.UpdatableGraph = _FakeUpdatableGraph
+    for mod_name, mod in (
+        ("vllm_ascend", fake_ascend_root),
+        ("vllm_ascend.ascend_forward_context", fake_extra_mod),
+        ("vllm_ascend.attention", types.ModuleType("vllm_ascend.attention")),
+        ("vllm_ascend.attention.attention_v1", fake_attn_mod),
+        ("vllm_ascend.compilation", types.ModuleType("vllm_ascend.compilation")),
+        ("vllm_ascend.compilation.updatable_graph", fake_ug_mod),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    monkeypatch.setattr(torch, "npu", _FakeNPU, raising=False)
+    monkeypatch.setattr(prefill_mod, "_is_npu_tensor", lambda v: isinstance(v, torch.Tensor))
+
+    gdn_state = torch.zeros(2, 4, dtype=torch.float32)
+    fake_cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"gdn.0": SimpleNamespace(kv_cache=[[gdn_state]])})
+    )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: fake_cfg)
+
+    cur_ctx = [None]
+    monkeypatch.setattr(prefill_mod, "get_forward_context", lambda: cur_ctx[0])
+
+    @contextlib.contextmanager
+    def _override_ctx(new_ctx):
+        prev = cur_ctx[0]
+        cur_ctx[0] = new_ctx
+        try:
+            yield
+        finally:
+            cur_ctx[0] = prev
+
+    monkeypatch.setattr(prefill_mod, "override_forward_context", _override_ctx)
+
+    corrupt_capture_lengths: set[int] = set()
+    eager_calls: list[int] = []
+
+    def model(*, input_ids=None, positions=None, inputs_embeds=None):
+        n = int(inputs_embeds.shape[0])
+        gdn_state[0].add_(1.0)
+        out = inputs_embeds + gdn_state[0].unsqueeze(0)
+        if extra_ctx.capturing:
+            if n in corrupt_capture_lengths:
+                out = out + 10.0
+            saved_out = out
+            graph = captured_graphs[-1]
+
+            def _replay_fn(e=inputs_embeds, o=saved_out, bad=n in corrupt_capture_lengths):
+                gdn_state[0].add_(1.0)
+                o.copy_(e + gdn_state[0].unsqueeze(0) + (10.0 if bad else 0.0))
+
+            graph._replay_fn = _replay_fn
+        elif cur_ctx[0] is live_ctx[0]:
+            eager_calls.append(n)
+        return out
+
+    live_ctx = [None]
+    attn_mask = torch.zeros(1, 1, 16, 16)
+
+    def _make_step(tokens: int, fill_val: float):
+        embeds = torch.full((tokens, 4), fill_val, dtype=torch.float32)
+        positions = torch.arange(tokens, dtype=torch.long)
+        ascend_meta = _FakeAscendMetadata(
+            num_actual_tokens=tokens,
+            causal=True,
+            attn_state=_FakeAttnState.ChunkedPrefill,
+            num_prefills=1,
+            num_decodes=0,
+            num_decode_tokens=0,
+            actual_seq_lengths_q=[tokens],
+            pcp_partitioned=False,
+            diffusion_causal=None,
+            block_tables=torch.zeros(1, 1, dtype=torch.int32),
+            slot_mapping=torch.arange(tokens, dtype=torch.long),
+            attn_mask=attn_mask,
+            seq_lens_list=[tokens],
+        )
+        gdn_meta = object.__new__(GDNAttentionMetadata)
+        vars(gdn_meta).update(
+            num_actual_tokens=tokens,
+            num_prefills=1,
+            num_prefill_tokens=tokens,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            checkpoint=None,
+            flashinfer_checkpoint_plan=None,
+            aiter_prefill_metadata=None,
+            write_pos_d=None,
+            is_flush_d=None,
+            replayssm_seq_lens_d=None,
+            non_spec_decode_metadata=None,
+            spec_decode_metadata=None,
+            prefill_state_indices=torch.tensor([0], dtype=torch.int32),
+            non_spec_prefill_metadata=SimpleNamespace(
+                chunk=SimpleNamespace(
+                    cu_seqlens_host=[0, tokens],
+                    chunk_indices_chunk32_host=[0],
+                    chunk_indices_chunk64_host=[0],
+                    keep_meta=None,
+                    head_sharded_pcp=False,
+                    num_decodes=0,
+                )
+            ),
+        )
+        ctx = SimpleNamespace(
+            attn_metadata={"attn.0": ascend_meta, "gdn.0": gdn_meta},
+            slot_mapping={"attn.0": torch.arange(tokens, dtype=torch.long)},
+            is_padding=None,
+            dp_metadata=None,
+            ubatch_slices=None,
+            virtual_engine=0,
+        )
+        cur_ctx[0] = live_ctx[0] = ctx
+        return embeds, positions
+
+    graphs = prefill_mod._NPUPrefillGraphs()
+
+    # Shape 1 (length=4): 2 warmups return None; 3rd captures + verifies against eager; 4th replays from cache.
+    for _ in range(2):
+        assert graphs.run(model, *_make_step(4, 1.0)) is None
+    gdn_state.zero_()
+    out4_cap = graphs.run(model, *_make_step(4, 1.0))
+    assert eager_calls == [4]
+    assert len(graphs._graphs) == 1
+    assert torch.equal(out4_cap, torch.full((4, 4), 2.0))
+    assert torch.equal(gdn_state[0], torch.full((4,), 1.0))
+
+    out4_rep = graphs.run(model, *_make_step(4, 3.0))
+    assert eager_calls == [4]  # served from cache without eager comparison
+    assert torch.equal(out4_rep, torch.full((4, 4), 5.0))
+    assert captured_graphs[0].replays == 2
+
+    # Shape 2 (length=8): must ALSO run eager verification before caching (not skipped after shape 1).
+    for _ in range(2):
+        assert graphs.run(model, *_make_step(8, 2.0)) is None
+    gdn_state.zero_()
+    out8_cap = graphs.run(model, *_make_step(8, 2.0))
+    assert eager_calls == [4, 8]
+    assert len(graphs._graphs) == 2
+    assert torch.equal(out8_cap, torch.full((8, 4), 3.0))
+    assert torch.equal(gdn_state[0], torch.full((4,), 1.0))
+
+    out8_rep = graphs.run(model, *_make_step(8, 5.0))
+    assert eager_calls == [4, 8]
+    assert torch.equal(out8_rep, torch.full((8, 4), 7.0))
+    assert captured_graphs[1].replays == 2
+
+    # Shape 3 (length=12): parity mismatch disables graphs, resets entries, and returns valid eager output.
+    corrupt_capture_lengths.add(12)
+    for _ in range(2):
+        assert graphs.run(model, *_make_step(12, 1.0)) is None
+    gdn_state.zero_()
+    out12 = graphs.run(model, *_make_step(12, 1.0))
+    assert eager_calls == [4, 8, 12]
+    assert torch.equal(out12, torch.full((12, 4), 2.0))
+    assert torch.equal(gdn_state[0], torch.full((4,), 1.0))
+    assert graphs._disabled is True
+    assert not graphs._graphs
+    assert all(g.reset_called for g in captured_graphs)
+    assert graphs.run(model, *_make_step(4, 1.0)) is None
+
+
 def test_patch_causal_conv_and_enable_causal_flow_graphs_a5_gate(monkeypatch):
     from vllm_omni.platforms.npu.models import minicpmo_5_5_code2wav
 

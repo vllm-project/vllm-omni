@@ -100,15 +100,26 @@ def _iter_attr_items(obj):
                 yield name, obj_dict[name]
 
 
+def _is_npu_tensor(value: object) -> bool:
+    return isinstance(value, torch.Tensor) and value.device.type == "npu"
+
+
+def _reset_graph(graph: object) -> None:
+    if hasattr(graph, "reset"):
+        try:
+            graph.reset()
+        except Exception:
+            pass
+
+
 def _collect_npu_tensors(obj, index_fn, *, skip_fields: frozenset[str] = frozenset()):
     """Collect NPU tensor fields from a dataclass tree (including dynamic attrs)."""
     spec = []
     for name, val in _iter_attr_items(obj):
         if name in skip_fields:
             continue
-        if isinstance(val, torch.Tensor):
-            if val.device.type == "npu":
-                spec.append((name, "tensor", index_fn(val)))
+        if _is_npu_tensor(val):
+            spec.append((name, "tensor", index_fn(val)))
         elif is_dataclass(val):
             sub_spec = _collect_npu_tensors(val, index_fn)
             if sub_spec:
@@ -189,10 +200,17 @@ class _NPUPrefillGraphs:
         self._capture_stream = None
         self._update_stream = None
         self._disabled = False
-        self._verified = False
+
+    def _disable(self, *extra_graphs: object) -> None:
+        self._disabled = True
+        for graph in extra_graphs:
+            _reset_graph(graph)
+        for entry in self._graphs.values():
+            _reset_graph(entry.graph)
+        self._graphs.clear()
 
     def run(self, model, embeds, positions, seq_token_counts=None):
-        if self._disabled or embeds is None or embeds.device.type != "npu" or len(embeds) <= 1:
+        if self._disabled or not _is_npu_tensor(embeds) or len(embeds) <= 1:
             return None
         if not hasattr(torch, "npu") or not hasattr(torch.npu, "graph_pool_handle"):
             return None
@@ -307,13 +325,11 @@ class _NPUPrefillGraphs:
                 )
                 group_specs.append(_collect_npu_tensors(group, index))
 
-        slot_ids = {
-            name: index(t) for name, t in slots.items() if isinstance(t, torch.Tensor) and t.device.type == "npu"
-        }
+        slot_ids = {name: index(t) for name, t in slots.items() if _is_npu_tensor(t)}
         if len(slot_ids) != len(slots):
             return None
         pad_id = index(ctx.is_padding) if ctx.is_padding is not None else None
-        if pad_id is not None and ctx.is_padding.device.type != "npu":
+        if pad_id is not None and not _is_npu_tensor(ctx.is_padding):
             return None
 
         ordered_live = [t for _, t in buffers.values()]
@@ -389,13 +405,6 @@ class _NPUPrefillGraphs:
         graph = UpdatableGraph()
         prev_capturing = getattr(_EXTRA_CTX, "capturing", False)
 
-        def _reset_graph(g: object) -> None:
-            if hasattr(g, "reset"):
-                try:
-                    g.reset()
-                except Exception:
-                    pass
-
         try:
             self._capture_stream.wait_stream(current_stream)
             with torch.npu.stream(self._capture_stream):
@@ -416,9 +425,8 @@ class _NPUPrefillGraphs:
         except Exception as exc:
             _EXTRA_CTX.capturing = prev_capturing
             current_stream.wait_stream(self._capture_stream)
-            _reset_graph(graph)
             _restore_gdn_states(idx_long, pre_state)
-            self._disabled = True
+            self._disable(graph)
             logger.warning("Disabling MiniCPM-o 5.5 NPU prefill graphs after capture error: %s", exc, exc_info=True)
             return None
 
@@ -430,54 +438,42 @@ class _NPUPrefillGraphs:
             output=static_out,
         )
 
-        if not self._verified:
-            try:
-                graph_out = self._replay(entry, meta, ContextSource, stream=current_stream)
-            except Exception as exc:
-                _reset_graph(graph)
-                _restore_gdn_states(idx_long, pre_state)
-                self._disabled = True
-                logger.warning(
-                    "Disabling MiniCPM-o 5.5 NPU prefill graphs after verification replay error: %s",
-                    exc,
-                    exc_info=True,
-                )
-                return None
+        # Verify every newly captured shape/layout key against eager before
+        # publishing it into self._graphs.
+        try:
+            graph_out = self._replay(entry, meta, ContextSource, stream=current_stream)
+        except Exception as exc:
             _restore_gdn_states(idx_long, pre_state)
-            ref_out = model(input_ids=None, positions=positions, inputs_embeds=embeds)
-            max_diff = float((graph_out.float() - ref_out.float()).abs().max().item())
-            if not torch.allclose(graph_out.float(), ref_out.float(), atol=0.15, rtol=0.05):
-                logger.warning(
-                    "Disabling MiniCPM-o 5.5 NPU prefill graphs after parity mismatch: lengths=%s max_diff=%.4f",
-                    lengths,
-                    max_diff,
-                )
-                _reset_graph(graph)
-                self._disabled = True
-                return ref_out
-            self._verified = True
-            self._graphs[key] = entry
-            logger.info(
-                "Captured and verified MiniCPM-o 5.5 NPU prefill graph "
-                "lengths=%s tasks=%d gdn_tensors=%d max_diff=%.5f (%d/%d)",
-                lengths,
-                len(graph.tasks),
-                len(pre_state),
-                max_diff,
-                len(self._graphs),
-                self.limit,
+            self._disable(graph)
+            logger.warning(
+                "Disabling MiniCPM-o 5.5 NPU prefill graphs after verification replay error: %s",
+                exc,
+                exc_info=True,
             )
+            return None
+        _restore_gdn_states(idx_long, pre_state)
+        ref_out = model(input_ids=None, positions=positions, inputs_embeds=embeds)
+        max_diff = float((graph_out.float() - ref_out.float()).abs().max().item())
+        if not torch.allclose(graph_out.float(), ref_out.float(), atol=0.15, rtol=0.05):
+            logger.warning(
+                "Disabling MiniCPM-o 5.5 NPU prefill graphs after parity mismatch: lengths=%s max_diff=%.4f",
+                lengths,
+                max_diff,
+            )
+            self._disable(graph)
             return ref_out
-
         self._graphs[key] = entry
         logger.info(
-            "Captured MiniCPM-o 5.5 NPU prefill graph lengths=%s tasks=%d (%d/%d)",
+            "Captured and verified MiniCPM-o 5.5 NPU prefill graph "
+            "lengths=%s tasks=%d gdn_tensors=%d max_diff=%.5f (%d/%d)",
             lengths,
             len(graph.tasks),
+            len(pre_state),
+            max_diff,
             len(self._graphs),
             self.limit,
         )
-        return self._replay(entry, meta, ContextSource, stream=current_stream)
+        return ref_out
 
     def _replay(self, entry: _NPUPrefillEntry, meta: dict[str, object], context_source_cls, *, stream=None):
         live_update_meta = {
