@@ -59,10 +59,18 @@ class LiveStep(LiveRequest):
     metadata: dict
 
 
-def prepare_request(talker, info, row, *, runner=None, allow_full_vocab: bool = False):
+def prepare_request(
+    talker,
+    info,
+    row,
+    *,
+    runner=None,
+    allow_full_vocab: bool = False,
+    allow_native_duplex: bool = False,
+):
     if not isinstance(info, dict) or info.get("_omni_is_prefill"):
         return None
-    if info.get("native_duplex"):
+    if info.get("native_duplex") and not allow_native_duplex:
         if (
             runner is None
             or runner.vllm_config.model_config.enforce_eager
@@ -75,6 +83,12 @@ def prepare_request(talker, info, row, *, runner=None, allow_full_vocab: bool = 
     sampler = getattr(talker, "_request_host_codec_states", {}).get(request_id)
     if not state or not sampler or not sampler.get("history"):
         logger.info_once("[talker-fused-decode] host sampling history unavailable at step entry")
+        return None
+    if (
+        allow_native_duplex
+        and info.get("native_duplex")
+        and sampler.get("condition_seq") != state.get("host_condition_seq")
+    ):
         return None
     eos = talker._codec_eos_id
     params = sampler.get("params")
@@ -170,12 +184,12 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
     )
 
 
-def sampling_inputs(talker, live):
+def sampling_inputs(talker, live, *, width: int = WIDTH):
     history = live.sampler["history"][-HISTORY_WINDOW:]
     history = [-1] * (HISTORY_WINDOW - len(history)) + history
     rng = random.Random(0)
     rng.setstate(live.sampler["generator"].getstate())
-    uniforms = [rng.random() for _ in range(WIDTH)]
+    uniforms = [rng.random() for _ in range(width)]
     window = (
         live.state["step"],
         _codec_int_param(live.state, "min_tokens", talker._codec_min_tokens),

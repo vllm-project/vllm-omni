@@ -659,6 +659,26 @@ def blocks_forward_chunk_causal_npu(
     hidden = F.layer_norm(x, (channels,), first[_SCALE_MSA], first[_SHIFT_MSA], blocks[0].norm1.eps)
     if hidden.dtype != x.dtype:
         hidden = hidden.to(x.dtype)
+    cached_kv_len = 0 if att_cache is None or att_cache[0] is None else int(att_cache[0].shape[2])
+    total_kv_len = frames + cached_kv_len
+    shared_expanded_mask = _expand_attn_mask_for_npu(mask, frames, total_kv_len) if mask is not None else None
+    shared_fia_mask: torch.Tensor | None = None
+    if (
+        shared_expanded_mask is not None
+        and x.device.type == "npu"
+        and x.dtype in {torch.float16, torch.bfloat16}
+        and shared_expanded_mask.dtype == torch.bool
+    ):
+        from vllm_omni.platforms.npu import is_a5
+
+        if is_a5():
+            shared_fia_mask = _build_a5_fia_mask(
+                shared_expanded_mask,
+                batch=rows,
+                q_len=frames,
+                live_k=total_kv_len,
+                full_k=total_kv_len,
+            )
     for block_index, block in enumerate(blocks):
         mod = modulation[block_index]
         attn = block.attn
@@ -682,8 +702,11 @@ def blocks_forward_chunk_causal_npu(
         kv_len = int(k.shape[2])
         new_att = torch.cat((k, v), dim=-1)
         att_cache_buffer[block_index][:, :, :kv_len, :].copy_(new_att)
-        expanded_mask = _expand_attn_mask_for_npu(mask, frames, kv_len) if mask is not None else None
-        out = _sdpa_npu(q, k, v, expanded_mask)
+        if kv_len == total_kv_len:
+            out = _sdpa_npu(q, k, v, shared_expanded_mask, fia_mask=shared_fia_mask)
+        else:
+            expanded_mask = _expand_attn_mask_for_npu(mask, frames, kv_len) if mask is not None else None
+            out = _sdpa_npu(q, k, v, expanded_mask)
         x_att = F.linear(
             out.transpose(1, 2).reshape(rows * frames, -1),
             attn.proj.weight,

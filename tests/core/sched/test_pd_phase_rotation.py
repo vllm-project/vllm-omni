@@ -413,3 +413,31 @@ def test_prefill_admission_limit_must_be_positive(limit):
     s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = limit
     with pytest.raises(ValueError, match="positive integer"):
         LocalPDRotator.from_vllm_config(s.vllm_config)
+
+
+def test_decode_budget_runs_consecutive_decodes_before_prefill(monkeypatch):
+    s = _mock_rotation_scheduler(decode_next=True)
+    s._pd_rotator = LocalPDRotator(decode_next=True, decode_budget=3)
+    chunk, decode, (new, _) = _setup_running_mixed(s)
+    s.waiting.add_request(new)
+    prepare_schedule_boundary(monkeypatch, s)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(VLLMScheduler, "schedule", _make_book(seen))
+
+    for _ in range(5):
+        s.schedule()
+    assert seen == [
+        [decode.request_id],
+        [decode.request_id],
+        [decode.request_id],
+        [chunk.request_id, new.request_id],
+        [decode.request_id],
+    ]
+
+
+@pytest.mark.parametrize("budget", [0, -1, True, 1.5])
+def test_decode_budget_must_be_positive(budget):
+    s = _rotation_scheduler()
+    s.vllm_config.additional_config["minicpmo_duplex_pd_decode_budget"] = budget
+    with pytest.raises(ValueError, match="positive integer"):
+        LocalPDRotator.from_vllm_config(s.vllm_config)

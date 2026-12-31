@@ -307,17 +307,19 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(
     backend.silence_prefix = silence_prefix
     backend._stream_block_frames = block
     backend._warmup("ref", variable_chunks=variable)
-    count = reps * (25 if variable else 1)
-    assert len(turns) == count * (2 if block == 13 else 1)
+    split_count = reps * (25 if variable else 1)
+    primary_variable = variable and not (is_npu and block == 13)
+    primary_count = reps * (25 if primary_variable else 1)
+    assert len(turns) == primary_count + (split_count if block == 13 else 0)
     if block == 13:
         expected_first = 16 if silence_prefix else 13
-        for i, turn in enumerate(turns[count:]):
+        for i, turn in enumerate(turns[primary_count:]):
             assert turn[:2] == [(expected_first, False), (15, False)]
             assert turn[2:] == ([(28, False), (28, False), (3 + i // reps, True)] if variable else [])
-        turns = turns[:count]
+        turns = turns[:primary_count]
     assert backend.decoder.cache == {} and backend._setup is None
-    assert {t[0][0] for t in turns} == (set(range(10, 29)) if variable else {28})
-    assert {t[-1][0] for t in turns} == (set(range(3, 28)) if variable else {3})
+    assert {t[0][0] for t in turns} == (set(range(10, 29)) if primary_variable else {28})
+    assert {t[-1][0] for t in turns} == (set(range(3, 28)) if primary_variable else {3})
     for turn in turns:
         assert turn[1:-1] == [(28, False)] * 3
         assert not turn[0][1] and turn[-1][1]

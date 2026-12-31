@@ -95,8 +95,10 @@ class CausalVocoder:
         lookahead = decoder.flow.pre_lookahead_len
         block = CODES_PER_SECOND + lookahead
         tails = range(CODES_PER_SECOND) if variable_chunks else (0,)
-        reps = 1 if current_omni_platform.is_npu() else 3
-        for tail in tails:
+        is_npu = current_omni_platform.is_npu()
+        reps = 1 if is_npu else 3
+        primary_tails = (0,) if is_npu and self._stream_block_frames < CODES_PER_SECOND else tails
+        for tail in primary_tails:
             first = max(self._first_flush_min, block - tail)
             for _ in range(reps):
                 self._start_turn(decoder, reference)

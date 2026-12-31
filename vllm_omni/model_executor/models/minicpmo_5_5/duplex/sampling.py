@@ -268,3 +268,132 @@ class UnitSampler:
         values.index_fill_(0, _control_index((self.chunk_eos, *self.forbidden), values.device), -torch.inf)
         _penalize(values, history, options)
         return _draw(values, options, generator, graphs)
+
+    def sample_decision_batch(
+        self,
+        logits: torch.Tensor,
+        row_idxs: list[int],
+        options_list: list[DuplexOptions],
+    ) -> list[int | None]:
+        """Batch binary listen/speak decisions in one D2H transfer.
+
+        Returns ``None`` for any row whose decision logits are non-finite so the
+        caller can trigger its normal error fallback.
+        """
+        device = logits.device
+        idx_t = index_to_device(row_idxs, device)
+        ls_idx = _control_index((self.listen, self.speak), device)
+        pairs = logits.index_select(0, idx_t).index_select(1, ls_idx).float()
+        probs = pairs.softmax(dim=-1)[:, 1].cpu().tolist()
+        out: list[int | None] = []
+        for prob, options in zip(probs, options_list, strict=True):
+            threshold = options.ls_speak_threshold
+            if options.sampling_dtype == "float32":
+                threshold = float(np.float32(threshold))
+            if not math.isfinite(prob):
+                out.append(None)
+            else:
+                out.append(self.speak if prob > threshold else self.listen)
+        return out
+
+    def sample_text_batch(
+        self,
+        logits: torch.Tensor,
+        row_idxs: list[int],
+        options: DuplexOptions,
+        histories: list[list[int]],
+        slot_ids: tuple[int, ...],
+        generators: list[torch.Generator | None],
+    ) -> list[int | None]:
+        """Vectorized batched text sampling for uniform top-k/top-p duplex rows.
+
+        Avoids per-row full-vocab sorting (248k elements) and collapses per-row
+        host syncs into a single compact D2H transfer while preserving per-row
+        generator isolation and exact ``chunk_eos`` marginal probability.
+        Returns ``None`` for any row that needs single-row fallback (e.g. an
+        exact top-k boundary tie or non-finite logits).
+        """
+        batch = len(row_idxs)
+        vocab = int(logits.shape[-1])
+        k = int(options.top_k)
+        if not (batch > 0 and options.temperature > 0.0 and 0 < k < vocab):
+            return [None] * batch
+
+        device = logits.device
+        idx_t = index_to_device(row_idxs, device)
+        values = logits.index_select(0, idx_t)
+        if options.sampling_dtype == "float32" or not values.is_floating_point():
+            values = values.to(torch.float32)
+        else:
+            values = values.clone()
+
+        if options.length_penalty != 1:
+            eos = values[:, self.turn_eos]
+            values[:, self.turn_eos] = torch.where(eos > 0, eos / options.length_penalty, eos * options.length_penalty)
+
+        blocked = (self.listen, self.speak, *slot_ids, *self.private_tokens)
+        values.index_fill_(1, _control_index(blocked, device), -torch.inf)
+
+        row_max = values.max(dim=-1).values
+        # Exact marginal probability of drawing chunk_eos from softmax(values).
+        lse = torch.logsumexp(values, dim=-1)
+        p_ce = torch.exp(values[:, self.chunk_eos] - lse)
+
+        values.index_fill_(1, _control_index((self.chunk_eos, *self.forbidden), device), -torch.inf)
+
+        if options.repetition_window_size and options.repetition_penalty != 1:
+            win = options.repetition_window_size
+            dedup = [sorted(set(h[-win:])) if h else [] for h in histories]
+            max_h = max((len(h) for h in dedup), default=0)
+            if max_h > 0:
+                # Pad with chunk_eos (already -inf and never in history) to prevent index collisions.
+                pad_tok = self.chunk_eos
+                ids_grid = [h + [pad_tok] * (max_h - len(h)) for h in dedup]
+                valid_grid = [[True] * len(h) + [False] * (max_h - len(h)) for h in dedup]
+                hist_ids = torch.tensor(ids_grid, dtype=torch.long, device=device)
+                valid_mask = torch.tensor(valid_grid, dtype=torch.bool, device=device)
+                h_vals = values.gather(1, hist_ids)
+                factor = options.repetition_penalty
+                penalized = torch.where(h_vals > 0, h_vals / factor, h_vals * factor)
+                values.scatter_(1, hist_ids, torch.where(valid_mask, penalized, -torch.inf))
+
+        scaled = values * (1.0 / options.temperature)
+        top_vals, top_idx = torch.topk(scaled, k + 1, dim=-1, largest=True, sorted=True)
+        has_tie = (top_vals[:, k - 1] == top_vals[:, k]) & torch.isfinite(top_vals[:, k])
+        tv = top_vals[:, :k]
+        ti = top_idx[:, :k]
+        if options.top_p < 1:
+            probs_k = tv.softmax(dim=-1)
+            remove = probs_k.cumsum(dim=-1) > options.top_p
+            tv = tv.clone()
+            tv[:, 1:].masked_fill_(remove[:, :-1], -torch.inf)
+        probs_final = tv.softmax(dim=-1)
+        finite_ok = torch.isfinite(row_max) & torch.isfinite(probs_final.max(dim=-1).values)
+
+        probs_cpu = probs_final.cpu()
+        idx_cpu = ti.cpu()
+        p_ce_cpu = p_ce.cpu().tolist()
+        ok_cpu = finite_ok.cpu().tolist()
+        tie_cpu = has_tie.cpu().tolist()
+
+        results: list[int | None] = []
+        for j in range(batch):
+            if not ok_cpu[j] or tie_cpu[j]:
+                results.append(None)
+                continue
+            gen = generators[j]
+            if gen is not None and gen.device.type != "cpu":
+                u_ce = float(torch.rand((), device=gen.device, generator=gen).item())
+                if u_ce < p_ce_cpu[j]:
+                    results.append(self.chunk_eos)
+                    continue
+                pos = int(torch.multinomial(probs_final[j], 1, generator=gen).item())
+                results.append(int(idx_cpu[j, pos].item()))
+            else:
+                u_ce = float(torch.rand((), generator=gen).item())
+                if u_ce < p_ce_cpu[j]:
+                    results.append(self.chunk_eos)
+                    continue
+                pos = int(torch.multinomial(probs_cpu[j], 1, generator=gen).item())
+                results.append(int(idx_cpu[j, pos].item()))
+        return results

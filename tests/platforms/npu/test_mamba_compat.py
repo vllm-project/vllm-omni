@@ -68,8 +68,24 @@ def test_only_npu_platform_installs_mamba_compat(monkeypatch):
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
 
     calls = []
-    monkeypatch.setattr(mamba_compat, "_install_ascend_mamba_prefill_end_compat", lambda: calls.append("npu"))
+    monkeypatch.setattr(mamba_compat, "_install_ascend_mamba_prefill_end_compat", lambda: calls.append("prefill_end"))
+    monkeypatch.setattr(mamba_compat, "apply_fast_gdn_state_index_patch", lambda: calls.append("fast_state_io"))
     OmniPlatform.prepare_stage_engine()
     assert calls == []
     NPUOmniPlatform.prepare_stage_engine()
-    assert calls == ["npu"]
+    assert calls == ["prefill_end", "fast_state_io"]
+
+
+def test_fast_gdn_state_index_patch_ignores_missing_vllm_ascend(monkeypatch):
+    from vllm_omni.platforms.npu import mamba_compat
+
+    original_import = builtins.__import__
+
+    def import_module(name, *args, **kwargs):
+        if name.startswith("vllm_ascend"):
+            raise ImportError("no vllm_ascend")
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(builtins, "__import__", import_module)
+        assert mamba_compat.apply_fast_gdn_state_index_patch() is False

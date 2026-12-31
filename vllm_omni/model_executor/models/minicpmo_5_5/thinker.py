@@ -400,7 +400,99 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return None
 
     def _sample_minicpmo45_native_duplex_rows(self, logits, sampling_metadata, *, row_idxs, token_ids, row_params):
-        return [self._sample_unit(logits[i], sampling_metadata, i) for i in row_idxs]
+        if logits.device.type != "npu" or not row_idxs:
+            return [self._sample_unit(logits[i], sampling_metadata, i) for i in row_idxs]
+        return self._sample_duplex_rows_npu_batch(logits, sampling_metadata, row_idxs)
+
+    def _sample_duplex_rows_npu_batch(self, logits, metadata, row_idxs: list[int]) -> list[int]:
+        sampler = self.unit_sampler
+        vocab = int(logits.shape[-1])
+        results: list[int | None] = [None] * len(row_idxs)
+        decision_entries: list[tuple[int, int, object]] = []
+        text_groups: dict[tuple, list[tuple[int, int, object, object]]] = {}
+        fallback_entries: list[tuple[int, int]] = []
+        slot_ids_cache: tuple[int, ...] | None = None
+
+        for pos, row in enumerate(row_idxs):
+            state = self._minicpmo45_duplex_state_for_row(row)
+            options = state.options
+            generated = metadata.output_token_ids[row]
+            if not generated:
+                payload = self._minicpmo45_duplex_payload_for_row(row) or {}
+                if payload.get("force_listen"):
+                    results[pos] = sampler.listen
+                elif not state.current_turn_ended:
+                    results[pos] = sampler.speak
+                elif (
+                    payload.get("is_speech") is False
+                    and not state.tools_enabled
+                    and not options.allow_proactive_speech
+                    and not state.pending_speech_context
+                    and not payload.get("open_assistant_turn")
+                ):
+                    results[pos] = sampler.listen
+                elif options.ls_decision_mode == "binary":
+                    decision_entries.append((pos, row, options))
+                else:
+                    fallback_entries.append((pos, row))
+                continue
+
+            if state.tools_enabled:
+                fallback_entries.append((pos, row))
+                continue
+            if must_end_spoken(generated, sampler.turn_eos, options):
+                results[pos] = sampler.chunk_eos
+                continue
+            if options.temperature > 0.0 and 0 < int(options.top_k) < vocab:
+                gkey = (
+                    options.temperature,
+                    int(options.top_k),
+                    options.top_p,
+                    options.repetition_penalty,
+                    options.repetition_window_size,
+                    options.length_penalty,
+                    options.sampling_dtype,
+                    bool(options.slot_protocol),
+                )
+                text_groups.setdefault(gkey, []).append((pos, row, state, options))
+            else:
+                fallback_entries.append((pos, row))
+
+        if decision_entries:
+            dec_rows = [row for _, row, _ in decision_entries]
+            dec_opts = [opt for _, _, opt in decision_entries]
+            dec_tokens = sampler.sample_decision_batch(logits, dec_rows, dec_opts)
+            for (pos, row, _), tok in zip(decision_entries, dec_tokens, strict=True):
+                if tok is None:
+                    fallback_entries.append((pos, row))
+                else:
+                    results[pos] = tok
+
+        for entries in text_groups.values():
+            first_opt = entries[0][3]
+            if first_opt.slot_protocol:
+                if slot_ids_cache is None:
+                    slot_ids_cache = astuple(self._duplex_data_plane_helper().slot_ids)
+                slots = slot_ids_cache
+            else:
+                slots = ()
+            grp_rows = [row for _, row, _, _ in entries]
+            grp_hists = [st.generated_tokens for _, _, st, _ in entries]
+            grp_gens = [metadata.generators.get(row) for _, row, _, _ in entries]
+            grp_tokens = sampler.sample_text_batch(logits, grp_rows, first_opt, grp_hists, slots, grp_gens)
+            for (pos, row, st, opt), tok in zip(entries, grp_tokens, strict=True):
+                if tok is None:
+                    fallback_entries.append((pos, row))
+                else:
+                    if tok not in sampler.controls and opt.repetition_window_size:
+                        st.generated_tokens.append(tok)
+                        del st.generated_tokens[: -opt.repetition_window_size]
+                    results[pos] = tok
+
+        for pos, row in fallback_entries:
+            results[pos] = self._sample_unit(logits[row], metadata, row)
+
+        return [int(tok) for tok in results]
 
     def _sample_unit(self, logits, metadata, row: int) -> int:
         try:

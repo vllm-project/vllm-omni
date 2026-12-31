@@ -349,6 +349,53 @@ def test_blocks_forward_chunk_causal_npu_matches_eager_dit():
     torch.testing.assert_close(got_cnn_init, ref_cnn_init, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(got_att_init, ref_att_init, atol=1e-5, rtol=1e-5)
 
+    # Verify explicit causal attention mask parity across multi-block hoisted mask path.
+    causal_mask = torch.ones(1, 1, frames, frames + cached, dtype=torch.bool)
+    causal_mask[:, :, :, -2:] = False
+    ref_cnn_m = torch.zeros_like(cnn_in)
+    ref_att_m = torch.zeros_like(ref_att)
+    h_m = est.in_proj(x.transpose(1, 2))
+    for i, blk in enumerate(est.blocks):
+        h_m, c_out, a_out = blk.forward_chunk(h_m, t, cnn_in[i], att_in[i], causal_mask)
+        ref_cnn_m[i] = c_out
+        ref_att_m[i][:, :, : a_out.shape[2], :] = a_out
+    ref_out_m = est.final_layer(h_m, t).transpose(1, 2)
+    got_cnn_m = torch.zeros_like(cnn_in)
+    got_att_m = torch.zeros_like(ref_att)
+    got_out_m = blocks_forward_chunk_causal_npu(est, x, t, causal_mask, cnn_in, att_in, got_cnn_m, got_att_m)
+    torch.testing.assert_close(got_out_m, ref_out_m, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got_cnn_m, ref_cnn_m, atol=1e-5, rtol=1e-5)
+
+
+def test_prepare_request_allow_full_vocab_and_duplex_gate():
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("vllm_ascend")
+    from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import prepare_request
+
+    eos = 1
+    full_vocab_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    talker = SimpleNamespace(
+        _request_audio_states={"r1": {"step": 2, "host_condition_seq": 3}},
+        _request_host_codec_states={
+            "r1": {"step": 2, "history": [10, 20], "params": full_vocab_params, "condition_seq": 3}
+        },
+        _deferred_cleanup_ids=set(),
+        _codec_eos_id=eos,
+    )
+    info = {"req_id": "r1"}
+    assert prepare_request(talker, info, 0, allow_full_vocab=False) is None
+    live = prepare_request(talker, info, 0, allow_full_vocab=True)
+    assert live is not None
+    assert live.request_id == "r1"
+
+    duplex_info = {"req_id": "r1", "native_duplex": True}
+    assert prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=False) is None
+    live_duplex = prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True)
+    assert live_duplex is not None and live_duplex.request_id == "r1"
+
+    talker._request_host_codec_states["r1"]["condition_seq"] = 2
+    assert prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True) is None
+
 
 def test_whole_euler_multi_width_sets_tail_query_width(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
@@ -408,13 +455,12 @@ def test_whole_euler_multi_width_sets_tail_query_width(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["turn", "duplex"])
-def test_minicpmo_5_5_deploy_npu_platform_overrides(monkeypatch, mode):
+def test_minicpmo_5_5_950dt_deploy_config(monkeypatch, mode):
     from tests.helpers.stage_config import get_deploy_config_path
     from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
-    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", f"{mode}_950dt")
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5.yaml"))
-    assert deploy.platforms is not None and "npu" in deploy.platforms
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
+    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5_950dt.yaml"))
     resolved = _apply_platform_overrides(deploy, platform="npu")
     assert resolved.session_mode == mode
     assert resolved.stages[0].tensor_parallel_size == 1
@@ -431,22 +477,116 @@ def test_minicpmo_5_5_deploy_npu_platform_overrides(monkeypatch, mode):
         assert extra["hift_graph_width_bucket"] == 50
         assert extra["micro_batch_size"] == 16
         assert resolved.stages[0].engine_extras["speculative_config"]["num_speculative_tokens"] == 5
+        assert resolved.stages[0].engine_extras["additional_config"]["minicpmo_turn_greedy_verbatim_verify"] is True
         assert resolved.stages[1].engine_extras["additional_config"]["fused_batch_decode"] is True
-        assert resolved.stages[2].num_replicas == 2
+        assert resolved.stages[2].devices == "1,1,1"
+        assert resolved.stages[2].num_replicas == 3
         assert resolved.stages[2].engine_extras["additional_config"]["code2wav_enable_npu_graph"] is True
+        assert resolved.stages[2].engine_extras["additional_config"]["generation_first_chunk_express"] is True
     else:
         assert resolved.duplex_session.max_sessions == 16
-        assert resolved.stages[0].engine_extras["additional_config"]["minicpmo_duplex_max_prefill_admissions"] == 8
+        s0_cfg = resolved.stages[0].engine_extras["additional_config"]
+        assert s0_cfg["minicpmo_duplex_max_prefill_admissions"] == 4
+        assert s0_cfg["minicpmo_duplex_pd_decode_budget"] == 8
+        assert s0_cfg["minicpmo_duplex_prefill_graphs"] is True
+        assert s0_cfg["minicpmo_duplex_sampling_graphs"] is False
         assert resolved.stages[0].engine_extras["hf_overrides"]["duplex_audio_encoder_pinned_h2d"] is True
         assert talker_hf["duplex_talker_backbone_graph"] is False
         assert resolved.stages[0].engine_extras["kv_cache_memory_bytes"] == 5 * 1024**3
-        assert resolved.stages[2].devices == "1"
-        assert resolved.stages[2].num_replicas == 1
+        assert resolved.stages[1].engine_extras["additional_config"]["fused_batch_decode"] is True
+        assert resolved.stages[2].devices == "1,1"
+        assert resolved.stages[2].num_replicas == 2
         vocoder = resolved.stages[2].engine_extras["additional_config"]
         assert vocoder["tts_flow_fp16"] is True
         assert vocoder["tts_hift_fp16"] is True
         assert vocoder["tts_cache_setup"] is True
         assert vocoder["tts_flow_steps"] == 10
         assert vocoder["code2wav_enable_npu_graph"] is True
-        assert vocoder["code2wav_max_npu_graphs"] == 192
+        assert vocoder["code2wav_max_npu_graphs"] == 64
         assert vocoder["tts_warmup_variable_chunks"] is True
+
+
+def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monkeypatch):
+    from dataclasses import dataclass
+
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex import prefill as prefill_mod
+
+    @dataclass
+    class _Inner:
+        a: torch.Tensor
+
+    @dataclass
+    class _Outer:
+        t: torch.Tensor
+        meta_flag: int = 7
+
+    t_outer = torch.tensor([1, 2, 3])
+    t_inner = torch.tensor([4, 5])
+    outer = _Outer(t=t_outer)
+    outer.dynamic_sub = _Inner(a=t_inner)
+
+    # Test _iter_attr_items + _rebuild_with_static preserving dynamic __dict__ attributes.
+    items = dict(prefill_mod._iter_attr_items(outer))
+    assert "t" in items and "dynamic_sub" in items
+    spec = (("t", "tensor", 0), ("dynamic_sub", "dc", (("a", "tensor", 1),)))
+    s0 = torch.tensor([10, 20, 30])
+    s1 = torch.tensor([40, 50])
+    rebuilt = prefill_mod._rebuild_with_static(outer, spec, (s0, s1), extra_updates={"meta_flag": 99})
+    assert rebuilt.t is s0
+    assert rebuilt.dynamic_sub.a is s1
+    assert rebuilt.meta_flag == 99
+    assert outer.t is t_outer and outer.dynamic_sub.a is t_inner and outer.meta_flag == 7
+
+    # Test _snapshot_gdn_states / _restore_gdn_states with nested kv_cache lists.
+    conv_cache = torch.arange(24, dtype=torch.float32).view(4, 6)
+    ssm_cache = torch.arange(100, 124, dtype=torch.float32).view(4, 6)
+    fake_layer = SimpleNamespace(kv_cache=[[conv_cache, ssm_cache]])
+    fake_cfg = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"gdn.0": fake_layer}))
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: fake_cfg)
+    gdn_meta = object.__new__(GDNAttentionMetadata)
+    idx, saved = prefill_mod._snapshot_gdn_states({"gdn.0": gdn_meta}, 0, torch.tensor([1, 3]))
+    assert len(saved) == 2
+    conv_cache[1].fill_(-1.0)
+    ssm_cache[3].fill_(-2.0)
+    prefill_mod._restore_gdn_states(idx, saved)
+    assert torch.equal(conv_cache[1], torch.arange(6, 12, dtype=torch.float32))
+    assert torch.equal(ssm_cache[3], torch.arange(118, 124, dtype=torch.float32))
+
+
+def test_causal_vocoder_npu_split_warmup_skips_redundant_primary_tails(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav
+
+    def _run_warmup(is_npu: bool) -> list[tuple[int, bool, bool, int]]:
+        recorded: list[tuple[int, bool, bool, int]] = []
+        voc = object.__new__(code2wav.CausalVocoder)
+        voc.silence_prefix = True
+        voc._first_flush_min = 8
+        voc._stream_block_frames = 13
+        voc.decoder = SimpleNamespace(
+            flow=SimpleNamespace(pre_lookahead_len=3),
+            bounded_vocoder=SimpleNamespace(),
+            cache={},
+        )
+        voc._start_turn = lambda dec, ref: None
+        voc.evict_prompt = lambda cid, ref: None
+
+        def fake_render(dec, pending, flushed, final, *, unit_frames=code2wav.CODES_PER_SECOND):
+            recorded.append((len(pending), flushed, final, unit_frames))
+            return torch.empty(0)
+
+        voc._render = fake_render
+        monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
+        voc._warmup("dummy.wav", variable_chunks=True)
+        return recorded
+
+    npu_calls = _run_warmup(True)
+    cuda_calls = _run_warmup(False)
+    npu_primary_firsts = [c for c in npu_calls if not c[1] and c[3] == 25]
+    cuda_primary_firsts = [c for c in cuda_calls if not c[1] and c[3] == 25]
+    npu_split_finals = [c for c in npu_calls if c[2]]
+    assert len(npu_primary_firsts) == 1
+    assert len(cuda_primary_firsts) == 25 * 3
+    # 1 primary final (tail=0) + 25 split finals (tail=0..24).
+    assert len(npu_split_finals) == 26

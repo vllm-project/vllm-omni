@@ -5,7 +5,10 @@
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import HISTORY_WINDOW
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+    HISTORY_WINDOW,
+    _native_duplex_output_metadata,
+)
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms.npu import is_a5
 from vllm_omni.platforms.npu.attention import static_shape_decode
@@ -29,7 +32,10 @@ logger = init_logger(__name__)
 
 _A5_FUSED_ROW_BUCKETS = (8, 16, 32, 48, 64)
 _A5_FUSED_CAPACITIES = (512, 1024)
+_A5_DUPLEX_FUSED_ROW_BUCKETS = (1, 2, 4, 8, 16)
+_A5_DUPLEX_FUSED_CAPACITIES = (512, 1024, 2048)
 _A5_FUSED_GRAPH_LIMIT = len(_A5_FUSED_ROW_BUCKETS) * len(_A5_FUSED_CAPACITIES)
+_A5_DUPLEX_FUSED_GRAPH_LIMIT = len(_A5_DUPLEX_FUSED_ROW_BUCKETS) * len(_A5_DUPLEX_FUSED_CAPACITIES)
 
 
 class BatchedTalkerGraph(CompactGraph):
@@ -44,10 +50,12 @@ class BatchedTalkerGraph(CompactGraph):
         rows,
         params,
         *,
+        width: int = WIDTH,
         capacity: int = CAPACITY,
         use_wide_projections: bool = True,
         full_vocab: bool = False,
     ):
+        self.width = int(width)
         super().__init__(
             runner,
             talker,
@@ -57,19 +65,19 @@ class BatchedTalkerGraph(CompactGraph):
             positions,
             rows,
             capacity,
-            rows * WIDTH,
+            rows * self.width,
             use_wide_projections=use_wide_projections,
         )
         self.initial_embed = torch.empty_like(self.embed)
-        self.step_positions = self.positions.new_empty((WIDTH, rows))
-        self.step_slots = self.slots.new_empty((WIDTH, rows))
+        self.step_positions = self.positions.new_empty((self.width, rows))
+        self.step_slots = self.slots.new_empty((self.width, rows))
         self.history = self.slots.new_empty((rows, HISTORY_WINDOW), dtype=torch.long)
-        self.uniforms = embeds.new_empty((WIDTH, rows), dtype=torch.float32)
+        self.uniforms = embeds.new_empty((self.width, rows), dtype=torch.float32)
         self.window = self.lengths.new_empty((3, rows))
         self.active = self.slots.new_ones((rows,), dtype=torch.bool)
         # Keep inputs and outputs outside the pool shared by the batch sizes.
-        self.packed = self.slots.new_empty((WIDTH, rows, 4), dtype=torch.long)
-        self.hidden_frames = embeds.new_empty((WIDTH, rows, embeds.shape[-1]))
+        self.packed = self.slots.new_empty((self.width, rows, 4), dtype=torch.long)
+        self.hidden_frames = embeds.new_empty((self.width, rows, embeds.shape[-1]))
         self.eos = talker._codec_eos_id
         temperature, top_k, top_p, _, penalty = params[3:8]
         if full_vocab:
@@ -81,11 +89,12 @@ class BatchedTalkerGraph(CompactGraph):
     def bind_step(self, first, embeds, positions, requests):
         active_rows = len(requests)
         rows = self.rows
-        end = active_rows * WIDTH
-        self.prepare_step(first, WIDTH, active_rows)
-        self.initial_embed[:active_rows].copy_(embeds[0:end:WIDTH])
-        self.step_positions[:, :active_rows].copy_(positions[:end].view(active_rows, WIDTH).t())
-        self.step_slots[:, :active_rows].copy_(first.slot_mapping[:end].view(active_rows, WIDTH).t())
+        w = self.width
+        end = active_rows * w
+        self.prepare_step(first, w, active_rows)
+        self.initial_embed[:active_rows].copy_(embeds[0:end:w])
+        self.step_positions[:, :active_rows].copy_(positions[:end].view(active_rows, w).t())
+        self.step_slots[:, :active_rows].copy_(first.slot_mapping[:end].view(active_rows, w).t())
         self.active[:active_rows].fill_(True)
         if active_rows < rows:
             self.initial_embed[active_rows:].zero_()
@@ -93,11 +102,11 @@ class BatchedTalkerGraph(CompactGraph):
             self.step_slots[:, active_rows:].fill_(-1)
             self.first_length[active_rows:].fill_(1)
             self.active[active_rows:].fill_(False)
-        history, uniforms, window = zip(*(sampling_inputs(self.model, live) for live in requests), strict=True)
+        history, uniforms, window = zip(*(sampling_inputs(self.model, live, width=w) for live in requests), strict=True)
         if active_rows < rows:
             pad = rows - active_rows
             history = (*history, *([-1] * HISTORY_WINDOW for _ in range(pad)))
-            uniforms = (*uniforms, *([0.5] * WIDTH for _ in range(pad)))
+            uniforms = (*uniforms, *([0.5] * w for _ in range(pad)))
             window = (*window, *((0, 0, 1) for _ in range(pad)))
         pairs = [
             (self.history, history),
@@ -120,7 +129,8 @@ class BatchedTalkerGraph(CompactGraph):
     def forward_step(self):
         embeds, history, active = self.initial_embed, self.history, self.active
         step_start, min_tokens, max_tokens = self.window.unbind()
-        for frame in range(WIDTH):
+        w = self.width
+        for frame in range(w):
             self.embed.copy_(embeds)
             self.positions.copy_(self.step_positions[frame])
             self.slots.copy_(self.step_slots[frame])
@@ -133,7 +143,7 @@ class BatchedTalkerGraph(CompactGraph):
             emit = ~stop
             self.packed[frame].copy_(torch.stack((token, emit.long(), stop.long(), (guard & active).long()), dim=-1))
             self.hidden_frames[frame].copy_(hidden)
-            if frame + 1 < WIDTH:
+            if frame + 1 < w:
                 history = torch.where(emit[:, None], torch.cat((history[:, 1:], token[:, None]), dim=1), history)
                 embeds = self.model.emb_code[0](token)
                 active = emit
@@ -160,12 +170,12 @@ class BatchedTalkerGraph(CompactGraph):
         # The first qualification replay must start from the original KV.
         self.restore_kv(saved)
         self.graph = graph
-        logger.info("[talker-fused-batch] captured rows=%d frames=%d capacity=%d", self.rows, WIDTH, self.capacity)
+        logger.info("[talker-fused-batch] captured rows=%d frames=%d capacity=%d", self.rows, self.width, self.capacity)
 
 
-def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples):
+def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples, *, width: int = WIDTH):
     rows = len(requests)
-    hidden = hidden_frames[:, :rows].transpose(0, 1).reshape(rows * WIDTH, -1)
+    hidden = hidden_frames[:, :rows].transpose(0, 1).reshape(rows * width, -1)
     ids = getattr(talker, "_host_sample_device_ids", None)
     if not isinstance(ids, torch.Tensor) or ids.device != hidden.device:
         vocab_size = getattr(talker, "_num_audio_tokens", None)
@@ -185,11 +195,19 @@ def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples
         deltas.append(commit_request(talker, live, frames, codes, stops[-1], draws))
         finished.append(flag_true if stops[-1] else flag_false)
         valids.append(torch.ones(len(codes), dtype=torch.bool))
+    infos = [live.info for live in requests]
+    meta_outputs: dict = {
+        "finished": finished,
+        "codec_frame_valid": valids,
+        **talker._live_output_meta(infos),
+    }
+    if any(isinstance(info, dict) and info.get("native_duplex") for info in infos):
+        meta_outputs.update(_native_duplex_output_metadata(infos))
     return OmniOutput(
         text_hidden_states=hidden,
         multimodal_outputs={
             "codes": {"audio": deltas},
-            "meta": {"finished": finished, "codec_frame_valid": valids},
+            "meta": meta_outputs,
         },
     )
 
@@ -243,12 +261,22 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     if getattr(runner, "_talker_fused_a5_disabled", False):
         return baseline()
     rows = batch.num_reqs
-    size = rows * WIDTH
+    spans = runner.model_state._request_token_spans(batch)
+    widths = [int(e) - int(s) for s, e in spans]
+    width = widths[0] if widths and len(set(widths)) == 1 else 0
+    if width not in (13, WIDTH):
+        return baseline()
+    infos = model_inputs.get("model_intermediate_buffer") or []
+    is_duplex = any(isinstance(info, dict) and info.get("native_duplex") for info in infos)
+    row_buckets = _A5_DUPLEX_FUSED_ROW_BUCKETS if is_duplex else _A5_FUSED_ROW_BUCKETS
+    capacities = _A5_DUPLEX_FUSED_CAPACITIES if is_duplex else _A5_FUSED_CAPACITIES
+    graph_limit = _A5_DUPLEX_FUSED_GRAPH_LIMIT if is_duplex else _A5_FUSED_GRAPH_LIMIT
+    size = rows * width
     parallel = runner.vllm_config.parallel_config
-    length = scheduled_length(batch, rows, WIDTH)
-    max_capacity = _A5_FUSED_CAPACITIES[-1]
+    length = scheduled_length(batch, rows, width)
+    max_capacity = capacities[-1]
     if (
-        not 1 <= rows <= _A5_FUSED_ROW_BUCKETS[-1]
+        not 1 <= rows <= row_buckets[-1]
         or (batch_desc.num_reqs is not None and batch_desc.num_reqs < rows)
         or batch_desc.num_tokens < size
         or batch.has_prefill
@@ -258,14 +286,13 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
         or model_inputs.get("intermediate_tensors") is not None
         or parallel.tensor_parallel_size != 1
         or parallel.pipeline_parallel_size != 1
-        or runner.model_state._request_token_spans(batch) != [(i, i + WIDTH) for i in range(0, size, WIDTH)]
+        or spans != [(i, i + width) for i in range(0, size, width)]
     ):
         return baseline()
-    infos = model_inputs.get("model_intermediate_buffer") or []
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
     metadata = runner.model_state.attn_metadata
-    graph_rows = static_shape_decode.select_bucket(rows, _A5_FUSED_ROW_BUCKETS)
-    capacity = static_shape_decode.select_bucket(length, _A5_FUSED_CAPACITIES)
+    graph_rows = static_shape_decode.select_bucket(rows, row_buckets)
+    capacity = static_shape_decode.select_bucket(length, capacities)
     if (
         len(infos) != rows
         or embeds is None
@@ -300,12 +327,13 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     talker = getattr(runner.model, "talker", runner.model)
     requests = []
     for row, info in enumerate(infos):
-        live = prepare_request(talker, info, row, allow_full_vocab=True)
+        live = prepare_request(talker, info, row, allow_full_vocab=True, allow_native_duplex=is_duplex)
         if live is None:
             return baseline()
-        duplex = info.get("duplex")
-        if isinstance(duplex, dict) and duplex.get("data_plane") is True:
-            return baseline()
+        if not is_duplex:
+            duplex = info.get("duplex")
+            if isinstance(duplex, dict) and duplex.get("data_plane") is True:
+                return baseline()
         requests.append(live)
     ref_params = requests[0].sampler["params"]
     temp, penalty = float(ref_params[3]), float(ref_params[7])
@@ -314,10 +342,10 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     ):
         return baseline()
 
-    key = (graph_rows, capacity, temp, penalty)
+    key = (width, graph_rows, capacity, temp, penalty)
     graphs = getattr(runner, "_talker_fused_a5_graphs", None)
     graph = graphs.get(key) if graphs is not None else None
-    if graphs is not None and graph is None and (key in graphs or len(graphs) >= _A5_FUSED_GRAPH_LIMIT):
+    if graphs is not None and graph is None and (key in graphs or len(graphs) >= graph_limit):
         return baseline()
     if graph is not None and tuple(graph.metadata) != tuple(metadata):
         return baseline()
@@ -340,6 +368,7 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
                 positions,
                 graph_rows,
                 ref_params,
+                width=width,
                 capacity=capacity,
                 use_wide_projections=False,
                 full_vocab=True,
@@ -350,7 +379,7 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
         if graph.graph is None:
             saved = graph.snapshot_kv(rows)
             if need_verify:
-                wide_ref = run_model()[0:size:WIDTH].clone()
+                wide_ref = run_model()[0:size:width].clone()
                 graph.restore_kv(saved)
             graph.capture(saved)
             if not need_verify:
@@ -372,10 +401,11 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
             graph.qualified = True
             runner._talker_fused_a5_verified = True
             logger.info(
-                "[talker-fused-batch] A5 fused graph verified rows=%d bucket=%d cap=%d",
+                "[talker-fused-batch] A5 fused graph verified rows=%d bucket=%d cap=%d frames=%d",
                 rows,
                 graph_rows,
                 capacity,
+                width,
             )
         packed = graph.packed[:, :rows, :].cpu().transpose(0, 1).tolist()
         samples = [summarize(frames) for frames in packed]
@@ -387,14 +417,14 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
             graph.restore_kv(saved)
         return baseline()
 
-    result = commit_batch(talker, requests, graph.hidden_frames, graph.packed, packed, samples)
+    result = commit_batch(talker, requests, graph.hidden_frames, graph.packed, packed, samples, width=width)
     runner._kstep_ran_last = True
     logger.info_once(
         "[talker-fused-batch] active A5 replay rows=%d bucket=%d cap=%d frames=%d",
         rows,
         graph_rows,
         capacity,
-        WIDTH,
+        width,
     )
     return result
 
