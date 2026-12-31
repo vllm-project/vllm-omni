@@ -1,7 +1,7 @@
 # Installation
 
 !!! important
-    The CUDA, ROCm and XPU source builds target [vLLM 0.35.0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0) at commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`. CUDA uses the commit-scoped CUDA 13.2 wheel. The ROCm Dockerfile builds vLLM from the same source revision. The XPU Dockerfile installs the commit-scoped `0.35.0+xpu` wheel over the published vLLM 0.34.0 XPU image, which has the same Torch and Triton builds, and verifies the installed version and commit; XPU runtime qualification is pending. Published 0.34.0 install recipes still pair with vLLM 0.34.0. See the platform guides for runtime requirements.
+    This source checkout targets the official [vLLM 0.36.0 release](https://github.com/vllm-project/vllm/releases/tag/v0.36.0) at commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`. CUDA uses the CUDA 13.2 (`cu132`) wheel and PyTorch runtime. The ROCm Dockerfile builds vLLM from the same source revision over `vllm/vllm-openai-rocm:v0.34.0`. The XPU Dockerfile layers on top of the published `vllm/vllm-openai-xpu:v0.36.0` image and verifies the installed version and commit. Install the platform runtime that matches the Omni release; see the platform guides below for runtime requirements.
 
 The CUDA Dockerfiles rebuild LMCache 0.5.6 against the selected Torch 2.14
 runtime to preserve the extension's native ABI. They retain its CUDA architecture
@@ -44,12 +44,14 @@ otherwise. If you set a `VLLM_PLUGINS` allowlist, include `ppu` and
 python -c 'from vllm_omni.platforms import current_omni_platform; assert current_omni_platform.is_ppu(); print(type(current_omni_platform).__name__)'
 ```
 
-## Upgrade to v0.34.0
+## Upgrade to v0.36.0
 
-Install [vLLM-Omni v0.34.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.34.0)
-with vLLM 0.34.0 in a fresh environment. On Ascend, use the matching
-vLLM-Ascend 0.34.0 image for your hardware. Follow the platform guides above
-for pinned installation commands.
+Install [vLLM-Omni v0.36.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.36.0)
+with vLLM 0.36.0 in a fresh environment. CUDA 0.36.0 wheels use CUDA 13.2
+(`cu132`) rather than `cu130`; use an NVIDIA driver compatible with CUDA 13.2
+or the published `vllm/vllm-omni:v0.36.0` container image. On Ascend, use the
+matching `v0.36.0` `vllm-ascend` or `ascend/vllm-omni` image for your hardware.
+Follow the platform guides above for pinned installation commands.
 
 LLM stages use [Model Runner V2](../../configuration/stage_configs.md#model-runner-v2).
 Remove retired `model_runner` settings from custom deployments, stages and platform
