@@ -73,6 +73,16 @@ def test_split_encoders_switch_configures_default_epd_layout(monkeypatch):
     assert hf["duplex_audio_encoder_cuda_graph_cache_buckets"] == [250, 500, 750, 900, *range(950, 1401, 50)]
 
 
+def test_split_prefill_limit_is_independent_of_audio_graph_batches_and_session_capacity(monkeypatch):
+    extra = {"minicpmo_duplex_split_encoders": True, "minicpmo_duplex_max_prefill_admissions": 4}
+    stages = _resolve_stages(monkeypatch, {"0": {"additional_config": extra}}).stage_configs
+    thinker = _project_omni_stage_engine_args(stages[0])
+    assert thinker["additional_config"]["minicpmo_duplex_max_prefill_admissions"] == 4
+    assert thinker["additional_config"]["minicpmo_duplex_encoder_lookahead"] is True
+    assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2]
+    assert thinker["max_num_seqs"] == 16
+
+
 def test_split_encoders_switch_preserves_explicit_overrides(monkeypatch):
     structured = _resolve_stages(
         monkeypatch,

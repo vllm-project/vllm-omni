@@ -689,6 +689,22 @@ loads the weights on GPU 0 before moving the encoders, so initial loading
 must still fit. Budget GPU 1 for encoder graphs and per-session audio state
 as well as speech synthesis.
 
+For a busy server, tune `minicpmo_duplex_max_prefill_admissions` against
+both the share of input units processed within one second and p95 time to
+first audio. This limit also caps the number of inputs the encoders can
+prepare ahead of the Thinker. To try four inputs per step, launch with the
+following override.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
+    --stage-overrides '{"0":{"additional_config":{"minicpmo_duplex_split_encoders":true,"minicpmo_duplex_max_prefill_admissions":4}}}'
+```
+
+This setting leaves the audio graph batch sizes and session capacity
+unchanged. To test 32 concurrent sessions, also set
+`duplex_session.max_sessions: 32` in the deployment and size the stage
+sequence limits and decode graph capture sizes accordingly.
+
 In the [client example](#open-a-session), pass the served model name to
 `DuplexClient` and request `("text", "audio")` for speech or `("text",)`
 for text. Send 16 kHz audio in
