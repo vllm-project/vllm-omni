@@ -54,7 +54,6 @@ from vllm_omni.config.stage_config import (
     StageType,
     _apply_diffusion_parallel_runtime_overrides,
     _apply_platform_overrides,
-    _get_recursively_merged_dict,
     _normalize_replica_route_aliases,
     _resolve_scheduler,
     _scheduler_path,
@@ -65,6 +64,7 @@ from vllm_omni.config.stage_config import (
     live_session_capacity,
     load_deploy_config,
     merge_pipeline_deploy,
+    merge_stage_engine_override,
     normalize_pipeline_cli_overrides,
     reconcile_diffusion_attention_overrides,
     resolve_stage_async_chunk,
@@ -1944,11 +1944,10 @@ def _stage_engine_values(
                 existing = _normalize_replica_route_aliases(existing)
                 if isinstance(value, Mapping):
                     value = _normalize_replica_route_aliases(dict(value))
-            if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
-                engine[key] = _get_recursively_merged_dict(existing, dict(value))
-            else:
-                engine[key] = _copy_value(value)
+            engine[key] = _copy_value(merge_stage_engine_override(key, existing, value))
     validate_stage_runner_overrides(topology.stage_id, engine)
+    if topology.engine_args_validator is not None:
+        topology.engine_args_validator(deploy.session_mode if deploy is not None else "turn", engine)
     if topology.execution_type == StageExecutionType.DIFFUSION:
         diffusion_kwargs = extract_diffusion_stage_config_kwargs(engine, stage_id=topology.stage_id)
     else:

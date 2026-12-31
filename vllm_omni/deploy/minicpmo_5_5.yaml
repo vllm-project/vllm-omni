@@ -1,4 +1,5 @@
 profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,duplex}
+turn_speculative_method: ${oc.env:VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD,ngram}
 session_mode: ${modes.${profile}.session_mode}
 pipeline: ${modes.${profile}.pipeline}
 cuda_mps: ${modes.${profile}.cuda_mps}
@@ -72,6 +73,24 @@ transport_defaults: &transport
   connector_get_sleep_s: 0.01
   connector_get_max_wait_first_chunk: 3000
   connector_get_max_wait: 300
+
+turn_speculative_configs:
+  none: null
+  ngram:
+    method: ngram
+    num_speculative_tokens: 15
+    prompt_lookup_min: 1
+    prompt_lookup_max: 4
+  dspark: &turn_dspark_spec
+    method: dspark
+    model: ${oc.env:VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL,openbmb/MiniCPM-o-5_5-VL-only-DSpark}
+    num_speculative_tokens: 15
+    enable_adaptive_verification: false
+
+turn_npu_speculative_configs:
+  none: null
+  ngram: null
+  dspark: *turn_dspark_spec
 
 modes:
   duplex:
@@ -163,7 +182,7 @@ modes:
         gpu_memory_utilization: 0.58
         devices: '1'
 
-  turn: &turn_mode
+  turn:
     session_mode: turn
     async_chunk: true
     max_sessions: 32
@@ -180,7 +199,7 @@ modes:
           token2wav_n_timesteps: 10
           token2wav_cfg_rate: 0.25
     platforms:
-      cuda: &turn_cuda_platform
+      cuda:
         connectors:
           connector_of_shared_memory:
             extra:
@@ -229,7 +248,8 @@ modes:
             extra:
               codec_first_chunk_frames: 50
         stages:
-          - stage_id: 0
+          - &turn_npu_thinker
+            stage_id: 0
             devices: '0,1'
             tensor_parallel_size: 2
             max_num_seqs: 16
@@ -240,7 +260,7 @@ modes:
             enable_flashinfer_autotune: false
             skip_mm_profiling: true
             enforce_eager: true
-            speculative_config: null
+            speculative_config: ${turn_npu_speculative_configs.${turn_speculative_method}}
             compilation_config: &npu_eager
               mode: 0
               cudagraph_mode: NONE
@@ -287,13 +307,8 @@ modes:
           max_tokens: 512
           repetition_penalty: 1.0
           detokenize: true
-        speculative_config:
-          method: ngram
-          num_speculative_tokens: 15
-          prompt_lookup_min: 1
-          prompt_lookup_max: 4
-      - &turn_talker
-        <<: *talker
+        speculative_config: ${turn_speculative_configs.${turn_speculative_method}}
+      - <<: *talker
         hf_overrides:
           rope_parameters:
             rope_type: default
@@ -320,8 +335,7 @@ modes:
             min_running: 32
             min_batch: 10
             max_wait_ms: 90
-      - &turn_code2wav
-        <<: *code2wav
+      - <<: *code2wav
         additional_config:
           generation_min_batch_size: auto
           generation_max_wait_ms: 8
@@ -331,23 +345,7 @@ modes:
         devices: '1,1'
         num_replicas: 2
 
-  turn_dspark:
-    <<: *turn_mode
-    platforms:
-      cuda: *turn_cuda_platform
-    stages:
-      - &turn_thinker_dspark
-        <<: *turn_thinker
-        speculative_config:
-          method: dspark
-          model: ${oc.env:VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL,openbmb/MiniCPM-o-5_5-VL-only-DSpark}
-          num_speculative_tokens: 15
-          enable_adaptive_verification: false
-      - *turn_talker
-      - *turn_code2wav
-
-  thinker_turn_dspark:
-    platforms: {}
+  thinker_turn:
     session_mode: turn
     pipeline: minicpmo_5_5_turn_thinker_only
     cuda_mps: false
@@ -355,8 +353,12 @@ modes:
     max_sessions: 64
     collect_stats: false
     connectors: null
+    platforms:
+      npu:
+        stages:
+          - *turn_npu_thinker
     stages:
-      - *turn_thinker_dspark
+      - *turn_thinker
 
   thinker: &thinker_only
     session_mode: duplex

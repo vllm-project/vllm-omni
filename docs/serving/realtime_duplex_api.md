@@ -876,13 +876,15 @@ On larger GPUs such as H200 or L20X, you can restore the previous placement
 by adding `--stage-overrides '{"0":{"gpu_memory_utilization":0.65},"1":{"devices":"0"}}'`
 to the command above. Keep vLLM's breakable
 CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
-all `turn` profiles (`turn`, `turn_dspark`, and `thinker_turn_dspark`). On
-CUDA, set `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn_dspark` (three-stage
-speech) or `thinker_turn_dspark` (Stage-0 Thinker-only multimodal chat) to
-enable `DSpark` speculative decoding on Stage 0 using
+all `turn` profiles (`turn` and `thinker_turn` for Stage-0 Thinker-only
+multimodal chat). On CUDA, set
+`VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD=dspark` on `turn` or `thinker_turn`
+(or override Stage-0 `speculative_config` via `--stage-overrides`) to enable
+`DSpark` speculative decoding on Stage 0 using
 `openbmb/MiniCPM-o-5_5-VL-only-DSpark` (override the checkpoint path with
-`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`). `DSpark` is supported on CUDA in
-`turn` mode only and fails fast on non-CUDA platforms or in `duplex` mode. See
+`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`, or set `none` to disable Stage-0
+speculation). `DSpark` is supported on CUDA in `turn` mode only and fails
+fast on non-CUDA platforms or in `duplex` mode. See
 the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
 for the graph and synthesis settings.
 

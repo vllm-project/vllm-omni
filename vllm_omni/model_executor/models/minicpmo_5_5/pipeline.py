@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from collections.abc import Mapping
 from dataclasses import replace
 
 from vllm_omni.config.stage_config import (
@@ -18,6 +19,26 @@ MINICPMO55_ARCH = "MiniCPMO55OmniForConditionalGeneration"
 
 def _is_o55(config: object) -> bool:
     return getattr(config, "text_model_type", "") == "qwen3_5_moe_text"
+
+
+def validate_minicpmo_5_5_thinker_engine_args(
+    session_mode: str,
+    engine_args: Mapping[str, object],
+) -> None:
+    spec_cfg = engine_args.get("speculative_config")
+    method = spec_cfg.get("method") if isinstance(spec_cfg, Mapping) else getattr(spec_cfg, "method", None)
+    if method != "dspark":
+        return
+    if session_mode != "turn":
+        raise ValueError(
+            "MiniCPM-o 5.5 DSpark speculative decoding supports session_mode='turn' only; "
+            f"got session_mode={session_mode!r}."
+        )
+    if current_omni_platform.device_name != "cuda":
+        raise ValueError(
+            "MiniCPM-o 5.5 DSpark speculative decoding is supported on CUDA only; "
+            f"got platform={current_omni_platform.device_name!r}."
+        )
 
 
 MINICPMO_5_5_THINKER_ONLY_PIPELINE = PipelineConfig(
@@ -40,6 +61,7 @@ MINICPMO_5_5_THINKER_ONLY_PIPELINE = PipelineConfig(
             engine_output_type="latent",
             supports_native_mrv2_data_plane=True,
             supports_duplex_mrv2=True,
+            engine_args_validator=validate_minicpmo_5_5_thinker_engine_args,
             sampling_constraints={
                 "detokenize": True,
                 "ignore_eos": True,
@@ -103,13 +125,7 @@ def resolve_minicpmo_5_5_pipeline(hf_config: object | None) -> PipelineConfig | 
         return None
 
     name = "minicpmo_5_5.yaml"
-    cfg = load_yaml_config(_DEPLOY_DIR / name)
-    if cfg.profile in ("turn_dspark", "thinker_turn_dspark") and current_omni_platform.device_name != "cuda":
-        raise ValueError(
-            f"MiniCPM-o 5.5 deploy profile {cfg.profile!r} is supported on CUDA only; "
-            f"got platform={current_omni_platform.device_name!r}."
-        )
-    selected = cfg.pipeline
+    selected = load_yaml_config(_DEPLOY_DIR / name).pipeline
     pipeline = {
         "minicpmo_5_5_audio": MINICPMO_5_5_AUDIO_PIPELINE,
         "minicpmo_5_5_turn": MINICPMO_5_5_TURN_PIPELINE,

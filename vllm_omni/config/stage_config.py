@@ -574,6 +574,7 @@ class StagePipelineConfig:
     extras: dict[str, Any] = field(default_factory=dict)
     # Set by a model whose stage cannot start on the current runner.
     unsupported_runner_reason: str | None = None
+    engine_args_validator: Callable[[str, Mapping[str, Any]], None] | None = None
 
     def default_worker_cls(self) -> str | None:
         if not self.worker_cls_by_platform:
@@ -2162,6 +2163,13 @@ def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployCon
                 )
 
 
+def merge_stage_engine_override(key: str, existing: Any, value: Any) -> Any:
+    if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
+        if key != "speculative_config" or "method" not in value or value.get("method") == existing.get("method"):
+            return _get_recursively_merged_dict(existing, dict(value))
+    return value
+
+
 def merge_pipeline_deploy(
     pipeline: PipelineConfig,
     deploy: DeployConfig,
@@ -2188,6 +2196,15 @@ def merge_pipeline_deploy(
         stage_async_chunk = resolve_stage_async_chunk(deploy, ds)
         input_proc, next_stage_proc = _select_processor_funcs(ps, stage_async_chunk)
         engine_args = _build_engine_args(ps, ds, pipeline, deploy, next_stage_proc)
+        if ps.engine_args_validator is not None:
+            effective_engine_args = dict(engine_args)
+            if cli_overrides:
+                for key, value in build_stage_runtime_overrides(ps.stage_id, cli_overrides, warn_dropped=False).items():
+                    if value is None or key in _RUNTIME_ONLY_OVERRIDE_FIELDS or key in _TOPOLOGY_OWNED_ENGINE_FIELDS:
+                        continue
+                    existing = effective_engine_args.get(key)
+                    effective_engine_args[key] = merge_stage_engine_override(key, existing, value)
+            ps.engine_args_validator(deploy.session_mode, effective_engine_args)
         # Downstream stages may share a multimodal wrapper class without owning
         # an encoder. Do not make vLLM profile dummy multimodal inputs for them.
         if not ps.requires_multimodal_data:
@@ -2232,6 +2249,7 @@ def merge_pipeline_deploy(
                 yaml_engine_args=engine_args,
                 yaml_runtime=runtime,
                 yaml_extras=extras,
+                engine_args_validator=ps.engine_args_validator,
             )
         )
     if pipeline.model_type == "minimax_h3_disaggregated_decode":
@@ -2266,6 +2284,7 @@ class StageConfig:
     yaml_runtime: dict[str, Any] = field(default_factory=dict)
     yaml_extras: dict[str, Any] = field(default_factory=dict)
     runtime_overrides: dict[str, Any] = field(default_factory=dict)
+    engine_args_validator: Callable[[str, Mapping[str, Any]], None] | None = None
 
     def to_omegaconf(self) -> Any:
         """TODO(@lishunyang12): remove once engine consumes ResolvedStageConfig directly."""
@@ -2312,10 +2331,10 @@ class StageConfig:
             # ``omni_kv_config`` is an atomic legacy override: callers use
             # a partial mapping to replace the topology-provided transfer
             # role, rather than to add fields to it.
-            if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, dict):
-                engine_args[key] = _get_recursively_merged_dict(existing, value)
-            else:
-                engine_args[key] = value
+            engine_args[key] = merge_stage_engine_override(key, existing, value)
+
+        if self.engine_args_validator is not None:
+            self.engine_args_validator(self.session_mode, engine_args)
 
         # Terminal-stage ownership comes from topology, not engine overrides.
         engine_args["final_output"] = self.final_output

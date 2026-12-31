@@ -187,41 +187,135 @@ def _build_thinker_stage(
     return MiniCPMO55OmniForConditionalGeneration(vllm_config=cfg)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("mode", ["turn_dspark", "thinker_turn_dspark"])
-def test_deploy_profiles_turn_dspark_cuda_and_non_cuda(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+@pytest.mark.parametrize("mode", ["turn", "thinker_turn"])
+def test_deploy_profiles_turn_and_thinker_turn_dspark(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
+    monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD", raising=False)
     monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL", raising=False)
     hf_cfg = PretrainedConfig(model_type="minicpmo", text_model_type="qwen3_5_moe_text", architectures=["MiniCPMO"])
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **kw: hf_cfg)
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **kw: "minicpmo")
-
-    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
-    with pytest.raises(ValueError, match="supported on CUDA only"):
-        StageConfigFactory.get_pipeline_config("checkpoint", True)
-
-    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     path = get_deploy_config_path("minicpmo_5_5.yaml")
-    discovered = StageConfigFactory.get_pipeline_config("checkpoint", True)
-    pipeline = StageConfigFactory.get_pipeline_config("checkpoint", True, path)
-    assert discovered.default_deploy_config_name == "minicpmo_5_5.yaml"
-    assert discovered.model_type == pipeline.model_type
-    assert discovered.stages == pipeline.stages
 
-    deploy = load_deploy_config(path)
-    stages = merge_pipeline_deploy(pipeline, deploy)
-
-    assert deploy.session_mode == "turn"
-    assert stages[0].yaml_engine_args["speculative_config"] == {
+    expected_dspark = {
         "method": "dspark",
         "model": "openbmb/MiniCPM-o-5_5-VL-only-DSpark",
         "num_speculative_tokens": 15,
         "enable_adaptive_verification": False,
     }
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    npu_implicit = StageConfigFactory.create_from_model(
+        "checkpoint",
+        trust_remote_code=True,
+        cli_overrides={},
+        deploy_config_path=None,
+    )
+    npu_explicit = StageConfigFactory.create_from_model(
+        "checkpoint",
+        trust_remote_code=True,
+        cli_overrides={},
+        deploy_config_path=path,
+    )
+    assert npu_implicit is not None and npu_explicit is not None
+    assert npu_implicit.stage_by_id(0).speculative_config is None
+    assert npu_explicit.stage_by_id(0).speculative_config is None
+    assert npu_explicit.stage_by_id(0).parallel_config.tensor_parallel_size == 2
+    assert npu_explicit.stage_by_id(0).model_config.enforce_eager is True
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD", "dspark")
+    for deploy_arg in (None, path):
+        with pytest.raises(ValueError, match="supported on CUDA only"):
+            StageConfigFactory.create_from_model(
+                "checkpoint",
+                trust_remote_code=True,
+                cli_overrides={},
+                deploy_config_path=deploy_arg,
+            )
+    npu_pipeline = StageConfigFactory.get_pipeline_config("checkpoint", True, path)
+    assert npu_pipeline is not None
+    with pytest.raises(ValueError, match="supported on CUDA only"):
+        merge_pipeline_deploy(npu_pipeline, load_deploy_config(path))
+
+    monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD", raising=False)
+    for deploy_arg in (None, path):
+        with pytest.raises(ValueError, match="supported on CUDA only"):
+            StageConfigFactory.create_from_model(
+                "checkpoint",
+                trust_remote_code=True,
+                cli_overrides={"stage_0_speculative_config": expected_dspark},
+                deploy_config_path=deploy_arg,
+            )
+        with pytest.raises(ValueError, match="supported on CUDA only"):
+            StageConfigFactory.create_legacy_stage_configs_from_model(
+                "checkpoint",
+                trust_remote_code=True,
+                cli_overrides={"stage_0_speculative_config": expected_dspark},
+                deploy_config_path=deploy_arg,
+            )
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    discovered = StageConfigFactory.get_pipeline_config("checkpoint", True)
+    pipeline = StageConfigFactory.get_pipeline_config("checkpoint", True, path)
+    assert discovered is not None and pipeline is not None
+    assert discovered.default_deploy_config_name == "minicpmo_5_5.yaml"
+    assert discovered.model_type == pipeline.model_type
+    assert discovered.stages == pipeline.stages
+
+    default_stages = merge_pipeline_deploy(pipeline, load_deploy_config(path))
+    assert default_stages[0].yaml_engine_args["speculative_config"] == {
+        "method": "ngram",
+        "num_speculative_tokens": 15,
+        "prompt_lookup_min": 1,
+        "prompt_lookup_max": 4,
+    }
+
+    override_cfg = StageConfigFactory.create_from_model(
+        "checkpoint",
+        trust_remote_code=True,
+        cli_overrides={"stage_0_speculative_config": expected_dspark},
+        deploy_config_path=path,
+    )
+    assert override_cfg is not None
+    assert override_cfg.stage_by_id(0).speculative_config == expected_dspark
+    legacy_stages, _ = StageConfigFactory.create_legacy_stage_configs_from_model(
+        "checkpoint",
+        trust_remote_code=True,
+        cli_overrides={"stage_0_speculative_config": expected_dspark},
+        deploy_config_path=path,
+    )
+    assert legacy_stages is not None
+    assert dict(legacy_stages[0].to_omegaconf().engine_args.speculative_config) == expected_dspark
+
+    tuned_ngram = StageConfigFactory.create_from_model(
+        "checkpoint",
+        trust_remote_code=True,
+        cli_overrides={"stage_0_speculative_config": {"num_speculative_tokens": 7}},
+        deploy_config_path=path,
+    )
+    assert tuned_ngram is not None
+    assert tuned_ngram.stage_by_id(0).speculative_config == {
+        "method": "ngram",
+        "num_speculative_tokens": 7,
+        "prompt_lookup_min": 1,
+        "prompt_lookup_max": 4,
+    }
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD", "none")
+    nospec_stages = merge_pipeline_deploy(pipeline, load_deploy_config(path))
+    assert nospec_stages[0].yaml_engine_args.get("speculative_config") is None
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD", "dspark")
+    deploy = load_deploy_config(path)
+    stages = merge_pipeline_deploy(pipeline, deploy)
+
+    assert deploy.session_mode == "turn"
+    assert stages[0].yaml_engine_args["speculative_config"] == expected_dspark
     assert stages[0].yaml_engine_args["compilation_config"]["cudagraph_mode"] == "FULL_AND_PIECEWISE"
     assert "pass_config" not in stages[0].yaml_engine_args["compilation_config"]
     assert stages[0].sampling_constraints == {"detokenize": True, "stop_token_ids": list(TURN_TTS_STOP_IDS)}
 
-    if mode == "turn_dspark":
+    if mode == "turn":
         assert deploy.pipeline == "minicpmo_5_5_turn"
         assert len(stages) == 3
         assert deploy.cuda_mps is True
@@ -244,6 +338,15 @@ def test_deploy_profiles_turn_dspark_cuda_and_non_cuda(monkeypatch: pytest.Monke
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL", "/models/custom-dspark")
     override_stages = merge_pipeline_deploy(pipeline, load_deploy_config(path))
     assert override_stages[0].yaml_engine_args["speculative_config"]["model"] == "/models/custom-dspark"
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "duplex")
+    with pytest.raises(ValueError, match="supports session_mode='turn' only"):
+        StageConfigFactory.create_from_model(
+            "checkpoint",
+            trust_remote_code=True,
+            cli_overrides={"stage_0_speculative_config": expected_dspark},
+            deploy_config_path=path,
+        )
 
 
 def test_init_rejects_dspark_outside_turn_or_non_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
