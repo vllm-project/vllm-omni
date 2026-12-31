@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from functools import partial
 from itertools import accumulate
 
 import pytest
@@ -26,11 +27,14 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
+        from vllm_omni.platforms import current_omni_platform
         from vllm_omni.platforms.npu import is_a5
 
         device = torch.device("npu", 0)
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
+        if request.param == "a5":
+            current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
         return device
     if not torch.cuda.is_available():
         pytest.skip("Requires a CUDA or ROCm GPU")
@@ -1173,3 +1177,136 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.fixture
+def eagle_calls(device, monkeypatch):
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    op = vidu_s3._eagle_qkv_op()
+    assert op is not None
+    calls = []
+
+    def observe(*args, **kwargs):
+        result = op(*args, **kwargs)
+        assert result is not None
+        calls.append((kwargs, result))
+        return result
+
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: observe)
+    return calls
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+@pytest.mark.parametrize("widths", [(32, 48, 48), (32,)])
+@pytest.mark.parametrize("save_kv", [True, False, None], ids=["cache", "no_cache", "refiner"])
+def test_vidu_eagle_qkv(device, eagle_calls, monkeypatch, widths, save_kv) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import rope
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    gen = torch.Generator().manual_seed(91)
+    packed = torch.randn(13, 16, 3, 128, generator=gen, dtype=torch.bfloat16)
+    packed[0, :, :2, :64], packed[0, :, :2, 64:] = 111 / 4096, 47 / 4096
+    packed = packed.to(device)
+    qw, kw = torch.randn(2, 128, generator=gen, dtype=torch.bfloat16).to(device).unbind()
+    angles = torch.randn(13, sum(widths) // 2, generator=gen)
+    angles[0] = 0
+    phases = rope.RotaryPhases(angles.cos().to(device), angles.sin().to(device), widths)
+    if save_kv is None:
+        packed = packed[:, 8:] if widths == (32,) else packed
+        run = partial(rope.apply_refiner_qkv, packed.unsqueeze(0), phases, qw, kw)
+    else:
+        run = partial(rope.apply_avatar_qkv, packed, phases, qw, kw, save_kv=save_kv)
+    actual = run()
+    assert len(eagle_calls) == 1
+    options, result = eagle_calls[0]
+    assert actual is result
+    assert options["rotary_dim"] == list(widths) and options["epsilon"] == 1e-6
+    if save_kv is None:
+        assert options["output_bnsd"] and options["norm_out_fp32"] and "k_cache_mode" not in options
+    else:
+        assert not options["output_bnsd"] and options["norm_bf16_gain"] and options["k_cache_mode"] == int(save_kv)
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: None)
+    for got, ref in zip(actual, run(), strict=True):
+        if ref is None:
+            assert got is None
+        else:
+            assert got.dtype == ref.dtype == torch.bfloat16
+            assert torch.equal(got.cpu().contiguous().view(torch.int16), ref.cpu().contiguous().view(torch.int16))
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+@torch.inference_mode()
+def test_vidu_refiner_without_audio(device, eagle_calls, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import video_rotary
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    attention = RefinerAttention(512, 4, avatar=False, quantized=False).to(device)
+    video = torch.randn(1, 16, 512, device=device, dtype=torch.bfloat16)
+    phases = video_rotary([(1, 4, 4)], 0, 128, device, mode="exp")
+    actual, audio = attention(video, None, phases, None)
+    assert len(eagle_calls) == 1 and audio is None
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: None)
+    torch.testing.assert_close(actual, attention(video, None, phases, None)[0], rtol=0, atol=0)
+
+
+@_shared_devices
+def test_vidu_qkv_fallback(device, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import rope
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: None)
+    packed = torch.randn(7, 4, 3, 128, dtype=torch.bfloat16, device=device)
+    w = torch.ones(128, dtype=packed.dtype, device=device)
+    phases = rope.temporal_rotary(0, 7, 32, device, mode="exp")
+    q, k, v = (part.contiguous() for part in packed.unbind(-2))
+    expected = tuple(rope.apply_rotary(x, phases, norm_weight=w, norm_bf16_gain=True) for x in (q, k))
+    actual = rope.apply_avatar_qkv(packed, phases, w, w, save_kv=True)
+    torch.testing.assert_close(actual, (*expected, v, k), rtol=0, atol=0)
+    for batch in (1, 2):
+        batched = packed.unsqueeze(0).expand(batch, -1, -1, -1, -1)
+        q, k, v = batched.transpose(1, 2).unbind(-2)
+        expected = tuple(rope.apply_rotary(x, phases, norm_weight=w, intermediate_cast=False) for x in (q, k))
+        torch.testing.assert_close(rope.apply_refiner_qkv(batched, phases, w, w), (*expected, v), rtol=0, atol=0)
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: pytest.fail("unsupported input reached Eagle"))
+    empty = rope.RotaryPhases(phases.cos[:0], phases.sin[:0], phases.widths)
+    assert vidu_s3.try_eagle_avatar_qkv(packed[:0], w, w, empty, save_kv=True) is None
+    assert vidu_s3.try_eagle_refiner_qkv(packed.float(), w, w, phases) is None
+
+
+@pytest.mark.cpu
+def test_vidu_eagle_sdk_compatibility(monkeypatch, tmp_path) -> None:
+    import sys
+    from inspect import signature
+    from types import SimpleNamespace
+
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    errors = [RuntimeError("invalid shape"), RuntimeError("EZ1008: The tiling function does not exist")]
+
+    def op(*, rotary_dim, rope_fused, norm_bf16_gain, k_cache_mode, output_bnsd, norm_out_fp32):
+        raise errors.pop(0)
+
+    monkeypatch.setattr(vidu_s3, "is_a5", lambda: True)
+    (tmp_path / "mindiesd.py").write_text("raise ImportError('missing SDK dependency')")
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.delitem(sys.modules, "mindiesd", raising=False)
+    vidu_s3.prepare_pro_rope()
+    ops = SimpleNamespace(eagle_split_norm_rope_concat_v2=op)
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(fused_ops=ops))
+    native = SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "mindiesd", native)
+    resolve = vidu_s3._eagle_qkv_op.__wrapped__
+    assert resolve() is None
+    schema = SimpleNamespace(arguments=[SimpleNamespace(name="rope_sections")])
+    native.eagle_split_norm_rope_concat_v2 = SimpleNamespace(default=SimpleNamespace(_schema=schema))
+    assert resolve() is None
+    params = signature(op).parameters
+    schema.arguments = list(params.values())
+    options = dict.fromkeys(params)
+    invoke = resolve()
+    with pytest.raises(RuntimeError, match="invalid shape"):
+        invoke(**options)
+    assert invoke(**options) is None
+    assert invoke(**options) is None
