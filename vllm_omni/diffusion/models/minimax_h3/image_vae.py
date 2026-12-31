@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import math
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,8 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.platforms.interface import pause_gc_during_capture
+
+from .winvae import WinVAEConfig, resolve_winvae_config
 
 MINIMAX_H3_IMAGE_VAE_RATIO = 16
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -733,4 +735,9 @@ class _TileGraphs:
         return outputs
 
 
-__all__ = ["MINIMAX_H3_IMAGE_VAE_RATIO", "MiniMaxH3ImageVAE"]
+def resolve_h3_image_winvae_config(additional: Mapping[str, object] | None = None) -> WinVAEConfig | None:
+    """Resolve opt-in Image WinVAE settings from ``additional_config``."""
+    return resolve_winvae_config(additional, key_prefix="image_vae_winvae", default_grid_stride=8)
+
+
+__all__ = ["MINIMAX_H3_IMAGE_VAE_RATIO", "MiniMaxH3ImageVAE", "resolve_h3_image_winvae_config"]
