@@ -3,7 +3,7 @@
 
 import { computer } from './computer/task.mjs';
 import { form } from './form/form.mjs';
-const createMultiTabWebsite = (Cls, id, onEnd) => new Cls(id, onEnd);
+import { createMultiTabWebsite } from './job/multi_tab.mjs';
 import { job } from './job/task.mjs';
 import { Website } from './job/website.mjs';
 import * as practiceTask from './practice/task.mjs';

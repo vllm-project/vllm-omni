@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-const [attachStructuredOutcome, guardDragEndpoints] = [(o) => o, () => ''];
+import { attachStructuredOutcome, guardDragEndpoints } from './structured_io.mjs';
 
 // MV3 tab driver for browser jobs: page_reader.js reads the DOM, page_user.js dispatches input, and Website handles capture & navigation.
 import { isPanOrMaskedSecret, mainWorldActGuard, pointClickGuard } from '../../lib/canvas.mjs';

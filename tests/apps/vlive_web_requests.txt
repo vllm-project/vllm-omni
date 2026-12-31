@@ -4185,6 +4185,17 @@ like look 1, Press Submit.
 @ 2:24 -1
 +       "The picture shows the page now. The small red numbers are ours, as in the list.",
 
+## with “dragZoom”, look 41, Pull the slider to the right.
+like look 41, Pull the slider to the right.
+@ 2:24 -0
++       "Checked by the page against the job:",
++       "- {\"do\": \"drag\", \"on\": \"C\", \"value\": 60}   sets slider C to 60 (or \"to\": [420, 260] to drag a card/canvas item)",
++       "{\"do\": \"zoom\", \"on\": \"C\", \"direction\": \"in\"}   zooms \"in\" or \"out\" (or \"scale\") on a map or drawing",
++       "",
+
+## with “progressBudget”, job, more steps than are told, 11
+"no request"
+
 ## without “whole”, look 1, Press Submit.
 like look 1, Press Submit.
 @ 1:13 -1
@@ -4271,7 +4282,7 @@ like look 1, Press Submit.
 @ 1:11 -1
 
 ## without “long”, job, more steps than are told, 16
-"no request"
+like with “progressBudget”, job, more steps than are told, 11
 
 ## without “tongue”, job, a spoken job, 1
 like job, a spoken job, 1
@@ -4293,6 +4304,18 @@ like job, names that sound alike, 3
 like look 8, Delete the mail by Ann.
 @ 2:29 -1
 
+## with “terse”, look 1, Press Submit.
+like look 1, Press Submit.
+@ 1:5 -1
++     "For an easy single-clause step (a direct click, type, or choice), answer with the JSON line alone. Only write one short sentence before the JSON when you need to count, compare, filter numbers, or handle a page message. Use one of these:",
+
+## with “batch”, look 1, Press Submit.
+like look 1, Press Submit.
+@ 1:3 -1
++     "You use a web page for a person. Work out the next step, or up to 4 independent form steps in a row.",
+@ 1:12 -0
++     "When several independent fields, checkboxes, or radio buttons on this page need to be filled or toggled, you may output up to 4 JSON lines in a row (one per line). Stop before any button that submits, pays, deletes, opens a menu, or changes the page.",
+
 ## without “sure”, job, an answer in words, 2
 like job, an answer in words, 2
 @ 2:15 -1
@@ -4303,8 +4326,17 @@ like job, scrolling to and fro, 6
 @ 2:24 -1
 +       "- scroll down in the page (the page changed)",
 
+## with “multiTab”, job, changed by typing after a stop of the page, 8
+like job, changed by typing after a stop of the page, 8
+@ 2:26 -0
++       "Checked by the page against the job:",
++       "- Multi-tab & cross-site actions (use only when the job asks for another tab, site, or history step): {\"do\": \"open_tab\", \"url\": \"https://...\"} opens a new tab; {\"do\": \"switch_tab\", \"to\": \"next\"} switches to \"next\", \"previous\", or a tab title/domain; {\"do\": \"navigate\", \"url\": \"https://...\"} opens that http(s) URL here; {\"do\": \"back\"} or {\"do\": \"forward\"} moves in tab history.",
++       "",
+
 ## without “scrolled”, job, scrolling to and fro, 6
-like without “twice”, job, scrolling to and fro, 6
+like job, scrolling to and fro, 6
+@ 2:24 -1
++       "- scroll down in the page (the page changed)",
 
 ## without “named”, job, answers that are no step, 3
 like job, answers that are no step, 3
@@ -4367,10 +4399,15 @@ like job, names that sound alike, 4
 
 ## helps that change no request here
 [
+ "structuredIO",
+ "liveWatch",
  "stood",
  "pages",
  "rows",
+ "fullText",
+ "richReader",
  "written",
+ "prefetch",
  "pairs",
  "says_first",
  "unasked",

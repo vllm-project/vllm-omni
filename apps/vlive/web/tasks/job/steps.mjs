@@ -5,7 +5,7 @@
 // is told afterwards. Contains ZERO regular expressions and ZERO natural-language word lists.
 import { isWordGrapheme, normalizeTokens } from '../../lib/text.mjs';
 import { canonicalizePointStep, doing } from '../../models/index.mjs';
-const [canRenewProgressLease, checkProgressLease, planWithPrefetch] = [() => false, () => false, (planFn) => planFn()];
+import { canRenewProgressLease, checkProgressLease, planWithPrefetch } from './structured_io.mjs';
 import { bare, contentOf, signKey } from './words.mjs';
 
 const isDrawn = (kind) => normalizeTokens(kind ?? '')[0] === 'drawn';

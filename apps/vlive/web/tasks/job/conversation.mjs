@@ -6,7 +6,7 @@ import { isConfirmedTurnIntent } from '../../lib/intent_cues.mjs';
 import { VERIFICATION_STATUS } from '../../lib/records.mjs';
 import { agreement, dictating, joined, moments, talk, translating, writeDown as writeDownPrompt } from '../../models/index.mjs';
 import { recordConfirmationIntent } from './execution_graph.mjs';
-const [fastFirstListen, fastFirstWritten] = [async () => '', async () => ({ asSaid: '', written: '', inEnglish: '' })];
+import { fastFirstListen, fastFirstWritten } from './fast_first.mjs';
 import { bindDuplexHeldQuestion } from './guard.mjs';
 import { detectWritingScripts, digits, inferLanguageFromScripts, isChineseScript, isOtherScript, isSameLanguage } from './spoken.mjs';
 import { normalizeActionStep, told } from './steps.mjs';

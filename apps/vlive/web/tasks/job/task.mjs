@@ -26,7 +26,7 @@ import { withDictation } from '../../runtime/dictation.mjs';
 import { hasActiveGameSurface } from './gameplay.mjs';
 import * as jobLoop from './loop.mjs';
 import { isCell } from './map/index.mjs';
-const [checkProgressLease, isWaitStep, pollLiveWatch, resetLiveWatch, scaleStepToPage] = [() => false, (s) => s?.do === 'wait', async () => ({ result: 'nothing changed', over: false }), () => {}, (step, v) => (step.x === undefined || !v ? step : { ...step, x: (step.x - v.left) / v.size + v.part.x, y: (step.y - v.top) / v.size + v.part.y })];
+import { checkProgressLease, isWaitStep, pollLiveWatch, resetLiveWatch, scaleStepToPage } from './structured_io.mjs';
 
 const [VIEW, SHOWN, STEP] = [{ width: 640, height: 480 }, { width: 448, height: 336 }, { width: 128, height: 96 }];
 const [WIDEST, MOST_SCALE, PATCH, TILE, CLOSE, EDGE, DRAWING, GREY] = [9, 3, 32, 224, 768, 0.18, 1024, 'rgb(60, 64, 72)'];
@@ -344,15 +344,22 @@ export const job = {
   fixes: {
     // ---- 1. Page list & reader representation (proven on practice jobs)
     letters: true, // letters instead of numbers, because a number can be a part of the job
+    dragZoom: false, // native drag (including range sliders) and wheel zoom on drawings and maps
+    structuredIO: false, // attach structured DOM outcome codes and diffs alongside legacy result prose
+    liveWatch: false, // bounded 1s live-page snapshot polling on {"do": "wait"} for rising gauges and incoming events
+    progressBudget: false, // renew step lease up to 120 on net-new DOM states while halting state-cycling stalls at 10
     whole: true, // also what is out of sight, and one step reaches it
     stood: true, // what a drawn point covers
     pages: true, // which number is a page of results, and which sign leads to the next one
     rows: true, // which one of several links under each other
+    fastFirst: false, // overlap first-turn look + single-pass intake and concise first-step actions
     inall: true, // “3 items” are 3 in all
     count: true, // a worked example that counts one by one
     colour: true, // colours in words
     point: true, // a click on a free place of a drawing
     opens: true, // the entry of a menu that opens another one
+    fullText: true, // carry full text of long paragraphs (`full` up to 4000 chars) so `tell` reads them whole
+    richReader: false, // expose tables, rows, cells, repeating cards (`inCard`), and canvas/SVG drawings in `page_reader.js`
     //
     // (end of page list & reader representation)
 
@@ -378,12 +385,16 @@ export const job = {
     marks: true, // which tiles are marked, with their colours
     alike: true, // a name that sounds like one on the page
     closed: true, // a mail has to be opened before it can be forwarded
+    terse: false, // allow JSON alone on easy steps instead of a full reason sentence every time
+    batch: false, // run up to 4 independent non-destructive steps from one answer within the step budget
+    prefetch: false, // pre-read the page (read-only, deduplicated) while the person finishes speaking
     //
     // (end of read-back, step budget & spoken language)
 
     // ---- 5. Completion, loop & off-site navigation guards
     sure: true, // the first “done” is asked about, with what wasn't used yet
     twice: true, // a step that did nothing twice, or switched something on and off again, is refused once
+    multiTab: false, // opt-in multi-tab and cross-site navigation (open_tab, switch_tab, navigate, back, forward)
     scrolled: true, // a scroll that has been to the end of the page already, with only scrolls since, is refused
     named: true, // the name of a thing counts like its letter, and the model hears it if nothing is called that
     stays: true, // the first press of a link that `leaves` the website is held back once
@@ -424,6 +435,7 @@ export const job = {
     unsaid: true, // what was filled in without being said is told in that question too
     almost: true, // whether a field holds almost a word of a typed job
     spelled: true, // and whether an earlier page writes the name of a spoken job in another way
+    canvasWatch: false, // 16x16 visual luma watch for canvas/video changes during wait steps
     mends: true, // what the check finds goes to the model once before the user is asked
     asks: true, // whatever sends, pays or deletes needs a yes of the user
     leaves: true, // “but don't send it” and “I'll do the rest myself” end the job before that press, with `submit`

@@ -3,7 +3,7 @@
 
 // Side questions asked between browser-job steps: similar-word pairing (`pairs`),
 // page location (`careful`), open parts (`careful`), and completion judgement (`careful`).
-const [ffBindFindDeps, ffPairAndFind, ffShouldAbortAfterBarrier, ffShouldConcise] = [() => {}, async () => false, () => false, () => false];
+import { ffBindFindDeps, ffPairAndFind, ffShouldAbortAfterBarrier, ffShouldConcise } from './fast_first.mjs';
 import { normalizeTokens } from '../../lib/text.mjs';
 import { whichParts } from '../../models/index.mjs';
 import { isEachDone, isMade, isMissing, isSecond, isUnmade, linkIn, openIn, partsIn, whereDone, whichIsTrue } from './careful/index.mjs';

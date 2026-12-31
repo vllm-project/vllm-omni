@@ -9,7 +9,7 @@ import {
 } from './map/drawing.mjs';
 import { isNowhere, locating, placed, spotIn } from './map/index.mjs';
 import { isAboutPlace, saysWhereIAm } from './map/order.mjs';
-const takeLiveWatchStep = null;
+import { takeLiveWatchStep } from './live_watch.mjs';
 
 const [MOST_TOKENS, MOST_IN_DRAWING, DRAWING_TIMEOUT_MS] = [220, 1800, 90_000];
 const [MOST_DRAWINGS, MOST_CLOSE_UPS, AT_ONCE] = [5, 120, 12];

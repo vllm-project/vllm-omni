@@ -90,3 +90,6 @@ export function syncModelAdapterControls(modelEl, adapterEl) {
 }
 
 export * from './qwen_omni/index.mjs';
+import { decodeDragToolCall, extractSurfaceToolCall, installModelDragAndSurfaceCodecs, UNSUPPORTED_DRAG_RESULT as MODEL_UNSUPPORTED_DRAG } from './drag.mjs';
+installModelDragAndSurfaceCodecs({ adapterCapabilities, asPlan, getRoleAdapter, isOpSupported, listRoleAdapters, markDragDecoderInstalled, moments: null, registerRoleAdapter });
+export { decodeDragToolCall, extractSurfaceToolCall, installModelDragAndSurfaceCodecs, MODEL_UNSUPPORTED_DRAG };
