@@ -841,6 +841,7 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
     args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
     resolved = OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
 
+    assert resolved.supports_local_pd_rotation is True
     assert resolved.scheduler_window_policy == (
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
     )
@@ -2472,6 +2473,7 @@ def test_sub_config_fields_match_structured_scopes():
         "linear_backend",
         "hf_overrides",
         "limit_mm_per_prompt",
+        "mm_encoder_tp_mode",
         "interleave_mm_strings",
         "renderer_num_workers",
         "media_io_kwargs",
@@ -2494,6 +2496,7 @@ def test_sub_config_fields_match_structured_scopes():
         "codec_frame_rate_hz",
         "supports_native_mrv2_data_plane",
         "supports_duplex_mrv2",
+        "duplex_verifier_method",
         "supports_resumable_speech",
         "supports_live_sessions",
         "enforce_eager",
@@ -2524,6 +2527,7 @@ def test_sub_config_fields_match_structured_scopes():
         "dit_load_aware_config",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
+        "supports_local_pd_rotation",
     }
     vllm_load_fields = {f.name for f in fields(VllmLoadConfig)}
     assert issubclass(OmniStageLoadConfig, VllmLoadConfig)
@@ -3711,6 +3715,33 @@ def test_dlo_chunk_size_accepts_reference_kv_config():
 
     assert config.dlo_chunk_size_mb == 32
     assert config.kv_offload_config == {"mode": "on"}
+
+
+def test_mh_moe_prefetch_overlap_layers_survives_cli_and_deploy_into_structured_config():
+    cli_config = _from_pipeline_key("hunyuan_image3_dit", cli_overrides={"mh_moe_prefetch_overlap_layers": 1})
+    assert cli_config.stage_by_id(0).diffusion_config.mh_moe_prefetch_overlap_layers == 1
+
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_dit")
+    deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0, mh_moe_prefetch_overlap_layers=1)])
+    deploy_config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+    assert deploy_config.stage_by_id(0).diffusion_config.mh_moe_prefetch_overlap_layers == 1
+
+
+@pytest.mark.parametrize("overlap_layers", [True, "1", 1.0])
+def test_mh_moe_prefetch_overlap_layers_projection_rejects_non_integers(overlap_layers):
+    with pytest.raises(ValidationError):
+        omni_config_module._DiffusionConfigProjection(mh_moe_prefetch_overlap_layers=overlap_layers)
+
+
+@pytest.mark.parametrize("overlap_layers", [2, -1, True, "1"])
+def test_mh_moe_prefetch_overlap_layers_rejects_values_other_than_0_or_1(overlap_layers):
+    with pytest.raises(ValueError, match="mh_moe_prefetch_overlap_layers must be one of"):
+        OmniDiffusionConfig(mh_moe_prefetch_overlap_layers=overlap_layers)
+
+
+def test_mh_moe_prefetch_overlap_layers_defaults_to_zero():
+    assert OmniDiffusionConfig().mh_moe_prefetch_overlap_layers == 0
+    assert OmniDiffusionConfig(mh_moe_prefetch_overlap_layers=1).mh_moe_prefetch_overlap_layers == 1
 
 
 @pytest.mark.parametrize(

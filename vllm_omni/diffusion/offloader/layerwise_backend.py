@@ -63,7 +63,7 @@ class LayerwiseOffloadHook(ModelHook):
         self,
         next_block: nn.Module,
         device: torch.device,
-        stream: torch.Stream | None = None,
+        stream: Any | None = None,
         pin_memory: bool = True,
         materialization_probe_tensor: torch.Tensor | None = None,
         *,
@@ -78,7 +78,7 @@ class LayerwiseOffloadHook(ModelHook):
         self.pin_budget = pin_budget
 
         # Per-block synchronization primitive: set after H2D copy completes.
-        self._prefetch_done: torch.Event | None = None
+        self._prefetch_done: Any | None = None
 
         # Backward link to the hook that is responsible for prefetching *this* block's weights
         self._prev_hook: LayerwiseOffloadHook | None = None
@@ -218,6 +218,14 @@ class LayerwiseOffloadHook(ModelHook):
 
         self._prefetch_done = evt
 
+    def prefetch_ready_event(self) -> Any | None:
+        """Event signalling that ``next_block``'s weights are on device.
+
+        Recorded by this hook's latest ``prefetch_layer``. ``None`` when this
+        hook has not prefetched anything yet, or after ``offload_layer``.
+        """
+        return self._prefetch_done
+
     @torch.compiler.disable
     def offload_layer(self) -> None:
         """Free GPU memory for layer by replacing tensors with empty placeholders.
@@ -268,7 +276,7 @@ def apply_block_hook(
     module: nn.Module,
     next_block: nn.Module,
     device: torch.device,
-    stream: torch.Stream | None = None,
+    stream: Any | None = None,
     pin_memory: bool = True,
     *,
     materialization_probe_tensor: torch.Tensor | None = None,
@@ -349,7 +357,7 @@ def enable_plan_encoder_layerwise_offload(
     component: ResolvedComponent,
     *,
     device: torch.device,
-    stream: torch.Stream,
+    stream: Any,
     pin_memory: bool,
     pin_budget: PinBudget | None = None,
 ) -> bool:
