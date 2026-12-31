@@ -105,16 +105,16 @@ def _install_talker_static_kernel_blacklist() -> None:
     logger.info(prefix)
 
 
-def _configure_prefill_buckets(config: VllmConfig) -> frozenset[int] | range:
+def _configure_prefill_buckets(config: VllmConfig) -> frozenset[int] | None:
     compilation = config.compilation_config
-    if compilation.cudagraph_mode != CUDAGraphMode.FULL or config.model_config.session_mode != "turn":
-        return frozenset()
+    if compilation.cudagraph_mode != CUDAGraphMode.FULL or getattr(config.model_config, "session_mode", None) != "turn":
+        return None
     sizes = compilation.prefill_cudagraph_capture_token_sizes
     if not sizes:
-        return frozenset()
+        return None
     parallel = config.parallel_config
     if parallel.data_parallel_size > 1 or parallel.prefill_context_parallel_size > 1:
-        return range(1, max(sizes) + 1)
+        return frozenset()
     shared = sizes == compilation.cudagraph_capture_sizes
     buckets = {n for n in sizes if n <= _MAX_ALIGNED_PREFILL_TOKENS}
     if not buckets:
@@ -122,37 +122,40 @@ def _configure_prefill_buckets(config: VllmConfig) -> frozenset[int] | range:
             "No MiniCPM-o FULL bucket fits the %d-token prefill limit. Keeping decode graphs and using eager prefill.",
             _MAX_ALIGNED_PREFILL_TOKENS,
         )
-        return range(1, max(sizes) + 1)
+        return frozenset()
     limit = max(buckets)
     boundaries = range(16, limit + 1, 16)
-    if shared and buckets.issuperset(range(8, limit + 1, 8)):
+    fixed_grid = shared and set(sizes).issubset(compilation.compile_sizes or ())
+    if shared and not fixed_grid and buckets.issuperset(range(8, limit + 1, 8)):
         keep_eight = len(buckets) < len(sizes)
         buckets.difference_update(end - 8 for end in boundaries if end > 16 or not keep_eight)
         buckets.update(end - 1 for end in boundaries)
-    compilation.prefill_cudagraph_capture_token_sizes = sorted(buckets)
-    compilation.max_prefill_cudagraph_capture_tokens = limit
-    if shared:
-        compilation.cudagraph_capture_sizes = compilation.prefill_cudagraph_capture_token_sizes.copy()
-        compilation.max_cudagraph_capture_size = limit
+    ordered = sorted(buckets)
+    if not fixed_grid:
+        compilation.prefill_cudagraph_capture_token_sizes = ordered
+        compilation.max_prefill_cudagraph_capture_tokens = limit
+        if shared:
+            compilation.cudagraph_capture_sizes = ordered.copy()
+            compilation.max_cudagraph_capture_size = limit
     return frozenset(
         n
-        for prev, end in pairwise([0, *compilation.prefill_cudagraph_capture_token_sizes])
-        for n in range(prev + 1, end)
-        if n % 16 == 0 or n // 16 != end // 16
+        for prev, end in pairwise([0, *ordered])
+        for n in range(prev + 1, end + 1)
+        if n == end or (n % 16 != 0 and n // 16 == end // 16)
     )
 
 
 class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     """Ascend Thinker and Talker execution policy."""
 
-    _eager_prefill_sizes: frozenset[int] | range = frozenset()
+    _replayable_prefill_sizes: frozenset[int] | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         cfg = kwargs.get("vllm_config") or (args[0] if args else None)
         if cfg is not None:
             install_minicpmo_shared_kv(cfg)
             if cfg.model_config.model_stage == "llm":
-                self._eager_prefill_sizes = _configure_prefill_buckets(cfg)
+                self._replayable_prefill_sizes = _configure_prefill_buckets(cfg)
         architectures = getattr(getattr(cfg, "model_config", None), "architectures", None) or []
         if cfg is not None and is_minicpmo_talker(cfg):
             _install_talker_static_kernel_blacklist()
@@ -262,9 +265,9 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     def _requires_eager_prefill(self, batch: BatchReqState) -> bool:
         if not batch.has_prefill or self.model_config.model_stage != "llm":
             return False
-        if self._eager_prefill_sizes and batch.num_tokens in self._eager_prefill_sizes:
+        if self._replayable_prefill_sizes is not None and batch.num_tokens not in self._replayable_prefill_sizes:
             return True
-        if self._visual_a16_prefill and self._visual_a16_reqs.issuperset(batch.req_ids):
+        if self._visual_a16_prefill and batch.req_ids and self._visual_a16_reqs.issuperset(batch.req_ids):
             return True
         if len(batch.req_ids) < 2:
             return False

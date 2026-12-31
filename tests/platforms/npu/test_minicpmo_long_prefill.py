@@ -37,12 +37,43 @@ def test_duplex_preserves_resolved_full_buckets(monkeypatch, custom_sizes):
         ),
     )
     plugin.MiniCPMO45DuplexPlugin._configure_colocated_thinker_graphs(thinker, 0)
-    assert not minicpmo_runner._configure_prefill_buckets(thinker)
+    assert minicpmo_runner._configure_prefill_buckets(thinker) is None
     compilation = thinker.compilation_config
     assert compilation.cudagraph_mode == mode.FULL
     assert compilation.prefill_cudagraph_capture_token_sizes == (custom_sizes or [80, 96, 160, 240, 320, 400])
     assert compilation.cudagraph_capture_sizes == [16, 32, 512]
     assert compilation.max_prefill_cudagraph_capture_tokens is None
+
+
+def test_missing_session_mode_leaves_full_grid_unchanged():
+    compilation = SimpleNamespace(cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL)
+    config = SimpleNamespace(model_config=SimpleNamespace(), compilation_config=compilation)
+    assert minicpmo_runner._configure_prefill_buckets(config) is None
+
+
+@pytest.mark.parametrize("compile_sizes", [["cudagraph_capture_sizes"], [8, 16, 24, 32, 512]])
+def test_prefill_preserves_compiled_capture_sizes(compile_sizes):
+    from vllm.config import CompilationConfig
+
+    sizes = [8, 16, 24, 32, 512]
+    compilation = CompilationConfig(
+        cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
+        compile_sizes=compile_sizes,
+        max_cudagraph_capture_size=512,
+        max_prefill_cudagraph_capture_tokens=512,
+        cudagraph_capture_sizes=sizes.copy(),
+        prefill_cudagraph_capture_token_sizes=sizes.copy(),
+    )
+    compilation.post_init_cudagraph_sizes()
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="turn"),
+        compilation_config=compilation,
+        parallel_config=SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=1),
+    )
+    replayable = minicpmo_runner._configure_prefill_buckets(config)
+    assert compilation.prefill_cudagraph_capture_token_sizes == compilation.cudagraph_capture_sizes == sizes
+    assert sorted(compilation.compile_sizes) == sizes
+    assert 8 in replayable and 15 not in replayable and 512 not in replayable
 
 
 @pytest.mark.parametrize("mode", [minicpmo_runner.CUDAGraphMode.NONE, minicpmo_runner.CUDAGraphMode.FULL_DECODE_ONLY])
@@ -52,7 +83,7 @@ def test_non_full_modes_keep_capture_sizes(mode):
         prefill_cudagraph_capture_token_sizes=[8, 16, 512],
         cudagraph_capture_sizes=[8, 16, 512],
     )
-    assert not minicpmo_runner._configure_prefill_buckets(SimpleNamespace(compilation_config=compilation))
+    assert minicpmo_runner._configure_prefill_buckets(SimpleNamespace(compilation_config=compilation)) is None
     assert compilation.prefill_cudagraph_capture_token_sizes == compilation.cudagraph_capture_sizes == [8, 16, 512]
 
 
@@ -64,6 +95,7 @@ def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
         cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
         prefill_cudagraph_capture_token_sizes=sizes,
         cudagraph_capture_sizes=sizes,
+        compile_sizes=[],
     )
     parallel = SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=1)
     minicpmo_runner._configure_prefill_buckets(
@@ -92,7 +124,7 @@ def test_coordinated_padding_bypasses_aligned_prefill(dp, pcp):
         ),
         parallel_config=SimpleNamespace(data_parallel_size=dp, prefill_context_parallel_size=pcp),
     )
-    assert minicpmo_runner._configure_prefill_buckets(config) == range(1, 513)
+    assert minicpmo_runner._configure_prefill_buckets(config) == frozenset()
     assert config.compilation_config.prefill_cudagraph_capture_token_sizes == [16, 31, 32, 512]
     assert config.compilation_config.cudagraph_capture_sizes == [16, 31, 32, 512]
 
@@ -132,10 +164,11 @@ def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, si
             cudagraph_mode=mode,
             prefill_cudagraph_capture_token_sizes=sizes,
             cudagraph_capture_sizes=decode_sizes or sizes,
+            compile_sizes=[],
             decode_cudagraph_capture_request_sizes=[32, 64] if oversized else [1, 3],
         ),
     )
-    runner._eager_prefill_sizes = minicpmo_runner._configure_prefill_buckets(config)
+    runner._replayable_prefill_sizes = minicpmo_runner._configure_prefill_buckets(config)
     dense = sizes[-1] == 256
     if not dense:
         assert config.compilation_config.prefill_cudagraph_capture_token_sizes == sizes
@@ -152,7 +185,7 @@ def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, si
         return
     if dense:
         assert manager.dispatch(1, 8, None, 0).num_tokens == 15
-        assert not runner._eager_prefill_sizes
+        assert runner._replayable_prefill_sizes == frozenset(range(1, 257))
         return
     assert manager.dispatch(1, 17, None, 0).num_tokens == sizes[1]
     for n in (16, 17, 32, 47, 48):
@@ -199,7 +232,9 @@ def test_visual_a16_prefill_bypasses_graph_and_restores_precision(monkeypatch):
     runner = object.__new__(MiniCPMONPUARModelRunner)
     runner.model_config = SimpleNamespace(model_stage="llm")
     runner._visual_a16_prefill = True
-    runner._visual_a16_reqs = {"image"}
+    runner._visual_a16_reqs = set()
+    assert not runner._requires_eager_prefill(SimpleNamespace(has_prefill=True, req_ids=[]))
+    runner._visual_a16_reqs.add("image")
     batch = SimpleNamespace(req_ids=["image"], has_prefill=True, is_dummy=False)
     assert runner._requires_eager_prefill(batch)
 

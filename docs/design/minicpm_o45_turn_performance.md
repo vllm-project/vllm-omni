@@ -58,10 +58,15 @@ sparse or separate prefill grid, a batch that would cross an alignment
 boundary falls back instead of adding more capture sizes. Dense shared
 grids keep the 8-token bucket only if truncation frees a capture slot.
 FULL uses the same token-keyed table for decode, even with separate
-decode request sizes. With DP=1, if any bucket fits the cap, larger buckets are
-removed for both paths. For example, a 512-token decode then runs eager.
+decode request sizes. With DP=1, the default policy removes larger
+buckets from both paths when any bucket fits the cap. For example, a 512-token decode then runs eager.
 If every bucket exceeds 256, the runner warns, preserves the original
 table for decode and runs prefill eagerly.
+
+When `compile_sizes` covers every shared capture size, including through
+`["cudagraph_capture_sizes"]`, the runner preserves the compiled grid.
+Decode keeps its original buckets. Prefill uses eager execution for
+unsafe padding and for buckets above 256 tokens.
 
 With `data_parallel_size > 1`, prefill bypasses replay because cross-rank
 padding can change the local shape. The decode grid stays unchanged.
