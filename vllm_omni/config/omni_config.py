@@ -1948,13 +1948,25 @@ def _apply_llm_parallel_runtime_overrides(
     cli_nested = stage_cli_overrides.get("parallel_config")
     if isinstance(cli_nested, Mapping):
         accepted_nested = _LLM_PARALLEL_CONFIG_ENGINE_FIELDS | _LLM_PARALLEL_CONFIG_FIELDS
+        seen_nested: dict[str, str] = {}
         for key, value in cli_nested.items():
-            if value is None or key not in accepted_nested:
+            if value is None:
+                continue
+            if key not in accepted_nested:
+                parallel_config_dict[key] = _copy_value(value)
                 continue
             config_name = key if key in _PARALLEL_CONFIG_ENGINE_FIELD_MAP else engine_to_config[key]
+            if config_name in seen_nested:
+                raise ValueError(
+                    f"Config mapping specifies both {seen_nested[config_name]!r} and {key!r} "
+                    f"for upstream field {config_name!r}"
+                )
+            seen_nested[config_name] = key
             engine_name = _PARALLEL_CONFIG_ENGINE_FIELD_MAP[config_name]
             parallel_config_dict.pop(config_name, None)
             parallel_config_dict.pop(engine_name, None)
+            parallel_config_dict[config_name] = _copy_value(value)
+        stage_cli_overrides.pop("parallel_config")
 
     engine["parallel_config"] = parallel_config_dict
 

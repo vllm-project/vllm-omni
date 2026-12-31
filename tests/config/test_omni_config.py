@@ -4375,3 +4375,72 @@ def test_flat_non_engine_arg_parallel_field_still_rejected_by_ownership_check() 
                 "stage_0_data_parallel_master_ip": "10.0.0.2",
             },
         )
+
+
+def test_nested_cli_engine_alias_overrides_deploy_yaml_canonical_key() -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm_nested_alias",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={"parallel_config": {"data_parallel_master_ip": "10.0.0.1"}},
+            )
+        ]
+    )
+
+    cfg = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        user_deploy_config=deploy,
+        cli_overrides={
+            "model": "dummy-model",
+            "stage_0_parallel_config": {"data_parallel_address": "10.0.0.2"},
+        },
+    )
+    assert cfg.stage_by_id(0).parallel_config.data_parallel_master_ip == "10.0.0.2"
+
+
+def test_nested_cli_duplicate_parallel_aliases_raise_value_error() -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm_nested_dup_alias",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={"parallel_config": {"data_parallel_master_ip": "10.0.0.1"}},
+            )
+        ]
+    )
+
+    with pytest.raises(ValueError, match="data_parallel_master_ip"):
+        VllmOmniConfig.from_pipeline_config(
+            pipeline,
+            user_deploy_config=deploy,
+            cli_overrides={
+                "model": "dummy-model",
+                "stage_0_parallel_config": {
+                    "data_parallel_address": "10.0.0.2",
+                    "data_parallel_master_ip": "10.0.0.3",
+                },
+            },
+        )
