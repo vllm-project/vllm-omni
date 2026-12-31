@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import logging
+import traceback
 
 import pytest
 
 from tests.diffusion.weight_management.fakes import FakeRuntimeFactory, make_startup_context, run_startup
 from vllm_omni.diffusion.weight_management.errors import (
     STEP_ERROR_TYPES,
+    LifecycleError,
 )
 from vllm_omni.diffusion.weight_management.interfaces import LoadState
 from vllm_omni.diffusion.weight_management.startup import run_unified_startup
@@ -26,6 +28,7 @@ PRE_WRITE_POINTS = {
     "preflight",
     "point1_fingerprints",
     "confirm",
+    "point1_cohorts",
     "point1_elections",
     "admit",
     "allocate",
@@ -36,7 +39,25 @@ PRE_WRITE_POINTS = {
 
 
 @pytest.mark.parametrize("point", sorted(STEP_ERROR_TYPES))
-def test_fault_at_every_startup_step_cleans_up_once(point):
+def test_fault_at_every_startup_step_cleans_up_once(point, monkeypatch):
+    if point == "point1_cohorts":
+        from dataclasses import replace
+
+        from tests.diffusion.weight_management.fakes import FakeLoader
+        from vllm_omni.diffusion.weight_management.loader import WriteGroup
+
+        preflight = FakeLoader.preflight
+
+        def declared(loader, catalog, plan):
+            result = preflight(loader, catalog, plan)
+            return replace(
+                result,
+                expected_manifest=replace(
+                    result.expected_manifest, write_groups=(WriteGroup("opaque", ("0.weight",), "tp"),)
+                ),
+            )
+
+        monkeypatch.setattr(FakeLoader, "preflight", declared)
     factory = FakeRuntimeFactory()
     ctx = make_startup_context(stage_id=1)
     expected_type = STEP_ERROR_TYPES[point]
@@ -55,7 +76,7 @@ def test_fault_at_every_startup_step_cleans_up_once(point):
     if factory.loader is not None:
         assert factory.loader.close_count == 1
 
-    if point in ("point1_elections", "admit", "allocate"):
+    if point in ("point1_cohorts", "point1_elections", "admit", "allocate"):
         assert factory.hwm is not None and factory.hwm.election is not None
         assert factory.hwm.election.close_count == 1
     elif point == "prepare":
@@ -92,9 +113,22 @@ def test_compile_setup_fault_warns_and_returns_committed_handle(caplog, monkeypa
     handle.close()
 
 
+@pytest.fixture
+def cleanup_quarantine(monkeypatch):
+    from vllm_omni.diffusion.weight_management import startup
+
+    retained: list[tuple[object, ...]] = []
+    monkeypatch.setattr(startup, "_runtime_failure", None)
+    monkeypatch.setattr(startup, "_device_quarantine", [])
+    monkeypatch.setattr(startup, "_retain_until_exit", retained.append)
+    return retained
+
+
 @pytest.mark.parametrize("point", ["write", "point2_ready"])
 @pytest.mark.parametrize("cleanup", ["storage", "loader", "cache"])
-def test_cleanup_failure_preserves_startup_error_and_confirmation(point, cleanup, monkeypatch, caplog):
+def test_cleanup_failure_preserves_startup_error_and_confirmation(
+    point, cleanup, monkeypatch, caplog, cleanup_quarantine
+):
     from tests.diffusion.weight_management.fakes import FakeHostStorage, FakeLoader
     from vllm_omni.diffusion.weight_management.group import GroupConfirmation
     from vllm_omni.platforms import current_omni_platform
@@ -128,6 +162,21 @@ def test_cleanup_failure_preserves_startup_error_and_confirmation(point, cleanup
     assert f"{cleanup} cleanup failed" in caplog.text
     assert factory.offloader is not None
     assert factory.offloader.slot_closed == 1
+    if cleanup == "storage":
+        assert len(cleanup_quarantine) == 1
+        owner, cleanup_error = cleanup_quarantine[0]
+        assert owner is factory.offloader.transaction
+        assert factory.hwm is not None
+        assert any(
+            frame.f_locals.get("resource") is factory.hwm.storage
+            for frame, _ in traceback.walk_tb(cleanup_error.__cause__.__traceback__)
+        )
+        from vllm_omni.diffusion.weight_management.startup import require_healthy_weight_process
+
+        with pytest.raises(LifecycleError, match="restart the process"):
+            require_healthy_weight_process()
+    else:
+        assert not cleanup_quarantine
 
 
 class CleanupCancelled(BaseException):
@@ -136,7 +185,9 @@ class CleanupCancelled(BaseException):
 
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit, CleanupCancelled])
 @pytest.mark.parametrize("source", ["write", "storage"])
-def test_cleanup_does_not_replace_cancellation_or_enter_confirmation(interrupt, source, monkeypatch):
+def test_cleanup_does_not_replace_cancellation_or_enter_confirmation(
+    interrupt, source, monkeypatch, cleanup_quarantine
+):
     from tests.diffusion.weight_management.fakes import FakeHostStorage, FakeLoader
     from vllm_omni.diffusion.weight_management.group import GroupConfirmation
 

@@ -202,6 +202,7 @@ def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline, wit
 
 def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
     pipe = edit_pipeline
+    pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
     pipe._encode_vae_image = mocker.Mock(side_effect=[torch.ones(1, 8, 4, 4), torch.full((1, 8, 4, 2), 2.0)])
     pipe.predict_noise_maybe_with_cfg.return_value = torch.zeros(1, 16, 8)
     mask = Image.new("L", (64, 64))
@@ -214,7 +215,7 @@ def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
     req = OmniDiffusionRequest(
         prompt={"prompt": "paint", "multi_modal_data": media},
         sampling_params=OmniDiffusionSamplingParams(
-            height=64, width=64, num_inference_steps=1, output_type="latent", seed=42
+            height=64, width=64, num_inference_steps=1, latents=torch.zeros(1, 8, 4, 4), output_type="latent"
         ),
         request_id="inpaint-reference",
     )

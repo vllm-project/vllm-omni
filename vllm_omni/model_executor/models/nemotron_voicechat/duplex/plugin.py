@@ -175,13 +175,24 @@ def _render_tool_prompt(instructions: str, tools: list[dict[str, object]]) -> st
     )
 
 
-def _render_tool_response(output: str) -> str:
-    """Serialize one Realtime function result using NVIDIA's function channel."""
+def _parse_tool_value(text: str) -> object:
     try:
-        value = json.loads(output)
+        return json.loads(text)
     except json.JSONDecodeError:
-        value = output
+        return text
+
+
+def _render_tool_response(output: str, call: Mapping[str, object] | None = None) -> str:
+    """Keep the single-result format unless two calls were pending together."""
+    value = _parse_tool_value(output)
+    if call is not None:
+        arguments = call.get("arguments")
+        if isinstance(arguments, str):
+            arguments = _parse_tool_value(arguments)
+        value = {"name": call["name"], "arguments": arguments, "output": value}
     payload = json.dumps([value], ensure_ascii=True, separators=(",", ":"))
+    if call is not None:
+        payload = payload.replace("<", r"\u003c")
     return f"<TOOL_RESPONSE>{payload}</TOOL_RESPONSE>"
 
 
@@ -578,9 +589,11 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 "function_call_output requires a string output",
                 code="invalid_function_call_output",
             )
-        return self._queue_function_response(current, output)
+        return self._queue_function_response(current, output, call=item if item.get("overlapped") else None)
 
-    def _queue_function_response(self, current: Mapping[str, object], output: str) -> dict[str, object]:
+    def _queue_function_response(
+        self, current: Mapping[str, object], output: str, *, call: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
         """Tokenize one function-channel response and queue it for a later frame."""
         tokenizer_ref = current.get("nvc_tokenizer_ref")
         cached = self._tokenizers.get(str(tokenizer_ref)) if tokenizer_ref else None
@@ -592,7 +605,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             )
         response_token_ids = list(
             tokenizer.encode(
-                _render_tool_response(output),
+                _render_tool_response(output, call),
                 add_special_tokens=False,
             )
         )
