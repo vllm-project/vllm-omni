@@ -137,7 +137,7 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("Matrix-Game 4.0 requires one GPU and max_num_seqs=1")
     if config.dtype != torch.bfloat16 or not config.enforce_eager:
         raise ValueError("Use dtype=bfloat16 and enforce_eager=True; generic graph wrapping is not qualified")
-    if config.cpu_offload_enabled or config.enable_sleep_mode:
+    if config.offload_enabled or config.enable_sleep_mode:
         raise ValueError("Matrix-Game currently requires resident weights; offload and sleep are unsupported")
     if config.step_execution or config.streaming_output:
         raise ValueError("Submit consecutive chunk requests; diffusion step execution is unsupported")

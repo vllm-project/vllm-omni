@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Strict MiniCPM-o 4.5 Realtime duplex E2E scenario harness.
+"""Strict MiniCPM-o 4.5 and 5.5 Realtime duplex E2E scenario harness.
 
 This script is intentionally scenario-based instead of a generic chat client.
 It has two explicit validation contracts:
@@ -17,11 +17,11 @@ Explicit serving-side barge-in is intentionally not part of this smoke test.
 MiniCPM-o native duplex currently exposes model-owned listen/speak switching,
 not a separate model-level barge-in contract.
 
-Run only after a MiniCPM-o 4.5 vLLM-Omni server is up:
+The default model is MiniCPM-o 4.5. To exercise a running 5.5 server:
 
   python tests/e2e/online_serving/helpers/minicpmo_realtime_duplex_scenarios.py \
       --url ws://localhost:8099/v1/realtime?duplex=1 \
-      --model openbmb/MiniCPM-o-4_5 \
+      --model openbmb/MiniCPM-o-5_5 \
       --input-wav input_16k_mono_pcm16.wav \
       --validation-mode model-policy \
       --output-dir /tmp/minicpmo_duplex_demo
@@ -636,6 +636,7 @@ def _session_update_event(args: DemoArgs) -> dict[str, object]:
         "extra_body": {
             "auto_response": True,
             "force_listen_count": 0,
+            **getattr(args, "session_extra_body", {}),
         },
     }
     temperature = getattr(args, "temperature", None)

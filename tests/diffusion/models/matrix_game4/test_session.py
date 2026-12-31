@@ -269,7 +269,7 @@ def test_resolved_offload_requires_resident_weights(tmp_path, options):
         diffusion_attention_config={"default": {"backend": "TORCH_SDPA"}},
         **options,
     )
-    assert config.cpu_offload_enabled
+    assert config.offload_enabled
     with pytest.raises(ValueError, match="requires resident weights"):
         validate_config(config)
 

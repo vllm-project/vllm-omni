@@ -87,6 +87,11 @@ attach locally after readiness and take ownership of the engine resources;
 there is no additional API subprocess. Diffusion and remote attachment retain
 their backend-specific initialization.
 
+Before starting any replicas, the single-frontend local runtime checks the
+resolved LLM stage plans. The colocated launcher starts one EngineCore per
+replica, so it requires `data_parallel_size=1`. Independent stage replicas
+use `num_replicas`. Distributed launches use a separate initialization hook.
+
 For local multi-API serving, the parent runtime owns and launches each stage
 engine once. It supplies a distinct input/output channel for every API
 frontend and stage replica; frontend workers attach clients to those engines
@@ -139,6 +144,19 @@ acts first. It invalidates the address, detaches and shuts down the client,
 then calls the removal and request cleanup callbacks before queuing errors
 for affected requests. The [`test_unregister_awaits_async_removal_handler_before_request_cleanup`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_membership_controller.py)
 checks that orchestration observes the removal before request cleanup.
+
+A replacement waits for both local engine-death and membership cleanup in
+its slot. If either path raises or is cancelled, the controller quarantines
+that slot until runtime restart. Waiting clients are shut down and later
+registrations for the slot are ignored. Other slots remain available.
+Detach clears the departed replica's local output-processor mappings.
+Each affected request still receives a terminal error if a callback fails
+or is cancelled. Duplex owners send their typed session events separately.
+
+This ordering applies once the controller receives a registration. Repeating
+an existing route at the master does not trigger a new registration callback.
+A live diffusion client's head-owned sockets must be released before a new
+client can bind the same endpoints.
 
 The implementation was checked at the revision in `last_verified_commit`.
 
