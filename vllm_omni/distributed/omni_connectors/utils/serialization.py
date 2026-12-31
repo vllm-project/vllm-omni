@@ -101,13 +101,6 @@ class OmniMsgpackEncoder:
     def _encode_tensor(self, tensor: torch.Tensor) -> dict[str, Any]:
         """Encode torch.Tensor to dict."""
         dtype = tensor.dtype
-        if tensor.ndim == 0 and dtype is torch.bool and tensor.device.type == "cpu" and not tensor.requires_grad:
-            return {
-                _TENSOR_MARKER: True,
-                "dtype": "bool",
-                "shape": [],
-                "data": b"\x01" if tensor.item() else b"\x00",
-            }
         dtype_str = self._DTYPE_STR_CACHE.get(dtype)
         if dtype_str is None:
             dtype_str = str(dtype).removeprefix("torch.")
@@ -388,9 +381,7 @@ class OmniMsgpackDecoder:
             torch_dtype = getattr(torch, dtype_str)
             self._STR_DTYPE_CACHE[dtype_str] = torch_dtype
         if not data:
-            return torch.empty(shape, dtype=torch_dtype)
-        if not shape and torch_dtype is torch.bool and len(data) == 1:
-            return torch.tensor(bool(data[0]), dtype=torch.bool)
+            return torch.empty(shape, dtype=torch_dtype, device="cpu")
 
         buffer = bytearray(data) if isinstance(data, (bytes, memoryview)) else data
         if torch_dtype in self._DIRECT_FROMBUFFER_DTYPES:

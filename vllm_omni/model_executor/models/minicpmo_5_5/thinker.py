@@ -1063,7 +1063,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 if canvas is None:
                     continue
 
-            canvas_positions = canvas.slice(token_offset, n_tok)
+            try:
+                canvas_positions = canvas.slice(token_offset, n_tok)
+            except ValueError:
+                continue
             pending_commit_sids.add(session_id)
             raw_rt = duplex.get("runtime_config")
             if isinstance(raw_rt, dict) and raw_rt and hasattr(helper, "_sync_session_runtime_config"):
@@ -1224,10 +1227,14 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             canvas = getattr(state, "canvas", None)
             if state is None or canvas is None:
                 continue
+            try:
+                canvas_positions = canvas.slice(offset, 1)
+            except ValueError:
+                continue
             req_id = info.get("req_id")
             if req_id is not None:
                 sampling_infos[str(req_id)] = info
-            updates_by_req[idx] = {"canvas_positions": canvas.slice(offset, 1)}
+            updates_by_req[idx] = {"canvas_positions": canvas_positions}
         return input_ids, input_embeds, updates_by_req
 
     def preprocess(self, input_ids, input_embeds=None, **kwargs):

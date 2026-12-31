@@ -715,3 +715,116 @@ def test_base64_utils_validate_fast_fails_without_stdlib_fallback(monkeypatch) -
     stdlib_calls.clear()
     assert base64_utils.b64decode("AA\nAA", validate=False) == b"\x00\x00\x00"
     assert stdlib_calls == [("AA\nAA", False)]
+
+
+def test_mrv2_mixed_batch_canvas_offset_mismatch_isolates_failing_row() -> None:
+    """One mismatched Canvas offset in MRv2 prefill or decode must not break healthy sibling rows."""
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
+    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration
+
+    def _make_thinker(sessions: dict[str, SimpleNamespace]) -> MiniCPMO55OmniForConditionalGeneration:
+        thinker = MiniCPMO55OmniForConditionalGeneration.__new__(MiniCPMO55OmniForConditionalGeneration)
+        thinker.model_stage = "llm"
+        thinker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"))
+        thinker.slot_decoder = SimpleNamespace(spoken_end=100, non_spoken_end=101)
+        thinker._minicpmo45_duplex_data_plane_helper = SimpleNamespace(
+            sessions=sessions,
+            stage_padding_token_id=lambda: 0,
+            image_start_token_id=20,
+            image_end_token_id=21,
+        )
+        thinker._mrv2_sampling_infos = {}
+        thinker._minicpmo45_duplex_request_sessions = {}
+        thinker._preprocess_batch_mrv2 = lambda req_infos, device: None
+        thinker._commit_minicpmo45_duplex_pending_samples = lambda session_ids=None: None
+        return thinker
+
+    # 1. Mixed-batch prefill: row 0 healthy (start=0), row 1 mismatched (start=5, offset=0).
+    healthy_embed = torch.full((1, 4), 7.0, dtype=torch.float32)
+    bad_embed = torch.full((1, 4), 9.0, dtype=torch.float32)
+    s_ok = SimpleNamespace(
+        staged_prefill=((1, 2), {"success": True, "inputs_embeds": healthy_embed, "input_token_ids": [11]}),
+        prepared_append_identity="id-ok",
+        canvas_identity="id-ok",
+        canvas=Canvas.build(0, 0, [11], [], 20, 21),
+        window_enabled=False,
+        tools_enabled=False,
+    )
+    s_bad = SimpleNamespace(
+        staged_prefill=((1, 2), {"success": True, "inputs_embeds": bad_embed, "input_token_ids": [11]}),
+        prepared_append_identity="id-bad",
+        canvas_identity="id-bad",
+        canvas=Canvas.build(5, 0, [11], [], 20, 21),
+        window_enabled=False,
+        tools_enabled=False,
+    )
+    thinker = _make_thinker({"s-ok": s_ok, "s-bad": s_bad})
+    input_ids = torch.zeros(2, dtype=torch.int64)
+    input_embeds = torch.zeros((2, 4), dtype=torch.float32)
+    prefill_rows = [
+        (
+            0,
+            1,
+            {
+                "req_id": "req-ok",
+                "_omni_num_computed_tokens": 0,
+                "_omni_prompt_len": 1,
+                "duplex": {"data_plane": True, "session_id": "s-ok", "epoch": 1, "seq": 2, "payload": {}},
+            },
+        ),
+        (
+            1,
+            1,
+            {
+                "req_id": "req-bad",
+                "_omni_num_computed_tokens": 0,
+                "_omni_prompt_len": 1,
+                "duplex": {"data_plane": True, "session_id": "s-bad", "epoch": 1, "seq": 2, "payload": {}},
+            },
+        ),
+    ]
+    out_prefill = thinker.preprocess_prefill_rows_mrv2(
+        entries=prefill_rows,
+        input_ids=input_ids,
+        input_embeds=input_embeds,
+    )
+    assert out_prefill[0] is not None and "canvas_positions" in out_prefill[0]
+    assert out_prefill[1] is None
+    assert s_ok.staged_prefill is None
+    assert s_bad.staged_prefill is not None
+    assert torch.equal(input_embeds[0], healthy_embed[0])
+    assert int(input_ids[0].item()) == 11
+    assert "req-ok" in thinker._mrv2_sampling_infos
+    assert "req-bad" not in thinker._mrv2_sampling_infos
+
+    # 2. Mixed-batch decode: row 0 healthy (start=0, offset=1), row 1 mismatched (start=5, offset=1).
+    d_ok = SimpleNamespace(canvas=Canvas.build(0, 0, [11], [], 20, 21))
+    d_bad = SimpleNamespace(canvas=Canvas.build(5, 0, [11], [], 20, 21))
+    thinker_dec = _make_thinker({"d-ok": d_ok, "d-bad": d_bad})
+    req_infos = [
+        {
+            "req_id": "dec-ok",
+            "_omni_embeds_refreshed": True,
+            "_omni_num_computed_tokens": 1,
+            "_omni_prompt_len": 1,
+            "duplex": {"data_plane": True, "session_id": "d-ok"},
+        },
+        {
+            "req_id": "dec-bad",
+            "_omni_embeds_refreshed": True,
+            "_omni_num_computed_tokens": 1,
+            "_omni_prompt_len": 1,
+            "duplex": {"data_plane": True, "session_id": "d-bad"},
+        },
+    ]
+    _, _, updates = thinker_dec.preprocess_decode_batch_mrv2(
+        input_ids=torch.zeros(2, dtype=torch.int64),
+        input_embeds=torch.zeros((2, 4), dtype=torch.float32),
+        req_infos=req_infos,
+    )
+    assert updates[0] is not None and "canvas_positions" in updates[0]
+    assert updates[1] is None
+    assert "dec-ok" in thinker_dec._mrv2_sampling_infos
+    assert "dec-bad" not in thinker_dec._mrv2_sampling_infos

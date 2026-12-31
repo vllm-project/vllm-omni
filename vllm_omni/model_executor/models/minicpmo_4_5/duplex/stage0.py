@@ -2465,17 +2465,25 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     def _embed_tokens_batch(self, token_ids: list[int]) -> list[torch.Tensor]:
         """Embed a sequence of context tokens in one lookup instead of one launch per token."""
-        if len(token_ids) <= 1:
+        if len(token_ids) <= 1 or "_embed_token" in self.__dict__:
+            return [self._embed_token(token_id) for token_id in token_ids]
+        try:
+            embedder = self._token_embedder()
+        except AttributeError:
             return [self._embed_token(token_id) for token_id in token_ids]
         import torch
 
         tokens = torch.tensor(token_ids, dtype=torch.long, device=self._model_device())
-        embeds = self._as_2d_tensor(self._token_embedder()(tokens))
+        embeds = self._as_2d_tensor(embedder(tokens))
         return list(embeds.split(1, dim=0))
 
     def _token_embedding_signature(self) -> tuple[object, ...]:
         """Invalidate session and reference embeddings together on a model move."""
-        weight = getattr(self._token_embedder(), "weight", None)
+        try:
+            embedder = self._token_embedder()
+        except AttributeError:
+            embedder = None
+        weight = getattr(embedder, "weight", None)
         if weight is None:
             return (id(self.thinker), str(self._model_device()), getattr(self.thinker, "dtype", None))
         return (id(weight), str(weight.device), weight.dtype, weight.data_ptr())
@@ -2882,6 +2890,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             "_ref_raw_embed_cache",
             "_special_token_embed_cache",
             "_session_context_cache",
+            "_shared_context_cache",
             "_encoded_text_cache",
         ):
             cache = getattr(self, attr, None)

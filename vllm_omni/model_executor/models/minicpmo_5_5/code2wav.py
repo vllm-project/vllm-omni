@@ -87,6 +87,24 @@ def _terminal_single_pass_tokens(lookahead: int, block_frames: int) -> int:
     return limit if int(block_frames) >= limit * 2 else block
 
 
+def _chunk_threshold(
+    block: int,
+    *,
+    row_block: int,
+    flushed: bool,
+    final: bool,
+    first_flush_min: int,
+    terminal_threshold: int,
+) -> int:
+    """Return the pending-code threshold while keeping first-pass onset padding intact."""
+    if final:
+        # Only collapse <= terminal_max codes into one final pass after a non-final pass
+        # has already run; otherwise a single 25-code turn (28 with silence prefix) would
+        # skip its non-final first pass and drop source_cache_len leading zeros.
+        return terminal_threshold if (flushed and row_block == block) else row_block
+    return row_block if flushed else first_flush_min
+
+
 @dataclass(frozen=True)
 class _TurnState(BatchedToken2WavState):
     pending: tuple[int, ...] = ()
@@ -2843,6 +2861,7 @@ class CausalVocoder:
             setup_cache_size=int(setup_cache_size),
             cfm_tf32=False,  # The enclosing stage owns precision during warmup, prefetch and forward.
             cfm_float16=bool(cfm_float16),
+            setup_lookahead_from_prompt=True,
         )
         # Missing default audio, skipped warmup and cache misses must all stay eager.
         encoder_graph = self._flow_backend._chunk_encoder_graph
@@ -3069,14 +3088,14 @@ class CausalVocoder:
             step_entries: list[tuple[_ActiveDecodeRow, list[int], bool]] = []
             for row in rows:
                 row_block = row.unit_frames + lookahead
-                if row.item.last_chunk:
-                    # Decode <= terminal_max (e.g. 28-29 tokens = 56-58 mel frames) in ONE
-                    # final pass instead of splitting off 3-4 tail tokens into a 2nd 10-step solve.
-                    threshold = terminal_threshold if row_block == block else row_block
-                elif not row.flushed:
-                    threshold = self._first_flush_min
-                else:
-                    threshold = row_block
+                threshold = _chunk_threshold(
+                    block,
+                    row_block=row_block,
+                    flushed=row.flushed,
+                    final=bool(row.item.last_chunk),
+                    first_flush_min=self._first_flush_min,
+                    terminal_threshold=terminal_threshold,
+                )
                 if len(row.pending) >= threshold:
                     codes = row.pending[:row_block]
                     del row.pending[: len(codes) - lookahead]
@@ -3701,9 +3720,15 @@ class CausalVocoder:
         terminal_threshold = (
             (terminal_max + 1) if (unit_frames == CODES_PER_SECOND and bv_block_frames >= block * 2) else block
         )
+        steady_block = CODES_PER_SECOND + lookahead
         parts = []
-        while len(pending) >= (
-            terminal_threshold if final else (block if (flushed or parts) else self._first_flush_min)
+        while len(pending) >= _chunk_threshold(
+            steady_block,
+            row_block=block,
+            flushed=flushed or bool(parts),
+            final=final,
+            first_flush_min=self._first_flush_min,
+            terminal_threshold=terminal_threshold,
         ):
             codes = pending[:block]
             parts.append(decoder.stream(codes, last_chunk=False, return_waveform=True))
@@ -3749,8 +3774,10 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
         return not getattr(self, "_batched_turn", False) and isinstance(getattr(self, "backend", None), CausalVocoder)
 
     def _extra_config(self) -> dict[str, Any]:
-        """Fill unset 5.5 options without masking the legacy TF32 alias or explicit zeros."""
+        """Fill unset 5.5 duplex options without altering Turn mode or explicit values."""
         extra = super()._extra_config()
+        if getattr(getattr(getattr(self, "vllm_config", None), "model_config", None), "session_mode", None) == "turn":
+            return extra
         for key, default in _MINICPMO55_CODE2WAV_DEFAULTS.items():
             if extra.get(key) is None:
                 if key == "token2wav_allow_tf32" and extra.get("code2wav_allow_tf32") is not None:
@@ -3792,15 +3819,20 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             max_graph_batch = int(extra.get("cfm_max_graph_batch", min(_MAX_AUX_GRAPH_BATCH, max(1, max_seqs))))
             att_slots = int(extra.get("cfm_att_slots", max(max_seqs + 8, max_graph_batch + 2)))
             raw_cuda_graphs = add_cfg.get("tts_causal_cuda_graphs")
+            cuda_graphs: bool | None = (
+                False
+                if is_npu
+                else (None if raw_cuda_graphs is None else read_bool_flag(add_cfg, "tts_causal_cuda_graphs", False))
+            )
             self.backend = CausalVocoder(
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
-                silence_prefix=bool(add_cfg.get("tts_silence_prefix", True)),
+                silence_prefix=read_bool_flag(add_cfg, "tts_silence_prefix", True),
                 flow_steps=int(add_cfg.get("tts_flow_steps", 10)),
                 flow_fp16=read_bool_flag(add_cfg, "tts_flow_fp16", False),
-                cache_setup=bool(add_cfg.get("tts_cache_setup", False)),
-                cuda_graphs=False if is_npu else (None if raw_cuda_graphs is None else bool(raw_cuda_graphs)),
-                hift_fp16=bool(add_cfg.get("tts_hift_fp16", False)),
-                warmup_variable_chunks=bool(add_cfg.get("tts_warmup_variable_chunks", False)),
+                cache_setup=read_bool_flag(add_cfg, "tts_cache_setup", False),
+                cuda_graphs=cuda_graphs,
+                hift_fp16=read_bool_flag(add_cfg, "tts_hift_fp16", False),
+                warmup_variable_chunks=read_bool_flag(add_cfg, "tts_warmup_variable_chunks", False),
                 stream_block_frames=int(
                     extra.get("codec_first_chunk_frames", extra.get("codec_chunk_frames", CODES_PER_SECOND))
                 ),

@@ -128,6 +128,57 @@ def test_backend_flow_precision(tmp_path, monkeypatch, options, is_npu, fp16):
     assert factory.call_args.kwargs["stream_block_frames"] == 16
 
 
+@pytest.mark.parametrize(
+    ("options", "is_npu", "expected_cuda_graphs"),
+    [
+        (None, False, None),
+        (None, True, False),
+        ({"tts_causal_cuda_graphs": "false"}, False, False),
+        ({"tts_causal_cuda_graphs": "0"}, False, False),
+        ({"tts_causal_cuda_graphs": False}, False, False),
+        ({"tts_causal_cuda_graphs": "true"}, False, True),
+        ({"tts_causal_cuda_graphs": "1"}, False, True),
+        ({"tts_causal_cuda_graphs": "true"}, True, False),
+    ],
+)
+def test_backend_cuda_graphs_quoted_booleans_and_turn_mode_defaults(
+    tmp_path, monkeypatch, options, is_npu, expected_cuda_graphs
+):
+    model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    model.backend = model._model_revision = model._prompt_wav_override = None
+    model.model_path = str(tmp_path)
+    merged_opts = dict(options or {})
+    merged_opts.setdefault("tts_silence_prefix", "false")
+    merged_opts.setdefault("tts_cache_setup", "0")
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config=options if options is None else merged_opts,
+    )
+    factory = Mock()
+    monkeypatch.setattr(code2wav, "CausalVocoder", factory)
+    monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
+    model._build_backend()
+    assert factory.call_args.kwargs["cuda_graphs"] is expected_cuda_graphs
+    if options is not None:
+        assert factory.call_args.kwargs["silence_prefix"] is False
+        assert factory.call_args.kwargs["cache_setup"] is False
+
+    # Turn mode must not inherit 5.5 duplex-only defaults (TF32 off, prefetch workers).
+    turn_model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    turn_model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="turn"))
+    turn_extra = turn_model._extra_config()
+    assert "token2wav_allow_tf32" not in turn_extra
+    assert "token2wav_ref_prefetch_setup" not in turn_extra
+    assert "token2wav_ref_cpu_prefetch_workers" not in turn_extra
+
+    duplex_model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    duplex_model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"))
+    duplex_extra = duplex_model._extra_config()
+    assert duplex_extra["token2wav_allow_tf32"] is False
+    assert duplex_extra["token2wav_ref_prefetch_setup"] is True
+    assert duplex_extra["token2wav_ref_cpu_prefetch_workers"] == 4
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("english", [True, False])
 async def test_bundled_reference_matches_vocoder(tmp_path, monkeypatch, english):

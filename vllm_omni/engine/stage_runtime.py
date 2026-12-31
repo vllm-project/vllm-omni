@@ -716,12 +716,16 @@ class StageRuntime:
                 if stage_id is None or devices is None:
                     continue
                 physical = resolve_stage_physical_devices(stage_id, devices, visible_baseline=visible_baseline)
-                if physical is None or not physical.isdigit():
+                if physical is None:
                     continue
-                gpu_replica_counts[physical] = gpu_replica_counts.get(physical, 0) + 1
-                if not mps_enabled or resolve_operator_pipe_directory(pipe_directory) is not None:
+                ordinals = [part.strip() for part in physical.split(",") if part.strip()]
+                if not ordinals or not all(ordinal.isdigit() for ordinal in ordinals):
                     continue
-                replica_targets.append((runtime_cfgs, physical, stage_id))
+                for ordinal in set(ordinals):
+                    gpu_replica_counts[ordinal] = gpu_replica_counts.get(ordinal, 0) + 1
+                if len(ordinals) != 1 or not mps_enabled or resolve_operator_pipe_directory(pipe_directory) is not None:
+                    continue
+                replica_targets.append((runtime_cfgs, ordinals[0], stage_id))
 
         for runtime_cfgs, physical, stage_id in replica_targets:
             if gpu_replica_counts.get(physical, 0) < 2:

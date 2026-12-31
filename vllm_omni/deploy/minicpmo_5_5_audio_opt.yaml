@@ -49,7 +49,6 @@ stages:
       generation_max_wait_ms: 4
       generation_always_wait_target_batch: true
       generation_coalesce_prefill_only: true
-      ar_prioritize_streaming_turns: true
       ar_decode_burst: 3
       ar_resumable_decode_burst_coalesce: true
       duplex_shadow_lookahead: true

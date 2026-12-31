@@ -206,3 +206,108 @@ def test_decode_batch_ragged_flow_error_restores_resident_layout(monkeypatch):
     with pytest.raises(RuntimeError, match="ragged Flow failure"):
         backend.decode_batch(items)
     assert handle.layout == [1]
+
+
+def test_single_25_code_turn_preserves_onset_padding_in_batched_and_serial(monkeypatch):
+    """A single 25-code turn (28 with silence prefix) must keep its non-final first pass and 160ms onset zeros."""
+    calls: list[tuple[int, bool]] = []
+    backend = _make_ragged_backend(monkeypatch, flow_backend=_DummyFlowBackend(), silence_prefix=True)
+    backend.decoder.source_cache_len = 3840
+    monkeypatch.setattr(c2w, "_batched_vocode_final", lambda *a, **k: None)
+    monkeypatch.setattr(c2w, "_batched_vocode_nonfinal", lambda *a, **k: None)
+
+    def fake_run_flow(flow_backend, tokens, features, states, *, last_chunk):
+        calls.append((int(tokens.shape[1]), bool(last_chunk)))
+        mel_t = int(tokens.shape[1]) * 2 if last_chunk else (int(tokens.shape[1]) - 3) * 2
+        return torch.ones(int(tokens.shape[0]), 80, mel_t), [state.flow_cache for state in states]
+
+    backend._run_flow_batch = fake_run_flow
+
+    # Single-chunk 25-code turn: 3 silence + 25 = 28 -> split [(28, False), (3, True)] with 3840 leading zeros.
+    ((wav25, _),) = backend.decode_batch([_item(25, last=True)])
+    assert calls == [(28, False), (3, True)]
+    assert wav25.numel() == 30720
+    assert torch.all(wav25[:3840] == 0)
+
+    # Single-chunk 24-code turn: 3 silence + 24 = 27 -> single final pass [(27, True)], 25920 samples.
+    calls.clear()
+    ((wav24, _),) = backend.decode_batch([_item(24, last=True)])
+    assert calls == [(27, True)]
+    assert wav24.numel() == 25920
+
+    # Multi-chunk (already flushed) 25-code final chunk: 3 lookahead + 25 = 28 -> single terminal pass [(28, True)].
+    calls.clear()
+    prev_hift = c2w._new_bounded_vocoder_cache(backend.decoder.bounded_vocoder)
+    prev_hift["first_chunk"].zero_()
+    prev_state = c2w._TurnState(
+        backend._flow_backend.setup_batch(None, 1)[0].flow_cache,
+        prev_hift,
+        pending=(1, 2, 3),
+        flushed=True,
+        mel_floor=0,
+    )
+    ((wav_cont25, _),) = backend.decode_batch([_item(25, last=True, previous=SimpleNamespace(token2wav=prev_state))])
+    assert calls == [(28, True)]
+    assert wav_cont25.numel() == 28 * 2 * 480
+
+    # Serial _render path shares the same threshold rule for unflushed vs flushed 25-code turns.
+    serial_calls: list[tuple[int, bool]] = []
+
+    class _FakeDecoder:
+        flow = SimpleNamespace(pre_lookahead_len=3)
+        bounded_vocoder = SimpleNamespace(block_frames=64)
+
+        def stream(self, codes, *, last_chunk=False, return_waveform=True):
+            serial_calls.append((len(codes), bool(last_chunk)))
+            mel_t = len(codes) * 2 if last_chunk else (len(codes) - 3) * 2
+            pad = 3840 if (len(serial_calls) == 1 and not last_chunk) else 0
+            return torch.zeros(pad + mel_t * 480, dtype=torch.float32)
+
+    serial_dec = _FakeDecoder()
+    pending25 = [c2w.SILENCE_CODE] * 3 + list(range(25))
+    serial_wav25 = backend._render(serial_dec, pending25, flushed=False, final=True)
+    assert serial_calls == [(28, False), (3, True)]
+    assert serial_wav25.numel() == 30720
+
+    serial_calls.clear()
+    pending_flushed25 = [1, 2, 3] + list(range(25))
+    backend._render(serial_dec, pending_flushed25, flushed=True, final=True)
+    assert serial_calls == [(28, True)]
+
+
+def test_setup_lookahead_from_prompt_uses_prompt_prefix():
+    """BatchedToken2Wav setup_lookahead_from_prompt matches Token2wav.set_stream_cache prompt[:, :3]."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav, PromptFeatures
+
+    seen_tokens: list[torch.Tensor] = []
+    backend = BatchedToken2Wav.__new__(BatchedToken2Wav)
+    backend._setup_lookahead_from_prompt = True
+    backend._flow_cache_suffix = 100
+    backend._watchdog = SimpleNamespace(phase=lambda *a, **k: None)
+    backend._pre_lookahead_len = lambda: 3
+    backend._autocast = lambda _dev: nullcontext()
+    backend._project_speakers = lambda spk: spk
+    backend._cfm_watchdog_mode = lambda: "eager"
+    backend._split_flow_cache = lambda cache, b: [cache for _ in range(b)]
+
+    def fake_encode(tokens, *, last_chunk, cnn_cache, att_cache):
+        seen_tokens.append(tokens.clone())
+        return torch.zeros(1, 8, 80), torch.zeros(1, 1, 1), torch.zeros(1, 1, 1, 1, 1)
+
+    backend._encode_chunk = fake_encode
+    backend._decode_cfm = lambda *a, **k: (torch.zeros(1, 80, 8), torch.zeros(1, 1, 2, 1), [torch.zeros(1)])
+
+    feats = PromptFeatures(
+        cache_key=("id", "wav"),
+        speech_tokens=torch.tensor([[11, 22, 33, 44]], dtype=torch.int32),
+        speaker_embedding=torch.zeros(1, 192),
+        mels=torch.zeros(1, 8, 80),
+    )
+    backend._create_initial_states(feats, 1)
+    assert seen_tokens[0].tolist() == [[11, 22, 33, 44, 11, 22, 33]]
+
+    # Default (False) retains legacy _SILENCE_TOKEN lookahead for 4.5 compatibility.
+    seen_tokens.clear()
+    backend._setup_lookahead_from_prompt = False
+    backend._create_initial_states(feats, 1)
+    assert seen_tokens[0].tolist() == [[11, 22, 33, 44, 4218, 4218, 4218]]

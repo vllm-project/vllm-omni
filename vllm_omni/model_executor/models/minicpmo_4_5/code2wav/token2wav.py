@@ -561,12 +561,14 @@ class BatchedToken2Wav(nn.Module):
         encoder_graph_config: Mapping[str, Any] | None = None,
         cfm_float16: bool = False,
         cfm_npu_float16: bool = False,
+        setup_lookahead_from_prompt: bool = False,
         watchdog: Code2WavWatchdog | None = None,
     ):
         super().__init__()
         if setup_cache_size < 0:
             raise ValueError("setup_cache_size must be >= 0")
         self._token2wav = token2wav
+        self._setup_lookahead_from_prompt = bool(setup_lookahead_from_prompt)
         self._watchdog = watchdog or Code2WavWatchdog()
         # Off unless VLLM_OMNI_CODE2WAV_STATS is set: counts what each CFM /
         # HiFT solve covers, which is what decides stage-2 cost per frame.
@@ -3439,10 +3441,11 @@ class BatchedToken2Wav(nn.Module):
     ) -> list[BatchedToken2WavState]:
         prompt_tokens, speakers, prompt_mels = self._repeat_prompt(features, batch_size)
         lookahead_width = self._pre_lookahead_len()
-        lookahead = prompt_tokens.new_full(
-            (batch_size, 3 if lookahead_width is None else lookahead_width),
-            _SILENCE_TOKEN,
-        )
+        width = 3 if lookahead_width is None else lookahead_width
+        if getattr(self, "_setup_lookahead_from_prompt", False) and int(prompt_tokens.shape[1]) >= width:
+            lookahead = prompt_tokens[:, :width]
+        else:
+            lookahead = prompt_tokens.new_full((batch_size, width), _SILENCE_TOKEN)
         with self._autocast(prompt_tokens.device):
             self._watchdog.phase(
                 "setup/encoder",

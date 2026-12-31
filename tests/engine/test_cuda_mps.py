@@ -356,3 +356,30 @@ def test_mps_keeps_enabled_replica_when_same_gpu_has_mps_disabled_replica():
     enabled = _rep(1, True)
     runtime._validate_mps_topology([SimpleNamespace(replicas=[disabled]), SimpleNamespace(replicas=[enabled])])
     assert enabled.metadata.runtime_cfg["cuda_mps"] is True
+
+
+@pytest.mark.parametrize(
+    ("disabled_devices", "expected_mps"),
+    [
+        ("0", True),
+        ("0,1", True),
+        ("1", False),
+    ],
+)
+def test_mps_counts_every_gpu_occupied_by_multi_gpu_replica(disabled_devices: str, expected_mps: bool):
+    runtime = StageRuntime.__new__(StageRuntime)
+    runtime._parallel_stage_init = False
+    runtime._init_visible_devices_baseline = "0,1"
+
+    def _rep(stage_id: int, enabled: bool, devices: str):
+        cfg = {"cuda_mps": enabled, "devices": devices}
+        return SimpleNamespace(
+            metadata=SimpleNamespace(stage_id=stage_id, stage_type="llm", runtime_cfg=dict(cfg)),
+            stage_cfg=SimpleNamespace(runtime=cfg),
+            launch_mode="local",
+        )
+
+    disabled = _rep(0, False, disabled_devices)
+    enabled = _rep(1, True, "0")
+    runtime._validate_mps_topology([SimpleNamespace(replicas=[disabled]), SimpleNamespace(replicas=[enabled])])
+    assert enabled.metadata.runtime_cfg["cuda_mps"] is expected_mps

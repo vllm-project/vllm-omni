@@ -843,6 +843,8 @@ class DuplexSessionManager:
         holds_admission_slot = False
         holds_replica_reservation = False
         try:
+            if self._shutting_down:
+                raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
             if (
                 session_id in self.runners
                 or session_id in self._closing
@@ -877,6 +879,8 @@ class DuplexSessionManager:
                 self.stage_port.check_session_availability(session_id)
                 if message.wait_for_closing_slot:
                     await self._wait_for_closing_slot(session_id, max_sessions)
+                if self._shutting_down:
+                    raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
                 if session_id in self._abandoned_opens:
                     raise DuplexSessionError(f"Duplex session open was abandoned: {session_id}", code="session_closed")
                 if self._admission_count() >= max_sessions:
@@ -902,6 +906,8 @@ class DuplexSessionManager:
                 raise
             except ValueError as exc:
                 raise DuplexRuntimeConfigError(str(exc)) from exc
+            if self._shutting_down:
+                raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
             validate_session_tools(capabilities, config.extra_body)
             created = self._clock()
             session = DuplexEngineSession(
