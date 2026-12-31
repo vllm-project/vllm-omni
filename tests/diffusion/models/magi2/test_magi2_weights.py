@@ -199,6 +199,8 @@ def test_serialized_fp8_scope_and_format_guards(monkeypatch):
         validate_base_weights(_config(quantization_config=build_quant_config({"text_encoder": spec})))
     with pytest.raises(ValueError, match="single expert format"):
         replace(_tiny_config().moe, online_fp8=True, offline_fp8_rowwise=True)
+    with pytest.raises(ValueError, match="single expert format"):
+        replace(_tiny_config().moe, npu_precision_mode="mxfp8", offline_fp8_rowwise=True)
     platform = SimpleNamespace(is_musa=lambda: True, is_cuda=lambda: False)
     monkeypatch.setattr(weight_loading, "current_omni_platform", platform)
     block = build_quant_config({**spec, "weight_block_size": [128, 128]})

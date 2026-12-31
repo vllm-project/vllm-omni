@@ -19,9 +19,9 @@ in deep DiT blocks.
 On the original BF16 release, `--diffusion-quantization-config
 '{"transformer":{"method":"fp8"}}'` enables weight-only FP8. The loader
 slices the local experts first and converts `W_gate_up` and `W_down` to
-E4M3 with one FP32 scale per output row. The native CUDA path applies
-those scales to the selected expert weights before BF16 matrix multiplication.
-Activations stay BF16. Routers, dense projections, the text encoder and codecs retain
+E4M3 with one FP32 scale per output row. The CUDA kernels multiply the
+FP32 accumulators by those scales before SwiGLU and routing. Activations
+stay BF16. Routers, dense projections, the text encoder and codecs retain
 their original precision. The 36 expert layers occupy 432 GiB of E4M3
 weights plus 2.53 GiB of scales globally, down from 864 GiB of BF16
 weights. These figures exclude dense layers and working memory.
