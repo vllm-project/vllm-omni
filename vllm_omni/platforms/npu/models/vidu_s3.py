@@ -7,8 +7,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterator
-from functools import wraps
+from collections.abc import Callable, Iterator
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +21,7 @@ from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
 
 
 logger = init_logger(__name__)
@@ -187,6 +188,112 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
     recovered_addend = total - product
     sum_error = (product - (total - recovered_addend)) + (addend - recovered_addend)
     return total + (product_error + sum_error)
+
+
+def prepare_pro_rope() -> None:
+    """Register the SD vendor paths before CANN initializes its custom-op registry."""
+    if not is_a5():
+        return
+    try:
+        import mindiesd  # noqa: F401
+    except ImportError as exc:
+        logger.debug("MindIE-SD unavailable for Vidu RoPE: %s", exc)
+
+
+@lru_cache(maxsize=1)
+def _eagle_qkv_op() -> Callable | None:
+    """Check the pre-registered plugin and Python API once per worker."""
+    from inspect import signature
+
+    if not is_a5():
+        return None
+    name = "eagle_split_norm_rope_concat_v2"
+    native = getattr(getattr(torch.ops.mindiesd, name, None), "default", None)
+    if native is None:
+        return None
+    try:
+        from mindiesd import fused_ops
+    except ImportError:
+        return None
+    op = getattr(fused_ops, name, None)
+    if op is None:
+        return None
+    required = {"rotary_dim", "rope_fused", "norm_bf16_gain", "k_cache_mode", "output_bnsd", "norm_out_fp32"}
+    wrapper_args = signature(op).parameters.keys()
+    native_args = {arg.name for arg in native._schema.arguments}
+    if "rope_sections" in wrapper_args | native_args or not required <= wrapper_args & native_args:
+        return None
+    available = True
+
+    @wraps(op)
+    def invoke(*args, **kwargs):
+        nonlocal available
+        if not available:
+            return None
+        try:
+            return op(*args, **kwargs)
+        except RuntimeError as exc:
+            if "EZ1008" not in str(exc) or "The tiling function does not exist" not in str(exc):
+                raise
+            available = False
+            logger.warning(
+                "CANN cannot find %s tiling. Load MindIE-SD before NPU initialization. Using Vidu RoPE.", name
+            )
+            return None
+
+    return invoke
+
+
+def _eagle_qkv(
+    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases, **options: bool | int
+) -> tuple | None:
+    cos, sin, widths = phases
+    if not (
+        packed.device.type == "npu"
+        and packed.dtype == torch.bfloat16
+        and packed.ndim == 4
+        and packed.shape[2:] == (3, 128)
+        and 1 <= packed.shape[1] <= 128
+        and 0 < packed.numel() <= 2**31 - 1
+        and widths in ((32, 48, 48), (32,))
+        and cos.dtype == sin.dtype == torch.float32
+        and cos.shape == sin.shape == (packed.shape[0], sum(widths) // 2)
+        and cos.device == sin.device == packed.device
+        and all(
+            w.dtype == packed.dtype and w.device == packed.device and w.shape == (128,) for w in (q_weight, k_weight)
+        )
+    ):
+        return None
+    op = _eagle_qkv_op()
+    if op is None:
+        return None
+    return op(
+        packed.contiguous(),
+        q_weight.contiguous(),
+        k_weight.contiguous(),
+        cos.contiguous(),
+        sin.contiguous(),
+        split_sizes=None,
+        norm_type=3,
+        rope_mode=1,
+        epsilon=1e-6,
+        rotary_dim=list(widths),
+        **options,
+    )
+
+
+def try_eagle_avatar_qkv(
+    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases, *, save_kv: bool
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None] | None:
+    return _eagle_qkv(
+        packed, q_weight, k_weight, phases, output_bnsd=False, norm_bf16_gain=True, k_cache_mode=int(save_kv)
+    )
+
+
+def try_eagle_refiner_qkv(
+    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    return _eagle_qkv(packed, q_weight, k_weight, phases, output_bnsd=True, norm_out_fp32=True)
 
 
 def apply_grouped_rotary(
