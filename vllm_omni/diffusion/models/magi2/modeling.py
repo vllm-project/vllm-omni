@@ -41,7 +41,7 @@ import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from functools import cache, cached_property, partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 import torch.distributed as dist
@@ -163,6 +163,7 @@ class _ModalitySizes(list[int]):
 
     def __init__(self, counts: torch.Tensor) -> None:
         super().__init__(counts.tolist())
+        self.npu_group_counts = counts
         self.group_size = counts.to(torch.int32)
 
 
@@ -245,6 +246,12 @@ class Magi2RMSNorm(nn.Module):
         return rms_norm(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
 
 
+class _GroupedLinearMethod(Protocol):
+    def apply(
+        self, layer: Magi2GroupedLinear, x: torch.Tensor, sizes: ModalityDispatcher | list[int] | None
+    ) -> torch.Tensor: ...
+
+
 class Magi2GroupedLinear(Magi2GroupedLinear):
     """A bias-free linear with one weight per modality (``[E * out, in]``) over modality-sorted rows."""
 
@@ -269,6 +276,7 @@ class Magi2GroupedLinear(Magi2GroupedLinear):
             tp_group=tp_group or Magi2ParallelGroup(None, 1, 0),
         )
         self.num_modality = num_modality
+        self.quant_method: _GroupedLinearMethod | None = None
 
     def shard_checkpoint_weight(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
         expected = (self.num_experts * self.out_features, self.in_features)
@@ -281,6 +289,8 @@ class Magi2GroupedLinear(Magi2GroupedLinear):
     def forward(
         self, tensor: torch.Tensor, modality_dispatcher: ModalityDispatcher | list[int] | None = None
     ) -> torch.Tensor:
+        if self.quant_method is not None:
+            return self.quant_method.apply(self, tensor, modality_dispatcher)
         return grouped_projection(
             tensor, self.weight, self.num_modality, modality_dispatcher, self.parallel_mode, self.tp_group
         )
@@ -892,12 +902,15 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router.weight = nn.Parameter(torch.empty(self.router_rows, self.d_head, dtype=torch.float32))
         self.router.register_buffer("expert_bias", torch.zeros(self.router_rows, dtype=torch.float32))
         self.online_fp8 = config.online_fp8
+        self.npu_precision_mode = config.npu_precision_mode
         dtype = (
             torch.float8_e4m3fn
             if (self.online_fp8 or config.online_mxfp8 or config.offline_fp8_block128)
             else torch.bfloat16
         )
         device = "cpu" if config.stage_experts_on_cpu else None
+        if self.npu_precision_mode:
+            device = "meta"
         self.W_gate_up = nn.Parameter(
             torch.empty(local_experts, 2 * self.d_expert, self.d_head, dtype=dtype, device=device)
         )
@@ -1194,6 +1207,8 @@ class Magi2MoELayer(nn.Module):
             from .layers.npu.mh_moe import fused_mhmoe
 
             return fused_mhmoe(self, x, ctx)
+        if self.moe_mlp.npu_precision_mode:
+            raise RuntimeError("MAGI-2 packed MX experts require the fused NPU MHMoE path")
         routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes))
         shared = self.shared_down_proj(swiglu7_cast(self.shared_gate_up_proj(x)))
         specific = swiglu7_cast(self.modality_gate_up_proj(x, ctx.sizes))
