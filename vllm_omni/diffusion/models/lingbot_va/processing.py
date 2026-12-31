@@ -89,8 +89,7 @@ def parse_openpi_feedback(
     key_frames = parse_camera_sequence(robot_obs["key_frames"])
     if len(key_frames) != expected_key_frames:
         raise ValueError(
-            f"LingBot follow-up requires exactly {expected_key_frames} key frames for this chunk, "
-            f"got {len(key_frames)}"
+            f"LingBot follow-up requires exactly {expected_key_frames} key frames for this chunk, got {len(key_frames)}"
         )
     raw_state = robot_obs["state"]
     if not isinstance(raw_state, np.ndarray):

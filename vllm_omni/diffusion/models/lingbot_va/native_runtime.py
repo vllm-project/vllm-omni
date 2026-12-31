@@ -59,8 +59,29 @@ class LingBotLiberoRuntimeConfig:
         -0.15964286029338837,
         -0.26571428775787354,
         -1.0,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
     )
     action_q99: tuple[float, ...] = (
         0.8999999761581421,
@@ -70,8 +91,29 @@ class LingBotLiberoRuntimeConfig:
         0.1842857152223587,
         0.34392857551574707,
         1.0,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
     )
     camera_keys: tuple[str, str] = (AGENT_CAMERA_KEY, WRIST_CAMERA_KEY)
 
@@ -144,9 +186,7 @@ class _StreamingVAE:
         if hasattr(vae, "_cached_conv_counts"):
             self.enc_conv_num = vae._cached_conv_counts["encoder"]
         else:
-            self.enc_conv_num = sum(
-                module.__class__.__name__ == "WanCausalConv3d" for module in self.encoder.modules()
-            )
+            self.enc_conv_num = sum(module.__class__.__name__ == "WanCausalConv3d" for module in self.encoder.modules())
         self.feature_cache: list[Any] | None = None
         self.clear_cache()
 
@@ -239,8 +279,9 @@ class LingBotNativeRuntime:
             raise ValueError("The npu_reference attention backend requires an NPU device")
         self.attention_backend = attention_backend
         if attention_backend == "npu_reference":
+            from vllm_omni.platforms.npu.models import lingbot_va as native_npu
+
             from . import native_model
-            from . import native_npu
 
             if not getattr(native_model.WanAttention.forward, "_lingbot_cann_fusion", False):
                 # Preserve the M0 patch, including its Ascend950 fallback from
@@ -261,9 +302,7 @@ class LingBotNativeRuntime:
         self.tokenizer: Any = None
         self.text_encoder: nn.Module | None = None
         self.transformer: WanTransformer3DModel | None = None
-        self.scheduler = FlowMatchScheduler(
-            shift=self.config.snr_shift, sigma_min=0.0, extra_one_step=True
-        )
+        self.scheduler = FlowMatchScheduler(shift=self.config.snr_shift, sigma_min=0.0, extra_one_step=True)
         self.action_scheduler = FlowMatchScheduler(
             shift=self.config.action_snr_shift, sigma_min=0.0, extra_one_step=True
         )
@@ -295,28 +334,38 @@ class LingBotNativeRuntime:
         from transformers import T5TokenizerFast, UMT5EncoderModel
 
         try:
-            self.vae = AutoencoderKLWan.from_pretrained(
-                str(root / "vae"), torch_dtype=self.dtype, local_files_only=True
-            ).to(self.device).eval()
+            self.vae = (
+                AutoencoderKLWan.from_pretrained(str(root / "vae"), torch_dtype=self.dtype, local_files_only=True)
+                .to(self.device)
+                .eval()
+            )
             _bind_legacy_wan_rms_norm(self.vae)
             self.streaming_vae = _StreamingVAE(self.vae)
             self.tokenizer = T5TokenizerFast.from_pretrained(str(root / "tokenizer"), local_files_only=True)
-            self.text_encoder = UMT5EncoderModel.from_pretrained(
-                str(root / "text_encoder"),
-                torch_dtype=self.dtype,
-                # transformers 4.55 used by the M0 reference defaulted to eager
-                # attention; 5.19 defaults to sdpa, which changes bf16 rounding.
-                attn_implementation="eager",
-                local_files_only=True,
-            ).to(self.device).eval()
-            self.transformer = WanTransformer3DModel.from_pretrained(
-                str(root / "transformer"),
-                torch_dtype=self.dtype,
-                # The reference constructor knows only torch/flashattn/flex.
-                # On NPU, native_npu.install replaces its attention forward.
-                attn_mode="torch",
-                local_files_only=True,
-            ).to(self.device).eval()
+            self.text_encoder = (
+                UMT5EncoderModel.from_pretrained(
+                    str(root / "text_encoder"),
+                    torch_dtype=self.dtype,
+                    # transformers 4.55 used by the M0 reference defaulted to eager
+                    # attention; 5.19 defaults to sdpa, which changes bf16 rounding.
+                    attn_implementation="eager",
+                    local_files_only=True,
+                )
+                .to(self.device)
+                .eval()
+            )
+            self.transformer = (
+                WanTransformer3DModel.from_pretrained(
+                    str(root / "transformer"),
+                    torch_dtype=self.dtype,
+                    # The reference constructor knows only torch/flashattn/flex.
+                    # On NPU, native_npu.install replaces its attention forward.
+                    attn_mode="torch",
+                    local_files_only=True,
+                )
+                .to(self.device)
+                .eval()
+            )
         except Exception as exc:
             self.close()
             raise RuntimeError(f"Failed to load LingBot checkpoint from {root}: {exc}") from exc
@@ -414,7 +463,10 @@ class LingBotNativeRuntime:
     @torch.no_grad()
     def infer_actions(self, observation: LingBotObservation) -> np.ndarray:
         self._require_loaded()
-        batch = {self.config.camera_keys[0]: observation.agentview_rgb, self.config.camera_keys[1]: observation.eye_in_hand_rgb}
+        batch = {
+            self.config.camera_keys[0]: observation.agentview_rgb,
+            self.config.camera_keys[1]: observation.eye_in_hand_rgb,
+        }
         actions, _ = self._infer({"obs": [batch]}, frame_st_id=self.frame_st_id)
         return actions
 
@@ -439,12 +491,22 @@ class LingBotNativeRuntime:
             raise RuntimeError("LingBot action generation requires initial latents")
 
         latents = torch.randn(
-            1, 48, cfg.frame_chunk_size, self.latent_height, self.latent_width,
-            device=self.device, dtype=self.dtype,
+            1,
+            48,
+            cfg.frame_chunk_size,
+            self.latent_height,
+            self.latent_width,
+            device=self.device,
+            dtype=self.dtype,
         )
         actions = torch.randn(
-            1, cfg.action_dim, cfg.frame_chunk_size, cfg.action_per_frame, 1,
-            device=self.device, dtype=self.dtype,
+            1,
+            cfg.action_dim,
+            cfg.frame_chunk_size,
+            cfg.action_per_frame,
+            1,
+            device=self.device,
+            dtype=self.dtype,
         )
         self.scheduler.set_timesteps(cfg.num_inference_steps)
         self.action_scheduler.set_timesteps(cfg.action_num_inference_steps)
@@ -489,7 +551,8 @@ class LingBotNativeRuntime:
                 if frame_st_id == 0:
                     action_cond = torch.zeros(
                         [1, cfg.action_dim, 1, cfg.action_per_frame, 1],
-                        device=self.device, dtype=self.dtype,
+                        device=self.device,
+                        dtype=self.dtype,
                     )
                 inputs = self._prepare_input(
                     None, actions, timestep, timestep, None, action_cond, frame_st_id=frame_st_id
@@ -502,9 +565,11 @@ class LingBotNativeRuntime:
                 )
                 if not last_step:
                     # Preserve the reference 'b (f n) c -> b c f n 1' layout.
-                    prediction = prediction.reshape(
-                        prediction.shape[0], cfg.frame_chunk_size, -1, prediction.shape[-1]
-                    ).permute(0, 3, 1, 2).unsqueeze(-1)
+                    prediction = (
+                        prediction.reshape(prediction.shape[0], cfg.frame_chunk_size, -1, prediction.shape[-1])
+                        .permute(0, 3, 1, 2)
+                        .unsqueeze(-1)
+                    )
                     if cfg.action_guidance_scale > 1:
                         prediction = prediction[1:] + cfg.action_guidance_scale * (prediction[:1] - prediction[1:])
                     else:
@@ -533,14 +598,14 @@ class LingBotNativeRuntime:
         if latent_input is not None:
             entry = {
                 "noisy_latents": latent_input,
-                "timesteps": torch.ones(
-                    [latent_input.shape[2]], dtype=torch.float32, device=self.device
-                ) * latent_t,
+                "timesteps": torch.ones([latent_input.shape[2]], dtype=torch.float32, device=self.device) * latent_t,
                 "grid_id": _mesh_id(
                     latent_input.shape[-3] // patch[0],
                     latent_input.shape[-2] // patch[1],
                     latent_input.shape[-1] // patch[2],
-                    0, 1, frame_st_id,
+                    0,
+                    1,
+                    frame_st_id,
                 ).to(self.device),
                 "text_emb": self.prompt_embeds.to(self.dtype).clone(),
             }
@@ -551,12 +616,15 @@ class LingBotNativeRuntime:
         if action_input is not None:
             entry = {
                 "noisy_latents": action_input,
-                "timesteps": torch.ones(
-                    [action_input.shape[2]], dtype=torch.float32, device=self.device
-                ) * action_t,
+                "timesteps": torch.ones([action_input.shape[2]], dtype=torch.float32, device=self.device) * action_t,
                 "grid_id": _mesh_id(
-                    action_input.shape[-3], action_input.shape[-2], action_input.shape[-1],
-                    1, 1, frame_st_id, action=True,
+                    action_input.shape[-3],
+                    action_input.shape[-2],
+                    action_input.shape[-1],
+                    1,
+                    1,
+                    frame_st_id,
+                    action=True,
                 ).to(self.device),
                 "text_emb": self.prompt_embeds.to(self.dtype).clone(),
             }
@@ -607,7 +675,9 @@ class LingBotNativeRuntime:
 
     def _preprocess_action(self, action: np.ndarray) -> torch.Tensor:
         cfg = self.config
-        padded = F.pad(torch.from_numpy(action), [0, 0, 0, 0, 0, cfg.action_dim - action.shape[0]], mode="constant", value=0)
+        padded = F.pad(
+            torch.from_numpy(action), [0, 0, 0, 0, 0, cfg.action_dim - action.shape[0]], mode="constant", value=0
+        )
         inverse = [cfg.action_dim - len(cfg.used_action_channel_ids)] * cfg.action_dim
         for index, channel in enumerate(cfg.used_action_channel_ids):
             inverse[channel] = index
@@ -632,9 +702,7 @@ class LingBotNativeRuntime:
             else:
                 latent_input = torch.cat([self.init_latent, latent_input], dim=2)
         action_input = self._preprocess_action(obs["state"]).to(latent_input)
-        inputs = self._prepare_input(
-            latent_input, action_input, 0, 0, None, None, frame_st_id=self.frame_st_id
-        )
+        inputs = self._prepare_input(latent_input, action_input, 0, 0, None, None, frame_st_id=self.frame_st_id)
         self.transformer(
             self._repeat_for_cfg(inputs["latent_res_lst"]),
             update_cache=2,

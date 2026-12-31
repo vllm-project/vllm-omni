@@ -118,14 +118,10 @@ class LingBotVAPipeline(nn.Module):
             raise ValueError("LingBot-VA policy_server_config must be a mapping.")
         for key, expected in REQUIRED_POLICY_SERVER_CONFIG.items():
             if key not in handshake:
-                raise ValueError(
-                    f"LingBot-VA policy_server_config.{key} is required and must equal {expected!r}."
-                )
+                raise ValueError(f"LingBot-VA policy_server_config.{key} is required and must equal {expected!r}.")
             actual = handshake[key]
             if not _matches_expected(actual, expected):
-                raise ValueError(
-                    f"LingBot-VA policy_server_config.{key} must equal {expected!r}, got {actual!r}."
-                )
+                raise ValueError(f"LingBot-VA policy_server_config.{key} must equal {expected!r}, got {actual!r}.")
 
     @torch.no_grad()
     def forward(self, req: DiffusionRequestBatch, **kwargs: Any) -> DiffusionOutput:

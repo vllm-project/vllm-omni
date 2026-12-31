@@ -4,6 +4,7 @@
 import numpy as np
 import pytest
 
+from tests.diffusion.models.lingbot_va.fakes import FakeLingBotBackend, camera_observation, native_actions
 from vllm_omni.diffusion.models.lingbot_va.actions import native_actions_to_openpi
 from vllm_omni.diffusion.models.lingbot_va.adapter import LingBotOpenPIAdapter
 from vllm_omni.diffusion.models.lingbot_va.session import (
@@ -12,8 +13,6 @@ from vllm_omni.diffusion.models.lingbot_va.session import (
     LingBotSlotPhase,
     LingBotWorkerBusyError,
 )
-
-from tests.diffusion.models.lingbot_va.fakes import FakeLingBotBackend, camera_observation, native_actions
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

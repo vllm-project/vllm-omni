@@ -4,6 +4,7 @@
 import numpy as np
 import pytest
 
+from tests.diffusion.models.lingbot_va.fakes import camera_observation, native_actions
 from vllm_omni.diffusion.models.lingbot_va.actions import native_actions_to_openpi
 from vllm_omni.diffusion.models.lingbot_va.processing import (
     expected_feedback_key_frames,
@@ -11,8 +12,6 @@ from vllm_omni.diffusion.models.lingbot_va.processing import (
     parse_openpi_reset,
 )
 from vllm_omni.diffusion.models.lingbot_va.protocol import AGENT_CAMERA_KEY, WRIST_CAMERA_KEY
-
-from tests.diffusion.models.lingbot_va.fakes import camera_observation, native_actions
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -75,13 +74,17 @@ def test_parse_feedback_accepts_openpi_wire_state() -> None:
 
 
 def test_parse_feedback_accepts_matching_prompt() -> None:
-    feedback = parse_openpi_feedback(_feedback_obs(native_actions(), prompt=PROMPT), expected_prompt=PROMPT, expected_key_frames=12)
+    feedback = parse_openpi_feedback(
+        _feedback_obs(native_actions(), prompt=PROMPT), expected_prompt=PROMPT, expected_key_frames=12
+    )
     assert feedback.prompt == PROMPT
 
 
 def test_parse_feedback_rejects_different_prompt() -> None:
     with pytest.raises(ValueError, match="differs"):
-        parse_openpi_feedback(_feedback_obs(native_actions(), prompt="another task"), expected_prompt=PROMPT, expected_key_frames=12)
+        parse_openpi_feedback(
+            _feedback_obs(native_actions(), prompt="another task"), expected_prompt=PROMPT, expected_key_frames=12
+        )
 
 
 def test_parse_feedback_rejects_missing_fields() -> None:
@@ -93,9 +96,13 @@ def test_parse_feedback_rejects_missing_fields() -> None:
 
 def test_parse_feedback_rejects_empty_or_invalid_key_frames() -> None:
     with pytest.raises(ValueError, match="non-empty"):
-        parse_openpi_feedback(_feedback_obs(native_actions(), key_frames=[]), expected_prompt=PROMPT, expected_key_frames=12)
+        parse_openpi_feedback(
+            _feedback_obs(native_actions(), key_frames=[]), expected_prompt=PROMPT, expected_key_frames=12
+        )
     with pytest.raises(ValueError, match="missing camera"):
-        parse_openpi_feedback(_feedback_obs(native_actions(), key_frames=[{}]), expected_prompt=PROMPT, expected_key_frames=12)
+        parse_openpi_feedback(
+            _feedback_obs(native_actions(), key_frames=[{}]), expected_prompt=PROMPT, expected_key_frames=12
+        )
 
 
 @pytest.mark.parametrize(

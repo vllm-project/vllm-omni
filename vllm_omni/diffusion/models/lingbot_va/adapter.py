@@ -159,9 +159,7 @@ class LingBotOpenPIAdapter:
             )
         )
         try:
-            self._backend.update_context(
-                LingBotContextFeedback(key_frames=feedback.key_frames, state=feedback.state)
-            )
+            self._backend.update_context(LingBotContextFeedback(key_frames=feedback.key_frames, state=feedback.state))
         except Exception as exc:
             self._slot.fail_context_update(update_lease, f"native context update failed: {exc}")
             raise
@@ -200,9 +198,7 @@ class LingBotOpenPIAdapter:
         if snapshot.phase is LingBotSlotPhase.EMPTY:
             return False
         if snapshot.session_id != session_id:
-            raise LingBotWorkerBusyError(
-                f"worker belongs to session {snapshot.session_id!r}, not {session_id!r}"
-            )
+            raise LingBotWorkerBusyError(f"worker belongs to session {snapshot.session_id!r}, not {session_id!r}")
         if snapshot.phase in {
             LingBotSlotPhase.ACTION_IN_FLIGHT,
             LingBotSlotPhase.UPDATE_IN_FLIGHT,
@@ -224,13 +220,9 @@ class LingBotOpenPIAdapter:
         if snapshot.phase is LingBotSlotPhase.EMPTY:
             raise LingBotSessionStateError("session is empty; reset is required")
         if snapshot.session_id != session_id:
-            raise LingBotRequestRejectedError(
-                f"request belongs to {session_id!r}, worker owns {snapshot.session_id!r}"
-            )
+            raise LingBotRequestRejectedError(f"request belongs to {session_id!r}, worker owns {snapshot.session_id!r}")
         if snapshot.phase is LingBotSlotPhase.FAILED:
-            raise LingBotSessionStateError(
-                f"session failed and requires reset or close: {snapshot.failure_reason}"
-            )
+            raise LingBotSessionStateError(f"session failed and requires reset or close: {snapshot.failure_reason}")
         if snapshot.phase in {
             LingBotSlotPhase.ACTION_IN_FLIGHT,
             LingBotSlotPhase.UPDATE_IN_FLIGHT,

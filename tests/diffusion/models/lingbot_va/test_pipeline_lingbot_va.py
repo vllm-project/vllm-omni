@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.diffusion.models.lingbot_va.fakes import FakeLingBotBackend, camera_observation, native_actions
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.models.lingbot_va.actions import native_actions_to_openpi
 from vllm_omni.diffusion.models.lingbot_va.pipeline_lingbot_va import (
@@ -20,8 +21,6 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.entrypoints.openpi.action_contract import validate_action_config, validate_action_output
 from vllm_omni.entrypoints.openpi.serving import PolicyServerConfig, ServingRealtimeRobotOpenPI
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-
-from tests.diffusion.models.lingbot_va.fakes import FakeLingBotBackend, camera_observation, native_actions
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -131,8 +130,10 @@ def test_forward_reset_then_feedback_matches_native_actions() -> None:
     assert second_output.error is None
     assert np.array_equal(second_wire, native_actions_to_openpi(native_actions(1000)))
     assert [op["op"] for op in backend.ops] == ["reset", "infer", "update", "infer"]
-    assert backend.ops[2]["state"].shape == (7, 4, 4)
-    assert np.array_equal(backend.ops[2]["state"], native_actions())
+    state = backend.ops[2]["state"]
+    assert isinstance(state, np.ndarray)
+    assert state.shape == (7, 4, 4)
+    assert np.array_equal(state, native_actions())
 
 
 def test_forward_diagnostics_include_native_chunk() -> None:
@@ -168,14 +169,10 @@ def test_forward_dummy_run_returns_valid_shape_without_backend_work() -> None:
 
 def test_forward_close_session_returns_empty_chunk_and_clears_worker() -> None:
     pipeline, backend = _pipeline()
-    first = pipeline.forward(
-        _request({"session_id": SESSION, "reset": True, "robot_obs": _reset_obs()}, seed=100)
-    )
+    first = pipeline.forward(_request({"session_id": SESSION, "reset": True, "robot_obs": _reset_obs()}, seed=100))
     assert first.output["actions"].shape == (16, 7)
 
-    closed = pipeline.forward(
-        _request({"session_id": SESSION, "reset": False, "close_session": True, "robot_obs": {}})
-    )
+    closed = pipeline.forward(_request({"session_id": SESSION, "reset": False, "close_session": True, "robot_obs": {}}))
 
     assert closed.output["actions"].shape == (0, 7)
     assert backend.closed is True
@@ -284,9 +281,7 @@ def test_openpi_action_contract_accepts_wire_and_rejects_native_shape() -> None:
 
 def test_openpi_extract_actions_reads_pipeline_wire_output() -> None:
     pipeline, _ = _pipeline()
-    output = pipeline.forward(
-        _request({"session_id": SESSION, "reset": True, "robot_obs": _reset_obs()}, seed=100)
-    )
+    output = pipeline.forward(_request({"session_id": SESSION, "reset": True, "robot_obs": _reset_obs()}, seed=100))
     serving = object.__new__(ServingRealtimeRobotOpenPI)
     serving.policy_server_config = PolicyServerConfig(_handshake())
     result = SimpleNamespace(multimodal_output=output.output)

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from dataclasses import replace
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
+from tests.diffusion.models.lingbot_va.fakes import camera_observation, native_actions
 from vllm_omni.diffusion.models.lingbot_va.backend import LingBotBackendError, LingBotNativeBackend
 from vllm_omni.diffusion.models.lingbot_va.checkpoint_backend import (
     LingBotCheckpointBackend,
@@ -14,8 +15,6 @@ from vllm_omni.diffusion.models.lingbot_va.checkpoint_backend import (
 )
 from vllm_omni.diffusion.models.lingbot_va.native_runtime import LingBotLiberoRuntimeConfig
 from vllm_omni.diffusion.models.lingbot_va.protocol import LingBotContextFeedback, LingBotObservation
-
-from tests.diffusion.models.lingbot_va.fakes import camera_observation, native_actions
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -30,10 +29,10 @@ def _checkpoint(tmp_path):
 
 class _Runtime:
     def __init__(self) -> None:
-        self.ops = []
-        self.fail_on = None
+        self.ops: list[tuple[object, ...]] = []
+        self.fail_on: str | None = None
 
-    def _run(self, op, *args):
+    def _run(self, op: str, *args: object) -> None:
         self.ops.append((op, *args))
         if self.fail_on == op:
             raise RuntimeError(f"injected {op}")
@@ -123,7 +122,7 @@ def test_runtime_failures_surface_as_backend_errors(tmp_path, method) -> None:
 
 def test_backend_rejects_non_numpy_runtime_result(tmp_path) -> None:
     runtime = _Runtime()
-    runtime.infer_actions = lambda observation: [[1.0]]
+    runtime.infer_actions = lambda observation: [[1.0]]  # type: ignore[method-assign]
     backend = LingBotCheckpointBackend(checkpoint=_checkpoint(tmp_path), runtime=runtime)
     with pytest.raises(LingBotBackendError, match="expected NumPy"):
         backend.infer_actions(_observation())
