@@ -2577,6 +2577,7 @@ class WholeEulerCFMGraphWrapper:
         setup_batch_limit: int = 1,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
+        precapture_companions: bool = False,
     ) -> int:
         """Capture Whole-Euler graphs for one prompt before serving. Returns the capture count."""
         if not self.enabled:
@@ -2638,6 +2639,22 @@ class WholeEulerCFMGraphWrapper:
                         held / 2**30,
                     )
                     break
+        else:
+            if precapture_companions and grid and len(widths) == 1 and self.device.type == "cuda":
+                # Secondary streams need private workspaces even for shapes captured above.
+                batch = self.micro_batch_size
+                targets = ((widths[0], steady), (widths[0], min(grid)), (self._tail_query_width, steady))
+                for width, offset in dict.fromkeys(targets):
+                    if (batch, width, offset) not in keys:
+                        continue
+                    self._parallel_entry(
+                        [(batch, batch)] * 2,
+                        [self._precapture_fill] * 2,
+                        x=x,
+                        query_cap=width,
+                        offset=offset,
+                        spk_dim=spk_dim,
+                    )
         return self._stats["captures"] - before
 
     def replay(

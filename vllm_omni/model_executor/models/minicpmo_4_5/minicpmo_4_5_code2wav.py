@@ -537,6 +537,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             if current_omni_platform.is_npu()
             else 0,
             "max_companions": max_companions,
+            "precapture_companions": read_bool_flag(extra, "cfm_precapture_companions", False),
             "pad_max_rows": extra.get("whole_euler_pad_max_rows"),
             # CUDA FP32 fusion respects the TF32 opt-out. CUDA/ROCm FP16 CFM
             # and NPU fusion do not depend on TF32. An explicit

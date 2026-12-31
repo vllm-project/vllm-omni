@@ -2969,6 +2969,28 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             },
         )
 
+    def _sample_turn_prefill_batch(
+        self, hidden: torch.Tensor, logits: torch.Tensor, kwargs: dict[str, Any]
+    ) -> OmniOutput | None:
+        """Sample the last projected row per request as one K-step frame."""
+        rows = logits.shape[0]
+        workspace = self.prepare_cuda_kstep(
+            hidden,
+            1,
+            **{**kwargs, "request_token_spans": [(row, row + 1) for row in range(rows)]},
+        )
+        if workspace is None:
+            return None
+        workspace.sample_native(
+            logits,
+            0,
+            self._codec_eos_id,
+            self._cuda_kstep_sampling,
+            self._cuda_kstep_generators,
+            batched_noise=bool(self._cuda_kstep_rng_increment),
+        )
+        return self.commit_cuda_kstep(hidden)
+
     def make_omni_output(
         self,
         model_outputs: torch.Tensor | OmniOutput,
@@ -3076,6 +3098,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 frame_rows = torch.tensor(projection_rows, device=hidden.device, dtype=torch.long)
                 projected_hidden = hidden.index_select(0, frame_rows)
             head_logits_all = self.head_code[0](projected_hidden).float()
+            if (
+                hidden.is_cuda
+                and len(projection_rows) == len(infos) > 1
+                and any(end - start > 1 for start, end in spans)
+                and current_omni_platform.is_cuda()
+                and not emit_duplex_metadata
+                and not self._mrv2_duplex_session()
+            ):
+                output = self._sample_turn_prefill_batch(hidden, head_logits_all, kwargs)
+                if output is not None:
+                    return output
             if host_sampling:
                 # Each NumPy sampler consumes a distinct row of this host buffer.
                 # Copy all logits at once so the frame waits for the device once.

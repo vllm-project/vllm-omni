@@ -346,6 +346,7 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
             **scheduling,
         }
     else:
+        assert thinker.model_config.attention_backend == "TRITON_ATTN"
         assert "ar_prefill_admission_high_load" not in config.stage_by_id(1).runtime_config.additional_config
         assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in (config.stage_by_id(2).runtime_config.env or {})
     assert thinker.runtime_config.additional_config == scheduling

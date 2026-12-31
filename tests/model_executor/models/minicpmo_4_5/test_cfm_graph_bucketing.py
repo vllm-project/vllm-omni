@@ -271,6 +271,7 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
 
     captured = []
+    companions = []
     stats = {"captures": 0}
 
     def entry(*, graph_batch, query_cap, offset, **kwargs):
@@ -286,6 +287,8 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(
         query_widths=(50,),
         _tail_query_width=0,
         _graph_batches=lambda: [1, 2, 4, 8, 16],
+        micro_batch_size=16,
+        _parallel_entry=lambda groups, fills, **kw: companions.append((kw["query_cap"], kw["offset"])),
         max_graphs=max_graphs,
         _cache={},
         _slot_graphs={},
@@ -308,11 +311,14 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(
         channels=4,
         spk_dim=4,
         keep=(prompt_frames, 100),
+        precapture_companions=prompt_frames == 300,
         setup_batch_limit=4,
         tail_frames=6,
     )
     assert captured[:15] == [(b, 50, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
     assert count == min(max_graphs, 32)
+    expected = [(50, 400), (50, 300), (56, 400)] if max_graphs == 32 else [(50, 400), (50, 300)]
+    assert companions == (expected if device_type == "cuda" and prompt_frames == 300 else [])
     assert wrapper.query_widths == (50,)
     for width, expected in [(50, 50), (51, expected_tail), (56, expected_tail), (57, 100), (150, 150)]:
         assert _capture_query_width(width, wrapper.query_widths, wrapper._tail_query_width) == expected
