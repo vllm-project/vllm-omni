@@ -176,10 +176,7 @@ def _check_wer(
         return jiwer.wer(ref, normalize(transcript["text"]))
 
     scores = {path.stem: score(path, results[path]) for path in clips}
-    mean_wer = statistics.fmean(scores.values())
-    print(f"DFlash speech mean WER: {mean_wer:.2%}, per clip: {scores}")
-    if mean_wer <= _MAX_MEAN_WER:
-        return
+    print(f"DFlash speech mean WER: {statistics.fmean(scores.values()):.2%}, per clip: {scores}")
 
     # Replay affected input groups at their original concurrency. Keep the
     # original scores for peers and always use the new score for each outlier.
@@ -198,7 +195,7 @@ def _check_wer(
                 print(f"C{concurrency} retry {path.stem}: {scores[path.stem]:.2%}")
     mean_wer = statistics.fmean(scores.values())
     print(f"DFlash speech final mean WER: {mean_wer:.2%}")
-    assert mean_wer <= _MAX_MEAN_WER, scores
+    assert mean_wer <= _MAX_MEAN_WER and max(scores.values()) <= _RETRY_WER, scores
 
 
 @pytest.mark.slow
