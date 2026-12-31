@@ -151,6 +151,18 @@ def test_ordinary_duplex_keeps_encoders_on_thinker(monkeypatch):
     assert extra["minicpmo_duplex_max_prefill_admissions"] == 1
 
 
+@pytest.mark.parametrize(("early_cpu", "async_scheduling"), [(False, False), (True, True)])
+def test_split_keeps_placement_when_lookahead_is_unavailable(monkeypatch, early_cpu, async_scheduling):
+    extra = {"minicpmo_duplex_split_encoders": True, "minicpmo_duplex_early_cpu_preprocessing": early_cpu}
+    stages = _resolve_stages(
+        monkeypatch, {"0": {"additional_config": extra, "async_scheduling": async_scheduling}}
+    ).stage_configs
+    assert [stage.runtime_config.devices for stage in stages] == [None, "1", "1"]
+    resolved = _project_omni_stage_engine_args(stages[0])["additional_config"]
+    assert resolved["minicpmo_duplex_split_encoders"] is True
+    assert resolved["minicpmo_duplex_encoder_lookahead"] is False
+
+
 def test_split_encoders_switch_rejects_invalid_configs(monkeypatch):
     with pytest.raises(ValueError, match="minicpmo_duplex_split_encoders must be a boolean"):
         _resolve_stages(monkeypatch, {"0": {"additional_config": {"minicpmo_duplex_split_encoders": "true"}}})
