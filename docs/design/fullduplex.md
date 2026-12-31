@@ -2026,12 +2026,13 @@ call book (#8758) validates each output and supplies the original `name` and
 
 Qwen3-Omni `parse_function_call` reads Hermes `<tool_call>` tags. A Thinker
 chunk can publish multiple calls. `note_published_function_call` records the
-history position for each call. With `incremental`, it also records the
-source ID from the submitted request. On a result,
+history position and source ID from the submitted request. On a result,
 `runtime_config_for_function_output` requires the original name and arguments
 and queues the pair at its originating position. Before a bare
 `response.create`, Qwen drops waiting results whose source ID has been
-deleted. Compression preserves that ID. A surviving result can open a
+deleted. When building a prompt, the source ID decides where the pair goes,
+so deleting or adding other items does not move it to another question.
+Compression preserves that ID. A surviving result can open a
 conversation request through `has_pending_tool_followup`. `plan_append`
 splices the pairs into the prompt, and `runtime_patch_for_submitted_prompt`
 assigns them to the accepted response. Qwen rejects `tool_choice: none`.
@@ -2048,7 +2049,16 @@ completed calls participate in Qwen dialogue.
 
 Nemotron VoiceChat `parse_function_call` reads the data-plane function-channel
 event. Its `runtime_config_for_function_output` places the result on a later
-frame of the request that is still open.
+frame of the request that is still open. If two or more calls were pending
+at the same time, each result includes its original function name and arguments
+alongside the output, for example
+`<TOOL_RESPONSE>[{"name":"temperature","arguments":{"city":"Tokyo"},"output":29}]</TOOL_RESPONSE>`.
+A result can therefore reach the next frame before an earlier call returns.
+The session remembers the overlap until each call settles, including a timeout
+or cancellation. Suppressed retries retain this context and count as overlapping
+with any pending calls. If the session call limit refuses a new call, the
+model has still seen the second request, so the pending result also carries
+its source. Isolated results keep the original value-only list.
 
 The application-side `DuplexToolRunner` must consume events before generation
 starts. It delivers tool output independently of generation, but only requests
@@ -3180,9 +3190,28 @@ repeat suppression and interruption policy. MiniCPM-o 4.5 advertises
 `tool_mode: none`.
 
 Accepted Venus results are tokenized as `<backend>result</backend>` into a
-bounded private runtime queue. The delimiters are encoded separately; reserved
-token spellings inside the result body are encoded as ordinary text, preserving
-their readable content without adding model control tokens.
+bounded private runtime queue. When delegations overlap across turns, the
+frame carries the original question from the session ledger and the answer,
+for example `<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>`.
+If JSON escaping would overflow the remaining queue, Venus tries a literal
+`Question: …` line followed by `Answer: …` with a JSON string on the final
+line. Both formats carry the entire original question and answer. They
+remain self-contained after interruption or sliding-window eviction.
+Protocol tags in either field are encoded as ordinary text.
+
+Before publishing an overlapping call, Venus checks that each question fits
+in an empty queue with room for a terminal notice. If either cannot fit,
+the model has already seen both questions and a bare answer would be
+ambiguous. Venus emits `invalid_delegate` for a new call or
+`duplex.function_call.suppressed` for a retry of an abandoned call,
+then closes the session with `tool_call_lifecycle`. No second call is
+dispatched. Pending calls are released and late answers are rejected.
+Repeating a still-pending call does not create a second question and
+does not close the session. If the session call limit prevents dispatch
+but the labels fit, the session stays open and the pending answer still
+carries its question.
+The queue still applies backpressure. A client whose result cannot fit
+even after the queue drains must retry with a shorter answer.
 Results wait for a projected turn-end or genuine model-listen boundary;
 synthetic segment-complete listen events only schedule another unit and leave
 the result queued. Closing a delegate span alone does not end the foreground turn.
@@ -3241,12 +3270,17 @@ or emit another result event. History stays local to one session.
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
-For Qwen incremental, each request retains the last Session source ID in
-its input snapshot. If the request asks about Paris and a camera frame
+Under every Qwen history policy, each request retains the last Session source
+ID in its input snapshot. If the request asks about Paris and a camera frame
 arrives before the model calls a weather tool, the question still owns the
 call. Deleting that frame keeps the result. Deleting the question removes it.
-A summarized or clipped frame can still be a valid source. Qwen inserts the call and result
-before any later original messages, even when the frame itself is absent.
+If the submitted request already ended with a frame or an earlier answer, that
+message owns the call instead. Deleting it removes the result, and a bare
+`response.create` then needs other unanswered input. Deleting only the question
+keeps the result with that message.
+With `incremental`, a summarized or clipped frame can still be a valid source.
+Qwen inserts the call and result before any later original messages, even when
+the frame itself is absent.
 A pending result can supply the entire current input, even after compression
 covers every original message. In that case every earlier turn is optional
 when fitting the prompt. A capacity rejection leaves the result available for
@@ -3256,12 +3290,15 @@ the next response.
 When the answer commits, including on playback acknowledgement, the Session
 attaches the calls and results to that answer's source. The snapshot keeps
 the original message indices and client-visible `session.history` unchanged.
-Qwen orders pairs by their prompt positions, keeping delivery order for
-ties. It replays them as `assistant.tool_calls` and `role=tool` after their
-originating messages within the turn. A result from an earlier turn stays
-with the answer that consumed it. When results trigger separate answers,
-each new batch follows the previously committed results, even if it came
-from an earlier question. Playback and compression preserve that order.
+Qwen replays pairs as `assistant.tool_calls` and `role=tool` after their
+originating messages within the turn. At each prompt position, responses
+appear in order of their first result. Calls of one response share one
+assistant message, followed by their results in delivery order, even if
+another response delivered a result in between. A result from an
+earlier turn stays with the answer that consumed it. When results
+trigger separate answers, each new batch follows the previously
+committed results, even if it came from an earlier question. Playback
+and compression preserve that order.
 Deleting the answer or originating item removes the corresponding steps
 and invalidates affected summaries.
 

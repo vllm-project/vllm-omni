@@ -245,7 +245,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             pool.evict_replica(replica_id)
         await self.session_manager.fail_sessions(affected, reason=reason)
 
-    async def _handle_dead_replica(
+    async def _cleanup_dead_replica(
         self,
         stage_id: int,
         replica_id: int,
@@ -258,7 +258,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             replica_id,
             f"Stage-{stage_id} replica-{replica_id} is unavailable: {error}",
         )
-        await super()._handle_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
+        await super()._cleanup_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
 
     async def _on_replica_removed(self, stage_id: int, replica_id: int) -> None:
         """A replica left the pool (hub-reported detach), not necessarily an engine death."""
