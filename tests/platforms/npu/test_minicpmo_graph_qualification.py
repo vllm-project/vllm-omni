@@ -538,6 +538,7 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
     cache = slots.clone()
     graph = talker_fused_batch.BatchedTalkerGraph.__new__(talker_fused_batch.BatchedTalkerGraph)
     graph.runner, graph.rows, graph.capacity = runner, rows, talker_fused_batch.CAPACITY
+    graph.width = width
     graph.graph, graph.qualified = None, False
     graph.metadata = runner.model_state.attn_metadata
     graph.step_slots, graph.kv = slots.view(rows, width).t(), [cache]
@@ -587,6 +588,7 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
 
     assert [name for name, _, _ in capture_calls.mock_calls[:3]] == ["restore_kv", "wait_stream", "record_graph"]
     capture_calls.wait_stream.assert_called_once_with(current)
+    logger.exception.assert_not_called()
     if mismatch:
         assert not graph.qualified
         assert runner._talker_fused_batch_graphs[rows] is None
