@@ -14,7 +14,7 @@ This module tests the WorkerWrapperBase implementation:
 
 import gc
 import weakref
-from functools import partialmethod
+from functools import partial, partialmethod
 from types import SimpleNamespace
 from typing import Any
 
@@ -167,6 +167,56 @@ class ExtensionWithPartialMethodPipelineHook:
     re_init_pipeline = partialmethod(install, "worker")
 
 
+class ExtensionWithStaticPartialMethod:
+    @staticmethod
+    def install(mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithClassPartialMethod:
+    @classmethod
+    def install(cls, mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithAsyncPartialMethod:
+    async def install(self, mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithGeneratorPartialMethod:
+    def install(self, mode, custom_pipeline_args):
+        yield custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithAsyncGeneratorPartialMethod:
+    async def install(self, mode, custom_pipeline_args):
+        yield custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class _AsyncInstaller:
+    async def __call__(self, worker, mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+
+class ExtensionWithAsyncCallablePartialMethod:
+    re_init_pipeline = partialmethod(_AsyncInstaller(), "worker")
+
+
+class ExtensionWithAsyncCallablePartial:
+    re_init_pipeline = partial(_AsyncInstaller(), object(), "worker")
+
+
 class ModuleWithGenericConstructor(torch.nn.Module):
     def __init__(self, **kwargs):
         super().__init__()
@@ -313,6 +363,7 @@ class TestWorkerWrapperBaseInitialization:
         [
             (MissingOdConfigPipeline, "constructor.od_config"),
             (ExtraRequiredPipeline, "constructor.required"),
+            (dict, "constructor.signature"),
         ],
     )
     def test_custom_pipeline_validation_reports_constructor_contract(self, pipeline_cls, missing_field):
@@ -345,8 +396,14 @@ class TestWorkerWrapperBaseInitialization:
 
     @pytest.mark.parametrize(
         "extension_cls",
-        [ExtensionWithStaticPipelineHook, ExtensionWithClassPipelineHook, ExtensionWithPartialMethodPipelineHook],
-        ids=["static-method", "class-method", "partialmethod"],
+        [
+            ExtensionWithStaticPipelineHook,
+            ExtensionWithClassPipelineHook,
+            ExtensionWithPartialMethodPipelineHook,
+            ExtensionWithStaticPartialMethod,
+            ExtensionWithClassPartialMethod,
+        ],
+        ids=["static-method", "class-method", "partialmethod", "static-partialmethod", "class-partialmethod"],
     )
     def test_valid_extension_descriptor_accepts_bound_worker_call(self, extension_cls):
         custom_args = {"pipeline_class": MockCustomPipeline}
@@ -474,6 +531,11 @@ class TestWorkerWrapperBaseInitialization:
             ExtensionWithAsyncCallablePipelineHook,
             ExtensionWithGeneratorPipelineHook,
             ExtensionWithGeneratorCallablePipelineHook,
+            ExtensionWithAsyncPartialMethod,
+            ExtensionWithGeneratorPartialMethod,
+            ExtensionWithAsyncGeneratorPartialMethod,
+            ExtensionWithAsyncCallablePartialMethod,
+            ExtensionWithAsyncCallablePartial,
         ],
         ids=[
             "keyword-only-hook",
@@ -482,6 +544,11 @@ class TestWorkerWrapperBaseInitialization:
             "async-callable-hook",
             "generator-hook",
             "generator-callable-hook",
+            "async-partialmethod",
+            "generator-partialmethod",
+            "async-generator-partialmethod",
+            "async-callable-partialmethod",
+            "async-callable-partial",
         ],
     )
     def test_wrapper_rejects_unusable_extension_before_worker_preparation(

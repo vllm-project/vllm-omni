@@ -5,8 +5,9 @@
 
 import inspect
 from collections.abc import Mapping
-from functools import partialmethod
+from functools import partial, partialmethod
 
+import torch.nn as nn
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_diffusers_adapter
@@ -133,6 +134,14 @@ def resolve_custom_pipeline_cls(custom_pipeline_args: Mapping[str, object] | Non
     raise _config_error(pipeline_cls, ("pipeline_class (qualified name or class)",))
 
 
+def _bound_method(owner: type, name: str) -> object:
+    """Bind standard method descriptors to a placeholder without constructing the owner."""
+    descriptor = inspect.getattr_static(owner, name, None)
+    if inspect.isfunction(descriptor) or isinstance(descriptor, (staticmethod, classmethod, partialmethod)):
+        return descriptor.__get__(object(), owner)
+    return getattr(owner, name, None)
+
+
 def _constructor_missing_fields(pipeline_cls: type) -> tuple[str, ...]:
     """Find fields that prevent the loader's keyword constructor call.
 
@@ -147,18 +156,35 @@ def _constructor_missing_fields(pipeline_cls: type) -> tuple[str, ...]:
     except (TypeError, ValueError):
         return ("constructor.signature",)
 
-    init_owner = next((base for base in pipeline_cls.__mro__ if "__init__" in base.__dict__), None)
-    if (
-        init_owner is not None
-        and init_owner.__module__ == "torch.nn.modules.module"
-        and init_owner.__name__ == "Module"
-    ):
+    kwargs = {"od_config": object()}
+    if "checkpoint_loader" in signature.parameters:
+        kwargs["checkpoint_loader"] = object()
+
+    missing = _bind_constructor(signature, kwargs)
+    if missing or not issubclass(pipeline_cls, nn.Module):
+        return missing
+    if inspect.getattr_static(pipeline_cls, "__init__") is not nn.Module.__init__:
+        return ()
+    if getattr(pipeline_cls, "call_super_init", False) is False:
         return ("constructor.od_config",)
 
+    mro = pipeline_cls.__mro__
+    owner = next(base for base in mro[mro.index(nn.Module) + 1 :] if "__init__" in vars(base))
+    if owner is object:
+        return ("constructor.od_config",)
+    forwarded_init = _bound_method(owner, "__init__")
+    if not callable(forwarded_init):
+        return ("constructor.signature",)
+    try:
+        forwarded_signature = inspect.signature(forwarded_init)
+    except (TypeError, ValueError):
+        return ("constructor.signature",)
+    return _bind_constructor(forwarded_signature, kwargs)
+
+
+def _bind_constructor(signature: inspect.Signature, kwargs: dict[str, object]) -> tuple[str, ...]:
+    """Return only the field names that prevent binding the loader's actual keywords."""
     parameters = signature.parameters
-    kwargs = {"od_config": object()}
-    if "checkpoint_loader" in parameters:
-        kwargs["checkpoint_loader"] = object()
     try:
         signature.bind(**kwargs)
     except TypeError:
@@ -215,6 +241,16 @@ def _resolve_worker_extension_cls(extension_ref: str | type) -> type:
     return extension_cls
 
 
+def _is_deferred_hook(hook: object) -> bool:
+    """Recognize coroutine and generator functions, including wrapped callable instances."""
+    if isinstance(hook, (partial, partialmethod)):
+        hook = hook.func
+    return any(
+        inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target) or inspect.isgeneratorfunction(target)
+        for target in (hook, getattr(hook, "__call__", None))
+    )
+
+
 def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...]:
     """Check that the hook accepts the synchronous call made by the wrapper.
 
@@ -222,21 +258,13 @@ def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...
         extension_cls: The resolved worker extension class.
 
     Returns:
-        A field label when the hook is missing, async, or cannot bind, else empty.
+        A field label when the bound hook is missing, deferred, or cannot bind.
     """
-    descriptor = inspect.getattr_static(extension_cls, "re_init_pipeline", None)
-    hook = getattr(extension_cls, "re_init_pipeline", None)
+    hook = _bound_method(extension_cls, "re_init_pipeline")
     if not callable(hook):
         return ("worker_extension.re_init_pipeline",)
-    hook_call = getattr(hook, "__call__", None)
-    if (
-        inspect.iscoroutinefunction(hook)
-        or inspect.isasyncgenfunction(hook)
-        or inspect.isgeneratorfunction(hook)
-        or inspect.iscoroutinefunction(hook_call)
-        or inspect.isasyncgenfunction(hook_call)
-        or inspect.isgeneratorfunction(hook_call)
-    ):
+    descriptor = inspect.getattr_static(extension_cls, "re_init_pipeline", None)
+    if _is_deferred_hook(hook) or (isinstance(descriptor, partialmethod) and _is_deferred_hook(descriptor)):
         return ("worker_extension.re_init_pipeline (synchronous)",)
 
     try:
@@ -244,18 +272,8 @@ def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...
     except (TypeError, ValueError):
         return ("worker_extension.re_init_pipeline.signature",)
 
-    custom_args = object()
-    call_args: tuple[object, ...]
-    if isinstance(descriptor, partialmethod):
-        call_args = (object(), custom_args)
-    elif isinstance(descriptor, (staticmethod, classmethod)):
-        call_args = (custom_args,)
-    elif inspect.isfunction(descriptor):
-        call_args = (object(), custom_args)
-    else:
-        call_args = (custom_args,)
     try:
-        signature.bind(*call_args)
+        signature.bind(object())
     except TypeError:
         return ("worker_extension.re_init_pipeline(custom_pipeline_args)",)
     return ()
@@ -271,14 +289,13 @@ def validate_custom_pipeline_config(
     It checks the loader's keyword-constructor contract and, when an explicit
     worker extension is provided, the hook used to install the pipeline.
     """
-    if not custom_pipeline_args or "pipeline_class" not in custom_pipeline_args:
+    if custom_pipeline_args is None:
         return
-
-    pipeline_ref = custom_pipeline_args["pipeline_class"]
     pipeline_cls = resolve_custom_pipeline_cls(custom_pipeline_args)
     if pipeline_cls is None:
         return
 
+    pipeline_ref = custom_pipeline_args["pipeline_class"]
     missing_fields = _constructor_missing_fields(pipeline_cls)
     if missing_fields:
         raise _config_error(pipeline_ref, missing_fields)

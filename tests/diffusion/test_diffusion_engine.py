@@ -191,6 +191,19 @@ class _InheritedModuleInitPipeline(torch.nn.Module):
         return None
 
 
+class _ModuleWithoutConfigMixin(torch.nn.Module):
+    call_super_init = True
+
+
+class _IncompatibleConfigMixin:
+    def __init__(self, *, other):
+        self.other = other
+
+
+class _ModuleWithIncompatibleMixin(torch.nn.Module, _IncompatibleConfigMixin):
+    call_super_init = True
+
+
 class _KeywordOnlyExtensionHook:
     def re_init_pipeline(self, *, custom_pipeline_args):
         pass
@@ -287,10 +300,7 @@ class TestCustomPipelineStartupValidation:
             def __init__(self, *od_config):
                 self.od_config = od_config
 
-        od_config = SimpleNamespace(
-            custom_pipeline_args={"pipeline_class": _InvalidPipeline},
-            worker_extension_cls=None,
-        )
+        od_config = OmniDiffusionConfig(custom_pipeline_args={"pipeline_class": _InvalidPipeline})
         init_executor = mocker.patch.object(DiffusionEngine, "_init_executor")
 
         with pytest.raises(pipeline_utils_module.CustomPipelineConfigError, match="constructor.od_config"):
@@ -298,17 +308,26 @@ class TestCustomPipelineStartupValidation:
 
         init_executor.assert_not_called()
 
-    def test_inherited_module_initializer_fails_before_executor(self, mocker: MockerFixture) -> None:
-        od_config = SimpleNamespace(
-            custom_pipeline_args={"pipeline_class": _InheritedModuleInitPipeline},
-            worker_extension_cls=None,
-        )
+    @pytest.mark.parametrize(
+        "pipeline_cls", [_InheritedModuleInitPipeline, _ModuleWithoutConfigMixin, _ModuleWithIncompatibleMixin]
+    )
+    def test_inherited_module_initializer_fails_before_executor(self, mocker: MockerFixture, pipeline_cls) -> None:
+        od_config = OmniDiffusionConfig(custom_pipeline_args={"pipeline_class": pipeline_cls})
         init_executor = mocker.patch.object(DiffusionEngine, "_init_executor")
 
         with pytest.raises(pipeline_utils_module.CustomPipelineConfigError, match="constructor.od_config"):
             DiffusionEngine(od_config)
 
         init_executor.assert_not_called()
+
+    def test_inherited_module_initializer_forwards_config(self) -> None:
+        class CooperativePipeline(torch.nn.Module, _ValidCustomPipeline):
+            call_super_init = True
+
+        od_config = OmniDiffusionConfig(custom_pipeline_args={"pipeline_class": CooperativePipeline})
+        pipeline_utils_module.validate_custom_pipeline_config(od_config.custom_pipeline_args)
+
+        assert CooperativePipeline(od_config=od_config).od_config is od_config
 
     @pytest.mark.parametrize(
         "extension_cls",
@@ -330,9 +349,9 @@ class TestCustomPipelineStartupValidation:
         ],
     )
     def test_unusable_extension_fails_before_executor(self, extension_cls, mocker: MockerFixture) -> None:
-        od_config = SimpleNamespace(
+        od_config = OmniDiffusionConfig(
             custom_pipeline_args={"pipeline_class": _ValidCustomPipeline},
-            worker_extension_cls=extension_cls,
+            worker_extension_cls=f"{__name__}.{extension_cls.__name__}",
         )
         init_executor = mocker.patch.object(DiffusionEngine, "_init_executor")
 

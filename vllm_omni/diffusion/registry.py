@@ -583,16 +583,9 @@ def resolve_diffusion_pipeline_cls(od_config: OmniDiffusionConfig) -> type | Non
     then the native registry lookup by ``model_class_name``. Returns ``None``
     when no class can be resolved.
     """
-    custom_pipeline_args = getattr(od_config, "custom_pipeline_args", None)
-    if custom_pipeline_args and "pipeline_class" in custom_pipeline_args:
-        from vllm_omni.diffusion.utils.pipeline_utils import resolve_custom_pipeline_cls
+    from vllm_omni.diffusion.utils.pipeline_utils import resolve_pipeline_cls
 
-        return resolve_custom_pipeline_cls(custom_pipeline_args)
-
-    if uses_diffusers_adapter(od_config):
-        return DiffusionModelRegistry._try_load_model_cls("DiffusersAdapterPipeline")
-
-    return DiffusionModelRegistry._try_load_model_cls(getattr(od_config, "model_class_name", None))
+    return resolve_pipeline_cls(od_config)
 
 
 def supports_mixfusion(od_config: OmniDiffusionConfig) -> bool:

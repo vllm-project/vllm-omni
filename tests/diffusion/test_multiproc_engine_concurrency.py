@@ -110,11 +110,7 @@ def test_invalid_custom_pipeline_fails_before_multiproc_queue(mocker):
             self.required = required
 
     executor = object.__new__(MultiprocDiffusionExecutor)
-    executor.od_config = SimpleNamespace(
-        num_gpus=1,
-        custom_pipeline_args={"pipeline_class": _InvalidPipeline},
-        worker_extension_cls=None,
-    )
+    executor.od_config = OmniDiffusionConfig(num_gpus=1, custom_pipeline_args={"pipeline_class": _InvalidPipeline})
     init_broadcast_queue = mocker.patch.object(executor, "_init_broadcast_queue")
 
     with pytest.raises(ValueError, match="constructor.od_config"):
