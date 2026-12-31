@@ -145,6 +145,19 @@ then calls the removal and request cleanup callbacks before queuing errors
 for affected requests. The [`test_unregister_awaits_async_removal_handler_before_request_cleanup`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_membership_controller.py)
 checks that orchestration observes the removal before request cleanup.
 
+A replacement waits for both local engine-death and membership cleanup in
+its slot. If either path raises or is cancelled, the controller quarantines
+that slot until runtime restart. Waiting clients are shut down and later
+registrations for the slot are ignored. Other slots remain available.
+Detach clears the departed replica's local output-processor mappings.
+Each affected request still receives a terminal error if a callback fails
+or is cancelled. Duplex owners send their typed session events separately.
+
+This ordering applies once the controller receives a registration. Repeating
+an existing route at the master does not trigger a new registration callback.
+A live diffusion client's head-owned sockets must be released before a new
+client can bind the same endpoints.
+
 The implementation was checked at the revision in `last_verified_commit`.
 
 ## Candidate invariants
