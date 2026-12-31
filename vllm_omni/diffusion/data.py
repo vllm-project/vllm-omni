@@ -2766,6 +2766,7 @@ _BLOCK_SPARSE_TYPES = {
     "FASTVIDEO_VSA": ("vsa",),
 }
 BLOCK_SPARSE_BACKENDS = frozenset(_BLOCK_SPARSE_TYPES)
+DENSE_STEPS_KEY = "dense_steps"
 _BLOCK_SPARSE_UNSET: Any = object()
 
 
@@ -2813,6 +2814,27 @@ class MindIEParallelConfig:
                 raise ValueError(f"MindIE parallel {name} must be a boolean and agree across ranks")
 
 
+def parse_dense_steps(selector: str | list[int] | None, start_step: int, end_step: int) -> frozenset[int]:
+    """Validate the window counts and normalize explicit zero-based indices."""
+    for name, count in (("start_step", start_step), ("end_step", end_step)):
+        if type(count) is not int or count < 0:
+            raise ValueError(f"block_sparse.{name} must be a non-negative integer; got {count!r}.")
+    if selector is None:
+        return frozenset()
+    if isinstance(selector, str):
+        if not selector.strip():
+            return frozenset()
+        if any(not part.strip().isdecimal() for token in selector.split(",") for part in token.split("-")):
+            raise ValueError("block_sparse.dense_steps expects indices or inclusive ranges, e.g. '0-3,8,14-15'")
+    elif not isinstance(selector, list) or any(type(index) is not int or index < 0 for index in selector):
+        raise ValueError("block_sparse.dense_steps must contain only non-negative integer indices")
+    try:
+        indices = parse_kv_cache_skip_selector(selector)
+    except ValueError as exc:
+        raise ValueError(f"Invalid block_sparse.dense_steps: {exc}") from exc
+    return frozenset(indices or ())
+
+
 @dataclass
 class BlockSparseSpec:
     """User-facing controls shared by block-sparse attention backends.
@@ -2821,6 +2843,8 @@ class BlockSparseSpec:
     VSA defaults to checkpoint sparsity and ``mix`` precision. RainFusion defaults
     to 0.8 and ``bf16`` and treats an explicit ``sparsity=None`` as zero.
     ``start_step`` and ``end_step`` keep the first and last N denoise steps dense.
+    For RainFusion, a nonempty ``dense_steps`` overrides both counts with explicit
+    zero-based indices (for example, "0-1,7,14-15").
     ``skip_layers`` exempts individual DiT blocks by index (for example, "0-3,38").
     ``precision`` selects the kernel precision mode (see ``RainFusionPrecision``).
     Leave ``sparse_type`` unset for the consuming backend's default (rf_v2 for
@@ -2837,6 +2861,7 @@ class BlockSparseSpec:
     bsa_backend: str | None = None
     parallel: dict | None = None
     image_sparsity: float = 0.0
+    dense_steps: str | list[int] | None = None
 
     def __post_init__(self) -> None:
         is_vsa = self.sparse_type in _BLOCK_SPARSE_TYPES["FASTVIDEO_VSA"]
@@ -2868,9 +2893,9 @@ class BlockSparseSpec:
                 MindIEParallelConfig(**self.parallel)
         else:
             raise ValueError(f"Unknown block_sparse.sparse_type: {self.sparse_type!r}")
-        for name, value in (("start_step", self.start_step), ("end_step", self.end_step)):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"block_sparse.{name} must be a non-negative integer; got {value!r}.")
+        self.dense_steps = sorted(parse_dense_steps(self.dense_steps, self.start_step, self.end_step)) or None
+        if is_vsa and self.dense_steps:
+            raise ValueError("block_sparse.dense_steps requires RainFusion")
         precision = self.precision.value if isinstance(self.precision, RainFusionPrecision) else self.precision
         if precision not in valid:
             raise ValueError(f"block_sparse.precision must be one of {sorted(valid)}; got {self.precision!r}.")
@@ -3041,6 +3066,8 @@ class AttentionSpec:
                 kw["image_sparsity"] = bs.image_sparsity
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
+            if bs.dense_steps:
+                kw[DENSE_STEPS_KEY] = list(bs.dense_steps)
             kw["precision"] = bs.precision
             if bs.sparse_type in ("rf_v2", "rf_v3"):
                 kw["sparse_type"] = bs.sparse_type

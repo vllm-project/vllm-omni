@@ -290,8 +290,6 @@ def _rainfusion(**options):
         {"bsa_backend": "cann"},
         {"sparse_type": "rf_v2", "precision": "mix"},
         {"sparsity": 1},
-        {"start_step": 1},
-        {"end_step": 1},
         {"skip_layers": "0-3"},
         {"image_sparsity": 0.5, "sparsity": 0},
     ],
@@ -300,6 +298,44 @@ def test_rf_rejects_unsupported_options(options):
     cfg = _TopologyStub(diffusion_attention_config=AttentionConfig(default=_rainfusion(**options)))
     with pytest.raises(ValueError, match="MAGI-2"):
         _npu_sparse_attention_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "schedule,expected16,expected2",
+    [
+        ({"start_step": 2, "end_step": 2}, {0, 1, 14, 15}, {0, 1}),
+        ({"dense_steps": [0, 1, 14, 15]}, {0, 1, 14, 15}, {0, 1}),
+        ({"start_step": 2, "end_step": 2, "dense_steps": [3, 7]}, {3, 7}, set()),
+        ({"dense_steps": "0,2,7,15,40"}, {0, 2, 7, 15}, {0}),
+        ({"dense_steps": [2, 2, 7]}, {2, 7}, set()),
+        ({"dense_steps": []}, set(), set()),
+        ({"start_step": 1, "dense_steps": []}, {0}, {0}),
+    ],
+)
+def test_rf_dense_steps_follow_request_length(schedule, expected16, expected2):
+    config = AttentionConfig(default=_rainfusion(precision="mix", **schedule))
+    policy = _npu_sparse_attention_config(_TopologyStub(diffusion_attention_config=config))
+    assert policy.dense_indices(16) == expected16
+    assert policy.dense_indices(2) == expected2
+    assert policy.dense_indices(16) == expected16
+    assert policy.inner_precise == 6 and policy.sparsity == 0.8
+
+
+def test_rf_block_selection_does_not_enable_attention_profiles():
+    cfg = _TopologyStub(
+        diffusion_attention_config=AttentionConfig(default=_rainfusion(dense_steps=[0])),
+        diffusion_attention_schedule=object(),
+    )
+    with pytest.raises(ValueError, match="diffusion_attention_schedule"):
+        _npu_sparse_attention_config(cfg)
+
+
+def test_rf_explicit_indices_do_not_follow_the_tail_of_shorter_requests():
+    explicit = _rainfusion(dense_steps=[0, 1, 14, 15])
+    counts = _rainfusion(start_step=2, end_step=2)
+    for spec, expected in ((explicit, {0, 1}), (counts, {0, 1, 6, 7})):
+        cfg = _TopologyStub(diffusion_attention_config=AttentionConfig(default=spec))
+        assert _npu_sparse_attention_config(cfg).dense_indices(8) == expected
 
 
 def test_rf_role_priority_and_defaults(monkeypatch):

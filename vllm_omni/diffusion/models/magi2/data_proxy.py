@@ -222,9 +222,12 @@ class Magi2Sequence:
         refs: Magi2References,
         device: torch.device | str,
         world_size: int = 1,
+        dense_steps: frozenset[int] = frozenset(),
     ) -> None:
         self.cfg, self.grid, self.device = cfg, grid, device
         self._packed_metadata = None
+        self._dense_steps = dense_steps
+        self._step_index: int | None = None
         self.video_rows, self.audio_rows, text_len = math.prod(grid), audio_len, text.shape[0]
         chunks = [(AUDIO, audio) for audio in refs.audios]
         chunks += [(VIDEO, tokens(image)) for image in refs.images] + [(VIDEO, tokens(video)) for video in refs.videos]
@@ -261,6 +264,9 @@ class Magi2Sequence:
             start += rows.shape[0]
         self.text = torch.cat([text, text.new_zeros(pad, text.shape[1])])
 
+    def set_step_index(self, index: int) -> None:
+        self._step_index = index
+
     def forward(
         self,
         model: torch.nn.Module,
@@ -292,6 +298,9 @@ class Magi2Sequence:
                 self._packed_metadata[0].video_grid = self.grid
                 self._packed_metadata[0].image_spans = self.image_spans
                 self._packed_metadata[0].ref_video_spans = self.ref_video_spans
+            if self._dense_steps and self._step_index is None:
+                raise ValueError("MAGI-2 scheduled attention requires the request step index")
+            self._packed_metadata[0].dense_step = self._step_index in self._dense_steps
             out = model(*args, packed_metadata=self._packed_metadata, video_rows=self.video_rows)
         else:
             out = model(*args)

@@ -17,6 +17,7 @@ from vllm_omni.diffusion.attention.backends.rainfusion_attn import (
     RainFusionPlan,
 )
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
+from vllm_omni.diffusion.forward_context import ForwardContext
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -111,6 +112,89 @@ def test_mix_precision_reaches_single_output_h3_path(monkeypatch, backend):
     assert calls == [("mix", "rf_v3", 4, backend)]
     with pytest.raises(ValueError, match="identical"):
         impl.forward_npu(q, q[:, :, :1], q[:, :, :1])
+
+
+@pytest.mark.parametrize("selector", [[15, 14, 2, 2, 7, 0], "0, 2, 7, 14-15, 2"])
+def test_h3_dense_steps_normalized_and_isolated(monkeypatch, selector):
+    spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"dense_steps": selector})
+    assert spec.block_sparse.dense_steps == [0, 2, 7, 14, 15]
+    kwargs = AttentionSpec(**asdict(spec)).backend_kwargs()
+    assert kwargs["dense_steps"] == [0, 2, 7, 14, 15]
+    impl = RainFusionAttentionImpl(num_heads=2, head_size=128, softmax_scale=128**-0.5, backend_kwargs=kwargs)
+    assert impl.rainfusion.dense_steps == frozenset({0, 2, 7, 14, 15})
+    context = ForwardContext()
+    monkeypatch.setattr(rainfusion_attn, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(rainfusion_attn, "get_forward_context", lambda: context)
+    plan = RainFusionPlan(used_len=128, prefix_len=0, latent_shape=[2, 8, 8])
+    monkeypatch.setattr(impl, "_resolve_layout_plan", lambda _: plan)
+    monkeypatch.setattr(impl.dense_fallback, "forward_npu", lambda *args: "dense")
+    monkeypatch.setattr(impl, "_forward_sparse_npu", lambda *args: "sparse")
+    q = torch.zeros((1, 128, 2, 128), dtype=torch.bfloat16)
+    assert impl.forward_npu(q, q, q) == "dense"
+    for steps in (16, 2, 16):
+        context.total_denoise_steps = steps
+        dense = []
+        for i in range(steps):
+            context.denoise_step_idx = i
+            if impl.forward_npu(q, q, q) == "dense":
+                dense.append(i)
+        assert dense == ([0, 2, 7, 14, 15] if steps == 16 else [0])
+
+
+@pytest.mark.parametrize("selector,expected", [([0, 1, 14, 15], {0, 1, 14, 15}), ("3-4", {3, 4}), ([16], set())])
+def test_dense_steps_override_both_windows(selector, expected):
+    options = {"start_step": 3, "end_step": 2, "dense_steps": selector}
+    spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse=options)
+    for kwargs in (options, spec.backend_kwargs()):
+        assert RainFusionConfig.from_backend_kwargs(kwargs).dense_indices(16) == expected
+
+
+def test_dense_steps_are_rainfusion_only():
+    with pytest.raises(ValueError, match="dense_steps"):
+        AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={"dense_steps": [1]})
+
+
+@pytest.mark.parametrize("selector", [None, [], "", "  "])
+def test_empty_dense_steps_keeps_legacy_windows(monkeypatch, selector):
+    spec = AttentionSpec(
+        backend="RAINFUSION_ATTN", block_sparse={"dense_steps": selector, "start_step": 2, "end_step": 2}
+    )
+    assert "dense_steps" not in spec.backend_kwargs()
+    impl = RainFusionAttentionImpl(
+        num_heads=2, head_size=128, softmax_scale=128**-0.5, backend_kwargs=spec.backend_kwargs()
+    )
+    context = ForwardContext(denoise_step_idx=3)
+    monkeypatch.setattr(rainfusion_attn, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(rainfusion_attn, "get_forward_context", lambda: context)
+    monkeypatch.setattr(impl, "_resolve_layout_plan", lambda _: RainFusionPlan(used_len=128))
+    assert impl._resolve_plan(None) is None
+    for steps in (16, 3):
+        context.total_denoise_steps = steps
+        dense = []
+        for i in range(steps):
+            context.denoise_step_idx = i
+            if impl._resolve_plan(None) is None:
+                dense.append(i)
+        assert dense == ([0, 1, 14, 15] if steps == 16 else [0, 1, 2])
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"dense_steps": value}
+        for value in (True, 4, [1, True], [-1], [1.0], ["1"], "-1", "2-1", "0,,2", "3-", "+1", "1-2-3")
+    ]
+    + [
+        {"start_step": True},
+        {"end_step": -1},
+        {"end_step": 2.5},
+    ],
+)
+def test_dense_steps_rejects_invalid_options(options):
+    with pytest.raises(ValueError, match="block_sparse"):
+        AttentionSpec(backend="RAINFUSION_ATTN", block_sparse=options)
+    with pytest.raises(ValueError, match="block_sparse"):
+        RainFusionConfig.from_backend_kwargs(options)
 
 
 @pytest.mark.parametrize("use_spans", [False, True])
@@ -323,3 +407,23 @@ def test_grouped_output_only_uses_actual_heads_and_checks_opt_in_features(monkey
     assert rainfusion_attn.rainfusion_attention(q, k, k, config=cfg, plan=RainFusionPlan(128)) is q
     with pytest.raises(RuntimeError, match="return_lse"):
         rainfusion_attn.require_gqa_api(cfg)
+
+
+def test_grouped_full_blocks_disable_both_reference_and_target_selection():
+    spec = AttentionSpec(
+        backend="RAINFUSION_ATTN",
+        block_sparse={
+            "sparsity": 0.8,
+            "image_sparsity": 0.4,
+            "start_step": 2,
+            "end_step": 2,
+            "precision": "mix",
+        },
+    )
+    cfg = RainFusionConfig.from_gqa_spec(spec)
+    assert [cfg.dense_indices(n) for n in (16, 2, 16)] == [{0, 1, 14, 15}, {0, 1}, {0, 1, 14, 15}]
+    dense = cfg.full_blocks
+    assert dense is cfg.full_blocks and not dense.enabled
+    assert dense.sparsity == dense.image_sparsity == 0
+    assert dense.grouped and dense.inner_precise == 6 and dense.bsa_backend is None
+    assert (cfg.sparsity, cfg.image_sparsity) == (0.8, 0.4)
