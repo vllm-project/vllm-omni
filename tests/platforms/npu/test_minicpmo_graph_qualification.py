@@ -30,6 +30,93 @@ from vllm_omni.platforms.npu.worker import prefill_graph
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
+@torch.inference_mode()
+def test_duplex_prefill_qualifies_each_graph_before_reuse(monkeypatch, mismatch):
+    from dataclasses import dataclass
+
+    from vllm_ascend.attention import attention_v1
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex import prefill
+
+    @dataclass
+    class Attention:
+        seq_lens_list: list[int]
+        actual_seq_lengths_q: list[int]
+        num_actual_tokens: int
+        block_tables: torch.Tensor
+        slot_mapping: torch.Tensor
+        attn_mask: torch.Tensor
+        num_prefills = 1
+        num_decodes = num_decode_tokens = 0
+        causal = True
+        pcp_partitioned = False
+        diffusion_causal = None
+        attn_state = attention_v1.AscendAttentionState.ChunkedPrefill
+
+    class GDN(SimpleNamespace):
+        pass
+
+    monkeypatch.setattr(attention_v1, "AscendMetadata", Attention)
+    monkeypatch.setattr(prefill, "GDNAttentionMetadata", GDN)
+    cache = torch.zeros(1, device="npu")
+    graphs = prefill._NPUPrefillGraphs()
+    eager_calls = []
+
+    for size in (16, 32):
+        embeds = torch.ones(size, 4, device="npu")
+        positions = torch.arange(size, device="npu")
+        attn = Attention([size], [size], size, positions, positions, torch.ones(1, device="npu"))
+        chunk = SimpleNamespace(
+            cu_seqlens_host=[0, size], chunk_indices_chunk32_host=None, chunk_indices_chunk64_host=[]
+        )
+        gdn = GDN(
+            num_actual_tokens=size,
+            num_prefills=1,
+            num_prefill_tokens=size,
+            num_decodes=0,
+            num_spec_decodes=0,
+            checkpoint=None,
+            aiter_prefill_metadata=None,
+            write_pos_d=None,
+            prefill_state_indices=torch.zeros(1, dtype=torch.long, device="npu"),
+            non_spec_prefill_metadata=SimpleNamespace(chunk=chunk),
+        )
+        ctx = SimpleNamespace(
+            attn_metadata={"a": attn, "g": gdn},
+            slot_mapping={"a": positions},
+            dp_metadata=None,
+            ubatch_slices=None,
+            additional_kwargs={"capturing": False},
+            is_padding=None,
+        )
+        monkeypatch.setattr(prefill, "_snapshot_gdn_states", lambda meta, ve, idx: (idx, [(cache, cache.clone())]))
+
+        def model(*, input_ids, positions, inputs_embeds):
+            cache.add_(1)
+            if inputs_embeds is embeds:
+                eager_calls.append(size)
+            elif mismatch and size == 32:
+                return inputs_embeds + 4
+            return inputs_embeds + 1
+
+        with prefill.override_forward_context(ctx):
+            for _ in range(2):
+                assert graphs.run(model, embeds, positions) is None
+            cache.zero_()
+            torch.testing.assert_close(graphs.run(model, embeds, positions), embeds + 1)
+            assert cache.item() == 1
+            assert eager_calls == ([16] if size == 16 else [16, 32])
+            if mismatch and size == 32:
+                assert graphs._disabled and not graphs._graphs
+                assert graphs.run(model, embeds, positions) is None
+            else:
+                embeds.add_(2)
+                torch.testing.assert_close(graphs.run(model, embeds, positions), embeds + 1)
+                assert cache.item() == 2
+                assert len(eager_calls) == len(graphs._graphs)
+
+
 @torch.inference_mode()
 def test_npu_precapture_unmasked_real_free_memory_and_replay(monkeypatch):
     from tests.model_executor.models.minicpmo_4_5.test_encoder_npu_graph import _vision_model
