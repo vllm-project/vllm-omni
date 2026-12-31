@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#fbf3df">
+<link rel="icon" href="data:,">
+<title>vLive Arcade</title>
+<style>
+  :root { color-scheme:light; --ink:#191934; --gold:#ffcf4d; --paper:#fffaf0; --mint:#66f3d4 }
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  body { margin:0; min-height:100vh; min-height:100dvh; display:grid; place-items:center; color:var(--ink);
+    background:radial-gradient(#e1d8be 1px,transparent 1.2px) 0 0/16px 16px,#f9f1de;
+    font:16px/1.2 system-ui,sans-serif; user-select:none }
+  button,select { color:inherit; border:2px solid; border-radius:10px; font:inherit; font-weight:750;
+    background:var(--paper); cursor:pointer; touch-action:manipulation }
+  :focus-visible { outline:3px solid #e95237; outline-offset:3px }
+  button:hover,select:hover { background:#ffedbd }
+  button:active { transform:translateY(2px); box-shadow:none }
+  main { box-sizing:content-box; width:min(640px,100vw - 56px); display:grid; align-items:center; gap:16px 0;
+    grid-template-columns:1fr auto; grid-template-areas:"brand controls" "modes modes" "screen screen" "help help";
+    padding:21px 22px 18px; background:var(--paper); border:2px solid; border-radius:24px;
+    box-shadow:0 6px var(--ink),0 16px 26px #442e1714 }
+  h1 { grid-area:brand; font-size:29px; font-weight:900; letter-spacing:-1.6px; margin:0;
+    display:flex; gap:9px; align-items:center; white-space:nowrap }
+  h1 svg { width:44px; height:38px }
+  h1 em { font-style:normal; color:#5540bd }
+  .controls { grid-area:controls; display:flex; gap:7px; align-items:center; justify-content:end }
+  .controls button,.controls select { height:36px; width:36px; display:grid; place-items:center; padding:0; font-size:13px }
+  .controls svg { width:18px; height:18px }
+  .controls select { width:auto; padding:0 8px }
+  nav { grid-area:modes; display:flex; gap:10px; padding-bottom:2px }
+  nav button { flex:1; display:flex; align-items:center; justify-content:center; gap:6px; height:44px;
+    font-size:16px; white-space:nowrap; box-shadow:0 3px var(--ink) }
+  nav span { font-size:.8em; font-weight:600 }
+  nav button[aria-pressed=true] { background:var(--gold) }
+  nav button::before { content:""; margin-right:3px; background:currentColor; width:17px; height:17px }
+  #mode-catcher::before { clip-path:polygon(50% 0,65% 32%,100% 38%,75% 64%,80% 100%,50% 82%,20% 100%,25% 64%,0 38%,35% 32%) }
+  #mode-2048::before { width:7px; height:7px; margin:0 12px 9px 0; box-shadow:9px 0,0 9px,9px 9px }
+  .screen { grid-area:screen; width:100%; aspect-ratio:8/5; border-radius:14px; background:#101130;
+    overflow:hidden; position:relative; container-type:inline-size }
+  canvas { width:100%; height:100%; display:block; outline-offset:-4px; touch-action:none }
+  footer { grid-area:help; display:flex; justify-content:center; align-items:center;
+    gap:7px; font-size:14px; color:#41435b; font-weight:600 }
+  kbd { display:inline-grid; place-items:center; min-width:26px; height:24px; padding:0 4px;
+    font:bold 15px/1 system-ui,sans-serif; border:1.5px solid; border-radius:5px; box-shadow:0 1px }
+  .grid-mode { position:absolute; inset:0; display:grid; grid-template-columns:54cqw 1fr; gap:4cqw;
+    align-items:center; padding:0 4cqw; background:linear-gradient(125deg,#10102d,#262255); color:white }
+  .board { position:relative; width:54cqw; height:54cqw; touch-action:none }
+  .grid-container,.tile-container { position:absolute; inset:0; display:grid; grid-template:repeat(4,1fr)/repeat(4,1fr); gap:1cqw }
+  .grid-cell,.tile { border-radius:1.4cqw; background:#3c3a66; box-shadow:inset 0 -.6cqw #0002 }
+  .tile { display:grid; place-items:center; font-weight:900; font-size:8.75cqw; line-height:1; letter-spacing:-.045em;
+    color:#181731; background:var(--fill); font-variant-numeric:tabular-nums }
+  .tile[data-size="3"] { font-size:5.5cqw }
+  .tile[data-size="4"] { font-size:4.2cqw }
+  .tile[data-size="5"] { font-size:3.5cqw }
+  .stats { display:grid; gap:2cqw }
+  .badge { padding:1.8cqw 2cqw; background:#373462; border-radius:1.4cqw; color:#e9e6ff;
+    font-size:2.5cqw; letter-spacing:.12em; font-weight:800 }
+  .badge b { display:block; color:var(--gold); font:bold 5.5cqw/1.1 monospace; margin-top:.5cqw; letter-spacing:0 }
+  .badge + .badge b { color:var(--mint) }
+  #new-game { font-size:3.1cqw; height:7.8cqw; background:var(--gold); color:var(--ink); border:0; border-radius:1.4cqw }
+  #new-game:hover { background:#ffeb95 }
+  #grid-note { font-weight:650; font-size:2.5cqw; min-height:3cqw; text-align:center }
+  @media(max-width:610px) {
+    nav button { font-size:clamp(11px,3vw,15px); gap:4px }
+    h1 { font-size:23px }
+    h1 svg { width:32px }
+    footer { font-size:12px; gap:5px }
+    kbd { min-width:20px; height:21px; font-size:13px }
+  }
+  @media(max-height:625px),(max-width:500px) {
+    body { background:#fbf3df }
+    main { grid-template-areas:"modes modes" "screen screen" "help controls"; gap:0;
+      width:min(640px,100vw,calc((100dvh - 76px) * 1.6)); border:none; box-shadow:none; background:none; padding:0 }
+    h1 { display:none }
+    nav { height:40px; padding:2px 4px 4px; gap:7px }
+    nav button { height:32px; border-radius:7px; font-size:clamp(11px,3vw,15px); box-shadow:0 2px }
+    .screen { border-radius:6px }
+    .controls { height:36px; padding-right:4px; gap:4px }
+    .controls button,.controls select { height:28px; width:28px; border-radius:7px; font-size:12px }
+    .controls select { width:auto; padding:0 3px }
+    .controls svg { width:15px; height:15px }
+    footer { justify-content:start; padding:0 5px; height:36px; white-space:nowrap; font-size:12px; gap:4px }
+  }
+  @media(max-height:380px),(max-width:450px) {
+    main { width:min(100vw,calc((100dvh - 56px) * 1.6)) }
+    nav { height:29px; padding:1px 3px 3px }
+    nav button { height:24px; font-size:12px; border-width:1.5px; gap:4px }
+    .controls,footer { height:27px }
+    .controls button,.controls select { height:23px; font-size:11px; border-width:1.5px }
+    footer { font-size:11px }
+    kbd { height:17px; min-width:17px; font-size:11px }
+  }
+  @media(max-width:395px),(max-height:310px) {
+    nav span,.optional { display:none }
+    nav button { padding:0 3px }
+    .controls select { max-width:75px }
+  }
+  @media(max-width:500px) and (min-height:565px) {
+    body { background:radial-gradient(#e1d8be 1px,transparent 1.2px) 0 0/16px 16px,#f9f1de }
+    main { grid-template-areas:"brand" "modes" "screen" "help" "controls"; grid-template-columns:100%;
+      width:calc(100vw - 40px); border:2px solid; padding:14px 10px; gap:11px;
+      box-shadow:0 5px var(--ink); background:var(--paper); border-radius:18px }
+    h1 { display:flex; justify-content:center; font-size:25px }
+    nav { height:45px; padding:0 0 3px }
+    nav button { height:42px; font-size:clamp(12px,3.5vw,15px) }
+    nav span { display:none }
+    .controls,footer { padding:0; justify-content:center }
+    .controls { height:40px; gap:10px }
+    .controls button,.controls select { height:40px; width:44px; font-size:14px }
+    .controls select { width:94px; max-width:none; padding:0 5px }
+    .controls svg { width:19px; height:19px }
+  }
+</style>
+</head>
+<body>
+<main aria-label="vLive Arcade">
+<h1><svg viewBox="0 0 48 40" aria-hidden="true">
+  <path d="M1 12h13M0 20h15M4 28h11" stroke="#654ac8" stroke-width="3.5"/>
+  <path fill="#ffce47" stroke="#191934" stroke-width="2.6" stroke-linejoin="round" d="M27 2l6 11 13 2-9 10 1 12-11-6-12 6 2-13-9-9 13-2z"/>
+  <path d="M24 17v5m7-5v5" stroke="#191934" stroke-width="3"/>
+</svg><span>vLive <em>Arcade</em></span></h1>
+<nav aria-label="Game mode">
+  <button type="button" id="mode-catcher" aria-pressed="true" aria-label="Star Catcher (Real-Time)">Star Catcher <span>(Real-Time)</span></button>
+  <button type="button" id="mode-2048" aria-pressed="false" aria-label="2048 Grid (Turn-Based)">2048 Grid <span>(Turn-Based)</span></button>
+</nav>
+<section class="screen" aria-label="Play area">
+  <canvas id="arcade" width="640" height="400" tabindex="0" aria-label="Catch the yellow star with the turquoise paddle"></canvas>
+  <div id="grid-mode" class="grid-mode" hidden>
+    <div class="board game-board" aria-label="Number grid" role="group">
+      <div class="grid-container" aria-hidden="true"></div><div class="tile-container"></div>
+    </div>
+    <div class="stats">
+      <div class="badge">SCORE<b id="score">0</b></div><div class="badge">BEST<b id="best">0</b></div>
+      <button type="button" id="new-game">New Game</button>
+      <div id="grid-note" role="status">Join equal tiles</div>
+    </div>
+  </div>
+</section>
+<div class="controls" aria-label="Catcher controls">
+  <select id="speed" aria-label="Star speed"><option value="slow">Slow</option><option value="normal">Normal</option><option value="fast">Fast</option></select>
+  <button type="button" id="pause" aria-label="Pause" title="Pause"><svg viewBox="0 0 18 18" aria-hidden="true">
+    <path id="pause-icon" fill="currentColor" d="M3 2h4v14H3zM11 2h4v14h-4z"/></svg></button>
+  <button type="button" id="restart" aria-label="Restart" title="Restart"><svg viewBox="0 0 20 20" aria-hidden="true">
+    <path d="M3 3v6h6M3 9a7 7 0 1 1 1 5" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linejoin="round"/></svg></button>
+</div>
+<footer id="catch-help"><kbd>←</kbd><kbd>→</kbd><span class="optional">or</span><kbd class="optional">A</kbd><kbd class="optional">D</kbd> to steer <span>·</span> Point to aim</footer>
+<footer id="grid-help" hidden><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> Slide tiles <span>·</span> Swipe on touch</footer>
+</main>
+<script>
+'use strict';
+const $ = (selector) => document.querySelector(selector);
+const canvas = $('#arcade'), ctx = canvas.getContext('2d');
+const speeds = { slow: 90, normal: 140, fast: 220 };
+const query = new URLSearchParams(location.search).get('speed');
+$('#speed').value = Object.hasOwn(speeds, query) ? query : 'normal';
+const clamp = (x, min, max) => Math.max(min, Math.min(max, x));
+let mode = 'catcher', paused = false, paddleX = 320, ballX, ballY, vx, vy, score, hits, serves, flight;
+const held = new Map(), particles = [], trail = [];
+
+// Render the static pixel landscape once, at half resolution.
+const sky = document.createElement('canvas');
+sky.width = 320; sky.height = 200;
+const bg = sky.getContext('2d'), wash = bg.createLinearGradient(0, 0, 0, 200);
+['#10102c','#14133f','#231d58','#422a77','#7652a3'].forEach((c,i) => wash.addColorStop(i / 4,c));
+function rect(c, color, x, y, w, h) { c.fillStyle = color; c.fillRect(x, y, w, h); }
+rect(bg, wash, 0, 0, 320, 200);
+let seed = 801;
+const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+for (let i = 0; i < 155; i++) {
+  const x = Math.floor(random()*320), y = Math.floor(33+random()*130);
+  rect(bg, i % 3 ? '#59558a' : '#a199db', x, y, 1, 1);
+  if (i % 15 === 0) {
+    rect(bg,'#8881cb',x-1,y,3,1); rect(bg,'#8881cb',x,y-2,1,5); rect(bg,'#fff7ee',x,y,1,1);
+  }
+}
+function planet(front) {
+  for (let x = -36; x <= 36; x++) {
+    const y = Math.round(-x*.32 + (front ? 1 : -1)*Math.sqrt(1-(x/36)**2)*7);
+    rect(bg,front?'#9e79c0':'#5a4b98',262+x,71+y,1,3);
+  }
+}
+planet(false);
+for (let y = -19; y <= 19; y++) for (let x = -19; x <= 19; x++) {
+  if (x*x + y*y <= 361) {
+    const stripe = (Math.round(y + x*.3) + 25) % 12;
+    const tone = (x+8)**2 + (y+5)**2 > 390 ? 0 : (stripe < 3 ? 1 : stripe < 5 ? 3 : 2);
+    rect(bg,['#47377d','#7953ac','#9465b9','#b076bc'][tone],262+x,71+y,1,1);
+  }
+}
+planet(true);
+for (let x = 0; x < 320; x++) {
+  const y = 157 - Math.floor(11*Math.cos(x/29)+7*Math.sin(x/13)+4*Math.cos(x/6)+random()*3);
+  rect(bg,'#7554ac',x,y-2,1,3); rect(bg,'#392966',x,y,1,200-y);
+  const near = 171 - Math.floor(16*Math.sin((x+12)/22)+5*Math.cos(x/8)+random()*2);
+  rect(bg,'#211c4b',x,near,1,200-near);
+}
+rect(bg,'#141337',0,171,320,29);
+for (const y of [171,174,180,189,199]) rect(bg,'#383268',0,y,320,1);
+for (let y=0; y<29; y++) for (let k=-12; k<=12; k++) rect(bg,'#393467',Math.round(160+k*(14+y)),171+y,1,1);
+
+const glyphs = {
+  S:[15,16,16,14,1,1,1,30], C:[14,17,16,16,16,16,17,14], O:[14,17,17,17,17,17,17,14],
+  R:[30,17,17,30,20,18,17,17], E:[31,16,16,30,16,16,16,31], H:[17,17,17,31,17,17,17,17],
+  I:[31,4,4,4,4,4,4,31], T:[31,4,4,4,4,4,4,4],
+  0:[14,17,19,21,21,25,17,14], 1:[4,12,4,4,4,4,4,14], 2:[14,17,1,2,4,8,16,31],
+  3:[30,1,1,14,1,1,1,30], 4:[2,6,10,18,31,2,2,2], 5:[31,16,16,30,1,1,17,14],
+  6:[14,16,16,30,17,17,17,14], 7:[31,1,2,2,4,4,8,8], 8:[14,17,17,14,17,17,17,14], 9:[14,17,17,15,1,1,2,12]
+};
+function label(text,x,color) {
+  for (const char of text) {
+    glyphs[char].forEach((bits,row) => {
+      for (let j=0;j<5;j++) if (bits & (16 >> j)) rect(ctx,color,x+j*4,18+row*4,4,4);
+    });
+    x += 25;
+  }
+}
+const star = [
+  '       oo       ','      owwo      ','      owyo      ','     owyyyo     ',
+  '     owyyyo     ',' oooowyyyyyoooo ','owwwwwyyyyyyyyao',' oyyyyyyyyyyyao ',
+  '  oyyoyyyyoyao  ','   oyoyyyyoao   ','   oypyyyypao   ','   oyyyyyyyao   ',
+  '  owyyaaaayyao  ','  oyaao  oaayo  ','  oao      oao  ','  oo        oo  '
+];
+const colors = { o:'#211738', w:'#fff6a4', y:'#ffda3d', a:'#fe8d28', p:'#ff764d' };
+const halo = document.createElement('canvas');
+halo.width = halo.height = 32;
+const light = halo.getContext('2d'), glow = light.createRadialGradient(16,16,2,16,16,16);
+glow.addColorStop(0,'#ffca488a'); glow.addColorStop(1,'#ffa31700');
+rect(light,glow,0,0,32,32);
+function draw() {
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(sky,0,0,640,400);
+  label('SCORE',22,'#fff8eb'); label(String(score).padStart(4,'0'),166,'#ffcf4d');
+  const count = String(hits).padStart(2,'0'), x = 622 - count.length*25;
+  label('HITS',x-119,'#fff8eb'); label(count,x,'#66f3d4');
+  rect(ctx,'#444272',22,64,596,2);
+  const bx = Math.round(ballX)-24, by = Math.round(ballY)-24;
+  ctx.drawImage(halo,bx-24,by-24,96,96);
+  for (const p of trail) rect(ctx,p.color,p.x,p.y,p.size,p.size);
+  for (const p of particles) rect(ctx,p.color,p.x,p.y,5,5);
+  const px = Math.round(paddleX)-55;
+  rect(ctx,'#110f2b',px-3,353,116,24);
+  rect(ctx,'#16a7b2',px,356,110,18);
+  rect(ctx,'#54f2d3',px,356,110,13);
+  rect(ctx,'#d7fff1',px+3,356,104,4);
+  for (const i of [7,13,94,100]) rect(ctx,'#258692',px+i,361,3,9);
+  star.forEach((row,i) => {
+    for (let j=0;j<16;j++) if (colors[row[j]]) rect(ctx,colors[row[j]],bx+j*3,by+i*3,3,3);
+  });
+  if (paused) {
+    rect(ctx,'#11102ac9',0,0,640,400);
+    ctx.fillStyle='#fff9ed'; ctx.font='bold 38px monospace'; ctx.textAlign='center'; ctx.fillText('PAUSED',320,211);
+  }
+}
+
+let previous = null;
+function serve() {
+  const inset = 80 + (serves * 37) % 60;
+  vx = serves % 2 === 0 ? .46 : -.46; vy = Math.sqrt(1 - vx*vx);
+  ballX = !serves ? 210 : vx > 0 ? inset : 640 - inset; ballY = 122;
+  trail.length = 0; flight = 0;
+}
+function setPause(value) {
+  paused = value; held.clear(); previous = null;
+  $('#pause').title = paused ? 'Resume' : 'Pause';
+  $('#pause').setAttribute('aria-label', $('#pause').title);
+  $('#pause-icon').setAttribute('d', paused ? 'M4 1l12 8-12 8z' : 'M3 2h4v14H3zM11 2h4v14h-4z');
+  draw();
+}
+function restart() {
+  score = hits = serves = 0;
+  paddleX = 320; particles.length = 0;
+  serve(); setPause(false);
+}
+function bounce() {
+  hits++; score += 10; ballY = 332;
+  const impact = (ballX - paddleX) / 65;
+  vx = clamp(impact * .74 + Math.sign(vx) * .18, -.79, .79);
+  if (Math.abs(vx) < .22) vx = vx < 0 ? -.22 : .22;
+  vy = -Math.sqrt(1 - vx*vx);
+  for (let i=0; i<12; i++) particles.push({ x:ballX, y:351, age:0,
+    dx:(i-5.5)*29, dy:-42-(i*71)%112, color:i%2 ? '#ffcf4d' : '#90ffea' });
+}
+function advance(dt, speed) {
+  let direction = 0;
+  for (const key of held.values()) { key.time += dt; direction += key.dir; }
+  paddleX = clamp(paddleX + Math.sign(direction) * dt * 380, 55, 585);
+  const lastY = ballY;
+  ballX += vx * speed * dt; ballY += vy * speed * dt;
+  if (ballX <= 24 || ballX >= 616) { vx *= -1; ballX = clamp(ballX,24,616); }
+  if (ballY <= 92) { vy = Math.abs(vy); ballY = 92; }
+  if (lastY < 332 && ballY >= 332 && Math.abs(ballX - paddleX) <= 65) bounce();
+  if (ballY >= 424) { serves++; serve(); }
+  flight += speed * dt;
+  if (flight >= 11) {
+    flight -= 11;
+    trail.unshift({ x:Math.round(ballX)-3, y:Math.round(ballY)-3 });
+    if (trail.length > 7) trail.pop();
+    trail.forEach((p,i) => { p.size = 9-i; p.color = i < 4 ? '#fdaf4e' : '#c5807c'; });
+  }
+  for (const p of particles) { p.x += dt*p.dx; p.y += dt*p.dy; p.dy += dt*290; p.age += dt; }
+  if (particles[0]?.age > .36) particles.length = 0;
+}
+function frame(time) {
+  if (mode === 'catcher' && !paused && !document.hidden) {
+    let remaining = previous === null ? 0 : Math.min(.1, (time-previous)/1000);
+    const speed = speeds[$('#speed').value];
+    while (remaining > 0) {
+      const dt = Math.min(remaining,1/120);
+      advance(dt, speed); remaining -= dt;
+    }
+    draw();
+  }
+  previous = time;
+  requestAnimationFrame(frame);
+}
+function aim(event) {
+  if (paused || mode !== 'catcher') return;
+  const box = canvas.getBoundingClientRect();
+  held.clear();
+  paddleX = clamp((event.clientX-box.left)*640/box.width,55,585);
+  draw();
+}
+canvas.onpointermove = canvas.onpointerdown = canvas.onclick = aim;
+$('#speed').onchange = () => canvas.focus({preventScroll:true});
+$('#restart').onclick = restart;
+$('#pause').onclick = () => setPause(!paused);
+
+// The tile board has fixed background cells and a separate foreground layer.
+const range = [0,1,2,3], arrows = ['ArrowUp','ArrowRight','ArrowDown','ArrowLeft'];
+const fills = ['#fff5df','#ffe299','#ffbc5c','#ff886e','#ff9fc2','#d6acff','#99caff','#66f3d4','#cff28e','#ffe350'];
+let board, moves, total, best = 0, swipe;
+for (let i=0; i<16; i++) {
+  const cell = document.createElement('div');
+  cell.className = 'grid-cell'; $('.grid-container').append(cell);
+}
+function renderGrid() {
+  const layer = $('.tile-container');
+  layer.replaceChildren();
+  board.forEach((row,y) => row.forEach((value,x) => {
+    if (!value) return;
+    const tile = document.createElement('div');
+    tile.className = 'tile'; tile.textContent = value;
+    tile.dataset.size = String(value).length;
+    tile.style.gridArea = (y+1) + ' / ' + (x+1);
+    tile.style.setProperty('--fill',fills[(Math.log2(value)-1) % fills.length]);
+    tile.setAttribute('aria-label','Row '+(y+1)+', column '+(x+1)+', '+value);
+    layer.append(tile);
+  }));
+  best = Math.max(best,total);
+  $('#score').textContent = total; $('#best').textContent = best;
+  const available = board.some((row,y) => row.some((v,x) => !v || v===row[x+1] || v===board[y+1]?.[x]));
+  $('#grid-note').textContent = !available ? 'No moves left' : !moves ? 'Join equal tiles' :
+    board.flat().includes(2048) ? '2048 reached!' : 'Moves · ' + moves;
+}
+function newBoard() {
+  board = range.map(() => [0,0,0,0]);
+  board[2][0] = board[3][1] = 2;
+  moves = total = 0; swipe = null;
+  renderGrid();
+}
+function slide(key) {
+  const vertical = key === 'ArrowUp' || key === 'ArrowDown';
+  const order = key === 'ArrowRight' || key === 'ArrowDown' ? [3,2,1,0] : range;
+  let changed = false;
+  for (const line of range) {
+    const cells = order.map(i => vertical ? [i,line] : [line,i]);
+    const input = cells.map(([y,x]) => board[y][x]).filter(Boolean), result = [];
+    for (let i=0; i<input.length; i++) {
+      let v = input[i];
+      if (v === input[i+1]) { v *= 2; total += v; i++; }
+      result.push(v);
+    }
+    cells.forEach(([y,x],i) => {
+      const v = result[i] || 0;
+      if (v !== board[y][x]) changed = true;
+      board[y][x] = v;
+    });
+  }
+  if (!changed) return;
+  moves++;
+  const empty = [];
+  board.forEach((row,y) => row.forEach((v,x) => { if (!v) empty.push([y,x]); }));
+  const [y,x] = empty[(moves*7+3) % empty.length];
+  board[y][x] = moves % 5 ? 2 : 4;
+  renderGrid();
+}
+$('#new-game').onclick = newBoard;
+$('.board').onpointerdown = e => {
+  e.currentTarget.setPointerCapture(e.pointerId);
+  swipe = { x:e.clientX, y:e.clientY, id:e.pointerId };
+};
+$('.board').onpointerup = e => {
+  if (swipe?.id !== e.pointerId) return;
+  const x = e.clientX-swipe.x, y = e.clientY-swipe.y;
+  swipe = null;
+  if (Math.max(Math.abs(x),Math.abs(y)) >= 18)
+    slide(Math.abs(x)>Math.abs(y) ? arrows[x>0?1:3] : arrows[y>0?2:0]);
+};
+$('.board').onpointercancel = () => { swipe = null; };
+function switchMode(next) {
+  mode = next; held.clear(); swipe = null; previous = null;
+  const grid = mode === '2048';
+  $('#mode-2048').setAttribute('aria-pressed', String(grid));
+  $('#mode-catcher').setAttribute('aria-pressed', String(!grid));
+  canvas.hidden = $('.controls').hidden = $('#catch-help').hidden = grid;
+  $('#grid-mode').hidden = $('#grid-help').hidden = !grid;
+}
+$('#mode-catcher').onclick = () => switchMode('catcher');
+$('#mode-2048').onclick = () => switchMode('2048');
+const nameOf = e => e.key.length === 1 ? e.key.toLowerCase() : e.key;
+window.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target === $('#speed')) return;
+  const key = nameOf(e);
+  if (mode === '2048') {
+    if (arrows.includes(key)) { e.preventDefault(); if (!e.repeat) slide(key); }
+    return;
+  }
+  const dir = key==='ArrowLeft' || key==='a' ? -1 : key==='ArrowRight' || key==='d' ? 1 : 0;
+  if (!dir || paused) return;
+  e.preventDefault();
+  if (e.repeat || held.has(key)) return;
+  for (const other of held.values()) other.tap = false;
+  held.set(key,{ dir, start:paddleX, time:0, tap:!held.size });
+});
+window.addEventListener('keyup', e => {
+  const key = nameOf(e), input = held.get(key);
+  if (!input) return;
+  held.delete(key);
+  if (input.tap && input.time < .18) paddleX = clamp(input.start+input.dir*70,55,585);
+  draw();
+});
+function release() { held.clear(); previous = null; swipe = null; }
+window.addEventListener('blur',release);
+document.addEventListener('visibilitychange',release);
+window.__vliveShowcaseState = () => ({
+  mode, score:mode === '2048' ? total : score, moves:mode === '2048' ? moves : hits,
+  ballX, ballY, paddleX, board:board.map(row => row.slice()), heldKeys:Array.from(held.keys())
+});
+newBoard(); restart(); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
