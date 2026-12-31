@@ -202,6 +202,32 @@ def _encode_rgb_png_single_idat(image: PIL.Image.Image, stream_size: int) -> mem
     return output
 
 
+def _combine_adler32(adler1: int, adler2: int, len2: int) -> int:
+    """Combine two Adler-32 checksums (exact modulo-65521 associative merge)."""
+    base = 65521
+    rem = len2 % base
+    sum1 = adler1 & 0xFFFF
+    sum2 = (rem * sum1) % base
+    sum1 = (sum1 + (adler2 & 0xFFFF) + base - 1) % base
+    sum2 = (sum2 + ((adler1 >> 16) & 0xFFFF) + ((adler2 >> 16) & 0xFFFF) + base - rem) % base
+    return (sum2 << 16) | sum1
+
+
+def _extract_raw_stripe(image: PIL.Image.Image, mode: str, channels: int, start: int, stop: int) -> bytes:
+    """Extract raw pixel bytes for rows [start, stop) using Pillow's raw encoder."""
+    width = image.width
+    size = (stop - start) * width * channels
+    encoder = PIL.Image._getencoder(mode, "raw", mode)
+    try:
+        encoder.setimage(image.im, (0, start, width, stop))
+        written, status, data = encoder.encode(size + 1)
+        if status != 1 or written != size or len(data) != size:
+            raise ValueError("Pillow returned an incomplete raw pixel stripe")
+        return data
+    finally:
+        encoder.cleanup()
+
+
 def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
 
@@ -217,14 +243,26 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
         stream_size = 2 + scanline_bytes + 5 * blocks + 4
         if stream_size <= _IDAT_CHUNK:
             return _encode_rgb_png_single_idat(image, stream_size)
-    pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
-    raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
 
-    def fill_rows(start: int, stop: int) -> None:
-        raw[start:stop, 0] = 0
-        raw[start:stop, 1:] = pixels[start:stop]
+    # Materialize the image before fanning out read-only stripe extraction across threads.
+    image.load()
+    row_bytes = width * channels
+    raw = np.empty((height, 1 + row_bytes), dtype=np.uint8)
+    adler = 1
+    if height > 0 and width > 0:
+        step = max(1, -(-height // _PNG_THREADS))
+        ranges = [(i * step, min(height, (i + 1) * step)) for i in range(-(-height // step))]
 
-    _parallel_ranges(fill_rows, height)
+        def fill_and_adler(bounds: tuple[int, int]) -> tuple[int, int]:
+            start, stop = bounds
+            stripe = _extract_raw_stripe(image, image.mode, channels, start, stop)
+            raw[start:stop, 0] = 0
+            raw[start:stop, 1:] = np.frombuffer(stripe, dtype=np.uint8).reshape(stop - start, row_bytes)
+            view = memoryview(raw[start:stop])
+            return zlib.adler32(view) & 0xFFFFFFFF, view.nbytes
+
+        for part_adler, part_len in _png_pool().map(fill_and_adler, ranges):
+            adler = _combine_adler32(adler, part_adler, part_len)
     raw = raw.reshape(-1)
     size = raw.size
     blocks = max(1, -(-size // _STORED_BLOCK))
@@ -251,7 +289,7 @@ def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     tail = body[full * (_STORED_BLOCK + 5) :]
     tail[:5] = headers[-1]
     tail[5:] = raw[full * _STORED_BLOCK :]
-    stream[-4:] = np.frombuffer(struct.pack(">I", zlib.adler32(raw)), dtype=np.uint8)
+    stream[-4:] = np.frombuffer(struct.pack(">I", adler), dtype=np.uint8)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
     head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
