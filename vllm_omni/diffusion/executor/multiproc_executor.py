@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import json
 import multiprocessing as mp
 import multiprocessing.connection
 import os
@@ -13,8 +12,10 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
 
@@ -24,26 +25,55 @@ from vllm.logger import init_logger
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.executor.multiproc_executor import set_multiprocessing_worker_envs
 
-from vllm_omni.diffusion.data import SHUTDOWN_MESSAGE, AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
+from vllm_omni.diffusion.data import (
+    SHUTDOWN_MESSAGE,
+    AsyncDiffusionOutput,
+    AsyncOutputKind,
+    DiffusionOutput,
+    uses_rank_local_dp_concurrency,
+)
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
 from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
-from vllm_omni.diffusion.model_metadata import REQUEST_IDENTITY_EXTRA_ARGS
-from vllm_omni.diffusion.offloader.config import (
-    TEXT_ENCODER_COMPONENT,
-    any_selected_component_uses_allgather,
-    resolve_offload,
+from vllm_omni.diffusion.sched.request_scheduler import (
+    build_rank_local_dp_extra_args_signature,
+    build_request_batch_sampling_params_key,
+    is_empty_dp_prompt,
+    text_encoder_input_signature,
+    uses_text_encoder_allgather,
 )
-from vllm_omni.diffusion.sched.request_scheduler import build_request_batch_sampling_params_key
 from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
+from vllm_omni.diffusion.utils.pipeline_utils import validate_custom_pipeline_config
 from vllm_omni.diffusion.worker import WorkerProc
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms import OMNI_PLATFORM_ENV, current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _worker_platform_env(od_config: Any) -> Iterator[None]:
+    """Make spawned workers of a CPU stage resolve the host-CPU OmniPlatform.
+
+    The environment is only changed around ``Process.start()`` so other
+    stages launched from this process keep their accelerator platform.
+    """
+    if getattr(od_config, "execution_device", None) != "cpu":
+        yield
+        return
+    previous = os.environ.get(OMNI_PLATFORM_ENV)
+    os.environ[OMNI_PLATFORM_ENV] = "cpu"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(OMNI_PLATFORM_ENV, None)
+        else:
+            os.environ[OMNI_PLATFORM_ENV] = previous
+
 
 _DEQUEUE_TIMEOUT_S = 5.0
 _DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
@@ -53,40 +83,8 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
-
-
-def _is_empty_dp_prompt(prompt: object) -> bool:
-    """Return whether a DP request has no usable text prompt."""
-    if prompt is None:
-        return True
-    if isinstance(prompt, (str, list, tuple)):
-        return not prompt
-    if isinstance(prompt, dict):
-        return (
-            not prompt.get("prompt")
-            and not prompt.get("prompt_token_ids")
-            and not prompt.get("prompt_ids")
-            and prompt.get("prompt_embeds") is None
-        )
-    return False
-
-
-def _text_encoder_input_signature(prompt: object) -> tuple[bool, bool]:
-    """Describe precomputed embeddings that change encoder forward counts."""
-    if not isinstance(prompt, dict):
-        return False, False
-    return prompt.get("prompt_embeds") is not None, prompt.get("negative_prompt_embeds") is not None
-
-
-def _uses_text_encoder_allgather(config: object) -> bool:
-    resolved = resolve_offload(config)
-    return resolved.offloads(TEXT_ENCODER_COMPONENT) and resolved.uses_allgather(TEXT_ENCODER_COMPONENT)
-
-
-def _schedule_extra_args_signature(extra_args: dict | None) -> str | None:
-    """``extra_args`` as far as they can change the forward schedule; request identities are left out."""
-    schedule = {key: value for key, value in (extra_args or {}).items() if key not in REQUEST_IDENTITY_EXTRA_ARGS}
-    return json.dumps(schedule, sort_keys=True, default=repr) if schedule else None
+_RESULT_PUMP_IDLE_TIMEOUT_S = 1.0
+_RESULT_PUMP_RECHECK_S = 0.005
 
 
 @dataclass
@@ -95,7 +93,7 @@ class _ExecutorShutdownCleaner:
 
     broadcast_mq: MessageQueue | None = None
     num_workers: int = 0
-    processes: list[mp.Process] | None = None
+    processes: list[BaseProcess] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __call__(self) -> None:
@@ -165,7 +163,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     _rpc_wave_id: int = 0
 
     def _init_executor(self) -> None:
-        self._processes: list[mp.Process] = []
+        self._processes: list[BaseProcess] = []
         self._closed = False
         self._is_failed = False
         self._failure_callbacks: list[Callable[[], None]] = []
@@ -182,6 +180,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._rpc_wave_id: int = 0
 
         num_workers = cast(int, self.od_config.num_gpus)
+        validate_custom_pipeline_config(
+            getattr(self.od_config, "custom_pipeline_args", None),
+            getattr(self.od_config, "worker_extension_cls", None),
+        )
         self.wake_events = [self._mp_context.Event() for _ in range(num_workers)]
 
         self._broadcast_mq = self._init_broadcast_queue(num_workers)
@@ -373,7 +375,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self,
         broadcast_handle: Handle,
         wake_events: list[Event],
-    ) -> tuple[list[mp.Process], list[Handle]]:
+    ) -> tuple[list[BaseProcess], list[Handle]]:
         od_config = self.od_config
         # The shared registry is only valid as a spawn argument. Request RPCs
         # serialize od_config with ordinary pickle, which cannot carry it.
@@ -388,7 +390,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         set_multiprocessing_worker_envs(local_world_size=num_gpus)
         mp.set_start_method("spawn", force=True)
         mp_context = getattr(self, "_mp_context", mp.get_context("spawn"))
-        processes = []
+        processes: list[BaseProcess] = []
 
         # Extract worker_extension_cls and custom_pipeline_args from od_config
         worker_extension_cls = od_config.worker_extension_cls
@@ -417,7 +419,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 daemon=True,
             )
             scheduler_pipe_readers.append(reader)
-            process.start()
+            if getattr(od_config, "execution_device", None) == "cpu":
+                with _worker_platform_env(od_config):
+                    process.start()
+            else:
+                process.start()
             processes.append(process)
 
         # Wait for all workers to be ready
@@ -565,46 +571,45 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         for new_req in new_reqs:
             validate_new_request_data_identity(new_req)
 
-        # DP multi-concurrency: when DLO+AllGather is active and multiple
-        # requests are scheduled, send every complete NewRequestData envelope
-        # in one broadcast RPC. Each rank picks one envelope, keeping its
-        # request and Diffusion KV metadata inseparable.
+        # Rank-local DP concurrency: when a supported sharded-weight mode is
+        # active and multiple requests are scheduled, send every complete
+        # NewRequestData envelope in one broadcast RPC. Each rank picks one
+        # envelope, keeping its request and Diffusion KV metadata inseparable.
         # All ranks reply (unique_reply_rank=None) so we collect dp_size
         # responses and match by dp_rank.
-        if len(new_reqs) > 1 and any_selected_component_uses_allgather(self.od_config):
-            # Reuse the request scheduler's complete compatibility key. DLO
-            # AllGather requires every DP rank to execute the same collective
-            # schedule, including shape, CFG, denoise steps, output count,
-            # and LoRA settings. Building the keys below cannot raise:
-            # add_request() already resolved each schedule against this service
-            # config and rejected an invalid one as that request's client error.
+        if len(new_reqs) > 1 and uses_rank_local_dp_concurrency(self.od_config):
+            # Reuse the request scheduler's complete compatibility key.
+            # Sharded-weight collectives require every DP rank to execute the
+            # same collective schedule, including shape, CFG, denoise steps,
+            # output count, and LoRA settings. Two default (None) step counts
+            # are valid and resolve identically inside the same pipeline.
+            # add_request() already resolved each attention schedule against
+            # this service config and rejected invalid ones at submission.
             attention_schedule_config = self.od_config.diffusion_attention_schedule
             compatibility_keys = [
                 build_request_batch_sampling_params_key(nr.req, attention_schedule_config) for nr in new_reqs
             ]
             if any(key != compatibility_keys[0] for key in compatibility_keys[1:]):
                 raise ValueError(
-                    "DLO DP multi-concurrency requires compatible shape, CFG, "
+                    "Rank-local DP concurrency requires compatible shape, CFG, "
                     "denoise schedule, output count, and LoRA settings for all "
                     "requests in one collective wave."
                 )
-            extra_args_signatures = {
-                _schedule_extra_args_signature(getattr(nr.req.sampling_params, "extra_args", None)) for nr in new_reqs
-            }
+            extra_args_signatures = {build_rank_local_dp_extra_args_signature(nr.req) for nr in new_reqs}
             if len(extra_args_signatures) > 1:
                 raise ValueError(
                     "DP multi-concurrency requires all concurrent requests to "
                     "share identical extra_args. Different extra_args can change "
                     "the forward schedule and cause AllGather deadlock."
                 )
-            if _uses_text_encoder_allgather(self.od_config):
-                encoder_signatures = {_text_encoder_input_signature(nr.req.prompt) for nr in new_reqs}
+            if uses_text_encoder_allgather(self.od_config):
+                encoder_signatures = {text_encoder_input_signature(nr.req.prompt) for nr in new_reqs}
                 if len(encoder_signatures) > 1:
                     raise ValueError(
                         "DLO text_encoder AllGather requires every concurrent request "
                         "to provide the same positive/negative prompt embedding fields."
                     )
-            empty_prompt_ids = [nr.request_id for nr in new_reqs if _is_empty_dp_prompt(nr.req.prompt)]
+            empty_prompt_ids = [nr.request_id for nr in new_reqs if is_empty_dp_prompt(nr.req.prompt)]
             if empty_prompt_ids:
                 raise ValueError(
                     "DP multi-concurrency requires a non-empty prompt for every request; "
@@ -715,10 +720,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         parallel_config = getattr(self.od_config, "parallel_config", None)
         dp_size = getattr(parallel_config, "data_parallel_size", 1)
-        if dp_size > 1 and any_selected_component_uses_allgather(self.od_config):
-            # DLO DP uses one independent request per DP replica.  It is not a
-            # fused pipeline request batch, so models such as MiniMax-H3 do not
-            # need to advertise supports_request_batch=True.
+        if dp_size > 1 and uses_rank_local_dp_concurrency(self.od_config):
+            # Each rank runs one request; fused pipeline batching is unnecessary.
             return self.execute_request(scheduler_output)
 
         try:
@@ -739,6 +742,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             # Propagate async_output_id to per-request RunnerOutputs so the
             # engine waits in step_streaming() instead of blocking here.
             batch_id = result.async_output_id
+            if not batch_id:
+                raise RuntimeError("Batch COMPUTE_DONE requires an async_output_id")
             per_req_map: dict[str, str] = {}
             runner_outputs: list[RunnerOutput] = []
             for new_req in scheduler_output.scheduled_new_reqs:
@@ -965,14 +970,24 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         if result_mq is None:
             return
 
+        spin = getattr(result_mq, "_spin_condition", None)
+        after_read_timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
+        if spin is not None and hasattr(spin, "busy_loop_s"):
+            spin.busy_loop_s = 0.0
+            after_read_timeout = _RESULT_PUMP_RECHECK_S
+
+        timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
         while not self._pump_stop.is_set():
             try:
-                msg = result_mq.dequeue(timeout=1.0)
+                msg = result_mq.dequeue(timeout=timeout)
+                timeout = after_read_timeout
             except TimeoutError:
+                timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
                 if self._is_failed:
                     break
                 continue
             except Exception:
+                timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
                 logger.exception("Result pump dequeue failed")
                 if self._is_failed:
                     break
@@ -1170,12 +1185,12 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             self._result_mqs = []
             self._result_pump_threads = []
             with self._futures_lock:
-                for fut in self._rpc_futures.values():
-                    if not fut.done():
-                        try_set_exception(fut, RuntimeError("Executor shut down"))
-                for fut in self._output_futures.values():
-                    if not fut.done():
-                        try_set_exception(fut, RuntimeError("Executor shut down"))
+                for rpc_fut in self._rpc_futures.values():
+                    if not rpc_fut.done():
+                        try_set_exception(rpc_fut, RuntimeError("Executor shut down"))
+                for output_fut in self._output_futures.values():
+                    if not output_fut.done():
+                        try_set_exception(output_fut, RuntimeError("Executor shut down"))
                 self._rpc_futures.clear()
                 self._output_futures.clear()
                 self._batch_split_map.clear()

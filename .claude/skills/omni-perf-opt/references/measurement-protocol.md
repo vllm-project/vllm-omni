@@ -120,7 +120,7 @@ python3 .claude/skills/diffusion-perf-opt/scripts/trace_analyzer.py /tmp/omni_pr
 ## CI performance rows
 
 Nightly omni perf cases live in `tests/dfx/perf/tests/` (for example
-`test_qwen3_omni_async_chunk.json`, `test_minicpmo_4_5.json`). Each case has
+`test_qwen3_omni_non_full_duplex.json`, `test_minicpmo_4_5.json`). Each case has
 `mark` (hardware, `full_model`, `omni`), `server_params`, and
 `benchmark_params` with per-hardware `baseline` thresholds. Update the
 baseline only with A/B evidence on the named hardware; wiring and markers

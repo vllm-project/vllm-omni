@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from unittest.mock import AsyncMock, Mock
-
 import pytest
 from PIL import Image
 
@@ -13,9 +11,11 @@ from vllm_omni.engine.duplex.visual_memory import (
     VisualMemory,
     VisualMemoryCapacityError,
 )
-from vllm_omni.experimental.fullduplex.joyvl.memory.memory import MidTermSummary, Summarizer
-from vllm_omni.experimental.fullduplex.joyvl.serving.config import InteractionConfig
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.plugin import JoyAIDuplexPlugin
+from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import (
+    LONG_TERM_COMPRESS_PROMPT,
+    MID_TERM_SUMMARY_PROMPT,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -73,11 +73,14 @@ def test_prepared_encoded_frames_admit_without_encoding_or_decoding(monkeypatch)
     monkeypatch.setattr(EncodedVisualImage, "from_image", unexpected)
     monkeypatch.setattr(EncodedVisualImage, "decode", unexpected)
     memory = VisualMemory()
-    memory.check_capacity([encoded])
-    retained = memory.append(source_id="one", image=encoded, token_count=256)
-    assert retained.encoded_image is encoded
+    added = memory.append_batch([("one", encoded, 256), ("three", encoded, 128)], time_s=2.5)
+    assert all(frame.encoded_image is encoded for frame in added)
+    assert [(frame.source_id, frame.token_count, frame.time_s) for frame in added] == [
+        ("one", 256, 2.5),
+        ("three", 128, 2.5),
+    ]
     assert memory.encoded_bytes < memory.pixel_bytes / 10
-    assert memory.frame_source().covered_ids == (0,)
+    assert memory.frame_source().covered_ids == (0, 1)
 
 
 def test_default_timestamp_uses_elapsed_monotonic_time(monkeypatch):
@@ -106,9 +109,9 @@ def test_capacity_failure_is_atomic_and_successful_summary_releases_capacity(lim
 
 def test_batch_admission_checks_total_size_without_mutation():
     memory = VisualMemory(max_pixel_bytes=300)
-    images = [Image.new("RGB", (8, 8)) for _ in range(2)]
+    image = EncodedVisualImage.from_image(Image.new("RGB", (8, 8)))
     with pytest.raises(VisualMemoryCapacityError):
-        memory.check_capacity(images)
+        memory.append_batch([("a", image, 4), ("b", image, 4)])
     assert not memory.pending and memory.next_id == 0
     with pytest.raises(ValueError, match="normalized RGB"):
         memory.check_capacity([Image.new("RGBA", (8, 8))])
@@ -222,15 +225,11 @@ def test_rollover_preserves_frame_and_time_range(chunk_frames):
     assert not memory.pending and not memory.mid_term
 
 
-def test_experimental_defaults_and_independent_summary_token_budgets():
+def test_visual_memory_defaults_and_independent_summary_token_budgets():
     memory = VisualMemory()
-    experimental = InteractionConfig()
-    assert memory.chunk_frames == experimental.chunk_frames
-    assert memory.mid_group == experimental.long_term_every_n_chunks
-    assert memory.max_long == experimental.long_term_memory_window
-    assert memory.mid_max_tokens == experimental.mid_term_max_tokens
-    assert memory.long_max_tokens == experimental.long_term_max_tokens
-    assert (memory.max_pending, memory.max_pixel_bytes) == (200, 200 * experimental.max_pixels * 3)
+    assert (memory.chunk_frames, memory.mid_group, memory.max_long) == (100, 5, 15)
+    assert (memory.mid_max_tokens, memory.long_max_tokens) == (4000, 4000)
+    assert (memory.max_pending, memory.max_pixel_bytes) == (200, 200 * 262144 * 3)
     memory = VisualMemory(mid_max_tokens=9, long_max_tokens=3)
     append(memory)
     summarize(memory)
@@ -240,17 +239,15 @@ def test_experimental_defaults_and_independent_summary_token_budgets():
     assert memory.apply(source, text="Short block", token_count=3)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["frames", "long"])
-async def test_visual_summary_request_matches_experimental(mocker, kind):
+def test_visual_summary_messages_and_sampling(mocker, kind):
     plugin = JoyAIDuplexPlugin(lambda *args: "")
     plugin.processor = Processor()
     template = mocker.spy(plugin.processor, "apply_chat_template")
     plugin.max_model_len = 16384
     plugin.max_images = 999
     memory = VisualMemory()
-    backend = Mock(generate=AsyncMock(return_value=("A visual summary.", None)))
-    experimental = Summarizer(backend)
+    images = []
     if kind == "frames":
         data_urls = [f"data:image/png;base64,{frame(color)}" for color in ("red", "green", "blue")]
         images = plugin._decode_images(data_urls)
@@ -258,44 +255,39 @@ async def test_visual_summary_request_matches_experimental(mocker, kind):
             append(memory, index, image)
         entries = tuple(memory.pending)
         source = memory.frame_source()
-        await experimental.summarize_chunk(
-            source.chunk_index,
-            f"{entries[0].time_s:.1f} seconds-{entries[-1].time_s:.1f} seconds",
-            [(f"{entry.time_s:.1f} seconds", url) for entry, url in zip(entries, data_urls)],
+        instruction = MID_TERM_SUMMARY_PROMPT.format(
+            chunk_index=1,
+            frame_range="0.0 seconds-1.5 seconds",
+            length_instruction="",
+            preferred_time_span="10 seconds",
         )
+        content = [{"type": "text", "text": instruction}]
+        for timestamp in ("0.0", "0.8", "1.5"):
+            content.extend([{"type": "text", "text": f"<{timestamp} seconds>"}, {"type": "image"}])
+        expected_sampling = (0.8, 0.9, 40, 1.0)
     else:
         for index in range(memory.mid_group):
             append(memory, index)
             summarize(memory, f"Object {index} moved left.")
         entries = tuple(memory.mid_term)
         source = memory.long_source()
-        await experimental.compress_to_long_term(
-            [
-                MidTermSummary(entry.chunk_index, f"{entry.start_s:.1f} seconds-{entry.end_s:.1f} seconds", entry.text)
-                for entry in entries
-            ]
+        content = LONG_TERM_COMPRESS_PROMPT.format(
+            merged_range="0.0 seconds-3.0 seconds",
+            summaries_text="\n\n".join(
+                f"<{timestamp} seconds-{timestamp} seconds>\nObject {index} moved left."
+                for index, timestamp in enumerate(("0.0", "0.8", "1.5", "2.2", "3.0"))
+            ),
+            length_instruction="",
         )
-    backend.generate.assert_awaited_once()
-    expected_messages = backend.generate.call_args.args[0]
-    if kind == "frames":
-        parts = expected_messages[0]["content"]
-        assert [part["image_url"]["url"] for part in parts if part["type"] == "image_url"] == data_urls
-        # HTTP uses image URLs; the native stage receives the same images separately.
-        expected_messages = [
-            {"role": "user", "content": [{"type": "image"} if part["type"] == "image_url" else part for part in parts]}
-        ]
+        expected_sampling = (0.3, 0.7, 30, 0.5)
     request = plugin._prepare_visual_summary(source, entries, 4000)
     assert request is not None and request.model_source == source
-    assert template.call_args.args[0] == expected_messages
-    if kind == "frames":
-        assert request.prompt["multi_modal_data"]["image"] == images
-    expected_sampling = backend.generate.call_args.kwargs
-    for name in ("temperature", "top_p", "max_tokens"):
-        assert getattr(request.sampling_params, name) == expected_sampling[name]
-    for name in ("top_k", "repetition_penalty", "presence_penalty"):
-        assert getattr(request.sampling_params, name) == expected_sampling["extra_body"][name]
-    assert expected_sampling["extra_body"]["greedy"] is False
-    assert request.sampling_params.temperature > 0
+    assert template.call_args.args[0] == [{"role": "user", "content": content}]
+    assert request.prompt["multi_modal_data"] == ({"image": images} if images else {})
+    sampling = request.sampling_params
+    assert (sampling.temperature, sampling.top_p, sampling.top_k, sampling.presence_penalty) == expected_sampling
+    assert sampling.repetition_penalty == 1.1
+    assert sampling.max_tokens == 4000
 
 
 @pytest.mark.parametrize("reason", ["context", "image_limit"])

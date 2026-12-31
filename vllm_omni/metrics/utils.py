@@ -12,6 +12,10 @@ from prettytable import PrettyTable
 from vllm_omni.metrics import definitions as metric_defs
 
 if TYPE_CHECKING:
+    from typing import SupportsFloat, SupportsIndex, SupportsInt
+
+    from _typeshed import SupportsTrunc
+
     from vllm_omni.metrics.modality import OmniModalityMetrics
     from vllm_omni.metrics.prometheus import OmniPrometheusMetrics
     from vllm_omni.metrics.stats import StageRequestStats
@@ -58,6 +62,28 @@ def extract_queue_wait_s(pipeline_timings: Mapping[str, float] | None) -> float 
     if pipeline_timings is None or "queue_wait_ms" not in pipeline_timings:
         return None
     return float(pipeline_timings["queue_wait_ms"] or 0.0) / 1000.0
+
+
+def diffusion_output_metrics(engine_output: object) -> dict[str, object]:
+    """Return the metrics dict on one engine output, or an empty dict."""
+    raw = getattr(engine_output, "metrics", None)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    if isinstance(raw, dict):
+        return raw
+    return {}
+
+
+def extract_diffusion_scheduler_wait_ms(output: object) -> float | None:
+    """Diffusion scheduler admission on one output, in milliseconds.
+
+    A missing key means the stage did not measure it. A present ``0`` is a
+    real measurement.
+    """
+    wait_ms = diffusion_output_metrics(output).get(metric_defs.SCHEDULER_QUEUE_WAIT_MS)
+    if wait_ms is None:
+        return None
+    return float(cast("str | bytes | bytearray | SupportsFloat | SupportsIndex", wait_ms))
 
 
 def observe_stage_workload_metrics(
@@ -192,8 +218,11 @@ def extract_diffusion_vae_decode_ms(output: Any) -> float | None:
     # Profiler keys are "<Class>.<target path>". Count decode and decode_latent
     # on a module named "vae" or ending in "_vae": the default "vae.decode",
     # MammothModa2 "gen_vae.decode" and MiniMax-H3 "video_vae.decode_latent".
+    # MiniMax-H3's chunked MP4 path records "video_vae.decode_chunks", the
+    # decode-only part of its "_decode_video_to_mp4" span (MP4 writer excluded).
     return sum_diffusion_stage_durations_ms(
-        output, (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent")
+        output,
+        (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent", "_vae.decode_chunks"),
     )
 
 
@@ -250,10 +279,10 @@ def coerce_positive_int_scalar(value: object) -> int | None:
         except Exception:
             return None
     try:
-        value = int(cast(Any, value))
+        converted = int(cast("str | bytes | bytearray | SupportsInt | SupportsIndex | SupportsTrunc", value))
     except (TypeError, ValueError):
         return None
-    return value if value > 0 else None
+    return converted if converted > 0 else None
 
 
 def coerce_positive_float_scalar(value: object) -> float | None:
@@ -278,10 +307,10 @@ def coerce_positive_float_scalar(value: object) -> float | None:
         except Exception:
             return None
     try:
-        value = float(cast(Any, value))
+        converted = float(cast("str | bytes | bytearray | SupportsFloat | SupportsIndex", value))
     except (TypeError, ValueError):
         return None
-    return value if value > 0 else None
+    return converted if converted > 0 else None
 
 
 def resolve_int_by_sequential_keys(
@@ -326,7 +355,7 @@ def extract_mm_output(mm_source: object) -> Mapping[str, Any]:
     if isinstance(mm, Mapping) and mm:
         return mm
     outs = getattr(mm_source, "outputs", None)
-    if outs:
+    if isinstance(outs, Sequence) and outs:
         nested = getattr(outs[0], "multimodal_output", None)
         if isinstance(nested, Mapping) and nested:
             return nested
@@ -392,8 +421,11 @@ def count_audio_chunk_frames(audio_chunk: object) -> int:
 
     Returns:
         Frame count for this chunk. Uses ``shape[-1]`` when shaped; otherwise
-        ``len(...)``; scalars / unlenable values count as ``1``.
+        ``len(...)``; scalars / unlenable values count as ``1``; ``None`` (an
+        output slot without audio, e.g. audio already muxed into a video) as ``0``.
     """
+    if audio_chunk is None:
+        return 0
     shape = getattr(audio_chunk, "shape", None)
     if shape is not None and len(shape) > 0:
         return int(shape[-1])
@@ -406,9 +438,9 @@ def count_audio_chunk_frames(audio_chunk: object) -> int:
 def count_audio_frames(mm_out: Mapping[str, Any]) -> int:
     """Sum frame counts over all audio chunks in ``mm_out["audio"]`` or with other related keys.
 
-    For multi-dim tensors (e.g. shape ``[channels, samples]``) the last axis is
-    the sample dim; for 1-D tensors the only axis is the sample dim; scalars
-    count as 1. Missing or empty ``audio`` yields ``0``.
+    A single ``[samples, channels]`` waveform can declare its frame count in
+    ``metadata.audio.num_frames``. Otherwise the last axis is the sample axis.
+    Scalars count as 1. Missing or empty ``audio`` yields ``0``.
 
     Args:
         mm_out: A multimodal_output Mapping (plain ``dict`` or
@@ -418,12 +450,17 @@ def count_audio_frames(mm_out: Mapping[str, Any]) -> int:
     Returns:
         Total audio frames (samples) across all chunks.
     """
-    audio_chunks = None
-    if isinstance(mm_out, Mapping):
-        for key in ("audio", "model_outputs"):
-            audio_chunks = mm_out.get(key)
-            if audio_chunks is not None:
-                break
+    if not isinstance(mm_out, Mapping):
+        return 0
+    audio_chunks = mm_out.get("audio")
+    if audio_chunks is None:
+        audio_chunks = mm_out.get("model_outputs")
+    elif isinstance(metadata := mm_out.get("metadata"), Mapping):
+        audio_metadata = metadata.get("audio")
+        num_frames = audio_metadata.get("num_frames") if isinstance(audio_metadata, Mapping) else None
+        shape = getattr(audio_chunks, "shape", None)
+        if type(num_frames) is int and shape is not None and len(shape) == 2 and shape[0] == num_frames:
+            return num_frames
     if audio_chunks is None:
         return 0
     chunks = audio_chunks if isinstance(audio_chunks, list) else [audio_chunks]

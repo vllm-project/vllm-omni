@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import argparse
 import asyncio
 import base64
 import importlib.util
@@ -31,6 +32,38 @@ def _load_demo_module():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("audio_type", ["response.output_audio.delta", "response.audio.delta"])
+def test_cancelled_audio_is_scoped_to_response_in_a_retained_epoch(audio_type):
+    state = _load_demo_module().DemoState()
+    state.events = [
+        {"type": "response.output_audio.delta", "response_id": "old", "metadata": {"epoch": 0}},
+        {"type": "response.done", "response": {"id": "old", "status": "cancelled", "metadata": {"cancelled_epoch": 0}}},
+        {"type": "response.output_audio.delta", "response_id": "new", "metadata": {"epoch": 0}},
+    ]
+    assert state.stale_audio_delta_count() == 0
+    state.events.extend(
+        [{"type": "session.closed"}, {"type": audio_type, "response_id": "old", "metadata": {"epoch": 0}}]
+    )
+    assert state.stale_audio_delta_count() == 1
+
+
+@pytest.mark.parametrize(
+    "transcript,valid",
+    [
+        ("Robin.", True),
+        ("The secret word is robin.", True),
+        ("Five. Robin.", False),
+        ("5, robin", False),
+        ("Robin or squirrel.", False),
+        ("Squirrel.", False),
+    ],
+)
+def test_interrupted_recall_transcript(transcript, valid):
+    from tests.e2e.online_serving.test_minicpmo_4_5_duplex_concurrency import _recalls_own_secret
+
+    assert _recalls_own_secret(transcript, "robin", ("robin", "squirrel")) is valid
 
 
 def _load_multi_demo_module():
@@ -1149,6 +1182,43 @@ def test_realtime_duplex_demo_resolves_transcript_labels_for_requested_turns():
 
     assert demo._turn_transcripts("first", turns=1) == ["first"]
     assert demo._turn_transcripts("first", turns=4) == ["first", "继续", "再说一次", "turn-4"]
+
+
+def test_realtime_duplex_demo_reports_playback_progress_before_done():
+    demo = _load_demo_module()
+    state = demo.DemoState()
+    stop = asyncio.Event()
+    progress = []
+
+    class FakeWebSocket:
+        # A later response can have a smaller cursor than the previous one.
+        chunks = iter([("first", 400), ("first", 900), ("second", 300)])
+
+        async def recv(self):
+            chunk = next(self.chunks, None)
+            if chunk is None:
+                stop.set()
+                return demo.json.dumps({"type": "response.done", "response": {"id": "second"}})
+            response_id, sent_ms = chunk
+            return demo.json.dumps(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": response_id,
+                    "delta": "YQ==",
+                    "metadata": {"playback": {"sent_ms": sent_ms}},
+                }
+            )
+
+        async def send(self, payload):
+            ack = demo.json.loads(payload)
+            assert not state.response_done(ack["response_id"])
+            assert ack["type"] == "playback.ack"
+            assert ack["item_id"] == f"item_{ack['response_id']}"
+            assert ack["committed_ms"] == 0
+            progress.append((ack["response_id"], ack["played_ms"]))
+
+    asyncio.run(demo._reader(FakeWebSocket(), state, stop))
+    assert progress == [("first", 400), ("first", 900), ("second", 300)]
 
 
 def test_realtime_duplex_demo_reads_response_playback_cursor():
@@ -2526,7 +2596,7 @@ def test_realtime_duplex_demo_writes_audio_per_response(tmp_path):
             assert wf.readframes(wf.getnframes()) == expected
 
 
-def test_realtime_duplex_demo_replay_tail_window_bounds():
+def test_realtime_duplex_demo_replay_tail_window_bounds(monkeypatch):
     """A tiny positive duration must skip the replay instead of slicing [-0:]."""
     demo = _load_example_demo_module()
     window = demo._replay_tail_window
@@ -2544,3 +2614,427 @@ def test_realtime_duplex_demo_replay_tail_window_bounds():
     assert window(2_880_000, 0, 0.3, 16_000, 1) == (4_800, 0)
     # Durations shorter than one audio sample are skipped as well.
     assert window(2_880_000, 0, 1e-5, 16_000, 1) is None
+    # Start both tracks at frame 14 (14 s), rather than pairing 14.8 s audio with frame 16.
+    assert window(291_200, 19, 3.4, 16_000, 1) == (67_200, 5)
+    assert window(291_200, 37, 3.4, 16_000, 2) == (59_200, 8)
+    assert window(291_200, 0, 3.4, 16_000, 1) == (54_400, 0)
+    assert window(291_200, 19, 1e308, 16_000, 1) == (291_200, 19)
+    for value in (float("inf"), float("-inf"), float("nan")):
+        assert window(291_200, 19, value, 16_000, 1) is None
+        monkeypatch.setattr(sys, "argv", ["demo", "--input-wav", "input.wav", f"--post-commit-replay-seconds={value}"])
+        with pytest.raises(SystemExit) as exc:
+            demo.parse_args()
+        assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("cancelled", True),
+        ("completed_cleared", True),
+        ("completed_after_onset", False),
+        ("completed_after_onset_with_audio", False),
+        ("completed_uncleared", False),
+        ("wrong_clear_target", False),
+        ("wrong_cancel_reason", False),
+        ("stale_audio", False),
+        ("duplicate_terminal", False),
+        ("missing_followup_audio", False),
+    ],
+)
+def test_server_vad_interrupt_validates_generation_and_playback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str, expected: bool
+) -> None:
+    from tests.e2e.online_serving import run_minicpmo_realtime_duplex_server_vad as driver
+
+    def terminal(response_id, status, reason):
+        return {
+            "type": "response.done",
+            "response": {"id": response_id, "status": status, "status_details": {"reason": reason}},
+        }
+
+    def audio(response_id):
+        return {"type": "response.output_audio.delta", "response_id": response_id}
+
+    completed = scenario in {
+        "completed_cleared",
+        "completed_after_onset",
+        "completed_after_onset_with_audio",
+        "completed_uncleared",
+        "wrong_clear_target",
+        "stale_audio",
+    }
+    target_done = terminal(
+        "target", "completed" if completed else "cancelled", "stop" if completed else "turn_detected"
+    )
+    if scenario == "wrong_cancel_reason":
+        target_done["response"]["status_details"]["reason"] = "client_cancelled"
+    onset = {"type": "input_audio_buffer.speech_started"}
+    tail = [target_done, onset] if completed else [onset, target_done]
+    if scenario in {"completed_after_onset", "completed_after_onset_with_audio"}:
+        tail = [onset]
+        if scenario == "completed_after_onset_with_audio":
+            tail.append(audio("target"))
+        tail.append(target_done)
+    if completed and scenario != "completed_uncleared":
+        tail.append(
+            {
+                "type": "output_audio_buffer.cleared",
+                "response_id": "other" if scenario == "wrong_clear_target" else "target",
+            }
+        )
+    if scenario == "stale_audio":
+        tail.append(audio("target"))
+    if scenario == "duplicate_terminal":
+        tail.append(target_done)
+    tail.extend([{"type": "input_audio_buffer.speech_stopped"}, {"type": "input_audio_buffer.committed"}])
+    if scenario != "missing_followup_audio":
+        tail.append(audio("followup"))
+    tail.append(terminal("followup", "completed", "stop"))
+
+    class Client:
+        def __init__(self, url):
+            self.events = driver.RealtimeEventCollector()
+            self.streams = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def configure(self, *args, **kwargs):
+            pass
+
+        async def stream_pcm16(self, *args, **kwargs):
+            events = (
+                [{"type": "response.created", "response": {"id": "target"}}, audio("target")]
+                if self.streams == 0
+                else tail
+            )
+            self.streams += 1
+            for event in events:
+                self.events.add(event, received_at_s=float(len(self.events.events)))
+
+        async def commit(self):
+            pass
+
+        async def close_session(self, **kwargs):
+            pass
+
+    async def wait_for(predicate, **kwargs):
+        assert predicate()
+
+    ref_audio = tmp_path / "reference.wav"
+    ref_audio.write_bytes(b"reference")
+    monkeypatch.setattr(driver, "RealtimeDuplexClient", Client)
+    monkeypatch.setattr(driver, "read_pcm16_wav", lambda path: b"\0\0")
+    monkeypatch.setattr(driver, "wait_for_condition", wait_for)
+    result = asyncio.run(
+        driver.run_server_vad_interrupt(
+            SimpleNamespace(
+                url="ws://localhost/v1/realtime",
+                model="test",
+                input_wav="initial.wav",
+                interrupt_wav="interrupt.wav",
+                ref_audio=str(ref_audio),
+                chunk_ms=200,
+                timeout_s=1,
+            )
+        )
+    )
+    assert result["ok"] is expected
+
+
+def test_minicpmo_5_5_resume_keeps_explicit_model():
+    demo = _load_demo_module()
+    multi = _load_multi_demo_module()
+    model = "openbmb/MiniCPM-o-5_5"
+    url = demo._url_with_model("ws://localhost:8099/v1/realtime?custom=1", model)
+    query = parse_qs(urlsplit(multi._with_resume_mode(url)).query)
+    assert query == {"duplex": ["1"], "model": [model], "resume": ["1"], "custom": ["1"]}
+
+
+def test_minicpmo_5_5_duplex_speech_preserves_session_overrides():
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+
+    demo = _load_demo_module()
+
+    event = demo._session_update_event(
+        SimpleNamespace(
+            model="openbmb/MiniCPM-o-5_5",
+            output_audio_format="pcm16",
+            short_ack_ms=1200,
+            session_id=None,
+            validation_mode="response-required",
+            temperature=None,
+            session_extra_body={"force_listen_count": 5, "ls_speak_threshold": 0.0},
+        )
+    )
+
+    config = DuplexSessionConfig.from_realtime(event["session"])
+    assert config.model == "openbmb/MiniCPM-o-5_5"
+    assert config.temperature == 0.0
+    assert config.extra_body["auto_response"] is True
+    assert config.extra_body["force_listen_count"] == 5
+    assert config.extra_body["ls_speak_threshold"] == 0.0
+
+
+def test_realtime_duplex_demo_force_listen_ms_tags_prefix_chunks_per_turn():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
+    from vllm_omni.protocol.realtime.audio_input import decode_audio_append
+    from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
+
+    demo = _load_demo_module()
+    pcm16 = b"\x01\x10" * (demo.PCM16_SAMPLE_RATE * 54 // 10)
+    frames = [base64.b64encode(b"\xff\xd8\xff\xd9" + bytes([i])).decode("ascii") for i in range(5)]
+
+    ws = _RecordingWebSocket(demo)
+    asyncio.run(
+        demo._send_pcm16(
+            ws,
+            pcm16,
+            chunk_ms=200,
+            realtime_delay=False,
+            frames_b64=frames,
+            force_listen_ms=5000,
+        )
+    )
+
+    assert [msg["audio_end_ms"] for msg in ws.messages] == [200 * (i + 1) for i in range(27)]
+    assert all(msg.get("force_listen") is True for msg in ws.messages[:25])
+    assert all("force_listen" not in msg for msg in ws.messages[25:])
+
+    audio_buffer = MiniCPMO45PcmAppendBuffer()
+    defaults = RealtimeInputDefaults()
+    op = 0
+    for _turn in range(2):
+        emitted: list[tuple[bool, list[str]]] = []
+        for msg in ws.messages:
+            decoded = decode_audio_append(msg, defaults=defaults)
+            op += 1
+            payload: dict[str, object] = {
+                "type": "audio",
+                "audio": base64.b64encode(decoded.audio).decode("ascii"),
+                "format": decoded.format,
+                "sample_rate_hz": decoded.sample_rate_hz,
+                "force_listen": bool(decoded.hints.get("force_listen", False)),
+                "is_speech": bool(decoded.is_speech),
+            }
+            if decoded.video_frames:
+                payload["video_frames"] = list(decoded.video_frames)
+            reservation = audio_buffer.prepare_append(
+                payload,
+                operation_id=f"op-{op}",
+                chunk_period_ms=1000,
+            )
+            if reservation is not None:
+                reservation.commit()
+                assert reservation.payload is not None
+                emitted.append(
+                    (
+                        bool(reservation.payload["force_listen"]),
+                        list(reservation.payload.get("video_frames") or []),
+                    )
+                )
+        op += 1
+        committed = audio_buffer.prepare_commit(operation_id=f"op-{op}", chunk_period_ms=1000)
+        committed.commit()
+        assert committed.payload is not None
+        emitted.append(
+            (
+                bool(committed.payload["force_listen"]),
+                list(committed.payload.get("video_frames") or []),
+            )
+        )
+        assert emitted == [(True, [frame]) for frame in frames] + [(False, [])]
+
+
+def test_realtime_duplex_demo_send_clean_turn_forwards_force_listen_ms(monkeypatch):
+    demo = _load_demo_module()
+    state = demo.DemoState()
+    forwarded: list[int] = []
+
+    async def fake_send_pcm16(*args, force_listen_ms: int = 0, **kwargs):
+        del args, kwargs
+        forwarded.append(force_listen_ms)
+        state.add({"type": "response.created", "response": {"id": "resp-1"}})
+        _add_response_transcript(state, "resp-1", transcript="ok", audio=True)
+
+    class FakeWebSocket:
+        async def send(self, payload):
+            del payload
+
+    monkeypatch.setattr(demo, "_send_pcm16", fake_send_pcm16)
+
+    response_id, outcome = asyncio.run(
+        demo._send_clean_turn(
+            FakeWebSocket(),
+            state,
+            b"\x01\x10" * 1600,
+            transcript="turn",
+            duration_ms=None,
+            chunk_ms=200,
+            timeout_s=0.1,
+            require_audio=True,
+            validation_mode="response-required",
+            force_listen_ms=5000,
+        )
+    )
+
+    assert (response_id, outcome) == ("resp-1", "speak")
+    assert forwarded == [5000]
+
+
+def test_realtime_duplex_demo_run_demo_forwards_turn_force_listen_ms(tmp_path, monkeypatch):
+    demo = _load_demo_module()
+    forwarded: list[int] = []
+
+    class FakeWebSocket:
+        def __init__(self):
+            self.inbox: asyncio.Queue[str] = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, payload):
+            event = demo.json.loads(payload)
+            if event.get("type") == "session.update":
+                await self.inbox.put(demo.json.dumps({"type": "session.created", "session": {"id": "sess-1"}}))
+            elif event.get("type") == "session.close":
+                await self.inbox.put(demo.json.dumps({"type": "session.closed"}))
+
+        async def recv(self):
+            return await self.inbox.get()
+
+    async def fake_send_clean_turn(ws, state, pcm16, *, force_listen_ms: int = 0, **kwargs):
+        del ws, pcm16, kwargs
+        forwarded.append(force_listen_ms)
+        response_id = f"resp-{len(forwarded)}"
+        state.add({"type": "response.created", "response": {"id": response_id}})
+        _add_response_transcript(state, response_id, transcript=f"reply {len(forwarded)}", audio=True)
+        return response_id, "speak"
+
+    monkeypatch.setattr(demo.websockets, "connect", lambda *args, **kwargs: FakeWebSocket())
+    monkeypatch.setattr(demo, "_read_wav_pcm16", lambda path: b"\x01\x10" * 1600)
+    monkeypatch.setattr(demo, "_send_clean_turn", fake_send_clean_turn)
+
+    args = SimpleNamespace(
+        url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-5_5",
+        input_wav=str(tmp_path / "in.wav"),
+        output_dir=str(tmp_path / "out"),
+        output_audio_format="pcm16",
+        chunk_ms=200,
+        first_turn_ms=1400,
+        turn_duration_ms=[0, 0],
+        first_turn_transcript="turn",
+        omit_transcript_hints=True,
+        realtime_input=False,
+        validation_mode="response-required",
+        temperature=0.0,
+        scenario="sequential",
+        require_audio=True,
+        short_ack_ms=350,
+        turns=2,
+        timeout_s=5.0,
+        model_policy_settle_ms=10,
+        session_extra_body={"ls_speak_threshold": 0.0},
+        turn_force_listen_ms=5000,
+    )
+    result = asyncio.run(demo.run_demo(args))
+
+    assert forwarded == [5000, 5000]
+    assert result["done_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("modalities", "reply_event", "should_pass"),
+    [
+        (("text",), {"type": "response.output_text.delta", "response_id": "r2", "delta": "hello"}, True),
+        (("text",), {"type": "response.output_text.delta", "response_id": "r2", "delta": "   "}, False),
+        (
+            ("text", "audio"),
+            {"type": "response.output_audio.delta", "response_id": "r2", "delta": "AQIDBA=="},
+            True,
+        ),
+    ],
+)
+def test_cancel_probe_validates_text_and_audio_modalities(monkeypatch, modalities, reply_event, should_pass):
+    from tests.e2e.online_serving import run_minicpmo_5_5_cancel as cancel_probe
+
+    scripted = [
+        {"type": "session.updated", "session": {"output_sample_rate_hz": 24000}},
+        {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}},
+        {"type": "response.done", "response": {"id": "r1", "status": "cancelled"}},
+        {"type": "response.created", "response": {"id": "r2", "status": "in_progress"}},
+        reply_event,
+        {"type": "response.done", "response": {"id": "r2", "status": "completed"}},
+    ]
+    recorded: dict[str, object] = {}
+
+    class _FakeClient:
+        def __init__(self, url, *, model, config, reconnect):
+            recorded["modalities"] = tuple(config.modalities)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def events(self):
+            for raw in scripted:
+                yield SimpleNamespace(raw=raw)
+
+        async def stream_pcm(self, pcm, *, chunk_ms, realtime):
+            return None
+
+        async def commit(self, *, create_response):
+            return None
+
+        async def cancel_response(self, response_id):
+            recorded["cancelled"] = response_id
+
+        async def close(self):
+            recorded["closed"] = True
+
+    monkeypatch.setattr(cancel_probe, "DuplexClient", _FakeClient)
+    monkeypatch.setattr(cancel_probe, "read_pcm16_wav", lambda path: b"\x00\x00")
+    args = argparse.Namespace(
+        url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-5_5",
+        question_wav=Path("q.wav"),
+        interrupt_wav=Path("i.wav"),
+    )
+    if should_pass:
+        asyncio.run(cancel_probe.probe(args, False, modalities=modalities))
+        assert recorded == {"modalities": modalities, "cancelled": "r1", "closed": True}
+    else:
+        with pytest.raises(AssertionError):
+            asyncio.run(cancel_probe.probe(args, False, modalities=modalities))
+
+
+@pytest.mark.parametrize(
+    ("loader", "required_argv"),
+    [
+        (_load_demo_module, ["--input-wav", "q.wav"]),
+        (
+            _load_pair_demo_module,
+            ["--input-wav-a", "a.wav", "--input-wav-b", "b.wav", "--output-dir-a", "oa", "--output-dir-b", "ob"],
+        ),
+        (_load_multi_demo_module, ["--input-wav", "q.wav"]),
+        (_load_soft_interrupt_demo_module, ["--input-wav", "q.wav", "--output-dir", "out"]),
+    ],
+    ids=["scenarios", "demo_pair", "multi_session", "soft_interrupt"],
+)
+def test_realtime_duplex_drivers_keep_4_5_default_and_accept_5_5(monkeypatch, loader, required_argv):
+    module = loader()
+    monkeypatch.setattr(sys, "argv", ["driver.py", *required_argv])
+    assert module.parse_args().model == "openbmb/MiniCPM-o-4_5"
+
+    monkeypatch.setattr(sys, "argv", ["driver.py", *required_argv, "--model", "openbmb/MiniCPM-o-5_5"])
+    assert module.parse_args().model == "openbmb/MiniCPM-o-5_5"

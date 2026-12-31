@@ -45,7 +45,7 @@ import json
 import logging
 import signal
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -55,17 +55,29 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import State
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
+from starlette.types import ASGIApp
 from starlette.websockets import WebSocketDisconnect
+from vllm.config.speech_to_text import SpeechToTextConfig
+from vllm.entrypoints.anthropic import api_router as anthropic_api_router
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
+from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingTranscription
 from vllm.exceptions import RetryableRequestError
+from vllm.model_executor import model_loader
+from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
-from vllm_omni.engine.omni_engine_base import OmniEngineBase
-from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
+from vllm_omni.entrypoints.openai import api_server, stores
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -79,6 +91,102 @@ class _FakeParallelConfig:
 @dataclass
 class _FakeVllmConfig:
     parallel_config: _FakeParallelConfig
+
+
+class _FakeModels:
+    def __init__(self, *args, **kwargs):
+        self.base_model_paths = kwargs.get("base_model_paths") or []
+
+    async def init_static_loras(self):
+        return None
+
+    def is_base_model(self, name: str) -> bool:
+        return any(model.name == name for model in self.base_model_paths)
+
+
+@pytest.fixture
+def multistage_handler(monkeypatch):
+    speech_kwargs = {}
+
+    class _FakeCtor:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+            self.warmup_calls = 0
+
+        def warmup(self):
+            self.warmup_calls += 1
+
+        def _has_ming3_talker_stage(self):
+            return False
+
+    class _FakeSpeech(_FakeCtor):
+        def __init__(self, *args, **kwargs):
+            speech_kwargs.update(kwargs)
+
+        _tts_model_type = None
+
+        async def warmup(self):
+            return None
+
+    monkeypatch.setattr(api_server, "load_chat_template", lambda *_a, **_k: None)
+    monkeypatch.setattr(api_server, "process_lora_modules", lambda modules, _defaults: modules or [])
+    monkeypatch.setattr(api_server, "OpenAIServingModels", _FakeModels)
+    monkeypatch.setattr(api_server, "OnlineRenderer", _FakeCtor)
+    monkeypatch.setattr(api_server, "OnlineDerenderer", _FakeCtor)
+    monkeypatch.setattr(api_server, "OpenAIServingResponses", _FakeCtor)
+    monkeypatch.setattr(api_server, "OmniOpenAIServingChat", _FakeCtor)
+    monkeypatch.setattr(api_server, "OmniOpenAIServingChatBatch", _FakeCtor)
+    monkeypatch.setattr(api_server, "OpenAIServingCompletion", _FakeCtor)
+    monkeypatch.setattr(api_server, "ServingPooling", _FakeCtor)
+    monkeypatch.setattr(api_server, "OpenAIServingEmbedding", _FakeCtor)
+    monkeypatch.setattr(api_server, "ServingClassification", _FakeCtor)
+    monkeypatch.setattr(api_server, "ServingScores", _FakeCtor)
+    monkeypatch.setattr(api_server, "ServingTokenization", _FakeCtor)
+    monkeypatch.setattr(api_server, "OpenAIServingTranscription", _FakeCtor)
+    monkeypatch.setattr(api_server, "OpenAIServingTranslation", _FakeCtor)
+    monkeypatch.setattr(api_server, "AnthropicServingMessages", _FakeCtor)
+    monkeypatch.setattr(api_server, "ServingTokens", _FakeCtor)
+    monkeypatch.setattr(api_server, "OmniOpenAIServingSpeech", _FakeSpeech)
+    monkeypatch.setattr(api_server, "OmniOpenAIServingAudioGenerate", _FakeCtor)
+    monkeypatch.setattr(api_server, "OmniStreamingSpeechHandler", _FakeCtor)
+    monkeypatch.setattr(api_server, "create_streaming_video_handler", lambda **_k: _marker("streaming_video"))
+    monkeypatch.setattr(api_server, "OmniOpenAIServingVideo", _FakeCtor)
+
+    return {"speech_kwargs": speech_kwargs}
+
+
+@pytest.fixture
+def diffusion_handler(monkeypatch):
+    speech_kwargs = {}
+
+    def _for_diffusion_factory(label: str):
+        def _factory(cls, *args, **kwargs):
+            return _marker(label)
+
+        return classmethod(_factory)
+
+    def _speech_factory(cls, *args, **kwargs):
+        speech_kwargs.update(kwargs)
+        return _marker("speech")
+
+    monkeypatch.setattr(api_server.OmniOpenAIServingChat, "for_diffusion", _for_diffusion_factory("chat"))
+    monkeypatch.setattr(api_server.OmniOpenAIServingChatBatch, "for_diffusion", _for_diffusion_factory("chat_batch"))
+    monkeypatch.setattr(
+        api_server.OmniOpenAIServingAudioGenerate,
+        "for_diffusion",
+        _for_diffusion_factory("audio_generate"),
+    )
+    monkeypatch.setattr(api_server.OmniOpenAIServingVideo, "for_diffusion", _for_diffusion_factory("video"))
+    monkeypatch.setattr(api_server.OmniStreamingVideoOutputHandler, "__init__", lambda self, *a, **k: None)
+    monkeypatch.setattr(api_server.OmniOpenAIServingSpeech, "for_diffusion", classmethod(_speech_factory))
+    monkeypatch.setattr(
+        api_server.ServingRealtimeRobotOpenPI,
+        "create_policy_server",
+        classmethod(lambda cls, *a, **k: _marker("openpi")),
+    )
+
+    return {"speech_kwargs": speech_kwargs}
 
 
 def test_omni_api_worker_sets_parent_death_signal_before_validation(mocker):
@@ -107,8 +215,19 @@ def test_omni_api_worker_sets_parent_death_signal_before_validation(mocker):
     ],
 )
 @pytest.mark.parametrize("tracing_mode", ["enabled", "disabled", "no-engine", "no-provider"])
+@pytest.mark.parametrize(
+    "robot_enabled,configured_size,expected_size",
+    [(False, None, None), (True, None, 64 * 1024 * 1024), (True, 4096, 4096)],
+)
 async def test_omni_run_server_worker_forwards_client_config(
-    monkeypatch, tracing_mode, disable_compression, uvicorn_kwargs, expected_kwargs
+    monkeypatch,
+    tracing_mode,
+    disable_compression,
+    uvicorn_kwargs,
+    expected_kwargs,
+    robot_enabled,
+    configured_size,
+    expected_size,
 ):
     import httpx
     from opentelemetry.sdk.trace import TracerProvider
@@ -124,6 +243,7 @@ async def test_omni_run_server_worker_forwards_client_config(
     exporter = InMemorySpanExporter()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     app = FastAPI()
+    app.state.openai_serving_realtime_robot = object() if robot_enabled else None
     app.add_middleware(CORSMiddleware, allow_origins=["http://client"])
 
     @app.get("/trace")
@@ -151,13 +271,14 @@ async def test_omni_run_server_worker_forwards_client_config(
     monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
 
     async def fake_storage_start(*, on_expire) -> None:
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         return None
 
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", fake_storage_start)
 
     async def fake_serve_http(app, **kwargs):
         assert app.state.api_server_count == 2
+        assert kwargs.get("ws_max_size") == expected_size
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
             for sampled in ("01", "00"):
                 parent = f"00-12345678901234567890123456789012-1234567890123456-{sampled}"
@@ -185,13 +306,83 @@ async def test_omni_run_server_worker_forwards_client_config(
     args = _minimal_args(model="dummy", disable_websocket_compression=disable_compression)
     config = {"client_count": 2, "client_index": 1, "stage_addresses": {}}
 
-    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args, config, **uvicorn_kwargs)
+    options = dict(uvicorn_kwargs) if configured_size is None else {**uvicorn_kwargs, "ws_max_size": configured_size}
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args, config, **options)
     assert captured["client_config"] is config
     spans = exporter.get_finished_spans()
     assert len(spans) == int(tracing_enabled)
     if tracing_enabled:
         assert spans[0].parent.span_id == int("1234567890123456", 16)
     provider.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disable_compression", "uvicorn_kwargs", "expected_deflate"),
+    [
+        (False, {}, False),
+        (False, {"ws_per_message_deflate": True}, True),
+        (True, {"ws_per_message_deflate": True}, False),
+    ],
+)
+async def test_omni_run_server_worker_disables_ws_deflate_by_default_for_duplex(
+    monkeypatch,
+    disable_compression,
+    uvicorn_kwargs,
+    expected_deflate,
+):
+    app = FastAPI()
+
+    class _FakeDuplexEngineClient(api_server.DuplexOmni):
+        weight_transfer_enabled = False
+
+        def __init__(self) -> None:
+            self.engine = SimpleNamespace(
+                tracer_provider=None,
+                duplex_frontend_group_count=0,
+            )
+            self._vllm_config = _FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0))
+
+        @property
+        def stage_configs(self):
+            return []
+
+        @property
+        def endpoint_restrictions(self):
+            return {}
+
+        def get_diffusion_od_config(self):
+            return None
+
+        async def get_vllm_config(self):
+            return self._vllm_config
+
+        async def get_supported_tasks(self) -> tuple[str, ...]:
+            return ("generate",)
+
+    @asynccontextmanager
+    async def fake_build_async_omni(*_args, **_kwargs):
+        yield _FakeDuplexEngineClient()
+
+    captured_kwargs: dict[str, object] = {}
+
+    async def fake_serve_http(_app, **kwargs):
+        captured_kwargs.update(kwargs)
+        task = asyncio.create_task(asyncio.sleep(0))
+        await asyncio.sleep(0)
+        return task
+
+    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
+    monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: app)
+    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda *, on_expire: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
+
+    args = _minimal_args(model="dummy", disable_websocket_compression=disable_compression)
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args, None, **uvicorn_kwargs)
+
+    assert captured_kwargs["ws_per_message_deflate"] is expected_deflate
 
 
 @pytest.mark.asyncio
@@ -311,6 +502,9 @@ def test_profiler_endpoints_detect_typed_stage_config():
 
 # Exact Omni router census on main. Update intentionally when routes change.
 _EXPECTED_ROUTER_ROUTES = {
+    ("GET", "/api/v1/models"),
+    ("WEBSOCKET", "/api/v1/session"),
+    ("WEBSOCKET", "/api/v1/session/{model_id:path}"),
     ("POST", "/v1/chat/completions"),
     ("POST", "/v1/chat/completions/batch"),
     ("POST", "/v1/audio/speech"),
@@ -324,8 +518,8 @@ _EXPECTED_ROUTER_ROUTES = {
     ("WEBSOCKET", "/v1/realtime/video"),
     ("WEBSOCKET", "/v1/realtime"),
     ("WEBSOCKET", "/v1/realtime/robot/openpi"),
-    ("WEBSOCKET", "/v1/duplex"),
     ("POST", "/v1/run"),
+    ("WEBSOCKET", "/v1/live/sessions"),
     ("POST", "/v1/realtime/sessions"),
     ("POST", "/v1/realtime/sessions/{session_id}/step"),
     ("POST", "/v1/realtime/sessions/{session_id}/reset"),
@@ -333,11 +527,17 @@ _EXPECTED_ROUTER_ROUTES = {
     ("GET", "/v1/realtime/sessions/{session_id}/status"),
     ("GET", "/health"),
     ("GET", "/v1/models"),
+    ("POST", "/v1/images"),
+    ("GET", "/v1/images"),
+    ("GET", "/v1/images/{job_id}"),
+    ("GET", "/v1/images/{job_id}/content"),
+    ("DELETE", "/v1/images/{job_id}"),
     ("POST", "/v1/images/generations"),
     ("POST", "/v1/images/edits"),
     ("POST", "/v1/images/segmentations"),
     ("POST", "/v1/videos/segmentations"),
     ("POST", "/v1/videos/depth"),
+    ("POST", "/v1/videos/bodies"),
     ("POST", "/v1/videos"),
     ("POST", "/v1/videos/sync"),
     ("GET", "/v1/videos"),
@@ -354,11 +554,21 @@ _EXPECTED_PROFILER_ROUTES = {
 
 # App-state keys that must remain available across refactor phases.
 # Presence is not enough: "not wired" is written as ``state.X = None``.
+_CAN_BE_NONE = {
+    "openai_serving_audio_generate",
+    "openai_serving_speech",
+    "openai_serving_video",
+    "openai_serving_realtime_robot",
+    "rl_rollout_serving",
+    "openai_serving_chat",
+    "openai_serving_chat_batch",
+}
 _DIFFUSION_APP_STATE_KEYS = {
     "engine_client",
     "log_stats",
     "args",
     "sleeping_stages",
+    "supported_tasks",
     "stage_configs",
     "vllm_config",
     "diffusion_engine",
@@ -374,6 +584,7 @@ _DIFFUSION_APP_STATE_KEYS = {
     "openai_streaming_speech",
     "openai_streaming_video",
     "openai_serving_realtime_robot",
+    "anthropic_serving_messages",
     "rl_rollout_serving",
     "run_serving",
     "enable_server_load_tracking",
@@ -383,15 +594,19 @@ _DIFFUSION_MUST_BE_NONE = {
     "vllm_config",
     "serving_tokenization",
     "openai_serving_duplex",
-    "openai_streaming_speech",
     "openai_streaming_video",
+    "openai_streaming_speech",
 }
-_DIFFUSION_MUST_BE_WIRED = _DIFFUSION_APP_STATE_KEYS - _DIFFUSION_MUST_BE_NONE
+_DIFFUSION_CAN_BE_NONE = _CAN_BE_NONE.copy()
+_DIFFUSION_CAN_BE_NONE.add("openai_streaming_video_output")
+_DIFFUSION_MUST_BE_WIRED = _DIFFUSION_APP_STATE_KEYS - _DIFFUSION_MUST_BE_NONE - _DIFFUSION_CAN_BE_NONE
+
 _MULTISTAGE_APP_STATE_KEYS = {
     "engine_client",
     "log_stats",
     "args",
     "sleeping_stages",
+    "supported_tasks",
     "stage_configs",
     "vllm_config",
     "openai_serving_models",
@@ -414,10 +629,11 @@ _MULTISTAGE_APP_STATE_KEYS = {
 # The OpenPI robot server is None unless the policy declares policy_server_config.
 _MULTISTAGE_MUST_BE_NONE = {
     "openai_serving_duplex",
-    "openai_serving_realtime_robot",
-    "rl_rollout_serving",
 }
-_MULTISTAGE_MUST_BE_WIRED = _MULTISTAGE_APP_STATE_KEYS - _MULTISTAGE_MUST_BE_NONE
+_MULTISTAGE_CAN_BE_NONE = _CAN_BE_NONE.copy()
+_MULTISTAGE_CAN_BE_NONE.add("openai_streaming_speech")
+_MULTISTAGE_CAN_BE_NONE.add("openai_streaming_video")
+_MULTISTAGE_MUST_BE_WIRED = _MULTISTAGE_APP_STATE_KEYS - _MULTISTAGE_MUST_BE_NONE - _MULTISTAGE_CAN_BE_NONE
 
 
 def _route_entries(routes) -> list[tuple[str, str]]:
@@ -518,6 +734,8 @@ def _minimal_args(**overrides) -> SimpleNamespace:
         shutdown_timeout=0,
         stage_configs_path=None,
         deploy_config=None,
+        stage_id=None,
+        omni_master_address=None,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -602,28 +820,113 @@ async def test_video_output_warmup_gates_http_startup(monkeypatch, warmup):
 class _FakeEngineClient:
     config_path: str | None = None
 
-    def __init__(self, *, stage_configs=None, endpoint_restrictions=None, vllm_config=None) -> None:
+    def __init__(
+        self,
+        *,
+        stage_configs=None,
+        endpoint_restrictions=None,
+        vllm_config=None,
+        supported_tasks=None,
+        session_only=False,
+    ) -> None:
         self.engine = object.__new__(OmniEngineBase)
         self.engine.tracer_provider = None
         self.stage_configs = stage_configs if stage_configs is not None else []
         self.endpoint_restrictions = endpoint_restrictions if endpoint_restrictions is not None else {}
-        self.model_config = SimpleNamespace()
+        self.session_only = session_only
+        self.model_config = None if session_only else SimpleNamespace()
         self.input_processor = object()
         self.renderer = object()
         self.errored = False
         self.vllm_config = vllm_config
+        self.supported_tasks = supported_tasks if supported_tasks is not None else ("generate",)
 
     async def get_vllm_config(self):
         return self.vllm_config
 
     async def get_supported_tasks(self) -> tuple[str, ...]:
-        return ("generate",)
+        return self.supported_tasks
 
     async def get_tokenizer(self):
         return SimpleNamespace(chat_template="dummy")
 
     async def check_health(self) -> None:
         return None
+
+
+async def _serve_assembled_app(
+    monkeypatch, engine_client: _FakeEngineClient, args: SimpleNamespace | None = None
+) -> ASGIApp:
+    """Run the real API server assembly on fakes and return the ASGI app it would serve."""
+    served: list[ASGIApp] = []
+
+    def fake_build_openai_app(args, supported_tasks):
+        # The upstream app carries vLLM's real /metrics routes.
+        app = FastAPI()
+        metrics_api_router.attach_router(app)
+        return app
+
+    @asynccontextmanager
+    async def fake_build_async_omni(*_args, **_kwargs):
+        yield engine_client
+
+    async def fake_omni_init_app_state(engine_client, state, args):
+        state.engine_client = engine_client
+
+    async def fake_serve_http(app, **_kwargs):
+        served.append(app)
+        task = asyncio.create_task(asyncio.sleep(0))
+        await asyncio.sleep(0)
+        return task
+
+    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda app, restrictions: None)
+    monkeypatch.setattr(api_server, "build_openai_app", fake_build_openai_app)
+    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
+    monkeypatch.setattr(api_server, "omni_init_app_state", fake_omni_init_app_state)
+    monkeypatch.setattr(
+        api_server,
+        "STORAGE_MANAGER",
+        SimpleNamespace(start=lambda *, on_expire: asyncio.sleep(0), stop=lambda: asyncio.sleep(0)),
+    )
+    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args or _minimal_args())
+    (app,) = served
+    return app
+
+
+_WORKER_EXIT_TIMEOUT_S = 10.0
+_TASK_CLEANUP_TIMEOUT_S = 2.0
+
+
+@asynccontextmanager
+async def _worker_watchdog(
+    worker: asyncio.Task[None],
+    *,
+    extra_tasks: Callable[[], Sequence[asyncio.Task[None] | None]] | None = None,
+    timeout: float = _WORKER_EXIT_TIMEOUT_S,
+    cleanup_timeout: float = _TASK_CLEANUP_TIMEOUT_S,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    async def await_worker() -> None:
+        done, pending = await asyncio.wait({worker}, timeout=timeout)
+        assert worker in done, f"worker task still pending after {timeout:.2f}s: {pending}"
+        await worker
+
+    try:
+        yield await_worker
+    finally:
+        tasks = [
+            task
+            for task in dict.fromkeys((worker, *(extra_tasks() if extra_tasks is not None else ())))
+            if task is not None
+        ]
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=cleanup_timeout)
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
 
 
 @pytest.mark.asyncio
@@ -633,6 +936,8 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     http_running = asyncio.Event()
     sock = _FakeSocket()
     close_socket = mocker.spy(sock, "close")
+    worker: asyncio.Task[None] | None = None
+    http_task: asyncio.Task[None] | None = None
 
     @asynccontextmanager
     async def build_engine(*_args, **_kwargs):
@@ -652,13 +957,14 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         return None
 
     async def start_storage(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         events.append("storage_started")
 
     async def stop_storage():
         events.append("storage_stopped")
 
     async def serve_http(_app, **_kwargs):
+        nonlocal http_task
         if exit_path == "http_start":
             raise RuntimeError("http_start failed")
 
@@ -667,10 +973,13 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
             if exit_path == "http_run":
                 raise RuntimeError("http_run failed")
             if exit_path == "cancelled":
+                assert worker is not None
+                asyncio.get_running_loop().call_soon(worker.cancel)
                 await asyncio.Future()
             events.append("http_finished")
 
-        return asyncio.create_task(run_http())
+        http_task = asyncio.create_task(run_http())
+        return http_task
 
     storage_start = mocker.AsyncMock(side_effect=start_storage)
     storage_stop = mocker.AsyncMock(side_effect=stop_storage)
@@ -683,16 +992,17 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     monkeypatch.setattr(api_server, "serve_http", serve_http)
 
     worker = asyncio.create_task(api_server.omni_run_server_worker("127.0.0.1:8000", sock, _minimal_args()))
-    if exit_path == "normal":
-        await asyncio.wait_for(worker, timeout=2)
-    elif exit_path == "cancelled":
-        await asyncio.wait_for(http_running.wait(), timeout=2)
-        worker.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await worker
-    else:
-        with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
-            await asyncio.wait_for(worker, timeout=2)
+    async with _worker_watchdog(worker, extra_tasks=lambda: (http_task,)) as await_worker:
+        if exit_path == "normal":
+            await await_worker()
+        elif exit_path == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await await_worker()
+            assert http_running.is_set()
+            assert http_task is not None and http_task.cancelled()
+        else:
+            with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
+                await await_worker()
 
     close_socket.assert_called_once_with()
     assert sock.closed
@@ -701,11 +1011,65 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         storage_start.assert_not_awaited()
         storage_stop.assert_not_awaited()
     else:
-        storage_start.assert_awaited_once_with(on_expire=api_server.VIDEO_STORE.remove_many)
+        storage_start.assert_awaited_once_with(on_expire=stores.JOB_STORE.remove_many)
         storage_stop.assert_awaited_once_with()
         assert events.index("storage_started") < events.index("storage_stopped") < events.index("engine_closed")
     if exit_path == "normal":
         assert events.index("http_finished") < events.index("storage_stopped")
+
+
+@pytest.mark.asyncio
+async def test_server_worker_watchdog_reports_pending_worker_within_deadline():
+    worker_started = asyncio.Event()
+    http_started = asyncio.Event()
+    cancel_started = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def hung_worker() -> None:
+        worker_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancel_started.set()
+            await release_cancel.wait()
+            raise
+
+    async def independent_http() -> None:
+        http_started.set()
+        await asyncio.Future()
+
+    worker = asyncio.create_task(hung_worker())
+    http_task = asyncio.create_task(independent_http())
+    watchdog_timeout = 0.05
+    cleanup_timeout = 0.05
+    loop = asyncio.get_running_loop()
+
+    try:
+        await asyncio.gather(worker_started.wait(), http_started.wait())
+        start = loop.time()
+        with pytest.raises(AssertionError, match="worker task still pending"):
+            async with _worker_watchdog(
+                worker,
+                extra_tasks=lambda: (http_task,),
+                timeout=watchdog_timeout,
+                cleanup_timeout=cleanup_timeout,
+            ) as await_worker:
+                await await_worker()
+
+        elapsed = loop.time() - start
+        assert elapsed < _TASK_CLEANUP_TIMEOUT_S
+        assert cancel_started.is_set()
+        assert not worker.done()
+        assert http_task.cancelled()
+    finally:
+        release_cancel.set()
+        if not cancel_started.is_set() and not worker.done():
+            worker.cancel()
+        if not http_task.done():
+            http_task.cancel()
+        await asyncio.gather(worker, http_task, return_exceptions=True)
+
+    assert worker.cancelled()
 
 
 def _marker(name: str):
@@ -850,7 +1214,7 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
         )
 
     async def fake_storage_start(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         captured["storage_started"] = True
 
     async def fake_storage_stop():
@@ -926,6 +1290,25 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
 
 
 @pytest.mark.asyncio
+async def test_session_only_frontend_starts_without_prefill_generation(monkeypatch) -> None:
+    @asynccontextmanager
+    async def build_engine(*_args, **_kwargs):
+        yield _FakeEngineClient(session_only=True)
+
+    async def serve_http(_app, **_kwargs):
+        return asyncio.create_task(asyncio.sleep(0))
+
+    monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: FastAPI())
+    monkeypatch.setattr(api_server, "build_async_omni", build_engine)
+    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "serve_http", serve_http)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda **_kwargs: asyncio.sleep(0))
+
+    args = _minimal_args()
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args)
+
+
+@pytest.mark.asyncio
 async def test_profiler_env_var_without_stage_config_warns_and_skips_routes(monkeypatch, caplog) -> None:
     """Lock the not-silent behavior when only ``VLLM_TORCH_PROFILER_DIR`` is set.
 
@@ -937,48 +1320,16 @@ async def test_profiler_env_var_without_stage_config_warns_and_skips_routes(monk
     alone, or if the migration warning stops being emitted.
     """
 
-    def fake_build_openai_app(args, supported_tasks):
-        return FastAPI()
-
-    @asynccontextmanager
-    async def fake_build_async_omni(*_args, **_kwargs):
-        # No stage declares profiler_config, so the gate must stay closed.
-        yield _FakeEngineClient(
-            stage_configs=[{"engine_args": {}}],
-            vllm_config=_FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0)),
-        )
-
-    async def fake_omni_init_app_state(engine_client, state, args):
-        state.engine_client = engine_client
-
-    captured: dict[str, object] = {}
-
-    async def fake_serve_http(app, **_kwargs):
-        captured["served_app"] = app
-        task = asyncio.create_task(asyncio.sleep(0))
-        await asyncio.sleep(0)
-        return task
-
     monkeypatch.setenv("VLLM_TORCH_PROFILER_DIR", "/tmp/omni-profiler-traces")
-    monkeypatch.setattr(api_server, "build_openai_app", fake_build_openai_app)
-    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
-    monkeypatch.setattr(api_server, "omni_init_app_state", fake_omni_init_app_state)
-    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda app, restrictions: None)
-
-    async def fake_storage_start(*, on_expire):
-        captured["storage_started"] = True
-
-    monkeypatch.setattr(
-        api_server,
-        "STORAGE_MANAGER",
-        SimpleNamespace(start=fake_storage_start, stop=lambda: asyncio.sleep(0)),
+    # No stage declares profiler_config, so the gate must stay closed.
+    engine_client = _FakeEngineClient(
+        stage_configs=[{"engine_args": {}}],
+        vllm_config=_FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0)),
     )
-    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
-
     with caplog.at_level(logging.WARNING):
-        await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args())
+        served = await _serve_assembled_app(monkeypatch, engine_client)
 
-    served_app = captured["served_app"]._inner  # type: ignore[attr-defined]
+    served_app = served._inner  # type: ignore[attr-defined]
     manifest = _route_manifest(served_app.routes)
     assert ("POST", "/start_profile") not in manifest
     assert ("POST", "/stop_profile") not in manifest
@@ -1072,37 +1423,7 @@ async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch
     Fails if HTTP requests lose ``request_timestamp``, or WebSocket scopes
     start getting stamped / mutated incorrectly.
     """
-    captured: dict[str, Any] = {}
-
-    def fake_build_openai_app(args, supported_tasks):
-        return FastAPI()
-
-    @asynccontextmanager
-    async def fake_build_async_omni(*_args, **_kwargs):
-        yield _FakeEngineClient()
-
-    async def fake_omni_init_app_state(engine_client, state, args):
-        state.engine_client = engine_client
-
-    async def fake_serve_http(app, **_kwargs):
-        captured["served_app"] = app
-        task = asyncio.create_task(asyncio.sleep(0))
-        await asyncio.sleep(0)
-        return task
-
-    monkeypatch.setattr(api_server, "build_openai_app", fake_build_openai_app)
-    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
-    monkeypatch.setattr(api_server, "omni_init_app_state", fake_omni_init_app_state)
-    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        api_server,
-        "STORAGE_MANAGER",
-        SimpleNamespace(start=lambda *, on_expire: asyncio.sleep(0), stop=lambda: asyncio.sleep(0)),
-    )
-    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
-
-    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args())
-    middleware = captured["served_app"]
+    middleware = await _serve_assembled_app(monkeypatch, _FakeEngineClient())
 
     http_scope: dict[str, Any] = {"type": "http", "state": {}}
     ws_scope: dict[str, Any] = {"type": "websocket"}
@@ -1129,6 +1450,22 @@ async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch
     assert "request_timestamp" not in ws_scope.get("state", {})
 
 
+@pytest.mark.asyncio
+async def test_single_stage_server_rejects_routes_other_than_run(monkeypatch) -> None:
+    """Ensure a server that runs one stage rejects other routes before they reach a handler."""
+    served = await _serve_assembled_app(monkeypatch, _FakeEngineClient(), _minimal_args(stage_id=0))
+    client = TestClient(served)
+
+    # The fake app state has no speech handler, so a 400 rather than a 500 means it was never reached.
+    speech = client.post("/v1/audio/speech", json={"input": "hello"})
+    assert speech.status_code == 400
+    assert "/v1/run" in speech.json()["error"]["message"]
+    assert client.get("/health").status_code == 200
+    assert client.get("/metrics").status_code == 200
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/v1/realtime"):
+        pass
+
+
 @pytest.mark.parametrize(
     ("path", "payload"),
     [
@@ -1140,7 +1477,6 @@ async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch
             "/v1/realtime/robot/openpi",
             {"type": "error", "error": "Robot policy not available", "code": "unsupported"},
         ),
-        ("/v1/duplex", {"type": "error", "error": "Duplex API is not available", "code": "unsupported"}),
     ],
 )
 def test_websocket_routes_emit_stable_unavailable_frames_and_close(path: str, payload: dict[str, str]) -> None:
@@ -1200,7 +1536,7 @@ async def test_realtime_route_defaults_to_configured_duplex_handler(
     assert calls == [expected_handler]
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 @pytest.mark.parametrize(
     ("replica_policy", "resume_supported", "reason"),
     [
@@ -1243,7 +1579,7 @@ def test_multi_api_duplex_reconnect_rejected_on_each_worker(
             assert exc.value.code == 1008
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: str) -> None:
     class SessionHandler:
         async def handle_realtime_session(self, websocket) -> None:
@@ -1266,15 +1602,16 @@ def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: 
 
 
 @pytest.mark.parametrize("count", [0, -1, True, "2"])
-def test_multi_api_duplex_invalid_topology_rejected(count: object) -> None:
+def test_multi_api_duplex_invalid_topology_rejected(count: object, mocker) -> None:
     app = FastAPI()
+    app.state.openai_serving_duplex = mocker.Mock()
     app.state.api_server_count = count
     app.state.engine_client = SimpleNamespace(
         duplex_session_config=SimpleNamespace(replica_policy="least_sessions"),
         duplex_capabilities=SimpleNamespace(supports_session_resume=False),
     )
     app.include_router(api_server.router)
-    with TestClient(app) as client, client.websocket_connect("/v1/duplex") as websocket:
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime?duplex=1") as websocket:
         error = websocket.receive_json()
         assert error["code"] == "multi_api_duplex_unsupported"
         assert "initialized API worker topology" in error["error"]
@@ -1311,7 +1648,7 @@ async def test_multi_api_nonduplex_realtime_bypasses_duplex_guard(monkeypatch, d
     assert calls == ["turn_based"]
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 @pytest.mark.parametrize("replica_policy", ["legacy", "least_sessions"])
 @pytest.mark.parametrize("resume_supported", [False, True])
 def test_single_api_duplex_session_still_reaches_handler(
@@ -1371,6 +1708,7 @@ def test_images_generation_without_engine_preserves_service_unavailable_error() 
     capability signal when bootstrap failed.
     """
     app = FastAPI()
+    app.state.supported_tasks = ("x2i",)
     raw_request = _request_for(app, method="POST", path="/v1/images/generations")
     request = api_server.ImageGenerationRequest(prompt="a cat", model="demo-model")
 
@@ -1395,6 +1733,7 @@ def test_images_generation_without_multistage_chat_handler_preserves_unavailable
     app.state.openai_serving_models = SimpleNamespace(base_model_paths=[SimpleNamespace(name="demo-model")])
     app.state.openai_serving_chat = None
     app.state.args = SimpleNamespace(max_generated_image_size=None)
+    app.state.supported_tasks = ("x2i",)
 
     raw_request = _request_for(app, method="POST", path="/v1/images/generations")
     request = api_server.ImageGenerationRequest(prompt="a cat", model="demo-model")
@@ -1422,6 +1761,24 @@ def test_speech_without_handler_preserves_not_found_http_error() -> None:
 
     assert exc_info.value.status_code == 404
     assert exc_info.value.detail == "The model does not support Speech API"
+
+
+def test_video_without_handler_preserves_unavailable_error() -> None:
+    app = FastAPI()
+    app.include_router(api_server.router)
+    app.state.api_server_count = 1
+    app.state.openai_serving_video = None
+    client = TestClient(app)
+
+    payload = {
+        "model": "demo-model",
+        "prompt": "A cinematic view of a futuristic city at sunset",
+    }
+
+    response = client.post("/v1/videos", data=payload)
+
+    assert response.status_code == 503
+    assert "Video generation handler not initialized." in response.json()["detail"]
 
 
 @pytest.mark.parametrize(
@@ -1462,6 +1819,68 @@ def test_chat_completion_raw_body_guards_reject_lax_types(field, value, detail) 
 def test_chat_completion_raw_body_guards_allow_null_defaults(raw_body) -> None:
     """Explicit JSON null keeps the upstream request model's default behavior."""
     api_server._validate_chat_completion_raw_body(raw_body)
+
+
+@pytest.mark.parametrize("mode", ["http", "sse", "batch"])
+@pytest.mark.parametrize(
+    ("max_tokens", "input_tokens", "parameter"),
+    [(9, 1, "max_tokens"), (1, 9, "input_tokens")],
+    ids=["output-limit", "input-limit"],
+)
+async def test_chat_completion_preprocessing_validation_returns_bad_request(
+    mocker, request: pytest.FixtureRequest, mode: str, max_tokens: int, input_tokens: int, parameter: str
+) -> None:
+    engine_client = mocker.MagicMock(errored=False, stage_configs=[])
+    engine_client.resolve_entry_stage_id.return_value = 0
+    model_config = engine_client.model_config
+    model_config.max_model_len = 8
+    model_config.multimodal_config = None
+    model_config.renderer_num_workers = 1
+    model_config.supports_multimodal_inputs = False
+    engine_client.vllm_config.model_config = model_config
+    engine_client.vllm_config.kv_transfer_config = None
+
+    renderer = HfRenderer(engine_client.vllm_config, tokenizer=None)
+    request.addfinalizer(renderer.shutdown)
+    mocker.patch.object(renderer, "get_tokenizer", return_value=mocker.Mock())
+    mocker.patch.object(renderer, "render_messages_async", return_value=([], {"prompt_token_ids": [1] * input_tokens}))
+    engine_client.renderer = renderer
+    models = OpenAIServingModels(engine_client, [BaseModelPath(name="demo-model", model_path="unused")])
+    online_renderer = mocker.Mock()
+    online_renderer.validate_chat_template.return_value = None
+
+    path = "/v1/chat/completions"
+    messages = [{"role": "user", "content": "hello"}]
+    body = {"model": "demo-model", "messages": messages, "max_tokens": max_tokens, "stream": mode == "sse"}
+    serving_class = api_server.OmniOpenAIServingChat
+    state_key = "openai_serving_chat"
+    if mode == "batch":
+        path += "/batch"
+        body["messages"] = [messages]
+        serving_class = api_server.OmniOpenAIServingChatBatch
+        state_key = "openai_serving_chat_batch"
+
+    app = FastAPI()
+    app.state.args = Namespace(log_error_stack=False)
+    handler = serving_class(
+        engine_client,
+        models,
+        response_role="assistant",
+        online_renderer=online_renderer,
+        request_logger=None,
+    )
+    setattr(app.state, state_key, handler)
+    init_exception_handler(app)
+    app.include_router(api_server.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["type"] == "BadRequestError"
+    assert error["param"] == parameter
+    assert error["code"] == 400
+    engine_client.generate.assert_not_called()
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
@@ -1607,7 +2026,7 @@ def test_engine_dead_error_handler_registered_returns_json(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pure_diffusion_app_state_key_snapshot(monkeypatch) -> None:
+async def test_pure_diffusion_app_state_key_snapshot(diffusion_handler) -> None:
     """Lock pure-diffusion ``app.state`` keys after init, including live vs None.
 
     Fails if bootstrap drops keys route owners still read (e.g. video/speech/
@@ -1616,28 +2035,6 @@ async def test_pure_diffusion_app_state_key_snapshot(monkeypatch) -> None:
     """
     stage = SimpleNamespace(stage_type="diffusion", engine_args={})
     engine = _FakeEngineClient(stage_configs=[stage])
-
-    def _for_diffusion_factory(label: str):
-        def _factory(cls, *args, **kwargs):
-            return _marker(label)
-
-        return classmethod(_factory)
-
-    monkeypatch.setattr(api_server.OmniOpenAIServingChat, "for_diffusion", _for_diffusion_factory("chat"))
-    monkeypatch.setattr(api_server.OmniOpenAIServingChatBatch, "for_diffusion", _for_diffusion_factory("chat_batch"))
-    monkeypatch.setattr(
-        api_server.OmniOpenAIServingAudioGenerate,
-        "for_diffusion",
-        _for_diffusion_factory("audio_generate"),
-    )
-    monkeypatch.setattr(api_server.OmniOpenAIServingVideo, "for_diffusion", _for_diffusion_factory("video"))
-    monkeypatch.setattr(api_server.OmniStreamingVideoOutputHandler, "__init__", lambda self, *a, **k: None)
-    monkeypatch.setattr(api_server.OmniOpenAIServingSpeech, "for_diffusion", _for_diffusion_factory("speech"))
-    monkeypatch.setattr(
-        api_server.ServingRealtimeRobotOpenPI,
-        "create_policy_server",
-        classmethod(lambda cls, *a, **k: _marker("openpi")),
-    )
 
     state = State()
     await api_server.omni_init_app_state(
@@ -1653,44 +2050,49 @@ async def test_pure_diffusion_app_state_key_snapshot(monkeypatch) -> None:
         must_be_none=_DIFFUSION_MUST_BE_NONE,
     )
     assert state.diffusion_engine is engine
+    assert isinstance(state.anthropic_serving_messages, api_server._UnsupportedAnthropicMessages)
+
+
+def test_pure_diffusion_anthropic_routes_reject_with_501(caplog) -> None:
+    """Both Anthropic routes must answer 501 instead of raising AttributeError."""
+    app = FastAPI()
+    app.state.anthropic_serving_messages = api_server._UnsupportedAnthropicMessages()
+    # Pure-diffusion init leaves these None; the routes must not depend on them.
+    app.state.serving_tokenization = None
+    anthropic_api_router.attach_router(app)
+
+    messages_payload = {
+        "model": "demo-diffusion",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    count_tokens_payload = {"model": "demo-diffusion", "messages": messages_payload["messages"]}
+
+    with caplog.at_level(logging.ERROR), TestClient(app, raise_server_exceptions=False) as client:
+        messages_response = client.post("/v1/messages", json=messages_payload)
+        count_tokens_response = client.post("/v1/messages/count_tokens", json=count_tokens_payload)
+
+    for response in (messages_response, count_tokens_response):
+        assert response.status_code == 501
+        payload = response.json()
+        assert payload["type"] == "error"
+        assert payload["error"]["type"] == "api_error"
+        assert "not supported" in payload["error"]["message"]
+
+    # Returning the error keeps the router's exception logging quiet.
+    assert "Error in create_messages" not in caplog.text
+    assert "Error in count_tokens" not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_pure_diffusion_speech_forwards_media_access_args(monkeypatch, tmp_path) -> None:
+async def test_diffusion_speech_extra_args(diffusion_handler, tmp_path) -> None:
     stage = SimpleNamespace(stage_type="diffusion", engine_args={})
-    engine = _FakeEngineClient(stage_configs=[stage])
+    engine = _FakeEngineClient(stage_configs=[stage], supported_tasks=("speech",))
     base = tmp_path / "base.yaml"
     base.write_text("speech_cache:\n  resolve_max_bytes: 1234\n  speaker_max_bytes: 0\n")
     deploy = tmp_path / "deploy.yaml"
     deploy.write_text("base_config: base.yaml\nspeech_cache:\n  resolve_max_entries: 17\n")
     engine.config_path = str(deploy)
-    speech_kwargs = {}
-
-    def _for_diffusion_factory(label: str):
-        def _factory(cls, *args, **kwargs):
-            return _marker(label)
-
-        return classmethod(_factory)
-
-    def _speech_factory(cls, *args, **kwargs):
-        speech_kwargs.update(kwargs)
-        return _marker("speech")
-
-    monkeypatch.setattr(api_server.OmniOpenAIServingChat, "for_diffusion", _for_diffusion_factory("chat"))
-    monkeypatch.setattr(api_server.OmniOpenAIServingChatBatch, "for_diffusion", _for_diffusion_factory("chat_batch"))
-    monkeypatch.setattr(
-        api_server.OmniOpenAIServingAudioGenerate,
-        "for_diffusion",
-        _for_diffusion_factory("audio_generate"),
-    )
-    monkeypatch.setattr(api_server.OmniOpenAIServingVideo, "for_diffusion", _for_diffusion_factory("video"))
-    monkeypatch.setattr(api_server.OmniStreamingVideoOutputHandler, "__init__", lambda self, *a, **k: None)
-    monkeypatch.setattr(api_server.OmniOpenAIServingSpeech, "for_diffusion", classmethod(_speech_factory))
-    monkeypatch.setattr(
-        api_server.ServingRealtimeRobotOpenPI,
-        "create_policy_server",
-        classmethod(lambda cls, *a, **k: _marker("openpi")),
-    )
 
     state = State()
     await api_server.omni_init_app_state(
@@ -1702,9 +2104,40 @@ async def test_pure_diffusion_speech_forwards_media_access_args(monkeypatch, tmp
         ),
     )
 
-    assert speech_kwargs["allowed_local_media_path"] == "/allowed/media"
-    assert speech_kwargs["allowed_media_domains"] == ["media.example.com"]
-    config = speech_kwargs["speech_cache_config"]
+    assert diffusion_handler["speech_kwargs"]["allowed_local_media_path"] == "/allowed/media"
+    assert diffusion_handler["speech_kwargs"]["allowed_media_domains"] == ["media.example.com"]
+    config = diffusion_handler["speech_kwargs"]["speech_cache_config"]
+    assert config.resolve_max_bytes == 1234
+    assert config.resolve_max_entries == 17
+    assert config.speaker_max_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_multistage_speech_extra_args(multistage_handler, tmp_path) -> None:
+    engine = _FakeEngineClient(
+        stage_configs=[object(), object()],
+        vllm_config=SimpleNamespace(
+            lora_config=None,
+            model_config=SimpleNamespace(),
+            parallel_config=SimpleNamespace(_api_process_rank=0),
+        ),
+        supported_tasks=("speech",),
+    )
+
+    base = tmp_path / "base.yaml"
+    base.write_text("speech_cache:\n  resolve_max_bytes: 1234\n  speaker_max_bytes: 0\n")
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text("base_config: base.yaml\nspeech_cache:\n  resolve_max_entries: 17\n")
+    engine.config_path = str(deploy)
+
+    state = State()
+    await api_server.omni_init_app_state(
+        engine,
+        state,
+        _minimal_args(),
+    )
+
+    config = multistage_handler["speech_kwargs"]["speech_cache_config"]
     assert config.resolve_max_bytes == 1234
     assert config.resolve_max_entries == 17
     assert config.speaker_max_bytes == 0
@@ -1715,7 +2148,7 @@ async def test_pure_diffusion_speech_forwards_media_access_args(monkeypatch, tmp
 @pytest.mark.parametrize("supported_tasks", [("generate",), ("embed",)])
 @pytest.mark.parametrize("policy_server", [False, True])
 async def test_multistage_app_state_key_snapshot(
-    monkeypatch, mocker, tmp_path, supported_tasks, ming3, policy_server
+    multistage_handler, monkeypatch, mocker, supported_tasks, ming3, policy_server
 ) -> None:
     """Lock multi-stage ``app.state`` keys after init, including live vs None.
 
@@ -1724,6 +2157,14 @@ async def test_multistage_app_state_key_snapshot(
     handler never wired” failure mode. A multi-stage robot policy (one that
     declares ``policy_server_config``) also gets the OpenPI server.
     """
+    if ming3 or ming3 == "tts":
+        extra_supported_task = ("speech",)
+        supported_tasks += extra_supported_task
+    mocked_value = ming3 is True
+    mocker.patch.object(api_server.OmniOpenAIServingChat, "_has_ming3_talker_stage", return_value=mocked_value)
+    if ming3 == "tts":
+        mocker.patch.object(api_server.OmniOpenAIServingSpeech, "_tts_model_type", new="ming3_audio_tts")
+
     engine = _FakeEngineClient(
         stage_configs=[object(), object()],
         vllm_config=SimpleNamespace(
@@ -1731,65 +2172,9 @@ async def test_multistage_app_state_key_snapshot(
             model_config=SimpleNamespace(),
             parallel_config=SimpleNamespace(_api_process_rank=0),
         ),
+        supported_tasks=supported_tasks,
     )
-    mocker.patch.object(engine, "get_supported_tasks", return_value=supported_tasks)
 
-    class _FakeModels:
-        def __init__(self, *args, **kwargs):
-            self.base_model_paths = kwargs.get("base_model_paths") or []
-
-        async def init_static_loras(self):
-            return None
-
-    class _FakeCtor:
-        def __init__(self, *args, **kwargs):
-            self.args = args
-            self.kwargs = kwargs
-            self.warmup_calls = 0
-
-        def _has_ming3_talker_stage(self):
-            return ming3 is True
-
-        def warmup(self):
-            self.warmup_calls += 1
-
-    deploy = tmp_path / "deploy.yaml"
-    deploy.write_text("speech_cache:\n  resolve_max_bytes: 1024\n  speaker_max_bytes: 8\n")
-    engine.config_path = str(deploy)
-    speech_kwargs = {}
-
-    class _FakeSpeech(_FakeCtor):
-        def __init__(self, *args, **kwargs):
-            speech_kwargs.update(kwargs)
-
-        _tts_model_type = "ming3_audio_tts" if ming3 == "tts" else None
-
-        async def warmup(self):
-            return None
-
-    monkeypatch.setattr(api_server, "load_chat_template", lambda *_a, **_k: None)
-    monkeypatch.setattr(api_server, "process_lora_modules", lambda modules, _defaults: modules or [])
-    monkeypatch.setattr(api_server, "OpenAIServingModels", _FakeModels)
-    monkeypatch.setattr(api_server, "OnlineRenderer", _FakeCtor)
-    monkeypatch.setattr(api_server, "OnlineDerenderer", _FakeCtor)
-    monkeypatch.setattr(api_server, "OpenAIServingResponses", _FakeCtor)
-    monkeypatch.setattr(api_server, "OmniOpenAIServingChat", _FakeCtor)
-    monkeypatch.setattr(api_server, "OmniOpenAIServingChatBatch", _FakeCtor)
-    monkeypatch.setattr(api_server, "OpenAIServingCompletion", _FakeCtor)
-    monkeypatch.setattr(api_server, "ServingPooling", _FakeCtor)
-    monkeypatch.setattr(api_server, "OpenAIServingEmbedding", _FakeCtor)
-    monkeypatch.setattr(api_server, "ServingClassification", _FakeCtor)
-    monkeypatch.setattr(api_server, "ServingScores", _FakeCtor)
-    monkeypatch.setattr(api_server, "ServingTokenization", _FakeCtor)
-    monkeypatch.setattr(api_server, "OpenAIServingTranscription", _FakeCtor)
-    monkeypatch.setattr(api_server, "OpenAIServingTranslation", _FakeCtor)
-    monkeypatch.setattr(api_server, "AnthropicServingMessages", _FakeCtor)
-    monkeypatch.setattr(api_server, "ServingTokens", _FakeCtor)
-    monkeypatch.setattr(api_server, "OmniOpenAIServingSpeech", _FakeSpeech)
-    monkeypatch.setattr(api_server, "OmniOpenAIServingAudioGenerate", _FakeCtor)
-    monkeypatch.setattr(api_server, "OmniStreamingSpeechHandler", _FakeCtor)
-    monkeypatch.setattr(api_server, "create_streaming_video_handler", lambda **_k: _marker("streaming_video"))
-    monkeypatch.setattr(api_server, "OmniOpenAIServingVideo", _FakeCtor)
     from unittest.mock import AsyncMock
 
     register = AsyncMock()
@@ -1803,9 +2188,7 @@ async def test_multistage_app_state_key_snapshot(
 
     state = State()
     await api_server.omni_init_app_state(engine, state, _minimal_args(log_error_stack=True))
-    assert speech_kwargs["speech_cache_config"].resolve_max_bytes == 1024
-    assert speech_kwargs["speech_cache_config"].resolve_max_entries == 2048
-    assert speech_kwargs["speech_cache_config"].speaker_max_bytes == 8
+
     if (ming3 is True and "generate" in supported_tasks) or ming3 == "tts":
         register.assert_awaited_once()
         assert register.call_args.args[0] is state.openai_serving_speech
@@ -1817,17 +2200,12 @@ async def test_multistage_app_state_key_snapshot(
     else:
         register.assert_not_awaited()
 
-    disabled = (
-        set()
-        if "generate" in supported_tasks
-        else {"openai_serving_chat", "openai_serving_chat_batch", "openai_streaming_video"}
-    )
     robot = {"openai_serving_realtime_robot"} if policy_server else set()
     _assert_app_state_snapshot(
         state,
         expected_keys=_MULTISTAGE_APP_STATE_KEYS,
-        must_be_wired=(_MULTISTAGE_MUST_BE_WIRED | robot) - disabled,
-        must_be_none=(_MULTISTAGE_MUST_BE_NONE - robot) | disabled,
+        must_be_wired=(_MULTISTAGE_MUST_BE_WIRED | robot),
+        must_be_none=(_MULTISTAGE_MUST_BE_NONE - robot),
     )
     assert state.online_renderer.kwargs["log_error_stack"] is True
     assert state.online_renderer.warmup_calls == 1
@@ -1840,6 +2218,134 @@ async def test_multistage_app_state_key_snapshot(
         assert state.openai_serving_responses.args[2] is state.online_renderer
     else:
         assert state.openai_serving_responses is None
+
+
+def test_hy_simulmt_realtime_activates_from_app_startup(multistage_handler, monkeypatch):
+    engine = _FakeEngineClient(stage_configs=[object()], supported_tasks=("generate",))
+    engine.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["HYV3SpeechForCausalLM"]),
+        get_diff_sampling_param=dict,
+    )
+    model = SimpleNamespace(
+        supports_segment_timestamp=False,
+        get_speech_to_text_config=lambda config, task: SpeechToTextConfig(),
+        get_streaming_post_processor_cls=lambda: None,
+    )
+    monkeypatch.setattr(model_loader, "get_model_cls", lambda config: model)
+    monkeypatch.setattr(api_server, "OpenAIServingTranscription", OpenAIServingTranscription)
+    app = FastAPI()
+    args = _minimal_args()
+    asyncio.run(api_server.omni_init_app_state(engine, app.state, args))
+    assert isinstance(app.state.openai_serving_transcription, OpenAIServingTranscription)
+    assert app.state.openai_serving_translation is None
+    app.add_api_websocket_route("/v1/realtime", api_server.realtime_websocket)
+    try:
+        with TestClient(app) as client, client.websocket_connect(f"/v1/realtime?model={args.model}") as ws:
+            assert ws.receive_json()["type"] == "session.created"
+            ws.send_json({"type": "session.update", "session": {"translation": {"language": "en"}}})
+            assert ws.receive_json()["type"] == "session.updated"
+    finally:
+        app.state.openai_serving_transcription.shutdown()
+
+
+_CHAT_HANDLERS = {"openai_serving_chat", "openai_serving_chat_batch"}
+_MODALITY_HANDLERS = _CHAT_HANDLERS | {
+    "openai_serving_speech",
+    "openai_serving_audio_generate",
+    "openai_serving_video",
+    "openai_streaming_speech",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tasks", "wired"),
+    [
+        (("generate",), _CHAT_HANDLERS),
+        (("x2i",), _CHAT_HANDLERS),
+        (("speech",), {"openai_serving_speech"}),
+        (("audio_generate",), {"openai_serving_audio_generate"}),
+        (("x2v",), {"openai_serving_video", "openai_streaming_video_output"}),
+    ],
+)
+async def test_diffusion_supported_tasks_set_handlers(diffusion_handler, tasks, wired):
+    engine = _FakeEngineClient(stage_configs=[SimpleNamespace(stage_type="diffusion")], supported_tasks=tasks)
+    state = State()
+    await api_server.omni_init_app_state(engine, state, _minimal_args())
+
+    _assert_app_state_snapshot(
+        state,
+        expected_keys=_DIFFUSION_APP_STATE_KEYS,
+        must_be_wired=_DIFFUSION_MUST_BE_WIRED | wired,
+        must_be_none=_DIFFUSION_MUST_BE_NONE | ((_MODALITY_HANDLERS | {"openai_streaming_video_output"}) - wired),
+    )
+    assert state.supported_tasks == frozenset(tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tasks", "wired"),
+    [
+        (("generate",), _CHAT_HANDLERS),
+        (("x2i",), _CHAT_HANDLERS),
+        (("speech",), {"openai_serving_speech", "openai_streaming_speech"}),
+        (("audio_generate",), {"openai_serving_audio_generate"}),
+        (("x2v",), {"openai_serving_video"}),
+    ],
+)
+async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired):
+    engine = _FakeEngineClient(
+        stage_configs=[object(), object()],
+        vllm_config=SimpleNamespace(
+            lora_config=None,
+            model_config=SimpleNamespace(),
+            parallel_config=SimpleNamespace(_api_process_rank=0),
+        ),
+        supported_tasks=tasks,
+    )
+    state = State()
+    await api_server.omni_init_app_state(engine, state, _minimal_args())
+
+    _assert_app_state_snapshot(
+        state,
+        expected_keys=_MULTISTAGE_APP_STATE_KEYS,
+        must_be_wired=_MULTISTAGE_MUST_BE_WIRED | wired,
+        must_be_none=_MULTISTAGE_MUST_BE_NONE | (_MODALITY_HANDLERS - wired),
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_class", "expected_task"),
+    [
+        ("StableAudioPipeline", "audio_generate"),
+        ("StableAudio3Pipeline", "audio_generate"),
+        ("LTX2TextToAudioPipeline", "audio_generate"),
+        ("OmniVoicePipeline", "speech"),
+    ],
+)
+def test_diffusion_audio_tasks_distinguish_speech_and_sound(model_class, expected_task):
+    config = StageConfigFactory.create_typed_default_diffusion("test-model", {"model_class_name": model_class})
+    assert config.stage_configs[0].final_output_type == "audio"
+    assert _derive_supported_tasks(config.stage_configs) == (expected_task,)
+
+
+def test_flux_does_not_initialize_speech_handler(diffusion_handler):
+    model = "black-forest-labs/FLUX.2-klein-4B"
+    config = StageConfigFactory.create_typed_default_diffusion(model, {"model_class_name": "Flux2KleinPipeline"})
+    tasks = _derive_supported_tasks(config.stage_configs)
+    assert tasks == ("x2i",)
+    engine = _FakeEngineClient(stage_configs=config.stage_configs, supported_tasks=tasks)
+    app = FastAPI()
+    app.include_router(api_server.router)
+    asyncio.run(api_server.omni_init_app_state(engine, app.state, _minimal_args(model=model)))
+
+    assert app.state.openai_serving_speech is None
+    assert app.state.openai_serving_audio_generate is None
+    assert app.state.openai_serving_chat is not None
+    with TestClient(app) as client:
+        response = client.post("/v1/audio/speech", json={"model": model, "input": "Hello", "voice": "default"})
+    assert response.status_code == 404
+    assert "The model does not support Speech API" in response.text
 
 
 @pytest.mark.parametrize("count", [None, 0, -1, "2", True])
@@ -1901,6 +2407,7 @@ def test_api_topology_rejects_inconsistent_launch(requested, config):
         ("GET", "/v1/videos"),
         ("GET", "/v1/videos/job"),
         ("GET", "/v1/videos/job/content"),
+        ("GET", "/v1/videos/job/content?variant=lidar"),
         ("DELETE", "/v1/videos/job"),
     ],
 )

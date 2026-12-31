@@ -29,6 +29,8 @@ class ExactProjectionCache:
     and TP behavior. Parameter/buffer versions guard reuse, and TP ranks vote
     before skipping collectives. Call :meth:`clear` for adapter/configuration
     changes or model moves. Gradient-enabled and compiled execution bypass reuse.
+    A caller that already knows the conditioning values exactly passes them to
+    :meth:`prepare` instead of paying a device-to-host hash of the embedding.
 
     Each cache belongs to one model instance executing forwards serially. It
     retains a bounded subset across requests, so it is independent of the
@@ -41,10 +43,10 @@ class ExactProjectionCache:
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("Projection cache budget must be a nonnegative byte count")
         self.max_bytes = max_bytes
-        self._entries: dict[tuple[str, str, tuple[Any, ...]], tuple[Any, torch.Tensor, int]] = {}
+        self._entries: dict[tuple[Any, str, tuple[Any, ...]], tuple[Any, torch.Tensor, int]] = {}
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
-        self._key: str | None = None
+        self._key: Any | None = None
         self.hits = self.misses = 0
 
     def clear(self) -> None:
@@ -53,12 +55,29 @@ class ExactProjectionCache:
         self._input = None
         self._key = None
 
-    def prepare(self, embedding: torch.Tensor) -> None:
+    def prepare(
+        self,
+        embedding: torch.Tensor,
+        *,
+        key: Any | None = None,
+        digest: str | None = None,
+    ) -> None:
+        """Start one request or denoising step for ``embedding``.
+
+        ``key`` identifies the conditioning values for a caller that derived
+        them on the host, including a precomputed digest. Passing it skips
+        hashing the tensor, which would copy it to the host and synchronize the
+        device inside a step. It must change whenever ``embedding`` would.
+        ``digest`` is the spelling #11790 introduced for a precomputed digest
+        and stays accepted for callers that already hold one.
+        """
+        if key is None:
+            key = digest
         self._input = None
         self._key = None
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
-        self._key = tensor_digest(embedding)
+        self._key = key if key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
 
     @staticmethod
@@ -146,8 +165,18 @@ class ExactProjectionCache:
         )
         if value is None:
             value = compute()
-        if cached is not None:
-            self._bytes -= self._entries.pop(key)[2]
+        self._store(key, signature, value)
+        return value
+
+    def _store(
+        self,
+        key: tuple[Any, str, tuple[Any, ...]],
+        signature: tuple[Any, ...] | None,
+        value: torch.Tensor,
+    ) -> None:
+        previous = self._entries.pop(key, None)
+        if previous is not None:
+            self._bytes -= previous[2]
         size = value.numel() * value.element_size()
         if signature is not None and self._bytes + size <= self.max_bytes:
             # Retain a reusable subset when a long denoising schedule exceeds
@@ -156,7 +185,6 @@ class ExactProjectionCache:
             # Own the cached storage even if a provider returns workspace views.
             self._entries[key] = (signature, value.detach().clone(), size)
             self._bytes += size
-        return value
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         """Return a validated TP1 projection, or None to execute the original.

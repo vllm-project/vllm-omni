@@ -941,7 +941,7 @@ async def test_asr_uses_bounded_memory_and_preserves_initial_instruction(monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drop_oldest_visual", [False, True])
 async def test_asr_evicts_memory_blocks_before_rebudgeting_history(monkeypatch, drop_oldest_visual):
-    from vllm_omni.experimental.fullduplex.joyvl.decision.prompts import VIDEO_HISTORY_HEADER
+    from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import VIDEO_HISTORY_HEADER
 
     h = await open_joyai(asr=True, modalities=("text",))
     try:
@@ -977,7 +977,7 @@ async def test_asr_evicts_memory_blocks_before_rebudgeting_history(monkeypatch, 
                 {"role": "system", "content": context["system"]},
                 {"role": "user", "content": retained_memory},
                 {"role": "user", "content": instruction},
-                *context["history"][-2:],
+                *({"role": item["role"], "content": item["content"]} for item in context["history"][-2:]),
                 {
                     "role": "user",
                     "content": [{"type": "text", "text": f"{joyai_bridge.USER_QUERY_HEADER}\n{transcript}"}],

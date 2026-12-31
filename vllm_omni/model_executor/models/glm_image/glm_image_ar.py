@@ -68,7 +68,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
     SupportsPP,
 )
-from vllm.model_executor.models.qwen2 import Qwen2MLP as GlmImageTextMLP
+from vllm.model_executor.models.qwen3 import Qwen3MLP as GlmImageTextMLP
 from vllm.model_executor.models.utils import (
     WeightsMapper,
     make_empty_intermediate_tensors_factory,

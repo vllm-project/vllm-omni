@@ -3,19 +3,49 @@
 """CPU dispatch/state tests. Fake NPU routing here is not hardware validation."""
 
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs as wrapper_module
+from tests.helpers.stage_config import get_deploy_config_path
 from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _config, _forward, _info, _model
-from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import (
+from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import WholeEulerCFMGraphWrapper
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
     BatchedToken2WavState,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav, _WorkItem
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize(
+    ("platform", "enable_fp16", "expected"),
+    [("npu", False, False), ("npu", True, True), ("cuda", False, None)],
+    ids=["npu-default-fp32", "npu-explicit-fp16", "cuda-no-npu-flag"],
+)
+def test_cfm_npu_float16_deploy_default(platform, enable_fp16, expected, tmp_path):
+    base = load_path = Path(get_deploy_config_path("minicpmo_4_5.yaml"))
+    if enable_fp16:
+        load_path = tmp_path / "fp16.yaml"
+        load_path.write_text(
+            f'base_config: "{base.as_posix()}"\n'
+            "platforms:\n"
+            "  npu:\n"
+            "    connectors:\n"
+            "      connector_of_shared_memory:\n"
+            "        extra:\n"
+            "          cfm_npu_float16: true\n",
+            encoding="utf-8",
+        )
+    deploy = _apply_platform_overrides(load_deploy_config(load_path), platform=platform)
+    extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert extra.get("cfm_npu_float16") is expected
+    assert extra["cfm_npu_cross_reference_batching"] is True
 
 
 def _voice_prompt(path):
@@ -367,7 +397,7 @@ def test_epoch_policy_is_preserved(cross_turn):
 
 def _prepared_rows():
     _, core, _ = _candidate()
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
     # A standalone CPU adapter avoids the fake graph while creating fixtures.
     backend = BatchedToken2Wav(core)
@@ -467,12 +497,37 @@ def test_direct_dispatch_routes_variable_shapes_to_ragged_backend(mismatch):
     model.backend.decode_batch.assert_not_called()
 
 
-def test_existing_npu_mixed_history_guard_is_preserved(monkeypatch):
-    from tests.model_executor.models.minicpmo_4_5.test_cuda_graph_wrapper import (
-        test_whole_euler_mixed_histories_do_not_enable_npu_arena,
+def test_whole_euler_mixed_histories_do_not_enable_npu_arena(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = SimpleNamespace(type="npu")
+    wrapper = SimpleNamespace(
+        enabled=True,
+        npu_mixed_history=False,
+        device=device,
+        _stats={"calls": 0},
+        max_graph_batch=8,
+        _plan_groups=lambda batch: [(0, batch)],
+        row_offsets=False,
+        ragged_body=object(),
+        query_widths=(8,),
     )
-
-    test_whole_euler_mixed_histories_do_not_enable_npu_arena(monkeypatch)
+    monkeypatch.setattr(
+        wrapper_module, "_graph_api", lambda _: SimpleNamespace(is_current_stream_capturing=lambda: False)
+    )
+    prepare = Mock(side_effect=AssertionError("mixed NPU histories must not enter the arena"))
+    monkeypatch.setattr(wrapper_module, "_pad_query_for_capture", prepare)
+    result = WholeEulerCFMGraphWrapper.replay(
+        wrapper,
+        x=SimpleNamespace(device=device, shape=(2, 4, 8)),
+        mu_cfg=torch.zeros(4, 4, 8),
+        speakers_cfg=torch.zeros(4, 4),
+        cond_cfg=torch.zeros(4, 4, 8),
+        cnn_cache=None,
+        att_cache=[torch.zeros(1, 1, 2, 1, 1, length, 2) for length in [4, 8]],
+        valid_lengths=[8, 8],
+        attn_mask=torch.ones(4, 8, 16, dtype=torch.bool),
+    )
+    assert result is None
+    prepare.assert_not_called()
 
 
 @pytest.mark.parametrize("batch", [2, 3, 4])
@@ -573,7 +628,9 @@ def test_ragged_npu_staggered_final_and_fresh_request():
     [
         ("eligible", True),
         ("disabled", False),
-        ("fp16", False),
+        ("fp16", True),
+        ("mismatched_cache", False),
+        ("bf16_wrapper", False),
         ("slots", False),
         ("bf16_cache", False),
         ("unfused", False),
@@ -585,8 +642,8 @@ def test_ragged_npu_staggered_final_and_fresh_request():
     ],
 )
 def test_backend_initialization_gates_actual_wrapper_flag(policy, expected, monkeypatch, tmp_path):
+    import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav as core_module
     import vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav as stage_module
-    import vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_token2wav as core_module
 
     model, core, _ = _candidate()
     backend = model.backend
@@ -597,6 +654,11 @@ def test_backend_initialization_gates_actual_wrapper_flag(policy, expected, monk
         model._npu_cross_reference_batching = False
     elif policy == "fp16":
         wrapper.dtype = torch.float16
+        backend._estimator_att_cache_dtype = torch.float16
+    elif policy == "mismatched_cache":
+        wrapper.dtype = torch.float16
+    elif policy == "bf16_wrapper":
+        wrapper.dtype = torch.bfloat16
     elif policy == "slots":
         wrapper.att_slots = 4
     elif policy == "bf16_cache":
@@ -639,12 +701,13 @@ def test_backend_initialization_gates_actual_wrapper_flag(policy, expected, monk
     inactive_warnings = [
         call for call in warning.call_args_list if "NPU cross-reference CFM batching is inactive" in str(call)
     ]
-    assert bool(inactive_warnings) is (policy not in ("eligible", "disabled"))
+    assert bool(inactive_warnings) is (not expected and policy != "disabled")
 
     reasons = {
-        "fp16": "wrapper dtype must be FP32",
+        "mismatched_cache": "attention cache dtype must match the wrapper dtype",
+        "bf16_wrapper": "wrapper dtype must be FP32 or FP16",
         "slots": "attention slot pool must be disabled",
-        "bf16_cache": "attention cache dtype must be FP32",
+        "bf16_cache": "attention cache dtype must match the wrapper dtype",
         "unfused": "fused ragged body is required",
         "no_ragged": "ragged Whole-Euler body is unavailable",
         "disabled_graph": "Whole-Euler graph is disabled",

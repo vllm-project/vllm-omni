@@ -69,3 +69,18 @@ def test_streams_are_bitwise_equal(remote, chunks: str) -> None:
         position += size
         slides += ref.left_samples_dropped != dropped
     assert slides >= 2
+
+
+def test_silence_then_speech_rebuilds_power_cache(remote) -> None:
+    ref, inc = _mel(remote, incremental=False), _mel(remote, incremental=True)
+    rng = np.random.default_rng(41)
+    for i in range(13):
+        n = ref.get_chunk_size()
+        chunk = np.zeros(n, dtype=np.float32) if i < 10 else rng.standard_normal(n).astype(np.float32)
+        expected, expected_info = ref.process(chunk)
+        got, got_info = inc.process(chunk)
+        assert torch.equal(got, expected) and got_info == expected_info
+        if i < 10:
+            assert inc._ifb_valid == 0
+        else:
+            assert inc._ifb_valid > 0

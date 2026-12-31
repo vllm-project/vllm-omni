@@ -72,6 +72,12 @@ as `cache_dtype` to `kv_cache_dtype`, `policy` to `scheduling_policy`,
 second downstream allowlist. Explicit inherited fields that have no projection
 raise an error rather than being silently dropped.
 
+The deploy-stage `gpu_memory_utilization` field can map platform names to
+budget defaults. YAML inheritance replaces the field as a unit, so a child
+can provide a scalar budget. The platform pass applies explicit platform
+overrides and resolves any remaining mapping to a scalar or an unset value
+before either config representation projects engine arguments.
+
 Ownership exclusions remain deliberate. Stage topology owns `scheduler_cls`,
 cache owns `disable_hybrid_kv_cache_manager`, and Omni runtime owns
 `distributed_executor_backend` and `worker_cls`; vLLM's private API-process

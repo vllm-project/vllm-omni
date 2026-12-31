@@ -756,7 +756,11 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
             if not isinstance(info, dict):
                 continue
             meta = info.get("meta")
-            if info.get("request_id") is None and (not isinstance(meta, dict) or meta.get("request_id") is None):
+            if (
+                info.get("request_id") is None
+                and info.get("req_id") is None
+                and (not isinstance(meta, dict) or meta.get("request_id") is None)
+            ):
                 continue
             request_id = require_request_id(info, "talker")
             session = self._sessions.get(str(request_id)) if request_id is not None else None
@@ -938,8 +942,6 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         #     engine round trip (scheduler + sampler + IPC) per 80 ms frame;
         #     the codes are computed in the same order as the stepwise loop,
         #     so the output is bit-identical,
-        #   * the save_async background thread can coalesce thinker steps into
-        #     one chunk (fewer wakes than new positions), and
         #   * the prompt-region PAD steps (logical_prompt_len - 1 of them) all
         #     become available with chunk 0 and must not cost one upstream
         #     chunk each.

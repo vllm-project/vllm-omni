@@ -77,7 +77,7 @@ def test_dense_full_batch_audio_still_carries_marker_and_order():
 
 def _make_mrv2_talker(monkeypatch):
     from vllm_omni.model_executor.models.voxcpm2.model_state import VoxCPM2ModelState
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     talker = _make_dense_talker()
     talker.config = SimpleNamespace(hidden_size=4)

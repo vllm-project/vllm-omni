@@ -10,6 +10,7 @@ import pytest
 from vllm import SamplingParams
 from vllm.v1.engine.core_client import AsyncMPClient, DPLBAsyncMPClient
 
+from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.engine.cfg_companion_tracker import CfgCompanionTracker
 from vllm_omni.engine.messages import OutputMessage
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState
@@ -17,6 +18,7 @@ from vllm_omni.engine.stage_engine_core_client import (
     DPLBStageEngineCoreClient,
     StageEngineCoreClient,
 )
+from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -58,6 +60,16 @@ class _DummyDiffusionStage:
                 "payload_sender_info": payload_sender_info,
             }
         )
+
+
+def _diffusion_metadata(stage_id: int, stage: _DummyDiffusionStage) -> StageMetadata:
+    return make_stage_metadata(
+        stage_id=stage_id,
+        stage_type="diffusion",
+        final_output=True,
+        engine_input_source=stage.engine_input_source,
+        custom_process_input_func=stage.custom_process_input_func,
+    )
 
 
 def _build_sender_pool(stage_id: int, sender_info: dict[str, object]) -> StagePool:
@@ -218,6 +230,53 @@ def test_stage_engine_core_client_falls_back_to_detected_ip_for_loopback(monkeyp
     }
 
 
+@pytest.mark.parametrize("replica_host", ["127.0.0.1", "127.0.1.1", "localhost", "::1"])
+def test_resolve_contact_host_replaces_loopback_replica_host(monkeypatch, replica_host):
+    client = object.__new__(StageEngineCoreClient)
+    client.client_addresses = {"replica_host": replica_host}
+    monkeypatch.setattr(client, "_detect_local_ip", lambda: "10.19.83.77")
+
+    assert client._resolve_contact_host() == "10.19.83.77"
+
+
+def test_resolve_contact_host_preserves_loopback_when_ip_detection_fails(monkeypatch):
+    client = object.__new__(StageEngineCoreClient)
+    client.client_addresses = {"replica_host": "127.0.0.1"}
+    monkeypatch.setattr(client, "_detect_local_ip", lambda: None)
+
+    assert client._resolve_contact_host() == "127.0.0.1"
+
+
+def test_intermediate_payload_sender_replaces_loopback_replica_host(mocker, monkeypatch):
+    client = object.__new__(StageEngineCoreClient)
+    client.stage_id = 1
+    client.replica_id = 0
+    client.client_addresses = {"replica_host": "127.0.0.1"}
+    client.vllm_config = mocker.Mock(
+        model_config=mocker.Mock(
+            stage_connector_config={
+                "name": "NixlConnector",
+                "extra": {
+                    "role": "receiver",
+                    "outgoing": {"host": "auto", "zmq_port": 50061, "from_stage": 1},
+                },
+            }
+        )
+    )
+    client._omni_kv_config = None
+    client._kv_sender_info = None
+    monkeypatch.setattr(client, "_detect_local_ip", lambda: "10.19.83.77")
+
+    assert client._build_payload_sender_info() == {"host": "10.19.83.77", "zmq_port": 50062}
+
+
+def test_resolve_contact_host_preserves_routable_replica_host():
+    client = object.__new__(StageEngineCoreClient)
+    client.client_addresses = {"replica_host": "10.19.83.77"}
+
+    assert client._resolve_contact_host() == "10.19.83.77"
+
+
 def test_stage_engine_core_client_uses_connector_config_for_sender_port():
     client = object.__new__(StageEngineCoreClient)
     client.stage_id = 3
@@ -358,6 +417,7 @@ def test_forward_to_diffusion_attaches_kv_sender_info():
 
     orchestrator.num_stages = 2
     orchestrator.stage_pools = [sender_pool, diffusion_pool]
+    orchestrator.stage_metadata = [make_stage_metadata(), _diffusion_metadata(1, diffusion_stage)]
     orchestrator._cfg_tracker = CfgCompanionTracker()
 
     params = OmniDiffusionSamplingParams()
@@ -387,6 +447,7 @@ def test_diffusion_resubmission_preserves_sender_endpoints():
     diffusion_pool = StagePool(1, diffusion_stage)
     orchestrator.num_stages = 2
     orchestrator.stage_pools = [sender_pool, diffusion_pool]
+    orchestrator.stage_metadata = [make_stage_metadata(), _diffusion_metadata(1, diffusion_stage)]
     orchestrator._cfg_tracker = CfgCompanionTracker()
     state = OrchestratorRequestState(
         request_id="streaming",
@@ -417,6 +478,11 @@ def test_forward_to_diffusion_uses_engine_input_source_for_kv_sender_info():
 
     orchestrator.num_stages = 3
     orchestrator.stage_pools = [source_pool, previous_pool, diffusion_pool]
+    orchestrator.stage_metadata = [
+        make_stage_metadata(),
+        make_stage_metadata(stage_id=1),
+        _diffusion_metadata(2, diffusion_stage),
+    ]
     orchestrator._cfg_tracker = CfgCompanionTracker()
 
     params = OmniDiffusionSamplingParams()
@@ -451,6 +517,7 @@ def test_forward_to_diffusion_returns_terminal_error_for_empty_custom_inputs():
 
     orchestrator.num_stages = 2
     orchestrator.stage_pools = [sender_pool, diffusion_pool]
+    orchestrator.stage_metadata = [make_stage_metadata(), _diffusion_metadata(1, diffusion_stage)]
     orchestrator._cfg_tracker = CfgCompanionTracker()
     orchestrator.output_async_queue = _AsyncQueue()
     orchestrator.request_states = {}
@@ -487,6 +554,7 @@ def test_prewarm_diffusion_attaches_kv_sender_info():
     diffusion_pool = StagePool(1, diffusion_stage)
 
     orchestrator.stage_pools = [sender_pool, diffusion_pool]
+    orchestrator.stage_metadata = [make_stage_metadata(), _diffusion_metadata(1, diffusion_stage)]
     orchestrator.num_stages = 2
 
     req_state = OrchestratorRequestState(

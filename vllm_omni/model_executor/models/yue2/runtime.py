@@ -38,14 +38,18 @@ class Yue2ModelRunnerOutput(OmniModelRunnerOutput):
 
 
 class Yue2ForCausalLM(Yue2Backbone):
+    # Request state is prepared outside replay; the captured AR forward only
+    # returns hidden states. Acoustic work runs later on its own stream.
+    mrv2_forward_returns_tensor = True
+
     def __init__(self, *, vllm_config, prefix=""):
         parallel = vllm_config.parallel_config
         if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
             raise ValueError("YuE2 requires TP=PP=1")
         if vllm_config.scheduler_config.async_scheduling:
             raise ValueError("YuE2 requires synchronous scheduling")
-        if vllm_config.model_config.use_v2_model_runner or vllm_config.speculative_config is not None:
-            raise ValueError("YuE2 requires model runner v1 without speculative decoding")
+        if vllm_config.speculative_config is not None:
+            raise ValueError("YuE2 does not support speculative decoding")
         if vllm_config.cache_config.enable_prefix_caching or vllm_config.kv_transfer_config is not None:
             raise ValueError("YuE2 requires APC and external KV connectors disabled")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -69,6 +73,11 @@ class Yue2ForCausalLM(Yue2Backbone):
             self._synthesis = BatchedSynthesisQueue(
                 self, *sizes, batch_wait_ms=batch_wait_ms, batch_max_tokens=batch_max_tokens
             )
+
+    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+        from .model_state import Yue2ModelState
+
+        return Yue2ModelState(vllm_config, self, encoder_cache, device)
 
     def _hold_allowed(self, state):
         return False
@@ -190,10 +199,13 @@ class Yue2SchedulerBase(OmniARScheduler):
             output = OmniCFGARScheduler.schedule(self, throttle_prefills)
         else:
             output = OmniARScheduler.schedule(self, throttle_prefills)
-        acoustic = {rid for rid, r in self.requests.items() if getattr(r, "yue2_acoustic", False)}
+        acoustic = set()
         replaced = set()
-        for rid in output.num_scheduled_tokens:
-            request = self.requests[rid]
+        for rid, request in self.requests.items():
+            if getattr(request, "yue2_acoustic", False):
+                acoustic.add(rid)
+            # A queued semantic pair no longer owns its old ABC slot. Release
+            # it before the runner admits any new rows on this step.
             if getattr(request, "yue2_reset_phase", False):
                 replaced.add(rid)
                 request.yue2_reset_phase = False
@@ -211,13 +223,25 @@ class Yue2SchedulerBase(OmniARScheduler):
             prefix = getattr(request, "yue2_next_prefix", None)
             if request is None or request.is_finished() or prefix is None:
                 continue
-            args = dict(request.sampling_params.extra_args[SEMANTIC_ARGS])
+            old_params = request.sampling_params
+            args = dict(old_params.extra_args[SEMANTIC_ARGS])
             args["yue2_prefix_ids"] = prefix
+            # Carry the client-facing sampling state across the ABC -> semantic
+            # transition: the rebuilt params keep the request seed (request-local
+            # randomness) and, with it, the explicit seeded-isolation opt-in, so
+            # an isolated request does not rejoin the batch for its semantic
+            # phase. The model-local ``yue2_seed`` is separate and untouched.
+            client_seed = old_params.seed
+            if client_seed is not None:
+                args["tts_local_seed"] = client_seed
+                if old_params.extra_args.get("omni_user_seed"):
+                    args["omni_user_seed"] = True
             params = SamplingParams(
                 max_tokens=args["yue2_max_audio_frames"] + 2,
                 detokenize=False,
                 stop_token_ids=list(STOP_TOKEN_IDS),
                 extra_args=args,
+                seed=client_seed,
             )
             self.running.remove(request)
             self._release_replaced_streaming_prompt_cache(request)
