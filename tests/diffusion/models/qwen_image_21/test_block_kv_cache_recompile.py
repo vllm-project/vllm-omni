@@ -45,7 +45,9 @@ def _torch_sdpa():
         yield
 
 
-def _tiny_transformer(num_layers: int, *, enforce_eager: bool = False) -> QwenImage21Transformer2DModel:
+def _tiny_transformer(
+    num_layers: int, *, enforce_eager: bool = False, weight_std: float = 0.05
+) -> QwenImage21Transformer2DModel:
     torch.manual_seed(0)
     transformer = QwenImage21Transformer2DModel(
         od_config=OmniDiffusionConfig(enforce_eager=enforce_eager, enable_cuda_graph_decode=False),
@@ -61,7 +63,7 @@ def _tiny_transformer(num_layers: int, *, enforce_eager: bool = False) -> QwenIm
     with torch.no_grad():
         for parameter in transformer.parameters():
             if parameter.is_floating_point():
-                parameter.normal_(mean=0.0, std=0.05)
+                parameter.normal_(mean=0.0, std=weight_std)
     return transformer
 
 
@@ -102,6 +104,24 @@ def test_cuda_decode_modulation_rows(enforce_eager: bool) -> None:
         selected = _select_modulation_rows(row, mask)
         expected = 1 + selected if index % 2 == 0 else selected.tanh()
         torch.testing.assert_close(actual.expand_as(expected), expected, rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_compiled_cuda_decode_matches_eager() -> None:
+    def decode_block(enforce_eager: bool) -> torch.Tensor:
+        model = _tiny_transformer(1, enforce_eager=enforce_eager, weight_std=0.2).bfloat16().to("cuda")
+        if not enforce_eager:
+            regionally_compile(model, dynamic=True)
+        block = model.transformer_blocks[0]
+        outputs: list[torch.Tensor] = []
+        with block.register_forward_hook(lambda _module, _args, output: outputs.append(output)):
+            _prefill_and_decode(model)
+        _, decode = outputs
+        return decode
+
+    expected = decode_block(enforce_eager=True)
+    actual = decode_block(enforce_eager=False)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.cpu
