@@ -167,6 +167,7 @@ class OmniSchedulerOutput(SchedulerOutput):
     pending_request_prewarms: list[OmniRequestPrewarm] = field(default_factory=list)
     chunk_commits: list[OmniChunkCommit] = field(default_factory=list)
     resume_chunk_receivers: set[str] = field(default_factory=set)
+    parked_duplex_req_ids: set[str] = field(default_factory=set)
     # Aborted, errored, and ignored requests whose pending full payloads
     # must be dropped instead of flushed. Empty unless the scheduler recorded
     # one of those terminal statuses.

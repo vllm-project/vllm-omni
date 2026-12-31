@@ -22,7 +22,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 def test_parked_stage0_sessions_do_not_block_the_next_unit(tmp_path: Path) -> None:
     """Four parked sessions against ``max_num_seqs`` 4: a fifth unit is admitted
-    on the step that lists the parked ids, their KV stays, and the cap is restored."""
+    on the step that lists the parked ids, their KV stays, and the cap is restored.
+    Only that step marks them parked, so a later preemption is not mistaken for a park."""
     sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64)
     for index in range(4):
         sched.add_request(duplex_append(f"parked-{index}", 4))
@@ -44,7 +45,9 @@ def test_parked_stage0_sessions_do_not_block_the_next_unit(tmp_path: Path) -> No
     scheduled = sched.schedule()
     assert "fresh" in scheduled.num_scheduled_tokens
     assert scheduled.preempted_req_ids == parked
+    assert scheduled.parked_duplex_req_ids == parked
     assert sched.max_num_active_reqs == 4
+    assert not sched.schedule().parked_duplex_req_ids
 
 
 def test_parked_sessions_add_headroom_that_running_requests_consume(tmp_path: Path) -> None:

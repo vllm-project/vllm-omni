@@ -7,21 +7,27 @@ from __future__ import annotations
 import base64
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
 from torch import nn
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+from tests.helpers.duplex_scheduler import duplex_append, make_engine_duplex_scheduler
 from tests.model_executor.models.haru.conftest import EOS, TINY_SPEC, build_tiny_codec
+from vllm_omni.model_executor.models.haru import haru as haru_module
 from vllm_omni.model_executor.models.haru import runtime as runtime_module
 from vllm_omni.model_executor.models.haru.haru import AudioProjector, HaruForConditionalGeneration
 from vllm_omni.model_executor.models.haru.meanflow_head import MeanFlowHead
+from vllm_omni.model_executor.models.haru.model_state import HaruModelState
 from vllm_omni.model_executor.models.haru.prompt import prompt_length
 from vllm_omni.model_executor.models.haru.runtime import HaruRuntime
 from vllm_omni.worker.model_states import init_omni_model_state
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 from vllm_omni.worker.omni_sampler import sample_with_output
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -156,6 +162,83 @@ def test_release_drops_the_conversation_state(runtime: HaruRuntime) -> None:
     runtime.begin_step()
     with pytest.raises(RuntimeError, match="lost its state"):
         runtime.add_row(torch.zeros(1, dtype=torch.long), None, _info("r1", PROMPT_LEN, PROMPT_LEN + 1))
+
+
+def test_conversation_survives_parks_but_not_a_preemption(tiny_haru: _TinyHaru, monkeypatch, tmp_path) -> None:
+    """The scheduler frees the runner row after every frame. The next frame needs
+    the conversation, and a preempted request restarts, so it must not find one."""
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64)
+    rows: dict[str, int] = {}
+    runner = object.__new__(OmniGPUModelRunner)
+    runner.model = tiny_haru
+    runner.req_states = SimpleNamespace(req_id_to_index=rows)
+    runner.model_state = object.__new__(HaruModelState)
+    runner.model_state.model = tiny_haru
+    runner.model_state._mtp_state = MagicMock()
+    runner.model_state.remove_request = MagicMock()
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "finish_requests",
+        lambda _self, output: [rows.pop(req_id, None) for req_id in output.finished_req_ids | output.preempted_req_ids],
+    )
+
+    def run_frame(num_tokens: int, *, first: bool = False):
+        sched.add_request(duplex_append("r1", num_tokens))
+        output = sched.schedule()
+        runner.finish_requests(output)
+        (request,) = output.scheduled_new_reqs
+        rows["r1"] = 0
+        computed, span = request.num_computed_tokens, output.num_scheduled_tokens["r1"]
+        audio = _step(tiny_haru.runtime, [("r1", span, _info("r1", computed, computed + span, first=first))])
+        assert [frame.shape[0] for frame in audio["model_outputs"]] == [TINY_SPEC.frame_samples]
+        return output
+
+    def finish_frame(output) -> None:
+        sched.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=["r1"], sampled_token_ids=[[3]], logprobs=None, prompt_logprobs_dict={}, pooler_output=[]
+            ),
+        )
+
+    finish_frame(run_frame(PROMPT_LEN, first=True))
+    for _ in range(3):
+        output = run_frame(1)
+        assert output.preempted_req_ids == {"r1"}
+        finish_frame(output)
+
+    run_frame(1)
+    sched.reset_prefix_cache(reset_running_requests=True)
+    output = sched.schedule()
+    assert output.preempted_req_ids == {"r1"}
+    runner.finish_requests(output)
+    assert "r1" not in tiny_haru.runtime._conversations
+
+
+@pytest.mark.parametrize(("max_num_seqs", "max_sessions", "slots"), [(2, 4, 4), (4, 2, 4)])
+def test_every_admitted_session_has_a_conversation_slot(monkeypatch, max_num_seqs, max_sessions, slots) -> None:
+    """Parked sessions keep their conversation, so more of them than ``max_num_seqs`` can be live."""
+
+    def tiny_backbone(self, **_) -> None:
+        nn.Module.__init__(self)
+        self.model = _Backbone(nn.Embedding(VOCAB, HIDDEN))
+        self.lm_head = nn.Linear(HIDDEN, VOCAB, bias=False)
+        self.logits_processor = lambda lm_head, hidden: lm_head(hidden)
+
+    monkeypatch.setattr(haru_module.Qwen3_5ForCausalLM, "__init__", tiny_backbone)
+    monkeypatch.setattr(haru_module, "_check_supported", lambda _config: None)
+    monkeypatch.setattr(haru_module, "enable_haru_pdl_chains", lambda _model: None)
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tokenizer())
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="unused", hf_config=SimpleNamespace(spec=TINY_SPEC), duplex_max_sessions=max_sessions
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+    )
+    runtime = HaruForConditionalGeneration(vllm_config=config).runtime
+    for index in range(slots):
+        request_id = f"r{index}"
+        _step(runtime, [(request_id, PROMPT_LEN, _info(request_id, 0, PROMPT_LEN, first=True))])
 
 
 def test_rows_without_a_conversation_use_plain_token_embeddings(runtime: HaruRuntime) -> None:

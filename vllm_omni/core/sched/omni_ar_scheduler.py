@@ -274,6 +274,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._parked_duplex_req_ids: set[str] = set()
         policy_path = getattr(self.vllm_config.model_config, "scheduler_window_policy", None)
         if isinstance(policy_path, str) and policy_path:
             self._window_policy = resolve_obj_by_qualname(policy_path)()
@@ -1650,6 +1651,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             scheduler_output,
             finished_requests_needing_kv_transfer=finished_reqs,
         )
+        if parked := getattr(self, "_parked_duplex_req_ids", None):
+            omni_output.parked_duplex_req_ids = parked
+            self._parked_duplex_req_ids = set()
         if window_ops:
             omni_output.duplex_carry_ops = window_ops
         if checkpoint_ops:
@@ -2886,6 +2890,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if not finished:
             if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ and self._is_duplex_stage0():
                 self.reset_preempted_req_ids.add(request.request_id)
+                self._parked_duplex_req_ids.add(request.request_id)
             if request not in self.waiting:
                 # This path admits resumed sessions because Omni overrides the
                 # upstream update_from_output path that normally does so.

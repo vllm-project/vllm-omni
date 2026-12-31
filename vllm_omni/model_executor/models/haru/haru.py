@@ -81,8 +81,7 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
         self.register_buffer("stream_weight", torch.zeros(2, spec.hidden_size, dtype=torch.float32), persistent=False)
         self._stream_weight_loaded = False
         max_num_seqs = int(getattr(vllm_config.scheduler_config, "max_num_seqs", 16) or 16)
-        additional_cfg = getattr(vllm_config, "additional_config", None) or {}
-        duplex_max_sessions = int(additional_cfg.get("duplex_max_sessions") or additional_cfg.get("max_sessions") or 0)
+        duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1))
         max_slots = max(max_num_seqs, duplex_max_sessions)
         max_batch_size = min(max_num_seqs, DEFAULT_GRAPH_BUCKETS[-1])
         self.runtime = HaruRuntime(

@@ -1460,12 +1460,15 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if finished and callable(finish_state):
             finish_state(finished)
         preempted = scheduler_output.preempted_req_ids
+        parked = getattr(scheduler_output, "parked_duplex_req_ids", ())
         suspend_state = getattr(self.model_state, "on_request_preempted", None)
-        if preempted and callable(suspend_state):
+        park_state = getattr(self.model_state, "on_request_parked", suspend_state)
+        if preempted:
             for req_id in preempted - finished:
                 idx = self.req_states.req_id_to_index.get(req_id)
-                if idx is not None:
-                    suspend_state(req_id, idx)
+                callback = park_state if req_id in parked else suspend_state
+                if idx is not None and callable(callback):
+                    callback(req_id, idx)
         all_done = finished | preempted if preempted else finished
         for req_id in all_done:
             idx = self.req_states.req_id_to_index.get(req_id)
