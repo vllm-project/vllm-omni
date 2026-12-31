@@ -2780,6 +2780,177 @@ def test_minicpmo_5_5_duplex_speech_preserves_session_overrides():
     assert config.extra_body["ls_speak_threshold"] == 0.0
 
 
+def test_realtime_duplex_demo_force_listen_ms_tags_prefix_chunks_per_turn():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
+    from vllm_omni.protocol.realtime.audio_input import decode_audio_append
+    from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
+
+    demo = _load_demo_module()
+    pcm16 = b"\x01\x10" * (demo.PCM16_SAMPLE_RATE * 54 // 10)
+    frames = [base64.b64encode(b"\xff\xd8\xff\xd9" + bytes([i])).decode("ascii") for i in range(5)]
+
+    ws = _RecordingWebSocket(demo)
+    asyncio.run(
+        demo._send_pcm16(
+            ws,
+            pcm16,
+            chunk_ms=200,
+            realtime_delay=False,
+            frames_b64=frames,
+            force_listen_ms=5000,
+        )
+    )
+
+    assert [msg["audio_end_ms"] for msg in ws.messages] == [200 * (i + 1) for i in range(27)]
+    assert all(msg.get("force_listen") is True for msg in ws.messages[:25])
+    assert all("force_listen" not in msg for msg in ws.messages[25:])
+
+    audio_buffer = MiniCPMO45PcmAppendBuffer()
+    defaults = RealtimeInputDefaults()
+    op = 0
+    for _turn in range(2):
+        emitted: list[tuple[bool, list[str]]] = []
+        for msg in ws.messages:
+            decoded = decode_audio_append(msg, defaults=defaults)
+            op += 1
+            payload: dict[str, object] = {
+                "type": "audio",
+                "audio": base64.b64encode(decoded.audio).decode("ascii"),
+                "format": decoded.format,
+                "sample_rate_hz": decoded.sample_rate_hz,
+                "force_listen": bool(decoded.hints.get("force_listen", False)),
+                "is_speech": bool(decoded.is_speech),
+            }
+            if decoded.video_frames:
+                payload["video_frames"] = list(decoded.video_frames)
+            reservation = audio_buffer.prepare_append(
+                payload,
+                operation_id=f"op-{op}",
+                chunk_period_ms=1000,
+            )
+            if reservation is not None:
+                reservation.commit()
+                assert reservation.payload is not None
+                emitted.append(
+                    (
+                        bool(reservation.payload["force_listen"]),
+                        list(reservation.payload.get("video_frames") or []),
+                    )
+                )
+        op += 1
+        committed = audio_buffer.prepare_commit(operation_id=f"op-{op}", chunk_period_ms=1000)
+        committed.commit()
+        assert committed.payload is not None
+        emitted.append(
+            (
+                bool(committed.payload["force_listen"]),
+                list(committed.payload.get("video_frames") or []),
+            )
+        )
+        assert emitted == [(True, [frame]) for frame in frames] + [(False, [])]
+
+
+def test_realtime_duplex_demo_send_clean_turn_forwards_force_listen_ms(monkeypatch):
+    demo = _load_demo_module()
+    state = demo.DemoState()
+    forwarded: list[int] = []
+
+    async def fake_send_pcm16(*args, force_listen_ms: int = 0, **kwargs):
+        del args, kwargs
+        forwarded.append(force_listen_ms)
+        state.add({"type": "response.created", "response": {"id": "resp-1"}})
+        _add_response_transcript(state, "resp-1", transcript="ok", audio=True)
+
+    class FakeWebSocket:
+        async def send(self, payload):
+            del payload
+
+    monkeypatch.setattr(demo, "_send_pcm16", fake_send_pcm16)
+
+    response_id, outcome = asyncio.run(
+        demo._send_clean_turn(
+            FakeWebSocket(),
+            state,
+            b"\x01\x10" * 1600,
+            transcript="turn",
+            duration_ms=None,
+            chunk_ms=200,
+            timeout_s=0.1,
+            require_audio=True,
+            validation_mode="response-required",
+            force_listen_ms=5000,
+        )
+    )
+
+    assert (response_id, outcome) == ("resp-1", "speak")
+    assert forwarded == [5000]
+
+
+def test_realtime_duplex_demo_run_demo_forwards_turn_force_listen_ms(tmp_path, monkeypatch):
+    demo = _load_demo_module()
+    forwarded: list[int] = []
+
+    class FakeWebSocket:
+        def __init__(self):
+            self.inbox: asyncio.Queue[str] = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send(self, payload):
+            event = demo.json.loads(payload)
+            if event.get("type") == "session.update":
+                await self.inbox.put(demo.json.dumps({"type": "session.created", "session": {"id": "sess-1"}}))
+            elif event.get("type") == "session.close":
+                await self.inbox.put(demo.json.dumps({"type": "session.closed"}))
+
+        async def recv(self):
+            return await self.inbox.get()
+
+    async def fake_send_clean_turn(ws, state, pcm16, *, force_listen_ms: int = 0, **kwargs):
+        del ws, pcm16, kwargs
+        forwarded.append(force_listen_ms)
+        response_id = f"resp-{len(forwarded)}"
+        state.add({"type": "response.created", "response": {"id": response_id}})
+        _add_response_transcript(state, response_id, transcript=f"reply {len(forwarded)}", audio=True)
+        return response_id, "speak"
+
+    monkeypatch.setattr(demo.websockets, "connect", lambda *args, **kwargs: FakeWebSocket())
+    monkeypatch.setattr(demo, "_read_wav_pcm16", lambda path: b"\x01\x10" * 1600)
+    monkeypatch.setattr(demo, "_send_clean_turn", fake_send_clean_turn)
+
+    args = SimpleNamespace(
+        url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-5_5",
+        input_wav=str(tmp_path / "in.wav"),
+        output_dir=str(tmp_path / "out"),
+        output_audio_format="pcm16",
+        chunk_ms=200,
+        first_turn_ms=1400,
+        turn_duration_ms=[0, 0],
+        first_turn_transcript="turn",
+        omit_transcript_hints=True,
+        realtime_input=False,
+        validation_mode="response-required",
+        temperature=0.0,
+        scenario="sequential",
+        require_audio=True,
+        short_ack_ms=350,
+        turns=2,
+        timeout_s=5.0,
+        model_policy_settle_ms=10,
+        session_extra_body={"ls_speak_threshold": 0.0},
+        turn_force_listen_ms=5000,
+    )
+    result = asyncio.run(demo.run_demo(args))
+
+    assert forwarded == [5000, 5000]
+    assert result["done_count"] == 2
+
+
 @pytest.mark.parametrize(
     ("modalities", "reply_event", "should_pass"),
     [
