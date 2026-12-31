@@ -2429,10 +2429,10 @@ def test_duplex_talker_releases_row_before_readmission(tmp_path, arrival):
     step = sched.schedule()
     assert [r.req_id for r in step.scheduled_new_reqs] == ["peer"]
     assert not step.finished_req_ids
-    # MRv2 releases rows before adding new IDs. The idle session still owns its row.
     live.difference_update(step.preempted_req_ids)
     assert len(live | {"peer"}) <= sched.max_num_running_reqs, "No free indices"
     assert step.preempted_req_ids == {"speaker"}
+    assert not step.parked_duplex_req_ids
 
     _complete_route_step(sched, step)
     resumed = sched.schedule()

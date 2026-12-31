@@ -44,7 +44,20 @@ def test_parked_stage0_sessions_do_not_block_the_next_unit(tmp_path: Path) -> No
     scheduled = sched.schedule()
     assert "fresh" in scheduled.num_scheduled_tokens
     assert scheduled.preempted_req_ids == parked
+    assert scheduled.parked_duplex_req_ids == parked
     assert sched.max_num_active_reqs == 4
+    assert not sched.schedule().parked_duplex_req_ids
+
+
+def test_aborted_duplex_session_is_not_reported_as_parked(tmp_path: Path) -> None:
+    sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64)
+    sched.add_request(duplex_append("s", 4))
+    engine_step(sched)
+    assert sched.requests["s"].status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    sched.finish_requests("s", RequestStatus.FINISHED_ABORTED)
+    step = sched.schedule()
+    assert step.finished_req_ids == {"s"}
+    assert not step.parked_duplex_req_ids
 
 
 def test_parked_sessions_add_headroom_that_running_requests_consume(tmp_path: Path) -> None:
@@ -167,17 +180,18 @@ def test_queued_append_releases_stage0_row_before_readmission(tmp_path: Path, ne
     assert sched.requests["queued"].status == RequestStatus.WAITING
     assert sched.num_waiting_for_streaming_input == 1
 
-    # The older peer is ahead in the KV-holding queue if its input is ready.
     if next_id == "peer":
         sched.add_request(duplex_append("peer", 4))
     step = admit(next_id)
     assert step.preempted_req_ids == {"queued"}, "missing queued row release"
+    assert step.parked_duplex_req_ids == {"queued"}
     if next_id == "peer":
         assert sched.requests["queued"].num_computed_tokens == 4
         assert sched.kv_cache_manager.get_block_ids("queued") == blocks
         sample(step)
         step = admit("queued")
         assert step.preempted_req_ids == {"peer"}
+        assert step.parked_duplex_req_ids == {"peer"}
 
     resumed = step.scheduled_new_reqs[0]
     assert resumed.num_computed_tokens == 4
@@ -186,7 +200,6 @@ def test_queued_append_releases_stage0_row_before_readmission(tmp_path: Path, ne
     assert resumed.model_intermediate_buffer == {"unit": 2}
     assert step.num_scheduled_tokens == {"queued": 4}
 
-    # A queued end-of-stream marker really finishes the resumed request.
     end = duplex_append("queued", 1)
     end.resumable = False
     sched.add_request(end)
