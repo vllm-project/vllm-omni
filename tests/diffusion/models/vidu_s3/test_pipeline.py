@@ -432,6 +432,37 @@ def test_post_process(sample_rate, has_audio):
 # ---------------------------------------------------------------------------
 
 
+def test_text_encoder_offload_is_opt_in(od_config, monkeypatch):
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    assert not ViduS3Pipeline(od_config=od_config).avatar_text_encoder_offload
+    od_config.model_config["experimental_avatar_text_encoder_offload"] = "false"
+    with pytest.raises(ValueError, match="must be a boolean"):
+        ViduS3Pipeline(od_config=od_config)
+    od_config.model_config["experimental_avatar_text_encoder_offload"] = True
+    with pytest.raises(ValueError, match="single local NPU"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_text_encoder_offload_on_miss_hit_and_failure(od_config, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.conditioning = pipeline_vidu_s3.ConditioningCache(capacity=1)
+    stager = pipeline._text_encoder_stager = Mock()
+    encode = Mock(return_value=([torch.ones(1)], [torch.ones(1)]))
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", encode)
+    group = SimpleNamespace(world_size=1)
+    pipeline._encode_text(["first"], group)
+    pipeline._encode_text(["first"], group)
+    encode.assert_called_once()
+    stager.load.assert_called_once()
+    assert stager.offload.call_count == 2
+
+    encode.side_effect = RuntimeError("encode failed")
+    with pytest.raises(RuntimeError, match="encode failed"):
+        pipeline._encode_text(["second"], group)
+    assert stager.load.call_count == 2
+    assert stager.offload.call_count == 3
+
+
 def test_pipeline_lazy_construction(od_config):
     """The pipeline must construct without checkpoint files on disk."""
     pipeline = ViduS3Pipeline(od_config=od_config)
@@ -1505,6 +1536,25 @@ def _rollout(output_rank: bool):
         prompt_starts=[],
         output_rank=output_rank,
     )
+
+
+def test_text_encoder_prefetch_precedes_only_the_final_refiner(od_config):
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = torch.device("cpu")
+    pipeline._text_encoder_stager = Mock()
+    pipeline.refiner = Mock()
+    pipeline.vae = Mock()
+    rollout = _rollout(False)
+    rollout.audio_ref = torch.zeros(1, 128)
+    latent = torch.zeros(1, 4, 1, 2, 2)
+    pipeline.vae.decode_chunk.return_value = latent
+    events = []
+    pipeline.refiner.infer.side_effect = lambda _: events.append("refine")
+    pipeline._text_encoder_stager.prefetch.side_effect = lambda: events.append("prefetch")
+
+    pipeline._refine_window(rollout, latent, 0, last=False)
+    pipeline._refine_window(rollout, latent, 1, last=True)
+    assert events == ["refine", "prefetch", "refine"]
 
 
 def test_an_encoder_failure_on_the_output_rank_waits_for_the_last_collective(tmp_path, monkeypatch):

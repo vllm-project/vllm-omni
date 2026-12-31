@@ -481,6 +481,7 @@ class PinnedModuleStager:
         self.cache_retention = cache_retention
         self.retain_device_storage = retain_device_storage
         self.loaded = False
+        self._prefetch_pending = False
         self._offload_pending = False
         if _prepared_groups is None:
             _prepared_groups = self._snapshot_groups(
@@ -579,10 +580,8 @@ class PinnedModuleStager:
                 device_storage.copy_(group.master, non_blocking=group.master.is_pinned())
             self._ready_event.record(self.copy_stream)
 
-        self._bind(device_storages)
-        compute_stream.wait_event(self._ready_event)
         self._device_storages = device_storages
-        self.loaded = True
+        self._prefetch_pending = True
 
     def _cleanup_failed_load(self) -> None:
         try:
@@ -592,12 +591,27 @@ class PinnedModuleStager:
         self._restore_masters()
         self._device_storages.clear()
         self.loaded = False
+        self._prefetch_pending = False
         self._release_cache(force=True)
 
     def load(self) -> None:
+        """Make prefetched weights usable on the caller's compute stream."""
+        self.prefetch()
+        if self._prefetch_pending:
+            try:
+                current_omni_platform.current_stream().wait_event(self._ready_event)
+                self._bind(self._device_storages)
+            except BaseException:
+                self._cleanup_failed_load()
+                raise
+            self._prefetch_pending = False
+            self.loaded = True
+
+    def prefetch(self) -> None:
+        """Start the copy without blocking compute. Call load() before use."""
         if self._offload_pending:
             self.offload(force_cache_release=True)
-        if self.loaded:
+        if self.loaded or self._prefetch_pending:
             return
         if self._device_storages:
             # Storage retained from a previous load still holds the immutable
@@ -621,13 +635,14 @@ class PinnedModuleStager:
             raise
 
     def offload(self, *, force_cache_release: bool = False) -> None:
-        if not self.loaded:
+        if not self.loaded and not self._prefetch_pending:
             return
 
         self._offload_pending = True
         current_omni_platform.synchronize()
         self._restore_masters()
         self._offload_pending = False
+        self._prefetch_pending = False
         if not self.retain_device_storage:
             self._device_storages.clear()
         self.loaded = False
