@@ -1147,7 +1147,9 @@ async def test_frame_prewarm_only_keeps_retained_images(monkeypatch, max_frames)
                 prewarm_task = asyncio.current_task()
                 decode_started.set()
                 await release_decode.wait()
-            image = await original_to_thread(function, *args, **kwargs)
+            # Decode inline so an executor worker cannot keep the image alive
+            # after publishing its result and skew the weakref checks.
+            image = function(*args, **kwargs)
             decoded_images[args[0]] = weakref.ref(image)
             return image
         return await original_to_thread(function, *args, **kwargs)
