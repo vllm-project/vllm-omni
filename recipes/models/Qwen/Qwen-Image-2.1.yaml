@@ -109,6 +109,7 @@ variants:
     vram_minimum_gb: 40
     description: "Checkpoint precision. 33.1 GB of weights. Measured 34.0 GB peak on one GB300 at 1024x1024 with --vae-use-tiling (40 steps, CFG off); the contributors report ~40 GB on GB200. Sized by the repo formula (ceil(33.1 GB x 1.2) = 40), which the 34.0 GB measurement sits under."
   bf16_hcu:
+    min_vllm_version: "0.33.0"
     label: "BF16 (Hygon)"
     precision: bf16
     supported_hardware: [bw1100_144gb]
@@ -117,6 +118,7 @@ variants:
     tp: 1
     description: "Single-HCU text-to-image serving with an existing HCU/DTK installation."
   fp8_hcu:
+    min_vllm_version: "0.33.0"
     label: "FP8 W8A8 (Hygon)"
     precision: fp8
     supported_hardware: [bw1100_144gb]
