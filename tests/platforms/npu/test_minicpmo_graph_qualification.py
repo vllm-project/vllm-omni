@@ -624,6 +624,10 @@ def test_fused_batch_reports_only_qualified_graphs(monkeypatch):
 
 @pytest.mark.parametrize("temp", [0.0, 0.65])
 def test_fused_batch_commits_per_request_eos_and_rng(temp):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
     width = talker_fused_decode.WIDTH
     eos = 255
     requests = []
@@ -643,6 +647,9 @@ def test_fused_batch_commits_per_request_eos_and_rng(temp):
     hidden = torch.arange(width * len(requests) * 2).reshape(width, len(requests), 2).float()
     talker = Mock()
     talker._request_codec_history = {}
+    talker._live_output_meta = MiniCPMO45OmniTTSForConditionalGeneration._live_output_meta
+    requests[0].info["minicpmo_live"] = {"turn_end": True}
+    requests[1].info["minicpmo_live"] = {"turn_end": False}
     talker._host_sample_device_ids = torch.arange(eos + 1)
     talker._step_constants.return_value = (
         torch.tensor([0.0, -torch.inf]),
@@ -665,6 +672,8 @@ def test_fused_batch_commits_per_request_eos_and_rng(temp):
     assert stop_ids == [[1] * width, [0] * 3 + [1] * (width - 3), [0] * width]
     out = output.multimodal_outputs
     assert [flag.item() for flag in out["meta"]["finished"]] == [True, True, False]
+    assert [flag.item() for flag in out["meta"]["minicpmo_live"]] == [True, True, False]
+    assert [flag.item() for flag in out["meta"]["live_turn_end"]] == [True, False, False]
     for row, (emitted, draws) in enumerate(((0, 1), (3, 4), (width, width))):
         live = requests[row]
         codes = [frame[0] for frame in packed[row][:emitted]]
