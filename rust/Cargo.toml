@@ -11,4 +11,5 @@ publish = false
 [workspace.dependencies]
 rust-omni = { path = "rust-omni" }
 rust-native = { path = "rust-native" }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 pyo3 = { version = "0.27.2", default-features = false }

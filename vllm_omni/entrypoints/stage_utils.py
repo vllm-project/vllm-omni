@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from multiprocessing import shared_memory as _shm
 from typing import Any, cast
@@ -196,25 +197,23 @@ def serialize_obj(obj: Any) -> bytes:
     return OmniSerializer.serialize(obj)
 
 
-def shm_write_bytes(payload: bytes | bytearray | memoryview, name: str | None = None) -> dict[str, Any]:
-    """Write bytes into SharedMemory and return meta dict {name,size}.
-
-    Caller should close the segment; the receiver should unlink.
-    """
+def _create_shm_segment(size: int, name: str | None) -> _shm.SharedMemory:
+    """Create a segment, replacing a previous publication under the caller's lock."""
     try:
-        shm = _shm.SharedMemory(create=True, size=len(payload), name=name)
+        return _shm.SharedMemory(create=True, size=size, name=name)
     except FileExistsError:
-        if name:
-            # If name is specified and exists, unlink it and try again
-            try:
-                existing = _shm.SharedMemory(name=name)
-                existing.unlink()
-            except Exception:
-                pass
-            shm = _shm.SharedMemory(create=True, size=len(payload), name=name)
-        else:
+        if not name:
             raise
+        with suppress(FileNotFoundError):
+            existing = _shm.SharedMemory(name=name)
+            existing.close()
+            existing.unlink()
+        return _shm.SharedMemory(create=True, size=size, name=name)
 
+
+def shm_write_bytes(payload: bytes | bytearray | memoryview, name: str | None = None) -> dict[str, Any]:
+    """Write and close a segment for the receiver to unlink."""
+    shm = _create_shm_segment(len(payload), name)
     mv = memoryview(shm.buf)
     mv[: len(payload)] = payload
     del mv

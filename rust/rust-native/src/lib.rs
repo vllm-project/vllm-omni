@@ -3,6 +3,9 @@
 
 //! Optional Python integration for the Rust workspace.
 
+#[cfg(feature = "connectors")]
+pub mod connector;
+
 #[cfg(feature = "python-hooks")]
 pub fn python_version() -> (u8, u8) {
     pyo3::Python::attach(|py| {

@@ -7,6 +7,11 @@ publish.workspace = true
 
 [features]
 python-hooks = ["dep:rust-native", "rust-native/python-hooks"]
+connectors = ["dep:pyo3", "dep:rustix", "rust-native/connectors"]
 
 [dependencies]
 rust-native = { workspace = true, optional = true }
+pyo3 = { workspace = true, optional = true, features = ["macros"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, optional = true }

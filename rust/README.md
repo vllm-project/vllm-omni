@@ -48,12 +48,56 @@ The second output line reports the embedded Python version, for example
 `Python 3.12`. This checks that the binary can initialize the interpreter
 without loading any models.
 
+## Shared memory connector
+
+On Linux, build the optional `_omni_connector` module from `rust/` with
+the Python interpreter used by the workers. Keep its target directory
+separate from the embedding build.
+
+```bash
+export PYO3_PYTHON="$(command -v python3)"
+cargo test --locked -p rust-omni --features connectors
+(
+  export CARGO_TARGET_DIR="$PWD/target/connector"
+  PYO3_BUILD_EXTENSION_MODULE=1 cargo rustc --locked --release -p rust-omni \
+    --lib --features connectors --crate-type cdylib
+  cp "$CARGO_TARGET_DIR/release/librust_omni.so" "$CARGO_TARGET_DIR/release/_omni_connector.so"
+)
+export PYTHONPATH="$PWD/target/connector/release${PYTHONPATH:+:$PYTHONPATH}"
+"$PYO3_PYTHON" -P -c 'import _omni_connector as m; assert m.ABI_VERSION == 1'
+"$PYO3_PYTHON" -PS check_shm_interop.py
+```
+
+Make this directory available to each worker and set `shm_backend: rust`
+in the `SharedMemoryConnector` extra options. Python remains the default.
+The extension entry points live with the [transport](rust-omni/src/distributed/omni_connectors/)
+in `rust-omni` so the [PyO3 byte helpers](rust-native/src/connector.rs)
+need no reverse dependency. The Python caller copies the mutable encode
+buffer once into immutable bytes. Rust borrows them on write and fills
+the final Python bytes object directly on read. File I/O releases the GIL.
+
+Python still owns serialization, locks, scope lifetime and wakeups.
+In locked mode Python creates and unlinks each segment to preserve
+`multiprocessing` resource tracking. Keep the producer alive through
+consumption and use unique keys. Independent resource trackers cannot
+coordinate removal when processes exit. Atomic mode requires Linux
+`O_TMPFILE`, `/dev/shm` and `/proc/self/fd`. One reader claims the
+file by unlinking it. Its open descriptor keeps the bytes alive until
+the read finishes. A failed read after that claim loses the payload.
+The optional Linux `rustix` dependency supplies the real UID, open flags
+and `linkat` for publishing the anonymous file through `/proc/self/fd`.
+
 ## Continuous integration
 
 The [Rust workflow](../.github/workflows/rust.yml) runs on changes to
 `rust/` or the workflow itself. Native Linux x86_64 and ARM64 runners each
 build and test the workspace twice, first with default features and then
 with `rust-frontend/python-hooks` enabled against CPython 3.12.
+Both runners also test the connector and import the extension in a fresh interpreter.
+The [wire check](check_shm_interop.py) exchanges bytes in both directions
+with a Python standard library peer in both layouts. It checks lengths,
+duplicate atomic publication and a second read after unlink. Full vLLM
+worker execution needs a separate environment with Torch and vLLM.
 
 ## Extend the workspace
 
