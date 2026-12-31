@@ -11,7 +11,7 @@ import { whatIsBig } from '../check.mjs';
 import { deterministicDoneCheck, hasUnverifiedClauses } from '../done_check.mjs';
 import { becameOf, placeOf } from '../replies.mjs';
 import { called } from '../steps.mjs';
-const [canUndoToggle, isStateUndoActive] = [() => false, () => false];
+import { canUndoToggle, isStateUndoActive } from '../universal_intent.mjs';
 
 const [QUOTE_PAIRS, MOST_WAYS] = [[['"', '"'], ['“', '”'], ['「', '」'], ['«', '»']], 8];
 const isAsciiDigit = (c) => c >= '0' && c <= '9';

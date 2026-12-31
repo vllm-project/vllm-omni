@@ -109,5 +109,4 @@ export async function drawFacts(ctx, job, drawing, signal) {
   }
   return isAboutPlace(job) ? drawingFacts({ map: known.map, called }, job) : [];
 }
-export const bindAgentPlanSource = () => {};
-export const bindStepPlanSource = Object.assign((_s, _j, step) => step, { capture: () => null });
+export { bindAgentPlanSource, bindStepPlanSource } from './plan_source.mjs';

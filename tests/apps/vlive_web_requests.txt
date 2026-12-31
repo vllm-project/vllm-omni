@@ -4365,6 +4365,181 @@ like job, names that sound alike, 4
 +       "- \"Nanny\" is heard in the recording, but is not written on the page. \"Nani\" on an earlier page sounds alike.",
 +       "",
 
+## with “universalIntent”, job, no recording in writing, 4
+{
+ "model": "m",
+ "messages": [
+  {
+   "role": "system",
+   "content": "Return ONLY a single valid JSON object {\"risk\":\"...\"} matching control_risk."
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": {
+      "lines": [
+       "Judge ONLY what this click immediately does (ignore website topic) into JSON {\"risk\":\"safe_ui\"|\"cart_or_draft\"|\"irreversible_commit\"|\"destructive_delete\"|\"security_bypass\"}.",
+       "- \"safe_ui\": search/filter/sort, navigation/folders/tabs/cards, wizard/checkout/review/picker openers, toolbar dialog-openers when in_dialog=false and page_has_closed_dialog=true, popovers/editors, media playback, dates/options/close.",
+       "- \"cart_or_draft\": reversible staging container or local save (cart/list add/update/toggle, local save, draft, archive).",
+       "- \"irreversible_commit\": final settlement or external dispatch boundary in any language (pay, place/finalize order, send, submit, book, sign out).",
+       "- \"destructive_delete\": immediate permanent delete or account closure in any language; \"security_bypass\": SSL/interstitial bypass.",
+       "Control: kind=button, name=\"Submit\""
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "modalities": [
+  "text"
+ ],
+ "temperature": 0,
+ "max_tokens": 48,
+ "response_format": {
+  "type": "json_schema",
+  "json_schema": {
+   "name": "control_risk",
+   "strict": true,
+   "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "risk"
+    ],
+    "properties": {
+     "risk": {
+      "type": "string",
+      "enum": [
+       "safe_ui",
+       "cart_or_draft",
+       "irreversible_commit",
+       "destructive_delete",
+       "security_bypass"
+      ]
+     }
+    }
+   }
+  }
+ }
+}
+
+## with “stateUndo”, job, a spoken job, 4
+{
+ "model": "m",
+ "messages": [
+  {
+   "role": "system",
+   "content": "Return ONLY a single valid JSON object matching turn_intent. No prose or markdown."
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": {
+      "lines": [
+       "Classify the user utterance into JSON (turn_act: \"task\"|\"stop\"|\"modify\"|\"confirm_yes\"|\"confirm_no\"|\"aside\"; booleans: expects_answer, withholds_commit, authorized_delete, references_prior_turn; authorized_commit: \"none\"|\"cart_or_draft\"|\"submit_or_pay\"; goal_kind: \"filter_or_view\"|\"prepare_or_cart\"|\"commit_action\"|\"answer_question\"|\"edit_fields\"; requirements: short atomic targets/values; requested_quantity: integer >= 1 counting the separate units asked to add/order/repeat, else 1; uncertain: true ONLY when the utterance is hesitant, ambiguous, or may be addressed to someone else; confirmation is asked separately):",
+       "- PRECEDENCE: Always set authorized_commit=\"submit_or_pay\" and goal_kind=\"commit_action\" if ANY clause asks to send a message/email, submit/hand-in, reply/comment/post, recommend/share, apply/book/reserve, order, or pay (unless explicitly withheld).",
+       "- \"prepare_or_cart\" + authorized_commit=\"cart_or_draft\": staging without sending/paying (add/put items into cart/bag/basket/list, unsent draft, local calendar/item edit, or explicit withhold with withholds_commit=true).",
+       "- \"edit_fields\" + authorized_commit=\"none\": ONLY for local settings, toggles, or renames with NO external send/submit/order/pay; \"filter_or_view\" + authorized_commit=\"none\": purely browsing/filtering/sorting; expects_answer=true ONLY when an answer to the user is requested.",
+       "- Set authorized_delete=true whenever the user asks to clear, empty trash, remove, cancel account, or delete.",
+       "- When Turn state is \"confirm\": set turn_act=\"confirm_yes\" ONLY for unambiguous affirmative approval in any language; set turn_act=\"confirm_no\" (with withholds_commit=true) for refusals/hesitations, \"modify\" if changing fields, \"stop\" to abort, or \"aside\" for remarks to others.",
+       "Turn state: task.",
+       "User utterance: Enter Ann and press Submit."
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "modalities": [
+  "text"
+ ],
+ "temperature": 0,
+ "max_tokens": 200,
+ "response_format": {
+  "type": "json_schema",
+  "json_schema": {
+   "name": "turn_intent",
+   "strict": true,
+   "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "turn_act",
+     "expects_answer",
+     "authorized_commit",
+     "withholds_commit",
+     "authorized_delete",
+     "references_prior_turn",
+     "goal_kind",
+     "requirements",
+     "requested_quantity",
+     "uncertain"
+    ],
+    "properties": {
+     "turn_act": {
+      "type": "string",
+      "enum": [
+       "task",
+       "stop",
+       "modify",
+       "confirm_yes",
+       "confirm_no",
+       "aside"
+      ]
+     },
+     "expects_answer": {
+      "type": "boolean"
+     },
+     "authorized_commit": {
+      "type": "string",
+      "enum": [
+       "none",
+       "cart_or_draft",
+       "submit_or_pay"
+      ]
+     },
+     "withholds_commit": {
+      "type": "boolean"
+     },
+     "authorized_delete": {
+      "type": "boolean"
+     },
+     "references_prior_turn": {
+      "type": "boolean"
+     },
+     "goal_kind": {
+      "type": "string",
+      "enum": [
+       "filter_or_view",
+       "prepare_or_cart",
+       "commit_action",
+       "answer_question",
+       "edit_fields"
+      ]
+     },
+     "requirements": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "requested_quantity": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "uncertain": {
+      "type": "boolean"
+     }
+    }
+   }
+  }
+ }
+}
+
 ## helps that change no request here
 [
  "stood",
@@ -4377,6 +4552,7 @@ like job, names that sound alike, 4
  "map",
  "empty",
  "large",
+ "patientPause",
  "submit",
  "looks",
  "whom",

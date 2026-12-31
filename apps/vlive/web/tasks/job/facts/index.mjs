@@ -6,7 +6,7 @@
 import { checkControlSatisfiesConstraint, matchControlsForConstraint } from '../../../models/contracts.mjs';
 import { bare, hasUnicodeDigit, isWordGrapheme, normalizeTokens } from '../../../lib/text.mjs';
 import { tell } from '../../../models/index.mjs';
-const [recordRelationalStep, relationalFacts] = [() => {}, () => []];
+import { recordRelationalStep, relationalFacts } from '../relational.mjs';
 import { isMarked, namedWordForWord } from '../words.mjs';
 import { counted, extremes, isDrawn, listedWords, nthWord, offers, sizeOf, sizesOf, TWO_SIZES } from './finds.mjs';
 import { inTheseLetters, moreOf, similarBoxes, twoPeople, wayTo, withoutPicture } from './more.mjs';

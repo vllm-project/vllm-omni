@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 // Model prompt builders and JSON Schemas for TurnIntent, StepPlan, Agreement, and ControlRisk classification (Layer 1: models/).
-import { TURN_INTENT_SCHEMA } from '../lib/intent_cues.mjs';
+import { TURN_INTENT_SCHEMA } from './fast_asr.mjs';
 
 export const TURN_INTENT_JSON_SCHEMA = Object.freeze({
   name: 'vlive_turn_intent',

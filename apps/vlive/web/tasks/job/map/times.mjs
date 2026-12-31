@@ -5,7 +5,7 @@
 // and `Intl.RelativeTimeFormat` across IETF BCP-47 locales (zero regexes, zero natural-language word lists).
 import { plain, wordTokens } from '../../../lib/text.mjs';
 import { tables } from '../../../models/index.mjs';
-const applyTurnStateLedger = () => {};
+import { applyTurnStateLedger } from '../state_ledger.mjs';
 import { BCP47_LOCALES, weekdayIndexOf } from './days.mjs';
 import { hasUnspacedScript, isLetterGrapheme } from './ways.mjs';
 

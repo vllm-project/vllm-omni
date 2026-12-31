@@ -89,4 +89,4 @@ export async function judgePage(ctx, job, signal) {
   ctx.note('judged', { isAmiss, text: made });
   return isAmiss ? isMissing(made) : '';
 }
-export const isConfirmSourceSame = () => true;
+export { isConfirmSourceSame } from './plan_source.mjs';

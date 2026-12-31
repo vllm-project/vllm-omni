@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-const installJobScreenPlanSource = () => {};
+import { installJobScreenPlanSource } from './plan_source.mjs';
 
 // Whole jobs on a web page, said in one sentence. Something outside this page has the tab and offers it as `tabCall`:
 //   open(fixes)   gets the names of the helps below that are on
@@ -373,6 +373,7 @@ export const job = {
 
     // ---- 4. Read-back, step budget & spoken language
     tell: true, // a job can end with an answer in words: “read me the first paragraph”
+    relational: false, // session target memory, 2D spatial/size relations, photo-to-button proximity, and exclusion progress
     long: true, // up to 30 steps instead of 15
     tongue: true, // the model reads a job in the language in which it was said, not in English
     marks: true, // which tiles are marked, with their colours
@@ -392,6 +393,7 @@ export const job = {
     // (end of completion, loop & off-site navigation guards)
 
     // ---- 6. Stuck guard, word pairs & extended facts
+    stateLedger: false, // compact live-checked ledger of turn mutations once two or more edits have run
     stuck: true, // if nothing came of five steps, the page stops and says so
     pairs: true, // which words are similar is asked once before the first click, and kept
     more: true, // still more notes: what isn't opened yet, how often a thing is there, which dishes carry the picture
@@ -416,11 +418,14 @@ export const job = {
     gamePlay: false, // opt-in active-surface turn-based and real-time gameplay
     //
     // (end of experimental switches)
+    patientPause: false, // wait +750 ms before cutting unfinished spoken clauses
 
     // ---- 9. Pre-submit checks & commit confirmation guards
     submit: true, // the check before the last press
     looks: true, // for that check also questions about small parts of the picture
     whom: true, // who a mail goes to, for that check and in the question to the user
+    universalIntent: false, // structured TurnIntent and ControlRisk schemas with structural DOM commit safety
+    stateUndo: false, // allow one corrective checkbox undo on unrequested agent toggles and one commit per user turn
     unsaid: true, // what was filled in without being said is told in that question too
     almost: true, // whether a field holds almost a word of a typed job
     spelled: true, // and whether an earlier page writes the name of a spoken job in another way

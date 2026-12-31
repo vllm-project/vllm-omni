@@ -10,7 +10,7 @@ import { factsOf } from './facts/index.mjs';
 import { spelledOtherwise, wrongMail } from './facts/mail.mjs';
 import { actionSignature, isExplicitCommitOverride } from './left.mjs';
 import { tilesOf, wantedIn } from './moment.mjs';
-const [bindStateUndo, findPendingCartControl, normalizeZhPercent, recordAgentToggleOn, tokenizeMixedScript] = [() => {}, async () => null, (s) => s, () => {}, (s) => normalizeTokens(s).map((t) => ({ text: t, lower: t, script: 'Latin' }))];
+import { bindStateUndo, findPendingCartControl, normalizeZhPercent, recordAgentToggleOn, tokenizeMixedScript } from './universal_intent.mjs';
 import { bare, BIG, canRetryCommitPress, contentOf, DELETES, ensureTurnIntent, evaluateUnaskedCommit, evaluateUnaskedDelete, FINISHES, HIGH_CONTROL_RISKS, inspectUniversalStep, isBigWord, isMarked, LEAVES, structuralControlRisk } from './words.mjs';
 
 export { actionSignature, canonicalizePointStep, domCheckStep, isExplicitCommitOverride };

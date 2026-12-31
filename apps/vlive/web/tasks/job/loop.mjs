@@ -17,7 +17,7 @@ import { bindDuplexHeldQuestion, heldStep, isStaleOrInterceptedOutcome, normaliz
 import { buildInWritingPrompt, buildPlannerRequest, safeStepWhy, textPart } from './loop_prompt.mjs';
 import { asSeen, namesOn } from './moment.mjs';
 import { findPage, isAllSeen, pairWords } from './questions.mjs';
-const createEpisodicGraph = () => ({ syncSteps() {}, syncExecutionGraph() {}, reset() {}, recent: () => [] });
+import { createEpisodicGraph } from './relational.mjs';
 import { isLost, NOT_KNOWN } from './replies.mjs';
 import { aimed, normalizeActionStep, told } from './steps.mjs';
 import { ensureTurnIntent } from './words.mjs';

@@ -11,7 +11,7 @@ import { bindDuplexHeldQuestion } from './guard.mjs';
 import { detectWritingScripts, digits, inferLanguageFromScripts, isChineseScript, isOtherScript, isSameLanguage } from './spoken.mjs';
 import { normalizeActionStep, told } from './steps.mjs';
 import { goesOn, hasTrailingContinuationPunct, isUnfinished, pointsBack } from './talk.mjs';
-const normalizeCodeSwitchedWritten = (b) => b;
+import { normalizeCodeSwitchedWritten } from './universal_intent.mjs';
 import { mapTurnActToTalkKind, parseTurnIntent, queryTurnIntent, withPriorTurnContext } from './words.mjs';
 
 const MOST_TOKENS = 220;
