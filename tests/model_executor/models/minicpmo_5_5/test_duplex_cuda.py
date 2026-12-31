@@ -24,11 +24,12 @@ def test_camera_replay_uploads_pinned_pixels_directly(monkeypatch):
     graphs = UnitGraphs("camera upload", 2)
     worker._camera_graphs = graphs
 
-    def prepare(size, left, right):
+    def prepare(size, left, right, *, grid=True):
         image = Image.new("RGB", size, left)
         image.paste(right, (size[0] // 2, 0, *size))
         frame = prepare_frame(image, pinned_bytes=True)
-        assert "camera_grid" in frame and frame["pixel_values"][0][0].is_pinned()
+        assert ("camera_grid" in frame) == grid
+        assert frame["pixel_values"][0][0].is_pinned()
         return frame, prepare_frame(image)["pixel_values"][0][0]
 
     def upload(pair):
@@ -60,6 +61,22 @@ def test_camera_replay_uploads_pinned_pixels_directly(monkeypatch):
     assert len(graphs._graphs) == 2
     for source, (frame, _) in zip(sources, (a, b, a, b, a, b), strict=True):
         assert source is frame["pixel_values"][0][0]
+
+    non_grid = prepare((1280, 960), "red", "blue", grid=False)
+    lut = worker._camera_lut
+
+    class CheckedLUT:
+        device = lut.device
+
+        def __getitem__(self, indices):
+            assert indices.device == lut.device
+            return lut[indices]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_camera_lut", CheckedLUT())
+        fallback = upload(non_grid)
+    worker._camera_graphs = None
+    assert torch.equal(fallback, upload(non_grid))
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
