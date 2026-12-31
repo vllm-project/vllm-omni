@@ -1,349 +1,124 @@
-# SenseNova-Vision-7B-MoT
+# SenseNova-Vision-7B-MoT on one NVIDIA A100 80 GB
 
-> SenseNova-Vision-7B-MoT unified image understanding, generation, dense perception, and 3D reconstruction through the model-specific offline example and the OpenAI-compatible online serving example.
+Use the same checkpoint to answer questions about a photo, generate an image,
+or edit an existing image. For dense prediction, grounded segmentation and
+multi-view geometry, see the [model guide](../../docs/models/sensenova_vision.md).
 
-## Summary
+## Setup
 
-- Vendor: SenseNovaVision
-- Model: `sensenova/SenseNova-Vision-7B-MoT`
-- Task: Text-to-image, image-to-image, image-to-text, text-to-text, dense perception (depth / normal / segmentation), dense detection, dense OCR, multi-view camera pose estimation, and multi-view 3D reconstruction
-- Mode: Offline inference and OpenAI-compatible online serving
-- Maintainer: Community
+Follow the [CUDA installation guide](../../docs/getting_started/installation/gpu.md)
+for this checkout. Run the commands from the repository root on Linux with
+Python 3.12. Place an RGB photo at `photo.jpg`.
 
-## When to use this recipe
-
-Use this recipe when you want to run SenseNova-Vision-7B-MoT through the
-model-specific example clients. The offline example
-(`examples/offline_inference/sensenova_vision/end2end.py`) covers the full modality
-matrix with `--modality` flags, official per-mode default prompts, and
-client-side decoders for dense and 3D outputs. The online example
-(`examples/online_serving/sensenova_vision/openai_chat_client.py`) covers image
-understanding and image generation through the OpenAI chat completions API.
-Use the offline example for reconstruction and for paired caption and mask output.
-
-## References
-
-- Upstream model:
-  [`sensenova/SenseNova-Vision-7B-MoT`](https://huggingface.co/sensenova/SenseNova-Vision-7B-MoT)
-- Related offline example:
-  [`examples/offline_inference/sensenova_vision/end2end.py`](../../examples/offline_inference/sensenova_vision/end2end.py)
-- Related online example:
-  [`examples/online_serving/sensenova_vision/openai_chat_client.py`](../../examples/online_serving/sensenova_vision/openai_chat_client.py)
-- Default deploy config:
-  [`vllm_omni/deploy/sensenova_vision.yaml`](../../vllm_omni/deploy/sensenova_vision.yaml)
-
-## Hardware Support
-
-This recipe documents the CUDA layout used by the in-repo SenseNovaVision deploy
-config. The default two-stage config shares one 80 GB GPU; for more headroom,
-move the diffusion stage to a second GPU in a custom deploy config.
-
-## Execution modes
-
-Both deployments use request execution (`step_execution: false`). Streaming
-returns the final result once the request finishes. For a single-stage run,
-pass `--deploy-config vllm_omni/deploy/sensenova_vision_single_stage.yaml`
-to the offline example. This keeps text and image generation in one
-diffusion worker and avoids inter-stage KV transfer.
-
-The example scripts default to `RzZ/SenseNova-Vision-7B-MoT`. To select a
-local checkpoint, use `--model` offline or set `MODEL` for `run_server.sh`.
-Keep the tokenizer files from the same revision as the weights. Checkpoint
-directories can be read-only.
-
-## GPU
-
-### 1x A100 80GB
-
-#### Environment
-
-- OS: Linux
-- Python: Match the repository requirements for your checkout
-- Driver / runtime: NVIDIA CUDA environment with one A100 80 GB GPU
-- vLLM version: Match the repository requirements for your checkout
-- vLLM-Omni version or commit: Use the commit you are deploying from
-
-#### Offline Commands
-
-Run the full modality matrix from the repository root with the model-specific
-offline example. The default deploy config is `vllm_omni/deploy/sensenova_vision.yaml`
-(two-stage Thinker + DiT sharing GPU 0); override with `--deploy-config` for
-custom topologies.
-
-Text-to-text:
+The examples use [RzZ/SenseNova-Vision-7B-MoT](https://huggingface.co/RzZ/SenseNova-Vision-7B-MoT).
+Keep tokenizer files and weights together. The tested checkpoint revision was
+`8a04321e792e7ed70b6c064f8b892e66fee30cbc`. See also the
+[authors' model card](https://huggingface.co/sensenova/SenseNova-Vision-7B-MoT).
 
 ```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality text2text \
-  --prompts "What is the capital of France?" \
-  --output /tmp/sensenova_vision
+export MODEL=RzZ/SenseNova-Vision-7B-MoT
+export DEPLOY=vllm_omni/deploy/sensenova_vision.yaml
 ```
 
-Image-to-text (captioning):
+| Profile under `vllm_omni/deploy/` | When to use it |
+| --- | --- |
+| `sensenova_vision.yaml` | Start here. The autoregressive and diffusion stages share GPU 0. |
+| `sensenova_vision_think.yaml` | Reproduce the earlier two-stage settings with eager execution. |
+| `sensenova_vision_single_stage.yaml` | Run both parts in one diffusion worker without transferring KV cache. |
+
+## Offline inference
+
+### Ask a question about a photo
+
+Run the [shared text example](../../examples/offline_inference/x_to_text/x_to_text.py)
+with the default two-stage profile. It writes the answer to `answer.txt`.
 
 ```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality img2text \
-  --image-path /path/to/photo.jpg \
-  --output /tmp/sensenova_vision
+python examples/offline_inference/x_to_text/x_to_text.py \
+  --model "$MODEL" --deploy-config "$DEPLOY" \
+  --image photo.jpg --prompt "What are the main objects in this scene?" \
+  --output answer.txt
 ```
 
-Dense detection (structured `<bbox>` text parsed with `parse_bbox`):
+### Generate and edit images
+
+Save this as `images.py` and run `python images.py`. Both calls reuse one
+engine. The sampling helper limits the first stage to one token for plain
+image requests. Leave the canvas size unset for edits to preserve the
+conditioning image's aspect ratio.
+
+```python
+import os
+from PIL import Image
+from vllm_omni import Omni
+from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
+from vllm_omni.model_extras.sensenova_vision import build_sampling_params
+
+
+def render(engine, task, prompt, images=None):
+    request = build_prompt(task, prompt, images)
+    params = build_sampling_params(engine.default_sampling_params_list, task)
+    results = list(engine.generate(prompts=[request], sampling_params_list=params))
+    return results[-1].images[0]
+
+
+if __name__ == "__main__":
+    engine = Omni(model=os.environ["MODEL"], deploy_config=os.environ["DEPLOY"])
+    try:
+        render(engine, "text2img", "A ceramic teapot on a wooden table").save("teapot.png")
+        photo = Image.open("photo.jpg").convert("RGB")
+        render(engine, "img2img", "Turn this photo into a watercolor.", [photo]).save("edit.png")
+    finally:
+        engine.close()
+```
+
+## Online serving
+
+Stop the offline engine first. Start the server with the same environment variables.
 
 ```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality dense_detection \
-  --image-path /path/to/photo.jpg \
-  --output /tmp/sensenova_vision
+vllm serve "$MODEL" --omni --deploy-config "$DEPLOY" --port 8092
 ```
 
-Dense OCR (structured text parsed with `parse_points`):
+From another terminal, use the OpenAI Python client. Only the `openai` package
+and the photo are needed on the client machine. Change `base_url` for a remote
+server. The plain chat template applies the checkpoint's visual question format.
 
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality dense_OCR \
-  --image-path /path/to/photo.jpg \
-  --output /tmp/sensenova_vision
+```python
+import base64
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8092/v1", api_key="EMPTY")
+jpeg = base64.b64encode(Path("photo.jpg").read_bytes()).decode()
+reply = client.chat.completions.create(
+    model="RzZ/SenseNova-Vision-7B-MoT",
+    messages=[{"role": "user", "content": [
+        {"type": "text", "text": "What are the main objects in this scene?"},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{jpeg}"}},
+    ]}],
+    modalities=["text"],
+    seed=42,
+    extra_body={
+        "chat_template_kwargs": {"sensenova_plain": True},
+        "extra_args": {"sensenova_vision_mode": "understanding"},
+    },
+)
+print(reply.choices[0].message.content)
 ```
 
-Text-to-image:
+## Verification
 
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality text2img \
-  --prompts "A cute corgi astronaut on the moon, cinematic" \
-  --height 1024 \
-  --width 1024 \
-  --steps 50 \
-  --output /tmp/sensenova_vision
-```
+Check that the answer describes the photo and that both PNG files open as RGB images.
+The generation and editing prompts are independent.
 
-Image-to-image (edit):
+On one A100-SXM4 80 GB with vLLM 0.36.0, both two-stage profiles passed offline
+understanding and grounded segmentation with seed 42 and 50 diffusion steps.
+After warmup, the default profile had 40,960 KV tokens available and the eager
+profile had 56,320. Both exceeded the 32,768-token context requirement.
+Earlier sequential HTTP checks used vLLM 0.34.0. Concurrent serving remains
+unverified. These measurements cover the model requests, not the runtime
+of the code samples above.
 
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality img2img \
-  --image-path /path/to/photo.jpg \
-  --prompts "Turn this image into a vibrant cartoon-style illustration." \
-  --output /tmp/sensenova_vision
-```
-
-Image-to-dense (depth / normal / segmentation decoded with
-`decode_depth` / `decode_normal` / `decode_segmentation`):
-
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality img2dense \
-  --dense-task depth \
-  --image-path /path/to/photo.jpg \
-  --output /tmp/sensenova_vision
-
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality img2dense \
-  --dense-task normal \
-  --image-path /path/to/photo.jpg \
-  --output /tmp/sensenova_vision
-
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality img2dense \
-  --dense-task segmentation \
-  --image-path /path/to/photo.jpg \
-  --output /tmp/sensenova_vision
-```
-
-Multi-view camera pose estimation (at least two images; parsed with
-`parse_camera_pose`):
-
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality multi-img2text \
-  --image-path /path/to/view1.png /path/to/view2.png /path/to/view3.png \
-  --output /tmp/sensenova_vision
-```
-
-Multi-view 3D reconstruction (per-view point maps decoded with
-`decode_point_map`):
-
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality recon3d \
-  --image-path /path/to/view1.png /path/to/view2.png /path/to/view3.png \
-  --output /tmp/sensenova_vision
-```
-
-Mixed text + image (`caption_generate` returns an image plus the intermediate
-caption text):
-
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality mixed \
-  --image-path /path/to/photo.jpg \
-  --output /tmp/sensenova_vision
-```
-
-Outputs are written to `--output` with deterministic names (`text2img_0.png`,
-`img2text_0.txt`, `img2dense_0_depth.npy`, `recon3d_0_view0.npy`, ...).
-
-Generated images default to 8-bit PNG. For `img2dense`, pass
-`--output-type raw_tensor` to save the float32 VAE output before image
-conversion. Reconstruction always uses raw tensors so XYZ coordinates
-retain their full range. The example saves one point map per input view by default.
-
-The OpenAI-compatible server always requests PIL images and is unaffected by
-the offline-only flag.
-
-Model-specific generation parameters can be forwarded with the dedicated CLI
-flags (`--cfg-text-scale`, `--cfg-img-scale`, `--timestep-shift`,
-`--max-text-tokens`) or as a JSON object through `--extra-args`:
-
-```bash
-python examples/offline_inference/sensenova_vision/end2end.py \
-  --modality text2img \
-  --prompts "A cute corgi astronaut on the moon, cinematic" \
-  --height 1024 \
-  --width 1024 \
-  --steps 50 \
-  --seed 42 \
-  --extra-args '{"cfg_text_scale": 4.0, "cfg_img_scale": 1.5, "timestep_shift": 3.0}' \
-  --output /tmp/sensenova_vision
-```
-
-#### Online Commands
-
-Start the OpenAI-compatible server:
-
-```bash
-bash examples/online_serving/sensenova_vision/run_server.sh
-```
-
-Equivalently, run `vllm serve` directly:
-
-```bash
-vllm serve RzZ/SenseNova-Vision-7B-MoT \
-  --omni \
-  --port 8092 \
-  --deploy-config vllm_omni/deploy/sensenova_vision.yaml
-```
-
-Request a grounded segmentation mask. Omit `--height` and `--width` for dense
-predictions and grounded segmentation so the output follows the resized input.
-The client requests `modalities: ["image"]`. Use the offline `mixed` example
-when you also need the generated caption.
-
-```bash
-cd examples/online_serving/sensenova_vision
-python openai_chat_client.py \
-  --modality mixed \
-  --image-url /path/to/photo.jpg \
-  --prompt "Please briefly describe the contents of the image. Please respond with interleaved segmentation masks for the corresponding parts of the answer." \
-  --output /tmp/sensenova_vision_mixed.png
-```
-
-Image understanding (img2text):
-
-```bash
-python openai_chat_client.py \
-  --modality img2text \
-  --image-url /path/to/photo.jpg \
-  --prompt "What are the main objects in this scene and their relationships?"
-```
-
-Text-to-image (text2img):
-
-```bash
-python openai_chat_client.py \
-  --modality text2img \
-  --prompt "A cute corgi astronaut on the moon, cinematic" \
-  --output /tmp/sensenova_vision_text2img.png
-```
-
-The default deployment handles ordinary images and caption-conditioned images
-without a restart. Both clients accept `--max-text-tokens` (legacy alias:
-`--max-think-tokens`). For direct two-stage requests set `max_tokens` to 1 for
-plain images, or omit it or use a larger limit for captions and understanding.
-Single-stage decoding uses `extra_args.max_think_tokens` instead.
-
-Equivalent curl for text2img with SenseNovaVision-specific generation parameters:
-
-```bash
-curl http://localhost:8092/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": [
-          {"type": "text", "text": "<|im_start|>A cute corgi astronaut on the moon, cinematic<|im_end|>"}
-        ]
-      }
-    ],
-    "modalities": ["image"],
-    "max_tokens": 1,
-    "height": 1024,
-    "width": 1024,
-    "num_inference_steps": 50,
-    "extra_args": {"sensenova_vision_mode": "generate", "cfg_text_scale": 4.0, "cfg_img_scale": 1.5},
-    "seed": 42
-  }'
-```
-
-Put model-specific overrides such as `cfg_text_scale`, `cfg_img_scale` and
-`timestep_shift` inside `extra_args`, not at the request root.
-
-#### Verification
-
-Decode the returned data URL into an image:
-
-```bash
-curl http://localhost:8092/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {
-        "role": "user",
-        "content": [
-          {"type": "text", "text": "<|im_start|>A ceramic teapot on a wooden table<|im_end|>"}
-        ]
-      }
-    ],
-    "modalities": ["image"],
-    "max_tokens": 1,
-    "height": 1024,
-    "width": 1024,
-    "extra_args": {"sensenova_vision_mode": "generate"},
-    "num_inference_steps": 25,
-    "seed": 42
-  }' | jq -r '.choices[]?.message.content[]? | select(.image_url.url) | .image_url.url' \
-    | head -n 1 \
-    | cut -d',' -f2- \
-    | base64 -d > /tmp/sensenova_vision_online.png
-
-ls -lh /tmp/sensenova_vision_online.png
-```
-
-### 2x CUDA GPUs
-
-Create a custom deploy config from `vllm_omni/deploy/sensenova_vision.yaml` and move
-the diffusion stage to GPU 1:
-
-```yaml
-stages:
-  - stage_id: 0
-    devices: "0"
-    # keep the remaining stage-0 settings from sensenova_vision.yaml
-  - stage_id: 1
-    devices: "1"
-    # keep the remaining stage-1 settings from sensenova_vision.yaml
-```
-
-Then start serving with that config:
-
-```bash
-vllm serve RzZ/SenseNova-Vision-7B-MoT \
-  --omni \
-  --port 8092 \
-  --deploy-config /path/to/custom_sensenova_vision_2gpu.yaml
-```
-
-Use the online curl request from the `1x A100 80GB` section to verify that the
-server returns an image.
+Maintained by the community. See [supported models](../../docs/models/supported_models.md)
+and [feature compatibility](../../docs/user_guide/feature_compatibility.md).
