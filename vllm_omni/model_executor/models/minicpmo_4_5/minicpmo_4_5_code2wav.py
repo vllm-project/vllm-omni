@@ -555,6 +555,9 @@ class MiniCPMO45Code2Wav(nn.Module):
             ),
             "slot_pool": read_bool_flag(extra, "cfm_slot_pool", False),
             "row_offset_merge": read_bool_flag(extra, "cfm_row_offset_merge", False),
+            # Keep one immutable prompt estimator-cache suffix per voice and
+            # only a request-owned prefix in each state.
+            "prompt_att_sharing": read_bool_flag(extra, "cfm_prompt_att_sharing", False),
             "segmented_att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 0))
             if current_omni_platform.is_npu()
             and os.getenv("VLLM_OMNI_REPLICA_ID") == "1"
