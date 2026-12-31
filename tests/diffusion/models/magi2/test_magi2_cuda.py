@@ -135,6 +135,32 @@ def test_routed_kernels_chunk_tokens_without_changing_the_result():
 
 
 @hardware_test(res=_CUDA, num_cards=1)
+def test_paired_gate_up_matches_separate_dots(monkeypatch):
+    x = _bf16(129, 1, 512)
+    gate_up = _bf16(8, 4096, 512, seed=1, scale=512**-0.5)
+    down = _bf16(8, 512, 2048, seed=2, scale=2048**-0.5)
+    probs, ids = _fp32(1, 129, 8).softmax(-1).topk(8)
+    monkeypatch.setattr(kernels, "_RESOLVED_TILES", {})
+    run, launches = kernels._routed_gate_up_kernel.run, []
+
+    def record_launch(*args, **kwargs):
+        launches.append(kwargs["PAIRED"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(kernels._routed_gate_up_kernel, "run", record_launch)
+    monkeypatch.setattr(kernels.current_omni_platform, "get_device_capability", lambda device_id: (9, 0))
+    expected = kernels.routed_experts_bf16(x, probs, ids, gate_up, down)
+    monkeypatch.setattr(kernels.current_omni_platform, "get_device_capability", lambda device_id: (12, 0))
+    actual = kernels.routed_experts_bf16(x, probs, ids, gate_up, down)
+    assert torch.equal(actual, expected)
+
+    kernels._RESOLVED_TILES[x.device, 512, 2048] = kernels._TILE_CANDIDATES[1]
+    fallback = kernels.routed_experts_bf16(x, probs, ids, gate_up, down)
+    assert launches == [False, True, False]
+    torch.testing.assert_close(fallback.float(), expected.float(), atol=2e-2, rtol=2e-2)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
 def test_routed_kernels_fall_back_to_a_smaller_tile(monkeypatch):
     moe, x = _moe(), _heads(300)
     launch, attempts = kernels._launch, []

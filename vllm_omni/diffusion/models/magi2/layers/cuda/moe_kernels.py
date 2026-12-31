@@ -27,6 +27,8 @@ import torch
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_omni.platforms import current_omni_platform
+
 from .mh_moe import _align_bf16_routes
 
 try:  # Triton's precise exp; ``tl.sigmoid`` lowers to the 29-ULP ex2 approximation.
@@ -93,6 +95,7 @@ def _routed_gate_up_kernel(
     GROUP_M: tl.constexpr,
     top_k: tl.constexpr,
     precise_exp: tl.constexpr,
+    PAIRED: tl.constexpr,
 ):
     """``C[route] = bf16(swiglu7(A[route // top_k] @ gate^T, A[route // top_k] @ up^T))``.
 
@@ -110,19 +113,31 @@ def _routed_gate_up_kernel(
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
     offs_k = tl.arange(0, BLOCK_K)
     a_ptrs = a_ptr + (offs_route[:, None] // top_k) * stride_am + offs_k[None, :] * stride_ak
-    gate_ptrs = b_ptr + expert * stride_be + offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk
-    up_ptrs = gate_ptrs + F * stride_bn
-    gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for _ in range(0, K, BLOCK_K):
-        a = tl.load(a_ptrs, mask=route_mask[:, None], other=0.0)
-        gate_w = tl.load(gate_ptrs)
-        up_w = tl.load(up_ptrs)
-        gate += tl.dot(a, gate_w)
-        up += tl.dot(a, up_w)
-        a_ptrs += BLOCK_K * stride_ak
-        gate_ptrs += BLOCK_K * stride_bk
-        up_ptrs += BLOCK_K * stride_bk
+    if PAIRED:
+        col = tl.arange(0, 2 * BLOCK_N).to(tl.int64)
+        paired_rows = pid_n * BLOCK_N + col // 2 + (col % 2) * F
+        b_ptrs = b_ptr + expert * stride_be + paired_rows[None, :] * stride_bn + offs_k[:, None] * stride_bk
+        acc = tl.zeros((BLOCK_M, 2 * BLOCK_N), dtype=tl.float32)
+        for _ in range(0, K, BLOCK_K):
+            a = tl.load(a_ptrs, mask=route_mask[:, None], other=0.0)
+            acc = tl.dot(a, tl.load(b_ptrs), acc)
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+        gate, up = tl.split(tl.reshape(acc, (BLOCK_M, BLOCK_N, 2)))
+    else:
+        gate_ptrs = b_ptr + expert * stride_be + offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk
+        up_ptrs = gate_ptrs + F * stride_bn
+        gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for _ in range(0, K, BLOCK_K):
+            a = tl.load(a_ptrs, mask=route_mask[:, None], other=0.0)
+            gate_w = tl.load(gate_ptrs)
+            up_w = tl.load(up_ptrs)
+            gate += tl.dot(a, gate_w)
+            up += tl.dot(a, up_w)
+            a_ptrs += BLOCK_K * stride_ak
+            gate_ptrs += BLOCK_K * stride_bk
+            up_ptrs += BLOCK_K * stride_bk
 
     gate = tl.minimum(gate, 7.0)
     up = tl.maximum(tl.minimum(up, 7.0), -7.0)
@@ -218,6 +233,12 @@ def _launch(
     block_n, block_k, down_block_n, down_block_k, num_warps, num_stages = tiles
     d_head, d_expert = hidden.shape[1], intermediate.shape[1]
     num_routes, capacity = routed.shape[0], sorted_ids.numel()
+    paired = (
+        tiles == _TILE_CANDIDATES[0]
+        and (d_head, d_expert, top_k) == (512, 2048, 8)
+        and current_omni_platform.is_cuda()
+        and current_omni_platform.get_device_capability(hidden.device.index) == (12, 0)
+    )
     _routed_gate_up_kernel[(triton.cdiv(capacity, _BLOCK_M) * triton.cdiv(d_expert, block_n),)](
         hidden,
         w_gate_up,
@@ -239,11 +260,12 @@ def _launch(
         BLOCK_M=_BLOCK_M,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        GROUP_M=_GROUP_M,
+        GROUP_M=8 if paired else _GROUP_M,
         top_k=top_k,
         precise_exp=_HAS_PRECISE_EXP,
+        PAIRED=paired,
         num_warps=num_warps,
-        num_stages=num_stages,
+        num_stages=2 if paired else num_stages,
     )
     _routed_down_kernel[(triton.cdiv(capacity, _BLOCK_M) * triton.cdiv(d_head, down_block_n),)](
         intermediate,
