@@ -11,7 +11,7 @@ stages:
         rope_parameters: {rope_type: default, mrope_section: [16, 24, 24]}
     max_num_batched_tokens: 32768
     max_num_seqs: 3
-    gpu_memory_utilization: 0.45
+    gpu_memory_utilization: 0.47  # Leave room for a 32K-token KV cache after warmup on A100 80GB.
     trust_remote_code: true
     enable_prefix_caching: false
     enforce_eager: true # make model output more align with upstream, enable when validating implementation
