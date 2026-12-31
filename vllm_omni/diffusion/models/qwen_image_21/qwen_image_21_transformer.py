@@ -1762,8 +1762,14 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             # The model shares one modulation across all blocks. Materialize
             # its token selection/scale/tanh once per step, using the same ops.
             scale1, gate1, scale2, gate2 = modulation.chunk(4, dim=-1)
+            cuda_broadcast = (
+                joint_hidden_states.device.type == "cuda"
+                and torch.version.hip is None
+                and not self._enforce_eager
+                and not self.enable_cuda_graph_decode
+            )
             decode_broadcast = (
-                joint_hidden_states.device.type in ("npu", "musa")
+                (joint_hidden_states.device.type in ("npu", "musa") or cuda_broadcast)
                 and joint_hidden_states.dtype == torch.bfloat16
                 and batch_size == 1
                 and is_decode
