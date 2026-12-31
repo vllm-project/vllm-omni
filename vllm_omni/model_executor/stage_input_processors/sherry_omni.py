@@ -186,4 +186,6 @@ setattr(thinker2talker_async_chunk, "_requires_full_token_history", True)
 
 
 def thinker2talker_full_payload(transfer_manager, pooling_output, request):
+    if getattr(request, "aborted", False):
+        return None
     return to_dict(_handoff(transfer_manager, request, True, SpeechPrefix(), streaming=False))

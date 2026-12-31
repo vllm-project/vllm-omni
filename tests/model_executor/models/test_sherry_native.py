@@ -247,13 +247,21 @@ def test_local_handoff_loads_indexed_embedding_and_default_speaker(tiny_speech_s
     )
 
 
-def test_sherry_cancel_drops_buffered_speech_without_loading_weights():
+@pytest.mark.parametrize("async_chunk", [False, True])
+def test_sherry_cancel_drops_buffered_speech_without_loading_weights(async_chunk):
     from vllm_omni.model_executor.models.sherry_omni.speech import SpeechPrefix
-    from vllm_omni.model_executor.stage_input_processors.sherry_omni import thinker2talker_async_chunk
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import (
+        thinker2talker_async_chunk,
+        thinker2talker_full_payload,
+    )
 
-    manager = SimpleNamespace(request_payload={"cancelled": {"sherry_prefix": SpeechPrefix()}})
+    manager = SimpleNamespace(request_payload={})
     request = SimpleNamespace(external_req_id="cancelled", aborted=True)
-    assert thinker2talker_async_chunk(manager, None, request, is_finished=True) is None
+    if async_chunk:
+        manager.request_payload["cancelled"] = {"sherry_prefix": SpeechPrefix()}
+        assert thinker2talker_async_chunk(manager, None, request, is_finished=True) is None
+    else:
+        assert thinker2talker_full_payload(manager, None, request) is None
     assert not manager.request_payload
 
 
