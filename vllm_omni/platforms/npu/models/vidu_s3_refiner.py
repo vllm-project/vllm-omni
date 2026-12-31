@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ascend 910B video Q/K preprocessing for the Vidu S3 dense refiner."""
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch import Tensor
 from vllm.triton_utils import tl, triton
 
 from vllm_omni.platforms.npu.models.vidu_s3 import supports_refiner_video_qk
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
 
 
 @triton.jit
@@ -149,7 +154,9 @@ def _refiner_video_qk(
         )
 
 
-def try_refiner_video_qk(qkv: Tensor, q_weight: Tensor, k_weight: Tensor, phases) -> tuple[Tensor, Tensor] | None:
+def try_refiner_video_qk(
+    qkv: Tensor, q_weight: Tensor, k_weight: Tensor, phases: "RotaryPhases"
+) -> tuple[Tensor, Tensor] | None:
     """Read [tokens, heads, batch, 3, 128] and write two [1, heads, tokens, 128] tensors."""
     cosine, sine, widths = phases
     tokens, heads = qkv.shape[:2]
