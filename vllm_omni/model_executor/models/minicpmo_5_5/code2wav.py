@@ -9,7 +9,10 @@ from pathlib import Path
 import torch
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2WavState
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
+    BatchedToken2WavState,
+    _undecorate_dynamo,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.config import read_bool_flag
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
     MiniCPMO45Code2Wav,
@@ -77,6 +80,7 @@ class CausalVocoder:
         if not hasattr(self.decoder, "prefix_wave_notch"):
             raise ValueError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2")
         self.decoder.prefix_wave_notch = (6, 1.5) if silence_prefix else None
+        _undecorate_dynamo(self.decoder.flow.encoder, "forward_chunk")
         self._size_solver_workspace()
         if cuda_graphs:
             from .causal_graphs import enable_causal_graphs
