@@ -506,17 +506,26 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
     return resolved
 
 
-def _use_sd_bf16_moe(group: Magi2ParallelGroup) -> bool:
+def _use_sd_moe(group: Magi2ParallelGroup, quant_config: QuantizationConfig | None) -> bool:
     from .attention_parallel import agree_enabled
     from .sd import check_local_moe_backend
 
+    error = None
     try:
-        check_local_moe_backend(False)
-        available = True
+        if quant_config is None:
+            check_local_moe_backend(False)
+        else:
+            _check_preview_moe_backend(quant_config)
     except (ImportError, OSError, RuntimeError, AttributeError) as exc:
-        logger.debug("MindIE-SD Preview BF16 operator unavailable: %s", exc)
-        available = False
-    return agree_enabled(group, available)
+        error = exc
+    if agree_enabled(group, error is None):
+        return True
+    if quant_config is None:
+        logger.debug("MindIE-SD Preview BF16 operator unavailable: %s", error or "another rank")
+        return False
+    if error is not None:
+        raise error
+    raise RuntimeError("MAGI-2 Preview requires MindIE-SD MoE on all ranks, but another rank lacks support")
 
 
 def _check_preview_moe_backend(quant_config: QuantizationConfig) -> None:
@@ -795,15 +804,20 @@ class Magi2Pipeline(
         if cross_card and quant_config is not None:
             raise ValueError("Preview cross-card expert gathering supports only unquantized weights")
         if current_omni_platform.is_npu():
+            from vllm_omni.platforms.npu import is_a5
+
+            from .attention_parallel import agree_enabled
+
             group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
+            if kv_quant_dtype is not None and quant_config is None and not agree_enabled(group, is_a5()):
+                raise NotImplementedError("MAGI-2 Preview MXFP8 attention requires Ascend 950 (A5) on every rank")
+            use_sd = not cross_card and _use_sd_moe(group, quant_config)
             model_config = replace(
                 model_config,
                 npu=_npu_options(od_config, group, self.device_str),
-                use_sd_bf16_moe=quant_config is None and not cross_card and _use_sd_bf16_moe(group),
+                use_sd_bf16_moe=quant_config is None and use_sd,
             )
-            if quant_config is not None:
-                _check_preview_moe_backend(quant_config)
-            elif not model_config.use_sd_bf16_moe:
+            if not use_sd:
                 logger.info("MAGI-2 Preview selected native NPU BF16 MoE")
         build_transformer = partial(
             Magi2PreviewTransformer, model_config, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype

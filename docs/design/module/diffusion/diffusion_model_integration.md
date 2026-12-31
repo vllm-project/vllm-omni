@@ -182,8 +182,10 @@ must run on Ascend 950 (A5) and agree that the BF16 operator is
 available. Otherwise the group uses native NPU MoE and separate shared
 projections. Cross-card expert gathering keeps the native BF16 layout
 and rejects quantized weights before transformer construction.
-Quantized configurations require the operators for all selected expert
-precisions. Errors after backend selection propagate.
+With quantized weights, every rank must support the selected expert
+precisions or the whole group fails before loading weights. MXFP8
+attention also requires A5 on every rank, even with floating weights.
+It can run with native BF16 MoE. Errors after backend selection propagate.
 Base keeps its own dispatch. See the [Preview precision policy](../../../user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950)
 and [grouped MX weight preparation](../../feature/quantization.md#grouped-mx-weight-preparation-on-ascend).
 

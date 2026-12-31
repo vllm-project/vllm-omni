@@ -381,7 +381,7 @@ def test_backend_preflight(mocker, monkeypatch):
     path = "mindiesd.layers.mhmoe"
     group = Magi2ParallelGroup(None, 1, 0)
     monkeypatch.setitem(sys.modules, path, None)
-    assert not pipeline._use_sd_bf16_moe(group)
+    assert not pipeline._use_sd_moe(group, None)
     with pytest.raises(RuntimeError, match="MindIE-SD"):
         pipeline._check_preview_moe_backend(_mixed())
     backend = mocker.Mock()
@@ -390,16 +390,16 @@ def test_backend_preflight(mocker, monkeypatch):
     monkeypatch.setitem(sys.modules, path + ".mhmoe_common", common)
     check = common.is_op_backend_available
     check.return_value = False
-    assert not pipeline._use_sd_bf16_moe(group)
+    assert not pipeline._use_sd_moe(group, None)
     with pytest.raises(RuntimeError, match="Ascend 950"):
         pipeline._check_preview_moe_backend(_mixed())
     check.return_value = True
     pipeline._check_preview_moe_backend(_mixed())
     check.assert_called_with("local_moe_ffn_mixed_w4a4_w8a8", "aclnnLocalMoeFfnMixedW4a4W8a8")
-    assert pipeline._use_sd_bf16_moe(group)
+    assert pipeline._use_sd_moe(group, None)
     check.assert_called_with("local_moe_ffn_bf16", "aclnnLocalMoeFfnBf16")
     agree = mocker.patch("vllm_omni.diffusion.models.magi2.attention_parallel.agree_enabled", return_value=False)
-    assert not pipeline._use_sd_bf16_moe(group)
+    assert not pipeline._use_sd_moe(group, None)
     agree.assert_called_once_with(group, True)
 
 
@@ -411,7 +411,7 @@ def test_registered_backend_on_non_a5(mocker, monkeypatch):
     monkeypatch.setitem(sys.modules, path, backend)
     monkeypatch.setitem(sys.modules, path + ".mhmoe_common", common)
     mocker.patch("vllm_omni.platforms.npu.is_a5", return_value=False)
-    assert not pipeline._use_sd_bf16_moe(Magi2ParallelGroup(None, 1, 0))
+    assert not pipeline._use_sd_moe(Magi2ParallelGroup(None, 1, 0), None)
     with pytest.raises(RuntimeError, match="Ascend 950"):
         pipeline._check_preview_moe_backend(_mixed())
     common.is_op_backend_available.assert_not_called()
@@ -446,7 +446,7 @@ def preview_startup(tmp_path, mocker, monkeypatch, platform):
 def test_preview_cross_card_uses_native_experts(preview_startup, mocker):
     od, _ = preview_startup
     mocker.patch.object(pipeline, "get_head_group_layout", return_value=mocker.sentinel.layout)
-    probe = mocker.patch.object(pipeline, "_use_sd_bf16_moe", return_value=True)
+    probe = mocker.patch.object(pipeline, "_use_sd_moe", return_value=True)
     transformer = pipeline.Magi2Pipeline(od).transformer
     assert not transformer.layers[1].mlp.fuse_shared
     probe.assert_not_called()
@@ -455,8 +455,10 @@ def test_preview_cross_card_uses_native_experts(preview_startup, mocker):
         pipeline.Magi2Pipeline(od)
 
 
-def test_preview_bf16_startup_without_sd(preview_startup):
+@pytest.mark.parametrize("attention", [None, "mxfp8"])
+def test_preview_bf16_startup_without_sd(preview_startup, attention):
     od, _ = preview_startup
+    od.diffusion_kv_cache_dtype = attention
     transformer = pipeline.Magi2Pipeline(od).transformer
     layer = transformer.layers[1].mlp
     assert isinstance(layer.moe_mlp, model.Magi2MultiHeadMoE)
@@ -470,6 +472,32 @@ def test_preview_bf16_startup_without_sd(preview_startup):
     routed, shared = layer.run_experts(x, x, dispatcher)
     assert shared is x
     assert layer.combine(shared, routed, dispatcher).shape == x.shape
+
+
+@pytest.mark.parametrize("local_a5", [False, True])
+def test_preview_mxfp8_attention_requires_a5_on_every_rank(preview_startup, mocker, local_a5):
+    od, _ = preview_startup
+    od.diffusion_kv_cache_dtype = "mxfp8"
+    mocker.patch("vllm_omni.platforms.npu.is_a5", return_value=local_a5)
+    vote = mocker.patch("vllm_omni.diffusion.models.magi2.attention_parallel.agree_enabled", return_value=False)
+    build = mocker.patch.object(model, "Magi2PreviewTransformer")
+    with pytest.raises(NotImplementedError, match="MXFP8.*Ascend 950"):
+        pipeline.Magi2Pipeline(od)
+    vote.assert_called_once_with(Magi2ParallelGroup(None, 2, 1), local_a5)
+    build.assert_not_called()
+
+
+def test_preview_mixed_rejects_missing_peer_kernel(preview_startup, mocker):
+    od, _ = preview_startup
+    od.quantization_config = _mixed()
+    probe = mocker.patch.object(sd, "check_local_moe_backend")
+    vote = mocker.patch("vllm_omni.diffusion.models.magi2.attention_parallel.agree_enabled", return_value=False)
+    build = mocker.patch.object(model, "Magi2PreviewTransformer")
+    with pytest.raises(RuntimeError, match="another rank"):
+        pipeline.Magi2Pipeline(od)
+    probe.assert_called_once_with(True)
+    vote.assert_called_once_with(Magi2ParallelGroup(None, 2, 1), True)
+    build.assert_not_called()
 
 
 def test_preview_quantized_startup_checks_dlo_and_backend(preview_startup, mocker):
