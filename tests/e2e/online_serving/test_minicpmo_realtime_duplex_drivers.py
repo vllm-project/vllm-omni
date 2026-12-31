@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import argparse
 import asyncio
 import base64
 import importlib.util
@@ -2743,3 +2744,126 @@ def test_server_vad_interrupt_validates_generation_and_playback(
         )
     )
     assert result["ok"] is expected
+
+
+def test_minicpmo_5_5_resume_keeps_explicit_model():
+    demo = _load_demo_module()
+    multi = _load_multi_demo_module()
+    model = "openbmb/MiniCPM-o-5_5"
+    url = demo._url_with_model("ws://localhost:8099/v1/realtime?custom=1", model)
+    query = parse_qs(urlsplit(multi._with_resume_mode(url)).query)
+    assert query == {"duplex": ["1"], "model": [model], "resume": ["1"], "custom": ["1"]}
+
+
+def test_minicpmo_5_5_duplex_speech_preserves_session_overrides():
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+
+    demo = _load_demo_module()
+
+    event = demo._session_update_event(
+        SimpleNamespace(
+            model="openbmb/MiniCPM-o-5_5",
+            output_audio_format="pcm16",
+            short_ack_ms=1200,
+            session_id=None,
+            validation_mode="response-required",
+            temperature=None,
+            session_extra_body={"force_listen_count": 5, "ls_speak_threshold": 0.0},
+        )
+    )
+
+    config = DuplexSessionConfig.from_realtime(event["session"])
+    assert config.model == "openbmb/MiniCPM-o-5_5"
+    assert config.temperature == 0.0
+    assert config.extra_body["auto_response"] is True
+    assert config.extra_body["force_listen_count"] == 5
+    assert config.extra_body["ls_speak_threshold"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("modalities", "reply_event", "should_pass"),
+    [
+        (("text",), {"type": "response.output_text.delta", "response_id": "r2", "delta": "hello"}, True),
+        (("text",), {"type": "response.output_text.delta", "response_id": "r2", "delta": "   "}, False),
+        (
+            ("text", "audio"),
+            {"type": "response.output_audio.delta", "response_id": "r2", "delta": "AQIDBA=="},
+            True,
+        ),
+    ],
+)
+def test_cancel_probe_validates_text_and_audio_modalities(monkeypatch, modalities, reply_event, should_pass):
+    from tests.e2e.online_serving import run_minicpmo_5_5_cancel as cancel_probe
+
+    scripted = [
+        {"type": "session.updated", "session": {"output_sample_rate_hz": 24000}},
+        {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}},
+        {"type": "response.done", "response": {"id": "r1", "status": "cancelled"}},
+        {"type": "response.created", "response": {"id": "r2", "status": "in_progress"}},
+        reply_event,
+        {"type": "response.done", "response": {"id": "r2", "status": "completed"}},
+    ]
+    recorded: dict[str, object] = {}
+
+    class _FakeClient:
+        def __init__(self, url, *, model, config, reconnect):
+            recorded["modalities"] = tuple(config.modalities)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def events(self):
+            for raw in scripted:
+                yield SimpleNamespace(raw=raw)
+
+        async def stream_pcm(self, pcm, *, chunk_ms, realtime):
+            return None
+
+        async def commit(self, *, create_response):
+            return None
+
+        async def cancel_response(self, response_id):
+            recorded["cancelled"] = response_id
+
+        async def close(self):
+            recorded["closed"] = True
+
+    monkeypatch.setattr(cancel_probe, "DuplexClient", _FakeClient)
+    monkeypatch.setattr(cancel_probe, "read_pcm16_wav", lambda path: b"\x00\x00")
+    args = argparse.Namespace(
+        url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-5_5",
+        question_wav=Path("q.wav"),
+        interrupt_wav=Path("i.wav"),
+    )
+    if should_pass:
+        asyncio.run(cancel_probe.probe(args, False, modalities=modalities))
+        assert recorded == {"modalities": modalities, "cancelled": "r1", "closed": True}
+    else:
+        with pytest.raises(AssertionError):
+            asyncio.run(cancel_probe.probe(args, False, modalities=modalities))
+
+
+@pytest.mark.parametrize(
+    ("loader", "required_argv"),
+    [
+        (_load_demo_module, ["--input-wav", "q.wav"]),
+        (
+            _load_pair_demo_module,
+            ["--input-wav-a", "a.wav", "--input-wav-b", "b.wav", "--output-dir-a", "oa", "--output-dir-b", "ob"],
+        ),
+        (_load_multi_demo_module, ["--input-wav", "q.wav"]),
+        (_load_soft_interrupt_demo_module, ["--input-wav", "q.wav", "--output-dir", "out"]),
+    ],
+    ids=["scenarios", "demo_pair", "multi_session", "soft_interrupt"],
+)
+def test_realtime_duplex_drivers_keep_4_5_default_and_accept_5_5(monkeypatch, loader, required_argv):
+    module = loader()
+    monkeypatch.setattr(sys, "argv", ["driver.py", *required_argv])
+    assert module.parse_args().model == "openbmb/MiniCPM-o-4_5"
+
+    monkeypatch.setattr(sys, "argv", ["driver.py", *required_argv, "--model", "openbmb/MiniCPM-o-5_5"])
+    assert module.parse_args().model == "openbmb/MiniCPM-o-5_5"

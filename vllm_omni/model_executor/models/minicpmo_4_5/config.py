@@ -53,6 +53,12 @@ def supports_colocated_npu_duplex_preparation(device: int | None = None) -> bool
     return supported
 
 
+def supports_npu_audio_batching_without_preparation() -> bool:
+    from vllm_omni.platforms.npu.ascend_warmup_patch import _probe_soc_name
+
+    return _probe_soc_name().strip().lower().startswith("ascend910_9382")
+
+
 def stage_connector_extra(vllm_config: object) -> dict[str, Any]:
     """Read per-stage knobs from the selected connector's mapping or config.
 
