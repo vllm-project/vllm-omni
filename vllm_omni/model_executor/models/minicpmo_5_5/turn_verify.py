@@ -120,6 +120,8 @@ def _sampling_supports_greedy_verify(request: Any, sp0: Any) -> bool:
         return False
     if getattr(sp0, "structured_outputs", None) is not None:
         return False
+    if getattr(request, "ignore_eos", False) or getattr(sp0, "ignore_eos", False):
+        return False
     if getattr(request, "stop", None) or getattr(sp0, "stop", None):
         return False
     if getattr(sp0, "bad_words", None) or getattr(sp0, "allowed_token_ids", None):
@@ -228,12 +230,11 @@ def maybe_create_turn_greedy_verify_generator(
         if extra_stops:
             stop_ids.update(int(t) for t in extra_stops)
     draft_stop_ids = set(stop_ids)
-    if not getattr(sp0, "ignore_eos", False):
-        eos_id = getattr(tokenizer, "eos_token_id", None)
-        if isinstance(eos_id, int):
-            draft_stop_ids.add(eos_id)
-        elif isinstance(eos_id, Sequence) and not isinstance(eos_id, (str, bytes)):
-            draft_stop_ids.update(int(t) for t in eos_id)
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos_id, int):
+        draft_stop_ids.add(eos_id)
+    elif isinstance(eos_id, Sequence) and not isinstance(eos_id, (str, bytes)):
+        draft_stop_ids.update(int(t) for t in eos_id)
     if any(tok in draft_stop_ids for tok in draft):
         return None
 

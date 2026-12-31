@@ -33,6 +33,7 @@ class _FakeSamplingParams:
     prompt_logprobs: Any = None
     prompt_logprob_start: int | None = None
     flat_logprobs: bool = False
+    ignore_eos: bool = False
     stop: str | list[str] | None = None
     stop_token_ids: list[int] | None = None
 
@@ -51,6 +52,7 @@ class _FakeSamplingParams:
             prompt_logprobs=self.prompt_logprobs,
             prompt_logprob_start=self.prompt_logprob_start,
             flat_logprobs=self.flat_logprobs,
+            ignore_eos=self.ignore_eos,
             stop=list(self.stop) if isinstance(self.stop, list) else self.stop,
             stop_token_ids=list(self.stop_token_ids) if self.stop_token_ids is not None else None,
         )
@@ -100,6 +102,7 @@ def _request(
     ctk: dict[str, Any] | None = None,
     tools: Any = None,
     stop: Any = None,
+    ignore_eos: bool = False,
 ) -> Any:
     return SimpleNamespace(
         messages=[
@@ -109,6 +112,7 @@ def _request(
         chat_template_kwargs=ctk or {},
         tools=tools,
         stop=stop,
+        ignore_eos=ignore_eos,
         echo=False,
         logprobs=False,
         prompt_logprobs=None,
@@ -311,6 +315,31 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True),
             request=_request("hi", stop="h"),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    # ignore_eos on SamplingParams or request must fall back to normal decoding.
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=_request("hi"),
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": prefix},
+            sampling_params_list=[_FakeSamplingParams(ignore_eos=True)],
+            entry_stage_id=0,
+            generate_fn=noop,
+        )
+        is None
+    )
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(enabled=True),
+            request=_request("hi", ignore_eos=True),
             tokenizer=_FakeTokenizer(),
             engine_prompt={"prompt_token_ids": prefix},
             sampling_params_list=[_FakeSamplingParams()],
