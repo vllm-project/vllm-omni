@@ -324,9 +324,12 @@ lower in that single run, but latency on 950PR varies strongly with temperature
 ```
 
 On a ~86 GB HBM SKU, USP4 BF16 fits here because DLO keeps the DiT weights in
-host memory and only the active layer resides on device (see the DLO residency
-notes below). The `USP4 bf16 does not fit` note in *Known limitations* applies
-to non-DLO (resident-weight) configurations such as the Ref2VA setup above.
+host memory and streams the blocks through a bounded two-slot device buffer
+(double-buffered prefetch; see the
+[DLO guide](../../docs/user_guide/diffusion/offloader/distributed_layerwise_offload.md))
+instead of keeping them resident on device. The `USP4 bf16 does not fit` note
+in *Known limitations* applies to non-DLO (resident-weight) configurations
+such as the Ref2VA setup above.
 
 Omit the `quality` field on requests to apply this server-level `--cache-config`;
 sending `quality=high` or `quality=lossless` overrides it per request. Order-1
@@ -423,9 +426,9 @@ figures are per device.
 | ref2va | 1344x768 | 362 | 15 | lossy | 3037.84 | 3001.31 | 61.24 | 49 | 2.28 | 20.64 | 0.15 | 12.1 | 0.81 | 0.001 | 0.70 | 56.6 | 74.76 |
 
 The resident-weight figures reflect the DLO strategy difference: with DLO
-(lossless rows) DiT weights live in host memory and only the active layer
-stays on the device, while without DLO (lossy rows) the quantized weights are
-resident in HBM. Peak memory stays well inside the 128 GB per-device capacity
+(lossless rows) DiT weights live in host memory and stream through a bounded
+two-slot device buffer rather than staying resident on device, while without
+DLO (lossy rows) the quantized weights are resident in HBM. Peak memory stays well inside the 128 GB per-device capacity
 in both cases. These numbers describe the validated shapes rather than a
 general throughput guarantee.
 
