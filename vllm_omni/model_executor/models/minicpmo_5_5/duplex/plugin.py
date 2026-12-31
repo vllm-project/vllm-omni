@@ -320,7 +320,9 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     def parse_function_call(self, model_result):
         return model_result.get("function_call")
 
-    def note_published_function_call(self, runtime_config, *, call_id, history_len, source_id=None):
+    def note_published_function_call(
+        self, runtime_config, *, call_id, history_len, source_id=None, name: str | None = None
+    ):
         return {**runtime_config, EVENTS: [*runtime_config.get(EVENTS, ()), {"call_id": call_id}]}
 
     def runtime_config_for_function_output(self, config, current, item, *, history_len=None):
@@ -330,7 +332,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         event = {"call_id": item["call_id"], "output": output}
         return {**current, EVENTS: [*current.get(EVENTS, ()), event]}
 
-    def retire_pending_function_output(self, config, current):
+    def retire_pending_function_output(self, config, current, *, pending_call_ids: frozenset[str] | None = None):
         return {**current, EVENTS: []} if current.get(EVENTS) else None
 
     def project_intermediate_output(self, *, stage_id, output, context):

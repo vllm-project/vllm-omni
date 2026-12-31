@@ -1280,11 +1280,9 @@ class DuplexModelPlugin(ABC):
     ) -> dict[str, object] | None:
         """Record the source of a published call for later result insertion.
 
-        A non-resumable request with a history snapshot supplies its submitted
-        position and source ID. Other calls use the live history at publication.
-        Plugins that splice a result back into that history store the position in
-        their own runtime. ``name`` is the tool the call targets so a model can
-        select tool-specific waiting speech; plugins without that behavior ignore it.
+        A non-resumable request supplies its submitted position and source ID.
+        Other calls use the live history at publication.
+        Models with on-hold speech use `name` to select a tool-specific phrase.
         """
         del runtime_config, call_id, history_len, source_id, name
         return None
@@ -1406,7 +1404,10 @@ class DuplexModelPlugin(ABC):
             "type": "function_call_output",
             "call_id": origin.call_id,
             "output": abandoned_tool_call_notice(abandonment.reason),
+            "response_id": origin.response_id,
         }
+        if abandonment.overlapped:
+            item["overlapped"] = True
         if origin.name is not None:
             item["name"] = origin.name
         if origin.arguments is not None:

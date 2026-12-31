@@ -449,6 +449,8 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             and context.auto_responds
             and not state.pending_speech_end_frames
             and not state.function_active
+            and not state.tool_calls_pending
+            and (not state.tool_pending or state.tool_reply_content_frame is not None)
             and state.sentence_finished
             and state.last_content_frame > state.completed_through_frame
             and state.last_voice_frame >= state.last_content_frame

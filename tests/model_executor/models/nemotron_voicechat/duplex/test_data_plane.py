@@ -143,25 +143,25 @@ def test_ack_tokens_do_not_end_turn_while_tool_call_is_pending():
     tokens = _ack_token_sequence(tokenizer, "One moment.", bos_id=0, eos_id=1, pad_id=12)
     projector = _projector(lambda *_: "audio")
 
+    projector._decode = lambda ids: '[{"name":"lookup","arguments":{}}]' if ids == [99] else "One moment."
+    for token in (20, 99, 21):
+        list(projector.project_output(_stage0_output(function_token=token)))
+    assert projector.tool_input_mode("req-0", {}, pending_calls=True) == "wait"
+
     events = []
     for token in tokens:
         events.extend(projector.project_output(_stage0_output(text_token=token)))
+    events.extend(projector.project_output(_audio_output([0.1] * 5 + [0.0] * (len(tokens) - 2))))
+    assert not any(event.get("end_of_turn") for event in events)
 
-    audio = SimpleNamespace(
-        stage_id=2,
-        request_id="req-0",
-        outputs=[
-            SimpleNamespace(
-                multimodal_output={
-                    "audio": np.repeat(np.asarray([1.0] * len(tokens), dtype=np.float32), 1764),
-                    "sr": 22050,
-                }
-            )
-        ],
-    )
-    events.extend(projector.project_output(audio))
-
-    assert not any(event.get("end_of_turn") is True for event in events)
+    runtime = {"nvc_function_response_generation": 1}
+    assert projector.tool_input_mode("req-0", runtime, pending_calls=False) == "reply"
+    list(projector.project_output(_stage0_output(function_token=22, consumed_generation=1)))
+    list(projector.project_output(_stage0_output(text_token=43)))
+    for _ in range(20):
+        list(projector.project_output(_stage0_output()))
+    events = list(projector.project_output(_audio_output([0.1, 0.1] + [0.0] * 20)))
+    assert any(event.get("end_of_turn") for event in events)
 
 
 def test_delayed_tool_audio_counts_coverage_without_swallowing_speech_across_responses():

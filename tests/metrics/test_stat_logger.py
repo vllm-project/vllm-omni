@@ -741,6 +741,7 @@ async def test_orchestrator_records_stats_from_late_replica(stats_config, initia
         stage_metadata=[make_stage_metadata()],
         log_stats=True,
     )
+    pool.clients = [None] * 3 + [object()]
     raw = EngineCoreOutputs(outputs=[], scheduler_stats=SchedulerStats(num_running_reqs=5))
     await orchestrator._process_llm_stage_outputs(0, 3, raw, set())
     assert (

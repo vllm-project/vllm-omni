@@ -76,6 +76,7 @@ logger = init_logger(__name__)
 # then allow up to 1.92 s of acoustic drain during result injection.
 _ACK_FINISH_PAD_FRAMES = 16
 _ACK_RESULT_PACING_FRAMES = 24
+_ACK_TALKER_EOS_FRAME = 8
 # Allow up to 1.6 s of LISTEN after the result, matching the silence
 # window that can close the ACK before the tool returns.
 _ACK_REPLY_SILENCE_FRAMES = 20
@@ -619,7 +620,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 ends_ack = (
                     session.get("nvc_ack_tail_handoff")
                     and session.get("nvc_paced_result")
-                    and session.get("nvc_result_pacing_budget") == _ACK_FINISH_PAD_FRAMES
+                    and session.get("nvc_result_pacing_budget") == _ACK_RESULT_PACING_FRAMES - _ACK_TALKER_EOS_FRAME
                     and isinstance(eos, int)
                     and not owns_frame
                 )

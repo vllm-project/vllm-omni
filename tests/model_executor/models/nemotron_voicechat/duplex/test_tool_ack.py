@@ -249,9 +249,9 @@ def test_full_queue_abandonment_retires_call_and_resumes_sampling(reason: ToolCa
     assert updated["nvc_tool_ack_batches"] == []
     assert updated["nvc_function_response_batches"] == response_batches
 
-    session = _sampler_session(None, outstanding=[])
-    NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, updated)
+    session = _sampler_session({"call_1": [101, 102]})
     model = _sampler_model(session)
+    model._sync_tool_ack(session, updated)
     assert _sample_text(model) == 999
 
 

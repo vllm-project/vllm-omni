@@ -348,30 +348,34 @@ def test_mixed_prefill_decode_keeps_empty_slots_and_forced_ownership(request_ids
             assert thinker._sessions["other"]["forced_function_tokens"] == []
 
 
-@pytest.mark.parametrize(
-    "tail,paced,budget,expected",
-    [
-        (True, True, 17, False),
-        (True, True, 16, True),
-        (True, True, 15, False),
-        (False, True, 16, False),
-        (True, False, 16, False),
-    ],
-)
-def test_talker_boundary_during_paced_ack_result(tail: bool, paced: bool, budget: int, expected: bool) -> None:
-    thinker = thinker_shell(forced=42)
-    thinker._sessions["one"].update(
+@pytest.mark.parametrize("tail", [False, True])
+def test_talker_boundary_during_paced_ack_result(tail: bool) -> None:
+    thinker = thinker_shell()
+    session = thinker._sessions["one"]
+    session.update(
         nvc_text_pad_id=12,
         nvc_text_eos_id=2,
-        nvc_paced_result=paced,
-        nvc_result_pacing_budget=budget,
-        nvc_ack_tail_handoff=tail,
+        nvc_speaking_pad=12,
+        nvc_speaking_call="call",
+        nvc_ack_finish_pads=int(tail),
+        nvc_tool_ack_queues={"call": [12] * 49},
+        nvc_tool_ack_order=["call"],
     )
-    envelope = thinker.make_omni_output(
-        torch.tensor([[0.0, 1.0]]), model_intermediate_buffer=[{"request_id": "one"}], request_token_spans=[(0, 1)]
-    )
-    marker = envelope.multimodal_outputs.get("nvc_ack_talker_eos")
-    if expected:
-        assert int(marker[0]) == 2
-    else:
-        assert marker is None
+    runtime = {
+        "nvc_function_response_generation": 1,
+        "nvc_function_response_batches": [{"generation": 1, "token_ids": [42] * 30}],
+    }
+    thinker._sync_tool_ack(session, runtime)
+    session.pop("nvc_finishing_ack", None)
+    boundaries = []
+    for frame in range(1, 31):
+        thinker._sync_forced_function_response(session, runtime)
+        envelope = thinker.make_omni_output(
+            torch.tensor([[0.0, 1.0]]), model_intermediate_buffer=[{"request_id": "one"}], request_token_spans=[(0, 1)]
+        )
+        marker = envelope.multimodal_outputs.get("nvc_ack_talker_eos")
+        if marker is not None:
+            boundaries.append((frame, int(marker[0])))
+        session["forced_function_tokens"].pop(0)
+        session.pop("forced_function_token")
+    assert boundaries == ([(8, 2)] if tail else [])
