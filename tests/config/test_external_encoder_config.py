@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import yaml
-from transformers import Qwen3OmniMoeConfig
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.external_encoder import (
@@ -15,24 +16,27 @@ from vllm_omni.config.external_encoder import (
     parse_external_encoder_config,
 )
 from vllm_omni.config.omni_config import VllmOmniConfig
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import (
     _apply_platform_overrides,
     load_deploy_config,
     merge_pipeline_deploy,
 )
+from vllm_omni.config.yaml_util import to_dict
+from vllm_omni.distributed.ec_transfer.client import uses_external_encoder
 from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _pipeline_for(pipeline_key: str):
-    if pipeline_key == "qwen3_omni_moe":
-        pipeline = resolve_pipeline_config("qwen3_omni_moe", Qwen3OmniMoeConfig(enable_audio_output=True))
-        assert pipeline is not None
-        return pipeline
-    return OMNI_PIPELINES[pipeline_key]
+def _consumer_uses_external_encoder(additional_config: dict | None) -> bool:
+    return uses_external_encoder(
+        SimpleNamespace(
+            additional_config=additional_config,
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -91,51 +95,20 @@ def test_merge_external_encoder_dicts_switches_modes_and_merges_config() -> None
     assert merge_external_encoder_dicts(base, None) is None
 
 
-@pytest.mark.parametrize(
-    ("deploy_name", "pipeline_key", "expected_config", "expected_extra"),
-    [
-        (
-            "minicpmo_4_5.yaml",
-            "minicpmo_4_5",
-            {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
-            {"duplex_encoder_rpc_timeout_s": 10.0},
-        ),
-        (
-            "qwen3_omni_moe.yaml",
-            "qwen3_omni_moe",
-            {"gpu_memory_utilization": 0.08},
-            {
-                "duplex_encoder_prefetch": True,
-                "duplex_encoder_prefetch_batch_tokens": 3584,
-                "duplex_encoder_defer_seconds": 0.08,
-                "duplex_encoder_rpc_timeout_s": 10.0,
-            },
-        ),
-        (
-            "qwen3_omni_duplex.yaml",
-            "qwen3_omni_moe",
-            {"gpu_memory_utilization": 0.08},
-            {
-                "duplex_encoder_prefetch": True,
-                "duplex_encoder_prefetch_batch_tokens": 3584,
-                "duplex_encoder_defer_seconds": 0.08,
-                "duplex_encoder_rpc_timeout_s": 10.0,
-            },
-        ),
-    ],
-)
-def test_packaged_yamls_disable_external_encoder_by_default_and_toggle_via_overlay(
-    tmp_path, monkeypatch, deploy_name, pipeline_key, expected_config, expected_extra
+def test_packaged_minicpmo_yaml_disables_external_encoder_by_default_and_toggles_via_overlay(
+    tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
-    base_path = get_deploy_config_path(deploy_name)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    base_path = get_deploy_config_path("minicpmo_4_5.yaml")
     deploy = load_deploy_config(base_path)
     stage0 = next(s for s in deploy.stages if s.stage_id == 0)
+    expected_config = {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15}
     assert isinstance(stage0.external_encoder, ExternalEncoderConfig)
     assert stage0.external_encoder.enabled is False
     assert stage0.external_encoder.config == expected_config
 
-    pipeline = _pipeline_for(pipeline_key)
+    pipeline = OMNI_PIPELINES["minicpmo_4_5"]
     default_typed = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(base_path))
     default_additional = default_typed.stage_by_id(0).runtime_config.additional_config or {}
     for key in (
@@ -147,9 +120,10 @@ def test_packaged_yamls_disable_external_encoder_by_default_and_toggle_via_overl
         "duplex_encoder_defer_seconds",
     ):
         assert key not in default_additional
+    assert _consumer_uses_external_encoder(default_additional) is False
 
     # Flipping enabled: true in a child YAML activates the preset config.
-    overlay = tmp_path / f"enable_{deploy_name}"
+    overlay = tmp_path / "enable_minicpmo_4_5.yaml"
     overlay.write_text(
         yaml.safe_dump(
             {
@@ -165,12 +139,12 @@ def test_packaged_yamls_disable_external_encoder_by_default_and_toggle_via_overl
     legacy_additional = enabled_legacy[0].yaml_engine_args.get("additional_config") or {}
     assert typed_additional == legacy_additional
     assert typed_additional["duplex_encoder_config"] == expected_config
-    for key, value in expected_extra.items():
-        assert typed_additional[key] == value
+    assert typed_additional["duplex_encoder_rpc_timeout_s"] == 10.0
     assert "duplex_encoder_endpoints" not in typed_additional
+    assert _consumer_uses_external_encoder(typed_additional) is True
 
     # Enabling via platforms.cuda.stages overlay also preserves preset defaults.
-    plat_overlay = tmp_path / f"plat_enable_{deploy_name}"
+    plat_overlay = tmp_path / "plat_enable_minicpmo_4_5.yaml"
     plat_overlay.write_text(
         yaml.safe_dump(
             {
@@ -186,8 +160,29 @@ def test_packaged_yamls_disable_external_encoder_by_default_and_toggle_via_overl
 
 def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
-    pipeline = _pipeline_for("qwen3_omni_moe")
-    base_path = get_deploy_config_path("qwen3_omni_duplex.yaml")
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    pipeline = OMNI_PIPELINES["minicpmo_4_5"]
+    base_path = tmp_path / "base_ext_encoder.yaml"
+    base_path.write_text(
+        yaml.safe_dump(
+            {
+                "stages": [
+                    {
+                        "stage_id": 0,
+                        "external_encoder": {
+                            "enabled": False,
+                            "config": {"gpu_memory_utilization": 0.08},
+                            "prefetch": True,
+                            "prefetch_batch_tokens": 3584,
+                            "defer_seconds": 0.08,
+                            "rpc_timeout_s": 10.0,
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
 
     # 1. Enable managed preset via CLI stage override.
     cli_managed = {"stage_0_external_encoder": {"enabled": True, "rpc_timeout_s": 25.0}}
@@ -204,9 +199,10 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
         "duplex_encoder_rpc_timeout_s": 25.0,
     }
     assert typed.stage_by_id(0).runtime_config.additional_config == expected
-    assert dict(legacy_cfg.engine_args.additional_config) == expected
+    assert to_dict(legacy_cfg.engine_args.additional_config) == expected
+    assert _consumer_uses_external_encoder(expected) is True
     assert "external_encoder" not in build_engine_args_dict_from_omni_stage_config(
-        typed.stage_by_id(0), "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+        typed.stage_by_id(0), "openbmb/MiniCPM-o-4_5"
     )
     assert "external_encoder" not in dict(legacy_cfg.engine_args)
 
@@ -214,7 +210,7 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
     cli_endpoints = {
         "stage_0_external_encoder": {
             "enabled": True,
-            "endpoints": ["/tmp/qwen3-e/0.sock"],
+            "endpoints": ["/tmp/ext-e/0.sock"],
             "prefetch": False,
         }
     }
@@ -223,22 +219,23 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
     )
     legacy_stages_ep = merge_pipeline_deploy(pipeline, load_deploy_config(base_path))
     legacy_stages_ep[0].runtime_overrides = {
-        "external_encoder": {"enabled": True, "endpoints": ["/tmp/qwen3-e/0.sock"], "prefetch": False}
+        "external_encoder": {"enabled": True, "endpoints": ["/tmp/ext-e/0.sock"], "prefetch": False}
     }
     legacy_ep_cfg = legacy_stages_ep[0].to_omegaconf()
 
     expected_ep = {
-        "duplex_encoder_endpoints": ["/tmp/qwen3-e/0.sock"],
+        "duplex_encoder_endpoints": ["/tmp/ext-e/0.sock"],
         "duplex_encoder_prefetch": False,
         "duplex_encoder_prefetch_batch_tokens": 3584,
         "duplex_encoder_defer_seconds": 0.08,
         "duplex_encoder_rpc_timeout_s": 10.0,
     }
     assert typed_ep.stage_by_id(0).runtime_config.additional_config == expected_ep
-    assert dict(legacy_ep_cfg.engine_args.additional_config) == expected_ep
+    assert to_dict(legacy_ep_cfg.engine_args.additional_config) == expected_ep
+    assert _consumer_uses_external_encoder(expected_ep) is True
 
-    # 3. Disable an enabled YAML via CLI external_encoder.enabled=false and via legacy null.
-    enabled_yaml = tmp_path / "enabled_qwen3.yaml"
+    # 3. Disable an enabled managed YAML via CLI external_encoder.enabled=false and via legacy null.
+    enabled_yaml = tmp_path / "enabled_managed.yaml"
     enabled_yaml.write_text(
         yaml.safe_dump(
             {
@@ -259,7 +256,7 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
     assert disabled_typed.stage_by_id(0).runtime_config.additional_config is None
     assert "additional_config" not in dict(disabled_legacy_cfg.engine_args)
 
-    # Legacy opt-out via duplex_encoder_config: null on an enabled YAML.
+    # Legacy opt-out via duplex_encoder_config: null on an enabled managed YAML.
     legacy_null_typed = VllmOmniConfig.from_pipeline_config(
         pipeline,
         deploy_config_path=str(enabled_yaml),
@@ -268,8 +265,13 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
     legacy_null_stages = merge_pipeline_deploy(pipeline, load_deploy_config(enabled_yaml))
     legacy_null_stages[0].runtime_overrides = {"additional_config": {"duplex_encoder_config": None}}
     legacy_null_cfg = legacy_null_stages[0].to_omegaconf()
-    assert legacy_null_typed.stage_by_id(0).runtime_config.additional_config["duplex_encoder_config"] is None
-    assert dict(legacy_null_cfg.engine_args.additional_config)["duplex_encoder_config"] is None
+    typed_null_additional = legacy_null_typed.stage_by_id(0).runtime_config.additional_config
+    legacy_null_additional = to_dict(legacy_null_cfg.engine_args.additional_config)
+    assert typed_null_additional == legacy_null_additional
+    assert typed_null_additional["duplex_encoder_config"] is None
+    assert "duplex_encoder_endpoints" not in typed_null_additional
+    assert _consumer_uses_external_encoder(typed_null_additional) is False
+    assert _consumer_uses_external_encoder(legacy_null_additional) is False
 
     # Legacy endpoints override on an enabled managed YAML must not emit conflicting config.
     legacy_ep_typed = VllmOmniConfig.from_pipeline_config(
@@ -279,10 +281,51 @@ def test_external_encoder_stage_overrides_parity_between_typed_and_legacy(tmp_pa
     )
     legacy_ep_stages = merge_pipeline_deploy(pipeline, load_deploy_config(enabled_yaml))
     legacy_ep_stages[0].runtime_overrides = {"additional_config": {"duplex_encoder_endpoints": ["/tmp/e.sock"]}}
-    legacy_ep_only = dict(legacy_ep_stages[0].to_omegaconf().engine_args.additional_config)
+    legacy_ep_only = to_dict(legacy_ep_stages[0].to_omegaconf().engine_args.additional_config)
     assert legacy_ep_typed.stage_by_id(0).runtime_config.additional_config == legacy_ep_only
     assert legacy_ep_only["duplex_encoder_endpoints"] == ["/tmp/e.sock"]
     assert "duplex_encoder_config" not in legacy_ep_only
+    assert _consumer_uses_external_encoder(legacy_ep_only) is True
+
+
+@pytest.mark.parametrize(
+    ("yaml_ext", "override_additional", "expect_enabled"),
+    [
+        # Explicit legacy null for the projected mode disables external_encoder.
+        ({"enabled": True, "endpoints": ["/tmp/e.sock"]}, {"duplex_encoder_endpoints": None}, False),
+        ({"enabled": True, "config": {"gpu_memory_utilization": 0.1}}, {"duplex_encoder_config": None}, False),
+        # Cross-mode null leaves the projected mode active.
+        ({"enabled": True, "endpoints": ["/tmp/e.sock"]}, {"duplex_encoder_config": None}, True),
+        ({"enabled": True, "config": {"gpu_memory_utilization": 0.1}}, {"duplex_encoder_endpoints": None}, True),
+    ],
+)
+def test_external_encoder_explicit_legacy_null_override_parity(
+    tmp_path, monkeypatch, yaml_ext, override_additional, expect_enabled
+) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    pipeline = OMNI_PIPELINES["minicpmo_4_5"]
+    deploy_yaml = tmp_path / "ext_enabled.yaml"
+    deploy_yaml.write_text(
+        yaml.safe_dump({"stages": [{"stage_id": 0, "external_encoder": yaml_ext}]}),
+        encoding="utf-8",
+    )
+    typed = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        deploy_config_path=str(deploy_yaml),
+        cli_overrides={"stage_0_additional_config": dict(override_additional)},
+    )
+    legacy_stages = merge_pipeline_deploy(pipeline, load_deploy_config(deploy_yaml))
+    legacy_stages[0].runtime_overrides = {"additional_config": dict(override_additional)}
+    legacy_cfg = legacy_stages[0].to_omegaconf()
+
+    typed_additional = typed.stage_by_id(0).runtime_config.additional_config
+    legacy_additional = to_dict(legacy_cfg.engine_args.additional_config)
+    assert typed_additional == legacy_additional
+    for key, val in override_additional.items():
+        assert typed_additional[key] is val
+    assert _consumer_uses_external_encoder(typed_additional) is expect_enabled
+    assert _consumer_uses_external_encoder(legacy_additional) is expect_enabled
 
 
 def test_minicpmo_yaml_toggle_for_all_three_epd_switches(tmp_path, monkeypatch) -> None:

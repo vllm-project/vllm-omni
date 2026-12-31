@@ -324,6 +324,7 @@ def test_ipc_connector_publishes_to_slot_falls_back_to_ec_and_records_copy_error
     connector = EncoderIPCConnector(
         SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER
     )
+    consumer = create_ec_connector(str(tmp_path), "ec_consumer")
     tensors = [torch.arange(6, dtype=torch.float32).reshape(2, 3), None, torch.ones(1, 3)]
     packed, layout, rows = pack_embeddings(tensors)
     fits, overflow, no_slot, empty = (EncoderWork("patches", []) for _ in range(4))
@@ -342,20 +343,20 @@ def test_ipc_connector_publishes_to_slot_falls_back_to_ec_and_records_copy_error
         "untracked": torch.ones(2, 2),
     }
     connector.save_caches(cache, fits.key)
-    assert isinstance(fits.descriptor[0], dict) and not connector.has_cache_item(fits.key)
+    assert isinstance(fits.descriptor[0], dict) and not consumer.has_cache_item(fits.key)
     torch.testing.assert_close(consume_embeddings(None, tmp_path, fits.descriptor, fits.slot.buffer), tensors)
 
     connector.save_caches(cache, overflow.key)
-    assert connector.has_cache_item(overflow.key) and (overflow.slot.buffer == 9).all()
+    assert consumer.has_cache_item(overflow.key) and (overflow.slot.buffer == 9).all()
 
     connector.save_caches(cache, no_slot.key)
-    assert connector.has_cache_item(no_slot.key)
+    assert consumer.has_cache_item(no_slot.key)
 
     connector.save_caches(cache, empty.key)
-    assert not connector.has_cache_item(empty.key)
+    assert not consumer.has_cache_item(empty.key)
 
     connector.save_caches(cache, "untracked")
-    assert connector.has_cache_item("untracked")
+    assert consumer.has_cache_item("untracked")
 
     broken = EncoderWork("patches", [])
     broken.descriptor = (broken.key, layout, rows)

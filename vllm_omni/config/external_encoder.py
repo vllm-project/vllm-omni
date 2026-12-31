@@ -271,14 +271,14 @@ def resolve_external_encoder_additional_config(
             if key not in precedent:
                 result.pop(key, None)
 
-    if _ENDPOINTS_KEY in precedent and precedent[_ENDPOINTS_KEY] is not None:
-        pass
-    elif _MANAGED_CONFIG_KEY in precedent:
-        pass
-    elif _ENDPOINTS_KEY in projected:
-        result[_ENDPOINTS_KEY] = projected[_ENDPOINTS_KEY]
-    elif _MANAGED_CONFIG_KEY in projected:
-        result[_MANAGED_CONFIG_KEY] = projected[_MANAGED_CONFIG_KEY]
+    has_active_legacy_mode = precedent.get(_ENDPOINTS_KEY) is not None or precedent.get(_MANAGED_CONFIG_KEY) is not None
+    if not has_active_legacy_mode:
+        if _ENDPOINTS_KEY in projected:
+            if _ENDPOINTS_KEY not in precedent:
+                result[_ENDPOINTS_KEY] = projected[_ENDPOINTS_KEY]
+        elif _MANAGED_CONFIG_KEY in projected:
+            if _MANAGED_CONFIG_KEY not in precedent:
+                result[_MANAGED_CONFIG_KEY] = projected[_MANAGED_CONFIG_KEY]
 
     for _, key in _SCALAR_ADDITIONAL_KEYS:
         if key in projected and key not in precedent:

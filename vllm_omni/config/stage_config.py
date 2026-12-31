@@ -1258,7 +1258,7 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
     external_encoder = stage_data.get("external_encoder")
     if "external_encoder" in flat_args:
         nested_ext = flat_args.pop("external_encoder")
-        if external_encoder is None:
+        if "external_encoder" not in stage_data:
             external_encoder = nested_ext
     kwargs["external_encoder"] = parse_external_encoder_config(external_encoder)
     kwargs["output_connectors"] = stage_data.get("output_connectors")
