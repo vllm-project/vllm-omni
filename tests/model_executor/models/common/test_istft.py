@@ -610,3 +610,32 @@ def test_validates_one_sided_frequency_dimension(ndim: int) -> None:
     actual = overlap_add_istft(valid_spec, n_fft, hop_length, window, padding="center", envelopes=envelopes)
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
     assert len(envelopes) == 1
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_rejects_real_valued_spectrogram(ndim: int) -> None:
+    torch.manual_seed(13)
+    n_fft, hop_length, n_frames = 16, 4, 3
+    window = torch.hann_window(n_fft)
+    envelopes: OrderedDict = OrderedDict()
+
+    shape = (n_fft // 2 + 1, n_frames) if ndim == 2 else (1, n_fft // 2 + 1, n_frames)
+    real_spec = torch.randn(shape, dtype=torch.float32)
+    for padding in ("center", "same"):
+        with pytest.raises(TypeError, match="complex"):
+            overlap_add_istft(real_spec, n_fft, hop_length, window, padding=padding, envelopes=envelopes)
+    assert len(envelopes) == 0
+
+    complex_spec = torch.complex(real_spec, torch.randn_like(real_spec))
+    expected = torch.istft(
+        complex_spec,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=n_fft,
+        window=window,
+        center=True,
+        onesided=True,
+    )
+    actual = overlap_add_istft(complex_spec, n_fft, hop_length, window, padding="center", envelopes=envelopes)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+    assert len(envelopes) == 1

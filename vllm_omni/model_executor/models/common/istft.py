@@ -501,6 +501,8 @@ def overlap_add_istft(
     ``cache_by_window_ptr=False`` and ``window_cache_key=None``, envelope
     caching is bypassed so distinct windows never collide.
     """
+    if not spec.is_complex():
+        raise TypeError(f"Expected complex-valued spectrogram, got dtype {spec.dtype}")
     if spec.ndim not in (2, 3):
         raise ValueError(f"Expected 2D or 3D spectrogram, got shape {tuple(spec.shape)}")
     squeezed = spec.ndim == 2
