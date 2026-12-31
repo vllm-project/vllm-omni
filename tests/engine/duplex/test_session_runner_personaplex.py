@@ -286,7 +286,10 @@ async def test_cancel_keeps_a_queued_frame_for_the_next_epoch(monkeypatch: pytes
             return result
 
         monkeypatch.setattr(h.runner.model, "append_runtime_input", pause_after_submit)
-        packet = frame(4800, value=0.25)
+        samples = np.arange(FRAME_SIZE * 2 + FRAME_SIZE // 2, dtype="<f4") / (FRAME_SIZE * 3)
+        packet = commands.AppendAudio(
+            audio=samples.tobytes(), format="pcm_f32le", sample_rate_hz=SAMPLE_RATE, is_speech=True
+        )
         h.submit(packet)
         await asyncio.wait_for(accepted.wait(), timeout=2)
         h.submit(commands.CancelResponse())
