@@ -149,8 +149,18 @@ The qualified check used the bundled voice. Both `response.done` events had
 `Seven plus five equals twelve.` as a nonempty 24 kHz mono WAV
 (3.28 s, peak amplitude 0.96). A Listen decision alone produces no waveform.
 
+Qualification artifacts for that two-turn check:
+
+- [Follow-up WAV](https://github.com/Elivis-AI/vllm-omni/raw/3872622ebd8198281ce0bb2e2bcf1be806e06bf5/two-turn/response_2_completed.wav)
+- [Session trace `events.jsonl`](https://github.com/Elivis-AI/vllm-omni/blob/3872622ebd8198281ce0bb2e2bcf1be806e06bf5/two-turn/events.jsonl)
+- [Session summary `summary.json`](https://github.com/Elivis-AI/vllm-omni/blob/3872622ebd8198281ce0bb2e2bcf1be806e06bf5/two-turn/summary.json)
+
 Qualified raw timing from five two-turn speech sessions, using
-`stage_gen_time_ms` on listen units after the first unit of each session:
+`stage_gen_time_ms` on listen units after the first unit of each session.
+The per-unit values are in
+[`listen_stage_gen_time_ms.csv`](https://github.com/Elivis-AI/vllm-omni/blob/3872622ebd8198281ce0bb2e2bcf1be806e06bf5/timing-sessions/listen_stage_gen_time_ms.csv);
+the five session traces are under
+[`timing-sessions/`](https://github.com/Elivis-AI/vllm-omni/tree/3872622ebd8198281ce0bb2e2bcf1be806e06bf5/timing-sessions).
 
 | Record | Value |
 | --- | --- |
@@ -166,6 +176,8 @@ Qualified raw timing from five two-turn speech sessions, using
 - Memory usage: after speech startup, `nvidia-smi` reported 61.5 GiB on
   GPU 0 and 52.5 GiB on GPU 1. During one two-turn speech session sampled
   every second, peak memory was 61.8 GiB on GPU 0 and 56.9 GiB on GPU 1.
+  The startup sample, per-second series and peak row are in
+  [`memory/`](https://github.com/Elivis-AI/vllm-omni/tree/3872622ebd8198281ce0bb2e2bcf1be806e06bf5/memory).
 - Prefill latency: the short input is one duplex unit of mono 16 kHz audio
   (1.0 s). The first unit of a session is a 170-token Thinker prefill.
   Later one-second units are the warm short-prefill samples in the table
