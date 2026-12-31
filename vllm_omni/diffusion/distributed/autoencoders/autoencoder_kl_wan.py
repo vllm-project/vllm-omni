@@ -109,11 +109,9 @@ def _fix_wan22_residual_vae_keys(
 
 
 class OmniAutoencoderKLWan(AutoencoderKLWan):
-    @classmethod
-    def from_wan22_state_dict(cls, state_dict: dict[str, torch.Tensor]) -> Self:
-        """Load an original Wan2.2 TI2V VAE using the shared architecture."""
-        from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
-
+    @staticmethod
+    def wan22_config(config_overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The released Wan2.2 TI2V VAE config, with optional field overrides."""
         # Wan2.2 TI2V patchifies RGB into 12 pixel-space channels (3 * 2 * 2),
         # while its actual latent width is z_dim=48. Do not substitute the
         # 16-channel Wan2.1 VAE here.
@@ -234,6 +232,21 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 0.7744,
             ],
         }
+        vae_config.update(config_overrides or {})
+        return vae_config
+
+    @classmethod
+    def from_wan22_state_dict(
+        cls, state_dict: dict[str, torch.Tensor], *, config_overrides: dict[str, Any] | None = None
+    ) -> Self:
+        """Load an original Wan2.2 TI2V VAE using the shared architecture.
+
+        ``config_overrides`` replaces fields of the released Wan2.2 config, for
+        example the channel widths of a reduced test checkpoint.
+        """
+        from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
+
+        vae_config = cls.wan22_config(config_overrides)
         converted = _fix_wan22_residual_vae_keys(state_dict, convert_wan_vae_to_diffusers(state_dict))
         with torch.device("meta"):
             vae = cast(Self, cls.from_config(vae_config))
