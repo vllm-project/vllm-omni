@@ -9,6 +9,7 @@ steady-state calls share one capture shape; ``_decode_cfm`` trims the output
 back. These tests pin the decision math on CPU, no CUDA required.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import Mock
@@ -271,7 +272,6 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
 
     captured = []
-    companions = []
     stats = {"captures": 0}
 
     def entry(*, graph_batch, query_cap, offset, **kwargs):
@@ -287,8 +287,6 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(
         query_widths=(50,),
         _tail_query_width=0,
         _graph_batches=lambda: [1, 2, 4, 8, 16],
-        micro_batch_size=16,
-        _parallel_entry=lambda groups, fills, **kw: companions.append((kw["query_cap"], kw["offset"])),
         max_graphs=max_graphs,
         _cache={},
         _slot_graphs={},
@@ -311,14 +309,11 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(
         channels=4,
         spk_dim=4,
         keep=(prompt_frames, 100),
-        precapture_companions=prompt_frames == 300,
         setup_batch_limit=4,
         tail_frames=6,
     )
     assert captured[:15] == [(b, 50, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
     assert count == min(max_graphs, 32)
-    expected = [(50, 400), (50, 300), (56, 400)] if max_graphs == 32 else [(50, 400), (50, 300)]
-    assert companions == (expected if device_type == "cuda" and prompt_frames == 300 else [])
     assert wrapper.query_widths == (50,)
     for width, expected in [(50, 50), (51, expected_tail), (56, expected_tail), (57, 100), (150, 150)]:
         assert _capture_query_width(width, wrapper.query_widths, wrapper._tail_query_width) == expected
@@ -424,6 +419,73 @@ def test_aligned_reserve_does_not_retry_same_allocation(mocker):
     )
     arena.att_cache_view.assert_called_once()
     assert wrapper._unsupported == {key}
+
+
+@pytest.mark.parametrize(
+    ("limit", "room", "cost", "retained"),
+    [
+        (15, 3, 0, 0),
+        (16, 0, 0, 0),
+        (16, 1, 0, 1),
+        (16, 3, 1024, 3),
+        (16, 3, 1025, 0),
+        (16, 3, None, 0),
+    ],
+)
+def test_companion_precapture_respects_capacity_and_memory(monkeypatch, limit, room, cost, retained):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs
+
+    monkeypatch.setattr(graphs, "WholeEulerExecutionArena", lambda **kw: SimpleNamespace(att_bytes=lambda: 0))
+    wrapper = WholeEulerCFMGraphWrapper(
+        torch.nn.Linear(1, 1, dtype=torch.float16),
+        micro_batch_size=8,
+        max_graphs=16 + room,
+        query_bucket_frames=50,
+        ragged_body=Mock(),
+    )
+    wrapper.enabled = True
+    wrapper.device = torch.device("cuda")
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda shape, *, dtype, **kw: empty(shape, dtype=dtype, device="cpu"))
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    flush = Mock()
+
+    def capture(self, *, graph_batch, query_cap, offset, x, **kw):
+        key = wrapper._graph_key(graph_batch, query_cap, offset, x)
+        self._cache[key] = ()
+        return key
+
+    def new_peer():
+        worker = SimpleNamespace(_cache={}, _capture_stream=Mock(), _flush=flush)
+        worker._ensure_graph = lambda **kwargs: capture(worker, **kwargs)
+        return worker
+
+    create = Mock(side_effect=new_peer)
+    monkeypatch.setattr(wrapper, "_new_companion", create)
+    monkeypatch.setattr(WholeEulerCFMGraphWrapper, "_ensure_graph", capture)
+
+    def snapshot(device):
+        if cost is None and create.called:
+            return None
+        return (create.call_count * (cost or 0), 0)
+
+    monkeypatch.setattr(graphs, "_memory_snapshot", snapshot)
+    wrapper.precapture(
+        offsets=[100, 150],
+        steady=150,
+        channels=4,
+        spk_dim=4,
+        tail_frames=6,
+        startup_batch_limit=limit,
+        max_graph_bytes=1024,
+    )
+    assert len(wrapper._cache) == 16
+    assert wrapper.stats_snapshot()["cache_size"] == 16 + retained
+    discarded = int(cost is None or cost > 1024)
+    assert create.call_count == retained + discarded
+    assert flush.call_count == discarded
 
 
 @pytest.mark.parametrize("estimator_dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])

@@ -12,7 +12,6 @@ platforms:
       connector_of_shared_memory:
         extra:
           micro_batch_size: 8
-          cfm_precapture_companions: true
     stages:
       - stage_id: 0
         enable_prefix_caching: true

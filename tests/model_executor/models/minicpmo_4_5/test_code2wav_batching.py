@@ -38,6 +38,29 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize(
+    ("mode", "model_type", "vocab", "startup", "expected"),
+    [
+        ("turn", "minicpmo", 151748, True, 64),
+        ("duplex", "minicpmo", 151748, True, 0),
+        ("turn", "minicpmo", 151749, True, 0),
+        ("turn", "realtime_venus_omni", 151748, True, 0),
+        ("turn", "minicpmo", 151748, False, 0),
+    ],
+)
+def test_parallel_startup_batch_limit(monkeypatch, mode, model_type, vocab, startup, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    hf = SimpleNamespace(model_type=model_type, version="4.5", vocab_size=vocab)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode=mode, hf_config=hf),
+        scheduler_config=SimpleNamespace(max_num_seqs=64),
+    )
+    model = SimpleNamespace(vllm_config=config, _startup_sweep_enabled=lambda: startup)
+    assert MiniCPMO45Code2Wav._startup_batch_limit(model) == expected
+
+
 def _upstream_att(att: object) -> object:
     """Hand the split K/V cache to upstream ``blocks_forward_chunk``.
 
@@ -85,7 +108,7 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
     x = Mock()
     x.clone.side_effect = torch.OutOfMemoryError("clone")
 
-    def capture(features, *, setup_batch_limit):
+    def capture(features, *, setup_batch_limit, startup_batch_limit):
         assert setup_batch_limit == 4
         return WholeEulerCFMGraphWrapper._record(
             graph, (), SimpleNamespace(x=x), None, None, graph_batch=1, where="prompt"
@@ -100,7 +123,10 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
         precapture_chunk_encoder=lambda features, *, setup_batch_limit: 0,
     )
     model = SimpleNamespace(
-        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+        backend=backend,
+        _normalized_default_prompt=lambda: (None, "prompt"),
+        _ref_setup_batch_size=4,
+        _startup_batch_limit=lambda: 0,
     )
     MiniCPMO45Code2Wav._precapture_default_prompt(model)
     x.clone.assert_called_once()
@@ -120,12 +146,15 @@ def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
         _chunk_encoder_graph=graph,
         precapture_hift=lambda: 0,
         prepare_prompt=lambda *args: object(),
-        precapture_whole_euler=lambda features, *, setup_batch_limit: 0,
+        precapture_whole_euler=lambda features, *, setup_batch_limit, startup_batch_limit: 0,
         precapture_flow_encoder=lambda features: 0,
         precapture_chunk_encoder=fail,
     )
     model = SimpleNamespace(
-        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+        backend=backend,
+        _normalized_default_prompt=lambda: (None, "prompt"),
+        _ref_setup_batch_size=4,
+        _startup_batch_limit=lambda: 0,
     )
     with pytest.raises(RuntimeError, match="encoder capture failed"):
         MiniCPMO45Code2Wav._precapture_default_prompt(model)

@@ -548,7 +548,6 @@ class BatchedToken2Wav(nn.Module):
         self._solve_stats = Code2WavSolveStats()
         self._cfm_tf32 = bool(cfm_tf32)
         cfm_graph_cfg = dict(cfm_graph_config or {})
-        self._precapture_companions = cfm_graph_cfg.get("precapture_companions", False)
         self._att_copy_max_bytes = int(cfm_graph_cfg.get("att_copy_max_bytes", 0))
         # Ragged solves of rows whose caches differ in length (a stream's second chunk next to steady
         # ones): each row keeps its own cache offset, in one slot-pool Whole-Euler replay when it can.
@@ -2653,7 +2652,9 @@ class BatchedToken2Wav(nn.Module):
 
     @torch.inference_mode()
     @_cfm_matmul_tf32
-    def precapture_whole_euler(self, features: PromptFeatures, *, setup_batch_limit: int = 1) -> int:
+    def precapture_whole_euler(
+        self, features: PromptFeatures, *, setup_batch_limit: int = 1, startup_batch_limit: int = 0
+    ) -> int:
         """Capture the Whole-Euler graphs of every cache length this prompt's streams pass through.
 
         Runs in ``_decode_cfm``'s precision (``_cfm_matmul_tf32``, ``_autocast``):
@@ -2667,7 +2668,7 @@ class BatchedToken2Wav(nn.Module):
         with self._cfm_autocast(wrapper.device):
             return wrapper.precapture(
                 offsets=range(prompt_len, steady + 1),
-                precapture_companions=self._precapture_companions,
+                startup_batch_limit=startup_batch_limit,
                 steady=steady,
                 channels=int(features.mels.shape[2]),
                 spk_dim=int(self.flow.spk_embed_affine_layer.out_features),

@@ -537,7 +537,6 @@ class MiniCPMO45Code2Wav(nn.Module):
             if current_omni_platform.is_npu()
             else 0,
             "max_companions": max_companions,
-            "precapture_companions": read_bool_flag(extra, "cfm_precapture_companions", False),
             "pad_max_rows": extra.get("whole_euler_pad_max_rows"),
             # CUDA FP32 fusion respects the TF32 opt-out. CUDA/ROCm FP16 CFM
             # and NPU fusion do not depend on TF32. An explicit
@@ -2244,6 +2243,25 @@ class MiniCPMO45Code2Wav(nn.Module):
         if callable(close):
             close()
 
+    def _startup_batch_limit(self) -> int:
+        """Only stock MiniCPM-o Turn reserves parallel workspaces at startup."""
+        from vllm_omni.model_executor.models.sage_interaction.pipeline import is_sage_interaction_config
+        from vllm_omni.platforms import current_omni_platform
+
+        model = self.vllm_config.model_config
+        hf = getattr(model, "hf_config", None)
+        if (
+            not current_omni_platform.is_cuda()
+            or getattr(model, "session_mode", None) != "turn"
+            or getattr(hf, "model_type", None) != "minicpmo"
+            or str(getattr(hf, "version", "")) != "4.5"
+            or is_sage_interaction_config(hf)
+            or not self._startup_sweep_enabled()
+        ):
+            return 0
+        scheduler = getattr(self.vllm_config, "scheduler_config", None)
+        return int(getattr(scheduler, "max_num_seqs", 0) or 0)
+
     def _precapture_default_prompt(self) -> None:
         """Capture the HiFT, default-voice Whole-Euler and flow-encoder graphs before serving.
 
@@ -2293,7 +2311,12 @@ class MiniCPMO45Code2Wav(nn.Module):
         except Exception:
             logger.warning("MiniCPM-o Code2Wav: default prompt failed; graphs capture lazily", exc_info=True)
             return
-        warm_cfm = partial(backend.precapture_whole_euler, features, setup_batch_limit=self._ref_setup_batch_size)
+        warm_cfm = partial(
+            backend.precapture_whole_euler,
+            features,
+            setup_batch_limit=self._ref_setup_batch_size,
+            startup_batch_limit=self._startup_batch_limit(),
+        )
         if precapture("Whole-Euler", warm_cfm):
             precapture("flow encoder", partial(backend.precapture_flow_encoder, features))
         precapture(

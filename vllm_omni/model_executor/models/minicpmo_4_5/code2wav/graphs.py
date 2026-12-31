@@ -2577,7 +2577,7 @@ class WholeEulerCFMGraphWrapper:
         setup_batch_limit: int = 1,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
-        precapture_companions: bool = False,
+        startup_batch_limit: int = 0,
     ) -> int:
         """Capture Whole-Euler graphs for one prompt before serving. Returns the capture count."""
         if not self.enabled:
@@ -2640,13 +2640,28 @@ class WholeEulerCFMGraphWrapper:
                     )
                     break
         else:
-            if precapture_companions and grid and len(widths) == 1 and self.device.type == "cuda":
-                # Secondary streams need private workspaces even for shapes captured above.
+            if (
+                startup_batch_limit
+                and grid
+                and len(widths) == 1
+                and self.device.type == "cuda"
+                and self._max_companions
+                and min(startup_batch_limit, self.max_graph_batch) >= 2 * self.micro_batch_size
+            ):
                 batch = self.micro_batch_size
                 targets = ((widths[0], steady), (widths[0], min(grid)), (self._tail_query_width, steady))
                 for width, offset in dict.fromkeys(targets):
                     if (batch, width, offset) not in keys:
                         continue
+                    if (
+                        len(self._companions) >= self._max_companions
+                        or self.stats_snapshot()["cache_size"] >= self.max_graphs
+                    ):
+                        break
+                    memory_before = _memory_snapshot(self.device)
+                    if memory_before is None:
+                        break
+                    prior = len(self._companions)
                     self._parallel_entry(
                         [(batch, batch)] * 2,
                         [self._precapture_fill] * 2,
@@ -2655,6 +2670,20 @@ class WholeEulerCFMGraphWrapper:
                         offset=offset,
                         spk_dim=spk_dim,
                     )
+                    if len(self._companions) == prior:
+                        continue
+                    # Each secondary graph owns its arena. Include it even when the allocator reuses reserved blocks.
+                    memory_after = _memory_snapshot(self.device)
+                    if (
+                        memory_after is None
+                        or max(memory_after[0] - memory_before[0], memory_after[1] - memory_before[1]) > max_graph_bytes
+                    ):
+                        self._companions.pop()._flush()
+                        logger.warning(
+                            "Stopped CFM companion precapture at %s: memory budget unavailable or exceeded",
+                            (batch, width, offset),
+                        )
+                        break
         return self._stats["captures"] - before
 
     def replay(
