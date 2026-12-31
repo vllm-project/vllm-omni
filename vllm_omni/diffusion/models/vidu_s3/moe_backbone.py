@@ -891,10 +891,11 @@ class MoE(nn.Module):
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
         if self.runner is not None:
             return self.runner.forward_routed(x, weights, indices)
-        routing = dispatch(indices, self.router.gate.out_features)
+        native_g16 = self.experts.linear_fc1.weight.dtype == torch.int32
+        routing = dispatch(indices, self.router.gate.out_features, native_g16=native_g16)
         values = self.experts(x, routing)
         output = values.new_empty((x.shape[0], values.shape[1]))
-        shuffle_weighted_sum(values, output, routing.reverse_indices, weights)
+        shuffle_weighted_sum(values, output, routing.reverse_indices, weights, native_g16=native_g16)
         return output
 
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:

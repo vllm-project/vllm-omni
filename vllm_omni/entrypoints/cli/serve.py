@@ -285,6 +285,11 @@ class OmniServeCommand(CLISubcommand):
         api_server_count = getattr(args, "api_server_count", None)
         if api_server_count is not None and api_server_count < 1 and not args.headless:
             raise ValueError("--api-server-count must be >= 1 unless --headless is set")
+        if getattr(args, "duplex_capacity_routing", False):
+            if (api_server_count or 1) < 2 or os.name != "posix":
+                raise ValueError("--duplex-capacity-routing requires multiple local API workers on Unix")
+            if getattr(args, "duplex_engine_backend_as_process", False):
+                raise ValueError("--duplex-capacity-routing requires the in-process duplex engine")
         if args.headless and api_server_count is not None and api_server_count > 0:
             raise ValueError("--api-server-count cannot be used with --headless")
         if api_server_count is not None and api_server_count > 1:
@@ -502,6 +507,11 @@ class OmniServeCommand(CLISubcommand):
             type=str,
             default=None,
             help="Path to a deploy config YAML (new format with stages/engine_args).",
+        )
+        omni_config_group.add_argument(
+            "--duplex-capacity-routing",
+            action="store_true",
+            help="Route new duplex sessions to local API workers using their recent admission capacity.",
         )
         omni_config_group.add_argument(
             "--duplex-engine-backend-as-process",
@@ -1319,6 +1329,26 @@ class OmniServeCommand(CLISubcommand):
             default=64,
             help="Full-chunk target size in MiB for distributed layerwise offload "
             "(each chunk is one host-to-device copy + AllGather unit).",
+        )
+        omni_config_group.add_argument(
+            "--mh-moe-num-head-groups",
+            type=int,
+            default=0,
+            help="Divide all MoE heads into N groups. Each group holds H/N heads and "
+            "W/N cards; cards within a group allgather the group's expert weights "
+            "per layer (overlapped with attention), while cards across groups exchange "
+            "tokens via all-to-all. 0 = disabled (native head-EP path). "
+            "When N equals the world size the layout degenerates to the native path "
+            "and the feature falls back silently.",
+        )
+        omni_config_group.add_argument(
+            "--mh-moe-prefetch-overlap-layers",
+            type=int,
+            default=0,
+            help="Layers of compute used to hide one MoE weight gather while "
+            "--mh-moe-num-head-groups is active: 0 = this layer's attention (the gather is issued "
+            "at the layer's own start); 1 = the whole preceding block (issued one block ahead). "
+            "Other values are rejected.",
         )
         omni_config_group.add_argument(
             "--host-weight-runtime-mode",

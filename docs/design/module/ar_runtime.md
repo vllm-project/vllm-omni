@@ -9,6 +9,7 @@ owners:
   - "@Sy0307"
   - "@Gaohan123"
   - "@ZhengWG"
+  - "@wuli666"
 primary_code_paths:
   - vllm_omni/core/**
   - vllm_omni/worker/**
