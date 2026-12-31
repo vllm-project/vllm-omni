@@ -46,7 +46,15 @@ def test_speech_session_config_accepts_valid_and_default_duration_seconds() -> N
 
 @pytest.mark.parametrize(
     "field_name",
-    ["start_time_seconds", "sound_duration", "frame_interpolation_scale"],
+    [
+        "start_time_seconds",
+        "guidance_scale",
+        "guidance_scale_2",
+        "boundary_ratio",
+        "true_cfg_scale",
+        "sound_duration",
+        "frame_interpolation_scale",
+    ],
 )
 @pytest.mark.parametrize("bad_value", _NON_FINITE_VALUES)
 def test_video_request_rejects_non_finite_float_fields(field_name: str, bad_value: float) -> None:
@@ -73,7 +81,15 @@ def test_video_request_accepts_valid_and_default_float_fields() -> None:
 
 @pytest.mark.parametrize(
     "field_name",
-    ["start_time_seconds", "sound_duration", "frame_interpolation_scale"],
+    [
+        "start_time_seconds",
+        "guidance_scale",
+        "guidance_scale_2",
+        "boundary_ratio",
+        "true_cfg_scale",
+        "sound_duration",
+        "frame_interpolation_scale",
+    ],
 )
 @pytest.mark.parametrize("bad_value", ["inf", "-inf", "nan"])
 def test_parse_video_form_rejects_non_finite_float_fields(field_name: str, bad_value: str) -> None:
