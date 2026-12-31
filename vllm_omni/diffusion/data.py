@@ -2896,6 +2896,8 @@ class AttentionSpec:
     block_sparse: BlockSparseSpec | None = None
     sla: SLASpec | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
+    sol_attn2_beta: float | None = None
+    sol_attn2_warmup: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
@@ -2904,6 +2906,17 @@ class AttentionSpec:
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
         backend = self.backend.upper()
+        if self.sol_attn2_beta is not None:
+            if backend != "SOL_ATTN2":
+                raise ValueError("sol_attn2_beta requires the SOL_ATTN2 backend.")
+            if isinstance(self.sol_attn2_beta, bool):
+                raise ValueError("sol_attn2_beta must be a number.")
+            self.sol_attn2_beta = _in_range(self.sol_attn2_beta, "sol_attn2_beta", -1e10, 1e10)
+        if self.sol_attn2_warmup is not None:
+            if backend != "SOL_ATTN2":
+                raise ValueError("sol_attn2_warmup requires the SOL_ATTN2 backend.")
+            if not isinstance(self.sol_attn2_warmup, bool):
+                raise ValueError("sol_attn2_warmup must be a boolean.")
         if backend == "FASTVIDEO_VSA" and isinstance(self.block_sparse, Mapping):
             self.block_sparse = {"sparse_type": "vsa", **self.block_sparse}
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
@@ -3025,6 +3038,8 @@ class AttentionSpec:
                 kw["quant"] = quant_kw
         if self.fastvideo_vsa_topk is not None:
             kw["topk"] = self.fastvideo_vsa_topk
+        if self.sol_attn2_beta is not None:
+            kw["beta"] = self.sol_attn2_beta
         if self.sparge is not None:
             sp = self.sparge
             kw["sparge_topk"] = sp.topk
@@ -3236,6 +3251,8 @@ class AttentionConfig:
             "fastvideo_vsa_topk",
             "fastvideo_vsa_provider",
             "fastvideo_vsa_precision",
+            "sol_attn2_beta",
+            "sol_attn2_warmup",
             "sparge",
             "block_sparse",
             "sla",

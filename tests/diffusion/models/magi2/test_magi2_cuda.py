@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -85,6 +87,36 @@ def test_rope_bands_do_not_depend_on_the_default_device():
     assert torch.equal(device.cpu(), host)
     exponent = torch.arange(12, dtype=torch.float32) / 12
     assert torch.equal(host, 1.0 / (10000.0**exponent))
+
+
+@hardware_test(res={"cuda": "B300"}, num_cards=1)
+@torch.inference_mode()
+def test_sol_attn2_matches_native_packed_attention():
+    from vllm_omni.diffusion.data import build_attention_config
+    from vllm_omni.diffusion.models.magi2.layers.cuda.approx_attention import resolve_attention
+    from vllm_omni.platforms import current_omni_platform
+
+    if current_omni_platform.get_device_capability() != (10, 3):
+        pytest.skip("Sol-Attn2 with saved normalization state requires SM103a")
+    sol_attn2 = pytest.importorskip("sol_attn2")
+    config = build_attention_config({"per_role": {"self": "SOL_ATTN2"}})
+    kernel = resolve_attention(config, deterministic=False, window=0)
+    assert kernel is not None
+    video, total = 4097, 4160
+    rng = torch.Generator().manual_seed(42)
+    q, k, v = [torch.randn(total, h, 128, generator=rng, dtype=torch.bfloat16).cuda() for h in (8, 1, 1)]
+    out, lse = kernel(q, k, v, video)
+    assert out.shape == q.shape and lse.shape == (8, total)
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    prefix = total - video
+
+    def pack(x):
+        return torch.cat((x[video:], x[:video])).expand(-1, 8, -1).contiguous()[None]
+
+    native, state = sol_attn2.attention(pack(q), pack(k), pack(v), beta=0.85, prefix=prefix, return_state=True)
+    native_lse = state.denominator.log() + math.log(2) * state.basis
+    torch.testing.assert_close(out, torch.cat((native[0, prefix:], native[0, :prefix])))
+    torch.testing.assert_close(lse, torch.cat((native_lse[:, prefix:], native_lse[:, :prefix]), dim=1))
 
 
 @hardware_test(res=_CUDA, num_cards=1)

@@ -279,6 +279,27 @@ def test_topology_rejects_layouts_the_model_does_not_run_on(overrides, message):
         _validate_base_topology(config)
 
 
+def test_sol2_rejects_conflicting_attention_options_before_loading_weights():
+    config = _TopologyStub(diffusion_attention_config=AttentionConfig(per_role={"self": "SOL_ATTN2"}))
+    assert _validate_base_topology(config)[0] == 8
+    config.diffusion_kv_cache_dtype = "fp8"
+    with pytest.raises(ValueError, match="diffusion_kv_cache_dtype"):
+        _validate_base_topology(config)
+    config.diffusion_kv_cache_dtype = "auto"
+    config.diffusion_attention_schedule = object()
+    with pytest.raises(ValueError, match="step scheduling"):
+        _validate_base_topology(config)
+
+
+@pytest.mark.parametrize("axis", ["ring_degree", "allgather_degree"])
+def test_sol2_rejects_partitioned_video_before_loading_weights(axis):
+    config = _TopologyStub(diffusion_attention_config=AttentionConfig(per_role={"self": "SOL_ATTN2"}))
+    config.parallel_config.ulysses_degree = 4
+    setattr(config.parallel_config, axis, 2)
+    with pytest.raises(ValueError, match="pure Ulysses"):
+        _validate_base_topology(config)
+
+
 def _rainfusion(**options):
     return {"backend": "RAINFUSION_ATTN", "block_sparse": options}
 

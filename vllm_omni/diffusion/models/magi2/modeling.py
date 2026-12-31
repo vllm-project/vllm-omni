@@ -178,6 +178,7 @@ class ForwardContext:
 
     def __init__(self, modality: torch.Tensor, valid: int, split_sizes: list[int], video_rows: int = 0) -> None:
         self.video_rows = video_rows
+        self.dense_attention = False
         self.video_grid: tuple[int, int, int] | None = None
         self.image_spans: list[dict[str, object]] = []
         self.ref_video_spans: list[dict[str, object]] = []
@@ -541,7 +542,7 @@ class Magi2AttentionKernel(nn.Module):
                 ref_video_spans=attn_metadata.extra.get("magi2_ref_video_spans"),
             )
             attend = partial(attention_with_sinks, block=block)
-        elif self.approximate is not None:
+        elif self.approximate is not None and not attn_metadata.extra.get("magi2_dense_attention", False):
             if layout.outer.world_size > 1:
                 raise ValueError("MAGI-2 approximate attention requires pure Ulysses")
             kernel = self.approximate
@@ -800,6 +801,7 @@ class Magi2Attention(nn.Module):
                     extra={
                         "magi2_sinks": self.sinks.chunk(self.linear_g.tp_group.world_size)[self.linear_g.tp_group.rank],
                         "magi2_video_rows": ctx.video_rows,
+                        "magi2_dense_attention": ctx.dense_attention,
                         "magi2_video_grid": ctx.video_grid,
                         "magi2_image_spans": ctx.image_spans,
                         "magi2_ref_video_spans": ctx.ref_video_spans,

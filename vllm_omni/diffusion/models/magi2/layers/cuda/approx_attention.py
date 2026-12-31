@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
+from functools import partial, update_wrapper
 
 import torch
 
@@ -16,7 +18,7 @@ def resolve_attention(config, *, deterministic: bool, window: int) -> Callable |
         return None
     spec, _ = config.resolve_with_source("self")
     backend = getattr(spec, "backend", "").upper()
-    if backend not in {"SOL_ATTN", "SAGE_ATTN"}:
+    if backend not in {"SOL_ATTN", "SOL_ATTN2", "SAGE_ATTN"}:
         return None
     if deterministic or window:
         raise ValueError(f"{backend} conflicts with deterministic or windowed MAGI-2 attention")
@@ -26,6 +28,21 @@ def resolve_attention(config, *, deterministic: bool, window: int) -> Callable |
         raise ValueError(f"MAGI-2 {backend} requires NVIDIA CUDA")
     capability = current_omni_platform.get_device_capability()
     arch = (capability.major, capability.minor) if capability else None
+    if backend == "SOL_ATTN2":
+        if arch != (10, 3):
+            raise ValueError(f"MAGI-2 SOL_ATTN2 requires SM103a, got {arch}")
+        from inspect import signature
+
+        try:
+            from sol_attn2 import attention, load
+        except ImportError as exc:
+            raise ImportError("MAGI-2 SOL_ATTN2 requires sol-attn 0.6.0+ with sol_attn2 support") from exc
+        if not callable(attention) or "return_state" not in signature(attention).parameters:
+            raise ImportError("MAGI-2 SOL_ATTN2 requires sol_attn2.attention with return_state support")
+        load(training=True)
+        if spec.sol_attn2_beta is None:
+            return sol_attention2
+        return update_wrapper(partial(sol_attention2, beta=spec.sol_attn2_beta), sol_attention2)
     if arch not in {(9, 0), (10, 0), (10, 3), (12, 0)}:
         raise ValueError(f"Unsupported MAGI-2 {backend} capability {arch}")
     if backend == "SOL_ATTN":
@@ -135,3 +152,42 @@ def sol_attention(
             args = interface._to_cute_tensors(tensors)
         forward(*args, scale, *launch_args, stream=stream)
     return out[0], lse[0].T.contiguous()
+
+
+def sol_attention2(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, video_rows: int, *, beta: float = 0.85
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run full-sequence 4-bit attention with non-target rows in the forced prefix.
+
+    Return the output and approximate log mass in the original order. MAGI-2
+    applies its learned sink once, using the provider's base-2 offset and denominator.
+    """
+    import sol_attn2
+
+    tokens, heads, _ = q.shape
+    if not 0 <= video_rows <= tokens or heads % k.shape[1]:
+        raise ValueError("Invalid MAGI-2 video prefix or GQA group")
+    if not video_rows:
+        from ...modeling import _attention_block
+
+        return _attention_block(q, k, v)
+
+    prefix = tokens - video_rows
+    if prefix:
+        q, k, v = (x.roll(prefix, dims=0) for x in (q, k, v))
+    query = q.contiguous()
+    if query.data_ptr() % 16:
+        query = query.clone()
+    repeat = heads // k.shape[1]
+    out, state = sol_attn2.attention(
+        query.unsqueeze(0),
+        k.repeat_interleave(repeat, dim=1).unsqueeze(0),
+        v.repeat_interleave(repeat, dim=1).unsqueeze(0),
+        beta=beta,
+        prefix=prefix,
+        return_state=True,
+    )
+    lse = state.denominator.log().add_(state.basis, alpha=math.log(2))
+    if prefix:
+        return out[0].roll(-prefix, dims=0), lse.roll(-prefix, dims=1)
+    return out[0], lse
