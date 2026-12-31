@@ -14,6 +14,7 @@ This module tests the WorkerWrapperBase implementation:
 
 import gc
 import weakref
+from functools import partialmethod
 from types import SimpleNamespace
 from typing import Any
 
@@ -123,6 +124,11 @@ class ExtensionWithAsyncGeneratorPipelineHook:
         yield custom_pipeline_args
 
 
+class ExtensionWithGeneratorPipelineHook:
+    def re_init_pipeline(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
 class _AsyncCallablePipelineHook:
     async def __call__(self, custom_pipeline_args):
         return custom_pipeline_args
@@ -132,16 +138,42 @@ class ExtensionWithAsyncCallablePipelineHook:
     re_init_pipeline = _AsyncCallablePipelineHook()
 
 
+class _GeneratorCallablePipelineHook:
+    def __call__(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
+class ExtensionWithGeneratorCallablePipelineHook:
+    re_init_pipeline = _GeneratorCallablePipelineHook()
+
+
 class ExtensionWithStaticPipelineHook:
     @staticmethod
     def re_init_pipeline(custom_pipeline_args):
-        pass
+        return custom_pipeline_args
 
 
 class ExtensionWithClassPipelineHook:
     @classmethod
     def re_init_pipeline(cls, custom_pipeline_args):
-        pass
+        return custom_pipeline_args
+
+
+class ExtensionWithPartialMethodPipelineHook:
+    def install(self, mode, custom_pipeline_args):
+        self.mode = mode
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ModuleWithGenericConstructor(torch.nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.od_config = kwargs["od_config"]
+
+    def forward(self):
+        return self.od_config
 
 
 # -------------------------------------------------------------------------
@@ -294,6 +326,9 @@ class TestWorkerWrapperBaseInitialization:
     def test_custom_pipeline_validation_accepts_checkpoint_loader_keyword(self):
         validate_custom_pipeline_config({"pipeline_class": CheckpointLoaderPipeline})
 
+    def test_custom_pipeline_validation_accepts_inherited_torch_kwargs_override(self):
+        validate_custom_pipeline_config({"pipeline_class": ModuleWithGenericConstructor})
+
     def test_custom_pipeline_validation_reports_missing_extension_hook(self):
         with pytest.raises(CustomPipelineConfigError, match="worker_extension.re_init_pipeline"):
             validate_custom_pipeline_config(
@@ -307,6 +342,18 @@ class TestWorkerWrapperBaseInitialization:
     )
     def test_custom_pipeline_validation_accepts_invocable_extension_hooks(self, extension_cls):
         validate_custom_pipeline_config({"pipeline_class": MockCustomPipeline}, extension_cls)
+
+    @pytest.mark.parametrize(
+        "extension_cls",
+        [ExtensionWithStaticPipelineHook, ExtensionWithClassPipelineHook, ExtensionWithPartialMethodPipelineHook],
+        ids=["static-method", "class-method", "partialmethod"],
+    )
+    def test_valid_extension_descriptor_accepts_bound_worker_call(self, extension_cls):
+        custom_args = {"pipeline_class": MockCustomPipeline}
+        extension = extension_cls()
+
+        assert extension.re_init_pipeline(custom_args) is custom_args
+        validate_custom_pipeline_config(custom_args, extension_cls)
 
     def test_custom_pipeline_validation_rejects_non_class_import(self, mocker: MockerFixture):
         mocker.patch(
@@ -425,8 +472,17 @@ class TestWorkerWrapperBaseInitialization:
             ExtensionWithAsyncPipelineHook,
             ExtensionWithAsyncGeneratorPipelineHook,
             ExtensionWithAsyncCallablePipelineHook,
+            ExtensionWithGeneratorPipelineHook,
+            ExtensionWithGeneratorCallablePipelineHook,
         ],
-        ids=["keyword-only-hook", "async-hook", "async-generator-hook", "async-callable-hook"],
+        ids=[
+            "keyword-only-hook",
+            "async-hook",
+            "async-generator-hook",
+            "async-callable-hook",
+            "generator-hook",
+            "generator-callable-hook",
+        ],
     )
     def test_wrapper_rejects_unusable_extension_before_worker_preparation(
         self, mocker: MockerFixture, mock_od_config, extension_cls

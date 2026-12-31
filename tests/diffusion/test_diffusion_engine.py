@@ -186,6 +186,11 @@ class _ValidCustomPipeline:
         self.od_config = od_config
 
 
+class _InheritedModuleInitPipeline(torch.nn.Module):
+    def forward(self):
+        return None
+
+
 class _KeywordOnlyExtensionHook:
     def re_init_pipeline(self, *, custom_pipeline_args):
         pass
@@ -201,6 +206,11 @@ class _AsyncGeneratorExtensionHook:
         yield custom_pipeline_args
 
 
+class _GeneratorExtensionHook:
+    def re_init_pipeline(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
 class _AsyncCallableExtensionHook:
     async def __call__(self, custom_pipeline_args):
         return custom_pipeline_args
@@ -208,6 +218,15 @@ class _AsyncCallableExtensionHook:
 
 class _AsyncCallableExtension:
     re_init_pipeline = _AsyncCallableExtensionHook()
+
+
+class _GeneratorCallableExtensionHook:
+    def __call__(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
+class _GeneratorCallableExtension:
+    re_init_pipeline = _GeneratorCallableExtensionHook()
 
 
 class _SingleRequestOverridePipeline(_BatchCapablePipeline):
@@ -279,10 +298,36 @@ class TestCustomPipelineStartupValidation:
 
         init_executor.assert_not_called()
 
+    def test_inherited_module_initializer_fails_before_executor(self, mocker: MockerFixture) -> None:
+        od_config = SimpleNamespace(
+            custom_pipeline_args={"pipeline_class": _InheritedModuleInitPipeline},
+            worker_extension_cls=None,
+        )
+        init_executor = mocker.patch.object(DiffusionEngine, "_init_executor")
+
+        with pytest.raises(pipeline_utils_module.CustomPipelineConfigError, match="constructor.od_config"):
+            DiffusionEngine(od_config)
+
+        init_executor.assert_not_called()
+
     @pytest.mark.parametrize(
         "extension_cls",
-        [_KeywordOnlyExtensionHook, _AsyncExtensionHook, _AsyncGeneratorExtensionHook, _AsyncCallableExtension],
-        ids=["keyword-only-hook", "async-hook", "async-generator-hook", "async-callable-hook"],
+        [
+            _KeywordOnlyExtensionHook,
+            _AsyncExtensionHook,
+            _AsyncGeneratorExtensionHook,
+            _AsyncCallableExtension,
+            _GeneratorExtensionHook,
+            _GeneratorCallableExtension,
+        ],
+        ids=[
+            "keyword-only-hook",
+            "async-hook",
+            "async-generator-hook",
+            "async-callable-hook",
+            "generator-hook",
+            "generator-callable-hook",
+        ],
     )
     def test_unusable_extension_fails_before_executor(self, extension_cls, mocker: MockerFixture) -> None:
         od_config = SimpleNamespace(

@@ -5,6 +5,7 @@
 
 import inspect
 from collections.abc import Mapping
+from functools import partialmethod
 
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -146,6 +147,14 @@ def _constructor_missing_fields(pipeline_cls: type) -> tuple[str, ...]:
     except (TypeError, ValueError):
         return ("constructor.signature",)
 
+    init_owner = next((base for base in pipeline_cls.__mro__ if "__init__" in base.__dict__), None)
+    if (
+        init_owner is not None
+        and init_owner.__module__ == "torch.nn.modules.module"
+        and init_owner.__name__ == "Module"
+    ):
+        return ("constructor.od_config",)
+
     parameters = signature.parameters
     kwargs = {"od_config": object()}
     if "checkpoint_loader" in parameters:
@@ -223,8 +232,10 @@ def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...
     if (
         inspect.iscoroutinefunction(hook)
         or inspect.isasyncgenfunction(hook)
+        or inspect.isgeneratorfunction(hook)
         or inspect.iscoroutinefunction(hook_call)
         or inspect.isasyncgenfunction(hook_call)
+        or inspect.isgeneratorfunction(hook_call)
     ):
         return ("worker_extension.re_init_pipeline (synchronous)",)
 
@@ -235,7 +246,9 @@ def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...
 
     custom_args = object()
     call_args: tuple[object, ...]
-    if isinstance(descriptor, (staticmethod, classmethod)):
+    if isinstance(descriptor, partialmethod):
+        call_args = (object(), custom_args)
+    elif isinstance(descriptor, (staticmethod, classmethod)):
         call_args = (custom_args,)
     elif inspect.isfunction(descriptor):
         call_args = (object(), custom_args)
