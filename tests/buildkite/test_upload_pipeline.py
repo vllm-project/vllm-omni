@@ -811,26 +811,37 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
 
 
 @pytest.mark.parametrize(
-    ("bootstrap", "image_condition"),
+    ("bootstrap", "branch", "pull_request", "nightly_only"),
     [
-        (CUDA_BOOTSTRAP_STEPS, None),
-        (
-            NPU_BOOTSTRAP_STEPS,
-            '(build.branch != "main" || build.pull_request.id != null || build.env("NIGHTLY") == "1")',
-        ),
+        (NPU_BOOTSTRAP_STEPS, "main", "false", True),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0", "false", True),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0-rc1", "false", False),
+        (NPU_BOOTSTRAP_STEPS, "main", "42", False),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0", "42", False),
+        (NPU_BOOTSTRAP_STEPS, "feature", "42", False),
+        (CUDA_BOOTSTRAP_STEPS, "main", "false", False),
+        (CUDA_BOOTSTRAP_STEPS, "release/v0.30.0", "false", False),
     ],
 )
-def test_bootstrap_if_injected_by_step_key(bootstrap: Path, image_condition: str | None) -> None:
+def test_bootstrap_if_injected_by_step_key(
+    monkeypatch: pytest.MonkeyPatch, bootstrap: Path, branch: str, pull_request: str, nightly_only: bool
+) -> None:
+    monkeypatch.setenv("BUILDKITE_BRANCH", branch)
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", pull_request)
+    template = _load_bootstrap_steps(bootstrap)
+    image_keys = [step["key"] for step in yaml.safe_load(template)["steps"] if step["key"].startswith("image-build")]
+    assert image_keys
     rendered = _render_bootstrap_pipeline(
-        BOOTSTRAP_STEPS_TEMPLATE,
+        template,
         decision=resolve_ci_decision(["vllm_omni/engine/example.py"]),
         path=bootstrap,
     )
-    doc = yaml.safe_load(rendered)
-    by_key = {step["key"]: step for step in doc["steps"]}
-    assert by_key["image-build"].get("if") == image_condition
+    by_key = {step["key"]: step for step in yaml.safe_load(rendered)["steps"]}
     assert isinstance(by_key["upload-ready-pipeline"]["if"], str)
-    assert isinstance(by_key["upload-nightly-pipeline"]["if"], str)
+    nightly = by_key["upload-nightly-pipeline"]["if"]
+    assert isinstance(nightly, str)
+    for key in image_keys:
+        assert by_key[key].get("if") == (nightly if nightly_only else None), key
 
 
 def test_bootstrap_steps_loaded_from_file() -> None:

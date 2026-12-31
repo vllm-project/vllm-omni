@@ -87,13 +87,14 @@ from ci_conditions import (
     E2E_GROUP_MARKER,
     MERGE_UPLOAD_IF,
     NIGHTLY_MAIN_IF,
-    NPU_IMAGE_BUILD_IF,
     READY_LABEL_IF,
     READY_UPLOAD_IF,
     ROOT,
     SOURCE_FILTER_FALLBACK_KEY,
     WEEKLY_E2E_IF,
     WEEKLY_MAIN_IF,
+    is_pull_request,
+    is_release_line_branch,
 )
 from skip_ci import resolve_ci_context_from_git
 
@@ -176,7 +177,9 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
             image_parts.insert(1 if l2_enabled else 0, f"({merge_upload})")
         image_expr = " || ".join(image_parts)
     else:
-        image_expr = NPU_IMAGE_BUILD_IF if platform == "npu" else BOOTSTRAP_ENABLED_IF
+        image_expr = BOOTSTRAP_ENABLED_IF
+        if platform == "npu" and is_release_line_branch() and not is_pull_request():
+            image_expr = NIGHTLY_MAIN_IF
         ready_expr = ready_upload
         merge_expr = merge_upload if platform == "cuda" else BOOTSTRAP_DISABLED_IF
         nightly_expr = NIGHTLY_MAIN_IF
