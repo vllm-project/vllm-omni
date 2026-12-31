@@ -2,43 +2,49 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Opt-in triangular solve for the MAGI-2 Base Qwen3.5 encoder."""
 
+from collections.abc import Callable
+
 import torch
 from torch.overrides import TorchFunctionMode
 
 
-def _solve(a: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
-    from vllm_ascend.ops.triton.fla.solve_tril import solve_tril
-
-    # Qwen supplies [batch, heads, chunks, 64, 64] with arbitrary upper
-    # triangle and diagonal. FLA expects strictly lower A in [B, T, H, 64]
-    # and returns (I + A)^-1. Keep both inversion and application in FP32.
-    batch, heads, chunks, size, _ = a.shape
-    lower = a.tril(-1).reshape(batch, heads, chunks * size, size).transpose(1, 2).contiguous()
-    inv = solve_tril(lower, output_dtype=torch.float32)
-    return inv.transpose(1, 2).contiguous().view_as(a) @ rhs
-
-
 class GdnSolveMode(TorchFunctionMode):
-    """Limit dispatch to the two Qwen unit-lower solves in this thread's forward."""
+    """Dispatch Qwen3.5 unit-lower solves only during this thread's encoder forward."""
 
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
+    def __torch_function__(
+        self,
+        func: Callable[..., object],
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
         if (
-            func is torch.linalg.solve_triangular
-            and len(args) == 2
-            and kwargs == {"upper": False, "unitriangular": True}
+            func is not torch.linalg.solve_triangular
+            or len(args) != 2
+            or kwargs != {"upper": False, "unitriangular": True}
         ):
-            a, rhs = args
-            if (
-                a.device.type == "npu"
-                and rhs.device == a.device
-                and a.dtype == rhs.dtype == torch.float32
-                and a.ndim == 5
-                and a.shape[-2:] == (64, 64)
-                and rhs.shape == (*a.shape[:-1], 128)
-                and a.numel() > 0
-                and not torch.is_grad_enabled()
-            ):
-                with torch.autocast("npu", enabled=False):
-                    return _solve(a, rhs)
-        return func(*args, **kwargs)
+            return func(*args, **(kwargs or {}))
+
+        matrix, rhs = args
+        if (
+            not isinstance(matrix, torch.Tensor)
+            or not isinstance(rhs, torch.Tensor)
+            or matrix.device.type != "npu"
+            or rhs.device != matrix.device
+            or matrix.dtype != torch.float32
+            or rhs.dtype != torch.float32
+            or matrix.ndim != 5
+            or matrix.shape[-2:] != (64, 64)
+            or rhs.shape != (*matrix.shape[:-1], 128)
+            or not matrix.numel()
+            or torch.is_grad_enabled()
+        ):
+            return func(*args, **kwargs)
+
+        from vllm_ascend.ops.triton.fla.solve_tril import solve_tril
+
+        batch, heads, chunks, size, _ = matrix.shape
+        with torch.autocast("npu", enabled=False):
+            lower = matrix.tril(-1).reshape(batch, heads, chunks * size, size)
+            inverse = solve_tril(lower.transpose(1, 2).contiguous(), output_dtype=torch.float32)
+            return inverse.transpose(1, 2).contiguous().view_as(matrix) @ rhs

@@ -316,11 +316,13 @@ class Magi2TextEncoder(nn.Module):
 
         handle = self.model.language_model.layers[FEATURE_LAYER].register_forward_hook(capture)
         try:
-            solve_context: AbstractContextManager = nullcontext()
+            solve_context: AbstractContextManager[object]
             if self.npu_gdn_solve:
                 from .layers.npu.gdn import GdnSolveMode
 
                 solve_context = GdnSolveMode()
+            else:
+                solve_context = nullcontext()
             with _reference_sdpa_backend(self.device), solve_context:
                 self.model(
                     inputs_embeds=features["inputs_embeds"],
