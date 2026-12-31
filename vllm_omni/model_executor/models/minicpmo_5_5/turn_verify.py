@@ -222,8 +222,13 @@ def maybe_create_turn_greedy_verify_generator(
     sampling_params_list: Sequence[Any],
     entry_stage_id: int,
     generate_fn: Callable[[Any, list[Any]], AsyncGenerator[Any, None]],
+    output_modalities: Sequence[str] | None = None,
 ) -> AsyncGenerator[Any, None] | None:
     """Return a lossless verify-with-fallback generator when eligible, else ``None``."""
+    if output_modalities is None:
+        output_modalities = getattr(request, "modalities", None)
+    if not output_modalities or "audio" not in output_modalities:
+        return None
     if entry_stage_id != 0 or not sampling_params_list or tokenizer is None:
         return None
     if not _stage0_supports_turn_verify(engine_client):

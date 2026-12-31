@@ -70,6 +70,9 @@ MINICPMO_5_5_AUDIO_PIPELINE = replace(
 MINICPMO_5_5_TURN_PIPELINE = replace(
     MINICPMO_5_5_AUDIO_PIPELINE,
     model_type="minicpmo_5_5_turn",
+    chat_generate_hook=(
+        "vllm_omni.model_executor.models.minicpmo_5_5.turn_verify.maybe_create_turn_greedy_verify_generator"
+    ),
     default_deploy_config_name=None,
     duplex_plugin=None,
     stages=(

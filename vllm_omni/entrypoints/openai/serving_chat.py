@@ -31,6 +31,7 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
     make_tool_call_id,
 )
+from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from vllm_omni.config.pipeline_registry import legacy_pipeline_capabilities
 from vllm_omni.config.stage_config import PipelineCapabilities, PipelineConfig
@@ -356,10 +357,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_stage = cls._stage_get(engine_args, "model_stage")
         return model_arch, model_stage
 
-    def _pipeline_capabilities(self, model_arch: str | None) -> PipelineCapabilities:
+    def _resolved_pipeline(self) -> PipelineConfig | None:
         engine = getattr(self.engine_client, "engine", None)
         pipeline = getattr(engine, "pipeline_config", None)
-        if isinstance(pipeline, PipelineConfig):
+        return pipeline if isinstance(pipeline, PipelineConfig) else None
+
+    def _pipeline_capabilities(self, model_arch: str | None) -> PipelineCapabilities:
+        pipeline = self._resolved_pipeline()
+        if pipeline is not None:
             return pipeline.capabilities
         return legacy_pipeline_capabilities(model_arch)
 
@@ -1171,19 +1176,20 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         watermarking=request.watermarking,
                     )
 
-                from vllm_omni.model_executor.models.minicpmo_5_5.turn_verify import (
-                    maybe_create_turn_greedy_verify_generator,
-                )
-
-                generator = maybe_create_turn_greedy_verify_generator(
-                    engine_client=self.engine_client,
-                    request=request,
-                    tokenizer=tokenizer,
-                    engine_prompt=engine_prompt,
-                    sampling_params_list=sampling_params_list,
-                    entry_stage_id=entry_stage_id,
-                    generate_fn=_start_generate,
-                )
+                pipeline = self._resolved_pipeline()
+                generator = None
+                if pipeline is not None and pipeline.chat_generate_hook:
+                    verify = resolve_obj_by_qualname(pipeline.chat_generate_hook)
+                    generator = verify(
+                        engine_client=self.engine_client,
+                        request=request,
+                        tokenizer=tokenizer,
+                        engine_prompt=engine_prompt,
+                        sampling_params_list=sampling_params_list,
+                        entry_stage_id=entry_stage_id,
+                        output_modalities=output_modalities,
+                        generate_fn=_start_generate,
+                    )
                 if generator is None:
                     generator = _start_generate(engine_prompt, sampling_params_list)
 

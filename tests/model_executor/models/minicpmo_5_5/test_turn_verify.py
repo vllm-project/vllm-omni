@@ -124,6 +124,7 @@ def _request(
             {"role": "system", "content": [{"type": "text", "text": "read verbatim"}]},
             {"role": "user", "content": [{"type": "text", "text": text}]},
         ],
+        modalities=["text", "audio"],
         chat_template_kwargs=ctk or {},
         tools=tools,
         stop=stop,
@@ -266,6 +267,36 @@ def test_turn_verify_flag_precedence(stage, override, enabled):
         generate_fn=lambda *_: pytest.fail("gating must not generate"),
     )
     assert (gen is not None) is enabled
+
+
+def test_only_turn_tts_selects_verification():
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+    from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+        MINICPMO_5_5_AUDIO_PIPELINE,
+        MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+        MINICPMO_5_5_TURN_PIPELINE,
+    )
+
+    for pipeline in (MINICPMO_4_5_PIPELINE, MINICPMO_5_5_AUDIO_PIPELINE, MINICPMO_5_5_THINKER_ONLY_PIPELINE):
+        assert pipeline.chat_generate_hook is None
+    path = MINICPMO_5_5_TURN_PIPELINE.chat_generate_hook
+    assert path and resolve_obj_by_qualname(path) is maybe_create_turn_greedy_verify_generator
+    request = _request("hi", ctk={"minicpmo_verify_draft": True})
+    request.modalities = ["text"]
+    assert (
+        maybe_create_turn_greedy_verify_generator(
+            engine_client=_engine_client(),
+            request=request,
+            tokenizer=_FakeTokenizer(),
+            engine_prompt={"prompt_token_ids": [1, 2, TURN_TTS_BOS_ID]},
+            sampling_params_list=[_FakeSamplingParams()],
+            entry_stage_id=0,
+            generate_fn=lambda *_: pytest.fail("text-only requests bypass the verifier"),
+        )
+        is None
+    )
 
 
 def test_turn_verify_gating_rejects_ineligible_requests():
