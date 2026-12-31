@@ -171,8 +171,15 @@ def test_deterministic_mode_keeps_the_reference_expert_loop(monkeypatch):
         assert torch.equal(fused, kernels.routed_experts_bf16(x, probs, ids, moe.W_gate_up, moe.W_down))
         with monkeypatch.context() as patch:
             patch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+            patch.setattr(kernels, "routed_experts_bf16", lambda *_: pytest.fail("routed kernel in deterministic mode"))
             assert not moe._use_routed_kernels(x)
-            assert torch.equal(moe._experts(x, probs, ids), moe._experts_reference(x, probs, ids))
+            # The reference loop itself is not bit-reproducible on ROCm.
+            torch.testing.assert_close(
+                moe._experts(x, probs, ids).float(),
+                moe._experts_reference(x, probs, ids).float(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
 
     monkeypatch.setattr(modeling_module, "_ROUTED_KERNEL_MIN_TOKENS", 4096)
     assert not moe._use_routed_kernels(x)
