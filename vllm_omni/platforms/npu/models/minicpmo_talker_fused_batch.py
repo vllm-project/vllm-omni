@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """One Ascend graph for a short-context multi-request Talker K-step."""
 
+from typing import cast
+
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.data_entry_keys import OmniPayloadMeta
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
     HISTORY_WINDOW,
     _native_duplex_output_metadata,
@@ -190,7 +193,7 @@ def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples
         finished.append(flag_true if stops[-1] else flag_false)
         valids.append(torch.ones(len(codes), dtype=torch.bool))
     infos = [live.info for live in requests]
-    meta_outputs: dict = {
+    meta_outputs: dict[str, list[torch.Tensor]] = {
         "finished": finished,
         "codec_frame_valid": valids,
         **talker._live_output_meta(infos),
@@ -201,7 +204,8 @@ def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples
         text_hidden_states=hidden,
         multimodal_outputs={
             "codes": {"audio": deltas},
-            "meta": meta_outputs,
+            # Fused K-step metadata holds one tensor per request until the runner splits the batch.
+            "meta": cast(OmniPayloadMeta, meta_outputs),
         },
     )
 

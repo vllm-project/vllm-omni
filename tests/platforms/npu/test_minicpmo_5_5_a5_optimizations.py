@@ -550,7 +550,7 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     t_outer = torch.tensor([1, 2, 3])
     t_inner = torch.tensor([4, 5])
     outer = _Outer(t=t_outer)
-    outer.dynamic_sub = _Inner(a=t_inner)
+    vars(outer)["dynamic_sub"] = _Inner(a=t_inner)
 
     # Test _iter_attr_items + _rebuild_with_static preserving dynamic __dict__ attributes.
     items = dict(prefill_mod._iter_attr_items(outer))
@@ -562,7 +562,7 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     assert rebuilt.t is s0
     assert rebuilt.dynamic_sub.a is s1
     assert rebuilt.meta_flag == 99
-    assert outer.t is t_outer and outer.dynamic_sub.a is t_inner and outer.meta_flag == 7
+    assert outer.t is t_outer and vars(outer)["dynamic_sub"].a is t_inner and outer.meta_flag == 7
 
     # Test _snapshot_gdn_states / _restore_gdn_states with nested kv_cache lists.
     conv_cache = torch.arange(24, dtype=torch.float32).view(4, 6)
@@ -580,7 +580,7 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     assert torch.equal(ssm_cache[3], torch.arange(118, 124, dtype=torch.float32))
 
     # _NPUPrefillGraphs._replay must preserve dynamic attributes on static_meta entries.
-    seen_meta: list[object] = []
+    seen_meta: list[dict[str, _Outer]] = []
 
     class _FakeGraph:
         def resolve_tasks(self, src):
@@ -594,8 +594,7 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
             assert resolved == "resolved"
 
     static_layer_meta = _Outer(t=s0, meta_flag=7)
-    static_layer_meta.seq_lens_list = [4]
-    static_layer_meta.custom_dynamic = "kept"
+    vars(static_layer_meta).update(seq_lens_list=[4], custom_dynamic="kept")
     live_layer_meta = SimpleNamespace(seq_lens_list=[9])
     graphs = prefill_mod._NPUPrefillGraphs()
     graphs._update_stream = SimpleNamespace(wait_stream=lambda stream: None)
@@ -608,10 +607,10 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     )
     out = graphs._replay(entry, {"attn.0": live_layer_meta}, lambda m: m, stream="cur")
     assert torch.equal(out, torch.tensor([1.0, 2.0]))
-    updated_meta = seen_meta[0]["attn.0"]
-    assert updated_meta.seq_lens_list == [9]
-    assert updated_meta.custom_dynamic == "kept"
-    assert static_layer_meta.seq_lens_list == [4]
+    updated_meta = vars(seen_meta[0]["attn.0"])
+    assert updated_meta["seq_lens_list"] == [9]
+    assert updated_meta["custom_dynamic"] == "kept"
+    assert vars(static_layer_meta)["seq_lens_list"] == [4]
 
 
 def test_npu_prefill_graphs_verify_every_captured_shape_and_disable_on_mismatch(monkeypatch):
@@ -977,6 +976,10 @@ def test_install_sliced_prompt_logprobs_cpu(monkeypatch):
     monkeypatch.setattr(plp_mod, "get_prompt_logprobs_token_ids", fake_get_plp_token_ids)
     monkeypatch.setattr(plp_mod, "compute_prompt_logprobs_with_chunking", fake_compute_with_chunking)
 
+    def original(*args, **kwargs):
+        orig_calls.append(1)
+        return {"orig": True}
+
     def make_worker():
         worker = SimpleNamespace(
             uses_prompt_logprobs=np.array([True, True]),
@@ -984,7 +987,7 @@ def test_install_sliced_prompt_logprobs_cpu(monkeypatch):
             prompt_logprob_start=np.array([3, 0]),
             in_progress_prompt_logprobs=defaultdict(list),
             logprobs_mode="raw_logprobs",
-            compute_prompt_logprobs=lambda *a, **kw: orig_calls.append(1) or {"orig": True},
+            compute_prompt_logprobs=original,
         )
         runner_mod._install_sliced_prompt_logprobs(worker)
         return worker

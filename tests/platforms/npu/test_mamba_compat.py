@@ -110,14 +110,15 @@ def test_fast_gdn_state_index_patch_installs_idempotently_and_delegates_cpu(monk
         state.index_copy_(0, indices, source)
 
     state_index = types.ModuleType("vllm_ascend.ops.triton.mamba.state_index")
-    state_index.gather_ssm_states = orig_gather
-    state_index.scatter_ssm_states_ = orig_scatter
-    state_index._validate_gather_inputs = lambda *args, **kwargs: None
-    state_index._validate_scatter_inputs = lambda *args, **kwargs: None
+    vars(state_index).update(
+        gather_ssm_states=orig_gather,
+        scatter_ssm_states_=orig_scatter,
+        _validate_gather_inputs=lambda *args, **kwargs: None,
+        _validate_scatter_inputs=lambda *args, **kwargs: None,
+    )
 
     gdn_mod = types.ModuleType("vllm_ascend.attention.gdn")
-    gdn_mod.gather_ssm_states = orig_gather
-    gdn_mod.scatter_ssm_states_ = orig_scatter
+    vars(gdn_mod).update(gather_ssm_states=orig_gather, scatter_ssm_states_=orig_scatter)
 
     fake_modules = {
         "vllm_ascend": types.ModuleType("vllm_ascend"),
@@ -128,8 +129,8 @@ def test_fast_gdn_state_index_patch_installs_idempotently_and_delegates_cpu(monk
         "vllm_ascend.attention": types.ModuleType("vllm_ascend.attention"),
         "vllm_ascend.attention.gdn": gdn_mod,
     }
-    fake_modules["vllm_ascend.ops.triton.mamba"].state_index = state_index
-    fake_modules["vllm_ascend.attention"].gdn = gdn_mod
+    vars(fake_modules["vllm_ascend.ops.triton.mamba"])["state_index"] = state_index
+    vars(fake_modules["vllm_ascend.attention"])["gdn"] = gdn_mod
     for name, mod in fake_modules.items():
         monkeypatch.setitem(sys.modules, name, mod)
 
