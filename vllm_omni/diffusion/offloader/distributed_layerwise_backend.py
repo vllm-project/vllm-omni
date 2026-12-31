@@ -41,7 +41,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
     FusedTensorBinding,
     HostWeightPlan,
 )
-from vllm_omni.host_weight_runtime import HostWeightLease
+from vllm_omni.host_weight_runtime import HostWeightLease, MappedHostRegion
 from vllm_omni.platforms import current_omni_platform
 
 from .base import OffloadBackend, OffloadConfig, run_cleanup_steps
@@ -131,12 +131,9 @@ def _copy_mmap_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
         copy_slice(target, source)
 
 
-# A backend normally owns both objects below. This process-lifetime safety
-# owner prevents HostWeightLease.__del__ from unmapping storage when cleanup
-# failure unwinds startup and the backend itself becomes unreachable. A clean
-# retry removes the pair before closing the lease.
-_ACTIVE_HWR_REGISTRATIONS: list[tuple[HostRegistration, HostWeightLease]] = []
-_ACTIVE_HWR_REGISTRATIONS_LOCK = threading.Lock()
+_MappingOwner = HostWeightLease | tuple[torch.Tensor, ...]
+_ACTIVE_MMAP_REGISTRATIONS: list[tuple[HostRegistration, _MappingOwner]] = []
+_ACTIVE_MMAP_REGISTRATIONS_LOCK = threading.Lock()
 
 # PyTorch rounds pinned host blocks up to a power of two and frees them with
 # cudaFreeHost. DLO's long-lived ~300 MB shards then pin ~66% more host memory
@@ -178,28 +175,15 @@ def _all_gather_shard(
     torch.distributed.all_gather_into_tensor(output, input_tensor, group=group)
 
 
-def _retain_active_hwr_registration(
-    registration: HostRegistration,
-    lease: HostWeightLease,
-) -> None:
-    with _ACTIVE_HWR_REGISTRATIONS_LOCK:
-        if not any(
-            candidate is registration and candidate_lease is lease
-            for candidate, candidate_lease in _ACTIVE_HWR_REGISTRATIONS
-        ):
-            _ACTIVE_HWR_REGISTRATIONS.append((registration, lease))
+def _retain_active_mmap_registration(registration: HostRegistration, owner: _MappingOwner) -> None:
+    with _ACTIVE_MMAP_REGISTRATIONS_LOCK:
+        if not any(entry[0] is registration for entry in _ACTIVE_MMAP_REGISTRATIONS):
+            _ACTIVE_MMAP_REGISTRATIONS.append((registration, owner))
 
 
-def _forget_active_hwr_registration(
-    registration: HostRegistration,
-    lease: HostWeightLease,
-) -> None:
-    with _ACTIVE_HWR_REGISTRATIONS_LOCK:
-        _ACTIVE_HWR_REGISTRATIONS[:] = [
-            (candidate, candidate_lease)
-            for candidate, candidate_lease in _ACTIVE_HWR_REGISTRATIONS
-            if candidate is not registration or candidate_lease is not lease
-        ]
+def _forget_active_mmap_registration(registration: HostRegistration) -> None:
+    with _ACTIVE_MMAP_REGISTRATIONS_LOCK:
+        _ACTIVE_MMAP_REGISTRATIONS[:] = [entry for entry in _ACTIVE_MMAP_REGISTRATIONS if entry[0] is not registration]
 
 
 # Threshold (in MB) for deciding whether a non-block DiT submodule should
@@ -803,7 +787,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 source = DistributedLayerwiseOffloadHook._resolve_mmap_source(source_info, meta, dtype)
                 start = meta["offset"]
                 physical_storage = destination[start : start + meta["numel"]]
-                async_copy = non_blocking and source.is_pinned()
+                async_copy = non_blocking and (source_info.get("registered_slice", False) or source.is_pinned())
                 if source.is_contiguous():
                     physical_storage.copy_(source.flatten(), non_blocking=async_copy)
                 else:
@@ -1449,6 +1433,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self.host_weight_plan = host_weight_plan
         self._host_weight_lease: HostWeightLease | None = None
         self._host_registration: HostRegistration | None = None
+        self._checkpoint_files: dict[int, str] = {}
         self._mmap_transforms_by_tensor_id: dict[int, Any] = {}
         self._mmap_fused_by_tensor_id: dict[int, _FusedMmapSource] = {}
         self._poisoned_reason: str | None = None
@@ -1537,76 +1522,103 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             logger.warning("HWR mmap registration found no mapped sources; using bounded host staging")
             return False
 
+        return self._try_register_mmap(lease.mapped_regions, source_tensors)
+
+    def _try_register_checkpoint_mmap(self, hooks: list[DistributedLayerwiseOffloadHook]) -> bool:
+        """Register only file-backed runtime views, after rank-local slicing."""
+        groups = [(hook.cpu_sources, hook.metadata) for hook in hooks if hook.rank_local_mmap]
+        if self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap:
+            groups.extend((state["cpu_sources"], state["metadata"]) for state in self._resident_layer_group._states)
+
+        views: list[tuple[dict[str, Any], torch.Tensor]] = []
+        regions: list[MappedHostRegion] = []
+        for sources, metadata in groups:
+            for dtype, entries in sources.items():
+                for entry, meta in zip(entries, metadata[dtype], strict=True):
+                    raw = entry["tensor"]
+                    path = self._checkpoint_files.get(raw.data_ptr()) if raw is not None else None
+                    if path is None:
+                        logger.info("No persistent checkpoint view for %s; using bounded host staging", entry["name"])
+                        return False
+                    view = DistributedLayerwiseOffloadHook._resolve_mmap_source(entry, meta, dtype)
+                    if not view.is_contiguous() or not (
+                        raw.data_ptr() <= view.data_ptr() <= raw.data_ptr() + raw.nbytes - view.nbytes
+                    ):
+                        logger.info("Non-slice checkpoint transform for %s; using bounded host staging", entry["name"])
+                        return False
+                    if view.numel():
+                        regions.append(MappedHostRegion(path, view.data_ptr(), view.nbytes))
+                        views.append((entry, view))
+
+        tensors = tuple(view for _, view in views)
+        if not regions or not self._try_register_mmap(regions, tensors):
+            return False
+        for entry, view in views:
+            entry.update(tensor=view, transform=None, registered_slice=True)
+        return True
+
+    def _try_register_mmap(
+        self,
+        regions: Sequence[MappedHostRegion],
+        source_tensors: tuple[torch.Tensor, ...],
+    ) -> bool:
+        owner: _MappingOwner = self._host_weight_lease if self._host_weight_lease is not None else source_tensors
         limit_gib = self.config.dlo_host_registration_limit_gib
         max_bytes = int(limit_gib * 1024**3) if limit_gib > 0 else None
         started = time.perf_counter()
         try:
             registration = register_host_mappings(
-                lease.mapped_regions,
+                regions,
                 device=self.device,
                 max_bytes=max_bytes,
             )
             try:
-                unpinned = [tensor for tensor in source_tensors if tensor.numel() and not tensor.is_pinned()]
+                if self._host_weight_lease is None:
+                    registration.verify_ranges(regions)
+                elif any(t.numel() and not t.is_pinned() for t in source_tensors):
+                    raise HostRegistrationError("PyTorch did not recognize a mapped HWR source as pinned")
             except Exception as exc:
                 errors = registration.close()
                 if errors:
-                    self._host_registration = registration
-                    _retain_active_hwr_registration(registration, lease)
                     raise HostRegistrationCleanupError(
-                        "CUDA registration succeeded but pinned-source verification failed, "
-                        f"and rollback failed: {errors[:3]}"
+                        f"pinned-source verification failed and rollback failed: {errors[:3]}",
+                        active_registration=registration,
                     ) from exc
-                raise HostRegistrationError(f"cannot verify registered HWR sources: {exc}") from exc
-            if unpinned:
-                errors = registration.close()
-                if errors:
-                    self._host_registration = registration
-                    _retain_active_hwr_registration(registration, lease)
-                    raise HostRegistrationCleanupError(
-                        "CUDA registration succeeded but PyTorch rejected mapped sources, "
-                        f"and rollback failed: {errors[:3]}"
-                    )
-                raise HostRegistrationError(
-                    "CUDA registration succeeded but PyTorch did not recognize "
-                    f"{len(unpinned)} mapped source(s) as pinned"
-                )
+                raise HostRegistrationError(f"cannot verify registered mmap sources: {exc}") from exc
         except HostRegistrationCleanupError as exc:
-            # Falling back could close a lease while the platform still owns
-            # one of its mappings. Fail startup and retain ownership for retry.
             active_registration = exc.active_registration
             if active_registration is not None:
                 self._host_registration = active_registration
-                _retain_active_hwr_registration(active_registration, lease)
-            logger.exception("HWR mmap registration rollback failed")
+                _retain_active_mmap_registration(active_registration, owner)
+            logger.exception("mmap registration rollback failed")
             raise
         except HostRegistrationError as exc:
-            logger.warning("HWR registered direct H2D unavailable (%s); using bounded host staging", exc)
+            logger.warning("Registered direct H2D unavailable (%s); using bounded host staging", exc)
             return False
 
         self._host_registration = registration
-        _retain_active_hwr_registration(registration, lease)
+        _retain_active_mmap_registration(registration, owner)
         logger.info(
-            "Registered %.2f GiB of HWR mmap in %d range(s) for direct H2D in %.3f s",
+            "Registered %.2f GiB of %s mmap in %d range(s) for direct H2D in %.3f s",
             registration.total_bytes / 1024**3,
+            "HWR" if self._host_weight_lease is not None else "checkpoint",
             registration.region_count,
             time.perf_counter() - started,
         )
         return True
 
-    def _configure_hwr_transfer(self, hooks: list[DistributedLayerwiseOffloadHook]) -> None:
+    def _configure_mmap_transfer(self, hooks: list[DistributedLayerwiseOffloadHook], cache_bytes: int) -> None:
         """Select registered direct H2D or bounded staging once per backend."""
         plan = self.host_weight_plan
-        if (
-            (not hooks and self._resident_layer_group is None)
-            or not self._using_rank_local_mmap
-            or plan is None
-            or plan.backing_kind != "host_weight_runtime"
-        ):
+        if (not hooks and self._resident_layer_group is None) or not self._using_rank_local_mmap or plan is None:
             return
 
-        source_tensors = self._rank_local_source_tensors(hooks)
-        self._using_registered_mmap = self._try_register_hwr_mmap(source_tensors)
+        if plan.backing_kind == "host_weight_runtime":
+            self._using_registered_mmap = self._try_register_hwr_mmap(self._rank_local_source_tensors(hooks))
+        elif plan.backing_kind == "checkpoint_mmap" and self._checkpoint_files and not cache_bytes:
+            self._using_registered_mmap = self._try_register_checkpoint_mmap(hooks)
+        else:
+            return
         for hook in hooks:
             hook.registered_mmap = self._using_registered_mmap
         if self._resident_layer_group is not None:
@@ -1652,7 +1664,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         logger.info("Cached %d/%d streamed DiT blocks in %d/%d pinned host bytes", count, len(hooks), used, budget)
 
     def _release_registered_mmap(self) -> None:
-        """Release every platform registration before closing the HWR lease."""
+        """Release registrations before dropping the backing tensors or HWR lease."""
         registration = self._host_registration
         if registration is None:
             return
@@ -1660,14 +1672,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if errors:
             lease = self._host_weight_lease
             if lease is not None and not lease.closed:
-                _retain_active_hwr_registration(registration, lease)
-            logger.error("HWR mmap unregistration failed; retaining lease mappings for retry: %s", errors[:3])
-            raise HostRegistrationCleanupError(f"failed to unregister {len(errors)} HWR mmap range(s)")
-        lease = self._host_weight_lease
-        if lease is not None:
-            _forget_active_hwr_registration(registration, lease)
+                _retain_active_mmap_registration(registration, lease)
+            logger.error("mmap unregistration failed; retaining source mappings for retry: %s", errors[:3])
+            raise HostRegistrationCleanupError(f"failed to unregister {len(errors)} mmap range(s)")
+        _forget_active_mmap_registration(registration)
         self._host_registration = None
-        logger.info("Unregistered HWR mmap ranges")
+        logger.info("Unregistered mmap ranges")
 
     def _load_weights_via_mmap(
         self,
@@ -1752,6 +1762,13 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 len(saved_buffers.get(id(module), {})),
             )
 
+        track_sources = (
+            os.getenv("VLLM_OMNI_DLO_REGISTER_CHECKPOINT_MMAP") == "1"
+            and self._using_rank_local_mmap
+            and self.config.pin_cpu_memory
+            and not self.config.uses_allgather(DIT_COMPONENT)
+            and current_omni_platform.is_cuda()
+        )
         # Cache open file handles
         file_cache: dict[str, Any] = {}
         loaded_names: set[str] = set()
@@ -1791,6 +1808,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 tensor = torch.empty(tuple(target.shape), dtype=target.dtype, device="cpu")
             else:
                 tensor = _get_cached_tensor(file_cache, binding.file_path, binding.checkpoint_key)
+                if track_sources:
+                    self._checkpoint_files[tensor.data_ptr()] = binding.file_path
             if is_parameter:
                 replacement = torch.nn.Parameter(tensor, requires_grad=requires_grad)
                 parent._parameters[leaf_name] = replacement
@@ -2538,7 +2557,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self._residency_pipeline_ref = weakref.ref(pipeline)
 
         all_hooks = [hook for group in self._all_hook_groups for hook in group]
-        self._configure_hwr_transfer(all_hooks)
+        self._configure_mmap_transfer(all_hooks, resolved.mmap_cache_bytes)
 
         if not self._all_hook_groups:
             self.enabled = bool(self._resident_blocks or self._encoder_modules or self._staged_components)
@@ -2652,9 +2671,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
     def _release_mmap_handles(self) -> None:
         """Release source handles and the transport-owned HWR lease."""
         if self._host_registration is not None:
-            raise HostRegistrationCleanupError("cannot close HWR mappings while host registration is still active")
+            raise HostRegistrationCleanupError("cannot close host mappings while host registration is still active")
         self._mmap_transforms_by_tensor_id.clear()
         self._mmap_fused_by_tensor_id.clear()
+        self._checkpoint_files.clear()
         if hasattr(self, "_mmap_file_cache"):
             self._mmap_file_cache.clear()
             del self._mmap_file_cache
@@ -2838,7 +2858,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         registration_error = None
         if sync_error is None:
             registration_error = run_cleanup_steps(
-                [("releasing registered HWR mappings", self._release_registered_mmap)]
+                [("releasing registered host mappings", self._release_registered_mmap)]
             )
         cleanup_error = lifecycle_error or registration_error
         if cleanup_error is not None:

@@ -37,6 +37,10 @@ class HostRegistration(Protocol):
     @property
     def region_count(self) -> int: ...
 
+    def verify_ranges(self, regions: Sequence[MappedHostRegion]) -> None:
+        """Raise if any source endpoint is outside pinned host memory."""
+        ...
+
     def close(self) -> tuple[str, ...]: ...
 
 

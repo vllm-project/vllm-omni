@@ -21,8 +21,21 @@ from .host_registration import (
     HostRegistrationError,
 )
 
+_CUDA_MEMORY_TYPE_HOST = 1
 _CUDA_HOST_REGISTER_READ_ONLY = 0x08
 _CUDA_DEVICE_ATTRIBUTE_HOST_REGISTER_READ_ONLY_SUPPORTED = 113
+
+
+class _PointerAttributes(ctypes.Structure):
+    """CUDA 12 pointer attributes with space for CUDA 13 reserved fields."""
+
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("device", ctypes.c_int),
+        ("device_pointer", ctypes.c_void_p),
+        ("host_pointer", ctypes.c_void_p),
+        ("reserved", ctypes.c_long * 8),
+    ]
 
 
 class _CudaRuntime(Protocol):
@@ -228,6 +241,26 @@ class CudaHostRegistration:
     @property
     def region_count(self) -> int:
         return len(self._regions)
+
+    def verify_ranges(self, regions: Sequence[MappedHostRegion]) -> None:
+        """Check real slice addresses. Tensor.is_pinned() can query an unregistered storage base."""
+        from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+        query = CudaRTLibrary().lib["cudaPointerGetAttributes"]
+        query.argtypes = [ctypes.POINTER(_PointerAttributes), ctypes.c_void_p]
+        query.restype = ctypes.c_int
+        for region in regions:
+            if not region.length:
+                continue
+            for address in (region.address, region.address + region.length - 1):
+                attributes = _PointerAttributes()
+                error = query(ctypes.byref(attributes), address)
+                if error:
+                    raise HostRegistrationError(
+                        f"cudaPointerGetAttributes failed: {_handled_error_message(self._runtime, error)}"
+                    )
+                if attributes.type != _CUDA_MEMORY_TYPE_HOST:
+                    raise HostRegistrationError(f"checkpoint address {address:#x} is not pinned host memory")
 
     def close(self) -> tuple[str, ...]:
         """Unregister every range and retain failures for a later retry."""
