@@ -8,6 +8,7 @@ from functools import lru_cache
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from vllm_omni.utils.device_copy import index_to_device
 
@@ -68,17 +69,66 @@ def _validate_logits(logits: torch.Tensor, phase: str) -> None:
         raise FloatingPointError(f"Invalid {phase} logits")
 
 
-def _distribution(logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
+def _top_p_remove(sorted_values: torch.Tensor, top_p: float) -> torch.Tensor:
+    return sorted_values.softmax(-1).cumsum(-1) > top_p
+
+
+def _full_distribution(logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
     values = logits / options.temperature
     if 0 < options.top_k < values.numel():
         cutoff = values.topk(options.top_k).values[-1]
         values.masked_fill_(values < cutoff, -torch.inf)
     if options.top_p < 1:
         sorted_values, indices = values.sort(descending=True)
-        remove = sorted_values.softmax(-1).cumsum(-1) > options.top_p
+        remove = _top_p_remove(sorted_values, options.top_p)
         sorted_values[1:].masked_fill_(remove[:-1], -torch.inf)
         values.scatter_(0, indices, sorted_values)
     return values.softmax(-1)
+
+
+def _compact_distribution(logits: torch.Tensor, options: DuplexOptions) -> tuple[torch.Tensor, torch.Tensor]:
+    values = logits / options.temperature
+    # Reserve space for cutoff ties and one extra value to detect overflow.
+    capacity = 2 * options.top_k
+    candidates, indices = values.topk(capacity + 1, sorted=True)
+    cutoff = candidates[options.top_k - 1]
+    overflow = (candidates[-1] == cutoff) & torch.isfinite(cutoff)
+    # ATen's large CUDA sort is stable even when stable=True is omitted.
+    # Restore vocabulary order before sorting so top-p breaks ties the same way.
+    token_ids, token_order = indices[:-1].sort()
+    candidates = candidates[:-1][token_order]
+    candidates.masked_fill_(candidates < cutoff, -torch.inf)
+    sorted_values, sort_order = candidates.sort(descending=True, stable=True)
+
+    # Preserve the baseline softmax and cumulative sum shape and rounding.
+    padded = F.pad(sorted_values, (0, values.numel() - capacity), value=-torch.inf)
+    remove = _top_p_remove(padded, options.top_p)
+    sorted_values[1:].masked_fill_(remove[: capacity - 1], -torch.inf)
+    probs = values.fill_(-torch.inf).scatter_(0, token_ids[sort_order], sorted_values).softmax(-1)
+    return probs, overflow | ~torch.isfinite(probs.max())
+
+
+def _distribution(logits: torch.Tensor, options: DuplexOptions, graphs: UnitGraphs | None = None) -> torch.Tensor:
+    key = (options.temperature, options.top_k, options.top_p)
+    # Small CUDA sorts and CPU sorts can use a different tie order.
+    if (
+        graphs is not None
+        and logits.is_cuda
+        and logits.numel() > 4096
+        and options.top_p < 1
+        and 0 < 4 * options.top_k < logits.numel()
+    ):
+        probs, retry = graphs.run(key, lambda x: _compact_distribution(x, options), logits)
+        # Read the retry flag at the existing probability validation boundary.
+        if not retry:
+            return probs
+        probs = _full_distribution(logits, options)
+    elif graphs is None:
+        probs = _full_distribution(logits, options)
+    else:
+        (probs,) = graphs.run(key, lambda x: (_full_distribution(x, options),), logits)
+    _validate_logits(probs, "sampling")
+    return probs
 
 
 def _draw(
@@ -90,12 +140,7 @@ def _draw(
     if not options.temperature or (options.sampling_dtype == "float32" and options.top_k == 1):
         _validate_logits(logits, "sampling")
         return int(logits.argmax())
-    if graphs is None:
-        probs = _distribution(logits, options)
-    else:
-        key = (options.temperature, options.top_k, options.top_p)
-        (probs,) = graphs.run(key, lambda x: (_distribution(x, options),), logits)
-    _validate_logits(probs, "sampling")
+    probs = _distribution(logits, options, graphs)
     return int(torch.multinomial(probs, 1, generator=generator))
 
 
