@@ -6,6 +6,7 @@ import io
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -396,6 +397,10 @@ def test_dfx_writes_both_artifacts_before_quality_gate(
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.platforms import current_omni_platform
 
+    for option in ("assert_baseline", "require_baseline", "require_duplex_eval_score_floors"):
+        if not hasattr(pytestconfig.option, option):
+            monkeypatch.setattr(pytestconfig.option, option, False, raising=False)
+
     dfx_config = _minicpmo_accuracy_guard_dfx_config()
     selected_baseline = select_duplex_eval_baseline(json.loads(_CONFIG_PATH.read_text()), resource_label)
     enforce_score_floors = bool(selected_baseline)
@@ -456,7 +461,7 @@ def test_dfx_writes_both_artifacts_before_quality_gate(
         model: str = "openbmb/MiniCPM-o-4_5"
         judge_base_url: str = "http://localhost:8001"
 
-    monkeypatch.setattr(dfx.subprocess, "Popen", BenchmarkProcess)
+    monkeypatch.setattr(dfx, "subprocess", SimpleNamespace(Popen=BenchmarkProcess, PIPE=dfx.subprocess.PIPE))
     case = {"test_name": dfx_config["test_name"], "params": dfx_config["benchmark_params"][0]}
     expect_failure = failure and failure not in ("npu_exit", "silence", "boundary")
     if failure == "quality" and not enforce_score_floors:
@@ -551,7 +556,7 @@ def test_qwen3_record_only_accuracy_publication(tmp_path, monkeypatch, evaluate)
         def wait(self):
             return 0
 
-    monkeypatch.setattr(dfx.subprocess, "Popen", BenchmarkProcess)
+    monkeypatch.setattr(dfx, "subprocess", SimpleNamespace(Popen=BenchmarkProcess, PIPE=dfx.subprocess.PIPE))
     args = [
         "--model",
         config["server_params"]["model"],

@@ -11,7 +11,7 @@ from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
@@ -25,6 +25,10 @@ from vllm.multimodal.image import open_image
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.model_executor.common.streaming_slice import VirtualPaddedPrompt, expand_pad_embed, optional_int
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    has_colocated_npu_duplex_placement,
+    supports_npu_audio_batching_without_preparation,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -1965,7 +1969,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         results: list[torch.Tensor | None] = [None] * len(requests)
         encoder = self._batched_audio_encoder()
         batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
-        native_cache = getattr(self, "_colocated_npu_duplex", False)
+        native_cache = self._use_native_audio_cache
         for index, request in enumerate(requests):
             chunk = (
                 self._batched_audio_chunk(request, native_cache=native_cache)
@@ -2018,6 +2022,15 @@ class MiniCPMO45Stage0DuplexRuntime:
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
         return results
 
+    @cached_property
+    def _use_native_audio_cache(self) -> bool:
+        if getattr(self, "_colocated_npu_duplex", False):
+            return True
+        vllm_config = getattr(getattr(self, "stage_model", None), "vllm_config", None)
+        if not has_colocated_npu_duplex_placement(getattr(vllm_config, "additional_config", None) or {}):
+            return False
+        return supports_npu_audio_batching_without_preparation()
+
     def _batched_audio_encoder(self) -> Callable[[list[Any]], tuple[list[Any], list[Any]]] | None:
         encoder = getattr(self, "_batched_audio_encoder_fn", False)
         if encoder is False:
@@ -2028,9 +2041,16 @@ class MiniCPMO45Stage0DuplexRuntime:
             supported = getattr(thinker, "supports_streaming_audio_batch", None)
             encoder = None
             if callable(batch) and callable(supported):
-                if getattr(self, "_colocated_npu_duplex", False):
+                if self._use_native_audio_cache:
                     if supported(native_cache=True):
                         encoder = partial(batch, native_cache=True)
+                        logger.info("MiniCPM-o duplex audio batching enabled with per-session native KV caches")
+                    else:
+                        logger.info(
+                            "MiniCPM-o duplex audio batching declined (duplex_audio_encoder_batching=%s, "
+                            "requires BF16 Whisper with SDPA on NPU). Encoding per session.",
+                            getattr(getattr(thinker, "config", None), "duplex_audio_encoder_batching", None),
+                        )
                 elif supported():
                     encoder = batch
             self._batched_audio_encoder_fn = encoder
