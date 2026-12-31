@@ -11,8 +11,9 @@
 # skips the first 4 rows (frame 0) of the first chunk and executes 12 steps,
 # then executes all 16 rows of later chunks. Send 12 key frames after the
 # first chunk and 16 after later full chunks.
-# Only chunk 0 is parity-verified against the native reference; later chunks
-# follow this protocol but are still under diagnosis.
+# Chunks 0 and 1 are bitwise parity-verified against the same-stack native
+# reference on the fixed sample; later chunks reuse this protocol and are
+# covered by consistency tests only.
 
 pipeline: lingbot_va
 async_chunk: false

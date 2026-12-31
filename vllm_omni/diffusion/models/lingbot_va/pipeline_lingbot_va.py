@@ -12,8 +12,9 @@ the next chunk. Actions leave as execution-ordered float32 ``(16, 7)``. As in
 the native LIBERO loop, the client skips the first four rows (frame 0) of the
 first chunk and executes all 16 rows of later chunks.
 
-Only chunk 0 is parity-verified against the native reference. Later chunks
-follow the same request path but their outputs are still under diagnosis.
+Chunk 0 and chunk 1 are bitwise parity-verified against the same-stack native
+reference on the fixed sample. Later chunks reuse this path and are covered by
+consistency tests only.
 """
 
 from __future__ import annotations

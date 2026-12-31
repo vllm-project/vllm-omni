@@ -6,16 +6,16 @@
 - Model: `robbyant/lingbot-va-posttrain-libero-long`, revision `0e89d1e753019988aba484e8da2dc0810e264d9f`
 - Task: LIBERO-10 7-DoF delta action chunks from a task prompt and two RGB camera views
 - Mode: OpenPI realtime robot WebSocket serving, one worker and one active session
-- Hardware: Ascend 950DT (chunk 0 parity validated; later chunks experimental)
+- Hardware: Ascend 950DT (chunks 0 and 1 parity validated; later chunks experimental)
 - Maintainer: community contribution
 
 ## When to use this recipe
 
 Use this recipe to serve the LIBERO-10 LingBot-VA checkpoint inside vLLM-Omni
 and drive it through the OpenPI robot API. The pipeline owns a real checkpoint
-backend and the native transformer/streaming-VAE caches. Chunk 0 is verified
-against the native LingBot-VA reference. Chunks after the first follow the same
-request path but are experimental until a multi-chunk parity run passes.
+backend and the native transformer/streaming-VAE caches. Chunks 0 and 1 are
+bitwise equal to the same-stack native reference on the fixed sample. Later
+chunks reuse the same request path and are covered by consistency tests only.
 
 ## References
 
@@ -82,10 +82,10 @@ observed while executing the chunk together with the chunk itself as `state`.
 | transformers / diffusers | 5.19.0 / 0.42.1 |
 | numpy / pytest | 2.3.5 / 9.2.0 |
 
-The runtime pins the numerical behaviour of the older native reference stack:
-UMT5 eager attention, the diffusers 0.36 `WanRMS_norm` formula, an fp32
-RMSNorm formula bound to the transformer attention norms, and RoPE frequency
-tables built on CPU in float64.
+The runtime applies the same four numerical-compatibility shims as the
+same-stack native reference: UMT5 eager attention, the diffusers 0.36
+`WanRMS_norm` formula, an fp32 RMSNorm formula bound to the transformer
+attention norms, and RoPE frequency tables built on CPU in float64.
 
 ## Validation
 

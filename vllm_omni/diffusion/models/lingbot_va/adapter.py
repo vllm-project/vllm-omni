@@ -10,9 +10,9 @@ This adapter maps one OpenPI session onto that sequence:
     reset request  -> native reset -> action chunk 0
     next request   -> native KV update -> action chunk 1
 
-Chunk 0 is the parity-verified unit against the native LIBERO reference.
-The KV-update path for later chunks is implemented but still under
-diagnosis and has not yet reached the reference tolerance.
+Chunk 0 and chunk 1 are bitwise parity-verified against the same-stack native
+LIBERO reference on the fixed sample. Later chunks reuse the KV-update path
+and are covered by consistency tests only.
 
 The model worker is exclusive to one session. Request identity, chunk order
 and cleanup follow :class:`LingBotWorkerSession`.
