@@ -10,7 +10,11 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeCausalTransConvNet,
 )
 
-from vllm_omni.model_executor.models.qwen3_omni.codec_stream import CodecStream, Replay
+from vllm_omni.model_executor.models.qwen3_omni.codec_stream import (
+    CodecStream,
+    Replay,
+    _default_rope_theta,
+)
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -100,3 +104,12 @@ def test_slot_ownership_overflow_cancellation_and_sequence_gap():
     stream.run(model, codes[:1], [2], [0], ["d"], [0], [True])
     assert not stream.owners and stream.free == [0]
     assert (stream.first_rows, stream.continuation_rows, stream.fallback_rows) == (3, 2, 2)
+
+
+def test_default_rope_theta_handles_transformers_v4_and_v5_configs():
+    assert _default_rope_theta(SimpleNamespace(rope_theta=10000.0, rope_scaling=None)) == 10000.0
+    v5_cfg = SimpleNamespace(rope_theta=10000.0, rope_parameters={"rope_type": "default", "rope_theta": 50000})
+    assert _default_rope_theta(v5_cfg) == 50000.0
+    assert _default_rope_theta(SimpleNamespace(rope_scaling={"type": "default", "rope_theta": 20000})) == 20000.0
+    assert _default_rope_theta(SimpleNamespace(rope_scaling={"rope_type": "yarn", "factor": 2.0})) is None
+    assert _default_rope_theta(SimpleNamespace(rope_parameters={"rope_type": "dynamic", "factor": 2.0})) is None
