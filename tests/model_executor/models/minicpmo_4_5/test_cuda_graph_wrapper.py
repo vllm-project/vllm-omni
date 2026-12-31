@@ -3251,13 +3251,17 @@ def test_parallel_cfm_groups_own_graph_buffers_and_keep_order(monkeypatch, insuf
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
-def test_ragged_microbatch_width_preserves_valid_mel_and_successor_state(monkeypatch):
+@pytest.mark.parametrize("segmented", [False, True])
+def test_ragged_microbatch_width_preserves_valid_mel_and_successor_state(monkeypatch, segmented):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
 
     options = _fp16_whole_euler_options(monkeypatch, query_bucket_frames=(4, 8), micro_batch_size=2, max_graphs=24)
     wrappers = [WholeEulerCFMGraphWrapper(**options) for _ in range(2)]
     first = {k: v.half() for k, v in _whole_euler_chunk(6, 8).items()}
     states = [wrapper.replay(**first, cnn_cache=None, att_cache=None, prompt_rows=True) for wrapper in wrappers]
+    if segmented:
+        mel, cnn, history = states[1]
+        states[1] = mel, cnn, [wrapper_module.SegmentedAttCache((row,)) for row in history]
     for lengths in ([4, 3, 7, 6, 2, 3], [6, 5, 2, 4, 4, 2]):
         width = max(lengths)
         inputs = {k: v.half() for k, v in _whole_euler_chunk(6, width).items()}
@@ -3279,6 +3283,8 @@ def test_ragged_microbatch_width_preserves_valid_mel_and_successor_state(monkeyp
                 trim_masked_queries=bool(i),
             )
             mel, cnn, history = states[i]
+            if segmented and i:
+                assert all(isinstance(row, wrapper_module.SegmentedAttCache) for row in history)
             out.append(
                 ([mel[row, :, :n].clone() for row, n in enumerate(lengths)], cnn, _materialize_att_rows(history))
             )
