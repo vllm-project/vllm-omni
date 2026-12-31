@@ -2404,3 +2404,166 @@ def test_async_chunk_ar_credits_coalesce_without_recounting_accumulated_meta():
         )
     finally:
         host.shutdown_omni_connectors()
+
+
+def test_cross_layer_transport_inbox_coordinator_credit_composition():
+    """Verify transport -> scheduler inbox -> coordinator credit ordering and settlement."""
+    import threading
+    from queue import Queue
+
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
+    class _MiniQueue(list):
+        def add_request(self, req):
+            self.append(req)
+
+        def remove_requests(self, items):
+            for item in items:
+                self.remove(item)
+
+        def prepend_requests(self, items):
+            self[:0] = list(items)
+
+    class _MiniScheduler(OmniSchedulerMixin):
+        def __init__(self, req, coordinator):
+            self.requests = {req.request_id: req}
+            self.waiting = _MiniQueue()
+            self.kv_holding_waiting = _MiniQueue()
+            self.running = [req]
+            self.max_model_len = 16
+            self.input_coordinator = coordinator
+            self._omni_connector_output_inbox = Queue()
+            self._omni_connector_inbox_lock = threading.Lock()
+            self._latest_omni_connector_output = None
+            self._outputs_awaiting_stage_payload = {}
+            self._native_resumable = True
+            self._resume_chunk_receivers = set()
+            self._pending_data_plane_terminal_req_ids = set()
+            self._pending_input_timeout_outputs = {}
+            self._finish_oversized_prompt = MagicMock()
+            self._release_replaced_streaming_prompt_cache = MagicMock()
+            self._reset_streaming_session_replacement_state = MagicMock()
+            self.finish_requests = MagicMock()
+
+    req = SimpleNamespace(
+        request_id="r1",
+        external_req_id="ext-r1",
+        status=RequestStatus.RUNNING,
+        num_prompt_tokens=2,
+        prompt_token_ids=[1, 2],
+        _all_token_ids=[1, 2],
+        _output_token_ids=[],
+        num_computed_tokens=2,
+        resumable=True,
+        block_hashes=[],
+        client_index=0,
+    )
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True)
+    sched = _MiniScheduler(req, coord)
+
+    host = MixinHost()
+    host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True))
+    host._stage_id = 1
+    host._async_chunk = True
+    host._model_mode = "ar"
+    host._native_resumable = True
+    host._request_ids_mapping["r1"] = "ext-r1"
+    host._get_req_chunk["r1"] = 0
+    host._pending_load_reqs["r1"] = _make_request("r1", "ext-r1")
+
+    chunks = iter(
+        [
+            # Batch 1: plain prefill (1) + 3-token span (3) => 4 credits + resize_prompt_to=4
+            (
+                {"embed": {"prefill": torch.ones(4, 2)}, "meta": {"finished": False, "next_stage_prompt_len": 4}},
+                64,
+            ),
+            (
+                {
+                    "embed": {"decode": torch.ones(3, 2)},
+                    "meta": {"finished": False, "decode_span": True, "committed_token_count": 3},
+                },
+                64,
+            ),
+            # Batch 2: 2-token span (2) + plain chunk (1) => +3 credits (total 7 across inbox)
+            (
+                {
+                    "embed": {"decode": torch.ones(2, 2)},
+                    "meta": {"finished": False, "decode_span": True, "committed_token_count": 2},
+                },
+                64,
+            ),
+            ({"embed": {"decode": torch.ones(1, 2)}, "meta": {"finished": False}}, 64),
+            # Batch 3: replace_streaming_prompt with 2 new credits + 3-token span => resets old 7, ends at 5
+            (
+                {
+                    "embed": {"prefill": torch.ones(5, 2)},
+                    "meta": {
+                        "finished": False,
+                        "replace_streaming_prompt": True,
+                        "next_stage_prompt_len": 5,
+                        "decode_span": True,
+                        "committed_token_count": 2,
+                    },
+                },
+                64,
+            ),
+            (
+                {
+                    "embed": {"decode": torch.ones(3, 2)},
+                    "meta": {"finished": False, "decode_span": True, "committed_token_count": 3},
+                },
+                64,
+            ),
+            # Batch 4: segment_finished pauses receiver & settles all credits; resumed finish-only sentinel sets terminal
+            ({"meta": {"finished": False, "is_segment_finished": True}}, 16),
+            ({"meta": {"finished": True, "skip_generation": True}}, 16),
+        ]
+    )
+    connector = MagicMock()
+    connector.get.side_effect = lambda *args, **kwargs: next(chunks)
+    host._omni_connector = connector
+
+    try:
+        # Drain two transport cycles into the scheduler inbox, then consume once -> 1 + 3 + 2 + 1 = 7 credits.
+        assert host._poll_single_request("r1") is True
+        assert host._poll_single_request("r1") is True
+        sched._omni_connector_output_inbox.put(host.get_omni_connector_output())
+
+        assert host._poll_single_request("r1") is True
+        assert host._poll_single_request("r1") is True
+        sched._latest_omni_connector_output = host.get_omni_connector_output()
+
+        sched._consume_pending_connector_output("ar")
+        assert coord._chunk_credits["r1"] == 7
+        assert req.num_prompt_tokens == 4
+        assert "r1" in coord.requests_with_ready_chunks
+
+        # Prompt replacement in transport resets prior 7 credits and accumulates new 2 + 3 = 5 credits.
+        assert host._poll_single_request("r1") is True
+        assert host._poll_single_request("r1") is True
+        sched._latest_omni_connector_output = host.get_omni_connector_output()
+        sched._consume_pending_connector_output("ar")
+        assert coord._chunk_credits["r1"] == 5
+        assert req.num_prompt_tokens == 5
+
+        # Segment boundary settles all residual credits while retaining segment_finished_req_ids.
+        assert host._poll_single_request("r1") is True
+        sched._latest_omni_connector_output = host.get_omni_connector_output()
+        sched._consume_pending_connector_output("ar")
+        assert "r1" not in coord._chunk_credits
+        assert "r1" in coord.segment_finished_req_ids
+
+        # Re-register after segment pause and receive finish-only skip_generation sentinel -> finishes with 0 credits.
+        host._pending_load_reqs["r1"] = _make_request("r1", "ext-r1")
+        assert host._poll_single_request("r1") is True
+        sched._latest_omni_connector_output = host.get_omni_connector_output()
+        sched._consume_pending_connector_output("ar")
+        assert "r1" not in coord._chunk_credits
+        assert "r1" in sched._pending_data_plane_terminal_req_ids
+        sched.finish_requests.assert_called_once_with("r1", RequestStatus.FINISHED_STOPPED)
+    finally:
+        host.shutdown_omni_connectors()

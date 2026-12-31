@@ -320,6 +320,26 @@ def test_credited_update_without_chunk_ready_still_enforces_max_model_len():
     assert req_id not in sched.input_coordinator.requests_with_ready_chunks
 
 
+def test_coalescing_ready_request_ids_includes_credit_only_metadata_updates():
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    sched = _make_scheduler(stage_id=1)
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+
+    outputs = [
+        OmniConnectorOutput(
+            request_metadata={
+                "req-credited": SchedulingMetadataUpdate(chunk_step_credits=2),
+                "req-zero": SchedulingMetadataUpdate(chunk_step_credits=0),
+            }
+        )
+    ]
+    ready = sched._get_coalescing_ready_request_ids(outputs)
+
+    assert ready == {"req-credited"}
+
+
 @pytest.mark.parametrize("async_chunk", [True, False])
 @pytest.mark.parametrize("model_mode", ["ar", "generation"])
 def test_native_terminal_skip_finishes_without_scheduling_prompt(route_scheduler_factory, async_chunk, model_mode):

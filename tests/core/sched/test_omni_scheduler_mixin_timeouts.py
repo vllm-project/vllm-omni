@@ -540,5 +540,69 @@ def test_scheduling_coordinator_preserves_client_index_on_recv_handles():
     assert handle.client_index == 2
 
 
+def test_process_pending_input_timeouts_real_coordinator_clears_credits_and_readiness():
+    import time
+
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import SchedulingMetadataUpdate
+
+    req = Request(
+        request_id="req-timeout-credits",
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4),
+        pooling_params=None,
+        arrival_time=1.0,
+        client_index=0,
+    )
+    req.external_req_id = "ext-timeout-credits"
+    req_id = req.request_id
+
+    class _Queue(list):
+        def remove_requests(self, items):
+            for item in items:
+                self.remove(item)
+
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True)
+    waiting = _Queue([req])
+    coord.process_pending_chunks(waiting, [], set(), set())
+    assert req.status == RequestStatus.WAITING_FOR_CHUNK
+
+    coord.update_request_metadata({req_id: req}, {req_id: SchedulingMetadataUpdate(chunk_step_credits=4)})
+    assert coord._chunk_credits[req_id] == 4
+    assert req_id in coord._credited_in_cycle
+    assert req_id in coord.requests_with_ready_chunks
+
+    coord._waiting_since[req_id] = time.monotonic() - 10_000.0
+
+    class _FreeingScheduler(OmniSchedulerMixin):
+        def __init__(self, requests, coordinator):
+            self.requests = requests
+            self.input_coordinator = coordinator
+            self.finish_calls = []
+            self._outputs_awaiting_stage_payload = {}
+
+        def finish_requests(self, req_ids, status):
+            self.finish_calls.append((set(req_ids), status))
+            for rid in req_ids:
+                self.requests.pop(rid, None)
+                self.input_coordinator.free_finished_request(rid)
+
+    scheduler = _FreeingScheduler({req_id: req}, coord)
+    scheduler._process_pending_input_timeouts()
+
+    assert len(scheduler.finish_calls) == 1
+    assert scheduler.finish_calls[0][0] == {req_id}
+    assert scheduler.finish_calls[0][1] == RequestStatus.FINISHED_ERROR
+    assert req_id not in coord._chunk_credits
+    assert req_id not in coord._credited_in_cycle
+    assert req_id not in coord.requests_with_ready_chunks
+    assert req_id not in coord.finished_requests
+    assert req_id not in coord.segment_finished_req_ids
+    assert req_id not in coord.input_terminal_req_ids
+    assert req_id not in coord._waiting_since
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
