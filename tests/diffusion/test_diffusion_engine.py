@@ -181,6 +181,21 @@ class _SingleRequestPipeline:
     pass
 
 
+class _ValidCustomPipeline:
+    def __init__(self, *, od_config):
+        self.od_config = od_config
+
+
+class _KeywordOnlyExtensionHook:
+    def re_init_pipeline(self, *, custom_pipeline_args):
+        pass
+
+
+class _AsyncExtensionHook:
+    async def re_init_pipeline(self, custom_pipeline_args):
+        pass
+
+
 class _SingleRequestOverridePipeline(_BatchCapablePipeline):
     def forward(self, req, prompt_ids=None):
         return DiffusionOutput(output=None)
@@ -250,6 +265,23 @@ class TestCustomPipelineStartupValidation:
 
         init_executor.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "extension_cls",
+        [_KeywordOnlyExtensionHook, _AsyncExtensionHook],
+        ids=["keyword-only-hook", "async-hook"],
+    )
+    def test_unusable_extension_fails_before_executor(self, extension_cls, mocker: MockerFixture) -> None:
+        od_config = SimpleNamespace(
+            custom_pipeline_args={"pipeline_class": _ValidCustomPipeline},
+            worker_extension_cls=extension_cls,
+        )
+        init_executor = mocker.patch.object(DiffusionEngine, "_init_executor")
+
+        with pytest.raises(pipeline_utils_module.CustomPipelineConfigError, match="worker_extension.re_init_pipeline"):
+            DiffusionEngine(od_config)
+
+        init_executor.assert_not_called()
+
     def test_registry_uses_shared_custom_pipeline_resolver(self, mocker: MockerFixture) -> None:
         import vllm_omni.diffusion.registry as registry_module
 
@@ -290,7 +322,7 @@ class TestRequestBatchCapability:
         od_config = SimpleNamespace(model_class_name="BatchPipeline", custom_pipeline_args=custom_pipeline_args)
 
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _BatchCapablePipeline if model_class_name == "BatchPipeline" else None,
         )
@@ -315,7 +347,7 @@ class TestRequestBatchCapability:
             )
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             registry_load,
         )
@@ -341,7 +373,7 @@ class TestRequestBatchCapability:
         )
         registry_load = mocker.Mock(return_value=_SingleRequestPipeline)
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             registry_load,
         )
@@ -359,7 +391,7 @@ class TestRequestBatchCapability:
         )
 
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _SingleRequestPipeline,
         )
@@ -378,7 +410,7 @@ class TestRequestBatchCapability:
             lambda qualname: _BatchCapablePipeline if qualname == "test.module.BatchPipeline" else None,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _SingleRequestPipeline,
         )
@@ -393,7 +425,7 @@ class TestRequestBatchCapability:
             custom_pipeline_args={"pipeline_class": _SingleRequestOverridePipeline},
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: None,
         )
@@ -414,7 +446,7 @@ class TestRequestBatchCapability:
             custom_pipeline_args={"pipeline_class": _ExplicitlyUnsupportedOverride},
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: None,
         )
@@ -437,7 +469,7 @@ class TestRequestBatchCapability:
         monkeypatch.setattr(pipeline_utils_module, "resolve_obj_by_qualname", fail_resolve)
         registry_load = mocker.Mock(return_value=_BatchCapablePipeline)
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             registry_load,
         )
@@ -483,7 +515,7 @@ class TestRequestBatchCapability:
             lambda *args, **kwargs: fake_executor_cls,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _SingleRequestPipeline,
         )
@@ -523,7 +555,7 @@ class TestRequestBatchCapability:
             lambda *args, **kwargs: fake_executor_cls,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _SingleRequestPipeline,
         )
@@ -571,7 +603,7 @@ class TestRequestBatchCapability:
             lambda *args, **kwargs: fake_executor_cls,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _SingleRequestPipeline,
         )
@@ -620,7 +652,7 @@ class TestRequestBatchCapability:
             lambda *args, **kwargs: fake_executor_cls,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _SingleRequestPipeline,
         )
@@ -711,7 +743,7 @@ class TestRequestBatchCapability:
             lambda *args, **kwargs: fake_executor_cls,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _BatchCapablePipeline,
         )
@@ -758,7 +790,7 @@ class TestRequestBatchCapability:
             lambda *args, **kwargs: fake_executor_cls,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: _SingleRequestPipeline,
         )
@@ -787,7 +819,7 @@ class TestMixFusionCapability:
             **config,
         )
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda model_class_name: pipeline_cls,
         )
@@ -1508,7 +1540,7 @@ class TestPreTokenizedPromptContract:
 
     def test_capability_is_read_from_registered_pipeline_class(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda name: {"IdsPipeline": _PreTokenizedIdsPipeline, "TextPipeline": _SingleRequestPipeline}.get(name),
         )
@@ -1523,7 +1555,7 @@ class TestPreTokenizedPromptContract:
 
     def test_diffusers_adapter_capability_shadows_native_pipeline(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda name: _SingleRequestPipeline if name == "DiffusersAdapterPipeline" else _PreTokenizedIdsPipeline,
         )
@@ -1566,7 +1598,7 @@ class TestPreTokenizedPromptCustomPipelines:
 
     def test_registered_pipeline_without_flag_is_false_not_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
-            diffusion_engine_module.DiffusionModelRegistry,
+            pipeline_utils_module.DiffusionModelRegistry,
             "_try_load_model_cls",
             lambda name: _UndeclaredCustomPipeline,
         )

@@ -55,7 +55,8 @@ custom pipeline before creating a diffusion worker. The value may be a
 qualified class name or an already imported class. The class must be callable
 with `od_config=...`; when its constructor declares `checkpoint_loader`, the
 loader also supplies that keyword. An explicitly supplied `worker_extension_cls`
-must provide `re_init_pipeline(custom_pipeline_args)`.
+must provide a synchronous `re_init_pipeline(custom_pipeline_args)` method that
+accepts the custom arguments as one positional argument.
 
 The validator does not construct the pipeline or load weights. It reports the
 pipeline class, module, and missing contract fields without rendering the full

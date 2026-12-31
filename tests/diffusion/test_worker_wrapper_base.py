@@ -108,6 +108,28 @@ class ExtensionWithoutPipelineHook:
     pass
 
 
+class ExtensionWithKeywordOnlyPipelineHook:
+    def re_init_pipeline(self, *, custom_pipeline_args):
+        pass
+
+
+class ExtensionWithAsyncPipelineHook:
+    async def re_init_pipeline(self, custom_pipeline_args):
+        pass
+
+
+class ExtensionWithStaticPipelineHook:
+    @staticmethod
+    def re_init_pipeline(custom_pipeline_args):
+        pass
+
+
+class ExtensionWithClassPipelineHook:
+    @classmethod
+    def re_init_pipeline(cls, custom_pipeline_args):
+        pass
+
+
 # -------------------------------------------------------------------------
 # Tests: Initialization
 # -------------------------------------------------------------------------
@@ -265,6 +287,13 @@ class TestWorkerWrapperBaseInitialization:
                 ExtensionWithoutPipelineHook,
             )
 
+    @pytest.mark.parametrize(
+        "extension_cls",
+        [CustomPipelineWorkerExtension, ExtensionWithStaticPipelineHook, ExtensionWithClassPipelineHook],
+    )
+    def test_custom_pipeline_validation_accepts_invocable_extension_hooks(self, extension_cls):
+        validate_custom_pipeline_config({"pipeline_class": MockCustomPipeline}, extension_cls)
+
     def test_custom_pipeline_validation_rejects_non_class_import(self, mocker: MockerFixture):
         mocker.patch(
             "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
@@ -277,7 +306,7 @@ class TestWorkerWrapperBaseInitialization:
     def test_custom_pipeline_validation_reports_extension_import_failure(self, mocker: MockerFixture):
         mocker.patch(
             "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
-            side_effect=ImportError("private token and path must not escape"),
+            side_effect=AssertionError("private extension config must not escape"),
         )
 
         with pytest.raises(CustomPipelineConfigError) as exc_info:
@@ -289,8 +318,10 @@ class TestWorkerWrapperBaseInitialization:
         message = str(exc_info.value)
         assert "worker_extension_class='Extension'" in message
         assert "worker_extension_module='private.module'" in message
-        assert "error_type='ImportError'" in message
+        assert "error_type='AssertionError'" in message
         assert "pipeline_class=" not in message
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__suppress_context__ is True
 
     def test_custom_pipeline_validation_rejects_non_class_extension_import(self, mocker: MockerFixture):
         mocker.patch(
@@ -312,7 +343,7 @@ class TestWorkerWrapperBaseInitialization:
     def test_custom_pipeline_validation_sanitizes_import_failure(self, mocker: MockerFixture):
         mocker.patch(
             "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
-            side_effect=RuntimeError("private token and path must not escape"),
+            side_effect=KeyError("private pipeline setting must not escape"),
         )
 
         with pytest.raises(CustomPipelineConfigError) as exc_info:
@@ -321,8 +352,10 @@ class TestWorkerWrapperBaseInitialization:
         message = str(exc_info.value)
         assert "CustomPipeline" in message
         assert "private.module" in message
-        assert "error_type='RuntimeError'" in message
-        assert "private token" not in message
+        assert "error_type='KeyError'" in message
+        assert "private pipeline setting" not in message
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__suppress_context__ is True
 
     def test_custom_pipeline_validation_happens_before_worker_class_preparation(
         self, mocker: MockerFixture, mock_od_config
@@ -365,6 +398,27 @@ class TestWorkerWrapperBaseInitialization:
                 od_config=mock_od_config,
                 base_worker_class=DiffusionWorker,
                 worker_extension_cls=ExtensionWithoutPipelineHook,
+                custom_pipeline_args={"pipeline_class": MockCustomPipeline},
+            )
+
+        prepare_worker_class.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "extension_cls",
+        [ExtensionWithKeywordOnlyPipelineHook, ExtensionWithAsyncPipelineHook],
+        ids=["keyword-only-hook", "async-hook"],
+    )
+    def test_wrapper_rejects_unusable_extension_before_worker_preparation(
+        self, mocker: MockerFixture, mock_od_config, extension_cls
+    ):
+        prepare_worker_class = mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class")
+
+        with pytest.raises(CustomPipelineConfigError, match="worker_extension.re_init_pipeline"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                base_worker_class=DiffusionWorker,
+                worker_extension_cls=extension_cls,
                 custom_pipeline_args={"pipeline_class": MockCustomPipeline},
             )
 

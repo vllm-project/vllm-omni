@@ -72,6 +72,17 @@ def _extension_config_error(
     return CustomPipelineConfigError("; ".join(details))
 
 
+def _resolve_qualified_object(qualified_name: str, *, worker_extension: bool = False) -> object:
+    """Resolve one import path and sanitize every ordinary import exception."""
+    try:
+        return resolve_obj_by_qualname(qualified_name)
+    except Exception as exc:
+        error_type = type(exc).__name__
+        if worker_extension:
+            raise _extension_config_error(qualified_name, ("import",), error_type=error_type) from None
+        raise _config_error(qualified_name, ("import",), error_type=error_type) from None
+
+
 def resolve_custom_pipeline_cls(custom_pipeline_args: Mapping[str, object] | None) -> type | None:
     if not custom_pipeline_args or "pipeline_class" not in custom_pipeline_args:
         return None
@@ -81,10 +92,7 @@ def resolve_custom_pipeline_cls(custom_pipeline_args: Mapping[str, object] | Non
     if isinstance(pipeline_cls, type):
         return pipeline_cls
     if isinstance(pipeline_cls, str):
-        try:
-            resolved = resolve_obj_by_qualname(pipeline_cls)
-        except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError) as exc:
-            raise _config_error(pipeline_cls, ("import",), error_type=type(exc).__name__) from None
+        resolved = _resolve_qualified_object(pipeline_cls)
         if isinstance(resolved, type):
             return resolved
         raise _config_error(pipeline_cls, ("pipeline_class (class)",))
@@ -134,15 +142,41 @@ def _constructor_missing_fields(pipeline_cls: type) -> tuple[str, ...]:
 
 def _resolve_worker_extension_cls(extension_ref: str | type) -> type:
     if isinstance(extension_ref, str):
-        try:
-            extension_cls = resolve_obj_by_qualname(extension_ref)
-        except (AttributeError, ImportError, OSError, RuntimeError, SyntaxError, TypeError, ValueError) as exc:
-            raise _extension_config_error(extension_ref, ("import",), error_type=type(exc).__name__) from None
+        extension_cls = _resolve_qualified_object(extension_ref, worker_extension=True)
     else:
         extension_cls = extension_ref
     if not isinstance(extension_cls, type):
         raise _extension_config_error(extension_ref, ("worker_extension_class (class)",))
     return extension_cls
+
+
+def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...]:
+    """Check that the extension hook accepts an instance, class, or static call."""
+    descriptor = inspect.getattr_static(extension_cls, "re_init_pipeline", None)
+    hook = getattr(extension_cls, "re_init_pipeline", None)
+    if not callable(hook):
+        return ("worker_extension.re_init_pipeline",)
+    if inspect.iscoroutinefunction(hook):
+        return ("worker_extension.re_init_pipeline (synchronous)",)
+
+    try:
+        signature = inspect.signature(hook)
+    except (TypeError, ValueError):
+        return ("worker_extension.re_init_pipeline.signature",)
+
+    custom_args = object()
+    call_args: tuple[object, ...]
+    if isinstance(descriptor, (staticmethod, classmethod)):
+        call_args = (custom_args,)
+    elif inspect.isfunction(descriptor):
+        call_args = (object(), custom_args)
+    else:
+        call_args = (custom_args,)
+    try:
+        signature.bind(*call_args)
+    except TypeError:
+        return ("worker_extension.re_init_pipeline(custom_pipeline_args)",)
+    return ()
 
 
 def validate_custom_pipeline_config(
@@ -170,10 +204,11 @@ def validate_custom_pipeline_config(
     if worker_extension_cls is None:
         return
     extension_cls = _resolve_worker_extension_cls(worker_extension_cls)
-    if not callable(getattr(extension_cls, "re_init_pipeline", None)):
+    missing_fields = _worker_extension_hook_missing_fields(extension_cls)
+    if missing_fields:
         raise _config_error(
             pipeline_ref,
-            ("worker_extension.re_init_pipeline",),
+            missing_fields,
             extension_ref=extension_cls,
         )
 
