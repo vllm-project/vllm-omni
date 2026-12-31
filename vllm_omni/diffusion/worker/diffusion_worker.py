@@ -1680,9 +1680,9 @@ class DiffusionWorker:
         ):
             raise ValueError("Cannot sleep while native KV connector memory is registered")
         pipeline = getattr(getattr(self, "model_runner", None), "pipeline", None)
-        if level == 2 and getattr(pipeline, "supports_dense_weight_reload", True) is False:
+        if level != 1 and getattr(pipeline, "supports_dense_weight_reload", True) is False:
             raise ValueError(
-                f"{type(pipeline).__name__} does not support level-2 sleep because its base weights "
+                f"{type(pipeline).__name__} does not support sleep(level={level}) because its base weights "
                 "cannot be dense-reloaded; use sleep(level=1)."
             )
         allocator = _get_mem_allocator_instance()
