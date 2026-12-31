@@ -596,26 +596,30 @@ their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
 for new text-only configurations.
 
 For an experimental two-GPU **encoder and prefill/decode split (E/PD)**,
-use the following command from the repository root. Expose exactly two CUDA
-devices in the desired order and leave `--parallel-stage-init` off. Stage 0
-inherits both visible devices with `devices: null` and keeps TP at one.
-Parallel stage admission requires explicit device assignments.
+enable `minicpmo_duplex_split_encoders` on the standard `minicpmo_5_5.yaml`
+via `--stage-overrides`. Expose exactly two CUDA devices in the desired order
+and leave `--parallel-stage-init` off. Parallel stage admission requires
+explicit device assignments.
 
 ```bash
-export VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=duplex
 CUDA_VISIBLE_DEVICES=0,1 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
-    --deploy-config vllm_omni/deploy/minicpmo_5_5_duplex_epd.yaml
+    --stage-overrides '{"0":{"additional_config":{"minicpmo_duplex_split_encoders":true}}}'
 ```
 
-This layout moves vision and audio encoding to the Talker and vocoder GPU
-to leave more room for the language model's KV cache on GPU 0. The Thinker
+This switch moves vision and audio encoding to the Talker and vocoder GPU
+to leave more room for the language model's KV cache on GPU 0. When enabled,
+`MiniCPMO55DuplexPlugin.configure_resolved_stages` clears Stage 0's `devices`
+so it inherits both visible devices while keeping TP at one, enables
+`minicpmo_duplex_encoder_lookahead` by default, adjusts the default Stage 0/1/2
+memory fractions (`0.94` / `0.15` / `0.40`), sets the E/PD context/batch
+defaults (`max_model_len: 32768`, `max_num_batched_tokens: 2048`, up to two
+prefill admissions per step), and populates the extended audio graph cache
+buckets. Any setting explicitly overridden in `--stage-overrides` (for example,
+`"minicpmo_duplex_encoder_lookahead": false` to disable lookahead, or scaled
+`gpu_memory_utilization` values on an L20X pair) is preserved. The Thinker
 loads the weights on GPU 0 before moving the encoders, so initial loading
 must still fit. Budget GPU 1 for encoder graphs and per-session audio state
-as well as speech synthesis. The profile targets an 80 GB budget with a
-32,768-token context and up to two prefill admissions per step. Its 64-session
-cap does not guarantee real-time service at that concurrency.
-On an L20X pair, `minicpmo_5_5_duplex_epd_l20x.yaml` scales the stage memory
-fractions to a similar budget. It does not reserve the remaining memory.
+as well as speech synthesis.
 
 In the [client example](#open-a-session), pass the served model name to
 `DuplexClient` and request `("text", "audio")` for speech or `("text",)`

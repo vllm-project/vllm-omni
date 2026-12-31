@@ -1,29 +1,87 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""One batch of local E/PD lookahead, submitted by the synchronous Thinker worker."""
+"""In-process E/PD split helpers and one-batch lookahead for MiniCPM-o duplex serving."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
 import numpy as np
-import torch
 from vllm.logger import init_logger
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-    _MiniCPMO45AudioEncodeRequest,
-    _MiniCPMO45Stage0SessionState,
-)
 
 if TYPE_CHECKING:
-    from .stage0 import MiniCPMO55Stage0DuplexRuntime
+    import torch
+
+    from .stage0 import MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45Stage0SessionState
 
 logger = init_logger(__name__)
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+SPLIT_ENCODERS_CONFIG_KEY = "minicpmo_duplex_split_encoders"
+ENCODER_LOOKAHEAD_CONFIG_KEY = "minicpmo_duplex_encoder_lookahead"
+
+
+def validate_split_encoders_config(additional_config: Mapping[str, Any] | None) -> tuple[bool, bool | None]:
+    """Validate the boolean E/PD split and lookahead flags in Stage 0 ``additional_config``."""
+    config = additional_config or {}
+    split_encoders = config.get(SPLIT_ENCODERS_CONFIG_KEY, False)
+    if not isinstance(split_encoders, bool):
+        raise ValueError(f"{SPLIT_ENCODERS_CONFIG_KEY} must be a boolean")
+    lookahead = config.get(ENCODER_LOOKAHEAD_CONFIG_KEY)
+    if lookahead is not None and not isinstance(lookahead, bool):
+        raise ValueError(f"{ENCODER_LOOKAHEAD_CONFIG_KEY} must be a boolean")
+    return split_encoders, lookahead
+
+
+def on_encoder(
+    fn: Callable[Concatenate[Any, _P], _T],
+) -> Callable[Concatenate[Any, _P], _T]:
+    """Run the tower on its device, leaving session caches there and returning only embeddings."""
+
+    @wraps(fn)
+    def dispatch(self: Any, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        if self.encoder_device is None or getattr(self, "_in_encoder_dispatch", False):
+            return fn(self, *args, **kwargs)
+        import torch
+
+        self._in_encoder_dispatch = True
+        try:
+            with torch.cuda.stream(torch.cuda.current_stream(self.encoder_device)):
+                return self.transfer_embeddings(fn(self, *args, **kwargs))
+        finally:
+            self._in_encoder_dispatch = False
+
+    return dispatch
+
+
+def move_encoders_to_device(
+    thinker: Any,
+    towers: Iterable[str],
+    *,
+    decoder_prefix: str,
+    decoder_device: torch.device,
+    encoder_device: torch.device,
+    label: str = "MiniCPM-o",
+) -> None:
+    """Move encoder towers to ``encoder_device`` and verify parameter placement."""
+    for name in towers:
+        getattr(thinker, name).to(encoder_device)
+    for name, param in thinker.named_parameters():
+        expected = decoder_device if name.startswith(decoder_prefix) else encoder_device
+        if param.device != expected:
+            raise RuntimeError(f"Unexpected parameter placement {name}: {param.device} != {expected}")
+    for dev in (decoder_device, encoder_device):
+        size = sum(p.numel() * p.element_size() for p in thinker.parameters() if p.device == dev)
+        logger.info("%s Stage 0 weights on %s: %.3f GiB", label, dev, size / 2**30)
 
 
 @dataclass
@@ -47,14 +105,16 @@ class EncoderLookahead:
     put this batch's sampling behind the next batch's encoders.
     """
 
-    def __init__(self, runtime: MiniCPMO55Stage0DuplexRuntime, limit: int):
+    def __init__(self, runtime: MiniCPMO45Stage0DuplexRuntime, limit: int):
+        import torch
+
         self.runtime = runtime
         self.limit = limit
         self.copy_stream = torch.Stream(device=runtime.decoder_device)
         self.selected: list[tuple[str, dict]] = []
         self.pending: dict[str, _Unit] = {}
         self.hits = 0
-        logger.info("MiniCPM-o 5.5 encoder lookahead enabled for up to %d waiting sessions", limit)
+        logger.info("MiniCPM-o encoder lookahead enabled for up to %d waiting sessions", limit)
 
     def select(self, inputs: Iterable[tuple[str, dict]]) -> None:
         """Snapshot only accepted updates left waiting after the scheduling pass."""
@@ -102,32 +162,30 @@ class EncoderLookahead:
         if not len(waveform) or len(state.audio_buffer) + len(waveform) < size:
             return None
         frames = payload.get("video_frames") or []
-        prepared = []
+        prepared: list[Any] = []
         if frames:
             if not isinstance(frames, list):
                 return None
-            future = helper._take_early_vision_frames(key, tuple(frames))
-            if future is None:
+            ready_frames = helper._take_ready_early_vision_frames(key, tuple(frames), timeout=0.004)
+            if ready_frames is None:
                 return None
-            try:
-                prepared = future.result(timeout=0.004)
-            except TimeoutError:
-                return None
-            if not prepared or len(prepared) != len(frames):
-                return None
+            prepared = ready_frames
         chunk = np.concatenate((state.audio_buffer, waveform))[:size]
         return _Unit(state, key[1:], waveform, chunk, tuple(frames), duplex_input_work(buffer)), prepared
 
-    @torch.inference_mode()
     def launch(self) -> None:
         """Enqueue E(n+1) once PD(n) has been submitted, before sampling synchronizes."""
+        import torch
+
+        from .stage0 import EncoderRequestError, _MiniCPMO45AudioEncodeRequest
+
         selected, self.selected = self.selected, []
         batch = [row for session, buf in selected if (row := self._prepare(session, buf)) is not None]
         if not batch:
             return
         helper = self.runtime
         start = time.monotonic_ns()
-        with self.copy_stream:
+        with torch.inference_mode(), self.copy_stream:
             frames = [frame for _, prepared in batch for frame in prepared]
             if frames:
                 encoded = helper._encode_processed_vision_batch(frames)
@@ -153,7 +211,12 @@ class EncoderLookahead:
                 requests.append(_MiniCPMO45AudioEncodeRequest(feature, state))
             if not requests:
                 return
-            embeddings = helper._stage_audio_embeddings_batch(requests)
+            try:
+                embeddings = helper._stage_audio_embeddings_batch(requests)
+            except EncoderRequestError as exc:
+                for unit in active:
+                    unit.state.encoder_error = str(exc) or "MiniCPM-o pipelined streaming audio failed"
+                return
             ready = self.copy_stream.record_event()
         end = time.monotonic_ns()
         for unit, embedding in zip(active, embeddings, strict=True):
@@ -181,22 +244,32 @@ class EncoderLookahead:
     def release(self, session_id: str) -> None:
         self.pending.pop(session_id, None)
         if not self.runtime.sessions and self.hits:
-            logger.info("MiniCPM-o 5.5 encoder lookahead drained after %d reused units", self.hits)
+            logger.info("MiniCPM-o encoder lookahead drained after %d reused units", self.hits)
 
-    def consume(self, state, identity, waveform, kwargs) -> None:
+    def consume(
+        self,
+        state: _MiniCPMO45Stage0SessionState,
+        identity: tuple[int | None, int | None],
+        waveform: np.ndarray | None,
+        *,
+        encoded_frames: Any = None,
+        has_unencoded_frames: bool = False,
+        first_audio: tuple[int, torch.Tensor] | None = None,
+    ) -> tuple[int, torch.Tensor] | None:
         unit = self.pending.pop(state.session_id, None)
         if unit is None or unit.state is not state:
-            return
+            return first_audio
         if (
-            unit.identity != identity
+            waveform is None
+            or unit.identity != identity
             or not np.array_equal(unit.waveform, waveform)
-            or unit.vision is not kwargs.get("encoded_frames")
-            or kwargs.get("pending_frames")
-            or kwargs.get("prepared_frames")
-            or kwargs.get("video_frames")
+            or unit.vision is not encoded_frames
+            or has_unencoded_frames
         ):
             state.encoder_error = "MiniCPM-o pipelined input no longer matches the accepted append"
-            return
+            return first_audio
+        import torch
+
         assert unit.ready is not None and unit.audio is not None
         owner = torch.accelerator.current_stream(self.runtime.decoder_device)
         owner.wait_event(unit.ready)
@@ -204,7 +277,7 @@ class EncoderLookahead:
         for blocks in unit.vision or ():
             for block in blocks:
                 block.record_stream(owner)
-        kwargs["first_audio"] = (len(unit.chunk), unit.audio)
         self.hits += 1
         if self.hits == 1 or self.hits % 500 == 0:
-            logger.info("MiniCPM-o 5.5 reused %d pipelined encoder units", self.hits)
+            logger.info("MiniCPM-o reused %d pipelined encoder units", self.hits)
+        return (len(unit.chunk), unit.audio)

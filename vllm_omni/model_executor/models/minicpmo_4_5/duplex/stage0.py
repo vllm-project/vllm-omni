@@ -15,7 +15,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -25,6 +25,7 @@ from vllm.multimodal.image import open_image
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.model_executor.common.streaming_slice import VirtualPaddedPrompt, expand_pad_embed, optional_int
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.epd import on_encoder
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -36,6 +37,10 @@ if TYPE_CHECKING:
     import torch
     from PIL import Image
     from torch import nn
+
+    from .epd import EncoderLookahead
+
+_T = TypeVar("_T")
 
 logger = init_logger(__name__)
 
@@ -310,6 +315,10 @@ _PrefillSteps = Generator[_MiniCPMO45AudioEncodeRequest, "torch.Tensor | None", 
 class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
+    lookahead: EncoderLookahead | None = None
+    encoder_device: torch.device | None = None
+    decoder_device: torch.device | None = None
+    _in_encoder_dispatch: bool = False
     _reuse_running_vision = False
     _backend_text_opens_turn = True
     _overlap_camera_decode = False
@@ -874,6 +883,17 @@ class MiniCPMO45Stage0DuplexRuntime:
             result["inputs_embeds"] = state.prepared_inputs_embeds
             result["input_token_ids"] = list(state.prepared_input_token_ids)
             return result
+        if self.lookahead is not None:
+            first_audio = self.lookahead.consume(
+                state,
+                (epoch, seq),
+                audio_waveform,
+                encoded_frames=encoded_frames,
+                has_unencoded_frames=bool(pending_frames or prepared_frames or video_frames),
+                first_audio=first_audio,
+            )
+            if state.encoder_error:
+                return encoder_failure()
         state.attempted_append_identity = append_identity
         self._require_special_token_ids()
         if isinstance(stage0_window, dict):
@@ -1798,7 +1818,67 @@ class MiniCPMO45Stage0DuplexRuntime:
                     return embedder
         raise AttributeError("MiniCPM-o stage0 model does not expose token embeddings")
 
+    def configure_split(self, decoder: torch.device, world_size: int) -> None:
+        import torch
+
+        if decoder.type != "cuda" or decoder.index != 0 or world_size != 1 or torch.accelerator.device_count() != 2:
+            raise ValueError("MiniCPM-o split encoding requires a TP=1 Thinker on cuda:0 and exactly two visible GPUs")
+        self.decoder_device = decoder
+        self.encoder_device = torch.device(decoder.type, 1)
+        self.device = str(self.encoder_device)
+
+    def configure_lookahead(
+        self,
+        *,
+        lookahead: bool | None,
+        early_cpu_preprocessing: bool,
+        async_scheduling: bool,
+        limit: int,
+    ) -> EncoderLookahead | None:
+        if lookahead is False:
+            self.lookahead = None
+            return None
+        if lookahead is True:
+            if async_scheduling:
+                raise ValueError("MiniCPM-o encoder lookahead requires synchronous scheduling")
+            if not early_cpu_preprocessing:
+                raise ValueError("MiniCPM-o encoder lookahead requires minicpmo_duplex_early_cpu_preprocessing")
+        elif not early_cpu_preprocessing or async_scheduling:
+            self.lookahead = None
+            return None
+        from .epd import EncoderLookahead
+
+        self.lookahead = EncoderLookahead(self, max(1, int(limit)))
+        return self.lookahead
+
+    def transfer_embeddings(self, result: _T) -> _T:
+        import torch
+        from torch.utils._pytree import tree_map_only
+
+        def copy(t: torch.Tensor) -> torch.Tensor:
+            if t.device != self.encoder_device:
+                raise RuntimeError(f"Unexpected encoder output device {t.device}")
+            return t.to(self.decoder_device, non_blocking=True)
+
+        return tree_map_only(torch.Tensor, copy, result)
+
+    def embed_multimodal_on_encoder(self, embed_fn: Callable[..., _T], **kwargs: Any) -> _T:
+        if self.encoder_device is None:
+            return embed_fn(**kwargs)
+        import torch
+        from torch.utils._pytree import tree_map_only
+
+        with torch.cuda.stream(torch.cuda.current_stream(self.encoder_device)):
+            moved = tree_map_only(
+                torch.Tensor,
+                lambda x: x.to(self.encoder_device, non_blocking=True) if x.is_cuda else x,
+                kwargs,
+            )
+            return self.transfer_embeddings(embed_fn(**moved))
+
     def _model_device(self) -> torch.device | str:
+        if self.decoder_device is not None:
+            return self.decoder_device
         try:
             return next(self.thinker.parameters()).device
         except Exception:
@@ -1955,6 +2035,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             if has_audio_cache:
                 self.thinker.audio_past_key_values = previous_audio_past_key_values
 
+    @on_encoder
     def _stage_audio_embeddings_batch(
         self,
         requests: list[_MiniCPMO45AudioEncodeRequest],
@@ -2102,6 +2183,7 @@ class MiniCPMO45Stage0DuplexRuntime:
 
         return decode_native_ref_audio_from_config({"extra_body": session_config})
 
+    @on_encoder
     def _stage_ref_audio_embeddings(
         self,
         ref_audio: NDArray[np.float32],
@@ -2368,6 +2450,7 @@ class MiniCPMO45Stage0DuplexRuntime:
     def _vision_block_length(self, grid: torch.Tensor) -> int:
         return MiniCPMO45DuplexPolicy.VISION_EMBEDS_PER_FRAME
 
+    @on_encoder
     def _encode_processed_vision_batch(self, processed: list[Any]) -> list[list[torch.Tensor]] | None:  # BatchFeature
         """Encode every slice of the ``processed`` frames in one vision-tower call."""
         for get_hidden, vpm in self._vision_encoders():
@@ -2533,6 +2616,36 @@ class MiniCPMO45Stage0DuplexRuntime:
         logger.info_once("MiniCPM-o early CPU frame preprocessing used")
         return future
 
+    def _take_ready_early_vision_frames(
+        self, key: tuple[str, int | None, int] | None, frames: tuple[object, ...], *, timeout: float
+    ) -> list[Any] | None:
+        """Wait briefly for a running or finished early frame job without evicting on timeout."""
+        if key is None or not getattr(self, "_early_vision_frames", None):
+            return None
+        with self._early_vision_frames_lock:
+            pending = self._early_vision_frames.get(key)
+            if pending is None or pending[0] != frames:
+                return None
+            _, future, _ = pending
+        if not (self._reuse_running_vision and future.running()) and not future.done():
+            return None
+        try:
+            prepared = future.result(timeout=timeout)
+        except TimeoutError:
+            return None
+        except Exception:
+            with self._early_vision_frames_lock:
+                if self._early_vision_frames.get(key) is pending:
+                    del self._early_vision_frames[key]
+            return None
+        with self._early_vision_frames_lock:
+            if self._early_vision_frames.get(key) is pending:
+                del self._early_vision_frames[key]
+        if not prepared or len(prepared) != len(frames):
+            return None
+        logger.info_once("MiniCPM-o early CPU frame preprocessing used")
+        return prepared
+
     def _prepare_early_vision_payload(
         self, frames: tuple[object, ...], discarded: Event, work: DuplexInputWork | None = None
     ) -> list[Any] | None:
@@ -2560,6 +2673,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         Decode and slicing run on the frame pool, the next chunk's overlapping this chunk's encode.
         Results are keyed by append and checked against its frame payload on use.
         """
+        if self.lookahead is not None:
+            appends = [duplex for duplex in appends if self.lookahead.vision(duplex) is None]
         self._prefetched_vision.clear()
         jobs: list[tuple[tuple[str, int | None, int], tuple[object, ...]]] = []
         for duplex in appends:
@@ -2616,11 +2731,17 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     def take_prefetched_vision(self, duplex: dict[str, Any]) -> list[list[torch.Tensor]] | None:
         """Pop this append's prefetched per-frame embeddings if its frame payload still matches."""
+        if self.lookahead is not None and (encoded := self.lookahead.vision(duplex)) is not None:
+            return encoded
         key = self._vision_prefetch_key(duplex)
         frames_payload, encoded = self._prefetched_vision.pop(key, (None, None)) if key is not None else (None, None)
         payload = duplex.get("payload")
         frames = payload.get("video_frames") if isinstance(payload, dict) else None
         return encoded if isinstance(frames, list) and tuple(frames) == frames_payload else None
+
+    def release_encoder_state(self, session_id: str) -> None:
+        if self.lookahead is not None:
+            self.lookahead.release(session_id)
 
 
 def recover_preempted_stage0_prompt(

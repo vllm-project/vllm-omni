@@ -1376,7 +1376,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             hidden_states = hidden_states.text_hidden_states
 
         # Use model for logits computation
-        return self.model.compute_logits(hidden_states)
+        logits = self.model.compute_logits(hidden_states)
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        pipeline = getattr(helper, "lookahead", None)
+        if pipeline is not None and pipeline.selected:
+            pipeline.launch()
+        return logits
 
     def release_session_window(self, session_id: str) -> None:
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)

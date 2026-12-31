@@ -25,6 +25,10 @@ from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing.processor import MultiModalPromptUpdates
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.epd import (
+    move_encoders_to_device,
+    validate_split_encoders_config,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration as StreamingAudio,
@@ -210,7 +214,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self.make_empty_intermediate_tensors = self.thinker.make_empty_intermediate_tensors
         self._prefill_graphs = None
         self._sampling_graphs = None
-        split_encoders = vllm_config.additional_config.get("minicpmo_duplex_split_encoders", False)
+        split_encoders, lookahead_cfg = validate_split_encoders_config(vllm_config.additional_config)
         if mc.session_mode == "turn":
             if split_encoders:
                 raise ValueError("MiniCPM-o 5.5 split encoding requires duplex mode")
@@ -243,14 +247,15 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self._minicpmo45_duplex_data_plane_helper = helper
         if split_encoders:
             helper.configure_split(next(self.thinker.parameters()).device, vllm_config.parallel_config.world_size)
-            if early and vllm_config.additional_config.get("minicpmo_duplex_encoder_lookahead") is True:
-                from .duplex.epd import EncoderLookahead
-
-                if vllm_config.scheduler_config.async_scheduling:
-                    raise ValueError("MiniCPM-o 5.5 encoder lookahead requires synchronous scheduling")
-                limit = vllm_config.additional_config.get("minicpmo_duplex_max_prefill_admissions") or 1
-                helper.lookahead = EncoderLookahead(helper, limit)
-                self.select_encoder_inputs = helper.lookahead.select
+            limit = vllm_config.additional_config.get("minicpmo_duplex_max_prefill_admissions") or 1
+            lookahead = helper.configure_lookahead(
+                lookahead=lookahead_cfg,
+                early_cpu_preprocessing=early,
+                async_scheduling=bool(vllm_config.scheduler_config.async_scheduling),
+                limit=limit,
+            )
+            if lookahead is not None:
+                self.select_encoder_inputs = lookahead.select
         self._minicpmo45_tokenizer_cache = helper.tokenizer
         if not mc.enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_sampling_graphs", False):
             self._sampling_graphs = UnitGraphs("text sampling", 4)
@@ -269,13 +274,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
         if getattr(helper, "encoder_device", None) is None:
             return self.thinker.embed_multimodal(**kwargs)
-        from torch.utils._pytree import tree_map_only
-
-        with torch.cuda.stream(torch.cuda.current_stream(helper.encoder_device)):
-            kwargs = tree_map_only(
-                torch.Tensor, lambda x: x.to(helper.encoder_device, non_blocking=True) if x.is_cuda else x, kwargs
-            )
-            return helper.transfer_embeddings(self.thinker.embed_multimodal(**kwargs))
+        return helper.embed_multimodal_on_encoder(self.thinker.embed_multimodal, **kwargs)
 
     def get_input_embeddings(self, input_ids, multimodal_embeddings=None):
         return self.thinker.embed_input_ids(input_ids, multimodal_embeddings)
@@ -308,28 +307,19 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             inputs_embeds=inputs_embeds,
         )
 
-    def compute_logits(self, hidden_states):
-        logits = super().compute_logits(hidden_states)
-        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-        pipeline = getattr(helper, "lookahead", None)
-        if pipeline is not None and pipeline.selected:
-            pipeline.launch()
-        return logits
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = self.thinker.load_weights(weights)
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
         if getattr(helper, "encoder_device", None) is not None:
             towers = ("vpm", "vit_merger", "merger", "apm", "audio_projection_layer", "audio_avg_pooler")
-            for name in towers:
-                getattr(self.thinker, name).to(helper.encoder_device)
-            for name, param in self.thinker.named_parameters():
-                expected = helper.decoder_device if name.startswith("language_model.") else helper.encoder_device
-                if param.device != expected:
-                    raise RuntimeError(f"Unexpected parameter placement {name}: {param.device} != {expected}")
-            for dev in (helper.decoder_device, helper.encoder_device):
-                size = sum(p.numel() * p.element_size() for p in self.thinker.parameters() if p.device == dev)
-                logger.info("MiniCPM-o 5.5 Stage 0 weights on %s: %.3f GiB", dev, size / 2**30)
+            move_encoders_to_device(
+                self.thinker,
+                towers,
+                decoder_prefix="language_model.",
+                decoder_device=helper.decoder_device,
+                encoder_device=helper.encoder_device,
+                label="MiniCPM-o 5.5",
+            )
             with torch.cuda.stream(torch.cuda.current_stream(helper.encoder_device)):
                 self._capture_duplex_audio_graphs()
                 if getattr(self.thinker, "_duplex_audio_cuda_graph_encoder", None) is None:

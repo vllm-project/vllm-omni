@@ -218,3 +218,125 @@ def test_vision_graph_captures_and_replays_with_cpu_merger_sizes():
             assert eager is not None
             for got, want in zip(actual, eager, strict=True):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=2)
+def test_split_encoder_placement_audio_graph_and_handoff_two_gpu():
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.epd import (
+        EncoderLookahead,
+        move_encoders_to_device,
+    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+    from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
+        StreamingAudioChunk,
+        StreamingAudioGraphEncoder,
+    )
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("requires at least two CUDA devices")
+
+    decoder_dev = torch.device("cuda:0")
+    encoder_dev = torch.device("cuda:1")
+
+    class _ToyLayer(torch.nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.self_attn_layer_norm = torch.nn.LayerNorm(dim)
+            self.self_attn = torch.nn.Module()
+            self.self_attn.scaling = dim**-0.5
+            self.self_attn.q_proj = torch.nn.Linear(dim, dim)
+            self.self_attn.k_proj = torch.nn.Linear(dim, dim)
+            self.self_attn.v_proj = torch.nn.Linear(dim, dim)
+            self.self_attn.out_proj = torch.nn.Linear(dim, dim)
+            self.final_layer_norm = torch.nn.LayerNorm(dim)
+            self.fc1 = torch.nn.Linear(dim, dim)
+            self.fc2 = torch.nn.Linear(dim, dim)
+            self.activation_fn = torch.nn.functional.gelu
+
+    class _ToyWhisper(torch.nn.Module):
+        def __init__(self, dim: int = 16):
+            super().__init__()
+            self.config = SimpleNamespace(
+                d_model=dim,
+                encoder_attention_heads=2,
+                num_mel_bins=8,
+                _attn_implementation="sdpa",
+            )
+            self.conv1 = torch.nn.Conv1d(8, dim, kernel_size=3, padding=1)
+            self.conv2 = torch.nn.Conv1d(dim, dim, kernel_size=3, stride=2, padding=1)
+            self.embed_positions = torch.nn.Embedding(128, dim)
+            self.layers = torch.nn.ModuleList([_ToyLayer(dim)])
+            self.layer_norm = torch.nn.LayerNorm(dim)
+
+    class _ToyThinker(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = torch.nn.Linear(16, 16)
+            self.vpm = torch.nn.Linear(4, 16)
+            self.apm = _ToyWhisper(16)
+            self.audio_projection_layer = torch.nn.Linear(16, 16)
+            self.audio_avg_pooler = torch.nn.AvgPool1d(2)
+
+    torch.manual_seed(0)
+    thinker = _ToyThinker().to(device=decoder_dev, dtype=torch.bfloat16)
+    move_encoders_to_device(
+        thinker,
+        ("vpm", "apm", "audio_projection_layer", "audio_avg_pooler"),
+        decoder_prefix="language_model.",
+        decoder_device=decoder_dev,
+        encoder_device=encoder_dev,
+        label="MiniCPM-o test",
+    )
+    assert next(thinker.language_model.parameters()).device == decoder_dev
+    assert thinker.apm.conv1.weight.device == encoder_dev
+
+    with torch.cuda.stream(torch.cuda.current_stream(encoder_dev)):
+        graph_encoder = StreamingAudioGraphEncoder(
+            thinker.apm,
+            thinker.audio_projection_layer,
+            thinker.audio_avg_pooler,
+            unit_frames=16,
+            pool_step=2,
+            batch_sizes=(1,),
+            cache_buckets=(0, 8),
+            isolated_pool=True,
+        )
+        graph_encoder.capture()
+
+    helper = MiniCPMO55Stage0DuplexRuntime.__new__(MiniCPMO55Stage0DuplexRuntime)
+    helper.decoder_device = decoder_dev
+    helper.encoder_device = encoder_dev
+    helper.device = str(encoder_dev)
+    helper._silent_prefix = None
+    helper._pinned_camera_bytes = False
+    helper._batched_audio_encoder_fn = graph_encoder.encode
+    helper.thinker = thinker
+
+    mel = torch.randn((1, 8, 16), dtype=torch.bfloat16)
+    state = SimpleNamespace(audio_past_key_values=None)
+    helper._batched_audio_chunk = lambda req, *, native_cache=False: StreamingAudioChunk(
+        mel, req.state.audio_past_key_values, prefix_extra_frames=2, suffix_extra_frames=2
+    )
+
+    with torch.cuda.stream(torch.cuda.current_stream(decoder_dev)):
+        (embed,) = MiniCPMO45Stage0DuplexRuntime._stage_audio_embeddings_batch(
+            helper, [SimpleNamespace(state=state, batch_feature=None)]
+        )
+        assert embed is not None and embed.device == decoder_dev
+        assert state.audio_past_key_values is not None
+        assert state.audio_past_key_values._buffer.device == encoder_dev
+
+        # Exercise cross-GPU lookahead copy_stream handoff.
+        lookahead = EncoderLookahead(helper, limit=1)
+        with lookahead.copy_stream:
+            (embed_la,) = helper._stage_audio_embeddings_batch([SimpleNamespace(state=state, batch_feature=None)])
+            ready = lookahead.copy_stream.record_event()
+        owner = torch.accelerator.current_stream(decoder_dev)
+        owner.wait_event(ready)
+        embed_la.record_stream(owner)
+        assert embed_la.device == decoder_dev
+        assert state.audio_past_key_values._buffer.device == encoder_dev
+        assert state.audio_past_key_values.length == 2 * graph_encoder.unit_length
