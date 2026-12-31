@@ -11,7 +11,6 @@ platforms:
           token2wav_runtime_prompt_cache_size: 4
           micro_batch_size: 4
           inline_tts_template: false
-          cfm_precapture_companions: false
     stages:
       - stage_id: 0
         attention_backend: TRITON_ATTN

@@ -2244,15 +2244,15 @@ class MiniCPMO45Code2Wav(nn.Module):
             close()
 
     def _startup_batch_limit(self) -> int:
-        """Reserve parallel workspaces only when the deployment opts in."""
+        """Limit parallel startup capture to the capacity of the selected stage."""
         from vllm_omni.platforms import current_omni_platform
 
         model = self.vllm_config.model_config
         if (
             not current_omni_platform.is_cuda()
             or getattr(model, "session_mode", None) != "turn"
+            or not getattr(model, "supports_parallel_graph_warmup", False)
             or not self._startup_sweep_enabled()
-            or not read_bool_flag(stage_connector_extra(self.vllm_config), "cfm_precapture_companions", False)
         ):
             return 0
         scheduler = getattr(self.vllm_config, "scheduler_config", None)

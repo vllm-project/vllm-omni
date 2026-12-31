@@ -51,7 +51,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 )
 def test_cuda_turn_deployment_opt_ins(monkeypatch, profile, startup, expected):
     from tests.helpers.stage_config import get_deploy_config_path
-    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, merge_pipeline_deploy
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "turn")
@@ -60,12 +62,19 @@ def test_cuda_turn_deployment_opt_ins(monkeypatch, profile, startup, expected):
     deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(f"{profile}.yaml")), platform="cuda")
     connector = deploy.connectors["connector_of_shared_memory"]
     assert connector["extra"].get("inline_tts_template", False) is (profile == "minicpmo_4_5_turn")
+    pipeline = OMNI_PIPELINES[deploy.pipeline]
+    resolved = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+    for stage in merge_pipeline_deploy(pipeline, deploy):
+        enabled = profile in ("minicpmo_4_5", "minicpmo_4_5_turn") and stage.stage_id == 2
+        assert stage.yaml_engine_args["supports_parallel_graph_warmup"] is enabled
+        assert resolved.stage_by_id(stage.stage_id).model_config.supports_parallel_graph_warmup is enabled
     config = SimpleNamespace(
-        model_config=SimpleNamespace(session_mode=deploy.session_mode, stage_connector_config=connector),
-        scheduler_config=SimpleNamespace(max_num_seqs=64),
+        model_config=resolved.stage_by_id(2).model_config, scheduler_config=SimpleNamespace(max_num_seqs=64)
     )
     model = SimpleNamespace(vllm_config=config, _startup_sweep_enabled=lambda: startup)
     assert MiniCPMO45Code2Wav._startup_batch_limit(model) == expected
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    assert MiniCPMO45Code2Wav._startup_batch_limit(model) == 0
 
 
 def _upstream_att(att: object) -> object:
