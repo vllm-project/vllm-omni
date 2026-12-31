@@ -60,8 +60,6 @@ def test_cuda_turn_deployment_opt_ins(monkeypatch, profile, startup, expected):
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(f"{profile}.yaml")), platform="cuda")
-    connector = deploy.connectors["connector_of_shared_memory"]
-    assert connector["extra"].get("inline_tts_template", False) is (profile == "minicpmo_4_5_turn")
     pipeline = OMNI_PIPELINES[deploy.pipeline]
     resolved = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
     for stage in merge_pipeline_deploy(pipeline, deploy):

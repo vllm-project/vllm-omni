@@ -111,26 +111,60 @@ async def test_preprocess_chat_inline_short_text(mocker, inline, content, use_sy
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("opt_in", "options", "inline"),
+    ("profile", "inline"),
     [
-        (True, {"use_tts_template": True, "enable_thinking": False}, True),
-        (True, {"use_tts_template": True, "extra": "x"}, False),
-        (True, {"use_tts_template": True, "enable_thinking": "yes"}, False),
-        (False, {"use_tts_template": True}, False),
-        (None, {"use_tts_template": True}, False),
+        ("minicpmo_4_5_turn", True),
+        ("minicpmo_4_5", False),
+        ("sage_interaction_turn", False),
+        ("realtime_venus_omni_turn", False),
     ],
 )
-async def test_inline_tts_template_options(mocker, opt_in, options, inline):
-    renderer = await _preprocess_chat(mocker, ["text", "audio"], None, inline=None, inline_tts=opt_in, options=options)
+async def test_cuda_tts_render_from_deploy(mocker, monkeypatch, profile, inline):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+    from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy, resolve_deploy_yaml
+    from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    path = get_deploy_config_path(f"{profile}.yaml")
+    deploy = load_deploy_config(path)
+    thinker = merge_pipeline_deploy(resolve_pipeline_config(deploy.pipeline), deploy)[0]
+    transfer = load_omni_transfer_config(config_dict=resolve_deploy_yaml(path))
+    connector = get_stage_connector_spec(transfer, stage_id=0, async_chunk=deploy.async_chunk)
+    renderer = await _preprocess_chat(
+        mocker,
+        ["text", "audio"],
+        None,
+        mode=thinker.session_mode,
+        connector=connector,
+        additional_config=thinker.yaml_engine_args.get("additional_config"),
+        options={"use_tts_template": True, "enable_thinking": False},
+    )
     assert renderer.render_chat.call_count == int(inline)
     assert renderer.render_chat_async.await_count == int(not inline)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "inline"), [("duplex", None), ("turn", False)])
-async def test_tts_render_fallback(mocker, mode, inline):
+@pytest.mark.parametrize(
+    ("mode", "inline", "options"),
+    [
+        ("duplex", None, {"use_tts_template": True}),
+        ("turn", False, {"use_tts_template": True}),
+        ("turn", None, {"use_tts_template": True, "extra": "x"}),
+        ("turn", None, {"use_tts_template": True, "enable_thinking": "yes"}),
+    ],
+)
+async def test_tts_render_fallback(mocker, mode, inline, options):
     renderer = await _preprocess_chat(
-        mocker, ["text", "audio"], None, inline=inline, inline_tts=True, options={"use_tts_template": True}, mode=mode
+        mocker,
+        ["text", "audio"],
+        None,
+        inline=inline,
+        additional_config={"inline_tts_template": True},
+        options=options,
+        mode=mode,
     )
     renderer.render_chat_async.assert_awaited_once()
 
@@ -142,7 +176,8 @@ async def _preprocess_chat(
     *,
     inline=False,
     content="hello",
-    inline_tts=None,
+    additional_config=None,
+    connector=None,
     options=None,
     mode="turn",
 ):
@@ -171,9 +206,8 @@ async def _preprocess_chat(
     serving.model_config.session_mode = mode
     mocker.patch("vllm_omni.entrypoints.openai.serving_chat.current_omni_platform.is_cuda", return_value=True)
     extra = {} if inline is None else {"inline_short_text": inline}
-    if inline_tts is not None:
-        extra["inline_tts_template"] = inline_tts
-    serving.model_config.stage_connector_config = {"extra": extra}
+    serving.model_config.stage_connector_config = connector if connector is not None else {"extra": extra}
+    serving.engine_client = SimpleNamespace(vllm_config=SimpleNamespace(additional_config=additional_config or {}))
 
     chat_params = ChatParams(chat_template_kwargs={"vllm_omni_output_modalities": client_template_modalities})
     request = mocker.Mock(spec=ChatCompletionRequest)

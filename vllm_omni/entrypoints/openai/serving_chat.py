@@ -370,6 +370,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _cuda_turn(self) -> bool:
         return getattr(self.model_config, "session_mode", None) == "turn" and current_omni_platform.is_cuda()
 
+    @cached_property
+    def _inline_tts_template(self) -> bool:
+        # The frontend uses the Thinker config. The audio connector only links stages 1 and 2.
+        config = self.engine_client.vllm_config.additional_config
+        return isinstance(config, Mapping) and config.get("inline_tts_template") is True
+
     def _chat_reference_audio_key(self) -> str | None:
         for stage in getattr(self.engine_client, "stage_configs", []) or []:
             model_arch, _ = self._stage_model_metadata(stage)
@@ -1285,8 +1291,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
 
         connector = getattr(self.model_config, "stage_connector_config", None) or {}
-        extra = connector.get("extra") or {}
-        inline = extra.get("inline_short_text")
+        inline = (connector.get("extra") or {}).get("inline_short_text")
         options = getattr(request, "chat_template_kwargs", None)
         if entry_stage_id:
             (conversation,), (engine_prompt,) = await self._render_chat_deferred(
@@ -1303,11 +1308,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 or (
                     options
                     and inline is not False
-                    and self._cuda_turn()
-                    and extra.get("inline_tts_template") is True
                     and options.get("use_tts_template") is True
                     and options.keys() <= {"use_tts_template", "enable_thinking"}
                     and isinstance(options.get("enable_thinking", False), bool)
+                    and self._cuda_turn()
+                    and self._inline_tts_template
                 )
             )
         ):
