@@ -7,8 +7,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterator
-from functools import wraps
+from collections.abc import Callable, Iterator
+from functools import cache, wraps
+from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +22,7 @@ from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
 
 
 logger = init_logger(__name__)
@@ -74,6 +76,7 @@ def apply_vidu_s3_patches(model: nn.Module, od_config: Any = None) -> None:
 
     if not isinstance(model, ViduS3Pipeline) or getattr(model, "_vidu_npu_runtime_wrapped", False):
         return
+    _dense_rope_op("eagle_split_norm_rope_concat_v2")
     for name in _RUNTIME_ENTRYPOINTS:
         original = getattr(model, name, None)
         if callable(original):
@@ -168,6 +171,83 @@ def groupwise_int8_linear(
             row_scale = activation_scale[row:end, start:stop].transpose(0, 1).unsqueeze(-1)
             result[row:end].add_((dot.float() * (row_scale * scale)).sum(dim=0))
     return result.to(flat.dtype)
+
+
+@cache
+def _dense_rope_op(name: str) -> Callable | None:
+    """Register the optional MindIE-SD vendor paths before the first Vidu forward."""
+    if not is_a5():
+        return None
+    try:
+        from mindiesd import fused_ops
+    except (ImportError, OSError):
+        return None
+
+    op = getattr(fused_ops, name, None)
+    native = getattr(getattr(torch.ops.mindiesd, name, None), "default", None)
+    if op is None or native is None:
+        return None
+    required = {"rotary_dim", "norm_out_fp32", "norm_bf16_gain", "rope_fused"}
+    if not required.issubset(signature(op).parameters) or not required.issubset(
+        a.name for a in native._schema.arguments
+    ):
+        return None
+    enabled = True
+
+    @wraps(op)
+    def invoke(*args, **kwargs):
+        nonlocal enabled
+        if not enabled:
+            return None
+        try:
+            return op(*args, **kwargs)
+        except RuntimeError as exc:
+            if "EZ1008" not in str(exc) or "The tiling function does not exist" not in str(exc):
+                raise
+            enabled = False
+            logger.warning("CANN did not register %s tiling. Falling back to Vidu rotary embeddings.", name)
+            return None
+
+    return invoke
+
+
+def eagle_dense_qkv(
+    qkv: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases, *, refiner: bool = False
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Mini rounds after the RMS gain. The refiner keeps FP32 through RoPE and consumes BNSD."""
+    op = _dense_rope_op("eagle_split_norm_rope_concat_v2")
+    if op is None:
+        return None
+    cos, sin, widths = phases
+    if not (
+        qkv.ndim == 4
+        and qkv.shape[2:] == (3, 128)
+        and 1 <= qkv.shape[1] <= 128
+        and 0 < qkv.numel() < 2**31
+        and widths in ((32, 48, 48), (32,))
+        and qkv.dtype == q_weight.dtype == k_weight.dtype == torch.bfloat16
+        and q_weight.shape == k_weight.shape == (128,)
+        and cos.dtype == sin.dtype == torch.float32
+        and cos.shape == sin.shape == (qkv.shape[0], sum(widths) // 2)
+        and qkv.device == cos.device == sin.device == q_weight.device == k_weight.device
+    ):
+        return None
+    return op(
+        qkv.contiguous(),
+        q_weight.contiguous(),
+        k_weight.contiguous(),
+        cos.contiguous(),
+        sin.contiguous(),
+        split_sizes=None,
+        norm_type=3,
+        rope_mode=1,
+        rotary_dim=list(widths),
+        epsilon=1e-6,
+        output_bnsd=refiner,
+        norm_out_fp32=refiner,
+        norm_bf16_gain=False,
+        rope_fused=False,
+    )
 
 
 def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
