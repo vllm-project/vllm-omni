@@ -20,6 +20,12 @@ from vllm_omni.platforms.npu.models import minimax_h3_vae_kernels as vae_k
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
+class FakeNpuTensor(torch.Tensor):
+    @property
+    def device(self):
+        return SimpleNamespace(type="npu", index=0)
+
+
 def _tiny_decoder(num_layers: int = 2) -> image_vae._ViT2dDecoder:
     cfg = {
         "heads": 16,
@@ -126,14 +132,19 @@ def test_fused_vit_block_loop_wiring_matches_native_decoder(monkeypatch):
 
 
 @pytest.mark.cpu
-def test_install_is_idempotent_and_cpu_forward_falls_back_cleanly():
+def test_install_is_idempotent_and_cpu_forward_falls_back_cleanly(monkeypatch):
+    monkeypatch.setattr(vae_k, "HAS_TRITON", True)
     dec = _tiny_decoder(num_layers=1)
+    blk = dec.transformer_blocks[0]
+    original = (dec._run_blocks, blk.attn.forward, blk.ff.forward)
     model = _pipeline(dec)
     vae_k.apply_minimax_h3_image_vae_kernels(model, _cfg(npu_vae_vit_fused=True, npu_vae_vit_num_progs=40))
     assert getattr(dec, "_npu_vit_fused_installed", False)
-    first_run_blocks = dec._run_blocks
+    first_runner = dec._block_runner
+    assert first_runner is not None
     vae_k.apply_minimax_h3_image_vae_kernels(model, _cfg(npu_vae_vit_fused=True, npu_vae_vit_num_progs=40))
-    assert dec._run_blocks == first_run_blocks
+    assert dec._block_runner is first_runner
+    assert (dec._run_blocks, blk.attn.forward, blk.ff.forward) == original
     z = torch.randn(1, 16, 2, 2)
     with torch.no_grad():
         out = dec(z)
@@ -141,19 +152,30 @@ def test_install_is_idempotent_and_cpu_forward_falls_back_cleanly():
 
 
 @pytest.mark.cpu
+def test_install_respects_existing_block_runner(monkeypatch):
+    monkeypatch.setattr(vae_k, "HAS_TRITON", True)
+    decoder = _tiny_decoder(num_layers=1)
+
+    def other_runner(blocks, hidden, rope):
+        return hidden
+
+    decoder._block_runner = other_runner
+    vae_k.apply_minimax_h3_image_vae_kernels(_pipeline(decoder), _cfg(npu_vae_vit_fused=True))
+    assert decoder._block_runner is other_runner
+    assert decoder.transformer_blocks[0].attn._qkv_bnsd is None
+    assert decoder.transformer_blocks[0].ff._swiglu is None
+
+
+@pytest.mark.cpu
 def test_swiglu_runtime_error_falls_back_without_recomputing_w1(monkeypatch):
     import sys
     from types import ModuleType
 
+    monkeypatch.setattr(vae_k, "HAS_TRITON", False)
     dec = _tiny_decoder(num_layers=1).to(torch.bfloat16)
     model = _pipeline(dec)
     vae_k.apply_minimax_h3_image_vae_kernels(model, _cfg(npu_vae_vit_fused=True))
     ff = dec.transformer_blocks[0].ff
-
-    class _FakeNpuTensor(torch.Tensor):
-        @property
-        def device(self):
-            return SimpleNamespace(type="npu", index=0)
 
     w1_calls = [0]
     orig_w1 = ff.w1.forward
@@ -165,7 +187,10 @@ def test_swiglu_runtime_error_falls_back_without_recomputing_w1(monkeypatch):
     monkeypatch.setattr(ff.w1, "forward", counted_w1)
     fake_npu = ModuleType("torch_npu")
 
+    attempts = []
+
     def boom_swiglu(t, dim=-1):
+        attempts.append(dim)
         raise RuntimeError("aclnn swiglu rejected shape")
 
     monkeypatch.setattr(fake_npu, "npu_swiglu", boom_swiglu, raising=False)
@@ -175,8 +200,9 @@ def test_swiglu_runtime_error_falls_back_without_recomputing_w1(monkeypatch):
     with torch.no_grad():
         gate, up = orig_w1(x_cpu).chunk(2, dim=-1)
         expected = ff.w2(torch.nn.functional.silu(gate) * up)
-        got = ff(x_cpu.as_subclass(_FakeNpuTensor))
+        got = ff(x_cpu.as_subclass(FakeNpuTensor))
 
+    assert attempts == [-1]
     assert w1_calls[0] == 1, "w1 must not be recomputed when npu_swiglu falls back"
     assert torch.allclose(got.float(), expected.float(), atol=1e-3, rtol=1e-3)
 
@@ -195,13 +221,37 @@ def test_installed_decoder_matches_native_decoder_via_run_blocks_hook():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("has_triton", [False, True], ids=["unavailable", "declined"])
+@torch.no_grad()
+def test_attention_fallback_projects_once(monkeypatch, has_triton):
+    monkeypatch.setattr(vae_k, "HAS_TRITON", has_triton)
+    decoder = _tiny_decoder(num_layers=1).bfloat16()
+    attn = decoder.transformer_blocks[0].attn
+    x = torch.randn(2, 9, 1024, dtype=torch.bfloat16)
+    rope = torch.randn(1, 9, 1, 64, dtype=x.dtype).chunk(2, dim=-1)
+    expected = attn(x, rope)
+    vae_k.apply_minimax_h3_image_vae_kernels(_pipeline(decoder), _cfg(npu_vae_vit_fused=True))
+    projections = []
+    attempts = []
+
+    def decline(packed, *args, **kwargs):
+        attempts.append(packed)
+        return None
+
+    if has_triton:
+        monkeypatch.setattr(vae_k, "triton_vae_qkv_norm_rope_bnsd", decline)
+    attn.to_qkv.register_forward_hook(lambda mod, inputs, output: projections.append(output))
+    actual = attn(x.as_subclass(FakeNpuTensor), rope)
+    assert torch.equal(actual, expected)
+    assert len(projections) == 1
+    if has_triton:
+        assert len(attempts) == 1 and attempts[0] is projections[0]
+
+
+@pytest.mark.cpu
 @torch.no_grad()
 def test_installed_attention_consumes_bnsd_and_restores_token_order(monkeypatch):
-    class FakeNpuTensor(torch.Tensor):
-        @property
-        def device(self):
-            return SimpleNamespace(type="npu", index=0)
-
+    monkeypatch.setattr(vae_k, "HAS_TRITON", True)
     decoder = _tiny_decoder(num_layers=1).bfloat16()
     vae_k.apply_minimax_h3_image_vae_kernels(_pipeline(decoder), _cfg(npu_vae_vit_fused=True, npu_vae_vit_num_progs=7))
     attn = decoder.transformer_blocks[0].attn

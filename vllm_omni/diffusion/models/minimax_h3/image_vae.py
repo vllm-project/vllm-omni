@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -198,6 +198,10 @@ def _fp32_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return norm(x.float()).to(x.dtype)
 
 
+_Rope = tuple[torch.Tensor, torch.Tensor]
+_BnsdQKV = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
 class _Attention(nn.Module):
     def __init__(self, heads: int, dim_head: int, eps: float) -> None:
         super().__init__()
@@ -208,15 +212,21 @@ class _Attention(nn.Module):
         self.norm_k = nn.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
         self.to_qkv = nn.Linear(dim, 3 * dim)
         self.to_out = nn.Linear(dim, dim)
+        self._qkv_bnsd: Callable[[_Attention, torch.Tensor, torch.Tensor, _Rope], _BnsdQKV | None] | None = None
 
-    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope: _Rope) -> torch.Tensor:
         batch, seq, _ = x.shape
-        # Per-head interleaved [q | k | v] layout.
-        qkv = self.to_qkv(x).view(batch, seq, self.heads, 3 * self.dim_head)
-        q, k, v = torch.chunk(qkv, 3, dim=-1)
-        q = _apply_rope(_fp32_norm(self.norm_q, q), *rope)
-        k = _apply_rope(_fp32_norm(self.norm_k, k), *rope)
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        packed = self.to_qkv(x)
+        fused = self._qkv_bnsd(self, x, packed, rope) if self._qkv_bnsd is not None else None
+        if fused is None:
+            # Per-head interleaved [q | k | v] layout. Reuse the projection on a decline.
+            q, k, v = packed.view(batch, seq, self.heads, 3 * self.dim_head).chunk(3, dim=-1)
+            q = _apply_rope(_fp32_norm(self.norm_q, q), *rope)
+            k = _apply_rope(_fp32_norm(self.norm_k, k), *rope)
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        else:
+            q, k, v = fused
+        out = F.scaled_dot_product_attention(q, k, v)
         return self.to_out(out.transpose(1, 2).reshape(batch, seq, -1))
 
 
@@ -226,10 +236,15 @@ class _FeedForward(nn.Module):
         inner = dim * 4
         self.w1 = nn.Linear(dim, inner * 2)
         self.w2 = nn.Linear(inner, dim)
+        self._swiglu: Callable[[torch.Tensor, torch.Tensor], torch.Tensor | None] | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate).mul_(up))
+        packed = self.w1(x)
+        act = self._swiglu(x, packed) if self._swiglu is not None else None
+        if act is None:
+            gate, up = packed.chunk(2, dim=-1)
+            act = F.silu(gate).mul_(up)
+        return self.w2(act)
 
 
 class _TransformerBlock(nn.Module):
@@ -276,6 +291,7 @@ class _ViT2dDecoder(nn.Module):
         )
         self.norm_out = nn.LayerNorm(dim, eps=eps, elementwise_affine=True)
         self.proj_out = nn.Linear(dim, out_channels * self.patch_size**2)
+        self._block_runner: Callable[[nn.ModuleList, torch.Tensor, _Rope], torch.Tensor | None] | None = None
         # Training-time masking token; part of the checkpoint, unused at inference.
         self.register_buffer("mask_token", torch.zeros(1, 1, dim))
 
@@ -284,7 +300,12 @@ class _ViT2dDecoder(nn.Module):
         with torch.autocast(x.device.type, enabled=False):
             return linear(x.to(linear.weight.dtype)).to(out_dtype)
 
-    def _run_blocks(self, hidden: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def _run_blocks(self, hidden: torch.Tensor, rope: _Rope) -> torch.Tensor:
+        # A runner may decline only before executing any block.
+        if self._block_runner is not None:
+            result = self._block_runner(self.transformer_blocks, hidden, rope)
+            if result is not None:
+                return result
         for block in self.transformer_blocks:
             hidden = block(hidden, rope)
         return hidden

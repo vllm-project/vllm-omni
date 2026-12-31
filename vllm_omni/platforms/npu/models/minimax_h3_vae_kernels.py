@@ -4,11 +4,9 @@
 
 from __future__ import annotations
 
-from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -258,64 +256,46 @@ def apply_minimax_h3_image_vae_kernels(model: nn.Module, od_config: OmniDiffusio
     if decoder is None or getattr(decoder, "_npu_vit_fused_installed", False):
         return
 
+    # Do not mix implementations when a different backend already owns the loop.
+    if decoder._block_runner is not None:
+        return
+
+    def _qkv_bnsd(
+        attn: image_vae_mod._Attention, x: torch.Tensor, packed: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if x.device.type != "npu" or x.dtype != torch.bfloat16 or attn.heads != 16 or attn.dim_head != 64:
+            return None
+        cos, sin = rope
+        return triton_vae_qkv_norm_rope_bnsd(
+            packed, cos.contiguous(), sin.contiguous(), attn.heads, float(attn.norm_q.eps), num_progs=num_progs
+        )
+
+    def _swiglu(x: torch.Tensor, packed: torch.Tensor) -> torch.Tensor | None:
+        if x.device.type != "npu" or x.dtype != torch.bfloat16 or not x.is_contiguous():
+            return None
+        try:
+            import torch_npu
+
+            return torch_npu.npu_swiglu(packed, dim=-1)
+        except (ImportError, AttributeError, RuntimeError):
+            return None
+
+    def _run_blocks(
+        blocks: nn.ModuleList, hidden: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor | None:
+        if hidden.device.type != "npu":
+            return None
+        cos, sin = rope
+        return _run_fused_vit_blocks(
+            blocks, hidden, (cos.contiguous(), sin.contiguous()), image_vae_mod._fp32_norm, num_progs=num_progs
+        )
+
+    if HAS_TRITON:
+        decoder._block_runner = _run_blocks
+        for blk in decoder.transformer_blocks:
+            blk.attn._qkv_bnsd = _qkv_bnsd
     for blk in decoder.transformer_blocks:
-        attn = blk.attn
-        orig_attn_forward = attn.forward
+        blk.ff._swiglu = _swiglu
 
-        def _fused_attn_forward(
-            self: Any,
-            x: torch.Tensor,
-            rope: tuple[torch.Tensor, torch.Tensor],
-            _orig: Any = orig_attn_forward,
-        ) -> torch.Tensor:
-            if x.device.type == "npu" and x.dtype == torch.bfloat16 and self.heads == 16 and self.dim_head == 64:
-                qkv = self.to_qkv(x)
-                cos, sin = rope
-                fused = triton_vae_qkv_norm_rope_bnsd(
-                    qkv, cos.contiguous(), sin.contiguous(), self.heads, float(self.norm_q.eps), num_progs=num_progs
-                )
-                if fused is not None:
-                    q, k, v = fused
-                    out = F.scaled_dot_product_attention(q, k, v)
-                    return self.to_out(out.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1))
-            return _orig(x, rope)
-
-        attn.forward = MethodType(_fused_attn_forward, attn)
-
-        ff = blk.ff
-        orig_ff_forward = ff.forward
-
-        def _fused_ff_forward(self: Any, x: torch.Tensor, _orig: Any = orig_ff_forward) -> torch.Tensor:
-            if x.device.type != "npu" or x.dtype != torch.bfloat16 or not x.is_contiguous():
-                return _orig(x)
-            w1_out = self.w1(x)
-            try:
-                import torch_npu
-
-                act = torch_npu.npu_swiglu(w1_out, dim=-1)
-            except (ImportError, AttributeError, RuntimeError):
-                gate, up = w1_out.chunk(2, dim=-1)
-                act = F.silu(gate).mul_(up)
-            return self.w2(act)
-
-        ff.forward = MethodType(_fused_ff_forward, ff)
-
-    orig_run_blocks = decoder._run_blocks
-
-    def _fused_run_blocks(self: Any, hidden: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        if hidden.device.type == "npu":
-            cos, sin = rope
-            fused_hidden = _run_fused_vit_blocks(
-                self.transformer_blocks,
-                hidden,
-                (cos.contiguous(), sin.contiguous()),
-                image_vae_mod._fp32_norm,
-                num_progs=num_progs,
-            )
-            if fused_hidden is not None:
-                return fused_hidden
-        return orig_run_blocks(hidden, rope)
-
-    decoder._run_blocks = MethodType(_fused_run_blocks, decoder)
     decoder._npu_vit_fused_installed = True
-    logger.debug("Installed opt-in Ascend Triton 2D-ViT fusion kernels on MiniMax-H3-Image VAE (nprogs=%d)", num_progs)
+    logger.debug("Installed MiniMax-H3 VAE SwiGLU adapter (Triton fusion: %s)", HAS_TRITON)
