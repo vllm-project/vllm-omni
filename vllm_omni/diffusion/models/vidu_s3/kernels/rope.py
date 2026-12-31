@@ -435,6 +435,41 @@ def _apply_rms_norm_torch(
     return normalized.to(orig_dtype) if intermediate_cast else normalized
 
 
+def apply_avatar_qkv(
+    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor, *, save_kv: bool
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+    """Rotate the current Avatar projection and retain the unnormalized K only on cache writes."""
+    if packed.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        out = vidu_s3.try_eagle_avatar_qkv(packed, q_weight, k_weight, phases, save_kv=save_kv)
+        if out is not None:
+            return out
+
+    q, raw_k, v = (part.contiguous() for part in packed.unbind(-2))
+    del packed
+    q = apply_rotary(q, phases, norm_weight=q_weight, norm_bf16_gain=True)
+    k = apply_rotary(raw_k, phases, norm_weight=k_weight, norm_bf16_gain=True)
+    return q, k, v, raw_k if save_kv else None
+
+
+def apply_refiner_qkv(
+    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Split [B,T,H,3,D] into [B,H,T,D], keeping Q/K in FP32 through rotation."""
+    if packed.device.type == "npu" and packed.shape[0] == 1:
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        out = vidu_s3.try_eagle_refiner_qkv(packed[0], q_weight, k_weight, phases)
+        if out is not None:
+            return out
+
+    q, k, v = packed.transpose(1, 2).unbind(-2)
+    q = apply_rotary(q, phases, norm_weight=q_weight, apply_norm=True, intermediate_cast=False, output_dtype=q.dtype)
+    k = apply_rotary(k, phases, norm_weight=k_weight, apply_norm=True, intermediate_cast=False, output_dtype=k.dtype)
+    return q, k, v
+
+
 def apply_rotary(
     x: Tensor,
     phases: RotaryPhases,

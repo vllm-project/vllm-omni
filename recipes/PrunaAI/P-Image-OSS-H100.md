@@ -24,6 +24,7 @@ ViT image decoder, distilled to eight steps without classifier-free guidance.
 
 | Parameter | Contract |
 | --- | --- |
+| `prompt` | Required, at most 4096 tokens. Longer prompts return HTTP 400; they are not truncated. |
 | `size` | `WxH` with both sides positive multiples of 32; default `2912x2912`. Other sizes return HTTP 400; they are not rounded. |
 | `num_inference_steps` | Omit, or `8`. The checkpoint ships a fixed eight-step sigma grid. |
 | `guidance_scale` | Omit, or `1`. The model runs without CFG. |
@@ -156,6 +157,10 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   77.0 GiB at the peak of the 8 MP requests, out of 79.6 GiB.
 - Latency varies between runs: a separate run on the same H100 took
   14.6–16.8 s at the default size.
+- Prompt limit: in two separate runs on one H100 with vLLM 0.36.0 and the same
+  model, revision and size cap, a 4096-token prompt took 3.8 and 4.6 s at
+  1024×1024, and 14.5 and 19.2 s at 2912×2912; prompts of 4097 and 60,000
+  tokens returned HTTP 400.
 - Offline example: the command above produced a 1024×1024 image in 49 s,
   including engine startup. Other sizes follow the same contract but were run
   only online.
@@ -172,10 +177,13 @@ CUDA context and memory the PyTorch allocator keeps reserved.
   0.07% relative error and the image decoder within 0.12%. The DiT velocity
   output is within 1–8% at each of the eight steps (the reference against its
   float32 variant: 1–6%); the exception is step 7 at 1024×1024, at 8.6% for a
-  reason not yet identified. With the default FLASH_ATTN backend, the
-  vLLM-Omni images were byte-identical across runs and between online and
-  offline serving; TORCH_SDPA was not bit-identical between runs on one of
-  the prompts. The test is
+  reason not yet identified. With the default FLASH_ATTN backend on vLLM
+  0.35.0, the vLLM-Omni images were byte-identical across runs and between
+  online and offline serving; TORCH_SDPA was not bit-identical between runs on
+  one of the prompts. On vLLM 0.36.0, bakery seed 42 at 1024×1024 gave two
+  different images across four server starts (SSIM 0.830 between them), for a
+  reason not yet identified; repeats within one server were identical. The
+  test is
   [`tests/e2e/accuracy/p_image_oss`](../../tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py).
 
 ## Supported features
