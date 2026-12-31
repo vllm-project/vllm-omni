@@ -51,7 +51,9 @@ def _talker(*, async_chunk: bool = True) -> Qwen3OmniMoeForConditionalGeneration
     nn.Module.__init__(model)
     model.model_stage = "talker"
     model.talker = _Talker()
-    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(async_chunk=async_chunk, use_v2_model_runner=True))
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(async_chunk=async_chunk, use_v2_model_runner=True, dtype=torch.float32)
+    )
     model.tts_eos_embed = torch.full((_H,), -1.0)
     model.tts_pad_embed = torch.full((_H,), -2.0)
     model._codec_codebook_size = 2048
@@ -59,13 +61,16 @@ def _talker(*, async_chunk: bool = True) -> Qwen3OmniMoeForConditionalGeneration
 
 
 @pytest.mark.parametrize("capacity", [1, 2])
-def test_projection_cache_follows_merged_rows_across_requests(capacity):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_projection_cache_follows_merged_rows_across_requests(capacity, dtype):
     model = _talker()
+    model.vllm_config.model_config.dtype = dtype
     model._projected_text = {}
     model._text_cache_bytes = 0
-    model._text_cache_max_bytes = capacity * _H * torch.float32.itemsize
+    model._text_cache_max_bytes = capacity * _H * dtype.itemsize
     model._text_cache_hits = model._text_cache_misses = 0
-    model.talker.text_projection = nn.Linear(_H, _H)
+    model._text_cache_verify_remaining = capacity
+    model.talker.text_projection = nn.Linear(_H, _H, dtype=dtype)
     device = torch.device("cpu")
     rows = torch.arange(3 * _H, dtype=torch.float32).view(3, _H)
     for _ in range(2):
@@ -76,7 +81,8 @@ def test_projection_cache_follows_merged_rows_across_requests(capacity):
                 embed.update(decode=rows[2:])
             update: OmniPayload = {}
             actual = model._thinker_decode_to_talker_decode({"embed": embed}, device, update)
-            torch.testing.assert_close(actual, model.talker.text_projection(rows[i : i + 1]), rtol=0, atol=0)
+            expected = model.talker.text_projection(rows[i : i + 1].to(dtype))
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             embed.update(update["embed"])
     assert (model._text_cache_hits, model._text_cache_misses) == (capacity, 4 - capacity)
     assert set(model._projected_text) == set(["a", "b"][:capacity])

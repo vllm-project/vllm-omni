@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1560
+R2_01_EXPECTED_COUNT = 1529
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -84,8 +84,6 @@ NIGHTLY_BLOCKING_COLLECTIVE_JOBS = (
 NIGHTLY_BLOCKING_FULL_MODEL_LABELS = (
     "Qwen3-TTS Base Full-Model Expansion",
     "Qwen3-TTS CustomVoice Full-Model Expansion",
-    "MiniCPM-o Offline Full-Model Modalities",
-    "MiniCPM-o Online Full-Model Modalities",
 )
 TINY_DIFFUSION_PATH = "tests/model_tests/diffusion/test_common_offline.py"
 TINY_DIFFUSION_STABLE_4GPU_CASES = (
@@ -901,7 +899,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        274,
+        255,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1634,10 +1632,10 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
-                "14",
+                "6",
                 "omni",
                 "rocm-omni-full-model-additions",
-                "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
+                "tests/e2e/online_serving/test_minicpmo_4_5.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
                 "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
@@ -1878,7 +1876,17 @@ def test_minimax_h3_50step_uses_a_separate_nightly_budget() -> None:
     cases = {c["test_name"]: c for c in json.loads(config.read_text(encoding="utf-8"))}
     assert cases[name]["mark"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["mark"]
     assert cases[name]["server_params"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["server_params"]
-    assert cases[name]["benchmark_params"] == cases["test_minimax_h3_t2v_50step_4gpu"]["benchmark_params"]
+
+    def workload(params: list[dict]) -> list[dict]:
+        return [{key: value for key, value in point.items() if key != "baseline"} for point in params]
+
+    cuda_params = cases["test_minimax_h3_t2v_50step_4gpu"]["benchmark_params"]
+    assert workload(cases[name]["benchmark_params"]) == workload(cuda_params)
+    assert "baseline" not in cases[name]["benchmark_params"][0]
+    h100 = cuda_params[0]["baseline"]
+    assert set(h100) == {"H100"}
+    assert set(h100["H100"]) == {"mean_e2el_ms"}
+    assert h100["H100"]["mean_e2el_ms"] > 0
     deps = _load_yaml(AMD_SOURCE_DEPENDENCIES)["source_file_dependencies"]
     assert cases[name]["benchmark_params"][0]["dataset_path"] in deps["diffusion_minimax_h3_perf"]
 
@@ -1938,15 +1946,15 @@ def test_wan22_autoround_nightly_job_mirrors_cuda_function_test() -> None:
     ) in " ".join("\n".join(step["commands"]).split())
 
 
-def test_qwen3_omni_realtime_merge_job_mirrors_cuda_h100_entrypoints() -> None:
+def test_qwen3_omni_realtime_merge_job_keeps_sync_coverage() -> None:
     step = _find_step("MERGE · Qwen3-Omni Realtime and Duplex Entrypoints · 2-GPU", AMD_MERGE_PIPELINE)
     commands = "\n".join(step["commands"])
-    marker = "-m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only'"
+    marker = "-m '(advanced_model or slow) and omni and rocm and MI325 and cards_2 and not nvidia_only'"
 
     assert step["agent_pool"] == "mi300_2"
     assert step["grade"] == "Blocking"
     assert step["source_file_dependencies"] == "omni_qwen3_omni_duplex_playback_function"
-    expected_cases = 32
+    expected_cases = 31
     assert f"assert-pytest-collection.sh {expected_cases} " in commands
     assert f"if tests != {expected_cases} or skipped != 0" in commands
     assert f"Expected exactly {expected_cases} executed Qwen3-Omni" in commands
@@ -6953,17 +6961,6 @@ def test_verl_generate_ready_renders_blocking() -> None:
     assert rendered["depends_on"] == "amd-build"
     assert rendered["soft_fail"] is False
     assert rendered["env"]["VLLM_ROCM_USE_AITER"] == "0"
-
-
-def test_qwen3_omni_async_perf_renders_after_the_no_async_perf() -> None:
-    """The async perf job waits for the no-async job and still runs when it fails."""
-    no_async = _rendered_ready_step("Qwen3-Omni No-Async-Chunk Perf", AMD_NIGHTLY_PIPELINE)
-    async_chunk = _rendered_ready_step("Qwen3-Omni Async-Chunk Perf", AMD_NIGHTLY_PIPELINE)
-    assert no_async["depends_on"] == "amd-build"
-    assert "allow_dependency_failure" not in no_async
-    assert async_chunk["depends_on"] == no_async["key"]
-    assert async_chunk["allow_dependency_failure"] is True
-    assert no_async["soft_fail"] is async_chunk["soft_fail"] is True
 
 
 @pytest.mark.parametrize(

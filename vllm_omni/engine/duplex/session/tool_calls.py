@@ -142,6 +142,7 @@ class ToolCallSettlement:
     settled_epoch: int
     #: ``None`` only for an accepted call.
     reason: ToolCallAbandonReason | None = None
+    overlapped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +151,7 @@ class ToolCallAbandonment:
 
     origin: ToolCallOrigin
     reason: ToolCallAbandonReason
+    overlapped: bool = False
 
 
 @dataclass(slots=True)
@@ -169,6 +171,7 @@ class ToolCall:
     #: Epoch a result may be admitted in. It only differs from ``origin.epoch``
     #: when the owner keeps pending calls across an epoch advance.
     admission_epoch: int = field(init=False)
+    overlapped: bool = False
 
     def __post_init__(self) -> None:
         self.admission_epoch = self.origin.epoch
@@ -278,6 +281,12 @@ class ToolCallLedger:
         """Immutable identities for final plugin disposal when the session closes."""
         return tuple(call.origin for call in self._calls.values())
 
+    def first_pending_origin(self) -> ToolCallOrigin | None:
+        """The first named call that a new tool result would overlap."""
+        if not self._pending:
+            return None
+        return self._calls[next(iter(self._pending.values()))].origin
+
     def blocked_by(self, name: str, arguments: str | None) -> str | None:
         """The pending or abandoned call this one repeats, if a block applies."""
         fingerprint = tool_call_fingerprint(name, arguments)
@@ -294,6 +303,19 @@ class ToolCallLedger:
         return call_id
 
     # -- exposure ------------------------------------------------------- #
+
+    def mark_pending_overlap(self) -> bool:
+        """Include a new call or suppression notice in the pending group.
+
+        Only a lone pending call may still need a label. Larger groups were
+        marked when their second member arrived.
+        """
+        if not self._pending:
+            return False
+        if len(self._pending) == 1:
+            first_id = next(iter(self._pending.values()))
+            self._calls[first_id].overlapped = True
+        return True
 
     def register(self, origin: ToolCallOrigin) -> ToolCall:
         """Record a call the runtime is about to project to the client.
@@ -324,6 +346,7 @@ class ToolCallLedger:
         call = ToolCall(origin=origin, deadline=None if self._timeout_s is None else now + self._timeout_s)
         self._calls[origin.call_id] = call
         if origin.name is not None:
+            call.overlapped = self.mark_pending_overlap()
             self._pending[tool_call_fingerprint(origin.name, origin.arguments)] = origin.call_id
         self._arm(call, now=now)
         return call
@@ -502,7 +525,9 @@ class ToolCallLedger:
         if timer is not None:
             timer.cancel()
         if self._on_settle is not None:
-            self._on_settle(ToolCallSettlement(call.origin, state, call.settled_epoch, reason))
+            self._on_settle(
+                ToolCallSettlement(call.origin, state, call.settled_epoch, reason, overlapped=call.overlapped)
+            )
 
     def close(self) -> None:
         """Drop every record and timer: the session is gone, nothing can settle.

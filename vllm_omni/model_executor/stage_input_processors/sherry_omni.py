@@ -8,18 +8,20 @@ from pathlib import Path
 
 import regex as re
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 from safetensors import safe_open
 from tokenizers import Tokenizer
 from transformers import Qwen2TokenizerFast
 
 from vllm_omni.data_entry_keys import EmbeddingsStruct, IdsStruct, MetaStruct, OmniPayloadStruct, to_dict
-from vllm_omni.model_executor.models.sherry_omni.speech import SpeechPrefix
+from vllm_omni.model_executor.models.sherry_omni.speech import SpeechPrefix, visible_answer
 from vllm_omni.model_executor.stage_input_processors.tts_utils import extract_speaker_from_request
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 
 def _has_tools(prompt: str) -> bool:
-    return "\n\n# Tools\n" in prompt.partition("<|im_end|>")[0]
+    system = prompt.partition("<|im_end|>")[0]
+    return "\n\n# Tools\n" in system or "<tools>" in system
 
 
 def _contains_json_call(text: str) -> bool:
@@ -48,10 +50,10 @@ def answer_text(prompt: str, generated: str, *, final: bool = True) -> str:
     if prompt.rsplit("<|im_start|>assistant", 1)[-1].rstrip().endswith("<think>"):
         generated = "<think>" + generated
     generated = generated.partition("<|im_end|>")[0].partition("<|endoftext|>")[0].rstrip("\ufffd")
-    visible = generated.rpartition("</think>")[-1].lstrip()
+    visible = (visible_answer(generated) or "").lstrip()
+    if re.search(r"</?(?:tool_call|tool_response|function|parameter)\b", visible):
+        return ""
     if tools:
-        if re.search(r"</?(?:tool_call|tool_response|function|parameter)\b", visible):
-            return ""
         last_tag = visible.rfind("<")
         if last_tag >= 0 and "<tool_call>".startswith(visible[last_tag:]):
             return ""
@@ -60,24 +62,48 @@ def answer_text(prompt: str, generated: str, *, final: bool = True) -> str:
     return generated
 
 
+def _speech_weight_shard(root: Path) -> str:
+    index = root / "model.safetensors.index.json"
+    if not index.is_file():
+        return "speech.safetensors"
+    shard = json.loads(index.read_text())["weight_map"]["speech_embedding.weight"]
+    if not shard or Path(shard).name != shard or not shard.endswith(".safetensors"):
+        raise ValueError("Invalid SherryOmni speech embedding shard name")
+    return shard
+
+
 @lru_cache(maxsize=1)
-def _vocabularies(model, revision):
+def _vocabularies(model: str, revision: str | None, hf_token: bool | str | None = None):
     root = Path(model)
     if not root.is_dir():
-        root = Path(
-            hf_api().snapshot_download(
-                repo_id=model,
-                revision=revision,
-                allow_patterns=[
-                    "tokenizer.json",
-                    "speech_tokenizer/*",
-                    "speech.safetensors",
-                ],
-            )
-        )
+        api = hf_api()
+        options = {
+            "repo_id": model,
+            "revision": revision,
+            "token": hf_token,
+            "allow_patterns": ["tokenizer.json", "speech_tokenizer/*", "model.safetensors.index.json"],
+        }
+        try:
+            cached = Path(api.snapshot_download(**options, local_files_only=True))
+        except LocalEntryNotFoundError:
+            cached = None
+        if (
+            cached is not None
+            and (cached / "tokenizer.json").is_file()
+            and (cached / "speech_tokenizer").is_dir()
+            and ((cached / "model.safetensors.index.json").is_file() or (cached / "speech.safetensors").is_file())
+        ):
+            root = cached
+        else:
+            root = Path(api.snapshot_download(**options))
+        shard = root / _speech_weight_shard(root)
+        if not shard.is_file():
+            shard = Path(api.hf_hub_download(model, shard.name, revision=root.name, token=hf_token))
+    else:
+        shard = root / _speech_weight_shard(root)
     language = Tokenizer.from_file(str(root / "tokenizer.json"))
     voice = Qwen2TokenizerFast.from_pretrained(root / "speech_tokenizer", local_files_only=True)
-    with safe_open(root / "speech.safetensors", framework="pt", device="cpu") as f:
+    with safe_open(shard, framework="pt", device="cpu") as f:
         embedding = f.get_tensor("speech_embedding.weight")
     return language, voice, embedding
 
@@ -85,7 +111,7 @@ def _vocabularies(model, revision):
 def _handoff(manager, request, final, prefix, *, streaming=True):
     model = manager._get_model_config()
     config = model.hf_config
-    language, voice, embedding = _vocabularies(model.model, model.revision)
+    language, voice, embedding = _vocabularies(model.model, model.revision, getattr(model, "hf_token", None))
     prompt = language.decode(list(request.prompt_token_ids), skip_special_tokens=False)
     generated = language.decode(list(request.output_token_ids), skip_special_tokens=False)
 
@@ -101,7 +127,7 @@ def _handoff(manager, request, final, prefix, *, streaming=True):
     if first and final and not delta:
         meta.skip_generation = True
         return OmniPayloadStruct(meta=meta)
-    speaker = extract_speaker_from_request(request) or "dave"
+    speaker = extract_speaker_from_request(request) or getattr(config, "sherry_speaker", None) or "dave"
     if not first:
         return OmniPayloadStruct(embed=EmbeddingsStruct(decode=embedding[delta]), meta=meta, speaker=speaker)
     question = prompt.rsplit("<|im_start|>user\n", 1)[-1].partition("<|im_end|>")[0]

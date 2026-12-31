@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,18 +11,9 @@ import torch
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_native_inventory():
-    from vllm_omni.model_executor.models.sherry_omni.weights import validate_thinker
-
-    tensors = {f"model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight": (1250028, 128) for i in range(128)}
-    for i in range(40):
-        tensors[f"model.layers.{i}.mlp.experts.gate_up_proj"] = (256, 1024, 2048)
-        tensors[f"model.layers.{i}.mlp.experts.down_proj"] = (256, 2048, 512)
-    tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"] = (248320, 2048)
-    validate_thinker(tensors)
-    for key in list(tensors):
-        with pytest.raises(ValueError, match="shape"):
-            validate_thinker({**tensors, key: (1,)})
+@pytest.fixture(scope="module")
+def chat_template():
+    return (Path(__file__).parents[2] / "assets" / "sherry_omni" / "chat_template.jinja").read_text()
 
 
 def test_acoustic_batch_of_independently_processed_clips():
@@ -164,6 +156,122 @@ def test_stream_without_spaces():
     assert before + prefix.commit(text, list, final=True) == list(text)
 
 
+@pytest.mark.parametrize("final", [False, True])
+def test_unexpected_speech_control_omits_speech_for_this_turn(final):
+    from vllm_omni.model_executor.models.sherry_omni.speech import SpeechPrefix
+
+    prefix = SpeechPrefix()
+    assert prefix.commit("<think>private</think>Hello ", list) == list("Hello")
+    assert prefix.commit("<think>private</think>Hello <think>", list, final=final) == []
+    if not final:
+        assert prefix.commit("<think>private</think>Hello <think>more", list, final=True) == []
+    assert SpeechPrefix().commit("Another turn", list, final=True) == list("Another turn")
+
+
+def test_custom_template_keeps_tool_markup_out_of_speech():
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import answer_text
+
+    assert answer_text("<tools>weather schema</tools>", "One moment ", final=False) == ""
+    assert answer_text("custom template", "One moment <function=get_weather>") == ""
+    assert answer_text("custom template", "The temperature is 17.") == "The temperature is 17."
+
+
+@pytest.fixture
+def tiny_speech_snapshot(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import Qwen2TokenizerFast
+
+    tokens = {"<unk>": 0, "Hello": 1, "there": 2, "<think>": 3, "</think>": 4}
+    language = Tokenizer(models.WordLevel(tokens, unk_token="<unk>"))
+    language.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    language.save(str(tmp_path / "tokenizer.json"))
+    voice = Qwen2TokenizerFast(vocab={token: index for index, token in enumerate(("<|endoftext|>", *"HeloĠthr"))})
+    voice.save_pretrained(tmp_path / "speech_tokenizer")
+    embedding = torch.arange(204 * 4, dtype=torch.float32).reshape(204, 4)
+    shard = "speech-weights.safetensors"
+    save_file({"speech_embedding.weight": embedding}, tmp_path / shard)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"speech_embedding.weight": shard}})
+    )
+    return tmp_path, language, embedding
+
+
+def test_local_handoff_loads_indexed_embedding_and_default_speaker(tiny_speech_snapshot):
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import (
+        thinker2talker_async_chunk,
+        thinker2talker_full_payload,
+    )
+
+    root, language, embedding = tiny_speech_snapshot
+    config = SimpleNamespace(
+        im_start_token_id=10,
+        im_end_token_id=11,
+        user_token_id=12,
+        assistant_token_id=13,
+        tts_bos_token_id=14,
+        tts_eos_token_id=15,
+        tts_pad_token_id=16,
+        sherry_speaker="alba",
+    )
+    model = SimpleNamespace(model=str(root), revision=None, hf_config=config)
+    manager = SimpleNamespace(_get_model_config=lambda: model, request_payload={})
+    request = SimpleNamespace(
+        external_req_id="example", prompt_token_ids=[], output_token_ids=language.encode("Hello").ids
+    )
+    assert thinker2talker_async_chunk(manager, None, request) is None
+    request.output_token_ids = language.encode("Hello there").ids
+    start = thinker2talker_async_chunk(manager, None, request)
+    assert start.speaker == "alba"
+    torch.testing.assert_close(start.embed.prefill[-1], embedding[1])
+    end = thinker2talker_async_chunk(manager, None, request, is_finished=True)
+    torch.testing.assert_close(end.embed.decode, embedding[[5, 6, 7, 2, 8, 2]])
+    assert end.meta.finished and not manager.request_payload
+    whole = thinker2talker_full_payload(manager, None, request)
+    torch.testing.assert_close(
+        torch.cat((start.embed.prefill, start.embed.decode, end.embed.decode)), whole["embed"]["prefill"]
+    )
+
+
+def test_processor_expands_ordered_audio_spans_without_model_weights():
+    import numpy as np
+    from vllm.multimodal.processing.context import InputProcessingContext, TimingContext
+    from vllm.multimodal.processing.inputs import ProcessorInputs
+
+    from vllm_omni.model_executor.models.sherry_omni.processor import SherryDummyInputs, SherryInfo, SherryProcessor
+
+    pad = 248076
+    tokenizer = SimpleNamespace(convert_tokens_to_ids={"<|audio_pad|>": pad}.__getitem__)
+    info = SherryInfo(InputProcessingContext(SimpleNamespace(model="sherry-test"), tokenizer))
+    processor = SherryProcessor(info, SherryDummyInputs(info))
+    audio = [np.zeros(16000, dtype=np.float32), np.zeros(32000, dtype=np.float32)]
+    items = info.get_data_parser().parse_mm_data({"audio": audio})
+    inputs = ProcessorInputs([12, pad, 23, pad, 34], items, mm_hashes_override={"audio": ["short", "long"]})
+    result = processor.apply(inputs, TimingContext())
+    assert result["prompt_token_ids"] == [12, *([pad] * 7), 23, *([pad] * 13), 34]
+    assert [span.length for span in result["mm_placeholders"]["audio"]] == [7, 13]
+
+
+def test_sherry_speech_worker_ignores_weights_for_other_stages(caplog):
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
+
+    wave_decoder = SimpleNamespace(load_weights=lambda weights: {name.removeprefix("code2wav.") for name, _ in weights})
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_type="sherry_omni"),
+        thinker=None,
+        talker=None,
+        code2wav=wave_decoder,
+        model_stage="code2wav",
+    )
+    names = ("model.embed_tokens.weight", "encoder.conv.weight", "speech_embedding.weight", "code2wav.conv.weight")
+    weights = ((name, torch.zeros(1)) for name in names)
+    loaded = Qwen3OmniMoeForConditionalGeneration.load_weights(model, weights)
+    assert loaded == {"code2wav.conv.weight"}
+    assert "Unknown weight prefix" not in caplog.text
+
+
 def test_encoder_on_runtime_dependencies(monkeypatch):
     from vllm_omni.model_executor.models.sherry_omni.encoder import SherryEncoder
 
@@ -210,35 +318,6 @@ def test_sherry_rotary_phase_matches_bf16_cohere_encoder():
     phase = rates.float().repeat(2) * 374
     for rotation, expected in zip(rotations, (phase.cos(), phase.sin()), strict=True):
         torch.testing.assert_close(rotation[-1], expected.bfloat16(), rtol=0, atol=0)
-
-
-def test_sherry_mapping():
-    from vllm_omni.model_executor.models.sherry_omni.weights import acoustic_key
-
-    assert (
-        acoustic_key("encoder.layers.3.self_attn.linear_out.weight") == "encoder.layers.3.self_attn.o_proj.base.weight"
-    )
-    assert acoustic_key("deltas.15.b.weight") == "encoder.layers.3.self_attn.o_proj.b.weight"
-    assert acoustic_key("encoder.pre_encode.conv.0.weight") == "encoder.subsampler.layers.0.weight"
-    assert acoustic_key("project.3.weight") == "projector.project.3.weight"
-    assert acoustic_key("aux_ctc.weight") is None
-    with pytest.raises(ValueError):
-        acoustic_key("deltas.192.a.weight")
-
-
-def test_speaker_rows_are_isolated():
-    from vllm_omni.model_executor.models.sherry_omni.pack import speaker_rows
-
-    original = torch.zeros(3072, 1024, dtype=torch.bfloat16)
-    voices = {name: torch.full((1024,), i) for i, name in enumerate("Dave Alba Bruno Clara Mateo Piper".split(), 1)}
-    table, ids = speaker_rows(original, voices)
-    assert ids["dave"] == 2301
-    for name, vector in voices.items():
-        torch.testing.assert_close(table[ids[name.lower()]], vector.bfloat16())
-    assert not original.any() and not table[:2301].any() and not table[2307:].any()
-    del voices["Dave"]
-    with pytest.raises(ValueError):
-        speaker_rows(original, voices)
 
 
 def test_native_stage_selection():
@@ -303,13 +382,12 @@ def test_json_tool_calls_stay_silent(call):
     assert not answer_text("system\n\n# Tools\n", call)
 
 
-def test_spoken_tool_round_trip():
+def test_spoken_tool_round_trip(chat_template):
     from jinja2 import Template
 
-    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
     from vllm_omni.model_executor.stage_input_processors.sherry_omni import answer_text
 
-    template = Template(CHAT_TEMPLATE)
+    template = Template(chat_template)
     tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
     user = {"role": "user", "content": [{"type": "input_audio"}]}
     kwargs = dict(messages=[user], add_generation_prompt=True, reasoning_effort="low")
@@ -350,74 +428,25 @@ def test_spoken_tool_round_trip():
         template.render(**kwargs, raise_exception=reject)
 
 
-def test_snapshot_index_counts_tensor_bytes_once(tmp_path):
-    import json
-
-    from safetensors.torch import save_file
-
-    from vllm_omni.model_executor.models.sherry_omni.pack import write_index
-
-    save_file({"x": torch.zeros(3), "y": torch.ones(5, dtype=torch.int64)}, tmp_path / "weights.safetensors")
-    write_index(tmp_path, {"x": "weights.safetensors", "y": "weights.safetensors"})
-    assert json.loads((tmp_path / "model.safetensors.index.json").read_text())["metadata"]["total_size"] == 52
-
-
-def test_portable_stream(tmp_path):
-    import hashlib
-    import io
-    import json
-    import tarfile
-
-    from vllm_omni.model_executor.models.sherry_omni.export import export_snapshot
-
-    root = tmp_path / "stage"
-    root.mkdir()
-    source = tmp_path / "original"
-    source.write_bytes(b"weights")
-    (root / "model.safetensors").symlink_to(source)
-    (root / "config.json").write_text('{"staging_links": true}')
-    manifest = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in root.iterdir()}
-    (root / "checksums.json").write_text(json.dumps(manifest))
-    (root / "private.log").write_text("unrelated")
-    stream = io.BytesIO()
-    export_snapshot(root, stream)
-    stream.seek(0)
-    with tarfile.open(fileobj=stream) as archive:
-        assert all(m.isfile() for m in archive)
-        assert set(archive.getnames()) == {*manifest, "checksums.json"}
-        checks = json.load(archive.extractfile("checksums.json"))
-        for name in manifest:
-            data = archive.extractfile(name).read()
-            assert hashlib.sha256(data).hexdigest() == checks[name]
-        assert not json.load(archive.extractfile("config.json"))["staging_links"]
-    source.write_bytes(b"corrupt")
-    with pytest.raises(ValueError, match="checksum"):
-        export_snapshot(root, io.BytesIO())
-
-
-def test_chat_template_preserves_audio_order():
+def test_chat_template_preserves_audio_order(chat_template):
     from jinja2 import Template
     from vllm.renderers.hf import _detect_content_format
 
-    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
-
-    assert _detect_content_format(CHAT_TEMPLATE, default="string") == "openai"
+    assert _detect_content_format(chat_template, default="string") == "openai"
     text = {"type": "text", "text": "Question:\n"}
     audio = {"type": "audio"}
     for parts, expected in (([text, audio], "Question:\n<|audio_pad|>"), ([audio, text], "<|audio_pad|>Question:\n")):
-        rendered = Template(CHAT_TEMPLATE).render(messages=[{"role": "user", "content": parts}])
+        rendered = Template(chat_template).render(messages=[{"role": "user", "content": parts}])
         assert f"<|im_start|>user\n{expected}<|im_end|>" in rendered
 
 
-def test_qwen4_template_controls():
+def test_qwen4_template_controls(chat_template):
     from jinja2 import Template
-
-    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
 
     def reject(message):
         raise ValueError(message)
 
-    render = Template(CHAT_TEMPLATE).render
+    render = Template(chat_template).render
     kwargs = dict(
         messages=[
             {"role": "developer", "content": "Brief"},
@@ -447,15 +476,10 @@ def test_qwen4_template_controls():
             render(**kwargs, **options)
 
 
-def test_pack_chat_template(tmp_path):
+def test_chat_template_reasoning_history(chat_template):
     from jinja2 import Template
-    from transformers import GenerationConfig
 
-    from vllm_omni.model_executor.models.sherry_omni.pack import write_tokenizer
-
-    write_tokenizer(tmp_path)
-    assert GenerationConfig.from_pretrained(tmp_path).eos_token_id == [248044, 248046]
-    template = Template((tmp_path / "chat_template.jinja").read_text())
+    template = Template(chat_template)
     messages = [
         {"role": "user", "content": "Hola"},
         {"role": "assistant", "content": "<think>secret</think>Hola"},
@@ -537,7 +561,6 @@ def test_ple_config_is_local_to_backbone():
 @pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires local SherryOmni weights")
 def test_snapshot_acoustic_load():
     import json
-    from pathlib import Path
 
     from safetensors.torch import load_file
 
@@ -556,7 +579,7 @@ def test_snapshot_acoustic_load():
 
 
 @pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires local SherryOmni weights")
-def test_snapshot_processor_and_speech():
+def test_snapshot_processor_and_speech(chat_template):
     import numpy as np
     from vllm.multimodal import MULTIMODAL_REGISTRY
     from vllm.multimodal.cache import MultiModalProcessorOnlyCache
@@ -584,13 +607,14 @@ def test_snapshot_processor_and_speech():
     from vllm_omni.model_executor.models.sherry_omni.speech import reasoning_parser_for_chat
 
     chat = ChatCompletionRequest(messages=[{"role": "user", "content": "Hola"}], reasoning_effort="high")
-    parser = reasoning_parser_for_chat(tokenizer, chat, {"reasoning_effort": "high"})
+    parser = reasoning_parser_for_chat(tokenizer, {"reasoning_effort": "high"})
+    chat = parser.adjust_request(chat)
     assert not chat.skip_special_tokens
     assert parser.extract_reasoning("secret</think>Hola", chat) == ("secret", "Hola")
     assert parser.extract_reasoning("unfinished", chat) == ("unfinished", None)
-    assert reasoning_parser_for_chat(tokenizer, chat, {"reasoning_effort": "none"}) is None
-    assert reasoning_parser_for_chat(tokenizer, chat, {"enable_thinking": False}) is None
-    assert reasoning_parser_for_chat(tokenizer, chat, {}) is not None
+    assert reasoning_parser_for_chat(tokenizer, {"reasoning_effort": "none"}) is None
+    assert reasoning_parser_for_chat(tokenizer, {"enable_thinking": False}) is None
+    assert reasoning_parser_for_chat(tokenizer, {}) is not None
     pad = tokenizer.convert_tokens_to_ids("<|audio_pad|>")
     assert pad == 248076
     short, long = np.zeros(16000, dtype=np.float32), np.zeros(32000, dtype=np.float32)
@@ -642,11 +666,9 @@ def test_snapshot_processor_and_speech():
     assert stop.meta.skip_generation
     assert thinker2talker_full_payload(manager, None, request)["meta"]["skip_generation"]
 
-    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
-
     request.prompt_token_ids = tokenizer.apply_chat_template(
         [{"role": "user", "content": "¿Qué tiempo hace en Madrid?"}],
-        chat_template=CHAT_TEMPLATE,
+        chat_template=chat_template,
         tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
         reasoning_effort="low",
         add_generation_prompt=True,

@@ -947,7 +947,11 @@ class CodePredictorWrapper(nn.Module):
             self._kv_steps[step] = (positions, key_mask)
 
     def _setup_compile(self) -> None:
-        """Lazily set up torch.compile with optional device graph capture."""
+        """Set up compilation and optional graph capture once.
+
+        For one- and two-position short-KV projections, make the right operand
+        of X @ W.T contiguous before warmup so replay needs no layout copy.
+        """
         if self._compiled_model_fwd is not None:
             return
 
@@ -1005,6 +1009,10 @@ class CodePredictorWrapper(nn.Module):
         )
         for layer in self.model.layers:
             layer.self_attn.use_short_kv_attention = self._short_kv_enabled
+            if self._short_kv_enabled:
+                weight = layer.self_attn.o_proj.weight
+                with torch.no_grad():
+                    weight.set_(weight.T.contiguous().T)
         if self._kv_cache_enabled:
             self._compiled_kv_fwd = torch.compile(
                 self.model.forward_cached,

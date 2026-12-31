@@ -12,7 +12,7 @@ from vllm.model_executor.models.utils import _merge_multimodal_embeddings
 from vllm.models.qwen4_exp import Qwen4ExpForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 from .acoustic import SherryAcousticTower
 from .processor import AUDIO_PAD, SherryDummyInputs, SherryInfo, SherryProcessor

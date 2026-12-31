@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
@@ -19,11 +20,20 @@ from .kernels.fused import refiner_affine
 from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import (
     RotaryPhases,
-    apply_rotary,
+    apply_refiner_qkv,
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, build_vidu_attention, precompute_adaln
+from .layers import (
+    GatedMLP,
+    Int8Linear,
+    RMSNorm,
+    TimestepEmbedding,
+    ViduProjections,
+    build_vidu_attention,
+    precompute_adaln,
+    validate_online_mxfp8,
+)
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -60,6 +70,18 @@ class ViduS3DenseRefiner(nn.Module):
             name="vidu-s3-refiner",
         )
 
+    @torch.no_grad()
+    def _convert_int8_projections(self, projections: ViduProjections) -> None:
+        """Load one local W8A8 matrix at a time through the backbone's online MXFP8 loader."""
+        for name, layer in self.named_modules():
+            if not isinstance(layer, Int8Linear):
+                continue
+            outputs, inputs = layer.weight.shape
+            linear = projections.linear(name, nn.Linear, inputs, outputs, dtype=torch.bfloat16)
+            weight = layer.dequantize_weight(projections.device).bfloat16()
+            linear.weight.weight_loader(linear.weight, weight)
+            self.set_submodule(name, linear)
+
     def enable_int8_autotune(self) -> None:
         """Opt this Pro refiner into tuning without changing Mini's shared layer defaults."""
         for module in self.modules():
@@ -74,6 +96,7 @@ class ViduS3DenseRefiner(nn.Module):
         device: str | int | torch.device | None = None,
         dtype: str | torch.dtype = "bf16",
         gemm_backend: str | None = None,
+        quant_config: QuantizationConfig | None = None,
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
@@ -87,8 +110,12 @@ class ViduS3DenseRefiner(nn.Module):
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Refiner requires BF16 activations")
         self.device = resolve_gpu_device(device)
+        validate_online_mxfp8(quant_config, self.device, "refiner")
+        projections = ViduProjections(quant_config, self.device, "refiner")
         if not is_accelerator_device(self.device):
             raise ValueError("Refiner requires a GPU or Ascend NPU device")
+        if quant_config is not None and gemm_backend != "int8":
+            raise ValueError("Online MXFP8 requires an INT8 refiner checkpoint on Ascend NPU")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group
 
@@ -142,7 +169,10 @@ class ViduS3DenseRefiner(nn.Module):
             )
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
+        projections.check_overrides(name for name, layer in self.named_modules() if isinstance(layer, Int8Linear))
         load_weights(self, self.path)
+        if quant_config is not None:
+            self._convert_int8_projections(projections)
         prepare_quantized_weights(self, self.device)
         precompute_device = precompute_adaln(
             self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), (0.0, 0.5), dtype=self.dtype
@@ -223,16 +253,16 @@ class ViduS3DenseRefiner(nn.Module):
         avatar = self.task == "avatar"
         head_dim = self.patch_embed[0].out_features // self.num_heads
         video_rope = video_rotary(((frames, height, width),), 0, head_dim, state.device, mode="exp")
-        if not avatar:
-            counts = sequence_counts(frames * height * width, self.cp_group)
-            rank = dist.get_rank(self.cp_group) if self.cp_group is not None else 0
-            start = sum(counts[:rank])
-            boundary = (frames - 1) * height * width
-            if start >= boundary or start + counts[rank] <= boundary:
-                return int(start >= boundary), video_rope, None
-        selector = torch.arange(frames, device=state.device) >= (1 if avatar else frames - 1)
-        selector = selector.repeat_interleave(height * width).long()
-        selector = split_sequence(selector, self.cp_group)
+        boundary = (1 if avatar else frames - 1) * height * width
+        counts = sequence_counts(frames * height * width, self.cp_group)
+        rank = dist.get_rank(self.cp_group) if self.cp_group is not None else 0
+        start = sum(counts[:rank])
+        selector: Tensor | int
+        if start >= boundary or start + counts[rank] <= boundary:
+            selector = int(start >= boundary)
+        else:
+            tokens = torch.arange(start, start + counts[rank], device=state.device)
+            selector = (tokens >= boundary).long()
         audio_rope = None
         if avatar:
             audio_rope = temporal_rotary(
@@ -335,45 +365,20 @@ class RefinerAttention(nn.Module):
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        qkv = self.project_qkv(video, self.x_qkv, video_counts)
-        q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
-        # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
-        q = apply_rotary(
-            q,
+        q, k, v = apply_refiner_qkv(
+            self.project_qkv(video, self.x_qkv, video_counts).permute(2, 0, 1, 3, 4),
             video_rope,
-            norm_weight=self.q_layernorm.weight,
-            apply_norm=True,
-            intermediate_cast=False,
-            output_dtype=q.dtype,
-        )
-        k = apply_rotary(
-            k,
-            video_rope,
-            norm_weight=self.k_layernorm.weight,
-            apply_norm=True,
-            intermediate_cast=False,
-            output_dtype=k.dtype,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
         )
         if audio is not None:
             band = slice(self.head_start, self.head_start + self.local_heads)
-            aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
-            aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
             audio_tokens = audio.size(1)
-            aq = apply_rotary(
-                aq,
+            aq, ak, av = apply_refiner_qkv(
+                self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band],
                 audio_rope,
-                norm_weight=self.a_q_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=aq.dtype,
-            )
-            ak = apply_rotary(
-                ak,
-                audio_rope,
-                norm_weight=self.a_k_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=ak.dtype,
+                self.a_q_layernorm.weight,
+                self.a_k_layernorm.weight,
             )
             q, k, v = (
                 torch.cat((q, aq), dim=2),

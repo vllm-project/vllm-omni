@@ -21,42 +21,17 @@ The Talker has a separate 8192-position budget. By default it keeps at
 most 4082 user tokens, reserving 14 control positions and 4096 codec steps.
 The Thinker's prompt and cache remain independent of this speech-only limit.
 
-Prepare a new local directory from immutable checkpoint inputs. The
-destination parent must share a filesystem with the language shards.
-The packer reuses those files by hard link. Never update their contents
-in place. The source backbone must have a `thinker/` directory with a
-tokenizer and a Safetensors index.
+Download the complete BF16 snapshot, including `speech_tokenizer/`.
+Allow about 115 GiB for its files:
 
 ```bash
-python -m vllm_omni.model_executor.models.sherry_omni.pack \
-  --backbone "$BACKBONE" --cohere "$COHERE" --alignment "$ALIGNMENT" \
-  --projector "$PROJECTOR" --omni "$OMNI" --profiles "$PROFILES" \
-  --output "$SNAPSHOT"
+hf download valendra/sherryomni-1.0 --local-dir ./sherryomni-1.0
+SNAPSHOT="$PWD/sherryomni-1.0"
 ```
 
-The packer selects encoder, adapter, projector, speech embedding, Talker
-and codec tensors. It excludes the ASR decoder and the original Omni
-language model. The six speaker rows are Dave (default), Alba, Bruno,
-Clara, Mateo and Piper. `--staging-links` is for temporary cross-device
-tests only; the resulting directory depends on the original shards.
-
-To export an existing staging directory to a **different** filesystem
-without duplicating it on the source disk, stream the manifest inventory
-to an empty directory on the destination. Allow at least 115 GiB there.
-Run the following from the source checkout, using Bash:
-
-```bash
-set -eo pipefail
-mkdir "$DESTINATION"
-python vllm_omni/model_executor/models/sherry_omni/export.py "$SNAPSHOT" |
-    tar -xf - -C "$DESTINATION"
-test -f "$DESTINATION/checksums.json"
-SNAPSHOT="$DESTINATION"
-```
-
-The stream contains ordinary files, including the resolved backbone shards.
-The exporter verifies each file and emits an updated manifest last. Discard
-incomplete output if either process fails. Never serve from a partial export.
+The snapshot contains the encoder, projector, speech embedding, Talker
+and codec tensors. The six speakers are Dave (default), Alba, Bruno,
+Clara, Mateo and Piper.
 
 Run the local startup check:
 
@@ -151,8 +126,7 @@ Use `tool_choice: "auto"` and one call per turn. The client must validate
 the completed name and JSON arguments against the allowed schema, execute
 the function, and send the result with the original call ID. Never execute
 partial, cancelled or truncated calls.
-The XML parser cannot enforce named choices. Chat Completions rejects
-such requests with HTTP 400. Use `auto` and validate the selected name.
+This recipe exercises automatic tool selection. Validate the selected name.
 
 - **Chat Completions** (`POST /v1/chat/completions`): nest the name,
   description and parameters under `function` and keep `type` at the
@@ -164,7 +138,8 @@ such requests with HTTP 400. Use `auto` and validate the selected name.
 - **Responses** (`POST /v1/responses`): send the flat function definition.
   Append the returned `function_call` and a `function_call_output` item
   with `call_id` and string `output` to the input history. Use `input_text`
-  for text parts. Use Chat Completions or Realtime for speech.
+  for text parts. Responses runs the text stage. Use Chat Completions
+  or Realtime for audio input or speech output.
 - **Realtime** (`/v1/realtime?duplex=0`): follow the
   [turn-based protocol](realtime_openai_duplex_api.md). Use WSS with TLS
   configured on the server or at the ingress. Supply flat tools in

@@ -1067,6 +1067,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # Encoder-decoder models: disable compilation when encoder inputs
         # are scheduled (dynamic cross-attention cache updates).
         skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
+        decode_guard = getattr(self.model_state, "can_replay_decode", None)
+        if decode_guard is not None and not dummy_run and not getattr(self, "_exclude_full_graph", True):
+            skip_compiled = (
+                skip_compiled or uniform_tok_count != 1 or not decode_guard(batch_req_state, self.req_states)
+            )
         batch_desc, dp_sync = self._dispatch_batch_descriptor(
             num_reqs=num_reqs,
             num_toks=num_toks,
@@ -1252,6 +1257,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         draft_aux_hidden_states = None
         # --- Model forward ---
         if batch_desc.cg_mode == CUDAGraphMode.FULL and kstep_frames <= 1:
+            if not dummy_run and (stage_feedback := getattr(self.model_state, "stage_decode_feedback", None)):
+                stage_feedback(input_batch)
             # FULL graph replay.  Preprocess already wrote to the static
             # inputs_embeds buffer above.
             assert self.cudagraph_manager is not None
@@ -1453,12 +1460,15 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if finished and callable(finish_state):
             finish_state(finished)
         preempted = scheduler_output.preempted_req_ids
-        suspend_state = getattr(self.model_state, "on_request_preempted", None)
-        if preempted and callable(suspend_state):
+        if preempted:
+            parked = getattr(scheduler_output, "parked_duplex_req_ids", ())
+            on_preempt = getattr(self.model_state, "on_request_preempted", None)
+            on_park = getattr(self.model_state, "on_request_parked", on_preempt)
             for req_id in preempted - finished:
                 idx = self.req_states.req_id_to_index.get(req_id)
-                if idx is not None:
-                    suspend_state(req_id, idx)
+                callback = on_park if req_id in parked else on_preempt
+                if idx is not None and callable(callback):
+                    callback(req_id, idx)
         all_done = finished | preempted if preempted else finished
         for req_id in all_done:
             idx = self.req_states.req_id_to_index.get(req_id)

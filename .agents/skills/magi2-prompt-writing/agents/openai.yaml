@@ -1,0 +1,4 @@
+interface:
+  display_name: "MAGI-2 Prompt Writing"
+  short_description: "Write the structured captions MAGI-2 was trained on"
+  default_prompt: "Use $magi2-prompt-writing to rewrite this prompt into a MAGI-2 caption and check it."

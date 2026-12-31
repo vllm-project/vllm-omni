@@ -7,7 +7,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from .encoder import SherryEncoder
-from .weights import PROJECTIONS
+
+PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 
 class SherryProjection(nn.Module):

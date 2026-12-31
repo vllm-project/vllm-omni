@@ -819,6 +819,9 @@ def test_hybrid_state_constructs_and_reuses_request_slots(remove_by_id):
         # MambaHybridModelState reads it unconditionally in __init__.
         use_flashinfer_replayssm=False,
         use_replayssm_trackers=False,
+        # The pin's MambaHybridModelState sizes its accepted-token batch from
+        # this VllmConfig property; 0 is its value without a speculative config.
+        num_spec_tokens_for_verification=0,
     )
     # Exercise both real parent constructors and their lifecycle methods.
     state = OmniMambaHybridModelState(config, torch.nn.Linear(8, 8), None, torch.device("cpu"))
@@ -914,6 +917,21 @@ def test_finish_requests_notifies_model_and_cleans_only_known_slots(monkeypatch)
     runner.finish_requests(SimpleNamespace(finished_req_ids={"released"}, preempted_req_ids={"r1"}))
     assert calls == [{"released"}]
     assert sorted(c.args[0] for c in runner.model_state.remove_request.call_args_list) == [0]
+
+
+@pytest.mark.parametrize("inherits_omni_state", [False, True])
+def test_duplex_park_preserves_default_preemption_callback(mocker, monkeypatch, inherits_omni_state):
+    runner = _make_runner()
+    state = object.__new__(OmniModelState) if inherits_omni_state else SimpleNamespace()
+    state.on_request_preempted = mocker.Mock()
+    state.remove_request = mocker.Mock()
+    runner.model_state = state
+    monkeypatch.setattr(GPUModelRunner, "finish_requests", lambda *args: None)
+    runner.finish_requests(
+        SimpleNamespace(finished_req_ids=set(), preempted_req_ids={"r1"}, parked_duplex_req_ids={"r1"})
+    )
+    state.on_request_preempted.assert_called_once_with("r1", 0)
+    state.remove_request.assert_called_once_with(0)
 
 
 def test_finish_requests_passes_scheduler_decisions_before_freeing_finished_requests(monkeypatch):
