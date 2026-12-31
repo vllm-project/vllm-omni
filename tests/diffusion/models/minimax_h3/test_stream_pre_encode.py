@@ -8,7 +8,9 @@ import queue
 import threading
 import time
 from collections import deque
+from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -434,3 +436,190 @@ def test_stream_pre_encode_abort_during_coalesce_wait_skips_execution(
         assert executed_rids == ["r1"]
     else:
         assert executed_rids == []
+
+
+class _HookableBatchRecordingEncoder(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.calls: list[str] = []
+
+    def load_to_device(self) -> None:
+        self.calls.append("load")
+
+    def offload_to_cpu(self) -> None:
+        self.calls.append("offload")
+
+    def encode_ids(self, ids: torch.Tensor, **vision: object) -> torch.Tensor:
+        del vision
+        self.calls.append("encode")
+        return torch.full((ids.shape[0], 4), float(ids[0].item()), dtype=torch.bfloat16)
+
+    def encode_ids_batch(self, ids_list: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        self.calls.append("encode_batch")
+        return [self.encode_ids(ids) for ids in ids_list]
+
+    def forward(self, ids: torch.Tensor, **vision: object) -> torch.Tensor:
+        self.calls.append("forward")
+        return self.encode_ids(ids, **vision)
+
+
+class _ParallelConfigStub:
+    data_parallel_size = 1
+
+
+class _OffloadTestConfig:
+    def __init__(
+        self,
+        *,
+        enable_cpu_offload: bool = False,
+        diffusion_offload_config: dict[str, object] | None = None,
+    ) -> None:
+        self.step_execution = False
+        self.parallel_config = _ParallelConfigStub()
+        self.enable_cpu_offload = enable_cpu_offload
+        self.diffusion_offload_config = diffusion_offload_config
+        self.pin_cpu_memory = False
+
+
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
+        {"enable_cpu_offload": True},
+        {"diffusion_offload_config": {"mode": "module", "components": ["dit", "text_encoder"]}},
+    ],
+)
+def test_stream_pre_encode_opts_out_of_model_level_offload_across_all_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+    config_kwargs: dict[str, object],
+) -> None:
+    from vllm_omni.diffusion.offloader import (
+        OffloadConfig,
+        OffloadStrategy,
+        has_sequential_offload_hook,
+        sequential_backend,
+    )
+    from vllm_omni.diffusion.offloader.sequential_backend import (
+        ModelLevelOffloadBackend,
+        SequentialOffloadHook,
+    )
+
+    monkeypatch.setenv("VLLM_OMNI_STREAM_PRE_ENCODE", "1")
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "get_free_memory", lambda: 0)
+    monkeypatch.setattr(
+        h3i,
+        "minimax_h3_image_presentation",
+        lambda _tok, *, prompt, image_token_counts: (
+            torch.full((5,), len(prompt), dtype=torch.long),
+            torch.zeros(5),
+            3,
+        ),
+    )
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda _self, _c: False)
+
+    od_config = _OffloadTestConfig(**config_kwargs)
+
+    eng = object.__new__(DiffusionEngine)
+    eng.od_config = od_config
+    eng.dp_concurrent = False
+    eng._stream_pre_encode_supported = None
+    assert eng._is_stream_pre_encode_enabled() is False
+
+    def _make_rank_pipeline(rank: int) -> tuple[h3i.MiniMaxH3ImagePipeline, ModelLevelOffloadBackend]:
+        pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+        torch.nn.Module.__init__(pipe)
+        pipe.od_config = od_config
+        pipe.transformer = torch.nn.Linear(2, 2)
+        pipe.text_encoder = _HookableBatchRecordingEncoder()
+        pipe.tokenizer = None
+        pipe._dit_rank = rank
+        pipe._dit_world = 2
+        pipe.text_encoder_tp_size = 1
+        pipe.device = torch.device("cpu")
+        pipe._pre_encoded_by_rid = {}
+        if rank >= pipe.text_encoder_tp_size:
+            pipe._encoder_modules = []
+            pipe._offload_plan = replace(
+                pipe._offload_plan,
+                encoder_component_types={},
+                encoder_block_attrs={},
+                on_demand_component_paths=frozenset(),
+            )
+        backend = ModelLevelOffloadBackend(
+            config=OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, pin_cpu_memory=False),
+            device=torch.device("cpu"),
+        )
+        backend.enable(pipe)
+        return pipe, backend
+
+    pipe_r0, backend_r0 = _make_rank_pipeline(0)
+    pipe_r1, backend_r1 = _make_rank_pipeline(1)
+    try:
+        assert has_sequential_offload_hook(pipe_r0.text_encoder)
+        assert not has_sequential_offload_hook(pipe_r1.text_encoder)
+
+        events = pipe_r0.text_encoder.calls
+        orig_to_cpu = SequentialOffloadHook._to_cpu
+        orig_to_gpu = SequentialOffloadHook._to_gpu
+
+        def _module_name(module: torch.nn.Module) -> str:
+            if module is pipe_r0.transformer:
+                return "transformer"
+            if module is pipe_r0.text_encoder:
+                return "text_encoder"
+            return type(module).__name__
+
+        def _recording_to_cpu(self: SequentialOffloadHook, module: torch.nn.Module) -> None:
+            events.append(f"evict:{_module_name(module)}")
+            orig_to_cpu(self, module)
+
+        def _recording_to_gpu(self: SequentialOffloadHook, module: torch.nn.Module) -> None:
+            events.append(f"load_to_device:{_module_name(module)}")
+            orig_to_gpu(self, module)
+
+        monkeypatch.setattr(SequentialOffloadHook, "_to_cpu", _recording_to_cpu)
+        monkeypatch.setattr(SequentialOffloadHook, "_to_gpu", _recording_to_gpu)
+
+        broadcast_records: list[int] = []
+        rank0_broadcasts: deque[torch.Tensor] = deque()
+
+        def _fake_broadcast(tensor: torch.Tensor | None, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+            if tensor is not None:
+                broadcast_records.append(0)
+                out = tensor.to(dtype=dtype, device=device)
+                rank0_broadcasts.append(out)
+                return out
+            broadcast_records.append(1)
+            return rank0_broadcasts.popleft().to(dtype=dtype, device=device)
+
+        monkeypatch.setattr(h3i, "_broadcast_tensor", _fake_broadcast)
+
+        wave1_r0, _ = pipe_r0._encode_text("wave1", [])
+        wave1_r1, _ = pipe_r1._encode_text("wave1", [])
+        assert torch.equal(wave1_r0, wave1_r1)
+        pipe_r0.transformer(torch.zeros(1, 2))
+        assert events[-2:] == ["evict:text_encoder", "load_to_device:transformer"]
+
+        events.clear()
+        broadcast_records.clear()
+        queued = [("r1", "alpha"), ("r2", "beta_long")]
+        assert pipe_r0.pre_encode_texts(queued) == 0
+        assert pipe_r1.pre_encode_texts(queued) == 0
+        assert broadcast_records == []
+        assert events == []
+        assert pipe_r0._pre_encoded_by_rid == {}
+        assert pipe_r1._pre_encoded_by_rid == {}
+
+        batch_r0 = pipe_r0._encode_texts_batch(["alpha", "beta_long"])
+        batch_r1 = pipe_r1._encode_texts_batch(["alpha", "beta_long"])
+        assert broadcast_records == [0, 0, 1, 1]
+        assert "encode_batch" not in events
+        assert events[:4] == ["evict:transformer", "load_to_device:text_encoder", "forward", "encode"]
+        assert len(batch_r0) == 2
+        assert len(batch_r1) == 2
+        assert torch.equal(batch_r0[0][0], batch_r1[0][0])
+        assert torch.equal(batch_r0[1][0], batch_r1[1][0])
+    finally:
+        backend_r0.disable()
+        backend_r1.disable()

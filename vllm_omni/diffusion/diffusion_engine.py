@@ -50,6 +50,7 @@ from vllm_omni.diffusion.io_support import (
 )
 from vllm_omni.diffusion.mixfusion.setup import validate_mixfusion_config
 from vllm_omni.diffusion.models.interface import supports_step_execution
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.output_formatter import (
     format_diffusion_outputs,
     format_empty_diffusion_outputs,
@@ -1023,6 +1024,8 @@ class DiffusionEngine:
             return False
         od_config = getattr(self, "od_config", None)
         if od_config is None or getattr(od_config, "step_execution", False):
+            return False
+        if resolve_offload(od_config).strategy is OffloadStrategy.MODEL_LEVEL:
             return False
         if getattr(self, "dp_concurrent", False):
             return False

@@ -851,6 +851,13 @@ class MiniMaxH3ImagePipeline(
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
         return (hidden if keep_on_device else hidden.cpu()), tags
 
+    def _uses_model_level_offload(self) -> bool:
+        """Return whether model-level CPU offload is active, consistent across all ranks."""
+        od_config = getattr(self, "od_config", None)
+        if od_config is not None:
+            return resolve_offload(od_config).strategy is OffloadStrategy.MODEL_LEVEL
+        return has_sequential_offload_hook(self.text_encoder)
+
     def _encode_texts_batch(
         self,
         prompts: Sequence[str],
@@ -858,7 +865,7 @@ class MiniMaxH3ImagePipeline(
         """Batch-encode multiple pure-T2I prompts in one Qwen3-VL forward pass."""
         if (
             len(prompts) < 2
-            or getattr(self, "_model_cpu_offload_modules", None)
+            or self._uses_model_level_offload()
             or not callable(getattr(self.text_encoder, "encode_ids_batch", None))
         ):
             return [self._encode_text(prompt, []) for prompt in prompts]
@@ -901,7 +908,7 @@ class MiniMaxH3ImagePipeline(
         """Batch-encode waiting pure-T2I requests keyed by unique request_id."""
         if (
             len(items) < 2
-            or getattr(self, "_model_cpu_offload_modules", None)
+            or self._uses_model_level_offload()
             or not callable(getattr(self.text_encoder, "encode_ids_batch", None))
         ):
             return 0
