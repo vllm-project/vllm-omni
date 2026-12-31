@@ -100,6 +100,27 @@ def _supports_video_spans(sparse_attention: Any) -> bool:
         return False
 
 
+def _default_sparse_type() -> str:
+    """Use the binary-mask CANN BSA route by default on A2/A3.
+
+    MindIE-SD remaps rf_v2 to rf_v3 on A5. On A2/A3 both routes share the
+    RF rearrangement, but legacy rf_v2 converts the block mask into sorted
+    select indices (get_mask_index) and pools Q/K/V for the legacy
+    rain_fusion_attention kernel, whereas rf_v3 pools only Q/K and hands
+    the binary block mask directly to block_sparse_attention. An explicit
+    sparse_type from the caller still wins; fall back to rf_v2 if the
+    device family cannot be queried.
+    """
+    try:
+        from vllm_omni.platforms.npu import is_a5
+
+        if not is_a5():
+            return "rf_v3"
+    except Exception:
+        pass
+    return "rf_v2"
+
+
 @dataclass(frozen=True)
 class RainFusionConfig:
     """Resolved RainFusion controls for one attention layer.
@@ -125,7 +146,9 @@ class RainFusionConfig:
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
         bk = backend_kwargs or {}
-        sparse_type = bk.get("sparse_type", "rf_v2")
+        sparse_type = bk.get("sparse_type")
+        if sparse_type is None:
+            sparse_type = _default_sparse_type()
         if sparse_type not in ("rf_v2", "rf_v3"):
             raise ValueError("RainFusion sparse_type must be rf_v2 or rf_v3")
         precision = str(bk.get("precision", "bf16"))
