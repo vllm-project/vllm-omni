@@ -35,7 +35,6 @@ def _qkv(rows: int, keys: int, heads: int, groups: int, dim: int, seed: int = 0)
 )
 def test_attention_declines_without_supported_aiter(monkeypatch, found, gfx942):
     monkeypatch.setattr("vllm._aiter_ops.is_aiter_found_and_supported", lambda: found)
-    # Stand in for the vendor module: importing the real one probes the GPU.
     monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", types.SimpleNamespace(on_gfx942=lambda: gfx942))
     q, k, v = _qkv(4, 4, 8, 2, 64)
     assert attention_ops.attention_with_lse(q, k, v) is None
