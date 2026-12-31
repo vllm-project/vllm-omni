@@ -252,8 +252,6 @@ class LocalPDRotator:
         serve_decode = self.decode_next or prefill_throttled
         logger.info_once("MiniCPM-o duplex scheduling ready prefill and decode in separate steps")
         if serve_decode:
-            # Only charge the decode budget when decode was chosen over a ready,
-            # unthrottled prefill; otherwise let prefill run as soon as ready.
             return prefill, False, False, self.decode_next and not prefill_throttled
         return decode, True, True, False
 

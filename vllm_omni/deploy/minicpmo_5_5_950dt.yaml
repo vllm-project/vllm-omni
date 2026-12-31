@@ -1,6 +1,3 @@
-# Two-card Ascend 950DT (A5) deployment profiles for MiniCPM-o 5.5.
-# Select the mode with VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=duplex (default) or turn
-# and launch with --deploy-config vllm_omni/deploy/minicpmo_5_5_950dt.yaml.
 profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,duplex}
 session_mode: ${modes.${profile}.session_mode}
 pipeline: ${modes.${profile}.pipeline}

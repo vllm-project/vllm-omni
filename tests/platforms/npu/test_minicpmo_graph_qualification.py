@@ -415,13 +415,11 @@ def test_prepare_request_allow_full_vocab_gate():
     assert live is not None
     assert live.request_id == "r1"
 
-    # Non-positive repetition_penalty must be rejected so full-vocab log(penalty) never crashes.
     bad_pen_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 0.0, 0.0, 0.0, False)
     talker._request_host_codec_states["r1"]["params"] = bad_pen_params
     assert talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=True) is None
     talker._request_host_codec_states["r1"]["params"] = full_vocab_params
 
-    # Native duplex rows require opt-in and matching condition_seq.
     duplex_info = {"req_id": "r1", "native_duplex": True}
     assert (
         talker_fused_decode.prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=False)

@@ -1324,8 +1324,6 @@ def llm2tts(
             and len(llm_output_ids) == 1
             and llm_output_ids[0] in tts_end_ids
         ):
-            # One-pass verified turn prompts include the candidate reply after an
-            # unclosed <|tts_bos|> inside prompt_token_ids and emit only the stop token.
             for idx_t in range(prompt_token_ids_len - 1, -1, -1):
                 tok = prompt_token_ids[idx_t]
                 if tok in tts_end_ids:

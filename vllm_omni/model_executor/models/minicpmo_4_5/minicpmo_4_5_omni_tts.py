@@ -3182,8 +3182,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 if len(projection_rows) >= 2 and head_logits_all.device.type == "npu":
                     npu_batch_results = self._sample_audio_codes_npu_batch(head_logits_all, infos, projection_meta)
                 if npu_batch_results is None:
-                    # Each NumPy sampler consumes a distinct row of this host buffer.
-                    # Copy all logits at once so the frame waits for the device once.
                     head_logits_all = head_logits_all.detach().cpu()
         for index, info in enumerate(infos):
             if not isinstance(info, dict):
@@ -3271,9 +3269,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 if npu_batch_results is not None:
                     host_id, host_finished, host_emit, sampled = npu_batch_results[index]
                 else:
-                    # NPU: host-side codec sampling (PR #9990's path). The host
-                    # sampler owns the eos/stop/limit transition, so no pending
-                    # row is queued; the delta and state commit immediately.
                     host_id, host_finished, host_emit = self._sample_audio_code_host(
                         hidden_state=hidden[end - 1 : end],
                         history=codes,
@@ -3285,8 +3280,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                         eos_window_masked=eos_window_masked,
                         lg_dev=frame_logits.reshape(-1),
                     )
-                    # The host already knows the token index. Take a view into
-                    # persistent device IDs instead of uploading a scalar per row.
                     ids = getattr(self, "_host_sample_device_ids", None)
                     if ids is None or ids.device != hidden.device or ids.numel() != head_logits_all.shape[-1]:
                         ids = torch.arange(head_logits_all.shape[-1], dtype=torch.long, device=hidden.device)

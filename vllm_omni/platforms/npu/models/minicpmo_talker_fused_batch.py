@@ -180,7 +180,6 @@ class BatchedTalkerGraph(CompactGraph):
 def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples, *, width: int = WIDTH):
     rows = len(requests)
     hidden = hidden_frames[:, :rows].transpose(0, 1).reshape(rows * width, -1)
-    # rows==1 leaves transpose+reshape as a view over persistent graph storage; clone to isolate.
     if hidden.untyped_storage().data_ptr() == hidden_frames.untyped_storage().data_ptr():
         hidden = hidden.clone()
     ensure_host_sample_state(talker, hidden.device)
@@ -204,7 +203,6 @@ def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples
         text_hidden_states=hidden,
         multimodal_outputs={
             "codes": {"audio": deltas},
-            # Fused K-step metadata holds one tensor per request until the runner splits the batch.
             "meta": cast(OmniPayloadMeta, meta_outputs),
         },
     )

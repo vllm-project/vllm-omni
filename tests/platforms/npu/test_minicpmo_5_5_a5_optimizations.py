@@ -63,7 +63,6 @@ def test_full_vocab_device_sampler_matches_reference_penalty_and_eos():
     assert chosen_g.tolist() == [3, eos]
     assert not guard_g.any()
 
-    # Non-finite logits must raise the numeric guard; non-positive penalty must fail fast.
     bad_logits = logits[:2].clone()
     bad_logits[1, 0] = float("nan")
     _, bad_guard = sampler(bad_logits, history[:2], masked[:2], uniforms[:2])
@@ -118,7 +117,6 @@ def test_a5_fia_contiguous_kv_zero_copy_arena_and_mask_builder():
     assert not fia_mask[:, :, :, :20].any()
     assert fia_mask[:, :, :, 20:].all()
 
-    # 2D mask normalizes cleanly to 4D BNSD; oversized mask raises ValueError.
     keep_2d = torch.ones(10, 24, dtype=torch.bool)
     keep_2d[:, -4:] = False
     fia_2d = _build_a5_fia_mask(keep_2d, batch=3, q_len=10, live_k=24, full_k=40)
@@ -222,7 +220,6 @@ def test_sample_audio_codes_npu_batch_fallback_leaves_host_states_untouched():
     assert result is None
     assert talker._request_host_codec_states == {}
 
-    # Non-positive repetition_penalty and top_p <= 0 must also decline cleanly.
     for bad_state in (
         {"step": 0, "codec_repetition_penalty": 0.0},
         {"step": 0, "codec_top_p": 0.0},
@@ -230,7 +227,6 @@ def test_sample_audio_codes_npu_batch_fallback_leaves_host_states_untouched():
         assert talker._sample_audio_codes_npu_batch(logits[:1], infos[:1], [(0, "r0", bad_state)]) is None
     assert talker._request_host_codec_states == {}
 
-    # Out-of-range history IDs are ignored safely without crashing indexing.
     talker._codec_temperature = 0.0
     valid_logits = torch.zeros(1, 32)
     valid_logits[0, 5] = 10.0
@@ -401,7 +397,6 @@ def test_blocks_forward_chunk_causal_npu_matches_eager_dit():
     torch.testing.assert_close(got_cnn_init, ref_cnn_init, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(got_att_init, ref_att_init, atol=1e-5, rtol=1e-5)
 
-    # Verify explicit causal attention mask parity across multi-block hoisted mask path.
     causal_mask = torch.ones(1, 1, frames, frames + cached, dtype=torch.bool)
     causal_mask[:, :, :, -2:] = False
     ref_cnn_m = torch.zeros_like(cnn_in)
@@ -552,7 +547,6 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     outer = _Outer(t=t_outer)
     vars(outer)["dynamic_sub"] = _Inner(a=t_inner)
 
-    # Test _iter_attr_items + _rebuild_with_static preserving dynamic __dict__ attributes.
     items = dict(prefill_mod._iter_attr_items(outer))
     assert "t" in items and "dynamic_sub" in items
     spec = (("t", "tensor", 0), ("dynamic_sub", "dc", (("a", "tensor", 1),)))
@@ -564,7 +558,6 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     assert rebuilt.meta_flag == 99
     assert outer.t is t_outer and vars(outer)["dynamic_sub"].a is t_inner and outer.meta_flag == 7
 
-    # Test _snapshot_gdn_states / _restore_gdn_states with nested kv_cache lists.
     conv_cache = torch.arange(24, dtype=torch.float32).view(4, 6)
     ssm_cache = torch.arange(100, 124, dtype=torch.float32).view(4, 6)
     fake_layer = SimpleNamespace(kv_cache=[[conv_cache, ssm_cache]])
@@ -579,7 +572,6 @@ def test_npu_prefill_graphs_helpers_preserve_dynamic_attrs_and_gdn_snapshot(monk
     assert torch.equal(conv_cache[1], torch.arange(6, 12, dtype=torch.float32))
     assert torch.equal(ssm_cache[3], torch.arange(118, 124, dtype=torch.float32))
 
-    # _NPUPrefillGraphs._replay must preserve dynamic attributes on static_meta entries.
     seen_meta: list[dict[str, _Outer]] = []
 
     class _FakeGraph:
@@ -904,7 +896,6 @@ def test_patch_causal_conv_and_enable_causal_flow_graphs_a5_gate(monkeypatch):
     conv_left(x, cache=cache)
     assert conv_left.cached_calls == 1
 
-    # Verify enable_causal_flow_graphs gates causal HiFT NPUGraph and last_chunk replay on is_a5.
     monkeypatch.setattr(minicpmo_5_5_code2wav.NPUExactGraphRunner, "is_supported", staticmethod(lambda: True))
     for a5_flag in (False, True):
         monkeypatch.setattr(minicpmo_5_5_code2wav, "is_a5", lambda device=None, _a5=a5_flag: _a5)
@@ -992,7 +983,6 @@ def test_install_sliced_prompt_logprobs_cpu(monkeypatch):
         runner_mod._install_sliced_prompt_logprobs(worker)
         return worker
 
-    # 1) Suffix slicing only scores rows [plp_start, end_idx-1) and leaves no leaked dict keys.
     worker = make_worker()
     batch = SimpleNamespace(
         req_ids=["r0"],
@@ -1006,12 +996,11 @@ def test_install_sliced_prompt_logprobs_cpu(monkeypatch):
         num_tokens=6,
     )
     out = worker.compute_prompt_logprobs(lambda h: h, torch.zeros((6, 4)), batch, None, None, np.array([6, 6]))
-    assert logits_rows_seen == [2]  # indices 3, 4 (5 excluded for unchunked last token)
+    assert logits_rows_seen == [2]
     assert "r0" in out and isinstance(out["r0"], LogprobsTensors)
     assert out["r0"].logprob_token_ids.shape == (2, 2)
     assert list(worker.in_progress_prompt_logprobs.keys()) == []
 
-    # 2) Chunked prefill accumulates in_progress across chunks and pops cleanly on final chunk.
     chunk1 = SimpleNamespace(
         req_ids=["r0"],
         idx_mapping_np=np.array([0]),
@@ -1041,7 +1030,6 @@ def test_install_sliced_prompt_logprobs_cpu(monkeypatch):
     assert "r0" in res2 and res2["r0"].logprob_token_ids.shape == (2, 2)
     assert "r0" not in worker.in_progress_prompt_logprobs
 
-    # 3) Mixed num_prompt_logprobs (-1 and >=0) falls back to original without corruption.
     worker_mix = make_worker()
     worker_mix.num_prompt_logprobs = np.array([-1, 1])
     worker_mix.prompt_logprob_start = np.array([2, 2])

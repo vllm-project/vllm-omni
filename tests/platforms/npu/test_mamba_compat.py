@@ -149,11 +149,9 @@ def test_fast_gdn_state_index_patch_installs_idempotently_and_delegates_cpu(monk
     installed_scatter = state_index.scatter_ssm_states_
     assert gdn_mod.gather_ssm_states is installed_gather
     assert gdn_mod.scatter_ssm_states_ is installed_scatter
-    # Second call is idempotent and does not re-wrap.
     assert mamba_compat.apply_fast_gdn_state_index_patch() is True
     assert state_index.gather_ssm_states is installed_gather
 
-    # Non-NPU tensors delegate directly to the original implementation.
     state = torch.arange(12, dtype=torch.float32).view(3, 4)
     idx = torch.tensor([2, 0], dtype=torch.long)
     out = installed_gather(state, idx, torch.tensor([True, True]))

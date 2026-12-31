@@ -191,8 +191,6 @@ def _patch_verified_text_output(
     draft: list[int],
     draft_text: str,
 ) -> Any:
-    # Copy before patching: the orchestrator shares the original Stage-0
-    # output object with llm2tts on the same event loop.
     patched = copy(res)
     patched.prompt_token_ids = list(prefix)
     patched.prompt_logprobs = None

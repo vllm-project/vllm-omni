@@ -601,9 +601,6 @@ class StepAudio2Token2WavCore(nn.Module):
         except Exception:
             self._spk_stream = None
 
-    # Per-shape NPU graphs for the S3 quantize forward (short-audio path),
-    # capped: keep default small (2) for memory-sensitive callers and let
-    # callers that warm bucketed reference graphs raise ``_max_s3_graphs``.
     _MAX_S3_GRAPHS = 2
 
     @staticmethod

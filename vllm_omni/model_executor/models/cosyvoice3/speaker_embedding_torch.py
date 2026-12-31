@@ -46,9 +46,6 @@ _CAMPPLUS_GRAPH_ATTRS = PaddedGraphAttrs(
 class CampplusTorch:
     """Callable wrapper matching the CampplusTRT contract: ``[T, 80]`` in, ``[1, 192]`` out."""
 
-    # One graph per distinct shape, capped: Seed-TTS references span many
-    # lengths, so keep the default small (2) for memory-sensitive callers and
-    # let callers that warm bucketed reference graphs raise ``_max_graph_buckets``.
     _MAX_GRAPH_BUCKETS = 2
 
     def __init__(self, model: CAMPPlus, device: str | torch.device):

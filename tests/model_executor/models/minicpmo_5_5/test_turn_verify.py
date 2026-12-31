@@ -188,7 +188,6 @@ async def test_turn_verify_hit_patches_copy_without_mutating_shared_output():
     assert items[0].outputs[0].text == "hi"
     assert items[1] is audio_out
 
-    # Original output shared with orchestrator/llm2tts must remain untouched.
     assert shared_text_out.prompt_token_ids == prefix + draft
     assert shared_text_out.outputs[0].token_ids == [TURN_TTS_STOP_IDS[0]]
     assert shared_text_out.outputs[0].text == ""
@@ -206,7 +205,6 @@ async def test_turn_verify_miss_aborts_and_falls_back():
         calls.append(ids)
         if len(calls) == 1:
             try:
-                # Mismatch at second draft token (rank 2 + another argmax token).
                 yield _FakeOutput(
                     prompt_token_ids=ids,
                     outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]])],
@@ -250,7 +248,6 @@ def test_turn_verify_gating_rejects_ineligible_requests():
     def noop(prompt, sp_list):
         raise AssertionError("generate_fn should not be called")
 
-    # Disabled in both stage config and chat_template_kwargs.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=False),
@@ -263,7 +260,6 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         )
         is None
     )
-    # Non-greedy temperature.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True),
@@ -276,7 +272,6 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         )
         is None
     )
-    # Prompt not ending in <|tts_bos|>.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True),
@@ -289,7 +284,6 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         )
         is None
     )
-    # Explicit per-request opt-in enables even when stage config is off.
     gen = maybe_create_turn_greedy_verify_generator(
         engine_client=_engine_client(enabled=False),
         request=_request("hi", ctk={"minicpmo_verify_draft": True}),
@@ -300,7 +294,6 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         generate_fn=noop,
     )
     assert gen is not None
-    # Stop token ID occurring inside the draft must fall back to normal decoding.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True),
@@ -313,7 +306,6 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         )
         is None
     )
-    # Custom stop strings on SamplingParams or request must fall back to normal decoding.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True),
@@ -338,7 +330,6 @@ def test_turn_verify_gating_rejects_ineligible_requests():
         )
         is None
     )
-    # ignore_eos on SamplingParams or request must fall back to normal decoding.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True),
@@ -412,7 +403,6 @@ def test_turn_verify_model_session_and_sampling_guards():
     def noop(prompt, sp_list):
         raise AssertionError("generate_fn should not be called")
 
-    # Non-MiniCPM-o-5.5 model_arch must be rejected even with per-request opt-in.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True, model_arch="Qwen2_5OmniForConditionalGeneration"),
@@ -425,7 +415,6 @@ def test_turn_verify_model_session_and_sampling_guards():
         )
         is None
     )
-    # Non-turn session_mode (duplex) must be rejected.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True, session_mode="duplex"),
@@ -438,7 +427,6 @@ def test_turn_verify_model_session_and_sampling_guards():
         )
         is None
     )
-    # Explicit per-request opt-out disables even when stage config is enabled.
     assert (
         maybe_create_turn_greedy_verify_generator(
             engine_client=_engine_client(enabled=True),
@@ -451,7 +439,6 @@ def test_turn_verify_model_session_and_sampling_guards():
         )
         is None
     )
-    # SamplingParams with logits_processors, bad_words_token_ids, prompt_token_id_logprobs, or skip_special_tokens=False.
     for sp in (
         _FakeSamplingParams(logits_processors=[object()]),
         _FakeSamplingParams(bad_words_token_ids=[[1]]),

@@ -444,8 +444,6 @@ def test_decode_budget_must_be_positive(budget):
 
 
 def test_decode_budget_does_not_starve_prefill_after_throttle_or_deferred_admission(monkeypatch):
-    # Case 1: upstream throttle_prefills=True when decode_next=False must NOT charge the
-    # decode budget or flip decode_next=True; once throttle clears, prefill runs immediately.
     s = _rotation_scheduler()
     s._pd_rotator = LocalPDRotator(decode_next=False, decode_budget=4)
     _add_running_decode(s, max_tokens=8)
@@ -458,8 +456,6 @@ def test_decode_budget_does_not_starve_prefill_after_throttle_or_deferred_admiss
     assert s._pd_rotator._consecutive_decodes == 0
     assert s.schedule().num_scheduled_tokens == {"ready": 8}
 
-    # Case 2: waiting prompt deferred on encoder (hold_admission=True, ready=False)
-    # must NOT charge the decode budget or flip decode_next=True.
     s2 = _rotation_scheduler()
     s2._pd_rotator = LocalPDRotator(decode_next=False, decode_budget=4)
     decode2 = _add_running_decode(s2, max_tokens=8)

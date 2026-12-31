@@ -826,6 +826,18 @@ Both use a TP1 Thinker on device 0. Device 1 runs the Talker and two
 Code2Wav workers for duplex or three for turn. The duplex profile admits
 up to 16 sessions.
 
+The first capture for each prefill layout compares the replay output with
+an eager forward. A mismatch disables further replay. The comparison uses
+absolute and relative tolerances of 0.15 and 0.05. Allow time for these
+checks during warm-up when measuring a new batch layout.
+
+For reproducible sampling, keep the request seed and decoding settings
+fixed when comparing batch sizes. The Thinker computes the probability of
+ending a speech chunk before filtering the remaining tokens. It uses the
+same softmax as single-request decoding so that adding a constant to all
+BF16 logits leaves the boundary decision unchanged. A tie at the top-k
+cutoff sends the affected row to the single-request sampler.
+
 Use the [two-card 910B2 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md)
 or the [single-card 950DT recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-950DT.md)
 for audio-only duplex. Both opt into NPU Flow replay, use ten FP16 Flow

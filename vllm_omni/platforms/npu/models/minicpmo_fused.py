@@ -566,8 +566,6 @@ def _run_dit_body_npu(
     width = int(conv1.kernel_size[0]) - 1
     split = conv1.in_channels
     old = _frames_major_cache(cnn_cache, width)
-    # Both histories' causal caches land frames-major in one staging tensor;
-    # a single transpose at the end writes the caller's (N, C, W) layout.
     staged = (
         width > 0
         and isinstance(cnn_cache_buffer, torch.Tensor)

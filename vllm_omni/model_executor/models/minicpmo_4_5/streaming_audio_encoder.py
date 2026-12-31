@@ -654,7 +654,6 @@ class StreamingAudioGraphEncoder:
                 cache[layer_index, 0, :, cache_len : cache_len + self.unit_length, :].copy_(key)
                 cache[layer_index, 1, :, cache_len : cache_len + self.unit_length, :].copy_(value)
                 q = query.view(batch, self.unit_length, self.num_heads, head_dim)
-                # FIA BSND needs contiguous KV rows; actual_seq_lengths_kv bounds reads to ``total``.
                 k_full = self._cache[layer_index, 0, :batch].view(batch, -1, self.num_heads, head_dim)
                 v_full = self._cache[layer_index, 1, :batch].view(batch, -1, self.num_heads, head_dim)
                 attended, _ = torch_npu.npu_fused_infer_attention_score(
