@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-
 """Offline SenseNova-Vision output contracts for both deployment topologies."""
 
 import os
-from copy import deepcopy
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -14,19 +12,29 @@ import pytest
 from PIL import Image
 from vllm.assets.image import ImageAsset
 
-from examples.offline_inference.sensenova_vision.end2end import (
-    CAPTION_GENERATE_PROMPT,
-    DEPTH_PROMPT,
-    RECON3D_HEIGHT,
-    RECON3D_PROMPT,
-    RECON3D_WIDTH,
-    _extract_text,
-)
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniRunner
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.model_executor.models.sensenova_vision.decoders import decode_depth, decode_point_map
 from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
+from vllm_omni.model_extras.sensenova_vision import build_sampling_params, extract_text
+
+RECON3D_PROMPT = (
+    "Reconstruct a scene from multiple input images and output one dense 3D "
+    "coordinate map per view, all aligned to the first camera's perspective."
+)
+DEPTH_PROMPT = (
+    "Estimate relative depth for each pixel in the image, with closer "
+    "objects appearing brighter and distant objects appearing darker. Output "
+    "is a grayscale image with pixel values ranging from 0-255."
+)
+CAPTION_GENERATE_PROMPT = (
+    "Please briefly describe the contents of the image. Please respond "
+    "with interleaved segmentation masks for the corresponding parts of the "
+    "answer."
+)
+RECON3D_HEIGHT = 256
+RECON3D_WIDTH = 512
 
 MODEL_NAME = "RzZ/SenseNova-Vision-7B-MoT"
 
@@ -53,15 +61,7 @@ def boardwalk():
 def _generate(omni_runner, modality, text, images=None):
     omni = omni_runner.omni
     prompt = build_prompt(modality, text, images)
-    params = deepcopy(omni.default_sampling_params_list)
-    diffusion = params[-1]
-    diffusion.seed = 42
-    diffusion.num_inference_steps = 2
-    if len(params) == 2 and modality in {"text2img", "img2dense", "recon3d"}:
-        params[0].max_tokens = 1
-    if modality == "recon3d":
-        diffusion.height, diffusion.width = RECON3D_HEIGHT, RECON3D_WIDTH
-        diffusion.output_type = "raw_tensor"
+    params = build_sampling_params(omni.default_sampling_params_list, modality, steps=2)
     outputs = list(omni.generate(prompts=[prompt], sampling_params_list=params))
     assert outputs, f"No output for {modality}"
     return outputs[-1]
@@ -70,7 +70,7 @@ def _generate(omni_runner, modality, text, images=None):
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"})
 def test_sensenova_vision_text2text(omni_runner: OmniRunner):
     result = _generate(omni_runner, "text2text", "What is the capital of France?")
-    assert "paris" in (_extract_text(result) or "").lower()
+    assert "paris" in (extract_text(result) or "").lower()
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"})
@@ -78,7 +78,7 @@ def test_sensenova_vision_img2text(omni_runner: OmniRunner, boardwalk):
     result = _generate(
         omni_runner, "img2text", "What are the main objects in this scene and their relationships?", [boardwalk]
     )
-    text = (_extract_text(result) or "").lower()
+    text = (extract_text(result) or "").lower()
     assert any(word in text for word in ("boardwalk", "walkway", "path")), text
 
 
@@ -95,7 +95,7 @@ def test_sensenova_vision_mixed(omni_runner: OmniRunner, boardwalk):
     [image] = result.images
     assert isinstance(image, Image.Image)
     caption = result.multimodal_output["metadata"]["text"]["text_output"]
-    assert caption.strip() and _extract_text(result) == caption
+    assert caption.strip() and extract_text(result) == caption
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"})

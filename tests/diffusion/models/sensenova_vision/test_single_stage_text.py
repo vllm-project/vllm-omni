@@ -46,7 +46,9 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, pytest.mark.cpu]
 
 
 def _pipeline() -> SenseNovaVisionPipeline:
-    return object.__new__(SenseNovaVisionPipeline)
+    pipeline = object.__new__(SenseNovaVisionPipeline)
+    torch.nn.Module.__init__(pipeline)
+    return pipeline
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -101,19 +103,18 @@ def test_request_mode(source, mode, key, expected):
     assert _pipeline()._is_recon3d(req) == (mode == "recon3d")
 
 
-def test_online_client_sampling_overrides(mocker):
-    from examples.online_serving.sensenova_vision import openai_chat_client as client
+def test_online_client_sampling_overrides():
     from vllm_omni.entrypoints.openai.diffusion_request_utils import normalize_diffusion_request_args
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
     from vllm_omni.model_extras.registry import get_extra_body_params
+    from vllm_omni.model_extras.sensenova_vision import build_chat_request
 
-    post = mocker.patch.object(client.requests, "post")
-    post.return_value.json.return_value = {"choices": []}
+    urls = ["https://example.org/image.jpg"]
     knobs = dict(cfg_text_scale=0.0, cfg_img_scale=3.0, timestep_shift=8, max_think_tokens=30)
-    client.generate("caption", modality="mixed", seed=0, num_inference_steps=5, **knobs)
-    assert post.call_args.kwargs["json"]["max_tokens"] == 30
+    payload = build_chat_request("mixed", "caption", urls, seed=0, steps=5, **knobs)
+    assert payload["max_tokens"] == 30
     extras, common = normalize_diffusion_request_args(
-        root=post.call_args.kwargs["json"],
+        root=payload,
         serving_root_fields=OmniOpenAIServingChat._diffusion_serving_root_fields,
         registered_extra_fields=get_extra_body_params("SenseNovaVisionPipeline"),
     )
@@ -121,15 +122,13 @@ def test_online_client_sampling_overrides(mocker):
     assert common["seed"] == 0 and common["num_inference_steps"] == 5
 
     for modality in ("text2img", "img2img", "img2dense"):
-        client.generate("image", modality=modality)
-        assert post.call_args.kwargs["json"]["max_tokens"] == 1
-    client.generate("image", modality="img2img", max_completion_tokens=64)
-    assert "max_completion_tokens" not in post.call_args.kwargs["json"]
-    assert post.call_args.kwargs["json"]["max_tokens"] == 1
-    client.generate("describe", modality="img2text", max_think_tokens=64)
-    assert post.call_args.kwargs["json"]["max_tokens"] == 64
-    client.generate("caption", modality="mixed")
-    assert "max_tokens" not in post.call_args.kwargs["json"]
+        payload = build_chat_request(modality, "image", [] if modality == "text2img" else urls)
+        assert payload["max_tokens"] == 1
+    payload = build_chat_request("img2img", "image", urls, max_completion_tokens=64)
+    assert "max_completion_tokens" not in payload
+    assert payload["max_tokens"] == 1
+    assert build_chat_request("img2text", "describe", urls, max_think_tokens=64)["max_tokens"] == 64
+    assert "max_tokens" not in build_chat_request("mixed", "caption", urls)
 
 
 def test_mode_defaults_are_request_local():
@@ -561,7 +560,7 @@ def test_transferred_caption_eos(monkeypatch, mode, finish, tokens, cached, appe
 
 
 def test_long_caption_survives_ar_bridge_and_offline_formatting(monkeypatch):
-    from examples.offline_inference.sensenova_vision.end2end import _extract_text
+    from vllm_omni.model_extras.sensenova_vision import extract_text
 
     monkeypatch.setattr(output_formatter, "supports_audio_output", lambda _: False)
     caption = " ".join(f"object {i} <{i}>" for i in range(600)) + " final object."
@@ -581,7 +580,7 @@ def test_long_caption_survives_ar_bridge_and_offline_formatting(monkeypatch):
         output_data=output.output,
         postprocess_output=normalize_diffusion_postprocess_output(output.output),
     )
-    assert _extract_text(result) == caption
+    assert extract_text(result) == caption
 
 
 def test_mixed_payload_formats_to_image_with_caption_metadata(

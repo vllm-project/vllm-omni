@@ -10,10 +10,10 @@ from io import BytesIO
 import pytest
 from vllm.assets.image import ImageAsset
 
-from examples.online_serving.sensenova_vision.openai_chat_client import _format_prompt
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.model_extras.sensenova_vision import build_chat_request
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -48,25 +48,14 @@ def test_sensenova_vision_image_output(omni_server, openai_client, modality, pro
     buffer = BytesIO()
     image.save(buffer, format="JPEG")
     image_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
-    content = [
-        {"type": "text", "text": _format_prompt(modality, prompt)},
-        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
-    ]
-    extra_body = {
-        "num_inference_steps": 2,
-        "num_outputs_per_prompt": 1,
-        "seed": 42,
-        "extra_args": {"sensenova_vision_mode": mode},
-    }
-    if modality == "img2img":
-        extra_body["max_tokens"] = 1
-
+    body = build_chat_request(modality, prompt, [f"data:image/jpeg;base64,{image_b64}"], steps=2)
+    assert body["extra_args"]["sensenova_vision_mode"] == mode
     [response] = openai_client.send_diffusion_request(
         {
             "model": omni_server.model,
-            "messages": [{"role": "user", "content": content}],
-            "modalities": ["image"],
-            "extra_body": extra_body,
+            "messages": body.pop("messages"),
+            "modalities": body.pop("modalities"),
+            "extra_body": body,
         }
     )
     assert response.images is not None

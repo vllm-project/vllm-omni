@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Regression tests for the SenseNova-Vision end2end example formatters.
+"""Regression tests for the SenseNova-Vision request formatting.
 
 Guards the #2/#3 divergence bug class permanently: every formatter's prompt
 must carry exactly the scaffold markers its ``multi_modal_data`` requires, so
@@ -33,6 +33,7 @@ from vllm_omni.model_executor.stage_input_processors.bagel import (
     GEN_THINK_SYSTEM_PROMPT,
     VLM_THINK_SYSTEM_PROMPT,
 )
+from vllm_omni.model_extras.sensenova_vision import build_chat_request, build_sampling_params
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -296,15 +297,11 @@ def test_recon3d_one_fim_per_view():
         ("mixed", "caption_generate", 1, "image", 37),
     ],
 )
-def test_client_task_contract(mocker, tokenizer, modality, mode, count, output, budget):
-    from examples.online_serving.sensenova_vision import openai_chat_client as client
-
-    images = [object() for _ in range(count)]
-    offline = build_prompt(modality, "test", images)
-    post = mocker.patch.object(client.requests, "post")
-    post.return_value.json.return_value = {"choices": []}
-    client.generate("test", modality=modality, image_url=["https://example.org/image"] * count, max_think_tokens=37)
-    payload = post.call_args.kwargs["json"]
+def test_client_task_contract(tokenizer, modality, mode, count, output, budget):
+    urls = [f"https://example.org/image{i}" for i in range(count)]
+    offline = build_prompt(modality, "test", urls)
+    payload = build_chat_request(modality, "test", urls, max_think_tokens=37)
+    assert [item["image_url"]["url"] for item in payload["messages"][0]["content"][1:]] == urls
     assert payload["extra_args"]["sensenova_vision_mode"] == offline["mode"] == mode
     assert payload["modalities"] == [output]
     assert payload["max_tokens"] == budget
@@ -376,23 +373,12 @@ def test_think_companions(modality, count):
         ("img2text", None, 4096),
     ],
 )
-def test_offline_text_budget(modality, limit, expected, mocker, tmp_path):
-    from types import SimpleNamespace
-
-    from examples.offline_inference.sensenova_vision import end2end
-
-    argv = ["example", "--modality", modality, "--output", str(tmp_path)]
-    if limit is not None:
-        argv.extend(["--max-text-tokens", str(limit)])
-    mocker.patch("sys.argv", argv)
-    mocker.patch.object(end2end, "_load_images", return_value=[Image.new("RGB", (32, 32))] * 2)
-    engine = mocker.patch.object(end2end, "Omni")
+def test_offline_text_budget(modality, limit, expected):
     defaults = [SimpleNamespace(max_tokens=4096), SimpleNamespace(extra_args={})]
-    engine.return_value.default_sampling_params_list = defaults
-    engine.return_value.generate.return_value = []
-    end2end.main()
-    assert engine.call_args.kwargs["deploy_config"].endswith("/sensenova_vision.yaml")
-    params = engine.return_value.generate.call_args.kwargs["sampling_params_list"]
+    kwargs = {} if limit is None else {"max_think_tokens": limit}
+    params = build_sampling_params(defaults, modality, **kwargs)
+    assert params[-1].extra_args.get("max_think_tokens") == limit
+    assert defaults[-1].extra_args == {}
     assert params[0].max_tokens == expected
     assert defaults[0].max_tokens == 4096
 
@@ -523,16 +509,35 @@ def test_thinking_guidance_keeps_system_prompt(modality):
         assert "multi_modal_data" not in companions["cfg_img"]
 
 
-def test_camera_and_ocr_client_defaults(mocker):
-    from examples.offline_inference.sensenova_vision import end2end
-    from examples.online_serving.sensenova_vision import openai_chat_client as client
+def test_ocr_chat_budget():
+    urls = ["https://example.org/image"]
+    assert build_chat_request("dense_OCR", "read", urls)["max_tokens"] == 20000
+    body = build_chat_request("dense_OCR", "read", urls, max_completion_tokens=128)
+    assert "max_tokens" not in body and body["max_completion_tokens"] == 128
 
-    assert client.CAMERA_POSE_PROMPT == end2end.CAMERA_POSE_PROMPT
-    assert client.OCR_PROMPT == end2end.OCR_PROMPT
-    post = mocker.patch.object(client.requests, "post")
-    post.return_value.json.return_value = {"choices": []}
-    client.generate("read", modality="dense_OCR", image_url="https://example.org/image")
-    assert post.call_args.kwargs["json"]["max_tokens"] == 20000
+
+@pytest.mark.parametrize("has_image", [False, True])
+def test_shared_x_to_text_prompt(monkeypatch, has_image):
+    from vllm_omni.model_extras import build_x_to_text_prompt, get_x_to_text_model_family
+
+    monkeypatch.setattr("vllm.transformers_utils.config.get_hf_file_to_dict", lambda *args: {})
+    model = "RzZ/SenseNova-Vision-7B-MoT"
+    family = get_x_to_text_model_family(model)
+    prompt, stops = build_x_to_text_prompt(family, model, "Describe.", has_image)
+    images = [object()] if has_image else []
+    if has_image:
+        prompt["multi_modal_data"] = {"image": images[0]}
+    assert prompt == build_prompt("img2text" if has_image else "text2text", "Describe.", images)
+    assert stops is None
+
+
+def test_single_stage_recon3d_defaults():
+    defaults = [SimpleNamespace(extra_args={"other": True})]
+    [params] = build_sampling_params(defaults, "recon3d", seed=0, steps=2)
+    assert (params.height, params.width, params.output_type) == (256, 512, "raw_tensor")
+    assert params.extra_args == {"other": True, "cfg_text_scale": 4.0}
+    assert (params.seed, params.num_inference_steps) == (0, 2)
+    assert defaults[0].extra_args == {"other": True}
 
 
 def test_plain_visual_template_is_opt_in(tokenizer):
@@ -546,26 +551,17 @@ def test_plain_visual_template_is_opt_in(tokenizer):
 @pytest.mark.parametrize(
     "modality, size_args, expected",
     [
-        ("img2dense", [], {}),
-        ("mixed", [], {}),
-        ("img2img", [], {}),
-        ("text2img", [], {"height": 1024, "width": 1024}),
-        ("img2dense", ["--height", "512", "--width", "672"], {"height": 512, "width": 672}),
-        ("mixed", ["--height", "688", "--width", "512"], {"height": 688, "width": 512}),
+        ("img2dense", {}, {}),
+        ("mixed", {}, {}),
+        ("img2img", {}, {}),
+        ("text2img", {}, {"height": 1024, "width": 1024}),
+        ("img2dense", {"height": 512, "width": 672}, {"height": 512, "width": 672}),
+        ("mixed", {"height": 688, "width": 512}, {"height": 688, "width": 512}),
     ],
 )
-def test_online_cli_image_size(modality, size_args, expected, mocker, tmp_path):
-    from examples.online_serving.sensenova_vision import openai_chat_client as client
-
-    argv = ["example", "--modality", modality, "--output", str(tmp_path / "result.png"), *size_args]
-    if modality != "text2img":
-        argv.extend(["--image-url", "https://example.org/view.jpg"])
-    mocker.patch("sys.argv", argv)
-    post = mocker.patch.object(client.requests, "post")
-    image = {"image_url": {"url": "data:image/png;base64,AA=="}}
-    post.return_value.json.return_value = {"choices": [{"message": {"content": [image]}}]}
-    client.main()
-    payload = post.call_args.kwargs["json"]
+def test_chat_image_size(modality, size_args, expected):
+    urls = [] if modality == "text2img" else ["https://example.org/view.jpg"]
+    payload = build_chat_request(modality, "test", urls, **size_args)
     assert {k: payload[k] for k in ("height", "width") if k in payload} == expected
     assert payload["seed"] == 42
     assert payload["num_inference_steps"] == 50

@@ -189,6 +189,7 @@ def _fake_generate_image(**kw: Any) -> tuple[list[Any], None, None, None]:
 def _recon3d_pipeline() -> SenseNovaVisionPipeline:
     """Build a SenseNovaVisionPipeline instance without loading weights."""
     pipeline = object.__new__(SenseNovaVisionPipeline)
+    torch.nn.Module.__init__(pipeline)
     pipeline.bagel = SimpleNamespace(
         latent_downsample=8,
         max_latent_size=64,
@@ -541,6 +542,7 @@ def test_request_scoped_final_decode(step):
 def _raw_pipeline() -> SenseNovaVisionPipeline:
     """Build a SenseNovaVisionPipeline instance without loading weights."""
     pipeline = object.__new__(SenseNovaVisionPipeline)
+    torch.nn.Module.__init__(pipeline)
     pipeline.bagel = SimpleNamespace(
         latent_downsample=2,
         latent_patch_size=2,
