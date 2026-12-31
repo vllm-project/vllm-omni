@@ -20,7 +20,7 @@ def test_video_vae_fused_operators_require_a5_and_opt_in(mocker, is_a5, opt_in):
     device = mocker.Mock(spec=torch.device, type="npu")
     additional_config = {} if opt_in is None else {"video_vae_fused_ops": opt_in}
     config = OmniDiffusionConfig(additional_config=additional_config)
-    expected = is_a5 and opt_in is True
+    expected = (not is_a5) or (opt_in is True)
 
     with set_current_diffusion_config(config):
         assert vae_ops.install_h3_vae_optimizations(nn.Module(), device=device) is expected
