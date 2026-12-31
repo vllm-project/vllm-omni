@@ -44,7 +44,7 @@ stages:
       from_stage_0: shared_memory_connector
     default_sampling_params:
       seed: 42
-      num_inference_steps: 5
+      num_inference_steps: 4
       extra_args:
         flow_shift: 6.0
         audio_flow_shift: 3.0
