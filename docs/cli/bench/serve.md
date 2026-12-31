@@ -137,11 +137,13 @@ Measurement scope:
   or invalid/inconsistent WAV chunks are unmeasured. Request audio output,
   for example with `--extra-body '{"modalities":["text","audio"],"response_format":"wav"}'`.
 - Duplex: one sample per completed PCM16 audio reply (`response_id`), including
-  OmniInteract, Omni-DuplexEval (including `openai-live`), Full-Duplex-Bench,
-  long-video sessions and Realtime TTS turns when reply audio is available.
-  The separate `openai-realtime-chat` Seed-TTS path does not report continuity.
-  Replies are evaluated independently, so listening
-  periods between replies do not count as underruns. Cancelled, failed,
+  OmniInteract, Omni-DuplexEval, Full-Duplex-Bench, long-video sessions and
+  Realtime TTS turns when reply audio is available. The `openai-live` client
+  currently emits one continuous session stream without per-reply completion
+  events, so it produces no reply samples. The separate `openai-realtime-chat`
+  Seed-TTS path also does not report continuity.
+  Replies are evaluated independently, so listening periods between replies
+  do not count as underruns. Cancelled, failed,
   incomplete, LISTEN-only and invalid-audio replies are excluded. A session
   with multiple replies contributes multiple samples.
 - A single audio chunk produces zero underrun because it has no inter-chunk
