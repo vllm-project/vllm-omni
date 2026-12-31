@@ -8,16 +8,16 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from vllm.logger import init_logger
 
-from vllm_omni.platforms.npu import is_a5
+from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
@@ -33,20 +33,52 @@ def supports_avatar_acceleration(device: torch.device) -> bool:
     return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
 
 
-@contextmanager
-def fast_runtime_settings() -> Iterator[None]:
-    """Use ACLNN kernels for this request and restore the TorchNPU process settings."""
+def _is_910b(device: torch.device) -> bool:
+    if device.type != "npu":
+        return False
     import torch_npu
 
-    with ExitStack() as restore:
-        # TorchNPU exposes the internal-format flag via a write-only property.
-        if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable":
-            restore.callback(setattr, torch.npu.config, "allow_internal_format", True)
-            torch.npu.config.allow_internal_format = False
-        if not torch.npu.is_jit_compile_false():
-            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
-            torch.npu.set_compile_mode(jit_compile=False)
-        yield
+    return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
+
+
+_RUNTIME_ENTRYPOINTS = (
+    "load_weights",
+    "forward",
+    "prepare_encode",
+    "encode_prompt",
+    "denoise_step",
+    "post_decode",
+)
+
+
+def _wrap_with_runtime_settings(fn: Any) -> Any:
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+            return fn(*args, **kwargs)
+
+    return _wrapped
+
+
+def apply_vidu_s3_patches(model: nn.Module, od_config: Any = None) -> None:
+    """Wrap Vidu S3 entrypoints with scoped TorchNPU runtime settings.
+
+    NPUOmniPlatform.set_device() enables allow_internal_format for quantized
+    LLM weights, which causes Vidu S3's DAC audio encoder, LightVAE, and
+    LatentUpscaler to hit slow or failing ACLOP paths on Ascend 910B.
+    Scoping the override to Vidu S3 calls restores the process-wide settings
+    on exit and exception.
+    """
+    del od_config
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
+
+    if not isinstance(model, ViduS3Pipeline) or getattr(model, "_vidu_npu_runtime_wrapped", False):
+        return
+    for name in _RUNTIME_ENTRYPOINTS:
+        original = getattr(model, name, None)
+        if callable(original):
+            setattr(model, name, _wrap_with_runtime_settings(original))
+    model._vidu_npu_runtime_wrapped = True
 
 
 def fused_swiglu(projected: Tensor) -> Tensor:
@@ -73,6 +105,7 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
 def _a5_groupwise_int8(
     quantized: Tensor, activation_scale: Tensor, weight: Tensor, weight_scale: Tensor, result: Tensor
 ) -> None:
+    """Bound INT32 partials to 512 MiB and FP32 reduction tiles to 64 MiB when one group fits."""
     m, n = result.shape
     if m == 0 or n == 0:
         return
@@ -135,35 +168,6 @@ def groupwise_int8_linear(
             row_scale = activation_scale[row:end, start:stop].transpose(0, 1).unsqueeze(-1)
             result[row:end].add_((dot.float() * (row_scale * scale)).sum(dim=0))
     return result.to(flat.dtype)
-
-
-def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor, *, fast: bool = False) -> Tensor:
-    """Run unmasked BNSD attention with the Ascend fused operator."""
-    import torch_npu
-
-    if fast and query.dtype == torch.bfloat16 and max(query.shape[-2], key.shape[-2]) <= 65535:
-        return torch_npu.npu_fused_infer_attention_score(
-            query.contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            num_heads=query.shape[1],
-            num_key_value_heads=key.shape[1],
-            input_layout="BNSD",
-            scale=query.shape[-1] ** -0.5,
-            pre_tokens=65535,
-            next_tokens=65535,
-        )[0]
-
-    return torch_npu.npu_fusion_attention(
-        query.contiguous(),
-        key.contiguous(),
-        value.contiguous(),
-        query.shape[1],
-        "BNSD",
-        scale=query.shape[-1] ** -0.5,
-        pre_tockens=2147483647,
-        next_tockens=2147483647,
-    )[0]
 
 
 def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
@@ -278,6 +282,54 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
     )[0]
 
 
+class ViduGroupedMXFP8Linear(nn.Module):
+    """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
+
+    quant_mode = "mxfp8"
+
+    def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
+        super().__init__()
+        self.load_device = device
+        weight = torch.empty((experts, inputs, outputs), dtype=torch.bfloat16, device="meta")
+        weight.weight_loader = self.load_weight
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", None)
+
+    def load_weight(self, target: Tensor, source: Tensor) -> None:
+        from vllm_omni.platforms.npu.layers.moe.expert_weight_quantization import quantize_expert_weight
+
+        experts, inputs, outputs = source.shape
+        weight = torch.empty(target.shape, dtype=torch.float8_e4m3fn, device=self.load_device)
+        scales = torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=self.load_device)
+        for expert, matrix in enumerate(source.unbind()):
+            q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
+            weight[expert].copy_(q.T)
+            scales[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+        self.weight, self.scale = weight, scales
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        import torch_npu
+
+        if gather:
+            x = x.index_select(0, routing.token_indices.long())
+        if x.shape[0] == 0:
+            return x.new_empty((0, self.weight.shape[-1]))
+        q, per_token = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+        return torch_npu.npu_grouped_matmul(
+            [q],
+            [self.weight],
+            scale=[self.scale],
+            per_token_scale=[per_token],
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_list=routing.row_offsets[1:].long(),
+            group_list_type=0,
+            group_type=0,
+            split_item=2,
+            output_dtype=x.dtype,
+        )[0]
+
+
 def dispatch_expert_routes(
     indices: Tensor, num_experts: int, block_rows: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -301,6 +353,36 @@ def dispatch_expert_routes(
         torch.cat((start, counts.cumsum(0, dtype=torch.int32))),
         torch.cat((start, tiles.cumsum(0, dtype=torch.int32))),
     )
+
+
+def dispatch_expert_routes_fused(
+    indices: Tensor, num_experts: int, block_rows: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Build the expert-major routing buffers with the fused Ascend MoE routing op."""
+    import torch_npu
+
+    tokens, top_k = indices.shape
+    device = indices.device
+    routes = tokens * top_k
+    valid = (indices >= 0) & (indices < num_experts)
+    sanitized = indices.masked_fill(~valid, 0).to(torch.int32).contiguous()
+    row_idx = (
+        torch.arange(top_k, dtype=torch.int32, device=device)[None, :] * tokens
+        + torch.arange(tokens, dtype=torch.int32, device=device)[:, None]
+    ).contiguous()
+    dummy = torch.zeros((tokens, 1), dtype=torch.float32, device=device)
+    _, expanded_row_idx, expert_indices = torch_npu.npu_moe_init_routing(dummy, row_idx, sanitized, tokens)
+    order = torch.empty(routes, dtype=torch.int32, device=device)
+    order.scatter_(0, expanded_row_idx.long(), torch.arange(routes, dtype=torch.int32, device=device))
+    token_indices = (order % tokens).to(torch.int32)
+    reverse = expanded_row_idx.view(top_k, tokens).transpose(0, 1).contiguous()
+    reverse = reverse.masked_fill(~valid, -1)
+    ends = torch_npu.npu_moe_compute_expert_tokens(expert_indices, num_experts)
+    row_offsets = torch.cat((ends.new_zeros(1), ends))
+    counts = row_offsets[1:] - row_offsets[:-1]
+    tiles = (counts + block_rows - 1) // block_rows
+    tile_offsets = torch.cat((tiles.new_zeros(1), tiles.cumsum(0, dtype=torch.int32)))
+    return (token_indices, expert_indices, reverse, row_offsets, tile_offsets)
 
 
 def _expert_row_batches(row_offsets: list[int]) -> Iterator[tuple[list[tuple[int, int, int]], int]]:
@@ -372,17 +454,63 @@ def shuffle_weighted_sum(
     output.copy_(total)
 
 
-def native_int8_linear(x: Tensor, weight: Tensor, scale: Tensor, group_size: int) -> Tensor:
+def shuffle_weighted_sum_fused(
+    inputs: torch.Tensor, output: torch.Tensor, permutation: torch.Tensor, weights: torch.Tensor
+) -> None:
+    """Combine routed expert outputs with the fused Ascend MoE unpermute."""
+    rows = inputs.shape[0]
+    if rows == 0:
+        output.zero_()
+        return
+    import torch_npu
+
+    flat = permutation.reshape(-1).to(torch.int32)
+    valid = (flat >= 0) & (flat < rows)
+    probs = torch.where(valid.view_as(weights), weights, torch.zeros_like(weights))
+    unpermuted = torch_npu.npu_moe_token_unpermute(
+        inputs, flat.clamp(0, rows - 1).contiguous(), probs=probs, padded_mode=False
+    )
+    output.copy_(unpermuted)
+
+
+def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
+    """Pretranspose eligible groupwise INT8 layers for 910B weight-quantized matmul."""
+    if not _is_910b(device):
+        return
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    for module in model.modules():
+        if (
+            isinstance(module, Int8Linear)
+            and module._native_weight_scale is None
+            and module.weight is not None
+            and module.weight_scale is not None
+            and module.group_size in (64, 128)
+            and module.weight.shape[0] % 32 == 0
+        ):
+            module._native_weight_t = module.weight.T.contiguous()
+            module._native_weight_scale = module.weight_scale.T.contiguous().bfloat16()
+            module.weight = None
+            module.weight_scale = None
+
+
+def native_int8_linear(x: Tensor, weight_t: Tensor, scale: Tensor, group_size: int) -> Tensor:
     """Use BF16 activations with pretransposed groupwise INT8 weights."""
+    if not x.numel():
+        return torch.empty((*x.shape[:-1], weight_t.shape[-1]), device=x.device, dtype=x.dtype)
     import torch_npu
 
     flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
-    output = torch_npu.npu_weight_quant_batchmatmul(flat, weight, scale, antiquant_group_size=group_size)
-    return output.reshape(*x.shape[:-1], weight.shape[-1]).to(x.dtype)
+    output = torch_npu.npu_weight_quant_batchmatmul(flat, weight_t, scale, antiquant_group_size=group_size)
+    return output.reshape(*x.shape[:-1], weight_t.shape[-1]).to(x.dtype)
 
 
-def load_native_w4_cache(model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int) -> None:
-    """Use the checkpoint's optional Ascend G16 cache when present."""
+def load_native_w4_cache(
+    model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int, device: torch.device
+) -> None:
+    """Use the checkpoint's optional Ascend G16 cache when present on 910B."""
+    if not _is_910b(device):
+        return
     root = checkpoint.parent / "ascend_g16"
     manifest_path = root / "manifest.json"
     if not manifest_path.is_file():
@@ -461,44 +589,39 @@ def native_g16_moe(
     *,
     gather: bool,
 ) -> Tensor:
-    """Run native grouped matmuls with at most 16 expert weights gathered at once."""
+    """Run one native grouped matmul over all experts."""
     import torch_npu
 
     if gather:
         x = x.index_select(0, routing.token_indices.long())
-    offsets = routing.row_offsets.cpu().tolist()
-    expert_count = group_scale.shape[0]
-    result = x.new_empty((x.shape[0], channel_scale.shape[-1]))
-    for first in range(0, expert_count, 16):
-        stop = min(first + 16, expert_count)
-        start_row, stop_row = offsets[first], offsets[stop]
-        if stop_row == start_row:
-            continue
-        active = [expert for expert in range(first, stop) if offsets[expert] < offsets[expert + 1]]
-        members = torch.tensor(active, dtype=torch.int64, device=x.device)
-        values = x[start_row:stop_row]
-        inverse = inv_smooth.index_select(0, routing.expert_indices[start_row:stop_row].long())[:, : x.shape[-1]]
-        values = (values.float() * inverse).bfloat16().contiguous()
-        if values.shape[-1] != inv_smooth.shape[-1]:
-            values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
-        scale = (
-            (group_scale.index_select(0, members).float() * channel_scale.index_select(0, members)[..., None])
+    hidden = x.shape[-1]
+    padded_hidden = inv_smooth.shape[-1]
+    values = torch.empty((x.shape[0], padded_hidden), dtype=torch.bfloat16, device=x.device)
+    for start in range(0, x.shape[0], 4096):
+        stop = min(start + 4096, x.shape[0])
+        inverse = inv_smooth.index_select(0, routing.expert_indices[start:stop].long())[:, :hidden]
+        values[start:stop, :hidden] = (x[start:stop].float() * inverse).bfloat16()
+    if padded_hidden != hidden:
+        values[:, hidden:] = 0
+    experts = group_scale.shape[0]
+    scale = torch.empty(
+        (experts, group_scale.shape[-1], channel_scale.shape[-1]), dtype=torch.bfloat16, device=x.device
+    )
+    for first in range(0, experts, 64):
+        stop = min(first + 64, experts)
+        scale[first:stop] = (
+            (group_scale[first:stop].float() * channel_scale[first:stop][..., None])
             .transpose(1, 2)
             .contiguous()
             .bfloat16()
         )
-        weights = weight.index_select(0, members).contiguous()
-        ends = torch.tensor([offsets[e + 1] - start_row for e in active], dtype=torch.int64, device=x.device)
-        result[start_row:stop_row].copy_(
-            torch_npu.npu_grouped_matmul(
-                [values],
-                [weights],
-                antiquant_scale=[scale],
-                group_list=ends,
-                group_type=0,
-                split_item=2,
-                group_list_type=0,
-                output_dtype=torch.bfloat16,
-            )[0]
-        )
-    return result
+    return torch_npu.npu_grouped_matmul(
+        [values],
+        [weight],
+        antiquant_scale=[scale],
+        group_list=routing.row_offsets[1:].to(torch.int64),
+        group_type=0,
+        split_item=2,
+        group_list_type=0,
+        output_dtype=torch.bfloat16,
+    )[0]

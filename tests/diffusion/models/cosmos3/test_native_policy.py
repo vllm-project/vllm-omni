@@ -7,9 +7,7 @@ import pytest
 import torch
 
 from tests.diffusion.models.cosmos3.test_cosmos3_pipeline import (
-    TestForwardRouting as ForwardRouting,
-)
-from tests.diffusion.models.cosmos3.test_cosmos3_pipeline import (
+    _install_forward_stubs,
     _make_cosmos3_pipeline,
     make_request_batch,
     make_sampling_params,
@@ -31,10 +29,11 @@ def run_policy(
     image_batch=1,
     latents=None,
     action_latents=None,
+    schedule_overrides=None,
 ):
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
-    ForwardRouting()._install_forward_stubs(pipeline)
+    _install_forward_stubs(pipeline)
     sampler = Harness()
     pipeline.diffuse = lambda **kwargs: Cosmos3OmniDiffusersPipeline.diffuse(sampler, **kwargs)
     decoded = []
@@ -51,6 +50,8 @@ def run_policy(
         "domain_name": "libero",
         "native_frame_size": [16, 16, 16, 16],
     }
+    if schedule_overrides:
+        extras.update(schedule_overrides)
     if raw_action_dim is not None:
         extras["raw_action_dim"] = raw_action_dim
     if return_video is not None:
@@ -93,7 +94,7 @@ def test_native_policy_honors_supplied_noise_without_changing_conditioning():
     assert (actions == 1).all() and (video == 0).all()
 
 
-@pytest.mark.parametrize("return_video", [None, True, False])
+@pytest.mark.parametrize("return_video", [None, True, False, "true", "false"])
 def test_native_policy_always_returns_full_chunk(return_video):
     result, decoded, calls = run_policy(return_video=return_video)
     full, full_decoded, _ = run_policy()
@@ -101,11 +102,25 @@ def test_native_policy_always_returns_full_chunk(return_video):
     torch.testing.assert_close(payload["actions"], full.output["payload"]["actions"], rtol=0, atol=0)
     assert len(calls) == 10
     assert payload["actions"].shape == (1, 16, 10)
-    if return_video is False:
+    if return_video in (False, "false"):
         assert not decoded and "video" not in payload
     else:
         assert len(decoded) == 1
         torch.testing.assert_close(decoded[0], full_decoded[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("action_time_schedule", "constant_euler"),
+        ("faster_formula", "other"),
+        ("faster_alpha", 0.5),
+        ("faster_u0", 1.0),
+    ],
+)
+def test_native_profile_rejects_conflicting_schedule_overrides(key, value):
+    with pytest.raises(ValueError, match=key):
+        run_policy(schedule_overrides={key: value})
 
 
 @pytest.mark.parametrize("constant", [False, True])

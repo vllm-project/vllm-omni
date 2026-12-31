@@ -189,6 +189,12 @@ COSMOS3_DEFAULT_CONDITION_PIXEL_FRAMES = (
     max(COSMOS3_DEFAULT_CONDITION_FRAME_INDEXES_VISION) * COSMOS3_VAE_TEMPORAL_COMPRESSION + 1
 )
 COSMOS3_V2V_DEFAULT_FLOW_SHIFT = 10.0
+_NATIVE_LIBERO_SCHEDULES = {
+    "libero10_native_nonstream_v1": "has_euler",
+    "libero10_native_constant_v1": "constant_euler",
+}
+_HAS_ALPHA = 0.6
+_HAS_U0 = 0.9
 COSMOS3_DURATION_TEMPLATE = "The video is {duration:.1f} seconds long and is of {fps:.0f} FPS."
 COSMOS3_RESOLUTION_TEMPLATE = "This video is of {height}x{width} resolution."
 COSMOS3_IMAGE_RESOLUTION_TEMPLATE = "This image is of {height}x{width} resolution."
@@ -1760,7 +1766,7 @@ class Cosmos3OmniDiffusersPipeline(
             loaded.add(target)
 
         for prefix, projection in fused_projections.items():
-            if hasattr(projection, "weight_scale"):
+            if f"{prefix}.weight_scale" in loaded_shards:
                 requantize = parse_qkv_fusion_policy(self.od_config) == "requantize"
                 prepare_qkv_scales(projection, prefix, requantize=requantize)
         self.transformer.post_load_weights()
@@ -2094,6 +2100,8 @@ class Cosmos3OmniDiffusersPipeline(
             obs = extra.get("observation")
         if obs is None:
             return None
+        if self._get_sp_param(sp, "policy_profile") in _NATIVE_LIBERO_SCHEDULES:
+            raise ValueError("A native LIBERO policy_profile cannot be used with RoboLab observations.")
         if not isinstance(obs, dict):
             raise TypeError(f"Cosmos3 RoboLab observation must be a dict, got {type(obs)!r}.")
 
@@ -3026,10 +3034,7 @@ class Cosmos3OmniDiffusersPipeline(
             res_tmpl = None
         requested_aspect_ratio = self._get_sp_param(sp, "aspect_ratio", None)
         prompt_aspect_ratio = _json_object_aspect_ratio(prompt)
-        if self._get_sp_param(sp, "policy_profile", None) in {
-            "libero10_native_nonstream_v1",
-            "libero10_native_constant_v1",
-        }:
+        if self._get_sp_param(sp, "policy_profile") in _NATIVE_LIBERO_SCHEDULES:
             aspect_ratio_override = prompt_aspect_ratio
         metadata_aspect_ratio = requested_aspect_ratio if requested_aspect_ratio is not None else prompt_aspect_ratio
         canvas_aspect_ratio = aspect_ratio_override or _aspect_ratio_for_dimensions(width, height)
@@ -3462,6 +3467,7 @@ class Cosmos3OmniDiffusersPipeline(
         guidance_scale: float,
         shared_kwargs: dict,
         *,
+        prompt_lengths: tuple[int, int] | None = None,
         action_latents: torch.Tensor | None = None,
         action_velocity_mask: torch.Tensor | None = None,
         action_condition_latents: torch.Tensor | None = None,
@@ -3526,7 +3532,7 @@ class Cosmos3OmniDiffusersPipeline(
             action_times = global_times[:, None].expand(-1, horizon)
             if action_schedule == "has_euler":
                 fraction = torch.arange(horizon, device=latents.device, dtype=torch.float32) / max(1, horizon - 1)
-                cutoff = (1 - fraction.pow(0.6)) * 0.9
+                cutoff = (1 - fraction.pow(_HAS_ALPHA)) * _HAS_U0
                 action_times = ((global_times[:, None] - cutoff) / (1 - cutoff)).clamp_min(0)
                 shared_kwargs = dict(shared_kwargs)
         publisher = None
@@ -3797,14 +3803,37 @@ class Cosmos3OmniDiffusersPipeline(
                 uncond_cache: tuple = (None, None)
                 keep_uncond_for_cache = self._cache_requires_paired_cfg()
 
+                def prepare_branch(mask: torch.Tensor, length: int) -> dict:
+                    text = self.transformer.prepare_cfg_text(
+                        mask, length, shared_kwargs["video_shape"], shared_kwargs.get("fps"), self.dtype
+                    )
+                    return dict(shared_kwargs, prepared_text=text)
+
+                cond_kwargs = uncond_kwargs = shared_kwargs
+                pending_uncond_length = None
+                if (
+                    prompt_lengths is not None
+                    and type(self.transformer) is Cosmos3VFMTransformer
+                    and not pp_active
+                    and kv_state is None
+                    and not keep_uncond_for_cache
+                    and not _cosmos3_cache_backend_active(self.od_config)
+                    and not self.transformer.attention_execution.strategy_enabled
+                    and not getattr(self.transformer, "_model_cpu_offload_enabled", False)
+                ):
+                    cond_kwargs = prepare_branch(cond_mask, prompt_lengths[0])
+                    pending_uncond_length = prompt_lengths[1]
+
                 for step_index, t in enumerate(self.progress_bar(timesteps)):
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
                     self._set_mixed_precision_step(step_index, len(timesteps))
                     timestep = t.unsqueeze(0)
                     cfg_active = _cfg_active_at(t)
-                    self._begin_cache_evaluation(
-                        ("cond", "uncond") if cfg_active or keep_uncond_for_cache else ("cond",)
-                    )
+                    run_uncond = cfg_active or keep_uncond_for_cache
+                    if run_uncond and pending_uncond_length is not None:
+                        uncond_kwargs = prepare_branch(uncond_mask, pending_uncond_length)
+                        pending_uncond_length = None
+                    self._begin_cache_evaluation(("cond", "uncond") if run_uncond else ("cond",))
 
                     if not self._kv_load_und(kv_state, is_negative=False):
                         self.transformer.cached_kv, self.transformer.cached_freqs_gen = cond_cache
@@ -3816,14 +3845,14 @@ class Cosmos3OmniDiffusersPipeline(
                         text_mask=cond_mask,
                         action_latents=action_latents,
                         sound_latents=sound_latents,
-                        shared_kwargs=shared_kwargs,
+                        shared_kwargs=cond_kwargs,
                     )
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=False)
                     elif cond_cache[0] is None:
                         cond_cache = (self.transformer.cached_kv, self.transformer.cached_freqs_gen)
 
-                    if cfg_active or keep_uncond_for_cache:
+                    if run_uncond:
                         if not self._kv_load_und(kv_state, is_negative=True):
                             self.transformer.cached_kv, self.transformer.cached_freqs_gen = uncond_cache
                         if pp_active and uncond_cache[0] is None and not is_pipeline_last_stage():
@@ -3838,7 +3867,7 @@ class Cosmos3OmniDiffusersPipeline(
                             text_mask=uncond_mask,
                             action_latents=action_latents,
                             sound_latents=sound_latents,
-                            shared_kwargs=shared_kwargs,
+                            shared_kwargs=uncond_kwargs,
                         )
                         if kv_state is not None:
                             self._kv_capture_und(kv_state, is_negative=True)
@@ -4862,10 +4891,11 @@ class Cosmos3OmniDiffusersPipeline(
         raw_action_dim = None
         action_offset = 1
         policy_profile = self._get_sp_param(sp, "policy_profile", None)
-        native_policy = policy_profile in {"libero10_native_nonstream_v1", "libero10_native_constant_v1"}
+        action_schedule = _NATIVE_LIBERO_SCHEDULES.get(policy_profile)
+        native_policy = action_schedule is not None
         if policy_profile is not None and not native_policy:
             raise ValueError(f"Unsupported Cosmos3 policy_profile: {policy_profile!r}")
-        return_video = bool(self._get_sp_param(sp, "return_video", True))
+        return_video = self._truthy(self._get_sp_param(sp, "return_video", True))
         native_frame_size = self._get_sp_param(sp, "native_frame_size", None) if native_policy else None
         if native_policy:
             if int(sp.num_outputs_per_prompt or 1) != 1 or any(
@@ -4882,15 +4912,15 @@ class Cosmos3OmniDiffusersPipeline(
                 raise ValueError("The native LIBERO profile requires 16 actions, 20 fps and guidance=1")
             if num_inference_steps != 10 or self._get_sp_param(sp, "raw_action_dim", 10) != 10:
                 raise ValueError("The native LIBERO profile requires 10 denoising steps and raw_action_dim=10")
-            expected_schedule = "constant_euler" if policy_profile == "libero10_native_constant_v1" else "has_euler"
-            native_schedule = (
-                self._get_sp_param(sp, "action_time_schedule", expected_schedule),
-                self._get_sp_param(sp, "faster_formula", "paper_v3"),
-                self._get_sp_param(sp, "faster_alpha", 0.6),
-                self._get_sp_param(sp, "faster_u0", 0.9),
-            )
-            if native_schedule != (expected_schedule, "paper_v3", 0.6, 0.9):
-                raise ValueError(f"Native LIBERO profile requires {expected_schedule}, paper_v3, alpha=0.6, u0=0.9")
+            fixed_params = {
+                "action_time_schedule": action_schedule,
+                "faster_formula": "paper_v3",
+                "faster_alpha": _HAS_ALPHA,
+                "faster_u0": _HAS_U0,
+            }
+            for key, expected in fixed_params.items():
+                if self._get_sp_param(sp, key, expected) != expected:
+                    raise ValueError(f"Native LIBERO profile requires {key}={expected!r}")
         if action_enabled:
             if action_video_tensor is not None and action_video_tensor.ndim == 4:
                 action_video_tensor = action_video_tensor.unsqueeze(0)
@@ -5036,6 +5066,16 @@ class Cosmos3OmniDiffusersPipeline(
             )
 
         def _run_diffusion(start_latents):
+            prompt_lengths = None
+            if (
+                start_latents.device.type == "npu"
+                and type(self) is Cosmos3OmniDiffusersPipeline
+                and start_latents.shape[0] == 1
+                and action_latents is None
+                and sound_latents is None
+                and velocity_mask is None
+            ):
+                prompt_lengths = (cond_ids.shape[1], uncond_ids.shape[1])
             self._set_timesteps(
                 num_inference_steps,
                 device=self.device,
@@ -5051,6 +5091,7 @@ class Cosmos3OmniDiffusersPipeline(
                 uncond_mask=uncond_mask,
                 guidance_scale=guidance_scale,
                 shared_kwargs=shared_kwargs,
+                prompt_lengths=prompt_lengths,
                 action_latents=action_latents,
                 action_velocity_mask=action_velocity_mask,
                 action_condition_latents=action_condition_latents,
@@ -5064,7 +5105,7 @@ class Cosmos3OmniDiffusersPipeline(
                 session_id=getattr(req, "request_id", None),
                 generator=generator,
                 trajectory=trajectory,
-                action_schedule=expected_schedule if native_policy else None,
+                action_schedule=action_schedule,
                 action_stream=self._get_sp_param(sp, "action_stream", None),
             )
 

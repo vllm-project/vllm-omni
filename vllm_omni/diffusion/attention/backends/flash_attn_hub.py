@@ -105,6 +105,8 @@ class FlashAttentionHubBackend(AttentionBackend):
 
 
 class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
+    _hub_repo_id = "kernels-community/flash-attn2"
+
     def __init__(
         self,
         num_heads: int,
@@ -122,13 +124,14 @@ class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
         self.softmax_scale = softmax_scale
         self.qkv_layout = qkv_layout
         if backend_kwargs:
-            logger.warning("FlashAttentionHubImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
+            logger.warning("%s ignoring backend_kwargs: %s", type(self).__name__, list(backend_kwargs.keys()))
 
-        hub_module = _get_hub_module("kernels-community/flash-attn2")
+        hub_module = _get_hub_module(self._hub_repo_id)
         self.flash_attn_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_func", None)
         self.flash_attn_varlen_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_varlen_func", None)
         if self.flash_attn_func is None and self.flash_attn_varlen_func is None:
-            raise RuntimeError("Failed to load flash-attn2 kernel from HuggingFace Hub: no functions found")
+            kernel = self._hub_repo_id.rsplit("/", 1)[-1]
+            raise RuntimeError(f"Failed to load {kernel} kernel from HuggingFace Hub: no functions found")
 
     @staticmethod
     def _unwrap_flash_output(out: torch.Tensor | tuple[torch.Tensor, ...]) -> torch.Tensor:
@@ -154,16 +157,12 @@ class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
         value: torch.Tensor,
         attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        from vllm_omni.diffusion.attention.backends.utils.fa import (
-            _pad_input,
-            _unpad_input,
-            _upad_input,
-        )
+        from vllm_omni.diffusion.attention.backends.utils.fa import _pad_input, _unpad_qkv_input
 
         assert attention_mask.ndim == 2, "attention_mask must be 2D, (batch_size, seq_len)"
         query_length = query.size(1)
-        q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _upad_input(
-            query, key, value, attention_mask, query_length, _unpad_input
+        q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _unpad_qkv_input(
+            query, key, value, attention_mask
         )
 
         out_unpad = _require_varlen_func(self.flash_attn_varlen_func)(
@@ -180,6 +179,8 @@ class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
             },
         )
         out_unpad = self._unwrap_flash_output(out_unpad)
+        if indices_q is None:
+            return out_unpad.reshape(query.size(0), query_length, *out_unpad.shape[1:])
         return _pad_input(out_unpad, indices_q, query.size(0), query_length)
 
     def _forward_varlen_dense(
@@ -272,147 +273,7 @@ class FlashAttention3HubBackend(AttentionBackend):
         return FlashAttention3HubImpl
 
 
-class FlashAttention3HubImpl(AttentionImpl[AttentionMetadata]):
-    def __init__(
-        self,
-        num_heads: int,
-        head_size: int,
-        softmax_scale: float,
-        causal: bool = False,
-        num_kv_heads: int | None = None,
-        prefix: str = "",
-        qkv_layout: str | None = None,
-        backend_kwargs: dict | None = None,
-        **extra_impl_args,
-    ) -> None:
-        self.num_heads = num_heads
-        self.causal = causal
-        self.softmax_scale = softmax_scale
-        self.qkv_layout = qkv_layout
-        if backend_kwargs:
-            logger.warning("FlashAttention3HubImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
+class FlashAttention3HubImpl(FlashAttentionHubImpl):
+    """Load FA3 kernels while reusing the common Hub execution paths."""
 
-        hub_module = _get_hub_module("kernels-community/flash-attn3")
-        self.flash_attn_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_func", None)
-        self.flash_attn_varlen_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_varlen_func", None)
-        if self.flash_attn_func is None and self.flash_attn_varlen_func is None:
-            raise RuntimeError("Failed to load flash-attn3 kernel from HuggingFace Hub: no functions found")
-
-    @staticmethod
-    def _unwrap_flash_output(out: torch.Tensor | tuple[torch.Tensor, ...]) -> torch.Tensor:
-        # FA3 returns (out, lse)
-        return out[0] if isinstance(out, tuple) else out
-
-    def _flash_wrapper(self, q, k, v, *, attn_func, **kwargs):
-        if attn_func is not None:
-            return self._unwrap_flash_output(attn_func(q, k, v, **kwargs))
-        return _run_varlen_dense(
-            _require_varlen_func(self.flash_attn_varlen_func),
-            q,
-            k,
-            v,
-            causal=kwargs.get("causal", self.causal),
-            softmax_scale=kwargs.get("softmax_scale", self.softmax_scale),
-        )
-
-    def _forward_varlen_masked(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        from vllm_omni.diffusion.attention.backends.utils.fa import (
-            _pad_input,
-            _unpad_input,
-            _upad_input,
-        )
-
-        assert attention_mask.ndim == 2, "attention_mask must be 2D, (batch_size, seq_len)"
-        query_length = query.size(1)
-        q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _upad_input(
-            query, key, value, attention_mask, query_length, _unpad_input
-        )
-
-        out_unpad = _require_varlen_func(self.flash_attn_varlen_func)(
-            q,
-            k,
-            v,
-            cu_seqlens_q=cu_seq_lens_q,
-            cu_seqlens_k=cu_seq_lens_k,
-            max_seqlen_q=max_length_q,
-            max_seqlen_k=max_length_k,
-            **{
-                "causal": self.causal,
-                "softmax_scale": self.softmax_scale,
-            },
-        )
-        out_unpad = self._unwrap_flash_output(out_unpad)
-        return _pad_input(out_unpad, indices_q, query.size(0), query_length)
-
-    def _forward_varlen_dense(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-    ) -> torch.Tensor:
-        return _run_varlen_dense(
-            _require_varlen_func(self.flash_attn_varlen_func),
-            query,
-            key,
-            value,
-            causal=self.causal,
-            softmax_scale=self.softmax_scale,
-        )
-
-    def forward_cuda(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: AttentionMetadata | None = None,
-    ) -> torch.Tensor:
-        attention_mask = attn_metadata.attn_mask if attn_metadata is not None else None
-        full_attn_spans = attn_metadata.full_attn_spans if attn_metadata is not None else None
-
-        # Try piecewise attention
-        if full_attn_spans is not None:
-            logger.debug("Using piecewise Flash Attention for mixed causal/full mask")
-            attn_func = partial(
-                self._flash_wrapper,
-                attn_func=self.flash_attn_func,
-            )
-
-            return piecewise_attn(
-                query,
-                key,
-                value,
-                full_attn_spans,
-                self.softmax_scale,
-                attn_func,
-                query_ranges=None if attn_metadata is None else attn_metadata.query_ranges,
-            )
-
-        if attention_mask is not None and torch.any(~attention_mask):
-            return self._forward_varlen_masked(
-                query,
-                key,
-                value,
-                attention_mask,
-            )
-
-        if self.flash_attn_func is not None:
-            out = self.flash_attn_func(
-                query,
-                key,
-                value,
-                causal=self.causal,
-                softmax_scale=self.softmax_scale,
-            )
-            return self._unwrap_flash_output(out)
-
-        return self._forward_varlen_dense(
-            query,
-            key,
-            value,
-        )
+    _hub_repo_id = "kernels-community/flash-attn3"

@@ -135,6 +135,6 @@ They check posterior specs, samples and RNG state; CUDA request tests also cover
 No pretrained quality, distributed TP, NPU hardware or AR-to-DiT E2E claim is made.
 
 ```bash
-python -m pytest tests/inputs/test_mm_rng.py tests/model_executor/models/test_hunyuan_request_rng.py tests/worker_v2/test_shared_stage_contracts.py tests/worker_v2/test_mm_request_rng.py -m 'core_model and cpu' -q
-python -m pytest tests/model_executor/models/test_hunyuan_request_rng.py tests/worker_v2/test_mm_request_rng.py -m 'core_model and cuda and L4' --run-level=core_model -q
+python -m pytest tests/inputs/test_mm_rng.py tests/model_executor/models/test_hunyuan_request_rng.py tests/worker/test_shared_stage_contracts.py tests/worker/test_mm_request_rng.py -m 'core_model and cpu' -q
+python -m pytest tests/model_executor/models/test_hunyuan_request_rng.py tests/worker/test_mm_request_rng.py -m 'core_model and cuda and L4' --run-level=core_model -q
 ```
