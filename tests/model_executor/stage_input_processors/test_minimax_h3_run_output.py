@@ -34,8 +34,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder import (
 from vllm_omni.model_executor.stage_input_processors.minimax_h3 import prepare_standalone_encoder_prompt
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.outputs.output_processor import OmniRequestState
-from vllm_omni.utils.mm_outputs import build_mm_cpu
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniAsyncOutput
+from vllm_omni.worker.omni_ar_model_runner import OmniAsyncOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -205,7 +204,6 @@ def _publish_encoder_output(original, monkeypatch):
     # ``engine_output_type="text"``, so MRv2 takes the client-key-only path:
     # the pooler/inter-stage channels stay empty, and only the declared
     # conditioning keys are published to the client.
-    mm_cpu = build_mm_cpu(output.multimodal_outputs or {})
     num_tokens = original.hidden_states.shape[0]
     monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(
@@ -223,7 +221,7 @@ def _publish_encoder_output(original, monkeypatch):
         main_stream=_FakeStream(),
         copy_stream=_FakeStream(),
         input_batch=batch,
-        multimodal_outputs=mm_cpu,
+        multimodal_outputs=output.multimodal_outputs,
         async_chunk=False,
         engine_output_type="text",
         client_output_keys=client_keys,

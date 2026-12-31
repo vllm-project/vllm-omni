@@ -17,6 +17,7 @@ primary_code_path_owners:
       - "@Sy0307"
       - "@amy-why-3459"
       - "@linyueqian"
+      - "@wuli666"
 related_code_paths:
   - vllm_omni/transformers_utils/**
   - vllm_omni/tokenizers/**

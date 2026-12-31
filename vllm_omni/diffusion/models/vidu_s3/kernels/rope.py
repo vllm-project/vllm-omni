@@ -17,7 +17,7 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_device, is_gpu_tensor
+from ..utils import is_accelerator_device
 
 
 class RotaryPhases(NamedTuple):
@@ -328,7 +328,7 @@ def video_rotary(
     pinned: bool = False,
 ) -> RotaryPhases:
     """Build all T/H/W tables in one launch, in frame/row/column raster order."""
-    if device.type != "npu" and not is_gpu_device(device):
+    if not is_accelerator_device(device):
         raise ValueError("RoPE requires a GPU device or an Ascend NPU device")
     if head_dim <= 0 or head_dim % 16:
         raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
@@ -381,7 +381,7 @@ def temporal_rotary(
     dtype: torch.dtype = torch.float32,
 ) -> RotaryPhases:
     """Build an audio interval or a one-row full-head segment table."""
-    if device.type != "npu" and not is_gpu_device(device):
+    if not is_accelerator_device(device):
         raise ValueError("RoPE requires a GPU device or an Ascend NPU device")
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
@@ -435,6 +435,41 @@ def _apply_rms_norm_torch(
     return normalized.to(orig_dtype) if intermediate_cast else normalized
 
 
+def apply_avatar_qkv(
+    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor, *, save_kv: bool
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
+    """Rotate the current Avatar projection and retain the unnormalized K only on cache writes."""
+    if packed.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        out = vidu_s3.try_eagle_avatar_qkv(packed, q_weight, k_weight, phases, save_kv=save_kv)
+        if out is not None:
+            return out
+
+    q, raw_k, v = (part.contiguous() for part in packed.unbind(-2))
+    del packed
+    q = apply_rotary(q, phases, norm_weight=q_weight, norm_bf16_gain=True)
+    k = apply_rotary(raw_k, phases, norm_weight=k_weight, norm_bf16_gain=True)
+    return q, k, v, raw_k if save_kv else None
+
+
+def apply_refiner_qkv(
+    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Split [B,T,H,3,D] into [B,H,T,D], keeping Q/K in FP32 through rotation."""
+    if packed.device.type == "npu" and packed.shape[0] == 1:
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        out = vidu_s3.try_eagle_refiner_qkv(packed[0], q_weight, k_weight, phases)
+        if out is not None:
+            return out
+
+    q, k, v = packed.transpose(1, 2).unbind(-2)
+    q = apply_rotary(q, phases, norm_weight=q_weight, apply_norm=True, intermediate_cast=False, output_dtype=q.dtype)
+    k = apply_rotary(k, phases, norm_weight=k_weight, apply_norm=True, intermediate_cast=False, output_dtype=k.dtype)
+    return q, k, v
+
+
 def apply_rotary(
     x: Tensor,
     phases: RotaryPhases,
@@ -457,7 +492,7 @@ def apply_rotary(
     executed directly in-place only when ``x`` is contiguous and each row fits within
     one Triton block (``BLOCK % D == 0``), falling back to a temporary buffer otherwise.
     """
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.ndim not in (3, 4):
+    if not is_accelerator_device(x.device) or x.ndim not in (3, 4):
         raise ValueError("RoPE requires an accelerator tensor shaped [T,H,D] or [B,H,T,D]")
     dim = x.shape[-1]
     tokens = x.shape[0] if x.ndim == 3 else x.shape[2]

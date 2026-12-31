@@ -196,10 +196,11 @@ can declare the output layout and action semantics known for the loaded policy:
 `max_action_horizon` and `default_action_horizon` are optional extensions in this
 Phase 1 contract, not required fields from the RFC. Missing shape capabilities
 do not cause serving to invent a horizon or dimension. Configured capabilities
-should agree with the loaded checkpoint; model loading remains responsible for
-that check, as GR00T, π0.5, Praxis-1 and DreamZero do. Serving checks actual
-outputs against the advertised constraints, but cannot establish that a
-configuration describes the checkpoint correctly before inference.
+should agree with the loaded checkpoint. The model loaders for GR00T, π0,
+π0.5, Praxis-1 and DreamZero check advertised capabilities against the resolved
+model configuration. Serving checks actual outputs against the advertised
+constraints, but cannot establish that a configuration describes the checkpoint
+correctly before inference.
 
 Control interval/frequency may also be advertised as policy-specific
 capabilities. Phase 1 does not require them, infer them from H, or define an

@@ -11,7 +11,7 @@ import torch
 
 from tests.helpers.mark import hardware_test
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
+pytestmark = [pytest.mark.diffusion]
 
 
 @pytest.fixture(autouse=True)
@@ -260,6 +260,7 @@ def _worker(rank, offload_mode, init_method):
         parallel_state.destroy_distributed_env()
 
 
+@pytest.mark.core_model
 @pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("offload_mode", ["model", "layerwise"])
@@ -269,6 +270,7 @@ def test_sparse_offloading(offload_mode):
 
 @hardware_test(res={"cuda": "H100"}, num_cards=2)
 @pytest.mark.parallel
+@pytest.mark.local_model
 @pytest.mark.parametrize("offload_mode", ["none", "model", "layerwise"])
 def test_sparse_ulysses_offloading(tmp_path, offload_mode):
     from vllm_omni.platforms import current_omni_platform
@@ -278,6 +280,7 @@ def test_sparse_ulysses_offloading(tmp_path, offload_mode):
     torch.multiprocessing.spawn(_worker, args=(offload_mode, f"file://{tmp_path / 'rendezvous'}"), nprocs=2)
 
 
+@pytest.mark.core_model
 @pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("scheduled", [False, True])

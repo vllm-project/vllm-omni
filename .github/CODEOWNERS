@@ -46,8 +46,8 @@
 # =====================================================================
 
 # Autoregressive runtime — docs/design/module/ar_runtime.md
-/vllm_omni/core/ @tzhouam @yinpeiqi @fake0fan @Sy0307 @Gaohan123 @ZhengWG
-/vllm_omni/worker/ @tzhouam @yinpeiqi @fake0fan @Sy0307 @Gaohan123 @ZhengWG
+/vllm_omni/core/ @tzhouam @yinpeiqi @fake0fan @Sy0307 @Gaohan123 @ZhengWG @wuli666
+/vllm_omni/worker/ @tzhouam @yinpeiqi @fake0fan @Sy0307 @Gaohan123 @ZhengWG @wuli666
 
 # Engine orchestration & stage runtime — docs/design/module/engine_orchestration.md, stage_runtime.md
 /vllm_omni/engine/ @tzhouam @fake0fan
@@ -63,7 +63,7 @@
 /vllm_omni/data_entry_keys.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
 
 # Entrypoints and serving boundaries — docs/design/module/entrypoints.md
-/vllm_omni/entrypoints/ @alex-jw-brooks @linyueqian @NickCao
+/vllm_omni/entrypoints/ @alex-jw-brooks @linyueqian @NickCao @wuli666
 # File-level overrides within entrypoints/
 /vllm_omni/entrypoints/openai/errors.py @alex-jw-brooks @NickCao
 /vllm_omni/entrypoints/cli/benchmark/ @alex-jw-brooks @Bounty-hunter
@@ -71,7 +71,7 @@
 # (vLLM-Omni's extension of it) — RFC #6592 P0a. Layer-neutral by design — the
 # engine depends on it — so it is owned by the serving-boundary document rather
 # than by any one consumer. — docs/design/module/entrypoints.md
-/vllm_omni/protocol/ @alex-jw-brooks @linyueqian @NickCao
+/vllm_omni/protocol/ @alex-jw-brooks @linyueqian @NickCao @wuli666
 
 # Error contracts — docs/design/module/error_contracts.md
 /vllm_omni/errors.py @alex-jw-brooks @NickCao
@@ -81,7 +81,7 @@
 
 # Model integration — docs/design/module/model_integration.md
 /vllm_omni/model_executor/ @tzhouam @gcanlin
-/vllm_omni/model_executor/models/ @tzhouam @gcanlin @Sy0307 @amy-why-3459 @linyueqian
+/vllm_omni/model_executor/models/ @tzhouam @gcanlin @Sy0307 @amy-why-3459 @linyueqian @wuli666
 /vllm_omni/model_extras/ @tzhouam @gcanlin @princepride
 /vllm_omni/plugins/ @gcanlin @tjtanaa @xuechendi
 

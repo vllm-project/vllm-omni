@@ -8,7 +8,7 @@ from typing import Any
 import torch
 from vllm.v1.core.sched.output import NewRequestData
 
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 class VoxtralTTSModelState(OmniModelState):
