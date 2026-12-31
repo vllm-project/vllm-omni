@@ -185,15 +185,21 @@ class VoxCPM2Adapter(ARTTSAdapter):
         return PreparedRequest(prompt=prompt, tts_params=tts_params, model_type="voxcpm2")
 
     def validate_nonstreaming_audio(
-        self, audio_tensor: Any, sample_rate: int, request: "OpenAICreateSpeechRequest"
+        self,
+        audio_tensor: Any,
+        sample_rate: int,
+        request: "OpenAICreateSpeechRequest",
+        request_id: str | None = None,
     ) -> None:
         """Validate completed VoxCPM2 audio (non-streaming); raise for badcases.
 
-        Never applied to streaming responses: chunks may already have been
-        emitted, and failing the stream would trade a bad-sounding success
-        for a hard client error.
+        Opt-in via ``VLLM_OMNI_SPEECH_BADCASE_GUARD=1`` for the initial release:
+        the calibrated thresholds are not yet validated across all backends and
+        traffic shapes. Never applied to streaming responses: chunks may already
+        have been emitted, and failing the stream would trade a bad-sounding
+        success for a hard client error.
         """
-        if os.environ.get("VLLM_OMNI_SPEECH_BADCASE_GUARD", "1").strip().lower() in {"0", "false", "no", "off"}:
+        if os.environ.get("VLLM_OMNI_SPEECH_BADCASE_GUARD", "0").strip().lower() not in {"1", "true", "yes", "on"}:
             return
         audio = np.asarray(audio_tensor, dtype=np.float32).reshape(-1)
         if audio.size == 0:
@@ -217,8 +223,10 @@ class VoxCPM2Adapter(ARTTSAdapter):
         if reasons:
             retry_eligible = request.seed is None and request.max_new_tokens is None
             logger.warning(
-                "VoxCPM2 badcase guard rejected audio for request: %.80s (%s); %s",
-                text,
+                "VoxCPM2 badcase guard rejected audio for request %s: duration=%.2fs rms=%.4f (%s); %s",
+                request_id if request_id is not None else "<unknown>",
+                duration_s,
+                rms,
                 "; ".join(reasons),
                 "scheduling retry" if retry_eligible else "not retrying (seed or token budget set)",
             )

@@ -7755,9 +7755,10 @@ class TestTTSAsyncOffloading:
 
     @pytest.mark.asyncio
     async def test_voxcpm2_badcase_guard_passes_healthy_chinese_audio(
-        self, qwen3_tts_server, mocker: MockerFixture
+        self, qwen3_tts_server, mocker: MockerFixture, monkeypatch
     ) -> None:
         """Healthy Chinese PCM flows through the badcase guard untouched."""
+        monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", "1")
         qwen3_tts_server._check_model = mocker.AsyncMock(return_value=None)
         qwen3_tts_server._tts_model_type = "voxcpm2"
 
@@ -7786,7 +7787,7 @@ class TestTTSAsyncOffloading:
 
     @pytest.mark.asyncio
     async def test_voxcpm2_badcase_guard_retries_melodized_render_once(
-        self, qwen3_tts_server, mocker: MockerFixture
+        self, qwen3_tts_server, mocker: MockerFixture, monkeypatch
     ) -> None:
         """A melodized render is rejected by the guard and retried once.
 
@@ -7795,6 +7796,7 @@ class TestTTSAsyncOffloading:
         retry renders the same text inside the healthy band. The endpoint
         must answer 200 after exactly one re-render.
         """
+        monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", "1")
         qwen3_tts_server._check_model = mocker.AsyncMock(return_value=None)
         qwen3_tts_server._tts_model_type = "voxcpm2"
 

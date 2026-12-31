@@ -2832,7 +2832,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
         adapter = self._get_tts_adapter()
         if adapter is not None:
-            adapter.validate_nonstreaming_audio(audio_tensor, sample_rate, request)
+            adapter.validate_nonstreaming_audio(audio_tensor, sample_rate, request, request_id=request_id)
 
         audio_obj = CreateAudio(
             audio_tensor=audio_tensor,

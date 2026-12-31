@@ -3,6 +3,7 @@
 
 """Unit tests for the VoxCPM2 non-streaming badcase guard."""
 
+import logging
 from types import SimpleNamespace
 
 import numpy as np
@@ -47,6 +48,11 @@ def _cjk(n: int) -> str:
     return "".join(chr(0x4E00 + i) for i in range(n))
 
 
+@pytest.fixture(autouse=True)
+def _enable_guard(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", "1")
+
+
 def test_melodization_is_detected_and_retryable():
     text = _cjk(8) + "。"
     audio = _audio(seconds=8 * 0.80, rms=0.05)
@@ -88,19 +94,51 @@ def test_empty_audio_passes_through():
     _ADAPTER.validate_nonstreaming_audio(np.zeros(0, dtype=np.float32), _SR, _request(_cjk(8)))
 
 
-@pytest.mark.parametrize("value", ["0", "false", "no", "off", "OFF", " False "])
-def test_falsy_spellings_disable_the_guard(monkeypatch, value):
+def test_guard_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", raising=False)
+    audio = _audio(seconds=8 * 0.80, rms=0.05)
+    _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request(_cjk(8) + "。"))
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", "OFF", " False ", "", "2", "enabled"])
+def test_non_truthy_values_keep_guard_off(monkeypatch, value):
     monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", value)
     audio = _audio(seconds=8 * 0.80, rms=0.05)
     _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request(_cjk(8) + "。"))
 
 
-@pytest.mark.parametrize("value", ["1", "true", "on", "yes", " 1 "])
-def test_other_values_keep_the_guard_on(monkeypatch, value):
+@pytest.mark.parametrize("value", ["1", "true", "on", "yes", " 1 ", "TRUE", "On"])
+def test_truthy_values_enable_guard(monkeypatch, value):
     monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", value)
     audio = _audio(seconds=8 * 0.80, rms=0.05)
     with pytest.raises(TTSGenerationError, match="melodization"):
         _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request(_cjk(8) + "。"))
+
+
+def test_rejection_log_does_not_expose_input_text(caplog):
+    secret = "绝密用户输入文本请勿写入日志"
+    audio = _audio(seconds=len(secret) * 0.80, rms=0.05)
+    # vLLM's logger chain sets propagate=False; attach the caplog handler
+    # directly unless this environment propagates to the root logger.
+    attached = not voxcpm2.logger.propagate
+    if attached:
+        voxcpm2.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=voxcpm2.logger.name):
+            with pytest.raises(TTSGenerationError, match="melodization"):
+                _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request(secret), request_id="speech-test-123")
+    finally:
+        if attached:
+            voxcpm2.logger.removeHandler(caplog.handler)
+    messages = {r.getMessage() for r in caplog.records if "badcase guard rejected" in r.getMessage()}
+    assert len(messages) == 1
+    msg = next(iter(messages))
+    assert "speech-test-123" in msg
+    assert "duration=" in msg
+    assert "rms=" in msg
+    assert "melodization" in msg
+    assert secret not in msg
+    assert "绝密" not in msg
 
 
 def test_threshold_constants_are_the_calibrated_band():
