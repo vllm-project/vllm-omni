@@ -17,7 +17,11 @@ from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.tts_adapters import detect_tts_model_type, resolve_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
 from vllm_omni.entrypoints.openai.tts_adapters.fish_speech import FishSpeechAdapter
-from vllm_omni.model_executor.models.fish_speech.dac_utils import DAC_HOP_LENGTH, DAC_SAMPLE_RATE
+from vllm_omni.model_executor.models.fish_speech.dac_utils import (
+    DAC_HOP_LENGTH,
+    DAC_SAMPLE_RATE,
+    reference_audio_samples,
+)
 from vllm_omni.model_executor.models.fish_speech.prompt_utils import (
     DEFAULT_FISH_CLONE_FALLBACK_PROMPT_LEN,
     build_fish_clone_inputs,
@@ -115,6 +119,15 @@ def test_estimate_fish_ref_code_len_matches_mono_and_stereo_layouts():
     assert estimate_fish_ref_code_len(stereo_channels_first, DAC_SAMPLE_RATE) == expected
 
 
+def test_reference_audio_samples_reexported_from_dac_encoder():
+    from vllm_omni.model_executor.models.fish_speech import dac_encoder
+
+    assert dac_encoder.reference_audio_samples is reference_audio_samples
+    assert reference_audio_samples((2, 1000)) == 1000
+    assert reference_audio_samples((1000, 2)) == 1000
+    assert reference_audio_samples((1, 2, 1000)) == 1000
+
+
 @pytest.mark.parametrize(
     ("wav", "sr"),
     [
@@ -122,10 +135,13 @@ def test_estimate_fish_ref_code_len_matches_mono_and_stereo_layouts():
         (np.empty((0,), dtype=np.float32), 24000),
         (np.empty((0, 2), dtype=np.float32), 24000),
         (np.empty((2, 0), dtype=np.float32), 24000),
+        (np.empty((2, 0, 5), dtype=np.float32), 24000),
         (np.asarray(1.0, dtype=np.float32), 24000),
         ([0.1, 0.2], 0),
         ([0.1, 0.2], -16000),
         ([0.1, 0.2], True),
+        ([0.1, 0.2], False),
+        ([0.1, 0.2], np.bool_(True)),
     ],
 )
 def test_estimate_fish_ref_code_len_rejects_invalid_audio(wav, sr):
@@ -185,7 +201,7 @@ def test_build_fish_clone_inputs_handles_readonly_array_and_tensor_inputs():
     assert torch.allclose(info_np["ref_audio_wav"], info_t["ref_audio_wav"])
 
 
-@pytest.mark.parametrize("bad_fallback", [0, -1, True])
+@pytest.mark.parametrize("bad_fallback", [0, -1, True, False, 2.5, "2048"])
 def test_build_fish_clone_inputs_rejects_invalid_fallback_prompt_len(bad_fallback):
     with pytest.raises(ValueError, match="fallback_prompt_len"):
         build_fish_clone_inputs(
@@ -196,6 +212,35 @@ def test_build_fish_clone_inputs_rejects_invalid_fallback_prompt_len(bad_fallbac
             24000,
             fallback_prompt_len=bad_fallback,
         )
+
+
+@pytest.mark.parametrize("fallback_prompt_len", [None, DEFAULT_FISH_CLONE_FALLBACK_PROMPT_LEN])
+@pytest.mark.parametrize(
+    ("bad_sr", "exc_type"),
+    [
+        (True, ValueError),
+        (False, ValueError),
+        (np.bool_(True), ValueError),
+        ("bad", ValueError),
+        (None, TypeError),
+    ],
+)
+def test_build_fish_clone_inputs_rejects_invalid_ref_audio_sr_before_fallback(
+    fallback_prompt_len,
+    bad_sr,
+    exc_type,
+    caplog,
+):
+    with caplog.at_level("WARNING"), pytest.raises(exc_type):
+        build_fish_clone_inputs(
+            _FakeFishTokenizer(),
+            "Hello",
+            "Ref",
+            [0.1, 0.2],
+            bad_sr,
+            fallback_prompt_len=fallback_prompt_len,
+        )
+    assert "using fallback" not in caplog.text
 
 
 def test_build_fish_clone_inputs_rejects_unsafe_control_tokens_even_with_fallback():

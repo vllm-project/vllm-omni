@@ -8,6 +8,9 @@ Used by both the encoder (voice cloning, CPU) and the decoder (Stage 1, GPU).
 
 from __future__ import annotations
 
+import math
+
+import torch
 import torch.nn as nn
 from torch.nn.utils import remove_weight_norm
 from torch.nn.utils.parametrize import remove_parametrizations
@@ -24,6 +27,18 @@ DAC_RESIDUAL_CODEBOOK_SIZE = 1024
 def dac_codebook_sizes() -> tuple[int, ...]:
     """Entries of each codebook, in code order: the semantic one, then the residual ones."""
     return (DAC_SEMANTIC_CODEBOOK_SIZE,) + (DAC_RESIDUAL_CODEBOOK_SIZE,) * (DAC_NUM_CODEBOOKS - 1)
+
+
+def reference_audio_samples(shape: tuple[int, ...] | torch.Size) -> int:
+    """Mono sample count that ``_prepare_reference_audio_tensor`` produces for
+    reference audio of this shape, before resampling."""
+    if len(shape) == 2:
+        channels_first = shape[0] <= 8 and shape[1] > shape[0]
+        channels_last = not channels_first and shape[-1] <= 8 and shape[0] > shape[-1]
+        return int(shape[0] if channels_last else shape[1])
+    if len(shape) > 2:
+        return int(shape[-1])
+    return math.prod(shape)
 
 
 def build_dac_codec() -> nn.Module:

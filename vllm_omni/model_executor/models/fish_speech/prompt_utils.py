@@ -147,17 +147,10 @@ def estimate_fish_voice_clone_prompt_len_from_normalized(
     return len(prompt_ids)
 
 
-def _reference_audio_sample_count(wav: list[float] | np.ndarray | torch.Tensor) -> int:
-    shape = wav.shape if isinstance(wav, (np.ndarray, torch.Tensor)) else np.asarray(wav).shape
-    if not shape or 0 in shape:
-        return 0
-    if len(shape) == 1:
-        return int(shape[0])
-    if len(shape) == 2:
-        channels_first = shape[0] <= 8 and shape[1] > shape[0]
-        channels_last = not channels_first and shape[-1] <= 8 and shape[0] > shape[-1]
-        return int(shape[0] if channels_last else shape[1])
-    return int(shape[-1])
+def _coerce_ref_audio_sr(ref_audio_sr: int) -> int:
+    if isinstance(ref_audio_sr, (bool, np.bool_)):
+        raise ValueError("Reference audio sample rate must be a positive integer")
+    return int(ref_audio_sr)
 
 
 def estimate_fish_ref_code_len(
@@ -168,12 +161,16 @@ def estimate_fish_ref_code_len(
     from vllm_omni.model_executor.models.fish_speech.dac_utils import (
         DAC_HOP_LENGTH,
         DAC_SAMPLE_RATE,
+        reference_audio_samples,
     )
 
-    if isinstance(ref_audio_sr, bool):
-        raise ValueError("Reference audio sample rate must be a positive integer")
-    sr = int(ref_audio_sr)
-    n_samples = _reference_audio_sample_count(ref_audio_wav)
+    sr = _coerce_ref_audio_sr(ref_audio_sr)
+    shape = (
+        ref_audio_wav.shape
+        if isinstance(ref_audio_wav, (np.ndarray, torch.Tensor))
+        else np.asarray(ref_audio_wav).shape
+    )
+    n_samples = 0 if (not shape or 0 in shape) else reference_audio_samples(shape)
     if sr <= 0 or n_samples <= 0:
         raise ValueError("Reference audio must contain samples and a positive sample rate")
     resampled_len = max(1, math.ceil(n_samples * DAC_SAMPLE_RATE / sr))
@@ -206,14 +203,17 @@ def build_fish_clone_inputs(
     propagate; when set, estimation failures log a warning and fall back to that
     placeholder length.
     """
-    if fallback_prompt_len is not None and (isinstance(fallback_prompt_len, bool) or fallback_prompt_len <= 0):
+    if fallback_prompt_len is not None and (
+        isinstance(fallback_prompt_len, bool) or not isinstance(fallback_prompt_len, int) or fallback_prompt_len <= 0
+    ):
         raise ValueError("fallback_prompt_len must be a positive integer or None")
+    sr = _coerce_ref_audio_sr(ref_audio_sr)
 
     normalized_text, normalized_ref_text = normalize_fish_voice_clone_texts(text, ref_text)
     wav_tensor = _to_float32_wav_tensor(ref_audio_wav)
 
     try:
-        semantic_len = estimate_fish_ref_code_len(wav_tensor, ref_audio_sr)
+        semantic_len = estimate_fish_ref_code_len(wav_tensor, sr)
         prompt_len = estimate_fish_voice_clone_prompt_len_from_normalized(
             tokenizer,
             normalized_text,
@@ -234,7 +234,7 @@ def build_fish_clone_inputs(
         "text": normalized_text,
         "ref_text": normalized_ref_text,
         "ref_audio_wav": wav_tensor,
-        "ref_audio_sr": int(ref_audio_sr),
+        "ref_audio_sr": sr,
         "fish_structured_voice_clone": True,
     }
     return [1] * prompt_len, additional_information
