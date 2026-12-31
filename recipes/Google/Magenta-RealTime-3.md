@@ -27,6 +27,12 @@ measure tail latency and playout stalls before increasing the limit. Adjust
 `max_sessions`, `max_num_seqs`, `ar_default_generation_min_batch_size` and
 `mrt3_graph_sizes` together. Set `enforce_eager: true` to disable frame graphs.
 
+Keep `max_num_batched_tokens` at `max_model_len - 1` or higher. Each append adds
+one prompt token, and vLLM 0.36.0 lowers `max_model_len` to fit this budget for
+models without a KV cache, which ends sessions early. The default of 90112 is a
+limit of about one hour per session at 25 appends per second. On an RTX PRO 4500
+it raised GPU memory after startup by about 1 GiB compared with a budget of 64.
+
 Install the optional style-conditioning runtime when using text instructions
 or `ref_audio`:
 

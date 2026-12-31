@@ -8,7 +8,7 @@ duplex_session:
 stages:
   - stage_id: 0
     max_num_seqs: 4
-    max_num_batched_tokens: 64
+    max_num_batched_tokens: 90112
     max_model_len: 90112
     skip_tokenizer_init: true
     gpu_memory_utilization: 0.70
