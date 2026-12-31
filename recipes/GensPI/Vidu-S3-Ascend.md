@@ -1,4 +1,4 @@
-# Vidu S3 on Ascend 910B4
+# Vidu S3 on Ascend
 
 ## Summary
 
