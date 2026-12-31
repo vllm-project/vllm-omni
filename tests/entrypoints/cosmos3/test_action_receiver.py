@@ -6,10 +6,29 @@ import requests
 import torch
 
 from tests.diffusion.models.cosmos3.test_has_pipeline import Harness, denoise
+from tests.diffusion.models.cosmos3.test_native_policy import run_policy
 from vllm_omni.diffusion.models.cosmos3.action_publisher import CALLBACK_ORIGIN
 from vllm_omni.entrypoints.cosmos3.action_receiver import ActionReceiver, receive_actions
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("sampling_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("return_video", [False, True])
+def test_forward_streams_actions_in_order(monkeypatch, sampling_dtype, return_video):
+    options = dict(seed=37, sampling_dtype=sampling_dtype, return_video=return_video)
+    synchronous, _, _ = run_policy(**options)
+    delivered = []
+    with receive_actions(0, lambda index, row: delivered.append((index, row))) as receiver:
+        monkeypatch.setenv(CALLBACK_ORIGIN, f"http://127.0.0.1:{receiver.port}")
+        streamed, decoded, _ = run_policy(**options, schedule_overrides={"action_stream": receiver.channel})
+
+    actions = streamed.output["payload"]["actions"]
+    assert actions.shape == (1, 16, 10)
+    assert actions.dtype == sampling_dtype
+    assert bool(decoded) == return_video
+    assert delivered == list(enumerate(actions[0].tolist()))
+    torch.testing.assert_close(actions, synchronous.output["payload"]["actions"], rtol=0, atol=0)
 
 
 def test_worker_to_receiver_over_loopback(monkeypatch):
