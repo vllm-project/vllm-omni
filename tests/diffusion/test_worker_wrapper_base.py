@@ -118,6 +118,11 @@ class ExtensionWithAsyncPipelineHook:
         pass
 
 
+class ExtensionWithAsyncGeneratorPipelineHook:
+    async def re_init_pipeline(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
 class ExtensionWithStaticPipelineHook:
     @staticmethod
     def re_init_pipeline(custom_pipeline_args):
@@ -405,8 +410,12 @@ class TestWorkerWrapperBaseInitialization:
 
     @pytest.mark.parametrize(
         "extension_cls",
-        [ExtensionWithKeywordOnlyPipelineHook, ExtensionWithAsyncPipelineHook],
-        ids=["keyword-only-hook", "async-hook"],
+        [
+            ExtensionWithKeywordOnlyPipelineHook,
+            ExtensionWithAsyncPipelineHook,
+            ExtensionWithAsyncGeneratorPipelineHook,
+        ],
+        ids=["keyword-only-hook", "async-hook", "async-generator-hook"],
     )
     def test_wrapper_rejects_unusable_extension_before_worker_preparation(
         self, mocker: MockerFixture, mock_od_config, extension_cls

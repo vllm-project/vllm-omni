@@ -196,6 +196,11 @@ class _AsyncExtensionHook:
         pass
 
 
+class _AsyncGeneratorExtensionHook:
+    async def re_init_pipeline(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
 class _SingleRequestOverridePipeline(_BatchCapablePipeline):
     def forward(self, req, prompt_ids=None):
         return DiffusionOutput(output=None)
@@ -267,8 +272,8 @@ class TestCustomPipelineStartupValidation:
 
     @pytest.mark.parametrize(
         "extension_cls",
-        [_KeywordOnlyExtensionHook, _AsyncExtensionHook],
-        ids=["keyword-only-hook", "async-hook"],
+        [_KeywordOnlyExtensionHook, _AsyncExtensionHook, _AsyncGeneratorExtensionHook],
+        ids=["keyword-only-hook", "async-hook", "async-generator-hook"],
     )
     def test_unusable_extension_fails_before_executor(self, extension_cls, mocker: MockerFixture) -> None:
         od_config = SimpleNamespace(

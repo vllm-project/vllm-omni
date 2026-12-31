@@ -156,7 +156,7 @@ def _worker_extension_hook_missing_fields(extension_cls: type) -> tuple[str, ...
     hook = getattr(extension_cls, "re_init_pipeline", None)
     if not callable(hook):
         return ("worker_extension.re_init_pipeline",)
-    if inspect.iscoroutinefunction(hook):
+    if inspect.iscoroutinefunction(hook) or inspect.isasyncgenfunction(hook):
         return ("worker_extension.re_init_pipeline (synchronous)",)
 
     try:
