@@ -94,7 +94,7 @@ class PP2RequestSlot:
 
     @property
     def finished(self) -> bool:
-        return self.dit_finished and (not self.vae_deferred or self.vae_done)
+        return self.dit_finished and self.vae_done
 
 
 @dataclass(frozen=True)
@@ -328,6 +328,14 @@ class PP2TickPlanner:
                     f"Invalid stage1_dit_rid {plan.stage1_dit_rid!r}: expected phase {expected_phase} "
                     f"(step {plan.stage1_step_idx}) with te_state='TE_READY', "
                     f"got phase={s.phase}/{s.total_phases}, te_state={s.te_state!r}"
+                )
+            if (
+                (s.phase + 1) == s.total_phases
+                and plan.finish_vae_rid != plan.stage1_dit_rid
+                and plan.defer_vae_rid != plan.stage1_dit_rid
+            ):
+                raise ValueError(
+                    f"Final Stage 1 phase for {plan.stage1_dit_rid!r} must set either finish_vae_rid or defer_vae_rid"
                 )
 
         if plan.stage0_dit_rid is not None:

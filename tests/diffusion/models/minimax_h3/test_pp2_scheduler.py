@@ -300,6 +300,8 @@ def test_commit_tick_rejects_structural_and_vae_violations_atomically():
         PP2TickPlan(tick_id=0, defer_vae_rid="r2"),
         # Finishing VAE on an unfinished request that is not completing Stage 1 on this tick.
         PP2TickPlan(tick_id=0, finish_vae_rid="r2"),
+        # Final Stage 1 phase without finish_vae_rid or defer_vae_rid cannot skip VAE.
+        PP2TickPlan(tick_id=0, stage1_dit_rid="r1", stage1_step_idx=1),
     ]
     for bad in bad_plans:
         with pytest.raises(ValueError):
