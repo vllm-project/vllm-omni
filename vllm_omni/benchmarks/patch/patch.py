@@ -1300,20 +1300,13 @@ class MixRequestFuncOutput(RequestFuncOutput):
     peak_memory_mb: float = 0.0
     text_latency: float = 0.0
     tpot_measured: bool = True
-    #: Legacy cumulative playback deficit, in seconds. None means unmeasured.
     audio_underrun_s: float | None = None
-    #: Largest individual playback stall, in seconds.
     audio_max_single_underrun_s: float | None = None
-    #: Cumulative playback stall time (the legacy audio_underrun definition).
     total_underrun_s: float | None = None
     audio_underrun_ratio: float | None = None
     audio_underrun_events_per_minute: float | None = None
-    #: Whether the request stayed under the continuity threshold (default
-    #: 100 ms). Mirrors ``total_underrun_s <= threshold``.
     audio_continuity_ok: bool | None = None
-    #: One sample per measured audio reply, including multi-reply duplex sessions.
     audio_continuity_samples: list[dict[str, object]] | None = None
-    #: Number of new playback stalls; an existing lag is not counted again.
     audio_underrun_event_count: int | None = None
     #: Raw PCM s16le mono at 24 kHz for Seed-TTS WER: from ``/v1/audio/speech`` stream or
     #: resampled export after ``openai-chat-omni`` audio deltas.
@@ -2294,7 +2287,6 @@ def _read_chat_wav_chunk(data: bytes) -> tuple[tuple[int, int, int], bytes]:
     with wave.open(io.BytesIO(data), "rb") as reader:
         params = reader.getnchannels(), reader.getsampwidth(), reader.getframerate()
         pcm = reader.readframes(reader.getnframes())
-        # Streaming WAV declares an unknown length and continues as raw PCM.
         if data[4:8] != b"\xff" * 4 and len(pcm) != reader.getnframes() * params[0] * params[1]:
             raise wave.Error("Truncated WAV audio chunk")
         return params, pcm
@@ -2407,6 +2399,7 @@ async def async_request_openai_chat_omni_completions(
         continuity_arrivals: list[float] = []
         continuity_durations: list[float] = []
         continuity_valid = response_format == "wav"
+        stream_done = False
         output.audio_continuity_samples = None
         output.finish_reason = None
         output.output_audio_bytes = None
@@ -2440,7 +2433,9 @@ async def async_request_openai_chat_omni_completions(
                                 continue
 
                             chunk = message.removeprefix("data: ")
-                            if chunk != "[DONE]":
+                            if chunk == "[DONE]":
+                                stream_done = True
+                            else:
                                 timestamp = time.perf_counter()
                                 data = json.loads(chunk)
                                 if (streaming_error := data.get("error")) is not None:
@@ -2594,7 +2589,7 @@ async def async_request_openai_chat_omni_completions(
                             first_inconsistent_wav_params,
                         )
 
-                    if continuity_valid and not streaming_error_received:
+                    if continuity_valid and not streaming_error_received and (stream_done or output.finish_reason):
                         sample = continuity_sample(
                             continuity_arrivals,
                             continuity_durations,
@@ -3650,32 +3645,21 @@ async def async_request_openai_audio_speech(
                 if output.audio_duration <= 0:
                     logger.warning("Audio duration is zero")
 
-                continuity_arrival_times_s = chunk_arrival_times_s
-                continuity_chunk_sizes = chunk_sizes
-                if wav_accounting is not None:
-                    data_offset = wav_accounting.data_offset
-                    data_end = data_offset + min(wav_accounting.data_declared, wav_accounting.data_bytes)
-                    arrivals, sizes = [], []
-                    pos = 0
-                    playable = 0
-                    bytes_per_frame = max(sample_width * channels, 1)
-                    for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
-                        overlap = min(pos + _size, data_end) - max(pos, data_offset)
-                        pos += _size
-                        if overlap <= 0:
-                            continue
-                        prev = playable
-                        playable += overlap
-                        if prev >= bytes_per_frame:
-                            arrivals.append(_ts)
-                            sizes.append(overlap)
-                        elif playable >= bytes_per_frame:
-                            arrivals.append(_ts)
-                            sizes.append(playable)
-                    if arrivals:
-                        continuity_arrival_times_s = arrivals
-                        continuity_chunk_sizes = sizes
-                        output.audio_ttfp = arrivals[0]
+                data_offset = wav_accounting.data_offset if wav_accounting is not None else 0
+                bytes_per_frame = sample_width * channels
+                continuity_arrival_times_s = []
+                continuity_chunk_sizes = []
+                received_bytes = 0
+                playable_frames = 0
+                for arrival, size in zip(chunk_arrival_times_s, chunk_sizes, strict=True):
+                    received_bytes += size
+                    frames = min(total_samples, (received_bytes - data_offset) // bytes_per_frame)
+                    if frames > playable_frames:
+                        continuity_arrival_times_s.append(arrival)
+                        continuity_chunk_sizes.append((frames - playable_frames) * bytes_per_frame)
+                        playable_frames = frames
+                if wav_accounting is not None and continuity_arrival_times_s:
+                    output.audio_ttfp = continuity_arrival_times_s[0]
                 sample = continuity_sample(
                     continuity_arrival_times_s,
                     [size / (sample_rate * sample_width * channels) for size in continuity_chunk_sizes],

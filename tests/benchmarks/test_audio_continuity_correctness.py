@@ -72,8 +72,6 @@ class TestAudioContinuityCorrectness(unittest.TestCase):
         self.addCleanup(self.env.__exit__, None, None, None)
 
     def test_hand_computed_timelines_and_pcm_formats(self):
-        # Each hand-computed timeline x 5 formats. Frame count is per channel; WAV headers
-        # and base64 text bytes must never be included in these PCM lengths.
         formats = [(16000, 2, 1), (24000, 2, 1), (48000, 2, 1), (24000, 2, 2), (24000, 4, 1)]
         for case in CASES:
             for rate, width, channels in formats:
@@ -106,8 +104,6 @@ class TestAudioContinuityCorrectness(unittest.TestCase):
                     self.assertAlmostEqual(stats.underrun_events_per_minute, frequency)
 
     def test_seeded_timelines_against_exact_rational_oracle(self):
-        # Binary-exact timestamps isolate arithmetic from decimal boundary
-        # rounding. The oracle uses integer ticks and Fraction, not floats.
         rng = random.Random(20261008)
         for trial in range(200):
             ticks = [rng.randrange(10000)]
@@ -117,7 +113,6 @@ class TestAudioContinuityCorrectness(unittest.TestCase):
             deficits = [
                 max(Fraction(0), Fraction(t - ticks[0] - sum(duration_ticks[:i]), 64)) for i, t in enumerate(ticks)
             ]
-            # Exact FIFO schedule, with playback stopped until the next arrival.
             end = Fraction(ticks[0], 64)
             gaps = []
             for t, d in zip(ticks, duration_ticks, strict=True):
@@ -255,7 +250,6 @@ class TestAudioContinuityCorrectness(unittest.TestCase):
                 self.assertEqual(rows, {})
 
     def test_server_and_benchmark_agree_at_shifted_threshold_boundary(self):
-        # Both callers use the same floating-point tolerance and recurrence.
         sample = helper.continuity_sample([100, 100.2], [0.1, 0.1], threshold_s=0.1)
         stats = helper.compute_continuity_stats([100, 100.2], [4800, 4800], 24000, threshold_s=0.1)
         self.assertTrue(sample["audio_continuity_ok"])

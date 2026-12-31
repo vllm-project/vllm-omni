@@ -88,14 +88,9 @@ python -m pytest tests/benchmarks/test_audio_continuity.py \
   -m "core_model and cpu" --run-level core_model
 ```
 
-These deterministic tests need project test dependencies and a matching vLLM
-installation, but no model weights, GPU, network, or wall-clock sleeps. The
-hand-computed/helper suite can also run directly with Python and the existing
-`pybase64` dependency:
-
-```bash
-python tests/benchmarks/test_audio_continuity_correctness.py
-```
+Run these tests from the checkout with the project test dependencies and a
+matching vLLM installation. The realtime format parser is part of the project
+and is imported by the Duplex cases. The suite needs no model weights or GPU.
 
 For real-service acceptance, retain per-chunk monotonic receive times and PCM
 durations and recompute each response independently. Compare Prometheus

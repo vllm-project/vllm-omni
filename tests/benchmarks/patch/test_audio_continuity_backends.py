@@ -67,7 +67,6 @@ def test_chat_measures_decoded_audio_not_wav_headers(monkeypatch, gap, expected)
     clock = [0.0]
     monkeypatch.setattr(patch.time, "perf_counter", lambda: clock[0])
     encoded = sse_audio(wav_chunk())
-    # First SSE event spans two network reads; arrival is its final byte.
     chunks = [(10.0, encoded[:20]), (10.1, encoded[20:]), (10.1 + gap, encoded), (20.0, b"data: [DONE]\n\n")]
     session = Session(post=lambda **kwargs: Response(clock, chunks))
     request = RequestFuncInput(
@@ -205,8 +204,6 @@ def test_speech_pcm_timeline_format_and_rollup(monkeypatch, rate, channels, gap,
     monkeypatch.setenv("VLLM_OMNI_BENCH_AUDIO_CHANNELS", str(channels))
     monkeypatch.setenv("VLLM_OMNI_BENCH_AUDIO_CONTINUITY_THRESHOLD_S", "0.1")
     pcm = bytes(rate // 10 * channels * 2)
-    # Empty reads, first-packet waiting, and waiting for EOF are excluded from
-    # continuity. Each real read contains exactly 100 ms of raw PCM.
     chunks = [(1.0, b""), (10.0, pcm), (10.0 + gap, pcm), (100.0, b"")]
     posted = {}
 
@@ -366,7 +363,6 @@ def test_multiple_stalls_transport_and_all_rollups(monkeypatch, backend):
 
 
 def test_reply_weighting_of_stall_details_and_total_threshold():
-    # First reply: two 62.5ms stalls, exceeds the 100ms *total* budget.
     first = patch.continuity_sample([0, 0.1875, 0.375], [0.125] * 3, threshold_s=0.1)
     second = patch.continuity_sample([0, 0.125], [0.125, 1.0], threshold_s=0.1)
     output = patch.MixRequestFuncOutput(success=True, audio_continuity_samples=[first, second])
@@ -506,8 +502,9 @@ def test_long_video_forwards_measured_replies(monkeypatch):
     from types import SimpleNamespace
 
     from vllm_omni.benchmarks.duplex import long_video_runner
+    from vllm_omni.benchmarks.metrics.metrics import _has_audio_output
 
-    sample = {"response_id": "a", "audio_underrun_s": 0.25}
+    sample = {"response_id": "a", "audio_underrun_s": 0.25, "audio_continuity_ok": False}
 
     async def run(*args, **kwargs):
         return {
@@ -525,3 +522,34 @@ def test_long_video_forwards_measured_replies(monkeypatch):
     )
     assert output.success, output.error
     assert output.audio_continuity_samples == [sample]
+    metrics = calculate([output], ["audio_underrun"])
+    assert metrics.num_audio_continuity_samples == 1
+    assert _has_audio_output(metrics)
+
+
+def test_chat_unterminated_stream_is_unmeasured():
+    request = speech_request()
+    request.api_url = "http://unused/v1/chat/completions"
+    chunks = [(1.0, sse_audio(wav_chunk()))]
+    session = Session(lambda **kw: Response([0.0], chunks))
+    output = asyncio.run(patch.async_request_openai_chat_omni_completions(request, session))
+    assert output.audio_duration > 0
+    assert not output.audio_continuity_samples
+
+
+@pytest.mark.parametrize("wav", [False, True])
+def test_split_frames_are_timed_when_playable(monkeypatch, wav):
+    clock = [0.0]
+    monkeypatch.setattr(patch.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setenv("VLLM_OMNI_BENCH_AUDIO_SAMPLE_RATE", "24000")
+    monkeypatch.setenv("VLLM_OMNI_BENCH_AUDIO_CHANNELS", "1")
+    data = wav_chunk() if wav else bytes(4800)
+    offset = len(data) - 4800
+    chunks = [(1.0, data[: offset + 1]), (2.0, data[offset + 1 : -1]), (3.0, data[-1:])]
+    session = Session(lambda **kw: Response(clock, chunks))
+    output = asyncio.run(patch.async_request_openai_audio_speech(speech_request(), session))
+    assert output.success, output.error
+    (sample,) = output.audio_continuity_samples
+    assert sample["audio_chunk_count"] == 2
+    assert sample["audio_duration_s"] == pytest.approx(0.1)
+    assert sample["total_underrun_s"] == pytest.approx(1 - 2399 / 24000)

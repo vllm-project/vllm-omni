@@ -253,7 +253,6 @@ def compute_continuity_stats(
         chunk_arrival_times_s, [size / bytes_per_s for size in chunk_bytes], threshold_s=threshold_s
     )
     if sample is None:
-        # Keep the existing defensive return contract for byte-based callers.
         return ContinuityStats(0.0, 0, True)
     return ContinuityStats(
         max_underrun_s=sample["audio_underrun_s"],

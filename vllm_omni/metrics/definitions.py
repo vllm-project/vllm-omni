@@ -61,8 +61,6 @@ TOTAL_UNDERRUN = "total_underrun"
 AUDIO_UNDERRUN_EVENT_COUNT = "audio_underrun_event_count"
 AUDIO_UNDERRUN_RATIO = "audio_underrun_ratio"
 AUDIO_UNDERRUN_EVENTS_PER_MINUTE = "audio_underrun_events_per_minute"
-# CLI stems, sample keys and aggregate units share this mapping. Counts and
-# ratios must never pass through the generic latency-to-milliseconds path.
 AUDIO_CONTINUITY_METRIC_SUFFIXES = {
     AUDIO_UNDERRUN: "_s",
     AUDIO_MAX_SINGLE_UNDERRUN: "_s",

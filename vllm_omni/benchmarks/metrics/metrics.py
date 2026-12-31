@@ -372,7 +372,9 @@ def print_text_metrics(task_type, selected_percentile_metrics, metrics: MultiMod
 
 def _has_audio_output(metrics: MultiModalsBenchmarkMetrics) -> bool:
     return bool(
-        getattr(metrics, defs.TOTAL_AUDIO_DURATION_S, 0.0) > 0 or getattr(metrics, defs.TOTAL_AUDIO_FRAMES, 0) > 0
+        getattr(metrics, defs.TOTAL_AUDIO_DURATION_S, 0.0) > 0
+        or getattr(metrics, defs.TOTAL_AUDIO_FRAMES, 0) > 0
+        or getattr(metrics, "num_audio_continuity_samples", 0) > 0
     )
 
 
@@ -1230,8 +1232,6 @@ def calculate_metrics(
                 peak_memories_mb.append(peak_memory_mb)
             continuity_samples = getattr(outputs[i], "audio_continuity_samples", None)
             if continuity_samples is None:
-                # Preserve explicit scalar samples from older backend adapters;
-                # unmeasured defaults are None, not a fabricated passing sample.
                 continuity_samples = [
                     {
                         "audio_underrun_s": getattr(outputs[i], "audio_underrun_s", None),

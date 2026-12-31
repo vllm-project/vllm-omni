@@ -1485,7 +1485,6 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     )
     results = {}
     for label, wav_bytes in (("clean", clean), ("metadata", with_metadata)):
-        # Identical read times isolate RIFF accounting from scheduler jitter.
         monkeypatch.setattr(patch, "time", SimpleNamespace(perf_counter=count(1.0, 0.125).__next__, time=time.time))
         mock_session = mocker.AsyncMock()
         mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
@@ -1563,7 +1562,6 @@ async def test_export_off_wav_accounting_matches_export_on(mocker: MockerFixture
     )
     results = {}
     for label, wav_bytes in (("clean", clean), ("metadata", with_metadata)):
-        # Identical read times isolate RIFF accounting from scheduler jitter.
         monkeypatch.setattr(patch, "time", SimpleNamespace(perf_counter=count(1.0, 0.0001).__next__, time=time.time))
         for export in (False, True):
             if export:
