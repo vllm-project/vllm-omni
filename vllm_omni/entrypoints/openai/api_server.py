@@ -2384,14 +2384,48 @@ def _build_image_response_metrics(
 _IMAGE_JSON_CHUNK_BYTES = 4 * 1024 * 1024
 
 
-class _FramedImageJsonResponse(Response):
+class _FramedImageJsonResponse(StreamingResponse):
     """Stream a framed JSON body so large base64 images avoid monolithic copies."""
 
     def __init__(self, parts: list[bytes | memoryview], *, chunk_bytes: int = _IMAGE_JSON_CHUNK_BYTES) -> None:
-        super().__init__(media_type="application/json")
-        self.headers["content-length"] = str(sum(len(part) for part in parts))
         self.parts = parts
         self._chunk_bytes = chunk_bytes
+        super().__init__(
+            self._iter_chunks(),
+            headers={"content-length": str(sum(len(part) for part in parts))},
+            media_type="application/json",
+        )
+
+    def _release_parts(self) -> None:
+        for part in self.parts:
+            if isinstance(part, memoryview):
+                part.release()
+        self.parts.clear()
+
+    def _iter_part_chunks(self):
+        last_part_idx = len(self.parts) - 1
+        for idx, part in enumerate(self.parts):
+            more_parts = idx < last_part_idx
+            if self._chunk_bytes > 0 and len(part) > self._chunk_bytes:
+                for start in range(0, len(part), self._chunk_bytes):
+                    end = start + self._chunk_bytes
+                    chunk = part[start:end]
+                    yield (
+                        chunk.tobytes() if isinstance(chunk, memoryview) else chunk,
+                        more_parts or end < len(part),
+                    )
+            else:
+                yield (
+                    part.tobytes() if isinstance(part, memoryview) else part,
+                    more_parts,
+                )
+
+    async def _iter_chunks(self) -> AsyncIterator[bytes]:
+        try:
+            for chunk, _ in self._iter_part_chunks():
+                yield chunk
+        finally:
+            self._release_parts()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -2405,32 +2439,10 @@ class _FramedImageJsonResponse(Response):
             if scope.get("method") == "HEAD" or not self.parts:
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
             else:
-                for idx, part in enumerate(self.parts):
-                    more_parts = idx + 1 < len(self.parts)
-                    if self._chunk_bytes > 0 and len(part) > self._chunk_bytes:
-                        for start in range(0, len(part), self._chunk_bytes):
-                            end = start + self._chunk_bytes
-                            chunk = part[start:end]
-                            await send(
-                                {
-                                    "type": "http.response.body",
-                                    "body": chunk.tobytes() if isinstance(chunk, memoryview) else chunk,
-                                    "more_body": more_parts or end < len(part),
-                                }
-                            )
-                    else:
-                        await send(
-                            {
-                                "type": "http.response.body",
-                                "body": part.tobytes() if isinstance(part, memoryview) else part,
-                                "more_body": more_parts,
-                            }
-                        )
+                for chunk, more_body in self._iter_part_chunks():
+                    await send({"type": "http.response.body", "body": chunk, "more_body": more_body})
         finally:
-            for part in self.parts:
-                if isinstance(part, memoryview):
-                    part.release()
-            self.parts.clear()
+            self._release_parts()
         if self.background is not None:
             await self.background()
 

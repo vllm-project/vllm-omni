@@ -236,3 +236,60 @@ def test_framed_image_json_response_falls_back_when_orjson_missing(monkeypatch):
     resp = api_server._image_json_response(model, b64_payloads={marker: b64}, chunk_bytes=16)
     assert resp is model
     assert model.data[0].b64_json == b64.decode("ascii")
+
+
+def test_framed_image_json_response_supports_streaming_response_body_iterator():
+    orjson = pytest.importorskip("orjson")
+    import gc
+
+    from starlette.responses import StreamingResponse
+
+    b64 = base64.b64encode(b"S" * 4096)
+    marker = "__vllm_omni_b64_stream_iter__"
+    framed = ImageGenerationResponse(
+        created=1700000000,
+        data=[ImageData(b64_json=marker, revised_prompt=None)],
+        output_format="png",
+        size="32x32",
+    )
+    plain = ImageGenerationResponse(
+        created=1700000000,
+        data=[ImageData(b64_json=b64.decode("ascii"), revised_prompt=None)],
+        output_format="png",
+        size="32x32",
+    )
+    expected = orjson.dumps(plain.model_dump(mode="json"))
+
+    resp = api_server._image_json_response(framed, b64_payloads={marker: b64}, chunk_bytes=512)
+    assert isinstance(resp, StreamingResponse)
+    assert resp.media_type == "application/json"
+    assert int(resp.headers["content-length"]) == len(expected)
+
+    async def _consume(response: StreamingResponse) -> list[bytes]:
+        return [chunk async for chunk in response.body_iterator]
+
+    chunks = asyncio.run(_consume(resp))
+    assert b"".join(chunks) == expected
+    assert max(len(chunk) for chunk in chunks) <= 512
+    assert resp.parts == []
+
+    # Closing body_iterator early must also release every memoryview.
+    payload = bytearray(base64.b64encode(b"T" * 4096))
+    early = api_server._FramedImageJsonResponse(
+        [b'{"data":[{"b64_json":"', memoryview(payload), b'"}]}'], chunk_bytes=256
+    )
+    views = [p for p in early.parts if isinstance(p, memoryview)]
+
+    async def _consume_one_and_close() -> bytes:
+        first = await anext(early.body_iterator)
+        await early.body_iterator.aclose()
+        return first
+
+    first_chunk = asyncio.run(_consume_one_and_close())
+    assert first_chunk == b'{"data":[{"b64_json":"'
+    assert early.parts == []
+    gc.collect()
+    for view in views:
+        with pytest.raises(ValueError):
+            len(view)
+    payload.clear()
