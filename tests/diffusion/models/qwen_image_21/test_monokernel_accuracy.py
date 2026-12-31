@@ -129,7 +129,7 @@ def test_prefill_bridges_and_owns_each_prefix(fail, ulysses):
     plan._attention_output = lambda out: out
     weights = [BlockWeights(*(object() for _ in range(7))) for _ in range(2)]
     metadata = AttentionMetadata(attn_mask=torch.ones(1, 1, 5, 5, dtype=torch.bool))
-    cache = [{"cond": {}}, {"cond": {}}]
+    cache: list[dict[str, dict[str, torch.Tensor]]] = [{"cond": {}}, {"cond": {}}]
     phases = []
 
     def submit(binding, dims, tensors):
