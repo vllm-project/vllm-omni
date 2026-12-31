@@ -96,7 +96,6 @@ async def animate(engine, request_id, image, source, *, pro=False, timeout=30):
 
 </details>
 
-
 ## Wan2.2
 
 This example demonstrates how to generate talking-head videos from a reference image and an audio clip using the Wan2.2 Speech-to-Video (S2V) pipeline with vLLM-Omni's offline inference API.
