@@ -2894,6 +2894,25 @@ and decode stay on GPU 0. The streaming audio graph captures on the encoder's
 warmup stream because a process-wide capture stream can belong to GPU 0.
 The same placement applies to dummy multimodal inputs during memory profiling.
 
+The E/PD profile also enables `minicpmo_duplex_encoder_lookahead`. With
+synchronous scheduling, in-process execution and early CPU preprocessing,
+Stage 0 selects up to one prefill batch of **waiting** updates after each
+scheduling pass. It launches their encoding after submitting the current
+batch's logits. Both towers retain their original stream on GPU 1. Copies
+use a separate destination stream on GPU 0. Prefill joins the transfer
+event and records the consuming stream before using the embeddings.
+The hook never changes admission. It refreshes evicted CPU jobs for the
+selected batch in the existing bounded frame cache. When submitting the
+encoders, it allows up to 4 ms per running frame job to finish.
+
+Only the next complete audio unit of a known session is eligible. An
+interrupt, a first chunk or an unfinished camera frame uses scheduled
+encoding. A camera miss before audio starts may be retried. After the
+streaming processor advances, a mismatch in identity, PCM or prepared
+vision fails that session to avoid advancing its cache twice. Session
+release discards pending results. Set the lookahead flag to false to
+retain synchronous split encoding without changing device placement.
+
 Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
 `<|video_pad|>` markers. The legacy image and video markers and the
 checkpoint's unparenthesized audio marker reuse the same prompt ranges.

@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import astuple, dataclass
 from functools import wraps
-from typing import Any, Concatenate, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
 import torch
 from PIL import Image
@@ -21,6 +21,9 @@ from .config import OPTIONS_KEY, DuplexOptions
 from .geometry import vision_embedding_count
 from .tools import CONTEXT
 from .vision import normalize_pixels, prepare_frame, resize_filters, resize_rgb
+
+if TYPE_CHECKING:
+    from .epd import EncoderLookahead
 
 
 @dataclass(frozen=True)
@@ -78,6 +81,7 @@ def _on_encoder(
 
 
 class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
+    lookahead: EncoderLookahead | None = None
     encoder_device: torch.device | None = None
     decoder_device: torch.device | None = None
     _backend_text_opens_turn = False
@@ -270,12 +274,28 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             processed = [self._upload_camera_frame(frame) for frame in processed]
         return super()._encode_processed_vision_batch(processed)
 
+    def prefetch_vision(self, appends):
+        if self.lookahead is not None:
+            appends = [d for d in appends if self.lookahead.vision(d) is None]
+        super().prefetch_vision(appends)
+
+    def take_prefetched_vision(self, duplex):
+        if self.lookahead is not None and (encoded := self.lookahead.vision(duplex)) is not None:
+            return encoded
+        return super().take_prefetched_vision(duplex)
+
+    def release_encoder_state(self, session_id):
+        if self.lookahead is not None:
+            self.lookahead.release(session_id)
+
     def _vision_block_length(self, grid: torch.Tensor) -> int:
         return vision_embedding_count((int(grid[0]), int(grid[1])))
 
     def _stage_prefill_steps(self, state, audio_waveform, **kwargs: Any):
         identity = (kwargs.get("epoch"), kwargs.get("seq"))
         cached = state.prepared_append_identity == identity and state.prepared_inputs_embeds is not None
+        if self.lookahead is not None and not cached:
+            self.lookahead.consume(state, identity, audio_waveform, kwargs)
         result = yield from super()._stage_prefill_steps(state, audio_waveform, **kwargs)
         if not cached and result.get("success") and state.options.slot_protocol:
             return self._insert_slot_tokens(result, state, len(kwargs.get("text_token_ids") or ()))

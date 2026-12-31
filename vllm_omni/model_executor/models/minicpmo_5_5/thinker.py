@@ -243,6 +243,14 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self._minicpmo45_duplex_data_plane_helper = helper
         if split_encoders:
             helper.configure_split(next(self.thinker.parameters()).device, vllm_config.parallel_config.world_size)
+            if early and vllm_config.additional_config.get("minicpmo_duplex_encoder_lookahead") is True:
+                from .duplex.epd import EncoderLookahead
+
+                if vllm_config.scheduler_config.async_scheduling:
+                    raise ValueError("MiniCPM-o 5.5 encoder lookahead requires synchronous scheduling")
+                limit = vllm_config.additional_config.get("minicpmo_duplex_max_prefill_admissions") or 1
+                helper.lookahead = EncoderLookahead(helper, limit)
+                self.select_encoder_inputs = helper.lookahead.select
         self._minicpmo45_tokenizer_cache = helper.tokenizer
         if not mc.enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_sampling_graphs", False):
             self._sampling_graphs = UnitGraphs("text sampling", 4)
@@ -299,6 +307,14 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
         )
+
+    def compute_logits(self, hidden_states):
+        logits = super().compute_logits(hidden_states)
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        pipeline = getattr(helper, "lookahead", None)
+        if pipeline is not None and pipeline.selected:
+            pipeline.launch()
+        return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = self.thinker.load_weights(weights)
