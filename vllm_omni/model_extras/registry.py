@@ -131,6 +131,7 @@ from vllm_omni.model_extras.sensenova_u1 import (
     SENSENOVA_U1_EXTRA_BODY_PARAMS,
     SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
 )
+from vllm_omni.model_extras.sensenova_vision import build_x_to_text_prompt as build_sensenova_x_to_text_prompt
 from vllm_omni.model_extras.vace import (
     VACE_EXTRA_BODY_PARAMS,
     VACE_EXTRA_OUTPUT_PARAMS,
@@ -192,6 +193,7 @@ def default_x_to_text_prompt(
 
 _X_TO_TEXT_SPECS: dict[str, XToTextPromptBuilder] = {
     "bagel": build_bagel_x_to_text_prompt,
+    "sensenova_vision": build_sensenova_x_to_text_prompt,
     "hunyuan_image3": build_hunyuan_x_to_text_prompt,
     "mammoth_moda2": build_mammothmoda2_x_to_text_prompt,
 }
@@ -204,6 +206,13 @@ def get_x_to_text_model_family(model: str) -> str:
     config = get_hf_file_to_dict("config.json", model) or {}
     model_type = str(config.get("model_type", "")).lower()
     architectures = {str(value).lower() for value in (config.get("architectures") or [])}
+    # The released MoT checkpoint has an empty config.json.
+    if "omnisensenovavisionforconditionalgeneration" in architectures or (
+        not model_type
+        and not architectures
+        and str(model).rstrip("/").split("/")[-1].lower() == "sensenova-vision-7b-mot"
+    ):
+        return "sensenova_vision"
     if model_type == "bagel" or "bagelforconditionalgeneration" in architectures:
         return "bagel"
     if model_type == "hunyuan_image_3_moe" or any("hunyuanimage3" in value for value in architectures):
