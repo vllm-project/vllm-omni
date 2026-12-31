@@ -13,13 +13,41 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
 )
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import DuplexOptions
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import (
+    UnitSampler,
+    _distribution,
+    _full_distribution,
+)
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tool_sampling import SlotDecoder
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 SAMPLER = UnitSampler(0, 1, 2, 3, (10,), frozenset(range(4)))
 DECODER = SlotDecoder(4, 5, 6, 7, frozenset({8}), abort=9)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "logits,top_k,top_p",
+    [
+        ([1, 0, 0, 0, -torch.inf], 2, 0.8),  # Top-p splits the cutoff tie.
+        ([2, 1, 1, 1, 1, 1, -torch.inf], 2, 0.9),  # More ties than the compact buffer holds.
+        ([3, 1, 1, 0, -1, -torch.inf], 4, 0.86),  # Tie above the top-k cutoff.
+        ([1, -torch.inf, -torch.inf, -torch.inf, -torch.inf], 2, 0.8),
+        ([3, 2, 1, 0, -torch.inf], 2, 0.8),
+        ([1, 0, 0, 0, -torch.inf], -1, 0.8),
+        ([1, 0, 0, 0, -torch.inf], 0, 0.8),
+        ([1, 0, 0, 0, -torch.inf], 5, 0.8),
+        ([1, 0, 0, 0, -torch.inf], 2, 1.0),
+    ],
+)
+def test_top_p_distribution_matches_full_sort(dtype, logits, top_k, top_p):
+    scores = torch.tensor(logits, dtype=dtype)
+    options = DuplexOptions(temperature=1, top_k=top_k, top_p=top_p)
+    expected = _full_distribution(scores, options)
+    actual = _distribution(scores, options)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual[-1] == 0
 
 
 @pytest.fixture

@@ -6,7 +6,11 @@ import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import DuplexOptions
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import (
+    UnitSampler,
+    _distribution,
+    _full_distribution,
+)
 from vllm_omni.model_executor.models.minicpmo_5_5.graphs import UnitGraphs
 
 pytestmark = [pytest.mark.core_model, pytest.mark.nvidia_only]
@@ -28,6 +32,26 @@ def test_sampling_graph_preserves_draws_on_device():
         assert sampler.text(logits, options, history, (), replay, graphs) == token
         assert torch.equal(eager.get_state(), replay.get_state())
     assert len(graphs._graphs) == 1
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("vocab_size", [5, 248168])
+def test_sampling_graph_preserves_token_probabilities_with_changing_ties(vocab_size):
+    graphs = UnitGraphs("sampling ties test", 1)
+    options = DuplexOptions(temperature=1, top_k=2, top_p=0.8)
+    tied = torch.full((vocab_size,), -torch.inf, device="cuda")
+    tied[:4] = torch.tensor([1, 0, 0, 0])
+    untied = tied.clone()
+    untied[2:4] = -1
+    tie_overflow = tied.clone()
+    if vocab_size > 5:
+        tie_overflow[4:8] = 0
+    rows = (untied, tied, untied, tie_overflow, untied, tied)
+    expected = [_full_distribution(row, options) for row in rows]
+    for row, probs in zip(rows, expected, strict=True):
+        torch.testing.assert_close(_distribution(row, options, graphs), probs, rtol=0, atol=0)
+    assert len(graphs._graphs) == 1
+    assert not graphs._capture_disabled
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
