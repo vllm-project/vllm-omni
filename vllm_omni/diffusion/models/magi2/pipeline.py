@@ -541,6 +541,11 @@ class Magi2VideoPipeline(
             _pipeline_arg(od_config, "magi2_deterministic"),
             default=bool(getattr(od_config, "fa_deterministic", False)),
         )
+        npu_gdn_solve = _pipeline_arg(od_config, "magi2_npu_gdn_solve", False)
+        if not isinstance(npu_gdn_solve, bool):
+            raise ValueError("magi2_npu_gdn_solve must be a boolean")
+        if npu_gdn_solve and (not current_omni_platform.is_npu() or self.deterministic):
+            raise ValueError("magi2_npu_gdn_solve requires NPU and non-deterministic mode")
         from .weight_loading import flashinfer_precision
 
         self._moe_precision = flashinfer_precision(od_config)
@@ -653,7 +658,9 @@ class Magi2VideoPipeline(
             if self._encode_here:
                 from .text_encoder import Magi2TextEncoder
 
-                text_encoder = Magi2TextEncoder(str(root / "text_encoder"), dtype=torch.bfloat16)
+                text_encoder = Magi2TextEncoder(
+                    str(root / "text_encoder"), dtype=torch.bfloat16, npu_gdn_solve=npu_gdn_solve
+                )
                 if text_group is not None:
                     from vllm_omni.diffusion.distributed.text_encoder_tp import shard_text_encoder
 
