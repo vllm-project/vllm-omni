@@ -154,23 +154,26 @@ class PP2TickPlanner:
         self._prev_was_vae: bool = False
 
     def plan_tick(self, slots: Mapping[str, PP2RequestSlot]) -> PP2TickPlan:
-        """Compute the next synchronized :class:`PP2TickPlan` without mutating ``slots``."""
+        """Compute the next synchronized :class:`PP2TickPlan` without mutating ``slots``.
+
+        Selects the highest odd-phase ``TE_READY`` slot for Stage 1 DiT (draining
+        ``h_mid`` immediately), an even-phase ``TE_READY`` slot for Stage 0 DiT
+        under decoupled 1F1B ordering, earliest ``NEED_TE0``/``NEED_TE1`` slots
+        for TE piggybacking, trailing 1-stage VAE deferral/drain with online
+        safety flush, and zero-bubble TE/VAE decoupling.
+        """
         active = [s for s in slots.values() if not s.finished]
         if not active:
             return PP2TickPlan(tick_id=self.tick_id)
 
-        # Exclude DiT-completed requests awaiting deferred 1-stage VAE from DiT/TE scheduling.
         dit_pool = [s for s in active if not s.dit_finished]
 
-        # 1. Select Stage 1 DiT job (odd phase, TE_READY): always highest phase so
-        #    Stage 1 drains immediately and bounds live h_mid count to <= 2.
         d1_cands = [s for s in dit_pool if s.te_state == "TE_READY" and (s.phase % 2) == 1]
         stage1_dit: PP2RequestSlot | None = None
         if d1_cands:
             d1_cands.sort(key=lambda s: (-s.phase, s.admit_seq))
             stage1_dit = d1_cands[0]
 
-        # 2. Select Stage 0 DiT job (even phase, TE_READY) using decoupled 1F1B.
         d0_cands = [s for s in dit_pool if s.te_state == "TE_READY" and (s.phase % 2) == 0]
         stage0_dit: PP2RequestSlot | None = None
         if d0_cands:
@@ -196,14 +199,12 @@ class PP2TickPlanner:
                     pool0.sort(key=lambda s: (-(s.total_phases - s.phase), s.admit_seq))
                 stage0_dit = pool0[0]
 
-        # 3. Piggyback TE_0 (Stage 0) and TE_1 (Stage 1) for earliest waiting requests.
         te0_cands = sorted((s for s in dit_pool if s.te_state == "NEED_TE0"), key=lambda s: s.admit_seq)
         stage0_te = te0_cands[0] if te0_cands else None
 
         te1_cands = sorted((s for s in dit_pool if s.te_state == "NEED_TE1"), key=lambda s: s.admit_seq)
         stage1_te = te1_cands[0] if te1_cands else None
 
-        # 4. Trailing 1-stage VAE drain hiding with online-arrival safety flush.
         drain_max = self.drain_vae_1die_max
         deferred_pool = sorted(
             (s for s in active if s.dit_finished and s.vae_deferred and not s.vae_done),
@@ -238,7 +239,6 @@ class PP2TickPlanner:
         ):
             finish_vae_rid = deferred_pool[0].request_id
 
-        # 5. Zero-bubble TE / 2-die VAE decoupling when >= 2 TE_READY slots remain.
         if self.te_vae_decouple and stage0_dit is not None and stage1_dit is not None:
             n_te_ready_after = sum(
                 1
@@ -317,8 +317,7 @@ class PP2TickPlanner:
                     f"Invalid stage0_te_rid {plan.stage0_te_rid!r}: te_state={s.te_state!r}, phase={s.phase}"
                 )
 
-        if plan.stage1_dit_rid is not None:
-            assert plan.stage1_step_idx is not None
+        if plan.stage1_dit_rid is not None and plan.stage1_step_idx is not None:
             s = slots.get(plan.stage1_dit_rid)
             if s is None:
                 raise ValueError(f"Unknown stage1_dit_rid {plan.stage1_dit_rid!r}")
@@ -338,8 +337,7 @@ class PP2TickPlanner:
                     f"Final Stage 1 phase for {plan.stage1_dit_rid!r} must set either finish_vae_rid or defer_vae_rid"
                 )
 
-        if plan.stage0_dit_rid is not None:
-            assert plan.stage0_step_idx is not None
+        if plan.stage0_dit_rid is not None and plan.stage0_step_idx is not None:
             s = slots.get(plan.stage0_dit_rid)
             if s is None:
                 raise ValueError(f"Unknown stage0_dit_rid {plan.stage0_dit_rid!r}")

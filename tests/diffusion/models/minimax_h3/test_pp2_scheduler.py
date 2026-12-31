@@ -37,7 +37,7 @@ def _simulate_workload(
     num_steps: int = 6,
     config: PP2ScheduleConfig | None = None,
 ) -> dict[str, int]:
-    """Run a closed-loop simulation where the caller models shared-scheduler admission."""
+    """Run a closed-loop simulation modeling shared-scheduler admission and rank parity."""
     cfg = config or PP2ScheduleConfig()
     planner0 = PP2TickPlanner(cfg)
     planner1 = PP2TickPlanner(cfg)
@@ -50,7 +50,6 @@ def _simulate_workload(
     dual_dit_ticks = 0
     cross_die_deps = 0
     max_live_h_mid = 0
-    te_on_vae_ticks = 0
     drain_1die_count = 0
     mixed_vae_ticks = 0
     step_history: dict[str, list[tuple[int, int]]] = {}
@@ -72,12 +71,10 @@ def _simulate_workload(
         admit_up_to_concurrency()
         p0: PP2TickPlan = planner0.plan_tick(slots0)
         p1: PP2TickPlan = planner1.plan_tick(slots1)
-        # Bit-identical planning across both mirrored ranks.
         assert p0 == p1
         if p0.is_empty:
             break
 
-        # Verify stage isolation and zero-staleness ordering.
         if p0.stage0_dit_rid is not None:
             assert p0.stage0_dit_rid != p0.stage1_dit_rid
             s0 = slots0[p0.stage0_dit_rid]
@@ -96,8 +93,6 @@ def _simulate_workload(
             dual_dit_ticks += 1
         if p0.has_cross_die_dep:
             cross_die_deps += 1
-        if p0.finish_vae_rid is not None and (p0.stage0_te_rid is not None or p0.stage1_te_rid is not None):
-            te_on_vae_ticks += 1
         if p0.finish_vae_rid is not None and p0.drain_1die_vae_rids:
             mixed_vae_ticks += 1
         drain_1die_count += len(p0.drain_1die_vae_rids)
@@ -122,7 +117,6 @@ def _simulate_workload(
         "dual_dit_ticks": dual_dit_ticks,
         "cross_die_deps": cross_die_deps,
         "max_live_h_mid": max_live_h_mid,
-        "te_on_vae_ticks": te_on_vae_ticks,
         "drain_1die_count": drain_1die_count,
         "mixed_vae_ticks": mixed_vae_ticks,
     }
@@ -130,6 +124,7 @@ def _simulate_workload(
 
 @pytest.mark.parametrize("num_requests", [1, 2, 5, 10, 15, 20])
 def test_decoupled_1f1b_hits_exact_lower_bound_and_bounds_h_mid(num_requests):
+    """Verify exact 6*N+1 tick lower bound, <=2 h_mid residency, and ramp-up-only deps."""
     stats = _simulate_workload(num_requests=num_requests, concurrency=5, num_steps=6)
     expected_min_ticks = 6 * num_requests + 1 if num_requests >= 2 else 12
     assert stats["dit_ticks"] == expected_min_ticks
@@ -137,7 +132,6 @@ def test_decoupled_1f1b_hits_exact_lower_bound_and_bounds_h_mid(num_requests):
     assert stats["mixed_vae_ticks"] == 0
     if num_requests == 15:
         assert stats["dual_dit_ticks"] == 89
-        # Only cold-start ramp-up ticks (before 3 prompts are TE_READY) can incur a dep.
         assert stats["cross_die_deps"] <= 2
         assert stats["drain_1die_count"] >= 1
         no_defer = _simulate_workload(
@@ -152,6 +146,7 @@ def test_decoupled_1f1b_hits_exact_lower_bound_and_bounds_h_mid(num_requests):
 
 
 def test_drain_1die_and_2die_finish_vae_are_mutually_exclusive():
+    """Verify 1-die VAE drain defers a finishing Stage 1 slot instead of mixing VAE modes."""
     planner = PP2TickPlanner(PP2ScheduleConfig(q_dit=3, drain_vae_1die_max=2))
     slots = {
         "req-0": PP2RequestSlot(
@@ -177,9 +172,9 @@ def test_drain_1die_and_2die_finish_vae_are_mutually_exclusive():
 
 
 def test_deferred_vae_flushes_safely_when_new_online_request_arrives():
+    """Verify a deferred tail VAE flushes via 2-die finish when fresh requests arrive."""
     cfg = PP2ScheduleConfig(q_dit=3, drain_vae_1die_max=2)
     planner = PP2TickPlanner(cfg)
-    # Tail state: req-0 on final Stage-1 phase while req-1 has 1 Stage-0 tick left.
     slots = {
         "req-0": PP2RequestSlot("req-0", 0, num_steps=2, te_state="TE_READY", phase=3),
         "req-1": PP2RequestSlot("req-1", 1, num_steps=2, te_state="TE_READY", phase=2),
@@ -190,10 +185,8 @@ def test_deferred_vae_flushes_safely_when_new_online_request_arrives():
     planner.commit_tick(p0, slots)
     assert slots["req-0"].vae_deferred and not slots["req-0"].vae_done
 
-    # Shared scheduler admits a burst of fresh requests, pushing rem_d0_after > drain_vae_1die_max.
     for i in range(2, 5):
         slots[f"req-{i}"] = PP2RequestSlot(f"req-{i}", i, num_steps=6, te_state="TE_READY", phase=0)
-    # Tick p1 completes req-1's inline 2-die VAE; tick p2 safety-flushes deferred req-0.
     p1 = planner.plan_tick(slots)
     assert p1.finish_vae_rid == "req-1"
     planner.commit_tick(p1, slots)
@@ -204,10 +197,10 @@ def test_deferred_vae_flushes_safely_when_new_online_request_arrives():
 
 
 def test_commit_tick_rejects_replayed_plan_and_wrong_step_without_mutation():
+    """Verify stale tick_id and same-parity step replays raise ValueError with zero mutation."""
     planner = PP2TickPlanner()
     slots = {"req-0": PP2RequestSlot("req-0", 0, num_steps=3, te_state="TE_READY", phase=0)}
 
-    # Advance req-0 from phase 0 -> phase 2 (same even parity as phase 0).
     p0 = planner.plan_tick(slots)
     assert p0.tick_id == 0 and p0.stage0_step_idx == 0
     planner.commit_tick(p0, slots)
@@ -217,18 +210,15 @@ def test_commit_tick_rejects_replayed_plan_and_wrong_step_without_mutation():
     assert slots["req-0"].phase == 2 and planner.tick_id == 2
 
     before = _snapshot(planner, slots)
-    # 1. Exact replay of stale phase-0 plan fails on tick_id.
     with pytest.raises(ValueError, match="tick_id"):
         planner.commit_tick(p0, slots)
     assert _snapshot(planner, slots) == before
 
-    # 2. Replaying phase-0 step_idx with a forged current tick_id still fails on exact phase check.
     forged_even = replace(p0, tick_id=planner.tick_id)
     with pytest.raises(ValueError, match="expected phase 0"):
         planner.commit_tick(forged_even, slots)
     assert _snapshot(planner, slots) == before
 
-    # 3. Same check for odd phase: advance to phase 3 and reject replayed stage1_step_idx=0.
     p2 = planner.plan_tick(slots)
     planner.commit_tick(p2, slots)
     assert slots["req-0"].phase == 3 and planner.tick_id == 3
@@ -240,6 +230,7 @@ def test_commit_tick_rejects_replayed_plan_and_wrong_step_without_mutation():
 
 
 def test_commit_tick_validation_is_atomic_before_mutating_any_slot():
+    """Verify earlier valid TE/DiT entries stay untouched when a later plan field is invalid."""
     planner = PP2TickPlanner()
     slots = {
         "te1": PP2RequestSlot("te1", 0, num_steps=3, te_state="NEED_TE1", phase=0),
@@ -248,7 +239,6 @@ def test_commit_tick_validation_is_atomic_before_mutating_any_slot():
         "d0": PP2RequestSlot("d0", 3, num_steps=3, te_state="TE_READY", phase=2),
     }
     before = _snapshot(planner, slots)
-    # te1, te0, and d1 are all valid, while d0 carries stale step_idx=0 (phase 0 != phase 2).
     bad_plan = PP2TickPlan(
         tick_id=0,
         stage1_te_rid="te1",
@@ -260,11 +250,11 @@ def test_commit_tick_validation_is_atomic_before_mutating_any_slot():
     )
     with pytest.raises(ValueError, match="expected phase 0"):
         planner.commit_tick(bad_plan, slots)
-    # Earlier valid TE/DiT slots must not be partially mutated.
     assert _snapshot(planner, slots) == before
 
 
 def test_commit_tick_rejects_structural_and_vae_violations_atomically():
+    """Verify conflicting stages, missing step indices, and invalid VAE plans fail atomically."""
     planner = PP2TickPlanner()
     slots = {
         "r0": PP2RequestSlot("r0", 0, num_steps=2, te_state="TE_READY", phase=4, vae_deferred=True, vae_done=False),
@@ -275,11 +265,9 @@ def test_commit_tick_rejects_structural_and_vae_violations_atomically():
     before = _snapshot(planner, slots)
 
     bad_plans = [
-        # Same rid on both DiT stages.
         PP2TickPlan(tick_id=0, stage0_dit_rid="r1", stage0_step_idx=1, stage1_dit_rid="r1", stage1_step_idx=1),
-        # Missing step_idx pairing.
+        PP2TickPlan(tick_id=0, stage0_te_rid="r2", stage1_te_rid="r2"),
         PP2TickPlan(tick_id=0, stage1_dit_rid="r1", stage1_step_idx=None),
-        # Mixed 2-die finish and 1-die drain VAE.
         PP2TickPlan(
             tick_id=0,
             stage1_dit_rid="r1",
@@ -287,20 +275,23 @@ def test_commit_tick_rejects_structural_and_vae_violations_atomically():
             finish_vae_rid="r1",
             drain_1die_vae_rids=("r0",),
         ),
-        # Stage 0 DiT and 1-die drain VAE cannot share Stage 0 in the same tick.
         PP2TickPlan(
             tick_id=0,
             stage0_dit_rid="r3",
             stage0_step_idx=0,
             drain_1die_vae_rids=("r0",),
         ),
-        # Wrong TE state (r2 is NEED_TE0, not NEED_TE1).
+        PP2TickPlan(
+            tick_id=0,
+            stage1_dit_rid="r1",
+            stage1_step_idx=1,
+            finish_vae_rid="r1",
+            defer_vae_rid="r1",
+        ),
+        PP2TickPlan(tick_id=0, drain_1die_vae_rids=("r0", "r0")),
         PP2TickPlan(tick_id=0, stage1_te_rid="r2"),
-        # Deferring a request that is not completing Stage 1 on this tick.
         PP2TickPlan(tick_id=0, defer_vae_rid="r2"),
-        # Finishing VAE on an unfinished request that is not completing Stage 1 on this tick.
         PP2TickPlan(tick_id=0, finish_vae_rid="r2"),
-        # Final Stage 1 phase without finish_vae_rid or defer_vae_rid cannot skip VAE.
         PP2TickPlan(tick_id=0, stage1_dit_rid="r1", stage1_step_idx=1),
     ]
     for bad in bad_plans:
@@ -310,6 +301,7 @@ def test_commit_tick_rejects_structural_and_vae_violations_atomically():
 
 
 def test_config_and_slot_validation():
+    """Verify invalid config and slot bounds fail fast on construction."""
     with pytest.raises(ValueError, match="q_dit"):
         PP2ScheduleConfig(q_dit=0)
     with pytest.raises(ValueError, match="drain_vae_1die_max"):
