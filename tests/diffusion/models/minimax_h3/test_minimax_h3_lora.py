@@ -940,7 +940,7 @@ def test_h3_turbo_binds_the_adaln_projections_only_for_artifacts_that_carry_them
     manager._max_lora_rank = 128
     manager._resident_lora_device = None
 
-    pattern = lora_module._TURBO_ADALN_TARGET_PATTERN if with_adaln else lora_module._TURBO_TARGET_PATTERN
+    pattern = lora_module._turbo_target_pattern("transformer", with_adaln=with_adaln)
     manager._replace_layers_with_lora(PEFTHelper.from_dict({"r": 128, "lora_alpha": 128, "target_modules": pattern}))
 
     adaln = {name for name in manager._lora_modules if name.endswith("adaln_proj.linear")}

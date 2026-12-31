@@ -185,16 +185,21 @@ _TURBO_EXPECTED_RAW_TARGETS = frozenset(
 _TURBO_EXPECTED_ADALN_RAW_TARGETS = frozenset(
     [*(f"transformer_blocks.{block_index}.adaln_proj.linear" for block_index in range(50)), "norm_out.linear"]
 )
-_TURBO_TARGET_PATTERN = (
-    r"^transformer\.(?:token_refiner\.blocks|blocks)\.\d+\."
-    r"(?:attn\.(?:to_q|to_k|to_v|out_proj)|mlp\.(?:fc1|fc2))$"
+_TURBO_DIT_TARGET = (
+    r"(?:token_refiner\.blocks|blocks)\.\d+\."
+    r"(?:attn\.(?:to_q|to_k|to_v|out_proj)|mlp\.(?:fc1|fc2))"
 )
-# Only an artifact that carries the AdaLN pairs asks the manager to wrap those
-# projections; every other artifact leaves them as plain layers.
-_TURBO_ADALN_TARGET_PATTERN = (
-    rf"(?:{_TURBO_TARGET_PATTERN}|^transformer\.(?:blocks\.\d+|final_layer)\.adaln_proj\.linear$)"
-)
+_TURBO_DIT_ADALN_TARGET = r"(?:blocks\.\d+|final_layer)\.adaln_proj\.linear"
 
+
+def _turbo_target_pattern(component: str, *, with_adaln: bool = False) -> str:
+    target = _TURBO_DIT_TARGET
+    if with_adaln:
+        target = rf"(?:{target}|{_TURBO_DIT_ADALN_TARGET})"
+    return rf"^{component}\.{target}$"
+
+
+_TURBO_TARGET_PATTERN = _turbo_target_pattern("transformer")
 _TURBO_WEIGHTS_MAPPER = WeightsMapper(
     orig_to_new_substr={
         "token_refiner.refiner_blocks.": "token_refiner.blocks.",
@@ -414,7 +419,6 @@ def load_minimax_h3_turbo_lora(
                 f"{spec.filename} is a Ref2VA Turbo artifact; start the server with "
                 f"--task-type ref2va, or use a combined server"
             )
-        dit_component = "transformers_ref" if partition == "combined" and spec.task_family == "ref2v" else "transformer"
         if unsupported_offload_mode is not None:
             raise ValueError(f"MiniMax-H3 Turbo dynamic LoRA does not support {unsupported_offload_mode}")
 
@@ -438,15 +442,25 @@ def load_minimax_h3_turbo_lora(
             spec.alpha / spec.rank,
         )
 
-    # In combined mode qualify both families. Relative FL names would also
-    # match Ref layers after they have been wrapped by an earlier adapter.
+    # Layer matching always uses full paths. Only combined servers need
+    # qualified weights to avoid matching the other DiT's existing wrappers.
+    component = "transformer"
+    weight_prefix = ""
+    weights_mapper = _TURBO_WEIGHTS_MAPPER
+    if partition == "combined":
+        if spec.task_family == "ref2v":
+            component = "transformers_ref"
+        weight_prefix = f"{component}."
+        weights_mapper = WeightsMapper(
+            orig_to_new_substr=_TURBO_WEIGHTS_MAPPER.orig_to_new_substr,
+            orig_to_new_prefix={root: weight_prefix + root for root in ("blocks.", "token_refiner.", "final_layer.")},
+        )
+
     peft_helper = PEFTHelper.from_dict(
         {
             "r": spec.rank,
             "lora_alpha": spec.alpha,
-            "target_modules": (_TURBO_ADALN_TARGET_PATTERN if converted.adaln else _TURBO_TARGET_PATTERN).replace(
-                "^transformer", "^" + dit_component
-            ),
+            "target_modules": _turbo_target_pattern(component, with_adaln=bool(converted.adaln)),
         }
     )
     lora_model = LoRAModel.from_lora_tensors(
@@ -455,22 +469,12 @@ def load_minimax_h3_turbo_lora(
         peft_helper=peft_helper,
         device="cpu",
         dtype=dtype,
-        weights_mapper=WeightsMapper(
-            orig_to_new_substr=dict(_TURBO_WEIGHTS_MAPPER.orig_to_new_substr),
-            orig_to_new_prefix={
-                "blocks.": f"{dit_component}.blocks.",
-                "token_refiner.": f"{dit_component}.token_refiner.",
-                "final_layer.": f"{dit_component}.final_layer.",
-            },
-        )
-        if partition == "combined"
-        else _TURBO_WEIGHTS_MAPPER,
+        weights_mapper=weights_mapper,
     )
     # ``from_lora_tensors`` gave every module the rank-128 pairs' rank and
     # scaling. The AdaLN pairs carry their own.
     for module_name, (rank, alpha) in converted.adaln.items():
-        target_name = f"{dit_component}.{module_name}" if partition == "combined" else module_name
-        weights = lora_model.loras[target_name]
+        weights = lora_model.loras[weight_prefix + module_name]
         weights.rank = rank
         weights.lora_alpha = alpha
         weights.scaling = alpha / rank
