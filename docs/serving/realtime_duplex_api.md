@@ -677,11 +677,12 @@ This switch moves vision and audio encoding to the Talker and vocoder GPU
 to leave more room for the language model's KV cache on GPU 0. When enabled,
 `MiniCPMO55DuplexPlugin.configure_resolved_stages` clears Stage 0's `devices`
 so it inherits both visible devices while keeping TP at one, enables
-`minicpmo_duplex_encoder_lookahead` by default, adjusts the default Stage 0/1/2
-memory fractions (`0.94` / `0.15` / `0.40`), sets the E/PD context/batch
-defaults (`max_model_len: 32768`, `max_num_batched_tokens: 2048`, up to two
-prefill admissions per step), and populates the extended audio graph cache
-buckets. Any setting explicitly overridden in `--stage-overrides` (for example,
+`minicpmo_duplex_encoder_lookahead` by default and allows up to two prefill
+admissions per step. It sets the default Talker and vocoder memory fractions
+to `0.15` and `0.40` on GPU 1 and extends the audio graph cache buckets.
+The selected deployment still controls the Thinker's context length, token
+budget and GPU memory fraction, including the larger H200 context.
+Any setting explicitly overridden in `--stage-overrides` (for example,
 `"minicpmo_duplex_encoder_lookahead": false` to disable lookahead, or scaled
 `gpu_memory_utilization` values on an L20X pair) is preserved. The Thinker
 loads the weights on GPU 0 before moving the encoders, so initial loading

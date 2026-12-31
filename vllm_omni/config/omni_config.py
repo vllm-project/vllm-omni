@@ -2092,9 +2092,7 @@ class BaseVllmOmniStageConfig:
 
     @property
     def compilation_config_overridden(self) -> bool:
-        return (
-            getattr(self, "_compilation_config_overridden", False) or "compilation_config" in self.cli_overridden_fields
-        )
+        return getattr(self, "_compilation_config_overridden", False)
 
     @property
     def stage_id(self) -> int:

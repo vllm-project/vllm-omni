@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.resolver import _flatten_stage_overrides
 from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
@@ -19,7 +20,9 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO5
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _resolve_stages(monkeypatch, stage_overrides=None, *, session_mode=None, local_full_pipeline=True):
+def _resolve_stages(
+    monkeypatch, stage_overrides=None, *, session_mode=None, local_full_pipeline=True, deploy_name=None
+):
     if session_mode is None:
         monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
     else:
@@ -33,7 +36,7 @@ def _resolve_stages(monkeypatch, stage_overrides=None, *, session_mode=None, loc
         "checkpoint",
         trust_remote_code=True,
         cli_overrides=cli_overrides,
-        deploy_config_path=None,
+        deploy_config_path=get_deploy_config_path(deploy_name) if deploy_name else None,
     )
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
     plugin.configure_pipeline(structured.pipeline_config)
@@ -99,13 +102,39 @@ def test_split_encoders_switch_preserves_explicit_overrides(monkeypatch):
     assert extra["minicpmo_duplex_max_prefill_admissions"] == 1
 
 
+def test_split_preserves_explicit_speech_memory_even_when_equal_to_defaults(monkeypatch):
+    stages = _resolve_stages(
+        monkeypatch,
+        {
+            "0": {"additional_config": {"minicpmo_duplex_split_encoders": True}},
+            "1": {"gpu_memory_utilization": 0.25},
+            "2": {"gpu_memory_utilization": 0.58},
+        },
+    ).stage_configs
+    assert [_project_omni_stage_engine_args(s)["gpu_memory_utilization"] for s in stages[1:]] == [0.25, 0.58]
+
+
+def test_split_encoders_preserves_h200_thinker_budget(monkeypatch):
+    stages = _resolve_stages(
+        monkeypatch,
+        {"0": {"additional_config": {"minicpmo_duplex_split_encoders": True}}},
+        deploy_name="minicpmo_5_5_h200.yaml",
+    ).stage_configs
+    thinker = _project_omni_stage_engine_args(stages[0])
+    assert stages[0].runtime_config.devices is None
+    assert thinker["max_model_len"] == 98304
+    assert thinker["max_num_batched_tokens"] == 8192
+    assert thinker["gpu_memory_utilization"] == 0.91
+    assert [stage.cache_config.gpu_memory_utilization for stage in stages[1:]] == [0.15, 0.40]
+
+
 def test_ordinary_duplex_keeps_encoders_on_thinker(monkeypatch):
     structured = _resolve_stages(monkeypatch)
     stages = structured.stage_configs
     assert [stage.runtime_config.devices for stage in stages] == ["0", "1", "1"]
-    assert [stage.cache_config.gpu_memory_utilization for stage in stages] == [0.91, 0.25, 0.58]
-    assert stages[0].scheduler_config.max_model_len == 98304
-    assert stages[0].scheduler_config.max_num_batched_tokens == 8192
+    assert [stage.cache_config.gpu_memory_utilization for stage in stages] == [0.94, 0.25, 0.58]
+    assert stages[0].scheduler_config.max_model_len == 32768
+    assert stages[0].scheduler_config.max_num_batched_tokens == 2048
     extra = stages[0].runtime_config.additional_config
     assert not extra.get("minicpmo_duplex_split_encoders")
     assert "minicpmo_duplex_encoder_lookahead" not in extra

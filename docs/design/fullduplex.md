@@ -2937,8 +2937,10 @@ The [experimental E/PD layout](../serving/realtime_duplex_api.md#minicpm-o-55)
 is enabled as a Stage 0 switch (`minicpmo_duplex_split_encoders: true`) on the
 standard `minicpmo_5_5.yaml`, keeping one Stage 0 process and one
 language-model rank. `MiniCPMO55DuplexPlugin.configure_resolved_stages` clears
-Stage 0's `devices` so it inherits both visible GPUs and applies the split
-memory/batching defaults unless explicitly overridden. The shared in-process
+Stage 0's default `devices` so it inherits both visible GPUs. The deployment
+retains its Thinker memory budget, context length and token limit. The split
+adjusts the colocated speech stages' memory budgets and prefill admission
+limit unless explicitly overridden. The shared in-process
 split runtime and lookahead helper live in `minicpmo_4_5/duplex/epd.py` and
 `MiniCPMO45Stage0DuplexRuntime`. With `minicpmo_duplex_split_encoders`, the
 vision and streaming audio towers, their projections and the streaming audio
@@ -2952,11 +2954,17 @@ inputs during memory profiling.
 Enabling `minicpmo_duplex_split_encoders` defaults
 `minicpmo_duplex_encoder_lookahead` to true when early CPU preprocessing and
 synchronous scheduling are active. Stage 0 selects up to one prefill batch of
-**waiting** updates after each scheduling pass. It launches their encoding
-after submitting the current batch's logits. Both towers retain their original
-stream on GPU 1. Copies use a separate destination stream on GPU 0. Prefill
-joins the transfer event and records the consuming stream before using the
-embeddings. The hook never changes admission. It refreshes evicted CPU jobs for
+**waiting** updates after each scheduling pass. At selection time, the current
+prefill may still own all the pending embeddings. Stage 0 starts CPU frame
+preparation for the next batch immediately. After submitting the current
+batch's logits, it counts the slots that are now free and launches at most
+that many updates. A decode step that frees no slots in a full batch leaves
+the prepared frames cached and the streaming audio state untouched.
+
+Both towers retain their original stream on GPU 1. Copies use a separate
+destination stream on GPU 0. Prefill joins the transfer event and records
+the consuming stream before using the embeddings. The hook never changes
+admission. It refreshes evicted CPU jobs for
 the selected batch in the existing bounded frame cache. When submitting the
 encoders, it peeks each running frame job for up to 4 ms without evicting it on
 timeout, so unfinished frames stay cached for scheduled prefill.

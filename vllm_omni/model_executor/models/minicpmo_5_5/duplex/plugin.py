@@ -41,19 +41,9 @@ logger = init_logger(__name__)
 
 _AUDIO_UNIT_SAMPLES = 16000
 _EPD_AUDIO_CACHE_BUCKETS = (250, 500, 750, 900, *range(950, 1401, 50))
-_DEFAULT_DUPLEX_STAGE_MEMORY = {"llm": 0.91, "tts": 0.25, "code2wav": 0.58}
-_EPD_STAGE_MEMORY = {"llm": 0.94, "tts": 0.15, "code2wav": 0.40}
-_DEFAULT_DUPLEX_MAX_BATCHED_TOKENS = 8192
-_EPD_MAX_BATCHED_TOKENS = 2048
-_DEFAULT_DUPLEX_MAX_MODEL_LEN = 98304
-_EPD_MAX_MODEL_LEN = 32768
+# Only the speech GPU shares its budget with the relocated towers.
+_EPD_SPEECH_MEMORY = {"tts": (0.25, 0.15), "code2wav": (0.58, 0.40)}
 _EPD_MAX_PREFILL_ADMISSIONS = 2
-
-
-def _mark_explicit_field(config: object, field_name: str) -> None:
-    explicit = getattr(config, "_omni_explicit_fields", None)
-    if isinstance(explicit, frozenset) and field_name not in explicit:
-        object.__setattr__(config, "_omni_explicit_fields", explicit | {field_name})
 
 
 def vision_slots(grid: tuple[int, int]) -> int:
@@ -203,7 +193,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
                 raise ValueError("MiniCPM-o encoder lookahead requires minicpmo_duplex_early_cpu_preprocessing")
         elif lookahead is None:
             extra[ENCODER_LOOKAHEAD_CONFIG_KEY] = early and not async_scheduling
-        overridden = getattr(thinker, "cli_overridden_fields", frozenset())
+        overridden = thinker.cli_overridden_fields
         if (thinker.runtime_config.devices or "").strip() == "0" and "devices" not in overridden:
             thinker.runtime_config.devices = None
         if (
@@ -216,31 +206,17 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         hf_overrides.setdefault("duplex_audio_encoder_cuda_graph_cache_buckets", list(_EPD_AUDIO_CACHE_BUCKETS))
         thinker.model_config.hf_overrides = hf_overrides
         sched = thinker.scheduler_config
-        if (
-            sched.max_num_batched_tokens == _DEFAULT_DUPLEX_MAX_BATCHED_TOKENS
-            and "max_num_batched_tokens" not in overridden
-            and (sched.max_num_seqs or 0) <= _EPD_MAX_BATCHED_TOKENS
-        ):
-            sched.max_num_batched_tokens = _EPD_MAX_BATCHED_TOKENS
-            sched.max_num_encoder_input_tokens = _EPD_MAX_BATCHED_TOKENS
-            sched.encoder_cache_size = _EPD_MAX_BATCHED_TOKENS
-            _mark_explicit_field(sched, "max_num_batched_tokens")
-        if sched.max_model_len == _DEFAULT_DUPLEX_MAX_MODEL_LEN and "max_model_len" not in overridden:
-            sched.max_model_len = _EPD_MAX_MODEL_LEN
-            _mark_explicit_field(sched, "max_model_len")
-        for stage in stages:
-            role = stage.model_stage
-            if role not in _EPD_STAGE_MEMORY:
-                continue
-            if role != "llm" and (not local_full_pipeline or (stage.runtime_config.devices or "").strip() != "1"):
-                continue
-            stage_overridden = getattr(stage, "cli_overridden_fields", frozenset())
-            if (
-                stage.cache_config.gpu_memory_utilization == _DEFAULT_DUPLEX_STAGE_MEMORY[role]
-                and "gpu_memory_utilization" not in stage_overridden
-            ):
-                stage.cache_config.gpu_memory_utilization = _EPD_STAGE_MEMORY[role]
-                _mark_explicit_field(stage.cache_config, "gpu_memory_utilization")
+        if local_full_pipeline:
+            for stage in stages:
+                budgets = _EPD_SPEECH_MEMORY.get(stage.model_stage)
+                if budgets is None or (stage.runtime_config.devices or "").strip() != "1":
+                    continue
+                default, split = budgets
+                if (
+                    stage.cache_config.gpu_memory_utilization == default
+                    and "gpu_memory_utilization" not in stage.cli_overridden_fields
+                ):
+                    stage.cache_config.gpu_memory_utilization = split
         logger.info(
             "MiniCPM-o 5.5 E/PD split enabled: Stage 0 devices=%s, lookahead=%s, "
             "max_prefill_admissions=%s, max_model_len=%s, max_num_batched_tokens=%s",

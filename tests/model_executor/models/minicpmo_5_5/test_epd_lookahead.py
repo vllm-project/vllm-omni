@@ -89,6 +89,31 @@ def test_lookahead_batches_and_joins_once(pipeline):
     assert not pipeline.pending
 
 
+@pytest.mark.parametrize("consume_current", [True, False])
+def test_lookahead_refills_only_slots_freed_by_current_prefill(pipeline, consume_current):
+    pipeline.limit = 1
+    first = _input(pipeline)
+    following = _input(pipeline, "b", frames=["next"])
+    pipeline.select([("r1", first)])
+    pipeline.launch()
+    current = pipeline.pending["a"]
+
+    # The scheduler selects waiting inputs before model preprocessing consumes the current batch.
+    pipeline.select([("r2", following)])
+    if consume_current:
+        pipeline.consume(current.state, (5, 3), current.waveform)
+    pipeline.launch()
+
+    if consume_current:
+        assert set(pipeline.pending) == {"b"}
+        assert pipeline.runtime._streaming_audio_feature.call_count == 2
+        assert pipeline.vision(following["duplex"]) is not None
+    else:
+        assert pipeline.pending == {"a": current}
+        assert pipeline.runtime._streaming_audio_feature.call_count == 1
+        assert ("b", 5, 3) in pipeline.runtime._early_vision_frames
+
+
 @pytest.mark.parametrize("cause", ["epoch", "seq", "pcm", "frames"])
 def test_mismatch_never_replays_advanced_audio(pipeline, cause):
     buf = _input(pipeline, frames=["x"])
