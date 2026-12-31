@@ -1338,11 +1338,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             or not request.resumable
         ):
             return False
-        if hasattr(coordinator, "reset_segment_readiness"):
-            coordinator.reset_segment_readiness(request.request_id)
-        else:
-            coordinator.segment_finished_req_ids.discard(request.request_id)
-            coordinator.requests_with_ready_chunks.discard(request.request_id)
+        coordinator.reset_segment_readiness(request.request_id)
         self._resume_chunk_receivers.add(request.request_id)
         request._omni_waiting_native_prompt = True
         request.status = RequestStatus.WAITING
