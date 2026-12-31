@@ -12,7 +12,7 @@ from functools import lru_cache, partial
 from math import gcd
 from threading import Lock
 from types import MethodType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import onnxruntime
@@ -72,6 +72,10 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
 from vllm_omni.transformers_utils.repo_utils import hf_api
 from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache, get_speaker_cache
+
+if TYPE_CHECKING:
+    from vllm_omni.model_executor.models.cosyvoice3.stage0_reference import ReferenceEncoder
+
 
 logger = init_logger(__name__)
 
@@ -935,6 +939,8 @@ class CosyVoice3Model(
         self.model_dir = model_dir
         self.model = None
         if self.model_stage == "cosyvoice3_talker":
+            self._stage0_reference_enabled = _stage0_enabled(self.config, vllm_config.model_config)
+            self._reference_encoder: ReferenceEncoder | None = None
             # Encoder entries outlive individual steps. Only prefill rows are
             # carried from embed_input_ids to make_omni_output for this step.
             self._encoded_conditioning: dict[int, tuple] = {}
@@ -1311,15 +1317,45 @@ class CosyVoice3Model(
         else:
             raise RuntimeError(f"compute_logits is only valid for {self.model_stage}.")
 
+    def _build_reference_encoder(self) -> ReferenceEncoder:
+        from .stage0_reference import ReferenceEncoder
+
+        # The worker owns this instance. Do not populate the frontend's
+        # process-wide S3 cache: releasing the profiling encoder must also
+        # release its model weights, not just the graph pools.
+        model, _, _ = CosyVoice3MultiModalProcessor._load_s3_model()
+        path = os.path.join(self.model_dir, self.config.campplus_onxx_path)
+        return ReferenceEncoder(model, path, max_num_seqs=self._max_num_seqs)
+
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self) -> None:
+        """Account for the reference encoder during KV sizing and warmup."""
+        if self.model_stage != "cosyvoice3_talker" or not self._stage0_reference_enabled:
+            return
+        if self._reference_encoder is not None:
+            return
+        try:
+            self._reference_encoder = self._build_reference_encoder()
+        except Exception as exc:
+            # The frontend has already selected the raw-waveform input
+            # contract. Silently falling back here would not produce the
+            # frontend conditioning fields. Fail startup before accepting
+            # requests; the existing config opt-out restores that path.
+            raise RuntimeError(
+                "CosyVoice3 Stage 0 reference encoder startup failed. "
+                "Set hf_overrides.cosyvoice3_stage0_reference=false to use frontend extraction."
+            ) from exc
+
+    def release_auxiliary_graphs(self) -> None:
+        """Drop the temporary profiling encoder before final KV allocation."""
+        if self.model_stage == "cosyvoice3_talker":
+            self._reference_encoder = None
+
     def _encode_references(self, waves):
-        if getattr(self, "_reference_encoder", None) is None:
-            from .stage0_reference import ReferenceEncoder
-
-            model, _, _ = CosyVoice3MultiModalProcessor._ensure_s3_model()
-            path = os.path.join(self.model_dir, self.config.campplus_onxx_path)
-            self._reference_encoder = ReferenceEncoder(model, path, max_num_seqs=self._max_num_seqs)
-
-        return self._reference_encoder.run([wave.reshape(-1) for wave in waves])
+        encoder = self._reference_encoder
+        if encoder is None:
+            raise RuntimeError("CosyVoice3 Stage 0 reference encoder was not initialized at startup")
+        return encoder.run([wave.reshape(-1) for wave in waves])
 
     def embed_multimodal(self, **kwargs: object):
         if self.model_stage == "cosyvoice3_talker":
