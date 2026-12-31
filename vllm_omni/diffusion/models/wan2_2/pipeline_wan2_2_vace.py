@@ -36,6 +36,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     load_wan_weights_with_optional_gate,
     refresh_cache_for_denoise_schedule,
     resolve_wan_boundary_ratio,
+    resolve_wan_flow_shift,
     resolve_wan_transformer_quant_config,
     retrieve_latents,
 )
@@ -712,7 +713,8 @@ class Wan22VACEPipeline(Wan22Pipeline, SupportImageInput):
 
         # Set up scheduler
         if self._sample_solver == "unipc":
-            self.scheduler.set_timesteps(num_inference_steps, device=device, shift=self._flow_shift)
+            flow_shift = resolve_wan_flow_shift(req.requests[0], self.od_config)
+            self.scheduler.set_timesteps(num_inference_steps, device=device, shift=flow_shift)
         else:
             self.scheduler.set_timesteps(num_inference_steps, device=device)
         timesteps = self.scheduler.timesteps
