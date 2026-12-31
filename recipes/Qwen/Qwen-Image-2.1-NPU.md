@@ -270,7 +270,7 @@ median latency over 3 steady-state runs after 1 warmup:
 | T2I | 1 card | `none` | 4.0 | 0 / 50 | 39.15 s / 39.18 s | 1.00x | 40972 | — | — |
 | T2I | 1 card | `rdt=0.24` (default) | 4.0 | 35 / 50 | **12.85 s / 12.88 s** | **3.04x** | 40855 | 27.88 | 0.9334 |
 | T2I | 1 card | `rdt=0.12` | 4.0 | 33 / 50 | **14.36 s / 14.38 s** | **2.72x** | 41055 | 24.61 | 0.9116 |
-| T2I | 1 card | `none` | 1.0 | 0 / 50 | 19.78 s / 19.80 s | 1.00x | 40972 | — | — |
+| T2I | 1 card | `none` | 1.0 | 0 / 50 | 19.78 s* / 19.80 s | 1.00x | 40972 | — | — |
 | T2I | 1 card | `rdt=0.24` (default) | 1.0 | 35 / 50 | **6.60 s / 6.63 s** | **2.99x** | 40995 | 27.43 | 0.9370 |
 | T2I | 1 card | `rdt=0.12` | 1.0 | 33 / 50 | **7.35 s / 7.37 s** | **2.69x** | 41055 | 30.85 | 0.9649 |
 | Image Edit | 1 card | `none` | 1.0 | 0 / 50 | 24.62 s / 24.67 s | 1.00x | 41581 | — | — |
@@ -283,6 +283,11 @@ median latency over 3 steady-state runs after 1 warmup:
 | T2I | 2 cards (`sp=2`) | `rdt=0.24` (default) | 1.0 | 35 / 50 | **4.69 s / 4.73 s** | **2.88x** (4.19x vs 1-card) | 41981 / 41979 | 26.80 | 0.9315 |
 | T2I | 2 cards (`tp=2`) | `none` | 1.0 | 0 / 50 | 15.62 s / 15.65 s | 1.00x | 34405 / 34404 | — | — |
 | T2I | 2 cards (`tp=2`) | `rdt=0.24` (default) | 1.0 | 35 / 50 | **5.39 s / 5.42 s** | **2.89x** (3.65x vs 1-card) | 34995 / 34993 | 26.55 | 0.9282 |
+
+\* For the single-card T2I baseline at `CFG=1.0`, engine latency is the
+midpoint of `n=2` logged `OmniTiming` samples (`19.77 s`, `19.78 s`), while
+HTTP latency is the median of `n=3` steady-state runs (`19.768 s`, `19.801 s`,
+`19.803 s`).
 
 Notes on Cache-DiT on Ascend NPU:
 
