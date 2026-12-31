@@ -1682,28 +1682,31 @@ def _apply_platform_overrides(
     if platform_section is not None and "model_runner" in platform_section:
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
-    lingbot_profile_start = len(platform_stages)
+    _apply_platform_stages(deploy, platform_stages)
     if deploy.pipeline == "lingbot_world" and deploy.platforms:
-        from vllm_omni.config.lingbot_world import declares_topology, rejects_fast_path, select_profile
+        from vllm_omni.config.lingbot_world import declares_topology, select_profile
 
-        stage_0_overrides = [_extract_platform_overrides(ps).overrides for ps in platform_stages if ps["stage_id"] == 0]
         allow_auto = allow_auto_lingbot_profile and not (
-            deploy.lingbot_explicit_topology
-            or declares_topology(platform_stages)
-            or rejects_fast_path(deploy, stage_0_overrides, cli_overrides, platform)
+            deploy.lingbot_explicit_topology or declares_topology(platform_stages)
         )
-        platform_stages = [
-            *platform_stages,
-            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto),
-        ]
+        profile = select_profile(deploy, platform, cli_overrides, allow_auto=allow_auto)
+        _apply_platform_stages(deploy, profile, merge_model_config=True)
+
+    _resolve_platform_defaults(deploy, platform)
+    return deploy
+
+
+def _apply_platform_stages(
+    deploy: DeployConfig, platform_stages: list[dict[str, Any]], *, merge_model_config: bool = False
+) -> None:
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
-    for index, ps in enumerate(platform_stages):
+    for ps in platform_stages:
         base = base_by_id.get(ps["stage_id"])
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
-        if index >= lingbot_profile_start:
+        if merge_model_config:
             inherited_model = base.engine_extras.get("model_config")
             profile_model = po.overrides.get("model_config")
             if isinstance(inherited_model, dict) and isinstance(profile_model, dict):
@@ -1747,6 +1750,8 @@ def _apply_platform_overrides(
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)
 
+
+def _resolve_platform_defaults(deploy: DeployConfig, platform: str | None) -> None:
     # Resolve defaults only after child stages and explicit platform overrides.
     # A regular compilation_config is itself a dict, so require the default
     # key to distinguish a platform map from vLLM compilation options.
@@ -1764,8 +1769,6 @@ def _apply_platform_overrides(
         utilization = stage.gpu_memory_utilization
         if isinstance(utilization, dict):
             stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))
-
-    return deploy
 
 
 _EXECUTION_TYPE_TO_STAGE_WORKER: dict[StageExecutionType, tuple[StageType, str | None]] = {

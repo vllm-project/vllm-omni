@@ -577,10 +577,39 @@ def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size(monkey
     assert model.received_kwargs["prefix"] == "transformer"
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("degree", [1, 2, 4, 8])
+def test_1_3b_checkpoint_and_local_kv_geometry(monkeypatch, degree: int) -> None:
+    module = attention_tests._load_module()
+    group = SimpleNamespace(ulysses_world_size=degree, ulysses_rank=0, ulysses_group=None)
+    monkeypatch.setattr(module, "get_sp_group", lambda: group)
+    config = {"num_attention_heads": 12, "attention_head_dim": 128, "num_layers": 30, "ffn_dim": 8960}
+    with torch.device("meta"):
+        if degree == 8:
+            with pytest.raises(ValueError, match="heads=12, ulysses=8"):
+                module.CausalLingBotWorldTransformer3DModel.from_config(config)
+            return
+        model = module.CausalLingBotWorldTransformer3DModel.from_config(config)
+        cache = model.allocate_cache(
+            batch_size=1, latent_height=60, latent_width=104, device=torch.device("meta"), dtype=torch.bfloat16
+        )
+
+    assert len(model.blocks) == len(cache.self_attention) == len(cache.cross_attention) == 30
+    assert model.dim == 1536
+    assert model.blocks[0].ffn[0].weight.shape == (8960, 1536)
+    assert model.blocks[0].self_attn.qkv.weight.shape == (3 * 1536, 1536)
+    assert cache.self_attention[0].key.shape == (1, 18 * 30 * 52, 12 // degree, 128)
+    assert cache.cross_attention == [None] * 30
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
         ("in_channels", 35),
+        ("num_layers", 30),
+        ("num_attention_heads", 12),
+        ("num_attention_heads", 40.0),
+        ("ffn_dim", 8960),
         ("num_layers", 39),
         ("num_attention_heads", 32),
         ("attention_head_dim", 64),

@@ -1283,16 +1283,18 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         prefix: str = "",
         npu_fused_rmsnorm: bool = False,
     ) -> Self:
+        defaults_14b = {"num_layers": 40, "num_attention_heads": 40, "ffn_dim": 13824}
+        topology_1_3b = {"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}
+        topology = {key: config.get(key, default) for key, default in defaults_14b.items()}
+        if topology not in (defaults_14b, topology_1_3b) or not all(isinstance(v, int) for v in topology.values()):
+            raise ValueError(f"Expected LingBot World 1.3B or 14B checkpoint dimensions, got {topology}.")
         checkpoint_contract = {
             "patch_size": (1, 2, 2),
-            "num_attention_heads": 40,
             "attention_head_dim": 128,
             "in_channels": 36,
             "out_channels": 16,
             "text_dim": 4096,
             "freq_dim": 256,
-            "ffn_dim": 13824,
-            "num_layers": 40,
             "cross_attn_norm": True,
             "eps": 1e-6,
             "image_dim": None,
@@ -1317,7 +1319,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             actual = kwargs.get(name, expected)
             if actual != expected:
                 raise ValueError(f"LingBot checkpoint config {name} must be {expected!r}, got {actual!r}.")
-        return cls(**kwargs, quant_config=quant_config, prefix=prefix, npu_fused_rmsnorm=npu_fused_rmsnorm)
+        return cls(**topology, **kwargs, quant_config=quant_config, prefix=prefix, npu_fused_rmsnorm=npu_fused_rmsnorm)
 
     def allocate_cache(
         self,

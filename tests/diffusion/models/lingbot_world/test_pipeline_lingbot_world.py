@@ -399,12 +399,13 @@ def _stub_pipeline_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
             "patch_size": [1, 2, 2],
             "in_channels": 36,
             "out_channels": 16,
-            "text_dim": 8,
-            "num_layers": 2,
-            "num_attention_heads": 2,
-            "attention_head_dim": 4,
+            "text_dim": 4096,
+            "num_layers": 40,
+            "num_attention_heads": 40,
+            "attention_head_dim": 128,
+            "ffn_dim": 13824,
             "num_frames_per_block": 3,
-            "sliding_window_num_frames": 6,
+            "sliding_window_num_frames": 18,
             "local_attn_size": -1,
         }
 
@@ -827,6 +828,16 @@ def _ulysses_config(size: int):
     parallel_config.sequence_parallel_size = size
     parallel_config.ulysses_degree = size
     return _od_config(parallel_config=parallel_config)
+
+
+def test_1_3b_rejects_explicit_sp_fast_path_before_component_loading(monkeypatch) -> None:
+    config = _ulysses_config(2)
+    config.model_config["lingbot_sp_fast_path"] = True
+    geometry = {"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}
+    monkeypatch.setattr(lingbot_pipeline, "load_transformer_config", lambda *args: geometry)
+    with pytest.raises(ValueError, match="SP fast path requires the 14B"):
+        _pipeline(lingbot_pipeline, od_config=config)
+    assert not lingbot_pipeline._loader_state.prefetch_calls
 
 
 def _record_shard_install(monkeypatch, module, *, world_size: int):

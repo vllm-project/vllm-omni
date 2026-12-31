@@ -9,6 +9,7 @@ pinned here rather than left to drift.
 
 from __future__ import annotations
 
+import json
 import sys
 from types import SimpleNamespace
 
@@ -67,6 +68,85 @@ def test_load_keeps_single_device_eager_bf16(stage) -> None:
     assert not model.get("lingbot_sp_fast_path")
     assert not model.get("lingbot_vae_decode_fast_path")
     assert model["ar_diffusion_kv_config"] == {"gpu_memory_fraction": 0.6, "warmup_cudagraph": True}
+
+
+@pytest.mark.parametrize(
+    "platform,profile,degree", [("cuda", "sm90_sp2", 2), ("cuda", "sm90_sp4", 4), ("npu", "a2_sp8", 8)]
+)
+@pytest.mark.parametrize(
+    "checkpoint,multi_device",
+    [
+        pytest.param(None, False, id="missing"),
+        pytest.param({"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}, False, id="1.3b"),
+        pytest.param({"num_layers": 40, "num_attention_heads": 40, "ffn_dim": 13824}, True, id="14b"),
+        pytest.param({"_class_name": "CausalLingBotWorldTransformer3DModel"}, True, id="14b-defaults"),
+    ],
+)
+def test_auto_profile_checks_checkpoint_geometry(
+    deploy, tmp_path, monkeypatch, platform, profile, degree, checkpoint, multi_device
+):
+    from vllm_omni.config import lingbot_world
+
+    monkeypatch.setattr(lingbot_world, "_automatic_profile", lambda platform: profile)
+    config = tmp_path / "transformer" / "config.json"
+    config.parent.mkdir()
+    if checkpoint is not None:
+        config.write_text(json.dumps(checkpoint))
+    (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides={"model": str(tmp_path)}).stages
+    if multi_device:
+        assert stage.devices == ",".join(map(str, range(degree)))
+        assert stage.engine_extras["parallel_config"]["ulysses_degree"] == degree
+    else:
+        assert stage.devices == "0"
+        assert stage.enforce_eager is True
+        assert stage.engine_extras.get("quantization_config") is None
+        assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
+
+
+@pytest.mark.parametrize("root_heads,stage_heads", [(40, 12), (12, 40)])
+@pytest.mark.parametrize("source", ["stage", "platform", "nested", "subdir"])
+def test_auto_profile_uses_worker_checkpoint(tmp_path, monkeypatch, root_heads, stage_heads, source):
+    from vllm_omni.config import lingbot_world, resolve_omni_config
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    root = tmp_path / "root"
+    worker = root / "worker" if source == "subdir" else tmp_path / "worker"
+    for path, heads in ((root, root_heads), (worker, stage_heads)):
+        (path / "transformer").mkdir(parents=True)
+        (path / "transformer/config.json").write_text(json.dumps({"num_attention_heads": heads}))
+
+    overlay: dict[str, object] = {"base_config": str(get_deploy_config_path(_DEPLOY))}
+    if source == "subdir":
+        overlay["stages"] = [{"stage_id": 0, "model_subdir": worker.name}]
+    elif source == "stage":
+        overlay["stages"] = [{"stage_id": 0, "model": str(worker)}]
+    else:
+        overlay["stages"] = [{"stage_id": 0, "model": str(root)}]
+        settings: dict[str, object] = {"stage_id": 0, "model": str(worker)}
+        if source == "nested":
+            settings.update(model=str(root), engine_extras={"model": str(worker)})
+        overlay["platforms"] = {"cuda": {"stages": [settings]}}
+    deploy_path = tmp_path / "deploy.yaml"
+    deploy_path.write_text(yaml.safe_dump(overlay, sort_keys=False))
+    resolved = resolve_omni_config(
+        str(root),
+        trust_remote_code=False,
+        deploy_config_path=str(deploy_path),
+        cli_overrides={},
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    stage = resolved.stage_by_id(0)
+    args = build_engine_args_dict_from_omni_stage_config(stage, model=str(root))
+    assert args["model"] == str(worker)
+    fast = stage_heads == 40
+    assert stage.runtime_config.devices == ("0,1" if fast else "0")
+    assert args["enforce_eager"] is (not fast)
+    assert args["model_config"].get("lingbot_sp_fast_path", False) is fast
+    assert (args.get("quantization_config") is not None) is fast
 
 
 @pytest.mark.parametrize("degree", [2, 4])
