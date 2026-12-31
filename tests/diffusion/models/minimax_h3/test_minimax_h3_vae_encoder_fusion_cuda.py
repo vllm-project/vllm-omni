@@ -8,7 +8,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.diffusion.models.minimax_h3.h3_vae_encoder_replica import checkpoint_pad_chain, make_encoder
+from tests.diffusion.models.minimax_h3.h3_vae_encoder_replica import (
+    PADDING_SHAPES,
+    PADDING_SPECS,
+    assert_fused_padding_is_bit_exact,
+    assert_same_bits,
+    checkpoint_pad_chain,
+    make_encoder,
+)
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import causal_reflect_pad
 from vllm_omni.diffusion.models.minimax_h3.ops.vae.dispatch import resolve_h3_vae_operators
@@ -32,25 +39,12 @@ def _pad_operator():
     return device, pad_op
 
 
-def _assert_same_bits(actual, expected):
-    assert actual is not None and actual.shape == expected.shape and actual.is_contiguous()
-    assert torch.equal(actual.view(torch.int32), expected.contiguous().view(torch.int32))
-
-
 @hardware_test(res={"cuda": ["H100"]})
-@pytest.mark.parametrize("shape", [(1, 128, 17, 64, 64), (1, 64, 9, 33, 17), (2, 32, 1, 16, 16), (1, 32, 5, 2, 300)])
-@pytest.mark.parametrize("pads", [(2, 1, 1, 1, 1), (2, 0, 1, 0, 1), (2, 0, 0, 0, 0), (0, 1, 1, 1, 1), (3, 1, 0, 0, 1)])
+@pytest.mark.parametrize("shape", PADDING_SHAPES)
+@pytest.mark.parametrize("pads", PADDING_SPECS)
 def test_fused_padding_is_bit_exact(shape, pads):
     device, pad_op = _pad_operator()
-    batch, channels, frames, height, width = shape
-    normalized = 4 * torch.randn(batch, frames, channels, height + 2, width + 2, device=device)
-    source = normalized[..., 1:-1, 1:-1].permute(0, 2, 1, 3, 4)
-    pads = dict(zip(("front", "top", "bottom", "left", "right"), pads))
-    with torch.inference_mode():
-        for x in (source, source.contiguous(), source[:, :, :1]):
-            for apply_silu in (True, False):
-                expected = checkpoint_pad_chain(x, **pads, apply_silu=apply_silu)
-                _assert_same_bits(pad_op(x, **pads, apply_silu=apply_silu), expected)
+    assert_fused_padding_is_bit_exact(device, pad_op, shape, pads)
 
 
 @hardware_test(res={"cuda": ["H100"]})
@@ -62,7 +56,7 @@ def test_fused_silu_matches_eager_for_every_fp32_value():
             bits = torch.arange(start, start + chunk, dtype=torch.int64, device=device).to(torch.int32)
             values = bits.view(torch.float32).view(1, 1, 1, chunk // 1024, 1024)
             actual = pad_op(values, front=0, top=0, bottom=0, left=0, right=0, apply_silu=True)
-            _assert_same_bits(actual, F.silu(values))
+            assert_same_bits(actual, F.silu(values))
 
 
 @hardware_test(res={"cuda": ["H100"]})
@@ -88,7 +82,7 @@ def test_fused_padding_declines_a_tensor_off_the_current_device():
     with torch.inference_mode():
         assert pad_op(source, **PADS) is None
         with torch.accelerator.device_index(other.index):
-            _assert_same_bits(pad_op(source, **PADS), checkpoint_pad_chain(source, **PADS))
+            assert_same_bits(pad_op(source, **PADS), checkpoint_pad_chain(source, **PADS))
 
 
 @hardware_test(res={"cuda": ["H100"]})
