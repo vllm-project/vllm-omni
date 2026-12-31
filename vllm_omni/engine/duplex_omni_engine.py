@@ -68,6 +68,7 @@ _COMMAND_PUT_TIMEOUT_S = 30.0
 class DuplexOmniEngine(AsyncOmniEngine):
     """Engine for full-duplex models; sessions run inside ``DuplexOrchestrator``."""
 
+    _stage0_sender_in_orchestrator = True
     plugin: DuplexModelPlugin | None = None
     #: Set by ``_validate_deployment`` from the deploy config before any stage starts.
     duplex_session_config: DuplexSessionRuntimeConfig
@@ -144,6 +145,7 @@ class DuplexOmniEngine(AsyncOmniEngine):
             frontend_index=int(client_config.get("client_index", 0)),
             **orchestrator_kwargs,
         )
+        self._duplex_orchestrator = orchestrator
         self.duplex_weight_sync_fence = orchestrator.session_manager.weight_sync_fence
         placement = orchestrator.replica_placement
         self.duplex_frontend_group_count = placement.live_group_count if placement is not None else 1
@@ -163,6 +165,21 @@ class DuplexOmniEngine(AsyncOmniEngine):
             ),
             bool(getattr(self.duplex_session_config, "collect_stats", False)),
         )
+
+    async def duplex_admission_capacity(self) -> int:
+        """Sample capacity on the loop that owns placement and admission."""
+
+        async def sample() -> int:
+            orchestrator = self._duplex_orchestrator
+            placement = orchestrator.replica_placement
+            if placement is not None and not placement.has_free_group:
+                return 0 if placement.live_group_count else -1
+            return orchestrator.session_manager.free_session_slots
+
+        loop = self.orchestrator_loop
+        if loop is None or not loop.is_running():
+            return -1
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(sample(), loop))
 
     # ---- session message surface ----
 
@@ -214,6 +231,7 @@ class DuplexOmniEngine(AsyncOmniEngine):
         output_buffer: DuplexOutputBuffer,
         timeout: float | None = _DEFAULT_OPEN_TIMEOUT_S,
         trace_headers: dict[str, str] | None = None,
+        wait_for_closing_slot: bool = True,
     ) -> DuplexControlResultMessage:
         control_id = uuid.uuid4().hex
         return self._execute_control(
@@ -223,6 +241,7 @@ class DuplexOmniEngine(AsyncOmniEngine):
                 session_config=session_config,
                 output_buffer=output_buffer,
                 trace_headers=capture_trace_headers(trace_headers),
+                wait_for_closing_slot=wait_for_closing_slot,
             ),
             control_id=control_id,
             operation="open",
@@ -237,13 +256,19 @@ class DuplexOmniEngine(AsyncOmniEngine):
         *,
         output_buffer: DuplexOutputBuffer,
         timeout: float | None = _DEFAULT_OPEN_TIMEOUT_S,
+        wait_for_closing_slot: bool = True,
     ) -> DuplexControlResultMessage:
         loop = asyncio.get_running_loop()
         trace_headers = capture_trace_headers()
         return await loop.run_in_executor(
             None,
             lambda: self._open_session(
-                session_id, session_config, output_buffer=output_buffer, timeout=timeout, trace_headers=trace_headers
+                session_id,
+                session_config,
+                output_buffer=output_buffer,
+                timeout=timeout,
+                trace_headers=trace_headers,
+                wait_for_closing_slot=wait_for_closing_slot,
             ),
         )
 

@@ -18,6 +18,7 @@ harness in ``test_session_runner.py`` does, and everything below the stage port
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -368,6 +369,7 @@ async def test_call_budget_refuses_new_calls_without_interrupting_pending_result
         assert "session.closed" not in types(events)
         assert not h.runner.closing
         assert pending.state is ToolCallState.PENDING
+        assert pending.overlapped
         assert len(h.runner.tool_calls) == 1
 
         submissions_before = len(h.port.submissions)
@@ -1350,3 +1352,88 @@ async def test_delayed_fast_audio_preserves_response_completion_and_prior_speech
         state = h.runner.plugin.data_plane._requests[h.stage0_request_id()]
         assert state.audio_frames == state.text_frames
         assert state.pending_speech_end_frames == []
+
+
+async def expose_temperature_calls(h, *, together=True):
+    await h.run(append_audio(samples=1280))
+    calls = [{"name": "temperature", "arguments": {"city": city}} for city in ("Paris", "Tokyo")]
+    h.tokenizer.decode = lambda *_args, **_kwargs: json.dumps(calls if together else calls[:1])
+    h.tokenizer.encode = lambda text, **_kwargs: list(text.encode())
+    _, events = await expose_function_call(h)
+    ids = [e.call_id for e in events if e.type == "response.function_call_arguments.done"]
+    return calls, ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paris_result", ["answer", "cancel", "timeout"])
+async def test_overlapping_function_results_identify_the_call_on_each_append(monkeypatch, paris_result):
+    async with open_timed_harness(monkeypatch) as h:
+        calls, (paris, tokyo) = await expose_temperature_calls(h)
+
+        async def take_result():
+            await h.run(append_audio(samples=1280))
+            config = h.port.submissions[-1].context.runtime_config
+            (batch,) = config["nvc_function_response_batches"]
+            frame = bytes(batch["token_ids"]).decode()
+            assert frame.startswith("<TOOL_RESPONSE>") and frame.endswith("</TOOL_RESPONSE>")
+            (result,) = json.loads(frame.removeprefix("<TOOL_RESPONSE>").removesuffix("</TOOL_RESPONSE>"))
+            await deliver(h, nvc_function_token=[22], nvc_function_response_consumed_generation=batch["generation"])
+            assert not batches(h)
+            return result
+
+        assert not error_codes(await answer(h, tokyo, "29"))
+        assert await take_result() == {**calls[1], "output": 29}
+        if paris_result == "answer":
+            assert not error_codes(await answer(h, paris, "18"))
+            assert await take_result() == {**calls[0], "output": 18}
+        else:
+            if paris_result == "cancel":
+                await h.run(commands.CancelFunctionCall(call_id=paris, reason="cancelled"))
+            else:
+                h.clock.advance(TIMEOUT_S)
+                h.scheduler.fire_all()
+                await h.settle()
+            result = await take_result()
+            assert result["arguments"] == calls[0]["arguments"]
+            assert result["output"]["status"] == "abandoned"
+        assert error_codes(await answer(h, tokyo, "again")) == ["invalid_function_call_output"]
+        assert not batches(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sibling", ["pending", "settled", "new"])
+async def test_suppressed_retry_keeps_the_overlapping_call_context(monkeypatch, sibling):
+    async with open_timed_harness(monkeypatch) as h:
+        calls, ids = await expose_temperature_calls(h, together=sibling != "new")
+        await h.run(commands.CancelFunctionCall(call_id=ids[0], reason="cancelled"))
+
+        if sibling != "new":
+            tokyo = ids[1]
+            if sibling == "settled":
+                assert not error_codes(await answer(h, tokyo, "29"))
+            h.tokenizer.decode = lambda *_args, **_kwargs: json.dumps(calls[:1])
+            events = []
+            for token in (20, 7, 21):
+                events.extend(await deliver(h, nvc_function_token=[token]))
+        else:
+            h.tokenizer.decode = lambda *_args, **_kwargs: json.dumps(calls[::-1])
+            tokyo, events = await expose_function_call(h)
+        assert "duplex.function_call.suppressed" in types(events)
+        if sibling != "settled":
+            assert not error_codes(await answer(h, tokyo, "29"))
+        await h.run(append_audio(samples=1280))
+        config = h.port.submissions[-1].context.runtime_config
+        results = []
+        for batch in config["nvc_function_response_batches"]:
+            frame = bytes(batch["token_ids"]).decode()
+            results.extend(json.loads(frame.removeprefix("<TOOL_RESPONSE>").removesuffix("</TOOL_RESPONSE>")))
+        if sibling == "settled":
+            cancelled, accepted, suppressed = results
+        else:
+            cancelled, suppressed, accepted = results
+        notice = cancelled if sibling == "new" else cancelled["output"]
+        assert notice["reason"] == "client_cancelled"
+        assert suppressed["output"]["reason"] == "suppressed"
+        assert suppressed["name"] == "temperature"
+        assert suppressed["arguments"] == {"city": "Paris"}
+        assert accepted == {**calls[1], "output": 29}

@@ -367,7 +367,7 @@ def _hardware_marks(backend: str | None, num_cards: int) -> list:
     if backend == "flashinfer_cutedsl":
         return hardware_marks(res={"cuda": "B200"}, num_cards=num_cards)
     if num_cards == 1:
-        return hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=num_cards)
+        return hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=num_cards)
     return hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=num_cards)
 
 
@@ -481,6 +481,7 @@ def test_fp8_qkv_requantize_native_and_a16(tmp_path):
         destroy_distributed_environment()
 
 
+@pytest.mark.local_model
 @hardware_test(res={"cuda": "B200"}, num_cards=1)
 def test_nvfp4_qkv_requantize_native_and_a16(tmp_path):
     """Load raw Q/K/V shards and compare packed W4A4 and MAPS A16 to dense references."""

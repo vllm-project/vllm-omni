@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -554,6 +555,9 @@ class MiniCPMO45Code2Wav(nn.Module):
             ),
             "slot_pool": read_bool_flag(extra, "cfm_slot_pool", False),
             "row_offset_merge": read_bool_flag(extra, "cfm_row_offset_merge", False),
+            # Keep one immutable prompt estimator-cache suffix per voice and
+            # only a request-owned prefix in each state.
+            "prompt_att_sharing": read_bool_flag(extra, "cfm_prompt_att_sharing", False),
             "segmented_att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 0))
             if current_omni_platform.is_npu()
             and os.getenv("VLLM_OMNI_REPLICA_ID") == "1"
@@ -1926,6 +1930,9 @@ class MiniCPMO45Code2Wav(nn.Module):
         # misclassify the independently loaded Stage-2 weights as missing.
         return {name for name, _ in self.named_parameters()}
 
+    _token2wav_asset_dir = "token2wav"
+    _original_hift = False
+
     def _build_backend(self) -> None:
         """Load the Token2wav assets that back this stage."""
         if self.backend is not None:
@@ -1957,7 +1964,7 @@ class MiniCPMO45Code2Wav(nn.Module):
                 "sessions must provide per-request ref_audio",
                 prompt_path,
             )
-        token2wav_path = Path(self.model_path) / "assets" / "token2wav"
+        token2wav_path = Path(self.model_path) / "assets" / self._token2wav_asset_dir
         if not token2wav_path.is_dir():
             raise FileNotFoundError(f"MiniCPM-o Code2Wav assets not found: {token2wav_path}")
         # Token2wav runs in fp32, so without TF32 every flow-DiT GEMM runs on
@@ -1976,6 +1983,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             token2wav = Token2wav(
                 str(token2wav_path),
                 float16=use_float16,
+                original_hift=self._original_hift,
                 n_timesteps=int(extra.get("token2wav_n_timesteps", 10)),
                 # The batched backend builds its estimator caches itself and
                 # never runs the upstream chunk path that owns these buffers.
@@ -1983,6 +1991,12 @@ class MiniCPMO45Code2Wav(nn.Module):
             )
         finally:
             torch.set_default_dtype(previous_dtype)
+
+        if "token2wav_cfg_rate" in extra:
+            rate = float(extra["token2wav_cfg_rate"])
+            if not math.isfinite(rate) or rate < 0:
+                raise ValueError("token2wav_cfg_rate must be finite and nonnegative")
+            token2wav.flow.decoder.inference_cfg_rate = rate
 
         trt_stepper = None
         # Parsed before the platform branches: a typo in a shared stage config

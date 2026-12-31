@@ -585,10 +585,33 @@ Complete examples in the codebase:
 
 | Model | Path | Decode Parallel | Encode Parallel | Spatial-Shard Decode |
 | ------- | ------ | ----------------- | ----------------- | -------------------- |
+| **MAGI-2** | `vllm_omni/diffusion/models/magi2/{vae_parallel,turbo_vae}.py` | ✅ (owner merges temporal Turbo tiles and repeats the last frame only at 25 fps) | ✅ (Wan visual inputs) | ❌ |
 | **Z-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl.py` | ✅ | ❌ | ❌ |
 | **Wan2.2** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_wan.py` | ✅ | ✅ | ✅ |
 | **Qwen-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_qwenimage.py` | ✅ | ❌ | ✅ (Ming-Image validated) |
 | **FLUX.2-dev** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_flux2.py` | ✅ | ✅ | ❌ |
+
+### MAGI-2 reference encoding
+
+`magi2_reference_parallel_size` (RP) distributes media slots within one
+request. Each owner leads a group of `magi2_vae_encoder_parallel_size`
+(VE) adjacent ranks. Both values default to one and are independent of
+`vae_patch_parallel_size`, which controls Turbo decode. Require VE to divide
+TP × SP, RP × VE to fit within it, and one request replica.
+
+The group leader prepares the visual input. Wan encoding uses overlapping
+spatial strips for stills and overlapping causal chunks for video. Crop
+the duplicated prefix activations and merge before global attention. The
+world-wide VAE executor cannot schedule different inputs independently
+inside multiple VE subgroups, so the model uses a subgroup exchange with
+the same split, execute and merge boundaries. A local preprocessing failure
+is agreed within its group before the pixel collective. All workers agree
+on encoding errors before exchanging the resulting tensors.
+
+The prompt retains the original group order. Keep the first frame separate,
+rebuild per-modality lists in slot order, and propagate audio parent indices
+independently of which worker encoded each clip. Non-output workers release
+unused Wan and waveform decoder weights before device staging.
 
 ---
 
