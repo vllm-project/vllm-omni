@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -36,13 +36,15 @@ class WindowOperation(NamedTuple):
 
     Keep captures a finished request. Restore binds its accepted cut to an
     identified successor. Hand and drop deliver or expire a bounded offer.
+    Trim applies a plan to the window of a live request before the step that rebuilds it.
     """
 
-    kind: Literal["keep", "hand", "drop", "restore"]
+    kind: Literal["keep", "hand", "drop", "restore", "trim"]
     session_id: str
     request_id: str = ""
     cut: WindowCut | None = None
     source_request_id: str = ""
+    plan: dict[str, Any] | None = None
 
 
 class SchedulerWindowPolicy(Protocol):
@@ -72,6 +74,15 @@ class SchedulerWindowPolicy(Protocol):
         completed_terminator: int | None,
     ) -> int | None:
         """Prepare the append, returning the projected length if it replaces the prompt."""
+        ...
+
+    def apply_deferred_trim(self, request: Request) -> tuple[int, int] | None:
+        """Apply a trim that ``prepare_append`` put off: the first row to drop and how many, or None.
+
+        The policy updates its own records and the worker's. The scheduler then removes the rows from the request's
+        tokens, frees its pages and recomputes the rest. It asks for a request that it has just parked, or that
+        waits for KV pages. A policy that never puts a trim off can leave this method out.
+        """
         ...
 
     def before_finish(self, requests: Mapping[str, Request], request_ids: Iterable[str], *, aborted: bool) -> None:

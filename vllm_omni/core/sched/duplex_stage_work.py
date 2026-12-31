@@ -121,7 +121,8 @@ class DuplexStageWorkRecorder:
         entries = {}
         for req_id in scheduled:
             request = requests.get(req_id)
-            chunk = request_perf_chunk(request) if request is not None else None
+            measured = request is not None and getattr(request, "_omni_window_rebuild", False) is not True
+            chunk = request_perf_chunk(request) if measured else None
             if chunk is not None:
                 buffer = getattr(request, "model_intermediate_buffer", None)
                 work = buffer.pop(_INPUT_WORK_KEY, None) if isinstance(buffer, dict) else None

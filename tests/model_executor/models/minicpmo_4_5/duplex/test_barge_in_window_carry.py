@@ -28,6 +28,7 @@ from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runti
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.window_policy import WindowCut, WindowOperation
 from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.gap_rebuild import MiniCPMO45GapWindowPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
     _apply_first_append_context_tokens,
     build_duplex_data_plane_prompt,
@@ -189,8 +190,10 @@ def test_first_plan_puts_the_aborted_window_back_ahead_of_the_new_unit() -> None
     assert session._minicpmo45_carried_window is None
 
 
-def test_carried_window_over_the_high_watermark_is_trimmed_from_the_oldest_unit() -> None:
+@pytest.mark.parametrize("policy", [MiniCPMO45SchedulerWindowPolicy, MiniCPMO45GapWindowPolicy])
+def test_carried_window_over_the_high_watermark_is_trimmed_from_the_oldest_unit(policy) -> None:
     sched = _scheduler()
+    sched._window_policy = policy()
     session = _new_request(_stage0_id("s", 1))
     session._minicpmo45_carried_window = {"units": [dict(unit) for unit in CARRIED], "previous": []}
     update = _second_append("basic", high=25, low=20)

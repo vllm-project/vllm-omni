@@ -392,6 +392,7 @@ def test_deferred_step_wraps_commits_cleanup_and_window_operations(monkeypatch):
     s._discarded_req_ids = {"finished"}
     operation = WindowOperation(kind="drop", session_id="session")
     s._window_policy = SimpleNamespace(on_schedule=lambda requests, output: [operation])
+    s._trim_requests_for_pages = lambda: None
 
     output = s.schedule()
 
