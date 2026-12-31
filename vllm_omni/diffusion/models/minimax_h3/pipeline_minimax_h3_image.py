@@ -548,7 +548,7 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
         self.vae.decode_tile_batch_size = decode_batch_size
-        if self._vae_group is not None and decode_batch_size > 1:
+        if self._vae_group is not None:
             self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler

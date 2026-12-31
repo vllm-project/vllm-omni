@@ -643,86 +643,13 @@ def _run_tiles(
             return None if rank != 0 else []
         start, end = _rank_tile_slice(len(tiles), world, rank)
         mine = tiles[start:end]
-        # When batched without an OOM error barrier, overlap peer P2P sends
-        # batch-by-batch with tile decoding. When an error_group is active,
-        # finish local decoding under sync_stage_errors before posting P2P ops.
-        if tile_batch_size > 1 and error_group is None:
-            rank0_global = dist.get_global_rank(group, 0)
-            p2p_reqs: list[Any] = []
-            send_bufs: list[torch.Tensor] = []
-            gathered: torch.Tensor | None = None
-            expected_shape: torch.Size | None = None
-            expected_dtype: torch.dtype | None = None
-            peer_schedules: list[tuple[int, int, list[tuple[int, int]]]] = []
-            if rank == 0:
-                for peer in range(1, world):
-                    p_start, p_end = _rank_tile_slice(len(tiles), world, peer)
-                    p_count = p_end - p_start
-                    if p_count == 0:
-                        continue
-                    batches = [
-                        (off, min(off + tile_batch_size, p_count) - off) for off in range(0, p_count, tile_batch_size)
-                    ]
-                    peer_schedules.append((dist.get_global_rank(group, peer), p_start, batches))
-
-            batch_idx = 0
-            for off in range(0, len(mine), tile_batch_size):
-                batch = mine[off : off + tile_batch_size]
-                batch_dim = batch[0].shape[0]
-                decoded = fn(torch.cat(batch, dim=0))
-                batch_out = decoded.reshape(len(batch), batch_dim, *decoded.shape[1:])
-                cur_shape, cur_dtype = batch_out.shape[1:], batch_out.dtype
-                if expected_shape is None:
-                    expected_shape, expected_dtype = cur_shape, cur_dtype
-                    if rank == 0:
-                        gathered = batch_out.new_empty((len(tiles), *expected_shape))
-                elif cur_shape != expected_shape or cur_dtype != expected_dtype:
-                    raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
-
-                if rank == 0:
-                    assert gathered is not None
-                    gathered[off : off + len(batch)].copy_(batch_out)
-                    for peer_global, p_start, p_batches in peer_schedules:
-                        if batch_idx < len(p_batches):
-                            p_off, p_cnt = p_batches[batch_idx]
-                            p2p_reqs.append(
-                                dist.irecv(
-                                    gathered[p_start + p_off : p_start + p_off + p_cnt],
-                                    src=peer_global,
-                                    group=group,
-                                )
-                            )
-                else:
-                    send_buf = batch_out.contiguous()
-                    send_bufs.append(send_buf)
-                    p2p_reqs.append(dist.isend(send_buf, dst=rank0_global, group=group))
-                batch_idx += 1
-
-            if rank == 0:
-                assert gathered is not None
-                for peer_global, p_start, p_batches in peer_schedules:
-                    for p_off, p_cnt in p_batches[batch_idx:]:
-                        p2p_reqs.append(
-                            dist.irecv(
-                                gathered[p_start + p_off : p_start + p_off + p_cnt],
-                                src=peer_global,
-                                group=group,
-                            )
-                        )
-            for req in p2p_reqs:
-                req.wait()
-            if rank != 0:
-                return None
-            assert gathered is not None
-            return list(gathered.unbind(0))
-
         local_stage = (
             sync_stage_errors(
                 "MiniMax H3 image VAE tiles",
                 error_group,
                 torch.zeros(1, dtype=torch.int32, device="cpu"),
             )
-            if tile_batch_size > 1 and error_group is not None
+            if error_group is not None
             else nullcontext()
         )
         gathered: torch.Tensor | None = None
@@ -748,24 +675,21 @@ def _run_tiles(
 
         if rank == 0:
             assert gathered is not None
-            p2p_reqs = []
-            for peer in range(1, world):
-                p_start, p_end = _rank_tile_slice(len(tiles), world, peer)
-                if p_end == p_start:
-                    continue
-                p2p_reqs.append(
-                    dist.irecv(
-                        gathered[p_start:p_end],
-                        src=dist.get_global_rank(group, peer),
-                        group=group,
-                    )
-                )
-            for req in p2p_reqs:
-                req.wait()
+            p2p_ops = [
+                dist.P2POp(dist.irecv, gathered[p_start:p_end], dist.get_global_rank(group, peer), group)
+                for peer in range(1, world)
+                for p_start, p_end in (_rank_tile_slice(len(tiles), world, peer),)
+                if p_end > p_start
+            ]
+            if p2p_ops:
+                for req in dist.batch_isend_irecv(p2p_ops):
+                    req.wait()
             return list(gathered.unbind(0))
 
         if send_buf is not None:
-            dist.isend(send_buf, dst=dist.get_global_rank(group, 0), group=group).wait()
+            p2p_ops = [dist.P2POp(dist.isend, send_buf, dist.get_global_rank(group, 0), group)]
+            for req in dist.batch_isend_irecv(p2p_ops):
+                req.wait()
         return None
 
     local_only = world == 1 or len(tiles) < world

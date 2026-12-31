@@ -539,6 +539,18 @@ class _CompletedReq:
         return None
 
 
+class _FakeP2POp:
+    def __init__(self, op, tensor, peer, group=None):
+        self.op = op
+        self.tensor = tensor
+        self.peer = peer
+        self.group = group
+
+
+def _fail_direct_p2p(*args, **kwargs):
+    pytest.fail("rank0_only gather should use dist.batch_isend_irecv rather than unbatched isend/irecv")
+
+
 @pytest.mark.parametrize(
     ("world", "count", "batch_size"),
     [(2, 9, 1), (2, 11, 3), (4, 15, 2), (4, 5, 1), (2, 1, 1), (2, 1, 4), (4, 2, 1), (4, 2, 4)],
@@ -559,6 +571,9 @@ def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, cou
     in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
 
     monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
     monkeypatch.setattr(
         image_vae.dist,
         "all_gather_into_tensor",
@@ -568,12 +583,14 @@ def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, cou
     for rank in range(1, world):
         monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
 
-        def isend(tensor, dst, group=None, rank=rank):
-            assert dst == 0
-            in_flight[rank].append(tensor.clone())
-            return _CompletedReq()
+        def peer_batch(ops, rank=rank):
+            assert len(ops) == 1
+            op = ops[0]
+            assert op.op is image_vae.dist.isend and op.peer == 0
+            in_flight[rank].append(op.tensor.clone())
+            return [_CompletedReq()]
 
-        monkeypatch.setattr(image_vae.dist, "isend", isend)
+        monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", peer_batch)
         out = image_vae._run_tiles(tiles, make_fn(rank), group=object(), tile_batch_size=batch_size, rank0_only=True)
         assert out is None
         if rank >= count:
@@ -581,26 +598,36 @@ def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, cou
             assert not in_flight[rank]
         else:
             assert fn_calls[rank] > 0
-            assert in_flight[rank]
+            assert len(in_flight[rank]) == 1
 
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (world, 0))
+    rank0_batch_calls = 0
 
-    def irecv(tensor, src, group=None):
-        assert src < count, f"Rank 0 must not post irecv for empty peer {src}"
-        sent = in_flight[src].pop(0)
-        assert tensor.shape == sent.shape
-        tensor.copy_(sent)
-        return _CompletedReq()
+    def rank0_batch(ops):
+        nonlocal rank0_batch_calls
+        rank0_batch_calls += 1
+        assert len(ops) == min(world - 1, count - 1)
+        reqs = []
+        for op in ops:
+            assert op.op is image_vae.dist.irecv
+            assert op.peer < count, f"Rank 0 must not post irecv for empty peer {op.peer}"
+            sent = in_flight[op.peer].pop(0)
+            assert op.tensor.shape == sent.shape
+            op.tensor.copy_(sent)
+            reqs.append(_CompletedReq())
+        return reqs
 
-    monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", rank0_batch)
     got = image_vae._run_tiles(tiles, make_fn(0), group=object(), tile_batch_size=batch_size, rank0_only=True)
     assert got is not None and len(got) == count
+    assert rank0_batch_calls == (1 if count > 1 else 0)
     assert all(torch.equal(a, b) for a, b in zip(got, expected))
     assert all(not chunks for chunks in in_flight.values())
 
 
+@pytest.mark.parametrize("tile_batch_size", [1, 4])
 @pytest.mark.parametrize("inject_oom", [False, True])
-def test_rank0_only_fewer_tiles_than_world_with_error_group(monkeypatch, inject_oom):
+def test_rank0_only_fewer_tiles_than_world_with_error_group(monkeypatch, tile_batch_size, inject_oom):
     world, count = 4, 2
     tiles = [torch.full((1, 2), float(index)) for index in range(count)]
     error_group = object()
@@ -609,6 +636,9 @@ def test_rank0_only_fewer_tiles_than_world_with_error_group(monkeypatch, inject_
     barrier_ranks: list[int] = []
 
     monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
     monkeypatch.setattr(
         image_vae.dist,
         "all_gather_into_tensor",
@@ -633,30 +663,40 @@ def test_rank0_only_fewer_tiles_than_world_with_error_group(monkeypatch, inject_
             else:
                 assert status.item() == 0
 
-        def isend(tensor, dst, group=None, rank=rank):
+        def batch_p2p(ops, rank=rank):
             assert not inject_oom
-            assert rank < count and dst == 0
-            in_flight[rank].append(tensor.clone())
-            return _CompletedReq()
-
-        def irecv(tensor, src, group=None):
-            assert not inject_oom
-            assert src < count
-            sent = in_flight[src].pop(0)
-            tensor.copy_(sent)
-            return _CompletedReq()
+            reqs = []
+            for op in ops:
+                if rank == 0:
+                    assert op.op is image_vae.dist.irecv and op.peer < count
+                    sent = in_flight[op.peer].pop(0)
+                    op.tensor.copy_(sent)
+                else:
+                    assert op.op is image_vae.dist.isend and rank < count and op.peer == 0
+                    in_flight[rank].append(op.tensor.clone())
+                reqs.append(_CompletedReq())
+            return reqs
 
         monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
-        monkeypatch.setattr(image_vae.dist, "isend", isend)
-        monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+        monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", batch_p2p)
         if inject_oom:
             with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
                 image_vae._run_tiles(
-                    tiles, decode, group=object(), tile_batch_size=4, error_group=error_group, rank0_only=True
+                    tiles,
+                    decode,
+                    group=object(),
+                    tile_batch_size=tile_batch_size,
+                    error_group=error_group,
+                    rank0_only=True,
                 )
         else:
             out = image_vae._run_tiles(
-                tiles, decode, group=object(), tile_batch_size=4, error_group=error_group, rank0_only=True
+                tiles,
+                decode,
+                group=object(),
+                tile_batch_size=tile_batch_size,
+                error_group=error_group,
+                rank0_only=True,
             )
             if rank == 0:
                 assert out is not None and len(out) == count
@@ -668,9 +708,10 @@ def test_rank0_only_fewer_tiles_than_world_with_error_group(monkeypatch, inject_
     assert all(not chunks for chunks in in_flight.values())
 
 
+@pytest.mark.parametrize("tile_batch_size", [1, 4])
 @pytest.mark.parametrize(("rank", "count"), [(0, 9), (1, 9)])
 @pytest.mark.parametrize("oom_stage", ["decode", "rank0_recv_buf", "peer_send_buf"])
-def test_rank0_only_batched_tiles_sync_oom_before_p2p(monkeypatch, rank, count, oom_stage):
+def test_rank0_only_tiles_sync_oom_before_p2p(monkeypatch, tile_batch_size, rank, count, oom_stage):
     tiles = [torch.ones(1, 2) for _ in range(count)]
     error_group = object()
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, rank))
@@ -715,10 +756,14 @@ def test_rank0_only_batched_tiles_sync_oom_before_p2p(monkeypatch, rank, count, 
         pytest.fail("A rank entered P2P gather after a peer ran out of memory")
 
     monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(image_vae.dist, "P2POp", fail_p2p)
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", fail_p2p)
     monkeypatch.setattr(image_vae.dist, "isend", fail_p2p)
     monkeypatch.setattr(image_vae.dist, "irecv", fail_p2p)
     with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
-        image_vae._run_tiles(tiles, decode, object(), tile_batch_size=4, error_group=error_group, rank0_only=True)
+        image_vae._run_tiles(
+            tiles, decode, object(), tile_batch_size=tile_batch_size, error_group=error_group, rank0_only=True
+        )
     if oom_stage != "decode":
         assert decode_calls > 0
 
@@ -735,11 +780,16 @@ def test_decode_latent_rank0_only_returns_none_on_non_rank0(monkeypatch):
     in_flight: list[torch.Tensor] = []
     monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
     monkeypatch.setattr(image_vae.dist, "broadcast", lambda tensor, src, group=None: None)
-    monkeypatch.setattr(
-        image_vae.dist,
-        "isend",
-        lambda tensor, dst, group=None: (in_flight.append(tensor.clone()), _CompletedReq())[1],
-    )
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
+
+    def peer_batch(ops):
+        assert len(ops) == 1 and ops[0].op is image_vae.dist.isend and ops[0].peer == 0
+        in_flight.append(ops[0].tensor.clone())
+        return [_CompletedReq()]
+
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", peer_batch)
 
     # Non-rank0 sends its tiles and skips assembly/postprocess.
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 1))
@@ -757,13 +807,14 @@ def test_decode_latent_rank0_only_returns_none_on_non_rank0(monkeypatch):
     monkeypatch.setattr(image_vae, "_assemble_tiles", orig_assemble)
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
 
-    def irecv(tensor, src, group=None):
+    def rank0_batch(ops):
+        assert len(ops) == 1 and ops[0].op is image_vae.dist.irecv
         sent = in_flight.pop(0)
-        assert tensor.shape == sent.shape
-        tensor.copy_(sent)
-        return _CompletedReq()
+        assert ops[0].tensor.shape == sent.shape
+        ops[0].tensor.copy_(sent)
+        return [_CompletedReq()]
 
-    monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", rank0_batch)
     out_r0 = vae.decode_latent(latent, group=object(), rank0_only=True)
     assert out_r0 is not None
     assert torch.equal(out_r0, ref_pixels)
@@ -786,6 +837,9 @@ def test_decode_latent_rank0_only_returns_none_when_fewer_tiles_than_world_or_un
     in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
     monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
     monkeypatch.setattr(image_vae.dist, "broadcast", lambda tensor, src, group=None: None)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
     orig_assemble = image_vae._assemble_tiles
     monkeypatch.setattr(
         image_vae,
@@ -803,12 +857,12 @@ def test_decode_latent_rank0_only_returns_none_when_fewer_tiles_than_world_or_un
     for rank in range(1, world):
         monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
 
-        def isend(tensor, dst, group=None, rank=rank):
-            assert dst == 0
-            in_flight[rank].append(tensor.clone())
-            return _CompletedReq()
+        def peer_batch(ops, rank=rank):
+            assert len(ops) == 1 and ops[0].op is image_vae.dist.isend and ops[0].peer == 0
+            in_flight[rank].append(ops[0].tensor.clone())
+            return [_CompletedReq()]
 
-        monkeypatch.setattr(image_vae.dist, "isend", isend)
+        monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", peer_batch)
         assert vae.decode_latent(latent, group=object(), rank0_only=True) is None
 
     monkeypatch.setattr(image_vae, "_assemble_tiles", orig_assemble)
@@ -816,13 +870,17 @@ def test_decode_latent_rank0_only_returns_none_when_fewer_tiles_than_world_or_un
         monkeypatch.setattr(vae, "_decode_tile", orig_decode_tile)
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (world, 0))
 
-    def irecv(tensor, src, group=None):
-        sent = in_flight[src].pop(0)
-        assert tensor.shape == sent.shape
-        tensor.copy_(sent)
-        return _CompletedReq()
+    def rank0_batch(ops):
+        reqs = []
+        for op in ops:
+            assert op.op is image_vae.dist.irecv
+            sent = in_flight[op.peer].pop(0)
+            assert op.tensor.shape == sent.shape
+            op.tensor.copy_(sent)
+            reqs.append(_CompletedReq())
+        return reqs
 
-    monkeypatch.setattr(image_vae.dist, "irecv", irecv)
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", rank0_batch)
     out_r0 = vae.decode_latent(latent, group=object(), rank0_only=True)
     assert out_r0 is not None
     assert torch.equal(out_r0, ref_pixels)
