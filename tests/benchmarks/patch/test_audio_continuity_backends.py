@@ -225,7 +225,7 @@ def test_speech_pcm_timeline_format_and_rollup(monkeypatch, rate, channels, gap,
     assert output.audio_underrun_s == pytest.approx(expected)
     assert output.audio_continuity_ok is continuous
     metrics = calculate([output], ["audio_underrun", "audio_continuity_rate"])
-    assert metrics.num_audio_continuity_samples == 1  # scalar + list must not double count
+    assert metrics.num_audio_continuity_samples == 1
     assert metrics.mean_audio_underrun_s == pytest.approx(expected)
     assert metrics.audio_continuity_ok_rate == float(continuous)
 

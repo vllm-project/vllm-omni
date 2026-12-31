@@ -123,7 +123,7 @@ class TestAudioContinuityCorrectness(unittest.TestCase):
             total = sum(gaps)
             events = sum(g > 0 for g in gaps)
             duration = Fraction(sum(duration_ticks), 64)
-            self.assertEqual(total, max(deficits))  # former metric is cumulative stall time
+            self.assertEqual(total, max(deficits))
             threshold = Fraction(rng.randrange(16), 64)
             with self.subTest(trial=trial):
                 sample = helper.continuity_sample(

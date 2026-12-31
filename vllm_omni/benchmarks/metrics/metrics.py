@@ -119,7 +119,7 @@ _MULTIMODAL_BENCHMARK_FIELDS = [
 
 for _metric, _suffix in defs.AUDIO_CONTINUITY_METRIC_SUFFIXES.items():
     if _metric == defs.AUDIO_UNDERRUN:
-        continue  # Existing fields above retain their public names.
+        continue
     _MULTIMODAL_BENCHMARK_FIELDS.append((f"num_{_metric}_samples", int, field(default=0)))
     for _stat in ("mean", "median", "std"):
         _MULTIMODAL_BENCHMARK_FIELDS.append((f"{_stat}_{_metric}{_suffix}", float, field(default=float("nan"))))
@@ -403,7 +403,7 @@ def print_audio_metrics(selected_percentile_metrics, metrics: MultiModalsBenchma
     print("{:<40} {}".format("Total audio underrun events:", metrics.total_audio_underrun_events))
     for metric in selected_percentile_metrics:
         if metric in {"audio_continuity_rate", defs.AUDIO_CONTINUITY_OK_RATE}:
-            continue  # A pass rate, not a latency percentile distribution.
+            continue
         if metric.startswith("audio") or metric in defs.AUDIO_CONTINUITY_METRIC_SUFFIXES:
             process_one_metric(metric, metrics)
 

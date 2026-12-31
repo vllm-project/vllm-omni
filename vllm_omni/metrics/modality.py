@@ -432,7 +432,7 @@ def observe_audio_streaming_finalize(
         threshold_s=threshold_s,
     )
     if stats.audio_duration_s <= 0:
-        return  # Invalid or empty PCM timelines are unmeasured.
+        return
     stage_label = str(stage_id)
     replica_label = str(replica_id)
     mod_metrics.observe_audio_underrun(stage_label, replica_label, stats.max_underrun_s)
