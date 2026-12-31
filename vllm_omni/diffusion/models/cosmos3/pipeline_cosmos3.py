@@ -2102,8 +2102,8 @@ class Cosmos3OmniDiffusersPipeline(
             return None
         if self._get_sp_param(sp, "action_stream") is not None:
             raise ValueError("action_stream cannot be used with RoboLab observations.")
-        if self._get_sp_param(sp, "policy_profile") in _NATIVE_LIBERO_SCHEDULES:
-            raise ValueError("A native LIBERO policy_profile cannot be used with RoboLab observations.")
+        if self._get_sp_param(sp, "policy_profile") is not None:
+            raise ValueError("policy_profile cannot be used with RoboLab observations.")
         if not isinstance(obs, dict):
             raise TypeError(f"Cosmos3 RoboLab observation must be a dict, got {type(obs)!r}.")
 

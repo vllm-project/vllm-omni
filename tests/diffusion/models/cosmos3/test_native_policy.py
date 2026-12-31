@@ -3,6 +3,7 @@
 
 """Exercise native policy forwarding with a deterministic production sampler."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -98,6 +99,21 @@ def test_native_policy_requires_unshifted_grid(constant):
     explicit, _, _ = run_policy(constant=constant, schedule_overrides={"flow_shift": 1.0})
     default, _, _ = run_policy(constant=constant)
     torch.testing.assert_close(explicit.output["payload"]["actions"], default.output["payload"]["actions"])
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_native_policy_restarts_reference_noise_for_each_modality(constant):
+    seed = 37
+    result, decoded, calls = run_policy(seed=seed, constant=constant)
+    video = torch.from_numpy(np.random.RandomState(seed).standard_normal(decoded[0].shape).astype(np.float32))
+    actions = torch.from_numpy(np.random.RandomState(seed).standard_normal(calls[0][1].shape).astype(np.float32))
+    torch.testing.assert_close(calls[0][1][..., :10], actions[..., :10], rtol=0, atol=0)
+    for video_input, action_input in ((video, None), (None, actions)):
+        explicit, frames, _ = run_policy(seed=seed, constant=constant, latents=video_input, action_latents=action_input)
+        torch.testing.assert_close(frames[0], decoded[0], rtol=0, atol=0)
+        torch.testing.assert_close(
+            explicit.output["payload"]["actions"], result.output["payload"]["actions"], rtol=0, atol=0
+        )
 
 
 def test_native_policy_honors_supplied_noise_without_changing_conditioning():

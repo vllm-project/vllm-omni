@@ -2388,7 +2388,8 @@ def test_cosmos3_exact_roles_preserve_legacy_self_category(monkeypatch, override
     assert tuple(layer.attn_backend.get_name() for layer in layers) == expected
 
 
-def test_action_timesteps_embed_each_position(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mask_kind", ["none", "all", "partial"])
+def test_action_timesteps_embed_each_position(monkeypatch: pytest.MonkeyPatch, mask_kind: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
 
     monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
@@ -2402,12 +2403,17 @@ def test_action_timesteps_embed_each_position(monkeypatch: pytest.MonkeyPatch) -
         video_shape=(1, 2, 2),
         action_latents=torch.zeros(1, 16, 3),
     )
+    mask = torch.ones(1, 16, 1)
+    if mask_kind == "partial":
+        mask[:, ::2] = 0
+    if mask_kind != "none":
+        inputs["action_noisy_mask"] = mask
     times = torch.linspace(0, 900, 16).unsqueeze(0)
     context = model._prepare_gen_request(**inputs, action_timesteps=times)
     local = model._gen_preprocess(**inputs, action_timesteps=times, attention_context=context)
     shared = model._gen_preprocess(**inputs)
     torch.testing.assert_close(local.hidden_gen[:, : local.s_video], shared.hidden_gen[:, : shared.s_video])
-    expected = model.time_embedder(times.flatten() * model.timestep_scale).unsqueeze(0)
+    expected = model.time_embedder(times.flatten() * model.timestep_scale).unsqueeze(0) * mask
     actions = local.hidden_gen[:, local.s_video :]
     torch.testing.assert_close(actions, expected)
     assert not torch.allclose(actions, shared.hidden_gen[:, shared.s_video :])
