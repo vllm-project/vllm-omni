@@ -3,7 +3,6 @@ title: Execution Platforms
 kind: module
 status: draft
 owners:
-  - "@gcanlin"
   - "@tjtanaa"
   - "@xuechendi"
 primary_code_paths:
