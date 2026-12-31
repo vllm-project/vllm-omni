@@ -10,12 +10,17 @@ checkpoint names; the actual QAT recipe must be checked against the artifact.
 PR [#11024](https://github.com/vllm-project/vllm-omni/pull/11024) is reference
 material, not a dependency or an imported implementation. This implementation
 uses the shared MXFP4 methods already present in this repository and the
-[SLA backend in PR #11089](https://github.com/vllm-project/vllm-omni/pull/11089).
+[in-tree SLA backend](../../user_guide/diffusion/attention_backends/sla_attn.md),
+introduced in [PR #11089](https://github.com/vllm-project/vllm-omni/pull/11089).
 
 The quantization and transformer-loading paths work independently with ordinary
-attention. SLA composition requires PR #11089; its backend implementation is
-not included here. The NPU composition cases explicitly skip if it is absent,
-while the independent CPU/NPU QDQ parity cases remain runnable.
+attention and do not require MindIE-SD. SLA composition requires the optional
+MindIE-SD stack described in the
+[SLA prerequisites](../../user_guide/diffusion/attention_backends/sla_attn.md#prerequisites).
+Select `SLA_ATTN` for H3 main attention using the
+[role-scoped configuration](../../user_guide/diffusion/attention_backends/sla_attn.md#configuration);
+keep the text refiner dense. Independent CPU/NPU QDQ parity cases do not
+require SLA.
 
 ## Artifact ownership
 
@@ -183,8 +188,9 @@ checkpoint shards and index. Missing projections fail unless explicit
 H3 main attention uses `SLA_ATTN`, while the text refiner uses dense attention.
 The attention boundary uses BF16 inputs and outputs, one packed request,
 `ring=1`, and the existing pure-Ulysses dispatcher. To compose W4A4 with FP8
-SLA, select `sla.precision="fp8"` in the backend from PR #11089. Its sparse
-branch uses block-scaled E4M3 FP8 Q/K/V; the learned linear correction remains
+SLA, select `sla.precision="fp8"` in the
+[in-tree backend configuration](../../user_guide/diffusion/attention_backends/sla_attn.md#fp8-sla).
+Its sparse branch uses block-scaled E4M3 FP8 Q/K/V; the learned linear correction remains
 BF16. Linear quantization does not select attention precision or supply the
 SLA backend. The configured `topk=0.05` is a block-selection policy, not a
 measured end-to-end sparsity or speedup.
@@ -306,11 +312,11 @@ C7. Text-encoder-only offload is retained. Nonzero
 storage offsets in pooled packed-byte weights require a separate C7
 compatibility change. It is not included here.
 
-SLA remains optional and comes from PR #11089. With its FP8 extension, the
-native linears can compose with the F8 sparse attention branch; this PR does
-not include the SLA backend. Existing QDQ recipes remain floating numerical
-references. Quality validation must use the delivered QAT weights and their
-quantization exclusions, task adapters and sampling metadata.
+SLA remains optional; the in-tree backend requires MindIE-SD when selected.
+With `sla.precision="fp8"`, the native linears can compose with the FP8 sparse
+attention branch. Existing QDQ recipes remain floating numerical references.
+Quality validation must use the delivered QAT weights and their quantization
+exclusions, task adapters and sampling metadata.
 
 The nonconstant A5 composition test uses independent C7 QDQ GEMMs, native
 checkpoint row permutation, per-head Q/K RMS normalization and the SLA
@@ -327,10 +333,10 @@ MindIE-SD pooling, K centering and top-k on the native C7 projections, checks
 indices against an independent CPU reference and requires a score margin
 greater than one. Both cases check FP4/FP8 dispatch counts and padding.
 
-For composition evidence, identify this PR's revision, the SLA revision and
-the combined source tree. Run with both implementations installed, retain
-the JUnit report and require zero failures and zero skipped cases. An
-optional-dependency skip is not a passing composition result.
+For composition evidence, record the repository revision and the compatible
+torch-npu and MindIE-SD versions. Retain the JUnit report and require zero
+failures and zero skipped cases. An optional-dependency skip is not a passing
+composition result.
 
 ```bash
 python -m pytest -q -rA \
