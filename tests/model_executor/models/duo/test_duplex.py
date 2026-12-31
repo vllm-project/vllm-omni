@@ -26,7 +26,7 @@ from vllm_omni.model_executor.models.duo import duplex as duplex_mod
 from vllm_omni.model_executor.models.duo import frame_v5 as f5
 from vllm_omni.model_executor.models.duo import session as sess_mod
 from vllm_omni.model_executor.models.duo.intent import H50_KEY, IDS_KEY, POSITIONS_KEY
-from vllm_omni.model_executor.models.duo.media import encode_av_chunk, sample_boundary
+from vllm_omni.model_executor.models.duo.media import av_chunk_timing, encode_av_chunk, sample_boundary
 from vllm_omni.model_executor.stage_input_processors.duo import intent_to_realization, realization_to_codec
 from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
 
@@ -191,6 +191,7 @@ def test_av_wire_wait_speak_and_non_duo_isolation():
         assert any(isinstance(e, Speak) for e in evs) == (idx == 1)
         wire = next(e.to_realtime() for e in evs if isinstance(e, AudioDelta))
         assert wire["sample_rate_hz"] == 32000 and wire["channels"] == 2
+        assert {k: wire["video"][k] for k in av_chunk_timing(idx)} == av_chunk_timing(idx)
         assert wrap_event(wire).audio == base64.b64decode(res["audio_data"])
         if idx == 2:
             meta = next(e.to_realtime() for e in evs if isinstance(e, ResponseDone))["response"]["metadata"]
@@ -198,8 +199,29 @@ def test_av_wire_wait_speak_and_non_duo_isolation():
         plugin.data_plane.close_stream(out.request_id)
     assert counts == [22667, 22667, 22666] and sum(counts) == 68000 and st.phase == BP.FINISHED
 
-    rt_ev.project_internal_event(proj, {"type": "response.created", "response_id": "r2"})
+    # Other models can use the shared synchronized AV path with their own audio format/rate/channels.
+    rt_ev.project_internal_event(proj, {"type": "response.created", "response_id": "r_other"})
     pcm = base64.b64encode(np.zeros(3200, dtype="<i2").tobytes()).decode("ascii")
+    other_av = {
+        "type": "response.output_audio.delta",
+        "response_id": "r_other",
+        "audio": pcm,
+        "format": "pcm16",
+        "sample_rate_hz": 48000,
+        "channels": 1,
+        "synchronized_av": True,
+        "video": {"chunk_index": 0, "codec": "jpeg", "frames": ["a"]},
+        "end_of_turn": True,
+    }
+    other_evs = rt_ev.project_internal_event(proj, other_av)
+    other_wire = next(e.to_realtime() for e in other_evs if isinstance(e, AudioDelta))
+    assert other_wire["format"] == "pcm16" and other_wire["sample_rate_hz"] == 48000 and other_wire["channels"] == 1
+    assert other_wire["video"] == {"chunk_index": 0, "codec": "jpeg", "frames": ["a"]}
+    assert (
+        "video" not in next(e.to_realtime() for e in other_evs if isinstance(e, ResponseDone))["response"]["metadata"]
+    )
+
+    rt_ev.project_internal_event(proj, {"type": "response.created", "response_id": "r2"})
     non_duo = {"type": "response.output_audio.delta", "response_id": "r2", "audio": pcm, "format": "pcm16"}
     non_duo |= {"sample_rate_hz": 32000, "video": {}, "end_of_turn": True}
     evs = rt_ev.project_internal_event(proj, non_duo)
@@ -237,11 +259,16 @@ async def test_p0_p1_regressions_and_atomic_startup(tmp_path, monkeypatch):
     st_b.phase = BP.CODEC
     st_b.pending = sess_mod.PendingBlock(0, None, [], False, 16, {}, None, _WF, 7, "child-b", "speak")
     plugin.data_plane.bind_state("child-b", sess_mod.DuoChunkState("child-b", st_b, 0))
-    vid_ok = {"chunk_index": 0, "codec": "jpeg", "frames": ["a"] * 17}
+    vid_ok = {**av_chunk_timing(0), "codec": "jpeg", "frames": ["a"] * 17}
     bp = {"audio_data": "AA==", "audio_format": "pcm16", "sample_rate_hz": 32000, "channels": 2, "video": vid_ok}
     bads = [
         {**bp, "audio_data": ""},
+        {**bp, "audio_format": "wav"},
+        {**bp, "sample_rate_hz": 24000},
+        {**bp, "channels": 1},
         {**bp, "video": {**vid_ok, "frames": [None] * 17}},
+        {**bp, "video": {**vid_ok, "video_time_base": [1, 30]}},
+        {**bp, "video": {**vid_ok, "frame_pts": [False] + list(range(1, 17))}},
         {**bp, "model_speak": False},
         {**bp, "video": {"chunk_index": 0, "frames": ["a"] * 17}},
     ]
@@ -260,9 +287,18 @@ async def test_p0_p1_regressions_and_atomic_startup(tmp_path, monkeypatch):
 
     rs = rt_ev.RealtimeProjectionState(session_id="s")
     rd_bad = {"response_id": "r1", "synchronized_av": True, "video": {}}
-    rd_ok = {"response_id": "r1", "synchronized_av": True, "format": "pcm16", "sample_rate_hz": 32000, "channels": 2}
+    rd_bad_fmt = {
+        "response_id": "r1",
+        "synchronized_av": True,
+        "format": "bogus",
+        "sample_rate_hz": 24000,
+        "channels": 1,
+        "video": {"chunk_index": 0, "codec": "jpeg", "frames": ["a"]},
+    }
+    rd_ok = {"response_id": "r1", "synchronized_av": True, "format": "pcm16", "sample_rate_hz": 24000, "channels": 1}
     rd_ok["video"] = {"chunk_index": 0, "codec": "jpeg", "frames": ["a"]}
     assert "video" in rt_ev._realtime_response_done_event(rs, rd_bad).response["metadata"]
+    assert "video" in rt_ev._realtime_response_done_event(rs, rd_bad_fmt).response["metadata"]
     assert "video" not in rt_ev._realtime_response_done_event(rs, rd_ok).response["metadata"]
 
     ad_dir, ref_path, cfg_path = tmp_path / "ad", tmp_path / "ref.pt", tmp_path / "session.json"

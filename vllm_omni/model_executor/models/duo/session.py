@@ -22,7 +22,7 @@ from vllm_omni.engine.duplex.plugin import (
     PcmAppendReservation,
 )
 from vllm_omni.model_executor.models.duo.intent import H50_SIDECAR_KEYS, IDS_KEY
-from vllm_omni.model_executor.models.duo.media import FRAMES_PER_BLOCK, SAMPLE_RATE, sample_boundary
+from vllm_omni.model_executor.models.duo.media import FRAMES_PER_BLOCK, SAMPLE_RATE, av_chunk_timing, sample_boundary
 
 _RESERVED_AV_KEYS = frozenset(
     "supported synchronized_av model_speak data_plane_request_id completed_child_request_id text end_of_turn "
@@ -344,10 +344,15 @@ class DuoDataPlane(DuplexDataPlane):
                 and type(pkt.get("channels")) is int
                 and pkt["channels"] == 2
             )
+            timing = av_chunk_timing(b)
             ok_v = (
                 isinstance(vid, Mapping)
-                and type(vid.get("chunk_index")) is int
-                and vid["chunk_index"] == b
+                and all(
+                    type(vid.get(k)) is type(v)
+                    and vid.get(k) == v
+                    and (not isinstance(v, list) or all(type(x) is int for x in vid[k]))
+                    for k, v in timing.items()
+                )
                 and vid.get("codec") == "jpeg"
                 and isinstance(vid.get("frames"), list)
                 and len(vid["frames"]) == FRAMES_PER_BLOCK

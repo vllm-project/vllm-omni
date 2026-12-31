@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pybase64
@@ -20,9 +21,26 @@ def sample_boundary(block_index: int) -> int:
     return (block_index * FRAMES_PER_BLOCK * SAMPLE_RATE + FPS - 1) // FPS
 
 
+def av_chunk_timing(block_index: int) -> dict[str, Any]:
+    start_sample, stop_sample = sample_boundary(block_index), sample_boundary(block_index + 1)
+    frame_start = block_index * FRAMES_PER_BLOCK
+    frame_stop = frame_start + FRAMES_PER_BLOCK
+    return {
+        "chunk_index": block_index,
+        "frame_start": frame_start,
+        "frame_stop": frame_stop,
+        "frame_pts": list(range(frame_start, frame_stop)),
+        "audio_start_sample": start_sample,
+        "audio_stop_sample": stop_sample,
+        "video_time_base": [1, FPS],
+        "audio_time_base": [1, SAMPLE_RATE],
+    }
+
+
 def encode_av_chunk(rgb: object, wave: object, block_index: int, *, max_bytes: int = 8 * 1024 * 1024) -> dict:
     rgb_arr, wave_arr = np.asarray(rgb), np.asarray(wave)
-    samples = sample_boundary(block_index + 1) - sample_boundary(block_index)
+    timing = av_chunk_timing(block_index)
+    samples = timing["audio_stop_sample"] - timing["audio_start_sample"]
     if rgb_arr.dtype != np.uint8 or rgb_arr.ndim != 4 or rgb_arr.shape[0] != FRAMES_PER_BLOCK or rgb_arr.shape[-1] != 3:
         raise ValueError("Expected one RGB video block")
     if wave_arr.shape != (2, samples) or not np.isfinite(wave_arr).all():
@@ -40,7 +58,7 @@ def encode_av_chunk(rgb: object, wave: object, block_index: int, *, max_bytes: i
         "audio_format": "pcm16",
         "sample_rate_hz": SAMPLE_RATE,
         "channels": 2,
-        "video": {"chunk_index": block_index, "codec": "jpeg", "frames": frames},
+        "video": {**timing, "codec": "jpeg", "frames": frames},
         "audio_text_mark": False,
         "text_requires_complete_audio": True,
     }

@@ -25,6 +25,7 @@ module is the duplex consumer of it (RFC #6592 P0a).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -82,6 +83,7 @@ from vllm_omni.engine.duplex.events import (
 )
 from vllm_omni.engine.duplex.realtime_commands import build_append_audio
 from vllm_omni.protocol.duplex import (
+    REALTIME_OUTPUT_AUDIO_FORMATS,
     PCM16OutputStream,
     RealtimeInputDefaults,
     RealtimeProtocolError,
@@ -587,24 +589,29 @@ def _is_validated_synchronized_av(
     source_fmt: str | None = None,
     source_sample_rate_hz: int | None = None,
 ) -> bool:
-    if source_fmt is None or source_sample_rate_hz is None:
-        raw_fmt, parsed_rate = parse_realtime_audio_format(event.get("format") or event.get("audio_format") or "wav")
-        fmt = source_fmt if source_fmt is not None else realtime_output_format(raw_fmt)
+    raw_fmt_field = event.get("format") or event.get("audio_format")
+    if raw_fmt_field is None:
+        return False
+    raw_fmt, parsed_rate = parse_realtime_audio_format(raw_fmt_field)
+    fmt = source_fmt if source_fmt is not None else realtime_output_format(raw_fmt)
+    if source_sample_rate_hz is None:
         raw_rate = event.get("sample_rate_hz") or parsed_rate
         rate = (
-            source_sample_rate_hz
-            if source_sample_rate_hz is not None
-            else (int(raw_rate) if isinstance(raw_rate, int | float) and not isinstance(raw_rate, bool) else None)
+            int(raw_rate)
+            if isinstance(raw_rate, int | float) and not isinstance(raw_rate, bool) and math.isfinite(raw_rate)
+            else None
         )
     else:
-        fmt, rate = source_fmt, source_sample_rate_hz
+        rate = source_sample_rate_hz
     raw_video, raw_channels = event.get("video"), event.get("channels")
     return (
         event.get("synchronized_av") is True
-        and fmt == "pcm16"
-        and rate == 32000
+        and isinstance(fmt, str)
+        and fmt.lower() in REALTIME_OUTPUT_AUDIO_FORMATS
+        and type(rate) is int
+        and rate > 0
         and type(raw_channels) is int
-        and raw_channels == 2
+        and raw_channels >= 1
         and isinstance(raw_video, Mapping)
         and isinstance(raw_video.get("frames"), list)
         and bool(raw_video["frames"])
@@ -624,7 +631,9 @@ def _realtime_audio_delta_events(
     fmt, format_rate = parse_realtime_audio_format(event.get("format", "wav"))
     source_fmt = realtime_output_format(fmt)
     rate = event.get("sample_rate_hz") or format_rate
-    source_sample_rate_hz = int(rate) if isinstance(rate, int | float) else None
+    source_sample_rate_hz = (
+        int(rate) if isinstance(rate, int | float) and not isinstance(rate, bool) and math.isfinite(rate) else None
+    )
     projection = _response_state(state, response_id)
     events: list[DuplexEvent] = []
     if projection is not None:
@@ -641,8 +650,9 @@ def _realtime_audio_delta_events(
     video = dict(raw_video) if is_av_packet and isinstance(raw_video, Mapping) else None
     channels = raw_channels if is_av_packet and type(raw_channels) is int else None
     if is_av_packet:
-        # Validated synchronized AV packets keep native stereo 32 kHz PCM16
-        # locked to the paired video frames rather than mono-resampling.
+        # Validated synchronized AV packets preserve their native audio format,
+        # sample rate, and channel layout locked to the paired video frames
+        # rather than mono-resampling.
         fmt = source_fmt
         converted_sample_rate_hz = source_sample_rate_hz
     else:
