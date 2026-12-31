@@ -4,6 +4,7 @@
 import math
 from collections.abc import Iterable
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import torch
@@ -369,6 +370,13 @@ class OutputScaleShiftPrepare(nn.Module):
         return shift, scale
 
 
+def _check_checkpoint_attention(expected: AttentionSpec, record: ScheduleCandidate) -> str | None:
+    spec = record.spec
+    if spec is None or replace(spec, backend=spec.backend.upper()) != expected:
+        return f"Wan checkpoint requires {expected.backend} with {expected.quant}"
+    return None
+
+
 def _reject_vsa_candidate_without_gate(record: ScheduleCandidate) -> str | None:
     """Schedule candidate check for a WanSelfAttention built without to_gate_compress."""
     if record.backend_cls.get_name() != "FASTVIDEO_VSA":
@@ -471,6 +479,8 @@ class WanSelfAttention(nn.Module):
             prefix=prefix,
             _attention_spec=spec,
         )
+        if spec is not None:
+            self.attn.add_schedule_candidate_check(partial(_check_checkpoint_attention, spec))
 
         # FastVideo VSA checkpoints may add a learned projection that gates
         # the compressed global branch. Zero initialization makes checkpoints

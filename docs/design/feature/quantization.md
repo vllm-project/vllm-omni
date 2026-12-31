@@ -238,7 +238,9 @@ time. W4A8 fallback changes only the activation precision at the selected
 layers or denoising steps. For serialized checkpoints, each transformer
 resolves its own weight recipe and reuses the stored E8M0 scales. The
 Linear recipe is independent of attention precision and Q/K rotations.
-Wan validates self-attention paths before pipeline partitioning. The NPU
+Wan validates self-attention paths before pipeline partitioning. Each
+scheduled self-attention profile must match the checkpoint's attention
+specification for that layer. Startup validation rejects conflicts. The NPU
 attention backend checks A5 support even when only Q/K use FourOverSix.
 
 The opt-in `mxfp4_fake` method provides explicit E2M1-reference and supplied C7 QDQ recipes through

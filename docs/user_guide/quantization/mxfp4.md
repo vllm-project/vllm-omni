@@ -747,6 +747,9 @@ the Linear layers use ordinary MXFP4. It applies FourOverSix to Q/K
 and ordinary sequence-axis MXFP4 to V. The converter writes runtime
 paths such as `blocks.0.attn1` to `attention_quant_types`. Wan rejects
 export names such as `blocks.0.self_attn` and out-of-range indices there.
+If you schedule attention profiles, each profile must preserve the exported
+self-attention backend and precision. For FourOverSix Q/K, use
+`FLASH_ATTN` with `mxfp4` precision. Wan reads the Q/K recipe from the checkpoint.
 
 ### `mxfp4_dualscale` (dual-scale, online + offline)
 
