@@ -158,7 +158,21 @@ KV in FP32, plus convolution histories and graph buffers. Each non-tail
 batch replays one graph, with independent request RNGs and 50 uniforms per
 residual codebook. Batches containing a tail split at codec-0 sampling so
 EOS rows do not advance acoustic state. KV compaction retains the speaker
-prefix and 32 recent MTP frames. The waveform ring holds 72 frames.
+prefix and 32 recent MTP frames. Waveform attention uses a 72-frame window.
+
+On CUDA this profile enables two independent Stage 1 options in
+`additional_config`. Set both to `false` for the original slot implementation.
+
+- `llada_fused_mtp` fuses embedding lookup, conditioning and RMSNorm
+  before the merge projection. It combines Q/K normalization, interleaved
+  RoPE and slot writes, then applies the sigmoid gate inside attention.
+  Prefix prefill still uses the reference layers.
+- `llada_streaming_wave` packs the LLaDA speech decoder weights into
+  Qwen3-TTS's `StreamingCodecDecoder` in FP32. It folds the input projections
+  and LayerScale and reuses the streaming convolution kernels. The optimized
+  decoder owns the waveform ring and convolution histories. The worker also
+  keeps the eager decoder weights for fallback.
+
 Long sampled utterances can diverge from the segmented graph profile.
 Keep the original speech profiles for exact regression comparisons.
 

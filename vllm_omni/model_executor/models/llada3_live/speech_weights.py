@@ -170,3 +170,24 @@ class Checkpoint:
             AcousticDecoder(acoustic, WaveDecoder(decoder), self.feedback),
             conditioning,
         )
+
+    def streaming_wave(self, device, count):
+        """Pack the compatible LLaDA waveform weights using Qwen3-TTS's decoder."""
+        from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import (
+            Qwen3TTSTokenizerV2DecoderConfig,
+        )
+        from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
+            Qwen3TTSTokenizerV2Decoder,
+        )
+        from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import StreamingCodecDecoder
+
+        with torch.device("meta"):
+            decoder = Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderConfig(**self.config["decoder_config"]))
+        with safe_open(self.weights, framework="pt", device="cpu") as weights:
+            state = {
+                key.removeprefix("speech_decoder."): weights.get_tensor(key).bfloat16().to(device, torch.float32)
+                for key in weights.keys()
+                if key.startswith("speech_decoder.")
+            }
+        decoder.load_state_dict(state, assign=True)
+        return StreamingCodecDecoder(decoder, count, dtype=torch.float32)

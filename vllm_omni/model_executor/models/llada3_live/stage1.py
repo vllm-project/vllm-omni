@@ -41,6 +41,8 @@ class LLaDA3LiveTalkerStage(nn.Module):
         self.device = vllm_config.device_config.device
         self._graphs = vllm_config.additional_config.get("llada_cuda_graphs", False)
         self._slots = vllm_config.additional_config.get("llada_talker_slots", False)
+        self._fused_mtp = vllm_config.additional_config.get("llada_fused_mtp", False)
+        self._streaming_wave = vllm_config.additional_config.get("llada_streaming_wave", False)
         self._limit = vllm_config.scheduler_config.max_num_seqs
         self.requests: dict[str, _Request] = {}
 
@@ -61,8 +63,16 @@ class LLaDA3LiveTalkerStage(nn.Module):
             self.model.capture_graphs = self._graphs and self.model.freq.is_cuda and current_omni_platform.is_cuda()
             if self._slots:
                 from .speech_slots import SpeechSlots
+                from .speech_weights import Checkpoint
 
-                self.model.slots = SpeechSlots(self.model.freq, min(self._limit, 4))
+                count = min(self._limit, 4)
+                cuda = self.model.freq.is_cuda and current_omni_platform.is_cuda()
+                wave = None
+                if cuda and self._streaming_wave:
+                    wave = Checkpoint(self.path).streaming_wave(self.device, count)
+                self.model.slots = SpeechSlots(
+                    self.model.freq, count, fused_mtp=cuda and self._fused_mtp, streaming_wave=wave
+                )
                 if self.model.capture_graphs:
                     self.model.slots.capture(self.model)
             warmup = self.model.begin("chinese")

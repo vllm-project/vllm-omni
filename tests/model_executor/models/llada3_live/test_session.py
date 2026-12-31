@@ -725,7 +725,8 @@ def test_native_speech_deploy(sessions, slots):
     assert not thinker["async_scheduling"]
     assert thinker["additional_config"]["llada_cuda_graphs"]
     assert talker["additional_config"]["llada_cuda_graphs"]
-    assert talker["additional_config"].get("llada_talker_slots", False) is slots
+    for option in ("llada_talker_slots", "llada_fused_mtp", "llada_streaming_wave"):
+        assert talker["additional_config"].get(option, False) is slots
 
 
 def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):

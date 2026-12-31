@@ -6,3 +6,5 @@ stages:
     additional_config:
       llada_cuda_graphs: true
       llada_talker_slots: true
+      llada_fused_mtp: true
+      llada_streaming_wave: true

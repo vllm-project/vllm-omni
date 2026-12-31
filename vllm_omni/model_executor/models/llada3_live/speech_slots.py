@@ -16,7 +16,8 @@ CAPACITY = 128 + 64 + 256 + 48 + 1
 class SlotBatch:
     """One single-query attention pass, in layer order."""
 
-    def __init__(self, storage, slots, positions, *, sentinel=False, ring=False):
+    def __init__(self, storage, slots, positions, *, sentinel=False, ring=False, fused=False):
+        self.fused = fused
         self.storage = storage
         self.slots = slots
         self.positions = positions
@@ -50,13 +51,19 @@ class SlotBatch:
 class SpeechSlots:
     """Time-major KV per layer, ping-pong convolution and overlap per request."""
 
-    def __init__(self, like, count):
+    def __init__(self, like, count, *, fused_mtp=False, streaming_wave=None):
+        self.fused_mtp = fused_mtp
+        self.streaming_wave = streaming_wave
         self.count = count
         self.owners = WeakValueDictionary()
         self.codec = like.new_empty((56, count, CAPACITY, 8, 128))
         self.mtp = like.new_empty((38, count, CAPACITY, 8, 128))
-        self.wave = like.new_empty((16, count, 72, 16, 64))
-        self.history = [like.new_zeros((2, count, *shape[1:])) for _, shape in waveform_states()[16:]]
+        self.wave = like.new_empty((16, count, 72, 16, 64)) if streaming_wave is None else None
+        self.history = (
+            [like.new_zeros((2, count, *shape[1:])) for _, shape in waveform_states()[16:]]
+            if streaming_wave is None
+            else []
+        )
         self.graphs = {}
 
     def acquire(self, stream):
@@ -102,9 +109,12 @@ class SpeechSlots:
             angles.cos(),
             angles.sin(),
             *history,
-            slots=SlotBatch(self.mtp, slots, past),
-            wave_slots=SlotBatch(self.wave, slots, frames, ring=True),
+            slots=SlotBatch(self.mtp, slots, past, fused=self.fused_mtp),
+            wave_slots=SlotBatch(self.wave, slots, frames, ring=True) if self.wave is not None else None,
         )
+        if self.streaming_wave is not None:
+            pcm = self.streaming_wave(result[0], slots.int(), frames.int())
+            return *result, pcm
         for x, value in zip(self.history, result[4:], strict=True):
             x[1 - parity, slots] = value
         return result[:4]

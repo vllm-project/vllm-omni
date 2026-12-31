@@ -54,18 +54,41 @@ def test_ragged_slot_kernels(dtype, ring, sentinel):
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not os.getenv("LLADA_LIVE_SPEECH_ROOT"), reason="Requires local Talker checkpoint")
+@pytest.mark.parametrize("fused", [False, True])
 @torch.inference_mode()
-def test_acoustic_slot_replay():
+def test_acoustic_slot_replay(fused):
+    # cuDNN defaults to TF32 for Conv1d, while the folded path uses FP32
+    # GEMMs. Compare both implementations in IEEE FP32, including capture.
+    with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
+        _check_acoustic_slot_replay(fused)
+
+
+def _check_acoustic_slot_replay(fused):
     from vllm_omni.model_executor.models.llada3_live.speech_decode import SpeechDecoder, step_batch
     from vllm_omni.model_executor.models.llada3_live.speech_slots import SpeechSlots
+    from vllm_omni.model_executor.models.llada3_live.speech_weights import Checkpoint
 
-    model = SpeechDecoder(Path(os.environ["LLADA_LIVE_SPEECH_ROOT"]) / "talker", "cuda")
-    pool = SpeechSlots(model.freq, 2)
+    path = Path(os.environ["LLADA_LIVE_SPEECH_ROOT"]) / "talker"
+    model = SpeechDecoder(path, "cuda")
+    wave = Checkpoint(path).streaming_wave(model.freq.device, 2) if fused else None
+    pool = SpeechSlots(model.freq, 2, fused_mtp=fused, streaming_wave=wave)
+
+    def poison():
+        pool.codec.fill_(torch.nan)
+        pool.mtp.fill_(torch.nan)
+        if wave is None:
+            for state in (pool.wave, *pool.history):
+                state.fill_(torch.nan)
+        else:
+            for slot in range(pool.count):
+                for state in wave._slot_state(slot):
+                    if state.is_floating_point():
+                        state.fill_(torch.nan)
+
     pool.capture(model)
     gen = torch.Generator(device=model.freq.device).manual_seed(42)
     for repeat in range(2):
-        for state in (pool.mtp, pool.wave, *pool.history):
-            state.fill_(torch.nan)
+        poison()
         model.slots = None
         ref = model.begin("chinese")
         model.slots = pool
@@ -94,7 +117,7 @@ def test_acoustic_slot_replay():
             )
             for actual, target in zip(outputs[:3], expected[:3], strict=True):
                 torch.testing.assert_close(actual, target, atol=0, rtol=0)
-            torch.testing.assert_close(outputs[3], expected[3], atol=0.002, rtol=0)
+            torch.testing.assert_close(outputs[3], expected[3], atol=1e-4, rtol=0)
             ref._accept(expected)
         del stream
 
@@ -117,6 +140,47 @@ def test_acoustic_slot_replay():
         return torch.stack(frames)
 
     expected = conversation()
-    for state in (pool.codec, pool.mtp, pool.wave, *pool.history):
-        state.fill_(torch.nan)
+    poison()
     torch.testing.assert_close(conversation(), expected, atol=0, rtol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="CUDA required")
+@torch.inference_mode()
+def test_temporal_qkv_gate_ragged():
+    from vllm_omni.model_executor.models.llada3_live.speech_kernels import _gqa, _temporal_qkv
+    from vllm_omni.model_executor.models.llada3_live.speech_layers import temporal_rotate
+
+    gen = torch.Generator(device="cuda").manual_seed(18)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen)
+
+    proj = rand(2, 6144)
+    slots = torch.tensor([2, 0], device="cuda")
+    pos = torch.tensor([65, 0], device="cuda")
+    state = rand(2, 3, 70, 8, 128)
+    state[:, 1].fill_(torch.nan)
+    state[:, 2, 65:].fill_(torch.nan)
+    state[:, 0].fill_(torch.nan)
+    qw, kw, angle = rand(128), rand(128), rand(2, 1, 1, 64)
+    cos, sin = angle.cos(), angle.sin()
+    q = proj.new_empty((2, 2048))
+    _temporal_qkv[(2, 24)](proj, qw, kw, cos, sin, slots, pos, q, *state, 70, num_warps=1)
+    actual = torch.empty_like(q)
+    _gqa[(2, 16)](q, *state, actual, slots, pos, 70, 0, proj)
+    query, key, value, gate = proj.split([2048, 1024, 1024, 2048], -1)
+
+    def rotate(x, w):
+        x = x.reshape(2, -1, 1, 128)
+        x = x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt() * w
+        return temporal_rotate(x, cos, sin)
+
+    torch.testing.assert_close(state[0, slots, pos], rotate(key, kw).squeeze(2), atol=2e-6, rtol=1e-5)
+    torch.testing.assert_close(state[1, slots, pos], value.view(2, 8, 128), atol=0, rtol=0)
+    assert state[:, 1].isnan().all()
+    for row, (slot, n) in enumerate([(2, 66), (0, 1)]):
+        k, v = state[:, slot, :n].transpose(1, 2).repeat_interleave(2, dim=1)
+        scores = rotate(query, qw)[row] @ k.transpose(-1, -2) * 128**-0.5
+        expected = (scores.softmax(-1) @ v).flatten() * gate[row].sigmoid()
+        torch.testing.assert_close(actual[row], expected, atol=1e-5, rtol=1e-5)

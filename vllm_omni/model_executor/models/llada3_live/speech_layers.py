@@ -131,6 +131,10 @@ class Temporal(Weights):
 
     def layer(self, h, idx, code, extra, cos, sin, mask, past, capture=None, slots=None):
         p = f"mtp.shared.{idx}." if idx < 4 else f"mtp.residual.{idx - 4}."
+        if slots is not None and slots.fused:
+            from .speech_kernels import temporal_attention
+
+            return temporal_attention(self, p, code, extra, h, cos, sin, slots), None, None
         e = torch.zeros_like(h) if code is None else F.embedding(code, self[p + "embedding.weight"])
         if extra is not None:
             e = e + extra
@@ -221,7 +225,8 @@ class AcousticDecoder(Temporal):
                 capture=capture,
                 slots=slots,
             )
-            cache.extend((k, v))
+            if slots is None:
+                cache.extend((k, v))
             if i >= 4:
                 j = i - 4
                 z = self.norm(h, f"mtp.residual.{j}.final_norm")
@@ -247,6 +252,8 @@ class AcousticDecoder(Temporal):
                     side = side + emb
         full = torch.stack(codes, -1)
         feedback = F.embedding(codec0, self["model.codec_embedding.weight"]) + main
+        if slots is not None and wave_slots is None:
+            return full, feedback, side
         if slots is not None:
             wave, *state = self.decoder(full, frame, bias, past, slots=wave_slots)
             return full, feedback, side, wave, *state
