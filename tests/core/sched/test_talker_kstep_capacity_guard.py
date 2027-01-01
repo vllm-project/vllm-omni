@@ -16,10 +16,13 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
-from vllm.config import SpeculativeConfig
+from vllm.config import DeviceConfig, SpeculativeConfig
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.request import RequestStatus
 
 from tests.core.sched.test_generation_scheduler_init import _config
+from tests.core.sched.test_minicpmo_terminal_row import _Request
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler, VLLMScheduler
 from vllm_omni.core.sched.talker_kstep_stats import TalkerKStepStats
 
@@ -373,6 +376,53 @@ def test_kstep_stats_interval_ignored_by_thinker(talker_config):
     talker_config.model_config.architecture = "MiniCPMO55OmniForConditionalGeneration"
     talker_config.additional_config = {"talker_kstep_stats_interval": 1}
     assert OmniARScheduler(talker_config)._talker_kstep_stats is None
+
+
+@pytest.mark.parametrize("stage", ["llm", "tts"])
+@pytest.mark.parametrize("preempted", [False, True])
+def test_kstep_stats_exclude_terminal_draft_trimming(talker_config, monkeypatch, stage, preempted):
+    model = talker_config.model_config
+    model.model_arch = model.architecture = "MiniCPMO45OmniForConditionalGeneration"
+    model.model_stage = stage
+    model.stage_id = 0 if stage == "llm" else 1
+    model.session_mode = "turn"
+    model.async_chunk = False
+    talker_config.device_config = DeviceConfig(device="cpu")
+    talker_config.additional_config = {"talker_kstep_stats_interval": 1}
+    monkeypatch.setattr(VLLMScheduler, "_update_after_schedule", lambda self, step: None)
+    sched = OmniARScheduler(talker_config)
+    sched.max_model_len = 4096
+    sched.num_sampled_tokens_per_step = 1
+    sched.num_spec_tokens = talker_config.speculative_config.num_speculative_tokens
+
+    stopped = _Request(request_id="stop", status=RequestStatus.FINISHED_LENGTH_CAPPED)
+    if preempted:
+        stopped.num_computed_tokens = 0
+    finished = sched._defer_minicpmo45_terminal_row(stopped, preempted=preempted)
+    assert finished is (stage == "tts")
+    if finished:
+        assert not sched._minicpmo45_terminal_rows
+        first = _Request(request_id="live")
+    else:
+        first = stopped
+        first.status = RequestStatus.RUNNING
+        first.num_computed_tokens = first.num_tokens - 1
+
+    sched.requests = {first.request_id: first, "peer": _Request(request_id="peer")}
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = dict.fromkeys(sched.requests, 13)
+    output.scheduled_spec_decode_tokens = {rid: [1] * 12 for rid in sched.requests}
+    output.total_num_scheduled_tokens = 26
+    sched._update_after_schedule(output)
+
+    stats = sched._talker_kstep_stats
+    if stage == "llm":
+        assert output.num_scheduled_tokens == {"stop": 1, "peer": 13}
+        assert stats is None
+    else:
+        assert output.num_scheduled_tokens == {"live": 13, "peer": 13}
+        assert (stats.steps, stats.frames) == (1, 13)
+        assert not stats.fallbacks
 
 
 def test_kstep_stats_interval_requires_multiframe_decode(talker_config):
