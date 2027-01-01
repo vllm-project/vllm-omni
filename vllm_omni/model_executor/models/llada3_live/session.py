@@ -27,7 +27,6 @@ class ThinkerSession:
         self.protocol = DuplexProtocol(tokenizer, config)
         self.extractor = WhisperFeatureExtractor.from_dict(dict(config.duplex["feature_extractor"]))
         template = (system_prompt or "").strip() or config.duplex["system_prompt"]
-        self.system_prompt = template
         self.tokens = self.protocol.system(template)
         self.capacity = min(capacity, config.get_text_config().max_position_embeddings)
         self.audio: deque[torch.Tensor] = deque(maxlen=HISTORY)

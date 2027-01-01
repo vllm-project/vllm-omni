@@ -41,12 +41,7 @@ async def main(args):
     with wave.open(str(args.input), "rb") as source:
         if (source.getframerate(), source.getnchannels(), source.getsampwidth()) != (16000, 1, 2):
             raise ValueError("Expected 16 kHz mono PCM16 WAV")
-        if args.thinker == "native":
-            engine = AsyncOmni(model=str(path), deploy_config=str(deploy))
-        else:
-            from vllm_omni.model_executor.models.llada3_live.self_spec import CheckpointThinker
-
-            engine = CheckpointThinker.from_pretrained(path, args.thinker)
+        engine = AsyncOmni(model=str(path), deploy_config=str(deploy))
         try:
             talker = LiveTalker.from_pretrained(args.root / "talker", device=args.talker_device)
             chunks = microphone(source, args.silence_blocks)
@@ -59,8 +54,7 @@ async def main(args):
                         else:
                             print(event.epoch, event.state, event.text, flush=True)
         finally:
-            if args.thinker == "native":
-                engine.shutdown()
+            engine.shutdown()
 
 
 if __name__ == "__main__":
@@ -68,7 +62,6 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--thinker", choices=("native", "ar", "self_spec"), default="native")
     parser.add_argument("--talker-device", default="cpu")
     parser.add_argument("--silence-blocks", type=int, default=8)
     asyncio.run(main(parser.parse_args()))

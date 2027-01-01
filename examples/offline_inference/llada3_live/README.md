@@ -18,28 +18,6 @@ The Talker defaults to CPU to leave GPU 0 for the Thinker. Pass
 clear buffered audio on a SpeechEvent epoch change. Close the async generator
 on disconnect. Each runtime serves one conversation at a time.
 
-## Experimental checkpoint SelfSpec
-
-For a single conversation, put the audited [official HF source](https://github.com/inclusionAI/LLaDA3.0-Live/tree/978590d/hf)
-on `PYTHONPATH` so that `import llada_live_thinker` works. The optional
-`--thinker self_spec` and `--thinker ar` modes use the same local BF16 CUDA
-Thinker and the native Talker. The default `--thinker native` uses AsyncOmni.
-Only the checkpoint backend loads the bidirectional preview convolutions.
-Its greedy verifier commits the accepted prefix and the final im_end before
-reading more audio. Do not resend im_end on that path.
-
-```bash
-python examples/offline_inference/llada3_live/speech.py "$MODEL_ROOT" input.wav reply.wav --thinker self_spec
-python examples/offline_inference/llada3_live/compare_self_spec.py "$MODEL_ROOT" input.wav > paired.jsonl
-```
-
-The comparison uses complete 400 ms blocks of mono PCM16 at 16 kHz. It
-restores the committed AR cache before each speculative step, records both
-outputs, and reports maximum absolute cache differences for matching tokens.
-It measures individual steps including audio encoding. Free-running sessions
-can diverge after small numerical differences. This backend does not enable
-speculative scheduling in the native Duplex Plugin.
-
 ## Deployment profiles
 
 Pass the **thinker/** directory as the model to the engine.
