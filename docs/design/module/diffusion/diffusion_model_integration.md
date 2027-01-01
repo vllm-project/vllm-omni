@@ -5,8 +5,6 @@ status: draft
 owners:
   - "@fhfuih"
   - "@Bounty-hunter"
-  - "@wtomin"
-  - "@RuixiangMa"
   - "@timzsu"
 primary_code_paths:
   - vllm_omni/diffusion/models/**
@@ -38,6 +36,18 @@ last_reviewed: 2026-07-16
 
 Diffusion model integration owns pipeline contracts, registration, checkpoint
 loading, adapters, shared layers, and model-specific processing.
+
+## Custom pipeline startup contract
+
+When `custom_pipeline_args` contains `pipeline_class`, startup resolves and
+validates the selected class before creating a diffusion worker. The loader
+constructs it with `od_config=...`, and also supplies `checkpoint_loader` when
+the constructor declares that keyword. The class must accept those loader
+arguments, and an explicitly supplied worker extension must provide a
+synchronous `re_init_pipeline(custom_pipeline_args)` method that accepts the
+custom arguments as one positional argument. The check is static and does not
+construct the pipeline or load weights. Native custom arguments without a
+`pipeline_class` entry remain unchanged.
 
 ## Candidate invariants
 
@@ -181,7 +191,11 @@ Acceleration requires a MindIE-SD build that includes
 The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
 `channel_rms_norm_act`, so a standard installation uses PyTorch.
 
-With a compatible build, eager NPU inference calls
+Ascend A2 and A3 use the native PyTorch path even when MindIE-SD provides
+the operator. The 512-channel kernel can exceed the unified buffer on A3.
+The decoder also uses PyTorch if it cannot identify the device as A5.
+
+On Ascend A5 with a compatible build, eager NPU inference calls
 `channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects
 the fused kernel or its PyTorch implementation for each call. The kernel
 targets BF16 NCTHW tensors with 64, 128, 256 or 512 channels. It rounds

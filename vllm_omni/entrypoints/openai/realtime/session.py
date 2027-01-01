@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -39,6 +41,11 @@ class ActiveResponse:
     request_id: str
     item_id: str | None = None
     terminal_event_sent: bool = False
+    #: Generation has finished and only the closing events (item done,
+    #: response.done) are still being sent. A response.cancel arriving in
+    #: this window must not tear the finished item out of the conversation.
+    closing: bool = False
+    submitted: asyncio.Future[None] | None = None
 
 
 def _default_config() -> types.RealtimeSessionCreateRequest:
@@ -90,6 +97,8 @@ class AudioFullDuplexSessionState:
 
     conversation_id: str = field(default_factory=lambda: _gen_id("conv"))
     items: list[types.ConversationItem] = field(default_factory=list)
+    _reserved_call_ids: set[str] | None = field(default_factory=set, init=False, repr=False)
+    _reserved_call_id_bytes: int = field(default=0, init=False, repr=False)
     # Valid model-context cursor states are:
     # - (None, False): include from the first retained item.
     # - (first item ID, False): include from that item onward.
@@ -106,6 +115,10 @@ class AudioFullDuplexSessionState:
 
     input_audio_buffer: bytearray = field(default_factory=bytearray)
     active_response: ActiveResponse | None = None
+
+    def __post_init__(self) -> None:
+        for item in self.items:
+            self.reserve_item_call_id(item)
 
     @property
     def output_voice(self) -> str | None:
@@ -205,15 +218,43 @@ class AudioFullDuplexSessionState:
         candidate = [*self.items]
         candidate.insert(pos, item)
         self._ensure_history_capacity(candidate)
+        prepend_to_full_context = pos == 0 and self._model_context_start_index() == 0
         self.items.insert(pos, item)
+        self.reserve_item_call_id(item)
         # A past-the-end cursor only advances for an item appended after it.
         # Inserting before the end leaves the cursor past every included item.
         if self.model_context_cursor_at_end and pos == len(self.items) - 1:
             self.model_context_first_item_id = item.id
             self.model_context_cursor_at_end = False
-        elif not self.model_context_cursor_at_end and self.model_context_first_item_id is None:
+        elif prepend_to_full_context:
             self.model_context_first_item_id = item.id
         return pos
+
+    def reserve_item_call_id(self, item: types.ConversationItem) -> None:
+        """Exclude accepted imports from future server allocations, even after deletion."""
+        if item.type in ("function_call", "function_call_output"):
+            self._reserve_call_id(item.call_id)
+
+    def _reserve_call_id(self, call_id: str | None) -> None:
+        """Retain each ID once, including those from unsaved explicit input.
+
+        If estimated string and set sizes exceed the history budget, switch
+        permanently to fresh IDs. Eviction could let late replies answer new calls.
+        """
+        reserved = self._reserved_call_ids
+        if not call_id or reserved is None or call_id in reserved:
+            return
+        reserved.add(call_id)
+        self._reserved_call_id_bytes += sys.getsizeof(call_id)
+        if self._reserved_call_id_bytes + sys.getsizeof(reserved) > MAX_HISTORY_BYTES:
+            self._reserved_call_ids = None
+
+    def new_function_call_id(self, proposed: str | None) -> str:
+        """Reserve the wire ID before the client can send an early result."""
+        if not proposed or self._reserved_call_ids is None or proposed in self._reserved_call_ids:
+            proposed = _gen_id("call")
+        self._reserve_call_id(proposed)
+        return proposed
 
     def insert_function_call(
         self, item: types.RealtimeConversationItemFunctionCall, previous_item_id: str | None
@@ -253,6 +294,7 @@ class AudioFullDuplexSessionState:
         candidate[idx] = item
         self._ensure_history_capacity(candidate)
         self.items[idx] = item
+        self.reserve_item_call_id(item)
         return idx
 
     def _clear_item_metadata(self, item_id: str) -> None:

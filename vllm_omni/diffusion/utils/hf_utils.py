@@ -130,13 +130,25 @@ def _looks_like_stable_audio_3(model_name: str) -> bool:
         return False
 
 
-def _looks_like_praxis1(model_name: str, *, revision: str | None = None) -> bool:
-    """Recognize a native Praxis-1 checkpoint (``model_type: praxis``) without importing its runtime."""
+def is_dm1_flash_config(cfg: Mapping[str, object]) -> bool:
+    """Recognize the released policy without importing its model implementation."""
+    architectures = cfg.get("architectures")
+    return (
+        cfg.get("model_type") == "dm1_flash"
+        and isinstance(architectures, (list, tuple))
+        and "DM1FlashForCausalLM" in architectures
+    )
+
+
+def _looks_like_native_policy_or_praxis(model_name: str, *, revision: str | None = None) -> bool:
+    """Read the root config once for native checkpoints without a Diffusers index."""
     try:
         cfg = get_hf_file_to_dict("config.json", model_name, revision=revision)
     except (OSError, ValueError):
         return False
-    return isinstance(cfg, Mapping) and cfg.get("model_type") == "praxis"
+    if not isinstance(cfg, Mapping):
+        return False
+    return cfg.get("model_type") == "praxis" or is_dm1_flash_config(cfg)
 
 
 def _looks_like_flux3(model_name: str, config: Mapping | None = None, *, revision: str | None = None) -> bool:
@@ -290,7 +302,7 @@ def is_diffusion_model(model_name: str, *, revision: str | None = None) -> bool:
         logger.debug("Failed to load diffusers config via DiffusionPipeline: %s", e)
 
     return (
-        _looks_like_praxis1(model_name, revision=revision)
+        _looks_like_native_policy_or_praxis(model_name, revision=revision)
         or _looks_like_bagel(model_name, revision=revision)
         or _looks_like_dreamzero(model_name, revision=revision)
         or _looks_like_hidream_o1(model_name, revision=revision)

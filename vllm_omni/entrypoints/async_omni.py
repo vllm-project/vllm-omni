@@ -87,6 +87,12 @@ def _idle_control_timeout_s() -> float:
     return value
 
 
+class SubmissionSignal(asyncio.Future[None]):
+    """Wake submit waiters normally, but let cache owners distinguish revocation."""
+
+    revoked: bool = False
+
+
 class _SubmitRevokedError(Exception):
     """Internal: a tracked streaming submit was revoked (request aborted).
 
@@ -573,6 +579,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     on_revoke=lambda: self._finish_revoked_submit(request_id),
                 )
                 if revoked_submit:
+                    if isinstance(submitted, SubmissionSignal):
+                        submitted.revoked = True
                     # _finish_revoked_submit already enqueued the terminal
                     # abort output; the results loop below drains it and the
                     # generator finishes as a normal aborted request.

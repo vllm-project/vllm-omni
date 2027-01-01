@@ -26,9 +26,9 @@ installing vLLM-Omni, as shown below.
 
 #### Installation of vLLM
 
-Legacy v0.30.0 only. For v0.34.0, use the tagged Docker source build below;
-[upstream vLLM v0.34.0](https://github.com/vllm-project/vllm/releases/tag/v0.34.0#before-you-upgrade)
-no longer publishes ROCm 7.2 artifacts.
+Legacy v0.30.0 only. For v0.36.0, use the tagged Docker source build below;
+starting with [upstream vLLM v0.34.0](https://github.com/vllm-project/vllm/releases/tag/v0.34.0#before-you-upgrade),
+upstream no longer publishes ROCm 7.2 Python 3.12 wheel artifacts.
 
 vLLM-Omni is built based on vLLM. Please install it with command below.
 
@@ -55,9 +55,9 @@ uv pip install onnxruntime-rocm
 
 #### Installation of vLLM
 
-Build vLLM from the official 0.34.0 source tag using upstream's matching
-ROCm/PyTorch requirements, or use the Docker source build below. The older
-0.32.0 ROCm wheel does not provide the 0.34 APIs used by this checkout.
+Build vLLM from the official 0.36.0 source tag using upstream's matching
+ROCm/PyTorch requirements, or use the Docker source build below. Older ROCm
+wheels do not provide the 0.36 APIs used by this checkout.
 ROCm runtime validation remains pending.
 
 #### Installation of vLLM-Omni
@@ -110,7 +110,7 @@ source backport and installs the resulting local wheel with the normal resolver.
 ROCm model validation remains pending.
 
 ```bash
-git clone --depth 1 https://github.com/vllm-project/vllm-omni.git
+git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm -t vllm-omni-rocm .
 ```
@@ -167,8 +167,8 @@ vllm-omni-rocm
 
 vLLM-Omni offers an official docker image for deployment. These images are built on top of vLLM docker images and available on Docker Hub as [vllm/vllm-omni-rocm](https://hub.docker.com/r/vllm/vllm-omni-rocm/tags). The version of vLLM-Omni indicates which release of vLLM it is based on.
 
-These prebuilt examples are for v0.28.0 only. For the current source checkout,
-build the ROCm image as shown above. See [#7405](https://github.com/vllm-project/vllm-omni/issues/7405)
+These prebuilt examples are for v0.28.0 only. For v0.36.0, build from the
+release tag as shown above. See [#7405](https://github.com/vllm-project/vllm-omni/issues/7405)
 for prebuilt image availability.
 
 #### Launch vLLM-Omni Server
