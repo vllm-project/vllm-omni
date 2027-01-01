@@ -514,6 +514,11 @@ class OmniServeCommand(CLISubcommand):
             help="Route new duplex sessions to local API workers using their recent admission capacity.",
         )
         omni_config_group.add_argument(
+            "--duplex-collect-stats",
+            action="store_true",
+            help="Collect duplex session statistics and per-turn stage work. Unavailable in distributed stage mode.",
+        )
+        omni_config_group.add_argument(
             "--duplex-engine-backend-as-process",
             action="store_true",
             help="Run the duplex runtime in a separate process to isolate the frontend GIL; serves sessions only.",

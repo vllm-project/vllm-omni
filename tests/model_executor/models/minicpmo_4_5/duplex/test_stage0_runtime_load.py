@@ -33,20 +33,24 @@ class _StageModel(torch.nn.Module):
         ("tts", "duplex", 0),
     ],
 )
+@pytest.mark.parametrize("prefetch", [True, False])
 def test_init_builds_duplex_runtime_only_for_duplex_thinker(
     monkeypatch: pytest.MonkeyPatch,
     model_stage: str,
     session_mode: str,
     expected_builds: int,
+    prefetch: bool,
 ) -> None:
     monkeypatch.setattr(minicpmo_4_5_omni, "init_vllm_registered_model", lambda **kwargs: _StageModel())
     monkeypatch.setattr(model_config, "patch_minicpmo_remote_config", lambda config: None)
     build_devices: list[torch.device] = []
-    monkeypatch.setattr(
-        MiniCPMO45OmniForConditionalGeneration,
-        "_duplex_data_plane_helper",
-        lambda self: build_devices.append(torch.get_default_device()),
-    )
+    helper = SimpleNamespace(vision_cpu_prefetch_enabled=prefetch, prefetch_vision_cpu=object())
+
+    def build_helper(self):
+        build_devices.append(torch.get_default_device())
+        return helper
+
+    monkeypatch.setattr(MiniCPMO45OmniForConditionalGeneration, "_duplex_data_plane_helper", build_helper)
     vllm_config = SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(
@@ -59,9 +63,11 @@ def test_init_builds_duplex_runtime_only_for_duplex_thinker(
 
     # The loader constructs the model under the target-device context.
     with torch.device("meta"):
-        MiniCPMO45OmniForConditionalGeneration(vllm_config=vllm_config)
+        model = MiniCPMO45OmniForConditionalGeneration(vllm_config=vllm_config)
 
     assert build_devices == [torch.device("cpu")] * expected_builds
+    expected_hook = helper.prefetch_vision_cpu if expected_builds and prefetch else None
+    assert getattr(model, "early_input_prefetch", None) is expected_hook
 
 
 @pytest.mark.parametrize(
@@ -96,3 +102,43 @@ def test_dedicated_npu_duplex_preparation(monkeypatch, additional_config, mrv2, 
     with pytest.raises(ValueError, match="duplex_dedicated_preparation"):
         MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
     assert (getattr(model, "early_input_prefetch", None) is helper.prefetch_vision_cpu) is enabled
+
+
+@torch.no_grad()
+def test_kernel_weight_reload_invalidates_duplex_audio_caches() -> None:
+    from collections import OrderedDict
+
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights_from_iterator
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration,
+    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioGraphEncoder
+
+    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    thinker = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
+    torch.nn.Module.__init__(thinker)
+    model.thinker = thinker
+    thinker.audio_projection_layer = torch.nn.Linear(1, 1, bias=False)
+    thinker.audio_projection_layer.weight.fill_(1)
+    graph = StreamingAudioGraphEncoder.__new__(StreamingAudioGraphEncoder)
+    thinker._duplex_audio_cuda_graph_encoder = graph
+    graph._silent_start = object()
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    model._minicpmo45_duplex_data_plane_helper = runtime
+    runtime._default_reference = (b"prompt", torch.ones(1, 1))
+    runtime._shared_context_cache = OrderedDict({("prompt", True, None, b"hash"): ([], [], [], [], [], [], False)})
+
+    # Kernel-format updates copy the tensors without calling either model's load_weights.
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization=None), load_config=SimpleNamespace(), lora_config=None
+    )
+    reload_weights_from_iterator(
+        config, model, [("thinker.audio_projection_layer.weight", torch.full((1, 1), 2.0))], is_checkpoint_format=False
+    )
+    assert thinker.audio_projection_layer.weight.item() == 2
+    assert runtime._default_reference is None
+    assert not runtime._shared_context_cache
+    assert graph._silent_start is None

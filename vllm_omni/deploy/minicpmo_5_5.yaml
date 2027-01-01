@@ -115,14 +115,19 @@ modes:
           minicpmo_duplex_sampling_graphs: true
           minicpmo_duplex_early_cpu_preprocessing: true
           minicpmo_duplex_max_prefill_admissions: 1
+          ar_prioritize_streaming_turns: true
         hf_overrides:
           duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2]
+          duplex_audio_encoder_cuda_graph_cache_buckets: [250, 500, 750, 900, 1200, 1450]
+          duplex_split_vision_grids: true
+          duplex_vision_cpu_prefetch_batches: 256
           duplex_overlap_encoders: true
           duplex_incremental_fbank: true
           duplex_audio_encoder_pinned_h2d: true
           duplex_scaled_jpeg: true
           duplex_cache_ref_audio: true
           duplex_cache_silent_prefix: true
+          duplex_cache_silent_start: true
       - <<: *talker
         speculative_config:
           <<: *talker_spec

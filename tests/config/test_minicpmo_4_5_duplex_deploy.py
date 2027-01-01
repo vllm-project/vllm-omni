@@ -8,11 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, SchedulerConfig
+from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import VllmOmniConfig
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
 from vllm_omni.config.stage_config import (
     _apply_platform_overrides,
     load_deploy_config,
@@ -210,6 +211,169 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
             "vision_cuda_graph": True,
             "duplex_overlap_encoders": True,
         }
+
+
+@pytest.mark.parametrize(
+    ("deploy_name", "free_gib", "override", "capacity"),
+    [
+        (_DEPLOY, 80, {}, 64),
+        ("./" + _DEPLOY, 80, {}, 64),
+        (_DEPLOY, 79, {}, 16),
+        (_DEPLOY, 80, {"disable_chunked_mm_input": True}, 64),
+        (_DEPLOY, 80, {"enable_chunked_prefill": False}, 64),
+        ("sage_interaction.yaml", 80, {}, 16),
+        ("realtime_venus_omni.yaml", 80, {}, 16),
+        (_DEPLOY, 80, {"stage_overrides": {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}}, 16),
+        (_DEPLOY, 80, {"stage_0_kv_cache_memory_bytes": 12 * 1024**3}, 16),
+        (_DEPLOY, 80, {"stage_0_max_num_batched_tokens": 512}, 16),
+        (_DEPLOY, 80, {"max_num_seqs": 32}, 16),
+        (_DEPLOY, 80, {"gpu_memory_utilization": 0.5}, 16),
+        ("minicpmo_4_5_duplex_h200.yaml", 140, {}, 16),
+    ],
+)
+def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, override, capacity) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._free_cuda_memory", lambda: free_gib * 1024**3)
+    path = str(get_deploy_config_path(deploy_name))
+    deploy = load_deploy_config(path)
+    assert deploy.pipeline is not None
+    pipeline = resolve_pipeline_config(deploy.pipeline)
+    assert pipeline is not None
+    (tmp_path / "config.json").write_text(f'{{"model_type":"{pipeline.model_type}"}}')
+    if deploy_name.startswith("./"):
+        monkeypatch.chdir(Path(path).parent)
+        path = deploy_name
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.model = str(tmp_path)
+    engine.pipeline_config = pipeline
+    engine.deploy_config = deploy
+    engine._deploy_config_source = path
+    engine._audio_encoder = lambda *_: None
+    engine._collect_stats = True
+    engine._client_config = None
+    engine._single_stage_id_filter = None
+    engine.single_stage_mode = False
+    kwargs = {"deploy_config": path, **override}
+    engine._apply_deployment_defaults(kwargs)
+    engine._validate_deployment()
+    assert engine.duplex_session_config.max_sessions == capacity
+    config_path, stages = engine._resolve_stage_configs(str(tmp_path), kwargs, trust_remote_code=True)
+    engine._set_pipeline_runtime_config(engine.pipeline_config, config_path)
+    assert engine.duplex_session_config.collect_stats
+    assert engine.duplex_session_config.max_sessions == capacity
+    assert all(s.model_config.duplex_max_sessions == capacity for s in stages)
+    assert all(_project_omni_stage_engine_args(s).get("quantization") is None for s in stages)
+    thinker = _project_omni_stage_engine_args(stages[0])
+    thinker_overrides = override.get("stage_overrides", {}).get("0", override)
+    if "disable_chunked_mm_input" in thinker_overrides:
+        assert thinker["disable_chunked_mm_input"] is thinker_overrides["disable_chunked_mm_input"]
+        scheduler = SchedulerConfig(
+            max_model_len=40960,
+            is_encoder_decoder=False,
+            max_num_seqs=thinker["max_num_seqs"],
+            max_num_batched_tokens=thinker["max_num_batched_tokens"],
+            disable_chunked_mm_input=thinker["disable_chunked_mm_input"],
+        )
+        compute_mm_encoder_budget(scheduler, {"image": 640, "video": 4096, "audio": 300})
+    for key in ("max_num_seqs", "gpu_memory_utilization"):
+        if key in override:
+            assert thinker[key] == override[key]
+    assert thinker["attention_backend"] == "TRITON_ATTN"
+    assert thinker["speculative_config"]["num_speculative_tokens"] == 7
+    assert thinker["async_scheduling"] is True
+    assert thinker["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
+    if capacity == 16:
+        if pipeline is not MINICPMO_4_5_PIPELINE:
+            assert [_project_omni_stage_engine_args(s)["max_num_seqs"] for s in stages] == [16, 16, 8]
+        assert "duplex_cache_default_reference" not in thinker.get("hf_overrides", {})
+        custom_kv = "kv_cache_memory_bytes" in thinker_overrides or "stage_0_kv_cache_memory_bytes" in override
+        assert thinker["kv_cache_memory_bytes"] == (12 if custom_kv else 8) * 1024**3
+        if "stage_0_max_num_batched_tokens" in override:
+            assert thinker["max_num_batched_tokens"] == 512
+        return
+    assert engine.duplex_session_config.model_custom_options == {"duplex_context_caching": False}
+    for stage in stages:
+        projected = _project_omni_stage_engine_args(stage)
+        assert "numa_bind" not in projected
+        assert "numa_bind_nodes" not in projected
+    assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
+    assert thinker["max_num_batched_tokens"] == 16384
+    assert thinker["compilation_config"].max_prefill_cudagraph_capture_tokens == 320
+    assert stages[1].speculative_config["num_speculative_tokens"] == 24
+    assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
+    assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
+    assert thinker["additional_config"]["ar_decode_burst"] == 2
+    assert thinker["additional_config"]["generation_min_batch_size"] == 1
+    assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3
+    assert "_attn_implementation" not in thinker["hf_overrides"].get("vision_config", {})
+    assert not thinker["hf_overrides"].get("vision_fused_layers", False)
+    assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
+    assert thinker["hf_overrides"]["duplex_split_vision_grids"] is True
+    assert thinker["hf_overrides"]["duplex_cache_silent_start"] is True
+    assert thinker["hf_overrides"]["duplex_incremental_fbank"] is True
+    assert thinker["hf_overrides"]["duplex_cache_default_reference"] is True
+    assert thinker["hf_overrides"]["duplex_overlap_encoders"] is True
+    assert thinker["hf_overrides"]["vision_cuda_graph"] is True
+    assert thinker["hf_overrides"]["duplex_vision_cpu_prefetch_batches"] == 256
+    assert thinker["hf_overrides"]["duplex_audio_encoder_pinned_h2d"] is True
+    assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2]
+    assert max(thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_cache_buckets"]) == 1450
+
+
+def test_duplex_cuda_capacity_falls_back_when_pynvml_unavailable(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "device_control_env_var", "CUDA_VISIBLE_DEVICES")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+    def missing_pynvml():
+        raise ImportError("pynvml unavailable")
+
+    monkeypatch.setattr("vllm.utils.import_utils.import_pynvml", missing_pynvml)
+    path = str(get_deploy_config_path(_DEPLOY))
+    deploy = load_deploy_config(path)
+    assert deploy.pipeline is not None
+    pipeline = resolve_pipeline_config(deploy.pipeline)
+    assert pipeline is not None
+    (tmp_path / "config.json").write_text(f'{{"model_type":"{pipeline.model_type}"}}')
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.model = str(tmp_path)
+    engine.pipeline_config = pipeline
+    engine.deploy_config = deploy
+    engine._deploy_config_source = path
+    engine._audio_encoder = lambda *_: None
+    engine._collect_stats = False
+    engine._client_config = None
+    engine._single_stage_id_filter = None
+    engine.single_stage_mode = False
+    kwargs = {"deploy_config": path}
+    engine._apply_deployment_defaults(kwargs)
+    engine._validate_deployment()
+    assert engine.duplex_session_config.max_sessions == 16
+
+
+@pytest.mark.parametrize("source", ["cli", "yaml", "off"])
+@pytest.mark.parametrize(
+    ("distributed", "stage_id"),
+    [(False, None), (False, 0), (True, None), (True, -1), (True, 0)],
+)
+def test_duplex_stats_require_local_deployment(source, distributed, stage_id):
+    from dataclasses import replace
+
+    deploy = load_deploy_config(get_deploy_config_path(_DEPLOY))
+    deploy.duplex_session = replace(deploy.duplex_session, collect_stats=source == "yaml")
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.pipeline_config = MINICPMO_4_5_PIPELINE
+    engine.deploy_config = deploy
+    engine._audio_encoder = lambda *_: None
+    engine._collect_stats = source == "cli"
+    engine.single_stage_mode = distributed
+    engine._single_stage_id_filter = stage_id
+    if distributed and source != "off":
+        with pytest.raises(ValueError, match="distributed stage mode"):
+            engine._validate_deployment()
+    else:
+        engine._validate_deployment()
+        assert engine.duplex_capabilities.supports_session_stats is (source != "off")
 
 
 @pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "rocm", "xpu", "musa"])

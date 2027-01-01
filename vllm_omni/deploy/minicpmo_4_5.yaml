@@ -179,6 +179,30 @@ stages:
 
 platforms:
   cuda:
+    duplex_memory_defaults:
+      pipeline: minicpmo_4_5
+      min_free_gib: 80
+      max_sessions: 64
+      stage_overrides:
+        "0":
+          kv_cache_memory_bytes: 27917287424
+          compilation_config:
+            max_prefill_cudagraph_capture_tokens: 320
+          additional_config:
+            generation_min_batch_size: 1
+            ar_max_prefill_rows_per_step: 2
+            ar_prioritize_streaming_turns: true
+            ar_decode_burst: 2
+          hf_overrides:
+            duplex_split_vision_grids: true
+            duplex_incremental_fbank: true
+            duplex_cache_silent_start: true
+            duplex_cache_default_reference: true
+            duplex_bf16_vision_input: true
+            duplex_vision_cpu_prefetch_batches: 256
+            duplex_audio_encoder_pinned_h2d: true
+            duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2]
+            duplex_audio_encoder_cuda_graph_cache_buckets: [250, 500, 750, 900, 1200, 1450]
     connectors:
       connector_of_shared_memory:
         extra:

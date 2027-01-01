@@ -250,6 +250,8 @@ def test_default_pipeline(monkeypatch, checkpoint_factory, mode):
     assert stages[2].yaml_engine_args["model_arch"] == "MiniCPMO55Code2Wav"
     graphs = stages[0].yaml_engine_args["compilation_config"]
     if mode == "turn":
+        assert pipeline.stages[0].scheduler_window_policy is None
+        assert "scheduler_window_policy" not in stages[0].yaml_engine_args
         assert [stage.yaml_runtime["devices"] for stage in stages] == ["0", "1", "1,1"]
         assert stages[0].yaml_engine_args["gpu_memory_utilization"] == 0.93
         assert talker["gpu_memory_utilization"] + 2 * stages[2].yaml_engine_args["gpu_memory_utilization"] < 1
@@ -930,6 +932,10 @@ def test_weight_reload_invalidates_duplex_caches(checkpoint_format):
     worker.processor = SimpleNamespace(process_audio=lambda batch: batch)
     worker._cache_ref_audio = True
     worker._marker_embeddings = {3: torch.ones(3)}
+    worker._default_reference = (b"default", torch.ones(2, 3))
+    from collections import OrderedDict
+
+    worker._shared_context_cache = OrderedDict({("prompt", True, None, b"hash"): ([], [], [], [], [], [], False)})
     worker._silent_prefix = SilentPrefix()
     worker._silent_prefix.units.append(object())
     ref = np.zeros(16000, dtype=np.float32)
@@ -943,7 +949,38 @@ def test_weight_reload_invalidates_duplex_caches(checkpoint_format):
     torch.testing.assert_close(model.thinker.weight, updated)
     torch.testing.assert_close(worker._stage_ref_audio_embeddings(ref.copy()), updated)
     assert not worker._marker_embeddings
+    assert worker._default_reference is None
+    assert not worker._shared_context_cache
     assert not worker._silent_prefix.units
+
+
+@torch.no_grad()
+def test_duplex_thinker_kernel_reload_clears_silent_start_cache():
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights_from_iterator
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioGraphEncoder
+
+    thinker_mod = _import_thinker()
+    model = thinker_mod.MiniCPMO55OmniForConditionalGeneration.__new__(
+        thinker_mod.MiniCPMO55OmniForConditionalGeneration
+    )
+    torch.nn.Module.__init__(model)
+    thinker = thinker_mod.DuplexThinker.__new__(thinker_mod.DuplexThinker)
+    torch.nn.Module.__init__(thinker)
+    model.thinker = thinker
+    thinker.audio_projection_layer = torch.nn.Linear(1, 1, bias=False)
+    thinker.audio_projection_layer.weight.fill_(1)
+    graph = StreamingAudioGraphEncoder.__new__(StreamingAudioGraphEncoder)
+    graph._silent_start = object()
+    thinker._duplex_audio_cuda_graph_encoder = graph
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(quantization=None), load_config=SimpleNamespace(), lora_config=None
+    )
+    reload_weights_from_iterator(
+        config, model, [("thinker.audio_projection_layer.weight", torch.full((1, 1), 2.0))], is_checkpoint_format=False
+    )
+    assert thinker.audio_projection_layer.weight.item() == 2
+    assert graph._silent_start is None
 
 
 def test_boundary_embeddings_only_cache_reserved_markers(monkeypatch):
@@ -1064,10 +1101,18 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(
     opts = actual[0]["additional_config"]
     assert all(opts[f"minicpmo_duplex_{kind}_graphs"] for kind in ("vision", "prefill", "sampling"))
     assert opts["minicpmo_duplex_split_prefill_decode"] and opts["minicpmo_duplex_max_prefill_admissions"] == 1
+    assert opts["ar_prioritize_streaming_turns"] is True
+    assert actual[0]["scheduler_window_policy"].endswith("MiniCPMO55SchedulerPolicy")
+    assert actual[1].get("scheduler_window_policy") is None
+    assert actual[2].get("scheduler_window_policy") is None
     overrides = actual[0]["hf_overrides"]
     assert opts["minicpmo_duplex_early_cpu_preprocessing"] and overrides["duplex_overlap_encoders"]
+    assert overrides["duplex_audio_encoder_cuda_graph_cache_buckets"] == [250, 500, 750, 900, 1200, 1450]
+    assert overrides["duplex_split_vision_grids"] is True
+    assert overrides["duplex_vision_cpu_prefetch_batches"] == 256
     assert overrides["duplex_scaled_jpeg"]
     assert overrides["duplex_cache_ref_audio"] and overrides["duplex_cache_silent_prefix"]
+    assert overrides["duplex_cache_silent_start"] is True
     vocoder = actual[2]["additional_config"]
     codec = deploy.connectors["connector_of_shared_memory"]["extra"]
     block = 1 + actual[1]["speculative_config"]["num_speculative_tokens"]
@@ -1148,3 +1193,160 @@ def test_preprocess_frames_binds_cuda_device_for_pinned_bytes(monkeypatch):
     monkeypatch.setattr(stage0_mod, "prepare_frame", lambda frame, **kw: {"ok": True})
     assert worker._preprocess_frames([Image.new("RGB", (64, 64))]) == [{"ok": True}]
     assert bound == [torch.device("cuda:1")]
+
+
+@pytest.mark.parametrize("split_grids", [False, True])
+def test_split_vision_grids_replays_mixed_aspect_pair_in_order(monkeypatch, split_grids):
+    thinker_mod = _import_thinker()
+    DuplexThinker, MiniCPMO5_5 = thinker_mod.DuplexThinker, thinker_mod.MiniCPMO5_5
+
+    class _CudaStub:
+        is_cuda = True
+
+        def __init__(self, width: int, tag: str) -> None:
+            self.shape = (3, 14, width)
+            self.tag = tag
+            self.device = torch.device("cpu")
+
+    calls: list[list[list[int]]] = []
+    fallback_calls: list[int] = []
+
+    def fake_encode(model, pixels, sizes, graphs):
+        calls.append(sizes.tolist())
+        if len(pixels) > 1 and any(row != sizes[0].tolist() for row in sizes[1:].tolist()):
+            return None
+        return [f"{frame.tag}:{sizes[i].tolist()}" for i, frame in enumerate(pixels)]
+
+    def fake_super(self, batch, mode):
+        fallback_calls.append(len(batch["pixel_values"]))
+        return [f"eager:{frame.tag}" for frame in batch["pixel_values"]]
+
+    monkeypatch.setattr(thinker_mod, "encode_uniform_frames", fake_encode)
+    monkeypatch.setattr(MiniCPMO5_5, "get_vision_hidden_states", fake_super)
+
+    thinker = DuplexThinker.__new__(DuplexThinker)
+    thinker._vision_graphs = object()
+    thinker.config = SimpleNamespace(duplex_split_vision_grids=split_grids)
+
+    a, b = _CudaStub(14 * 16, "a"), _CudaStub(14 * 32, "b")
+    mixed = {"pixel_values": [a, b], "tgt_sizes": torch.tensor([[4, 4], [4, 8]])}
+    out = thinker.get_vision_hidden_states(mixed)
+    if split_grids:
+        assert out == ["a:[4, 4]", "b:[4, 8]"]
+        assert calls == [[[4, 4]], [[4, 8]]]
+        assert not fallback_calls
+        calls.clear()
+        rev = {"pixel_values": [b, a], "tgt_sizes": torch.tensor([[4, 8], [4, 4]])}
+        assert thinker.get_vision_hidden_states(rev) == ["b:[4, 8]", "a:[4, 4]"]
+        assert calls == [[[4, 8]], [[4, 4]]]
+    else:
+        assert out == ["eager:a", "eager:b"]
+        assert calls == [[[4, 4], [4, 8]]]
+        assert fallback_calls == [2]
+
+
+@pytest.mark.parametrize(("batches", "expected"), [(256, 256), (0, 32), (True, 32)])
+def test_early_cpu_prefetch_honors_configured_batch_capacity(monkeypatch, batches, expected):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+
+    monkeypatch.setattr("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._vision_cpu_budget", lambda: 8)
+    stage = SimpleNamespace(
+        processor=SimpleNamespace(),
+        vllm_config=SimpleNamespace(lora_config=None),
+        config=SimpleNamespace(duplex_vision_cpu_prefetch_batches=batches),
+    )
+    runtime = MiniCPMO55Stage0DuplexRuntime(stage, model_path="m", device="cpu", early_cpu_preprocessing=True)
+    assert runtime._early_vision_capacity == expected
+
+
+def test_scheduler_policy_tracks_turns_and_disables_window_replay():
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.scheduler_policy import (
+        TURN_TOKEN_IDS_KEY,
+        MiniCPMO55SchedulerPolicy,
+    )
+
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    runtime = {
+        OPTIONS_KEY: DuplexOptions().model_dump(),
+        "duplex_first_append_context_tokens": 5,
+        TURN_TOKEN_IDS_KEY: {"speak": 10, "turn_eos": 11, "spoken_end": 12},
+    }
+    prompt = plugin.plan_append(
+        request_id="req-1",
+        fence=DuplexFence("s", turn_id=1),
+        session_config={},
+        runtime_config=runtime,
+        seq=1,
+        turn_seq=1,
+        payload={"audio": bytes(64000), "format": "pcm_f32le", "is_speech": False},
+        final=False,
+        sampling_params=None,
+    ).prompt
+    assert duplex_window_replay_enabled(prompt["model_intermediate_buffer"]) is False
+
+    def make_req(
+        seq: int,
+        generated: list[int],
+        *,
+        speech: bool = False,
+        open_turn: bool = False,
+        arrival: float = 10.0,
+    ):
+        payload: dict[str, object] = {"is_speech": speech}
+        if open_turn:
+            payload["open_assistant_turn"] = True
+        buf = {
+            "duplex": {
+                "data_plane": True,
+                "seq": seq,
+                "runtime_config": runtime,
+                "payload": payload,
+            }
+        }
+        return SimpleNamespace(
+            model_intermediate_buffer=buf,
+            streaming_queue=[],
+            arrival_time=arrival,
+            num_prompt_tokens=4,
+            num_tokens=4 + len(generated),
+            num_computed_tokens=4 + len(generated),
+            num_in_flight_tokens=0,
+            _all_token_ids=[1, 2, 3, 4, *generated],
+            status=RequestStatus.WAITING_FOR_STREAMING_REQ,
+            is_finished=lambda: False,
+        )
+
+    policy = MiniCPMO55SchedulerPolicy()
+    req = make_req(1, [99], speech=True)
+    policy.observe_progress(req)
+    assert policy.continuation_priority(req) == (1, 0)
+
+    # Speaking without turn_eos enters highest priority (0, 0).
+    # A turn_eos token appearing after spoken_end (in non-spoken slot) must not close the spoken turn.
+    req.model_intermediate_buffer["duplex"]["seq"] = 2
+    req.model_intermediate_buffer["duplex"]["payload"] = {"is_speech": False}
+    req._all_token_ids = [1, 2, 3, 4, 10, 20, 12, 11]
+    req.num_tokens = req.num_computed_tokens = len(req._all_token_ids)
+    policy.observe_progress(req)
+    assert policy.continuation_priority(req) == (0, 0)
+
+    # Closing spoken turn with turn_eos before spoken_end drops back to listener priority.
+    req.model_intermediate_buffer["duplex"]["seq"] = 3
+    req._all_token_ids = [1, 2, 3, 4, 10, 11, 12]
+    req.num_tokens = req.num_computed_tokens = len(req._all_token_ids)
+    policy.observe_progress(req)
+    assert policy.continuation_priority(req) == (2, 10.0)
+
+    # Explicit open_assistant_turn promotes a silent unit to pending speech priority (1, 0).
+    open_req = make_req(1, [99], speech=False, open_turn=True)
+    policy.observe_progress(open_req)
+    assert policy.continuation_priority(open_req) == (1, 0)
+
+    # prefer_decode yields when >= 4 speakers are waiting and only 1 row is running.
+    speakers = [make_req(1, [], speech=True) for _ in range(4)]
+    assert policy.prefer_decode(1, speakers[:3]) is True
+    assert policy.prefer_decode(1, speakers) is False
+    assert policy.prefer_decode(2, speakers) is True
