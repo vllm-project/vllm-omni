@@ -216,3 +216,15 @@ def test_broken_sink_does_not_lose_following_sample(monkeypatch):
     timer.close()
     assert timer.counts == dict(offered=2, failed=1, reported=1)
     assert not timer.pending
+
+
+@pytest.mark.parametrize("prefix", ["_warmup_", "_v2_mixed_warmup_"])
+def test_startup_steps_are_not_client_inputs(prefix, records):
+    timer, events, batch, state, model = setup_step([0, 1])
+    timer.finish(timer.mark(), model)
+    batch.req_ids = [prefix + "0"]
+    timer.begin(batch, state)
+    assert timer.mark() is None
+    timer.close()
+    assert len(records) == 1
+    assert timer.counts == dict(offered=1, reported=1)

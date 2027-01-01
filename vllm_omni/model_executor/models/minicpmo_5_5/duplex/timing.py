@@ -10,6 +10,7 @@ from functools import wraps
 from vllm.logger import init_logger
 
 from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer
+from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 
@@ -72,6 +73,9 @@ class InputTiming:
     def begin(self, batch, model_state):
         self._discard_incomplete()
         self.poll()
+        # Kernel warmup can use real (non-dummy) runner steps before admission.
+        if batch.req_ids and all(is_warmup_request(rid) for rid in batch.req_ids):
+            return
         self.counts["offered"] += 1
         if len(self.pending) >= self.capacity:
             self.counts["overflow"] += 1
