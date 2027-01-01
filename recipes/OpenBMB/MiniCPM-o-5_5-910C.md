@@ -81,6 +81,14 @@ NPU graphs for batch sizes 1, 2, and 4. Irregular units use eager execution.
 Set `duplex_audio_encoder_cuda_graph: false` under stage 0 `hf_overrides`
 to measure the eager audio encoder with the rest of the profile held fixed.
 
+Use the eager audio encoder as the starting point for the 16-session profile.
+In a same-commit dual-910C run of 120 Omni-DuplexEval correction samples,
+eager and graph both returned audio for every request. Eager scored 112/120
+with 31.07 s median stream-to-first-audio latency. The graph scored 107/120
+with 32.50 s median latency. The 13 disjoint warmup samples were identical
+for both arms. See [the same-commit run in PR #13446](https://github.com/vllm-project/vllm-omni/pull/13446)
+for the configuration and measured memory.
+
 ## Verify
 
 In a second shell, set `MODEL_PATH` to the same snapshot and follow the

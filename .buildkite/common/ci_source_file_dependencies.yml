@@ -1310,6 +1310,9 @@ source_file_dependencies:
   omni_minicpmo_5_5_duplex_npu_function:
     - *minicpmo_5_5_duplex_common
     - *minicpmo_5_5_ascend
+    - recipes/OpenBMB/MiniCPM-o-5_5-910B2.yaml
+    - recipes/OpenBMB/MiniCPM-o-5_5-910C-duplex-graph.yaml
+    - recipes/OpenBMB/patches/minicpmo-utils-2.0.2-stepaudio2-npu.patch
 
   omni_minicpmo_5_5_perf: &minicpmo_5_5_perf_common
     - *minicpmo_5_5
