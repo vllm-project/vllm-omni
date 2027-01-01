@@ -38,13 +38,15 @@ def _bicubic_axis(source: int, target: int, device: torch.device):
     return torch.from_numpy(index.clip(max=source - 1).reshape(-1)).to(device), torch.from_numpy(weights).to(device)
 
 
-def resize_filters(pixels: torch.Tensor, height: int, width: int) -> tuple[torch.Tensor, ...]:
+def resize_filters(
+    pixels: torch.Tensor, height: int, width: int, *, device: torch.device | None = None
+) -> tuple[torch.Tensor, ...]:
     """Resolve axis tensors before capture so graph inputs outlive the coefficient cache."""
     return tuple(
         tensor
         for dim, target in ((1, width), (0, height))
         if pixels.shape[dim] != target
-        for tensor in _bicubic_axis(pixels.shape[dim], target, pixels.device)
+        for tensor in _bicubic_axis(pixels.shape[dim], target, device or pixels.device)
     )
 
 

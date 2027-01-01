@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CUDA paths of the released MAGI-2 transformer."""
+"""Triton paths of the released MAGI-2 transformer, shared by CUDA and ROCm."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from vllm_omni.diffusion.models.magi2.weight_loading import load_fp8_bank
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
-_CUDA = {"cuda": ["B200", "H100", "H200", "L4"]}
+_CUDA = {"cuda": ["B200", "H100", "H200", "L4"], "rocm": "MI300"}
 _D_HEAD, _D_EXPERT, _HEADS, _EXPERTS, _TOP_K = 128, 256, 2, 8, 3
 
 
@@ -232,8 +232,15 @@ def test_deterministic_mode_keeps_the_reference_expert_loop(monkeypatch):
         assert torch.equal(fused, kernels.routed_experts_bf16(x, probs, ids, moe.W_gate_up, moe.W_down))
         with monkeypatch.context() as patch:
             patch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+            patch.setattr(kernels, "routed_experts_bf16", lambda *_: pytest.fail("routed kernel in deterministic mode"))
             assert not moe._use_routed_kernels(x)
-            assert torch.equal(moe._experts(x, probs, ids), moe._experts_reference(x, probs, ids))
+            # The reference loop itself is not bit-reproducible on ROCm.
+            torch.testing.assert_close(
+                moe._experts(x, probs, ids).float(),
+                moe._experts_reference(x, probs, ids).float(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
 
     monkeypatch.setattr(modeling_module, "_ROUTED_KERNEL_MIN_TOKENS", 4096)
     assert not moe._use_routed_kernels(x)

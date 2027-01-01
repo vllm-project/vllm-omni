@@ -301,6 +301,18 @@ steps:
             exec pytest -sv -rs tests/e2e/accuracy/minimax_h3_image/test_diffusers_similarity.py
             -m "full_model and cuda and H100 and cards_1" --run-level full_model'
 
+      - label: ":full_moon: Diffusion X2I(&A&T) · P-Image-OSS · Diffusers Accuracy Calibration"
+        key: nightly-diffusion-p-image-oss-diffusers-accuracy
+        mirror_hardwares: h100_1
+        timeout_in_minutes: 60
+        artifact_paths:
+          - tests/e2e/accuracy/artifacts/p_image_oss/**/*
+        commands:
+          - >-
+            bash -c 'source tests/e2e/accuracy/p_image_oss/setup_reference.sh &&
+            exec pytest -sv -rs tests/e2e/accuracy/p_image_oss/test_diffusers_similarity.py
+            -m "full_model and cuda and H100 and cards_1" --run-level full_model'
+
       - label: ":full_moon: Diffusion X2I(&A&T) · MiniMax-H3-Image · Perf · 1-GPU"
         key: nightly-diffusion-x2iat-performance-minimax-h3-image-1gpu
         mirror_hardwares: h100_1
