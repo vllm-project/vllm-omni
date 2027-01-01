@@ -63,9 +63,10 @@ Prefill is scheduler wall time in ms from first dispatch through the final
 successful prefill reply, including chunking. The timer starts after the
 initial context hashing and scan of previous requests. First correct action time is
 measured from the scheduled recording end to receipt of the correct tool call.
-A click counts only after the scheduled end and completion of the client send
-for the 200 ms packet containing the last recorded sample. A first click during
-that send is premature even if its measured latency is positive.
+The replay client timestamps each call before it enters the subscriber queue.
+To count, the call must arrive at or after both the scheduled end and completion
+of the send for the 200 ms packet containing the last recorded sample. A click
+queued during that send is premature even if the consumer reads it later.
 The audio lead-in can mask prefill gains. The report includes paired off-minus-on
 deltas, median, nearest-rank p95 for at least 20 observations, and whole-device
 peak MiB sampled every 500 ms including startup. The sampler matches CUDA

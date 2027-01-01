@@ -134,11 +134,17 @@ def correct(call, target):
 async def trial(args, dest, arm, index, case, media, client_cls=None):
     from vllm_omni.clients.duplex import DuplexClient
 
+    class ReplayClient(DuplexClient):
+        async def _dispatch(self, data: dict[str, object]) -> None:
+            if data.get("type") == "response.output_item.done":
+                data = {**data, "_client_received_at_s": time.monotonic()}
+            await super()._dispatch(data)
+
     speech, a, b = media
     ref = b if case == "reference" else a
     frame, target = screen(args.seed + index)
     config = session(case, ref, getattr(args, "shared", ""))
-    client = (client_cls or DuplexClient)(
+    client = (client_cls or ReplayClient)(
         f"ws://127.0.0.1:{args.port}/v1/realtime",
         model=str(args.model),
         config=config,
@@ -179,16 +185,17 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
         end = origin + lead + len(speech) / (RATE * 2)
         buffer = bytes(int(lead * RATE) * 2) + speech
         packet_bytes = RATE * 2 // 5
-        speech_sent = False
+        speech_sent_at: float | None = None
 
         async def feed():
-            nonlocal speech_sent
+            nonlocal speech_sent_at
             for i in range(1, math.ceil((end - origin + args.tail) * 5) + 1):
                 await asyncio.sleep(max(0, origin + i / 5 - time.monotonic()))
                 stop = i * packet_bytes
                 data = buffer[stop - packet_bytes : stop].ljust(packet_bytes, b"\0")
                 await client.append_audio(data, video_frames=[frame] if i % 5 == 0 else None)
-                speech_sent = stop >= len(buffer)
+                if speech_sent_at is None and stop >= len(buffer):
+                    speech_sent_at = time.monotonic()
 
         async def consume():
             async for event in client.events():
@@ -201,8 +208,9 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
                     or item.get("type") != "function_call"
                 ):
                     continue
-                ms = (time.monotonic() - end) * 1000
-                eligible = speech_sent and ms >= 0
+                received_at = event.raw["_client_received_at_s"]
+                ms = (received_at - end) * 1000
+                eligible = speech_sent_at is not None and received_at >= max(end, speech_sent_at)
                 val = item.get("arguments")
                 if isinstance(val, str):
                     try:

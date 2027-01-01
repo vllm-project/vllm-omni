@@ -239,7 +239,7 @@ async def test_click_requires_final_audio_packet(tmp_path, monkeypatch, speech_m
         await click_ready.wait()
         for call_id in ("first", "second"):
             item = dict(type="function_call", call_id=call_id, name="click", arguments=dict(x=x, y=y))
-            yield SimpleNamespace(type="response.output_item.done", raw={"item": item})
+            yield SimpleNamespace(type="response.output_item.done", raw={"item": item, "_client_received_at_s": now})
             await speech_sent.wait()
             now = 3.40
 
@@ -262,6 +262,64 @@ async def test_click_requires_final_audio_packet(tmp_path, monkeypatch, speech_m
     assert result["calls"] == (2 if early else 1)
     assert result["first_ms"] == pytest.approx(1100 - speech_ms)
     assert result["correct_ms"] == pytest.approx((1400 if early else 1100) - speech_ms)
+
+
+@pytest.mark.parametrize(
+    ("receipt", "early"),
+    [
+        pytest.param(3.025, True, id="queued-before-send-completion"),
+        pytest.param(3.250, False, id="exact-send-completion"),
+        pytest.param(3.275, False, id="queued-during-tail"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, early):
+    from vllm_omni.clients.duplex import DuplexClient
+
+    now = 0.0
+    monkeypatch.setattr(replay, "time", SimpleNamespace(monotonic=lambda: now))
+    sleep = asyncio.sleep
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+        await sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    x, y = screen(8)[1]
+    item = dict(type="function_call", call_id="c1", name="click", arguments=dict(x=x, y=y))
+
+    async def open_transport(self):
+        await self._dispatch({"type": "session.created", "session": {"id": "sid"}})
+
+    async def send(self, payload):
+        nonlocal now
+        if payload["type"] == "session.close":
+            await self._dispatch({"type": "session.closed"})
+        elif payload.get("audio_end_ms") == 3000:
+            if receipt < 3.250:
+                now = receipt
+                await self._dispatch({"type": "response.output_item.done", "item": item})
+            now = 3.250
+        elif payload.get("audio_end_ms") == 3200 and receipt >= 3.250:
+            now = receipt
+            await self._dispatch({"type": "response.output_item.done", "item": item})
+            now = 3.300
+
+    monkeypatch.setattr(DuplexClient, "_open", open_transport)
+    monkeypatch.setattr(DuplexClient, "_send_command", send)
+    args = SimpleNamespace(seed=7, port=0, model="m", tail=0.2, grace=0.1)
+    media = (bytes(32000), wav(bytes(32000)), wav(bytes(32000)))
+    trace = dict(id="0001-repeat", case="repeat", session="sid")
+    (tmp_path / "0001-repeat.json").write_text(json.dumps(trace))
+    result = await asyncio.wait_for(trial(args, tmp_path, "off", 1, "repeat", media), timeout=3)
+    assert result["calls"] == 1
+    assert result["early"] is early
+    assert result["first_ms"] == pytest.approx((receipt - 3) * 1000)
+    if early:
+        assert result["correct_ms"] is None
+    else:
+        assert result["correct_ms"] == result["first_ms"]
 
 
 def test_local_socket(tmp_path):
