@@ -222,8 +222,7 @@ def test_stage0_reference_mixed_batch(processor, monkeypatch):
     limit = 1024 * 240
     raw = {size: process(size) for size in (961, 1919, 1920, limit)}
     for size, batch in raw.items():
-        assert set(batch) == {"reference_waveform", "speech_token_len"}
-        assert batch["speech_token_len"][0].item() == size // 960
+        assert set(batch) == {"reference_waveform"}
         assert batch["reference_waveform"].shape == (1, size)
     assert not calls
     short, long = process(960), process(limit + 1)
@@ -258,11 +257,14 @@ def test_stage0_reference_mixed_batch(processor, monkeypatch):
         sizes.append(size)
         embeddings.extend(module.CosyVoice3Model.embed_multimodal(owner, **kwargs))
     assert sizes == [2, 1, 1]
+    lengths = []
     for speech, n, marker in zip(embeddings, [1, 2, 2, 256], [1, 2, 1, 256], strict=True):
         tokens, feat, speaker, length = owner._encoded_conditioning[speech.data_ptr()]
         assert speech.shape == (n, 4)
-        assert length.item() == n
+        lengths.append(length.item() if length is not None else None)
         assert tokens[0, 0] == feat[0, 0, 0] == speaker[0, 0] == marker
+
+    assert lengths == [None, None, 2, None]  # Only the legacy item carries a token length.
 
     obj.info.ctx.model_config.enforce_eager = True
     assert "reference_waveform" not in process(24000)
@@ -315,22 +317,16 @@ def test_reference_mm_cache_keeps_request_text(monkeypatch, use_cache):
     assert process("hello", "ref", rate=16000) != key
 
 
-@pytest.mark.parametrize("stage0", [False, True])
-def test_reference_field_devices(stage0):
+def test_reference_field_devices():
     from transformers import BatchFeature
 
     from vllm_omni.model_executor.models.cosyvoice3 import cosyvoice3 as module
 
-    inputs = BatchFeature({"speech_token_len": torch.tensor([[24], [25]], dtype=torch.int32)})
-    if stage0:
-        inputs["reference_waveform"] = torch.zeros(2, 24000)
+    inputs = BatchFeature({"reference_waveform": torch.zeros(2, 24000)})
     proc = object.__new__(module.CosyVoice3MultiModalProcessor)
     fields = proc._get_mm_fields_config(inputs, {})
     items = module.MultiModalKwargsItems.from_hf_inputs(inputs, fields)["audio"]
     # Use meta as the runner target to exercise device routing on CPU-only hosts.
-    for key in inputs:
-        elems = [item[key] for item in items]
-        batch = elems[0].field.reduce_data(elems, device=torch.device("meta"))
-        assert batch.device.type == "cpu"
-        if key == "speech_token_len":
-            assert batch.tolist() == [[24], [25]]
+    elems = [item["reference_waveform"] for item in items]
+    batch = elems[0].field.reduce_data(elems, device=torch.device("meta"))
+    assert batch.device.type == "cpu"

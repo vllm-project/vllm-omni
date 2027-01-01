@@ -768,14 +768,7 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
 
         if not mm_kwargs.get("voice_name") and can_batch_reference(config, self.info.ctx.model_config, *audio):
             wave = torch.tensor(audio[0], dtype=torch.float32)
-            # Flow trims to two speech-mel frames per token (480 samples per frame).
-            length = wave.numel() // 960
-            return BatchFeature(
-                {
-                    "reference_waveform": wave.unsqueeze(0),
-                    "speech_token_len": [torch.tensor([length], dtype=torch.int32)],
-                }
-            )
+            return BatchFeature({"reference_waveform": wave.unsqueeze(0)})
 
         model_dir = self.info.ctx.model_config.model
         self._ensure_cached_runtime_components(model_dir, config)
@@ -794,16 +787,15 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
-        fields = {
+        if "reference_waveform" in hf_inputs:
+            return {"reference_waveform": MultiModalFieldConfig.batched("audio", keep_on_cpu=True)}
+
+        return {
             "speech_feat": MultiModalFieldConfig.batched("audio"),
             "speech_token": MultiModalFieldConfig.batched("audio"),
             "speech_token_len": MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
             "embedding": MultiModalFieldConfig.batched("audio"),
         }
-
-        if "reference_waveform" in hf_inputs:
-            fields["reference_waveform"] = MultiModalFieldConfig.batched("audio", keep_on_cpu=True)
-        return fields
 
     def _get_prompt_updates(
         self,
@@ -816,7 +808,12 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
             # sos + task + audio token ... ideally this needs to be split into
             # two start and end but somehow I couldn't pass two of these
             # wutg target .start() and .end()
-            token_len = out_mm_kwargs["audio"][0]["speech_token_len"].data[0].item()
+            audio = out_mm_kwargs["audio"][item_idx]
+            if "reference_waveform" in audio:
+                # Flow uses two 480-sample mel frames per speech token.
+                token_len = audio["reference_waveform"].data.numel() // 960
+            else:
+                token_len = audio["speech_token_len"].data[0].item()
             return [1] * (1 + 1 + token_len)
 
         return [
@@ -944,7 +941,7 @@ class CosyVoice3Model(
             # Encoder entries outlive individual steps. Only prefill rows are
             # carried from embed_input_ids to make_omni_output for this step.
             self._encoded_conditioning: dict[int, tuple] = {}
-            self._step_conditioning: list[tuple] | None = None
+            self._step_conditioning: list[tuple] = []
             # Code2Wav consumes sampled tokens and prompt conditioning, not
             # hidden states. The processor opts into token-only chunk updates.
             if getattr(vllm_config.model_config, "async_chunk", False):
@@ -1460,7 +1457,6 @@ class CosyVoice3Model(
                 i for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])) if any(mm_mask[start:end])
             ]
             self._conditioning_request_count = len(boundaries) - 1
-            self._step_conditioning = []
 
             text_slots = []
             text_ids = []
@@ -1668,8 +1664,8 @@ class CosyVoice3Model(
         multimodal_outputs = {}
 
         step_conditioning = None
-        if self.model_stage == "cosyvoice3_talker":
-            step_conditioning, self._step_conditioning = self._step_conditioning, None
+        if self.model_stage == "cosyvoice3_talker" and self._step_conditioning:
+            step_conditioning, self._step_conditioning = self._step_conditioning, []
         if "speech_token" not in kwargs and step_conditioning:
             speech_token, speech_feat, embedding, speech_token_len = (
                 list(values) for values in zip(*step_conditioning)
