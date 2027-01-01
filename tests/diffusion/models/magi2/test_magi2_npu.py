@@ -312,7 +312,13 @@ def test_mhmoe_auto_selection(monkeypatch, hp, local, peer, quantization, expect
     dist = SimpleNamespace(is_initialized=lambda: True, get_world_size=lambda: hp, get_rank=lambda: 0)
     monkeypatch.setattr(mh_moe, "dist", dist)
     monkeypatch.setattr(mh_moe, "_mhmoe_available", lambda: local)
-    monkeypatch.setattr(attention_parallel, "agree_enabled", lambda group, enabled: enabled and peer)
+    peer_votes = iter((peer, False, False, True))
+
+    def agree(group, enabled):
+        peer_enabled = next(peer_votes, True)
+        return enabled and peer_enabled
+
+    monkeypatch.setattr(attention_parallel, "agree_enabled", agree)
     mh_moe.enable_mhmoe_if_available(SimpleNamespace(layers=layers))
     assert all(block.mlp.use_mhmoe == expected for block in layers)
     if expected:

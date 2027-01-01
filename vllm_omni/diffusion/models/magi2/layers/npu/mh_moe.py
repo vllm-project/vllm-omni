@@ -264,9 +264,9 @@ def enable_mhmoe_if_available(transformer: Magi2Transformer) -> None:
         and (_mhmoe_available(mode) if moe.npu_precision_mode else _mhmoe_available())
     )
     enabled = any(agree_enabled(group, eligible and mode == choice) for choice in _D512_OPS)
+    if not enabled and not agree_enabled(group, moe.npu_precision_mode is None):
+        raise RuntimeError("MAGI-2 MX requires one precision and a matching D512 MHMoE kernel on all HP ranks")
     if moe.npu_precision_mode:
-        if not enabled:
-            raise RuntimeError(f"MAGI-2 {mode} requires the matching D512 MHMoE kernel on all HP ranks")
         from .mh_moe_quant import attach_mhmoe_loaders
 
         for layer in layers:

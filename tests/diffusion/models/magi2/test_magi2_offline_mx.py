@@ -209,6 +209,29 @@ def test_offline_dlo_placement(tmp_path, monkeypatch, override, error):
         weight_loading.validate_base_weights(_config(monkeypatch, "npu", None, model=str(tmp_path), **override))
 
 
+@pytest.mark.parametrize("local_mx", [True, False])
+def test_mixed_checkpoint_ranks_cannot_fall_back_independently(monkeypatch, local_mx):
+    from vllm_omni.diffusion.models.magi2 import attention_parallel
+    from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe
+
+    model = _model(monkeypatch, 8)
+    for block in model.layers:
+        if isinstance(block.mlp, modeling.Magi2MoELayer):
+            block.mlp.use_mhmoe = False
+            block.mlp.moe_mlp.npu_precision_mode = "mxfp8" if local_mx else None
+    peer_votes = iter([False] * len(mh_moe._D512_OPS) + [local_mx])
+
+    def agree(group, enabled):
+        peer_enabled = next(peer_votes)
+        return enabled and peer_enabled
+
+    monkeypatch.setattr(attention_parallel, "agree_enabled", agree)
+    with pytest.raises(RuntimeError, match="all HP ranks"):
+        mh_moe.enable_mhmoe_if_available(model)
+    assert not model.layers[1].mlp.use_mhmoe
+    assert next(peer_votes, None) is None
+
+
 def test_mxfp8_projection_uses_shared_layout_and_skips_empty_rows(monkeypatch):
     from vllm_omni.diffusion.models.magi2.weight_loading import mxfp8_linear
     from vllm_omni.quantization import npu_mx
