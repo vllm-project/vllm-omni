@@ -842,6 +842,8 @@ def test_qwen3_tts_code2wav_forward_decodes_connector_payload() -> None:
     [
         pytest.param([200, 300, 400, 2150], 3, id="eos"),
         pytest.param([10, 200, 300, 400], 4, id="length-limit"),
+        pytest.param([300, 2150, 400], 2, id="nonterminal-eos"),
+        pytest.param([300, 2150, 400, 2150], 2, id="repeated-eos"),
     ],
 )
 def test_qwen3_tts_codec_filter_and_crop_edge_cases(token_ids: list[int], expected_frames: int) -> None:
@@ -904,8 +906,8 @@ def test_qwen3_tts_codec_filter_and_crop_edge_cases(token_ids: list[int], expect
     cropped = torch.tensor(kept[-expected_frames:], dtype=torch.long)
     expected = cropped.transpose(0, 1).reshape(-1)
     assert torch.equal(payload["codes"]["audio"], expected)
-    # Sanity: confirm the boundary-valid 2047 survived (codex P2 #3 regression guard).
-    assert _CODEBOOK_SIZE - 1 in payload["codes"]["audio"].tolist()
+    # The boundary-valid 2047 is in the third row from the end.
+    assert (_CODEBOOK_SIZE - 1 in payload["codes"]["audio"].tolist()) == (expected_frames >= 3)
     # Sanity: confirm no negative or >=_CODEBOOK_SIZE codec id leaked through.
     assert bool(((payload["codes"]["audio"] >= 0) & (payload["codes"]["audio"] < _CODEBOOK_SIZE)).all())
 

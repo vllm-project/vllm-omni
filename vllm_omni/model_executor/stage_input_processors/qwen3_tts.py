@@ -623,9 +623,8 @@ def _filter_audio_codes_qwen3_tts(audio_codes: torch.Tensor, token_ids: Sequence
         (audio_codes >= 0).all(dim=1) & audio_codes.any(dim=1) & (audio_codes.max(dim=1).values < _CODEBOOK_SIZE)
     )
     audio_codes = audio_codes[valid_mask]
-    num_frames = len(token_ids)
-    if token_ids and token_ids[-1] >= _CODEBOOK_SIZE:
-        num_frames -= 1
+    # With ignore_eos=True, special tokens can appear between codec frames.
+    num_frames = sum(0 <= token_id < _CODEBOOK_SIZE for token_id in token_ids)
     if 0 < num_frames < audio_codes.shape[0]:
         return audio_codes[-num_frames:]
     return audio_codes
