@@ -323,7 +323,9 @@ checkpoint row permutation, per-head Q/K RMS normalization and the SLA
 test-only sparse/linear oracle before the output projection. It checks both
 FP4 GEMM calls, FP8 sparse dispatch and suffix padding. RoPE is explicitly
 disabled in this small test; it does not establish position-encoding parity.
-The test skips when the SLA backend or its numerical reference is absent.
+The fixture skips if `torch_npu` is unavailable or the device is not an Ascend
+A5. The SLA backend and numerical reference are in-tree; composition still
+requires compatible MindIE-SD kernels.
 
 ## Selector and dispatch evidence
 
