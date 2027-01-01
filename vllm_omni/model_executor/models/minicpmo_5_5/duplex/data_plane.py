@@ -90,9 +90,11 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
             )
         metrics = _output_stage_metrics(output)
 
-        def result(**values):
+        def result(*, include_model_turn_id: bool = True, **values):
             nonlocal metrics
-            event = _runtime_result(stage_role="llm", data_plane_request_id=request_id, model_turn_id=turn_id, **values)
+            if include_model_turn_id:
+                values["model_turn_id"] = turn_id
+            event = _runtime_result(stage_role="llm", data_plane_request_id=request_id, **values)
             if metrics is not None:
                 event["stage_metrics"], metrics = metrics, None
             return event
@@ -118,7 +120,16 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
             if unit.model_listen or unit.empty_spoken:
                 if not context.auto_responds and not final:
                     continue
+                defer_future_listen_turn = (
+                    not self.thinker_only
+                    and context.auto_responds
+                    and context.active_response_id is not None
+                    and context.active_response_turn_id is not None
+                    and turn_id is not None
+                    and turn_id > context.active_response_turn_id
+                )
                 yield result(
+                    include_model_turn_id=not defer_future_listen_turn,
                     is_listen=True,
                     model_listen=unit.model_listen,
                     listen_source="model_listen" if unit.model_listen else "empty_input_unit",
