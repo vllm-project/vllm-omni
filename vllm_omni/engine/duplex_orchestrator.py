@@ -653,15 +653,16 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         pool = self.stage_pools[0]
         replica_timeout = timeout * 0.9
 
-        async def sample(replica: int) -> dict[str, object]:
-            reply = await pool.collective_rpc(
-                replica, "omni_duplex_resources", timeout=replica_timeout, args=(session_id,)
-            )
-            if isinstance(reply, dict) and "engines" in reply:
-                return reply
-            return {"replica_id": replica, "error": "unavailable"}
-
-        return list(await asyncio.gather(*(sample(replica) for replica in pool.live_replica_ids())))
+        replicas = pool.live_replica_ids()
+        calls = [
+            pool.collective_rpc(replica, "omni_duplex_resources", timeout=replica_timeout, args=(session_id,))
+            for replica in replicas
+        ]
+        replies = await asyncio.gather(*calls, return_exceptions=True)
+        return [
+            reply if isinstance(reply, dict) and "engines" in reply else {"replica_id": replica, "error": "unavailable"}
+            for replica, reply in zip(replicas, replies, strict=True)
+        ]
 
     async def release_session_window(self, session_id: str) -> None:
         # Session expiry and runtime failure can bypass graceful runner.close.

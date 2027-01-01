@@ -2608,6 +2608,8 @@ Missing routes, errors and null readings mean unavailable data.
 On managed close or expiry the server attempts a final `session.stats`
 without a request ID before the terminal event. Sampling has a one-second
 budget and delivery is best effort within the existing output limit.
+Cancelling the local task stops waiting for a reply. An RPC already sent
+to an EngineCore or worker may continue running after cancellation.
 The last sample distinguishes `cleanup` (completed, failed or unconfirmed)
 from `visible_state` (residual, no_visible_state or unavailable).
 An early terminal during independent request cleanup can only report

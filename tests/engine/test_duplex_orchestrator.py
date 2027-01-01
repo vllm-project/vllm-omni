@@ -2782,7 +2782,7 @@ async def test_periodic_resources_do_not_block_commands_or_overlap_and_close_las
             pass
         assert event.request_event_id == "live"
         first, second = event.stats["resources"]
-        assert first["error"] == "unavailable"
+        assert first["routes"] == [{"replica_id": 0, "error": "unavailable"}]
         assert second["routes"][0]["engines"] == [{"engine_index": 1}]
         await asyncio.sleep(0.03)
         assert query.await_count == 3
@@ -2840,17 +2840,42 @@ async def test_final_resource_failure_preserves_terminal_and_cleanup_retry(mocke
 
 
 @pytest.mark.asyncio
-async def test_resource_failure_keeps_replica_identity_without_internal_errors(mocker):
+@pytest.mark.parametrize("failure", [{"supported": False, "error": "private details"}, RuntimeError("private details")])
+async def test_resource_failure_keeps_replica_identity_without_internal_errors(mocker, failure):
     orch, _, _, _ = _build(replicas=2)
-    mocker.patch.object(
-        orch.stage_pools[0],
-        "collective_rpc",
-        side_effect=[{"replica_id": 0, "engines": []}, {"supported": False, "error": "private details"}],
-    )
+    healthy = {"replica_id": 1, "engines": [{"engine_index": 0, "sampled_ns": 123}]}
+    mocker.patch.object(orch.stage_pools[0], "collective_rpc", side_effect=[failure, healthy])
     assert await orch.session_resources(SESSION_ID, timeout=1) == [
-        {"replica_id": 0, "engines": []},
-        {"replica_id": 1, "error": "unavailable"},
+        {"replica_id": 0, "error": "unavailable"},
+        healthy,
     ]
+
+
+@pytest.mark.asyncio
+async def test_idle_expiry_reports_final_stats_once_before_expired(mocker):
+    plugin = MiniCPMO45DuplexPlugin(_encode_audio)
+    plugin.supports_resource_stats = True
+    config = DuplexSessionRuntimeConfig(collect_stats=True, idle_ttl_s=60)
+    orch, _, rpc, output = _build(plugin=plugin, runtime_config=config)
+    manager = orch.session_manager
+    buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    query = mocker.patch.object(orch, "session_resources", return_value=[])
+    try:
+        assert (await _open(orch, rpc, output_buffer=buffer)).ok
+        deliver = mocker.spy(manager, "_deliver")
+        now = manager.runners[SESSION_ID].session.lease.last_activity + 61
+        assert await manager.reap_expired(now=now) == 1
+        assert await manager.reap_expired(now=now) == 0
+        events = await _drain_events(buffer, output)
+        types = [call.args[1].type for call in deliver.call_args_list]
+        assert types[-2:] == ["session.stats", "session.expired"]
+        assert types.count("session.stats") == types.count("session.expired") == 1
+        assert "session.closed" not in types
+        (report,) = [event for event in events if event.type == "session.stats"]
+        assert report.stats["resources"][-1]["cleanup"] == "completed"
+        query.assert_awaited_once()
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
