@@ -1024,8 +1024,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     ) -> None:
         if self.offload_backend is not None:
             self.offload_backend.prepare_for_request()
-        # Fetch upstream conditioning before model work: the pipeline reads
-        # it out of the prompt during the forward below.
         self._maybe_recv_stage_payload(req)
 
         if self.kv_transfer_manager is None:

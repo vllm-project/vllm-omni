@@ -136,6 +136,8 @@ def get_offload_backend(
                 "The loader skipped ordinary weight materialization for DLO, "
                 "but this platform cannot create the required offload backend"
             )
+        if config.attention_head_buckets:
+            raise ValueError("dlo_attention_head_buckets requires an available Ascend NPU")
         logger.warning(
             "Current device: %s does not support CPU offloading. Skipping offloading.",
             current_omni_platform.get_device_name(),
@@ -152,6 +154,8 @@ def get_offload_backend(
                     "The loader skipped ordinary weight materialization for DLO, "
                     "but the target device could not be resolved"
                 ) from exc
+            if config.attention_head_buckets:
+                raise ValueError("dlo_attention_head_buckets requires an available Ascend NPU") from exc
             logger.error("Failed to detect device: %s. Skipping offloading.", exc)
             return None
 

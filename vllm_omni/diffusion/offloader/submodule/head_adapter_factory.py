@@ -6,7 +6,6 @@ import torch
 
 
 def supports_block_group(blocks):
-    # A refiner can share a stack with DiT blocks but has no adapter of its own.
     names = {type(block).__name__ for block in blocks}
     return "MiniMaxH3DiTBlock" in names and names <= {"MiniMaxH3DiTBlock", "MiniMaxH3TokenRefinerBlock"}
 
@@ -19,7 +18,7 @@ class HeadAdapterFactory:
 
     def __call__(self, block):
         if type(block).__name__ == "MiniMaxH3TokenRefinerBlock":
-            return []  # Replicated text refinement precedes sequence sharding.
+            return []
         if type(block).__name__ != "MiniMaxH3DiTBlock":
             raise ValueError(f"No verified head adapter for {type(block).__name__}")
         from .models.minimax_h3.h3_bucket_adapter import H3BucketAdapter

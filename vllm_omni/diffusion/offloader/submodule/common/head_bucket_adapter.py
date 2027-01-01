@@ -26,8 +26,6 @@ class HeadBucketAdapter:
                 raise ValueError("Install on unquantized CPU weights")
         self.module, self.group, self.plan = module, group, plan
         self.qkv_proj, self.out_proj = qkv_proj, out_proj
-        # Allocate before mutation: failed installation must leave the original
-        # weight layout and forward intact.
         packed = [None if p is None else plan.pack_qkv(p.detach()) for p in (qkv_proj.weight, qkv_proj.bias)]
         self.stream = torch.npu.Stream() if stream is None else stream
         self.input_ready = [torch.npu.Event() for _ in range(plan.buckets)]
@@ -79,8 +77,6 @@ class HeadBucketAdapter:
                 self.input_ready[bucket].record(main)
                 with torch.npu.stream(comm):
                     comm.wait_event(self.input_ready[bucket])
-                    # Identical Q/K/V ordering on all ranks; the next projection
-                    # may run before the main stream joins these collectives.
                     inputs.append(
                         [
                             dist.all_to_all_single(dst, src, group=self.group, async_op=True)
@@ -121,8 +117,6 @@ class HeadBucketAdapter:
                 if bucket:
                     assemble(bucket - 1)
             assemble(plan.buckets - 1)
-            # All Work objects have been joined on main. The cache pins this
-            # compute stream, whose ready events also order reuse across blocks.
             for tensor in keepalive:
                 tensor.record_stream(main)
             return F.linear(full_output.flatten(1), self.out_proj.weight, self.out_proj.bias)

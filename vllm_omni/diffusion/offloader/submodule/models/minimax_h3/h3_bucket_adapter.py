@@ -63,11 +63,11 @@ class H3BucketAdapter(HeadBucketAdapter):
             raise ValueError("Invalid packed valid length")
         if sp_seq_lens is not None and any(length != x.shape[0] for length in sp_seq_lens):
             raise ValueError("Uneven sequence shards need a separate collective plan")
-        # Validate the original boundaries before scheduling any collectives.
         seq_ends = [packed_total] if max_seqlen == packed_total else [max_seqlen, packed_total]
-        if cu_seqlens.ndim != 1 or cu_seqlens.numel() != len(seq_ends) + 1:
+        if cu_seqlens.ndim != 1:
             raise ValueError("H3 TND requires the original single-request real/padding boundaries")
-        self.workspace.validate_boundaries(cu_seqlens, seq_ends)
+        packed_ends = [max_seqlen, packed_total] if cu_seqlens.numel() == 3 else seq_ends
+        self.workspace.validate_boundaries(cu_seqlens, packed_ends)
 
         def prepare_qk(q, k):
             if rope_table is None:

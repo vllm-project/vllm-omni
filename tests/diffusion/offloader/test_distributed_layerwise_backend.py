@@ -3642,6 +3642,31 @@ class _GenericDistributedEncoderPipeline(nn.Module):
 
 
 class TestDistributedComponentSelection:
+    @pytest.mark.parametrize("count", [0, 1])
+    def test_explicit_head_buckets_cannot_skip_device_validation(self, monkeypatch, count):
+        import vllm_omni.diffusion.offloader as offloader
+
+        config = SimpleNamespace(
+            enable_cpu_offload=False,
+            enable_layerwise_offload=False,
+            enable_distributed_layerwise_offload=True,
+            dlo_use_allgather=False,
+            dlo_chunk_size_mb=64,
+            dlo_attention_head_buckets=2,
+            dlo_resident_layers=0,
+            pin_cpu_memory=False,
+            model="unused",
+        )
+        platform = offloader.current_omni_platform
+        monkeypatch.setattr(platform, "supports_cpu_offload", lambda: True)
+        monkeypatch.setattr(platform, "get_device_count", lambda: count)
+        monkeypatch.setattr(platform, "get_torch_device", Mock(side_effect=NotImplementedError))
+        monkeypatch.setattr(platform, "get_device_name", lambda: "cpu")
+        with pytest.raises(ValueError, match="Ascend NPU"):
+            offloader.get_offload_backend(config)
+        config.dlo_attention_head_buckets = 0
+        assert offloader.get_offload_backend(config) is None
+
     @pytest.mark.parametrize(
         ("is_npu", "blocks", "message"),
         [

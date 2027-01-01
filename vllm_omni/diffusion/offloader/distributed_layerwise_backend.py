@@ -1463,8 +1463,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
     def prepare_for_request(self) -> None:
         if self._head_adapter_factory is not None:
-            # Every rank resets, including ranks whose previous forward succeeded.
-            # Keep device synchronization at the request boundary, not per block.
             if self.device.type != "cpu":
                 current_omni_platform.synchronize()
             for workspace in self._head_adapter_factory.workspaces.values():
@@ -2515,7 +2513,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            # Reorder QKV before the block hook packs its weights.
             if self.config.attention_head_buckets and supports_block_group(streaming):
                 if self._head_adapter_factory is None:
                     from ..distributed.parallel_state import get_sp_group

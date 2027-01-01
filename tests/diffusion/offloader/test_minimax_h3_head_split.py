@@ -65,7 +65,7 @@ def test_adapter_disable_restores_forward_and_weights_for_reenable(adapter_class
         adapter = adapter_class(module, object(), buckets=4)
         assert not torch.equal(module.qkv_proj.weight, expected["qkv_proj.weight"])
         adapter.close()
-        adapter.close()  # A later cleanup retry may revisit an already closed adapter.
+        adapter.close()
         assert "forward" not in module.__dict__
         assert not hasattr(module, "_head_bucket_adapter")
         for name, tensor in module.state_dict().items():
@@ -135,7 +135,8 @@ def test_vsa_gate_is_rejected_before_mutation(adapter_class):
 
 
 @pytest.mark.parametrize(
-    "bounds,valid,total", [([1, 8], 8, 8), ([0, 7], 8, 8), ([0, 4, 8], 5, 8), ([0, 10, 100], 50, 100)]
+    "bounds,valid,total",
+    [([1, 8], 8, 8), ([0, 7, 8], 8, 8), ([0, 8, 9], 8, 8), ([0, 7], 8, 8), ([0, 4, 8], 5, 8), ([0, 10, 100], 50, 100)],
 )
 def test_invalid_tnd_boundaries_do_not_launch_collectives(adapter_class, mocker, bounds, valid, total):
     adapter = adapter_class(TinyAttention(), object(), buckets=4)
@@ -149,6 +150,24 @@ def test_invalid_tnd_boundaries_do_not_launch_collectives(adapter_class, mocker,
             packed_total=total,
         )
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("text_len", [45, 46])
+def test_real_packer_preserves_only_nonempty_tnd_segments(adapter_class, mocker, text_len):
+    from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence
+
+    packed = minimax_h3_packed_sequence(
+        text_len=text_len, latent_t=7, latent_h=2, latent_w=4, audio_t=2, include_keyframe_cond=False
+    )
+    valid = text_len + 18
+    assert packed["cu_seqlens"].tolist() == [0, valid, 64]
+    adapter = adapter_class(TinyAttention(), object(), buckets=4)
+    run = mocker.patch.object(adapter, "run")
+    adapter.forward(
+        torch.zeros(16, 7), rope_table=None, cu_seqlens=packed["cu_seqlens"], max_seqlen=valid, packed_total=64
+    )
+    assert run.call_args.args[2] == ([63, 64] if valid == 63 else [64])
+    adapter.close()
 
 
 def test_ring_attention_is_rejected_before_collectives(adapter_class, mocker):

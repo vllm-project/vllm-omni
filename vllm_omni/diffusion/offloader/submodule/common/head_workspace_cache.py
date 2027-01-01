@@ -39,8 +39,6 @@ class HeadWorkspaceCache:
             return
         if tuple(cu_seqlens.tolist()) != expected:
             raise ValueError("H3 TND requires the original single-request real/padding boundaries")
-        # Share one device-to-host validation across blocks, but recheck mutations.
-        # Inference tensors have no version counter and must always be checked.
         self._validated_boundaries = (cu_seqlens, version, expected) if version is not None else None
 
     def reset_after_synchronize(self) -> None:
@@ -66,8 +64,6 @@ class HeadWorkspaceCache:
         self._stream_key, self._leased = stream_key, True
         try:
             yield self._entries[key]
-            # Work.wait establishes completion dependencies; record_stream
-            # keeps evicted buffers alive for pending reads on that stream.
             _record_buffers(self._entries[key], stream)
         except BaseException:
             self._poisoned = True

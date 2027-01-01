@@ -38,7 +38,6 @@ def _sdpa(q, k, v, ends):
 
 
 def _cpu_stream_shims(monkeypatch):
-    # Scope CPU shims with monkeypatch so other tests remain untouched.
     stream = SimpleNamespace(device="cpu", npu_stream=1, wait_event=lambda event: None)
     api = getattr(torch, "npu", SimpleNamespace())
     monkeypatch.setattr(torch, "npu", api, raising=False)
@@ -75,7 +74,6 @@ class _Attention(nn.Module):
         self.q_norm = nn.RMSNorm(128, eps=1e-6)
         self.k_norm = nn.RMSNorm(128, eps=1e-6)
         self.q_norm.variance_epsilon = 1e-6
-        # Nonuniform scales also exercise correct norm/RoPE broadcasting.
         with torch.no_grad():
             self.q_norm.weight.uniform_(0.8, 1.2)
             self.k_norm.weight.uniform_(0.8, 1.2)
@@ -119,11 +117,9 @@ def _reference(module, x, rope, ends, rank, world):
 
 
 def _worker(rank, world, init_method, device_type):
-    # Spawned workers do not execute the root conftest bootstrap.
     from tests.model_executor.helpers import bootstrap_vllm_layer_custom_op_modules
 
     bootstrap_vllm_layer_custom_op_modules()
-    # Import model dependencies before replacing the NPU API for CPU execution.
     from vllm_omni.diffusion import offloader  # noqa: F401
     from vllm_omni.diffusion.layers import fused_qk_norm_rope  # noqa: F401
 
@@ -160,7 +156,6 @@ def _worker(rank, world, init_method, device_type):
                         adapter = H3BucketAdapter(module, dist.group.WORLD, buckets, workspaces=shared)
                         layers.append((module.to(device), adapter, reference))
                     pending = []
-                    # Reuse, then evict both cache entries; use distinct inputs on every call/rank.
                     for step, tokens in enumerate((16, 24, 16, 32, 24)):
                         torch.manual_seed(42 + rank + step * world)
                         x = torch.randn(tokens, 128, dtype=dtype).to(device)
@@ -176,7 +171,6 @@ def _worker(rank, world, init_method, device_type):
                         )
                         for module, _, reference in layers:
                             pending.append((module(x, **kwargs), reference, x, rope, ends))
-                    # No reference collectives or device synchronization between bucketed calls.
                     for actual, reference, x, rope, ends in pending:
                         expected = _reference(reference, x, rope, ends, rank, world)
                         rtol, atol = (2e-5, 2e-6) if device_type == "cpu" else (2e-2, 2e-3)
@@ -203,7 +197,6 @@ def _worker(rank, world, init_method, device_type):
                                 raise RuntimeError("rank-local output failure")
                             return linear(x, weight, bias)
 
-                        # Fail only rank 0 after its collectives have completed.
                         with pytest.MonkeyPatch.context() as failure:
                             failure.setattr(F, "linear", fail_output)
                             if rank == 0:
