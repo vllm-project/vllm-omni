@@ -483,14 +483,17 @@ def _repeat(scheduler, prompt, hit_limit=None, **extra):
 @pytest.mark.parametrize("async_chunk", [True, False], ids=["async_chunk", "full_payload"])
 @pytest.mark.parametrize("num_spec", [NUM_SPEC, 0], ids=["draft", "no_draft"])
 def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec, async_chunk):
-    """A native hit must not cover assistant text after <|tts_bos|>: llm2tts needs those rows."""
+    """A native hit stops before assistant text after <|tts_bos|>, whose rows llm2tts needs.
+
+    Without drafts the stage-0 output cache restores them, so the full hit stays.
+    """
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
 
     scheduler = _scheduler(True, num_spec=num_spec, async_chunk=async_chunk)
     b, start, payload = _repeat(scheduler, PREFILLED)
     reply = PREFILLED.index(TTS_BOS) + 1
-    rows = _turn_hidden_rows(payload, payload["latent"], PREFILLED, reply, len(PREFILLED), "B")
     if num_spec:
+        rows = _turn_hidden_rows(payload, payload["latent"], PREFILLED, reply, len(PREFILLED), "B")
         assert (b.prefix_cache_hit_limit, start) == (reply, reply // BLOCK * BLOCK)
         assert rows.shape[0] == len(PREFILLED) - reply
     else:

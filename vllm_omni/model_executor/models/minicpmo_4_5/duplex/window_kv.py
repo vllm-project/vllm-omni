@@ -881,7 +881,7 @@ class MiniCPMO45DuplexWindowPolicy:
 
 
 class MiniCPMO45SchedulerWindowPolicy:
-    """Scheduler-side window planning and request compaction helper for MiniCPM-o 4.5 duplex."""
+    """MiniCPM-o 4.5 Thinker policy: duplex window planning and compaction, and the turn-mode prefix-cache hit bound."""
 
     @classmethod
     def find_duplex_window_manager(cls, scheduler: Any) -> MiniCPMO45DuplexWindowManager | None:
