@@ -46,6 +46,23 @@ _RETIRED_PREFILL_DECODE_OPTIONS = {
 }
 
 
+def _supports_talker_fused_frame(runner: MiniCPMONPUARModelRunner) -> bool:
+    if not is_minicpmo_talker(runner.vllm_config):
+        return False
+    metadata = runner.model_state.attn_metadata
+    if not isinstance(metadata, dict) or not metadata:
+        return False
+
+    from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+
+    layers = runner.vllm_config.compilation_config.static_forward_context
+    for name in metadata:
+        impl = getattr(layers.get(name), "impl", None)
+        if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_fixed_kv_tnd:
+            return False
+    return True
+
+
 def _optional_import(module_name: str):
     """Import ``module_name``, returning None only when that module is absent.
 
@@ -377,7 +394,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             hidden, _aux = self._split_fullgraph_output(replayed)
             return hidden
 
-        if static_replay and is_minicpmo_talker(self.vllm_config):
+        if static_replay and _supports_talker_fused_frame(self):
             if input_batch.num_reqs == 1:
                 from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import run_fused_step
 
@@ -471,7 +488,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         # The frame loop uses hooks on the inner Talker.
         codec_model = getattr(self.model, "talker", self.model)
         frame_forward = None
-        if using_full_graph and is_minicpmo_talker(self.vllm_config):
+        if using_full_graph and _supports_talker_fused_frame(self):
             from vllm_omni.platforms.npu.models.minicpmo_talker_batched_decode import prepare
 
             frame_forward = prepare(self, codec_model, model_inputs, input_batch, width)

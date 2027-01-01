@@ -466,7 +466,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
     def full_graph_fia(self, query, key, value, attn_metadata, output, layer=None):
         if getattr(attn_metadata, "static_shape_prefill_bucket", None) is not None:
             return self._static_shape_prefill_fia(query, key, value, attn_metadata, output)
-        if self._omni_capacity and (capacity := static_shape_decode.current_capacity()) is not None:
+        if self.supports_fixed_kv_tnd and (capacity := static_shape_decode.current_capacity()) is not None:
             fixed_key, fixed_value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata)
             if self._static_shape_applies(attn_metadata, block_table, block_size, capacity):
                 return self._static_shape_graph_fia(
