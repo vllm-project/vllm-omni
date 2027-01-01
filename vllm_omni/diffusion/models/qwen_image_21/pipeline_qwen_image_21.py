@@ -239,17 +239,18 @@ def get_qwen_image_21_pre_process_func(
     vae_image_processor = VaeImageProcessor(vae_scale_factor=vae_scale_factor)
     sample_sigmas = (getattr(od_config, "extras", None) or {}).get("sample_sigmas")
 
-    tokenizer = resolve_qwen_image_21_tokenizer(getattr(od_config, "model", None))
     # A request batch right-pads every prompt to the longest one. The padded
     # positions make the decode attention mask ragged, which costs the decode
     # steps their captured CUDA graph (see decode_graph.register_prefill), so
     # on a graph-enabled serve the batch key carries the VLM text length and
     # wave-mates stay padding-free. Eager serves keep the padding-friendly key.
-    padding_is_cheap = not decode_graph_config_eligible(od_config)
+    tokenizer = None
+    if decode_graph_config_eligible(od_config):
+        tokenizer = resolve_qwen_image_21_tokenizer(getattr(od_config, "model", None))
 
     def _prompt_token_count(prompt_text: str, num_images: int) -> int | None:
         """VLM text-token count of the templated prompt, or None when unsized."""
-        if padding_is_cheap or tokenizer is None:
+        if tokenizer is None:
             return None
         return len(tokenizer(qwen_image_21_prompt_text(prompt_text or " ", num_images))["input_ids"])
 
@@ -271,7 +272,7 @@ def get_qwen_image_21_pre_process_func(
         return (True, _prompt_token_count(negative_text or " ", num_images))
 
     def _length_key_tail(num_images: int, prompt_obj, true_cfg_scale) -> tuple:
-        positive = _prompt_token_count(prompt_obj["prompt"], num_images)
+        positive = _prompt_token_count(prompt_obj.get("prompt") or "", num_images)
         negative = _negative_token_count(num_images, prompt_obj, true_cfg_scale)
         if positive is None:
             # Keep positive-length grouping disabled when padding is cheap or

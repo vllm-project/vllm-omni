@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.data import AttentionSpec
 from vllm_omni.diffusion.offloader.config import offload_streams_blocks
 from vllm_omni.platforms import current_omni_platform
 
@@ -87,6 +88,15 @@ def decode_graph_config_eligible(od_config) -> bool:
         return False
     if getattr(od_config, "diffusion_kv_cache_dtype", None) not in (None, "auto"):
         return False
+
+    schedule = getattr(od_config, "diffusion_attention_schedule", None)
+    profiles = schedule.profiles.values() if schedule is not None else ()
+    for config in (getattr(od_config, "diffusion_attention_config", None), *profiles):
+        if config is None:
+            continue
+        for spec in (config.default, *config.per_role.values(), *config.presets.values()):
+            if isinstance(spec, AttentionSpec) and spec.quant is not None and spec.quant.precision is not None:
+                return False
 
     # Streaming block hooks prevent capture. Model-level offload can use persistent staging.
     return not offload_streams_blocks(od_config)

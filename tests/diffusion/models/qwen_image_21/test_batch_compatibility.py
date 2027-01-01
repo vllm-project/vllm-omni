@@ -9,7 +9,7 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
     QWEN_IMAGE_21_T2I_PROMPT_TEMPLATE,
     get_qwen_image_21_pre_process_func,
@@ -269,6 +269,16 @@ def test_prompt_scaffold_tracks_the_image_count():
     assert "<image2>" in two
 
 
+@pytest.mark.parametrize("fixture", ["preprocess", "sized_preprocess"])
+def test_image_only_matches_empty_prompt(request, fixture):
+    process = request.getfixturevalue(fixture)
+    image_only = make_request("image", [(64, 64)])
+    del image_only.prompt["prompt"]
+    empty = make_request("empty", [(64, 64)])
+    empty.prompt["prompt"] = ""
+    assert process(image_only).batch_compatibility_key == process(empty).batch_compatibility_key
+
+
 def test_prompt_length_is_part_of_the_compatibility_key(sized_preprocess):
     short = sized_preprocess(make_request("short", [(64, 64)]))
     short_again = sized_preprocess(make_request("short-again", [(64, 64)], color="blue"))
@@ -305,16 +315,17 @@ def test_unsizable_prompt_keeps_the_length_agnostic_key(preprocess):
 def test_eager_serve_keeps_the_padding_friendly_key(tmp_path, monkeypatch, od_config):
     from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21 as pipeline_mod
 
-    monkeypatch.setitem(pipeline_mod._PROMPT_TOKENIZER_CACHE, str(tmp_path), _stub_tokenizer)
-    vae_dir = tmp_path / "vae"
-    vae_dir.mkdir(exist_ok=True)
-    (vae_dir / "config.json").write_text(json.dumps({"temperal_downsample": [False] * 4}))
-
-    preprocess = get_qwen_image_21_pre_process_func(SimpleNamespace(model=str(tmp_path), **od_config))
+    resolver = Mock()
+    monkeypatch.setattr(pipeline_mod, "resolve_qwen_image_21_tokenizer", resolver)
+    preprocess = _cuda_preprocess(tmp_path, monkeypatch, **od_config)
+    resolver.assert_not_called()
 
     # Padding is free when no decode graph can be captured, so the key must not
     # split requests by prompt length.
     assert preprocess(make_request("eager", [(64, 64)])).batch_compatibility_key[2] is None
+
+
+_FP8_SPEC = {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}
 
 
 @pytest.mark.parametrize(
@@ -324,6 +335,13 @@ def test_eager_serve_keeps_the_padding_friendly_key(tmp_path, monkeypatch, od_co
         pytest.param({"parallel_config": SimpleNamespace(sequence_parallel_size=2)}, id="sequence-parallel"),
         pytest.param({"parallel_config": SimpleNamespace(use_hsdp=True)}, id="hsdp"),
         pytest.param({"extras": {"prefix_kv_cache_dtype": "fp8"}}, id="quantized-prefix-kv"),
+        pytest.param({"diffusion_attention_config": AttentionConfig(default=_FP8_SPEC)}, id="quant-default"),
+        pytest.param({"diffusion_attention_config": AttentionConfig(per_role={"self": _FP8_SPEC})}, id="quant-role"),
+        pytest.param({"diffusion_attention_config": AttentionConfig(presets={"fast": _FP8_SPEC})}, id="quant-preset"),
+        pytest.param(
+            {"diffusion_attention_schedule": AttentionScheduleConfig(profiles={"fast": {"default": _FP8_SPEC}})},
+            id="quant-schedule",
+        ),
         pytest.param({"enable_layerwise_offload": True}, id="layer-wise-offload"),
     ],
 )
