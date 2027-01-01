@@ -2633,6 +2633,34 @@ def test_other_lingbot_cases_keep_the_default_10_percent_tolerance(monkeypatch, 
     assert caught.value.failed_metrics == {metric}
 
 
+def test_metric_tolerance_reaches_the_gate_and_not_the_benchmark_command(monkeypatch):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    params = {
+        "num_prompts": [1],
+        "max_concurrency": [1],
+        "baseline": {"H100": {"mean_audio_ttfp_ms": [100.0]}},
+        "baseline_metric_tolerance": {"H100": {"mean_audio_ttfp_ms": 0.2}},
+    }
+    commands = []
+
+    def benchmark(**kwargs):
+        commands.append([str(arg) for arg in kwargs["args"]])
+        scalar = {"H100": {"mean_audio_ttfp_ms": 100.0}}
+        return {"completed": 1, "Hardware": "H100", "mean_audio_ttfp_ms": 119.0, "baseline": scalar}
+
+    monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", [{"test_name": "tts", "benchmark_params": [params]}])
+    monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    monkeypatch.setattr("tests.helpers.hardware._read_runtime_device_name", lambda *, device_id=0: "NVIDIA H100")
+    monkeypatch.setattr("tests.helpers.hardware._RUNTIME_RESOURCE_LABEL", None)
+    runner.test_performance_benchmark(
+        ServerEndpoint(model="fixture-model"),
+        {"test_name": "tts", "params": params},
+        pytestconfig=PytestOptions(),
+    )
+    assert len(commands) == 1 and not any("tolerance" in arg for arg in commands[0])
+
+
 @pytest.mark.parametrize("tolerance", [-0.1, 1, True, "0", None, float("nan")])
 def test_invalid_baseline_tolerance_is_rejected(tolerance):
     from tests.dfx.perf.scripts.run_benchmark import assert_result

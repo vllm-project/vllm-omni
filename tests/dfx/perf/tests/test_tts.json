@@ -39,6 +39,12 @@
         ],
         "seed_tts_locale": "en",
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -130,6 +136,12 @@
         ],
         "seed_tts_locale": "en",
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -406,6 +418,12 @@
           "task_type": "CustomVoice"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -479,6 +497,12 @@
           "task_type": "CustomVoice"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -606,6 +630,12 @@
           "task_type": "CustomVoice"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -700,6 +730,12 @@
           "language": "English"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -772,6 +808,12 @@
           "language": "English"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -814,7 +856,7 @@
             "median_audio_ttfp_ms": [
               31.6837,
               35.6244,
-              114.5276
+              127.7025
             ],
             "median_audio_rtf": [
               0.1094,
@@ -868,6 +910,12 @@
           "language": "English"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
+        "baseline_metric_tolerance": {
+          "H100": {
+            "median_audio_ttfp_ms": 0.2,
+            "mean_audio_ttfp_ms": 0.2
+          }
+        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [

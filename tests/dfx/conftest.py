@@ -149,6 +149,7 @@ def assert_baseline_within_tolerance(
     hardware: str | None,
     *,
     tolerance: float = BASELINE_REGRESSION_TOLERANCE,
+    metric_tolerance: Mapping[str, Mapping[str, float]] | None = None,
     required: bool = False,
 ) -> None:
     """Fail when any metric in the current hardware bucket is more than ``tolerance`` worse.
@@ -157,6 +158,9 @@ def assert_baseline_within_tolerance(
     (``{"H100": {"request_throughput": 1.2}}``). Missing or empty baselines
     and missing or unmatched hardware log a warning and skip comparison,
     unless ``required=True`` requests a failure instead.
+
+    ``metric_tolerance`` is nested the same way (``{"H100": {"mean_ttft_ms": 0.2}}``)
+    and replaces ``tolerance`` for the metrics it names on that hardware only.
     """
     baseline_hardware = hardware
     # Ascend runtime labels use the A2/A3 resource buckets when no exact bucket exists.
@@ -182,6 +186,12 @@ def assert_baseline_within_tolerance(
     bucket = baseline[baseline_hardware]
     if not isinstance(bucket, dict) or not bucket:
         raise AssertionError(f"baseline[{baseline_hardware!r}] must be a non-empty metric map, got {bucket!r}")
+    overrides = (metric_tolerance or {}).get(baseline_hardware, {})
+    for name, value in overrides.items():
+        if name not in bucket:
+            raise ValueError(f"baseline_metric_tolerance names {name!r}, which has no {baseline_hardware} baseline")
+        if not _is_finite_number(value) or not 0 <= value < 1:
+            raise ValueError(f"baseline_metric_tolerance for {name!r} must be a finite number in [0, 1), got {value!r}")
 
     print(
         f"[baseline-check] START hardware={hardware} baseline_hardware={baseline_hardware} "
@@ -220,22 +230,23 @@ def assert_baseline_within_tolerance(
             failed_metrics.add(str(name))
             continue
         ratio = _worse_ratio(float(actual), float(expected), lower_is_better=lower_is_better)
-        regressed = _regressed(ratio, tolerance)
+        allowed = float(overrides.get(name, tolerance))
+        regressed = _regressed(ratio, allowed)
         print(
             f"[baseline-check] {'FAIL' if regressed else 'PASS'} {name}: "
-            f"measured={actual} baseline={expected} regression={ratio:.2%} tolerance={tolerance:.0%}",
+            f"measured={actual} baseline={expected} regression={ratio:.2%} tolerance={allowed:.0%}",
             flush=True,
         )
         if not regressed:
             continue
         if lower_is_better:
-            limit = float(expected) * (1 + tolerance)
+            limit = float(expected) * (1 + allowed)
             direction = "above"
         else:
-            limit = float(expected) * (1 - tolerance)
+            limit = float(expected) * (1 - allowed)
             direction = "below"
         failures.append(
-            f"{name}: measured {actual} is more than {tolerance:.0%} {direction} "
+            f"{name}: measured {actual} is more than {allowed:.0%} {direction} "
             f"baseline {expected} on {hardware} (limit {limit})"
         )
         failed_metrics.add(str(name))
@@ -1578,7 +1589,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "Throughput and QPS fail when they fall below 90% of the baseline. "
             "Latency, memory, and real-time factor fail when they rise above 110% of the baseline. "
             "A benchmark_params entry may set baseline_tolerance to replace the default 10% for that entry, "
-            "with 0 for explicit limits that already include their margin. "
+            "with 0 for explicit limits that already include their margin, "
+            "or baseline_metric_tolerance to replace it for named metrics on one hardware label. "
             "Missing or unmatched hardware logs a warning and skips baseline validation (default: off)."
         ),
     )
@@ -1588,7 +1600,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help=(
             "Enforce the same 10% performance tolerance as --assert-baseline, "
-            "including any per-entry baseline_tolerance (default 10%, 0 for explicit limits), "
+            "including any per-entry baseline_tolerance (default 10%, 0 for explicit limits) "
+            "or baseline_metric_tolerance, "
             "and fail when the runtime hardware has no matching baseline (default: off)."
         ),
     )

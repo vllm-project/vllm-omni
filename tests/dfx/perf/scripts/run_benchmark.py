@@ -940,6 +940,7 @@ def assert_result(
                 baseline if isinstance(baseline, dict) else None,
                 hardware if isinstance(hardware, str) else None,
                 tolerance=float(tolerance),
+                metric_tolerance=params.get("baseline_metric_tolerance"),
                 required=require_baseline,
             )
         except PerformanceBaselineRegressionError as exc:
@@ -1141,6 +1142,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         "request_rate",
         "baseline",
         "baseline_tolerance",
+        "baseline_metric_tolerance",
         "num_prompts",
         "max_concurrency",
         "num_warmups",

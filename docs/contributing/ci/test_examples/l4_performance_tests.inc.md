@@ -213,7 +213,7 @@ You can add any benchmark running parameters you need here. For all optional par
 
 1. Change the --xxx-xx-xx running parameters to xxx_xx_xx format and fill them as keys in the JSON file.
 2. For boolean variables in the running parameters, modify them to forms such as ignore_eos: true/false and fill them into the JSON file.
-3. Optionally add a `baseline` object. With `--assert-baseline`, each metric in the bucket for the machine that ran the case must stay within 10% of that baseline in the worse direction: throughput and QPS fail when they drop below 90% of the baseline, and latency, memory, and real-time factor fail when they rise above 110%. Missing or unmatched hardware logs a warning and skips baseline validation without failing the case. Use `--require-baseline` to enforce the same comparison and also fail for missing hardware calibration; it implies checking without requiring `--assert-baseline`. The Qwen3-Omni A3 nightly jobs for Seed-TTS and Omni-DuplexEval pass `--assert-baseline`. The AMD Qwen3-Omni dataset jobs also use `--assert-baseline`.
+3. Optionally add a `baseline` object. With `--assert-baseline`, each metric in the bucket for the machine that ran the case must stay within 10% of that baseline in the worse direction, unless the entry sets one of the tolerances described below: throughput and QPS fail when they drop below 90% of the baseline, and latency, memory, and real-time factor fail when they rise above 110%. Missing or unmatched hardware logs a warning and skips baseline validation without failing the case. Use `--require-baseline` to enforce the same comparison and also fail for missing hardware calibration; it implies checking without requiring `--assert-baseline`. The Qwen3-Omni A3 nightly jobs for Seed-TTS and Omni-DuplexEval pass `--assert-baseline`. The AMD Qwen3-Omni dataset jobs also use `--assert-baseline`.
 4. Set `"name"` on each `benchmark_params` entry for stable pytest ids and readable result keys.
 5. Image/video generation cases (`/v1/images/generations`, `/v1/images/edits`, `/v1/videos`) use this same schema: set `endpoint` to the API path, put width/height/steps/frames in `extra_body`, use `dataset_name: random` for text-only inputs or `random-mm` when the request needs a synthetic image/video. Do not set `server_type` or `task`, and do not use `random-request-config` or kebab-case diffusion client fields.
 6. The qps and concurrency modes are recommended to be mutually exclusive. For detailed explanations, see the table below:
@@ -239,6 +239,19 @@ to replace the default 10% for that entry only. Use `0` when the recorded values
 are limits that already include their margin, as in the LingBot World A2
 eight-card case. Comparisons are inclusive at the limit for every tolerance, so
 a measurement equal to the limit passes and anything beyond it fails.
+
+Set `baseline_metric_tolerance` to change the tolerance of individual metrics on
+one hardware label. It is nested like `baseline`; every other metric and
+hardware label keeps the entry's tolerance:
+
+```json
+"baseline_metric_tolerance": {
+  "H100": {"median_audio_ttfp_ms": 0.2, "mean_audio_ttfp_ms": 0.2}
+}
+```
+
+Use it only for a metric whose run-to-run variation on unchanged code exceeds
+the default 10%. Each name must have a baseline for that hardware.
 
 AMD calibration uses the recorded runtime label `MI300`, even though existing
 selection expressions contain the `MI325` pytest marker. An actual MI325 device

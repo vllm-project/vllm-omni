@@ -6,10 +6,12 @@
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tests.dfx.conftest import (
+    PerformanceBaselineRegressionError,
     assert_baseline_within_tolerance,
     metric_lower_is_better,
 )
@@ -151,6 +153,61 @@ def test_zero_baseline_rejects_only_the_bad_direction() -> None:
             {"H100": {"request_throughput": 0.0}},
             "H100",
         )
+
+
+@pytest.mark.parametrize(
+    "label,hardware,ttfp,throughput,failed",
+    [
+        ("H100", "H100", 120.0, 9.0, set()),
+        ("H100", "H100", 120.01, 9.0, {"median_audio_ttfp_ms"}),
+        ("H100", "H100", 120.0, 8.99, {"request_throughput"}),
+        ("H100", "A3", 110.0, 9.0, set()),
+        ("H100", "A3", 110.01, 9.0, {"median_audio_ttfp_ms"}),
+        ("A3", "910", 120.0, 9.0, set()),
+    ],
+)
+def test_metric_tolerance_covers_only_its_metric_and_hardware(
+    label: str, hardware: str, ttfp: float, throughput: float, failed: set[str]
+) -> None:
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    metrics = {"median_audio_ttfp_ms": 100.0, "request_throughput": 10.0}
+    result = {
+        "completed": 1,
+        "Hardware": hardware,
+        "median_audio_ttfp_ms": ttfp,
+        "request_throughput": throughput,
+        "baseline": {"H100": metrics, "A3": metrics},
+    }
+    params = {"baseline_metric_tolerance": {label: {"median_audio_ttfp_ms": 0.2}}}
+    if not failed:
+        assert_result(result, params, 1, check_baseline=True)
+        return
+    with pytest.raises(PerformanceBaselineRegressionError) as caught:
+        assert_result(result, params, 1, check_baseline=True)
+    assert caught.value.failed_metrics == failed and caught.value.is_threshold_regression
+
+
+@pytest.mark.parametrize(
+    "override,match",
+    [
+        ({"mean_ttfp_ms": 0.2}, "no H100 baseline"),
+        *(({"mean_ttft_ms": value}, "finite number in") for value in (-0.1, 1, True, "0.2", None, math.nan)),
+    ],
+)
+def test_invalid_metric_tolerance_is_rejected(override: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        assert_baseline_within_tolerance(
+            {"mean_ttft_ms": 1.0}, {"H100": {"mean_ttft_ms": 1.0}}, "H100", metric_tolerance={"H100": override}
+        )
+
+
+def test_configured_metric_tolerances_match_a_baseline() -> None:
+    for config_path in sorted(Path(__file__).parent.glob("*.json")):
+        for config in json.loads(config_path.read_text(encoding="utf-8")):
+            for params in config.get("benchmark_params", []):
+                for hardware, override in params.get("baseline_metric_tolerance", {}).items():
+                    assert override.keys() <= params["baseline"][hardware].keys(), (config["test_name"], hardware)
 
 
 def test_omni_assert_result_uses_resolved_baseline_only_when_enabled() -> None:
