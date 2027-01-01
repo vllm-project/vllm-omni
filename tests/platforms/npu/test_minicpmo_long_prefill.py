@@ -7,13 +7,12 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-import torch
 
 pytest.importorskip("vllm_ascend")
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NATIVE_ROPE_CONTEXT
 from vllm_omni.platforms.npu.models import minicpmo_runner
-from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner, _minicpmo_mixed_long_prefill
+from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
 from vllm_omni.platforms.npu.worker import prefill_graph
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
@@ -21,150 +20,238 @@ from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.fixture
-def thinker_runner(monkeypatch):
-    runner = object.__new__(MiniCPMONPUARModelRunner)
-    runner.model_config = SimpleNamespace(model_stage="llm", session_mode="turn", enforce_eager=False, architectures=[])
-    runner.vllm_config = SimpleNamespace(
-        model_config=runner.model_config,
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
-        additional_config={},
-        parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1),
-        speculative_config=SimpleNamespace(method="ngram", num_speculative_tokens=15),
+@pytest.mark.parametrize("custom_sizes", [None, [64, 128, 512]])
+def test_duplex_preserves_resolved_full_buckets(monkeypatch, custom_sizes):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import plugin
+
+    monkeypatch.setattr(plugin, "supports_colocated_npu_duplex_preparation", lambda device: True)
+    mode = minicpmo_runner.CUDAGraphMode
+    thinker = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex", enforce_eager=False),
+        compilation_config_overridden=custom_sizes is not None,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=mode.FULL if custom_sizes else mode.FULL_DECODE_ONLY,
+            prefill_cudagraph_capture_token_sizes=custom_sizes,
+            max_prefill_cudagraph_capture_tokens=None,
+            cudagraph_capture_sizes=[16, 32, 512],
+        ),
     )
-    runner.lora_config = None
-    runner.max_num_tokens = 160
-    runner._visual_a16_prefill = False
-    runner._minicpmo_rope_model = Mock(return_value=None)
-    runner._kstep_active = Mock(return_value=False)
-    runner._dummy_run = Mock()
-    monkeypatch.setattr(NPUOmniARModelRunner, "capture_model", Mock(return_value=100))
-    monkeypatch.setattr(NPUOmniARModelRunner, "_call_model", Mock(return_value="ordinary"))
-    monkeypatch.setattr(torch.npu, "synchronize", Mock())
-    return runner
+    plugin.MiniCPMO45DuplexPlugin._configure_colocated_thinker_graphs(thinker, 0)
+    assert minicpmo_runner._configure_prefill_buckets(thinker) is None
+    compilation = thinker.compilation_config
+    assert compilation.cudagraph_mode == mode.FULL
+    assert compilation.prefill_cudagraph_capture_token_sizes == (custom_sizes or [80, 96, 160, 240, 320, 400])
+    assert compilation.cudagraph_capture_sizes == [16, 32, 512]
+    assert compilation.max_prefill_cudagraph_capture_tokens is None
 
 
-@pytest.mark.parametrize(
-    ("path", "value"),
-    [
-        ("profile_only", True),
-        ("model_config.model_stage", "talker"),
-        ("model_config.session_mode", "duplex"),
-        ("model_config.enforce_eager", True),
-        ("vllm_config.cache_config.enable_prefix_caching", False),
-        ("lora_config", object()),
-        ("vllm_config.parallel_config.world_size", 2),
-        ("vllm_config.parallel_config.data_parallel_size", 2),
-        ("vllm_config.speculative_config", None),
-        ("vllm_config.speculative_config.method", "mtp"),
-        ("vllm_config.speculative_config.num_speculative_tokens", 14),
-        ("vllm_config.additional_config", {"minicpmo_prefill_graph_startup": False}),
-        ("max_num_tokens", 159),
-        ("_visual_a16_prefill", True),
-        ("_minicpmo_rope_model.return_value", object()),
-        ("_exact_prefill_graphs", {}),
-    ],
-)
-def test_thinker_capture_guard(thinker_runner, path, value):
-    target = thinker_runner
-    *parents, field = path.split(".")
-    for parent in parents:
-        target = getattr(target, parent)
-    if path != "profile_only":
-        setattr(target, field, value)
-    assert thinker_runner.capture_model(profile_only=path == "profile_only") == 100
-    thinker_runner._dummy_run.assert_not_called()
-    torch.npu.synchronize.assert_not_called()
+def test_missing_session_mode_leaves_full_grid_unchanged():
+    compilation = SimpleNamespace(cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL)
+    config = SimpleNamespace(model_config=SimpleNamespace(), compilation_config=compilation)
+    assert minicpmo_runner._configure_prefill_buckets(config) is None
 
 
-def test_thinker_capture_opt_out_from_deploy(thinker_runner, tmp_path, monkeypatch):
-    from tests.helpers.stage_config import get_deploy_config_path
-    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, merge_pipeline_deploy
-    from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
-    from vllm_omni.platforms import current_omni_platform
+@pytest.mark.parametrize("compile_sizes", [["cudagraph_capture_sizes"], [8, 16, 24, 32, 512]])
+def test_prefill_preserves_compiled_capture_sizes(compile_sizes):
+    from vllm.config import CompilationConfig
 
-    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
-    deploy = tmp_path / "turn.yaml"
-    deploy.write_text(
-        f"base_config: {get_deploy_config_path('minicpmo_4_5_2device_turn.yaml')}\n"
-        "platforms:\n  npu:\n    stages:\n      - stage_id: 0\n        engine_extras:\n"
-        '          additional_config:\n            minicpmo_prefill_graph_startup: "false"\n',
-        encoding="utf-8",
+    sizes = [8, 16, 24, 32, 512]
+    compilation = CompilationConfig(
+        cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
+        compile_sizes=compile_sizes,
+        max_cudagraph_capture_size=512,
+        max_prefill_cudagraph_capture_tokens=512,
+        cudagraph_capture_sizes=sizes.copy(),
+        prefill_cudagraph_capture_token_sizes=sizes.copy(),
     )
-    config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
-    thinker = merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)[0].yaml_engine_args
-    assert thinker["speculative_config"]["num_speculative_tokens"] == 15
-    thinker_runner.vllm_config.additional_config = thinker["additional_config"]
-    assert thinker_runner.capture_model() == 100
-    thinker_runner._dummy_run.assert_not_called()
-
-
-@pytest.mark.parametrize(("stage", "value"), [("llm", "invalid"), ("tts", False), ("code2wav", False)])
-def test_invalid_prefill_graph_startup(thinker_runner, stage, value):
-    from vllm_omni.platforms.npu.models import minicpmo_4_5_code2wav
-
-    thinker_runner.vllm_config.additional_config = {"minicpmo_prefill_graph_startup": value}
-    thinker_runner.model_config.model_stage = stage
-    with pytest.raises(ValueError, match="minicpmo_prefill_graph_startup"):
-        if stage == "code2wav":
-            model = SimpleNamespace(backend=None, vllm_config=thinker_runner.vllm_config)
-            minicpmo_4_5_code2wav._patched_build_backend(model)
-        else:
-            thinker_runner.capture_model()
-
-
-@pytest.mark.parametrize(("after", "expected"), [(80, 120), (110, 100)])
-def test_thinker_capture_dummy_hook(thinker_runner, monkeypatch, after, expected):
-    monkeypatch.setattr(prefill_graph, "THINKER_PREFILL_LENGTHS", range(128, 145))
-    thinker_runner.max_num_tokens = 144
-    capture = Mock()
-    monkeypatch.setattr(prefill_graph, "capture_thinker_prefills", capture)
-    monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(100,), (after,)]))
-
-    def dummy_run(size, *, skip_eplb):
-        assert size == 144 and skip_eplb
-        for dummy in (False, True, True):
-            batch = SimpleNamespace(is_dummy=dummy, has_prefill=False)
-            assert thinker_runner._call_model({}, input_batch=batch, batch_desc=None) == "ordinary"
-            assert capture.call_count == int(dummy)
-
-    thinker_runner._dummy_run.side_effect = dummy_run
-    assert thinker_runner.capture_model() == expected
-    capture.assert_called_once_with(thinker_runner)
-    assert not thinker_runner._capture_thinker_prefills
-
-
-def test_thinker_capture_resets_flag_on_error(thinker_runner, monkeypatch):
-    monkeypatch.setattr(torch.npu, "mem_get_info", lambda: (100,))
-    thinker_runner._dummy_run.side_effect = RuntimeError("dummy failed")
-    with pytest.raises(RuntimeError, match="dummy failed"):
-        thinker_runner.capture_model()
-    assert not thinker_runner._capture_thinker_prefills
-
-
-@pytest.mark.parametrize(
-    ("lengths", "prefilling", "is_dummy", "stage", "expected"),
-    [
-        ([39958], [True], False, "llm", False),
-        ([39958, 39925], [True, True], False, "llm", False),
-        ([39958, 39925], [True, False], False, "llm", True),
-        ([8192, 39925], [True, False], False, "llm", False),
-        ([39958, 39925], [True, False], True, "llm", False),
-        ([39958, 39925], [True, False], False, "tts", False),
-    ],
-)
-def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefilling, is_dummy, stage, expected):
+    compilation.post_init_cudagraph_sizes()
     config = SimpleNamespace(
-        model_config=SimpleNamespace(model_stage=stage, architectures=["MiniCPMO45OmniForConditionalGeneration"]),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        model_config=SimpleNamespace(session_mode="turn"),
+        compilation_config=compilation,
+        parallel_config=SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=1),
     )
+    replayable = minicpmo_runner._configure_prefill_buckets(config)
+    assert compilation.prefill_cudagraph_capture_token_sizes == compilation.cudagraph_capture_sizes == sizes
+    assert sorted(compilation.compile_sizes) == sizes
+    assert 8 in replayable and 15 not in replayable and 512 not in replayable
+
+
+@pytest.mark.parametrize("mode", [minicpmo_runner.CUDAGraphMode.NONE, minicpmo_runner.CUDAGraphMode.FULL_DECODE_ONLY])
+def test_non_full_modes_keep_capture_sizes(mode):
+    compilation = SimpleNamespace(
+        cudagraph_mode=mode,
+        prefill_cudagraph_capture_token_sizes=[8, 16, 512],
+        cudagraph_capture_sizes=[8, 16, 512],
+    )
+    assert minicpmo_runner._configure_prefill_buckets(SimpleNamespace(compilation_config=compilation)) is None
+    assert compilation.prefill_cudagraph_capture_token_sizes == compilation.cudagraph_capture_sizes == [8, 16, 512]
+
+
+@pytest.mark.parametrize(
+    "sizes", [[1, 2, 4, *range(8, 257, 8)], [1, 2, 4, *range(8, 100, 8), 101], [*range(8, 1025, 8)]]
+)
+def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
+    compilation = SimpleNamespace(
+        cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
+        prefill_cudagraph_capture_token_sizes=sizes,
+        cudagraph_capture_sizes=sizes,
+        compile_sizes=[],
+    )
+    parallel = SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=1)
+    minicpmo_runner._configure_prefill_buckets(
+        SimpleNamespace(
+            model_config=SimpleNamespace(session_mode="turn"), compilation_config=compilation, parallel_config=parallel
+        )
+    )
+    buckets = compilation.prefill_cudagraph_capture_token_sizes
+    assert len(buckets) <= len(sizes)
+    assert buckets == compilation.cudagraph_capture_sizes
+    assert buckets[-1] == compilation.max_prefill_cudagraph_capture_tokens == min(sizes[-1], 256)
+    for length in range(1, buckets[-1] + 1):
+        padded = next(n for n in buckets if n >= length)
+        assert (length % 16 == 0) == (padded % 16 == 0)
+        assert padded - length < 16
+
+
+@pytest.mark.parametrize(("dp", "pcp"), [(2, 1), (1, 2)])
+def test_coordinated_padding_bypasses_aligned_prefill(dp, pcp):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="turn"),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
+            prefill_cudagraph_capture_token_sizes=[16, 31, 32, 512],
+            cudagraph_capture_sizes=[16, 31, 32, 512],
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=dp, prefill_context_parallel_size=pcp),
+    )
+    assert minicpmo_runner._configure_prefill_buckets(config) == frozenset()
+    assert config.compilation_config.prefill_cudagraph_capture_token_sizes == [16, 31, 32, 512]
+    assert config.compilation_config.cudagraph_capture_sizes == [16, 31, 32, 512]
+
+
+@pytest.mark.parametrize(
+    ("sizes", "decode_sizes"),
+    [
+        ([16, 48], None),
+        ([16, 48], [8, 16, 32, 48]),
+        ([16, 32, 48], None),
+        ([1, 2, 4, *range(8, 257, 8)], None),
+        ([512, 1024], None),
+        ([512, 1024], [32, 64]),
+    ],
+)
+def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, sizes, decode_sizes):
+    import torch
+    from vllm.v1.worker.gpu import cudagraph_utils as cg
+
+    monkeypatch.setattr(cg, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(cg.current_platform, "get_global_graph_pool", lambda: None)
+    monkeypatch.setattr(cg, "is_breakable_cudagraph_enabled", lambda _: False)
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage="llm", session_mode="turn", max_model_len=40960)
+    runner.parallel_config = SimpleNamespace(
+        data_parallel_size=1, data_parallel_rank=0, tensor_parallel_size=1, prefill_context_parallel_size=1
+    )
+    runner.decode_query_len = 16
+    runner._visual_a16_prefill = False
+    mode = minicpmo_runner.CUDAGraphMode.FULL
+    oversized = min(sizes) > 256
+    config = SimpleNamespace(
+        model_config=runner.model_config,
+        parallel_config=runner.parallel_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=64 if oversized else 16),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=mode,
+            prefill_cudagraph_capture_token_sizes=sizes,
+            cudagraph_capture_sizes=decode_sizes or sizes,
+            compile_sizes=[],
+            decode_cudagraph_capture_request_sizes=[32, 64] if oversized else [1, 3],
+        ),
+    )
+    runner._replayable_prefill_sizes = minicpmo_runner._configure_prefill_buckets(config)
+    dense = sizes[-1] == 256
+    if not dense:
+        assert config.compilation_config.prefill_cudagraph_capture_token_sizes == sizes
+    manager = runner.cudagraph_manager = cg.CudaGraphManager(config, torch.device("cpu"), mode, {16: 16})
+    manager._graphs_captured = True
+    assert len(manager._capture_descs[mode]) == len(sizes)
+    if oversized:
+        assert config.compilation_config.cudagraph_capture_sizes == (decode_sizes or sizes)
+        for n in (1, 256, 512, 1024):
+            assert runner._requires_eager_prefill(SimpleNamespace(has_prefill=True, num_tokens=n))
+        assert not runner._requires_eager_prefill(SimpleNamespace(has_prefill=False, num_tokens=512))
+        desc = manager.dispatch(32, 512, 16, 0)
+        assert desc.cg_mode == mode and desc.num_tokens == 512
+        return
+    if dense:
+        assert manager.dispatch(1, 8, None, 0).num_tokens == 15
+        assert runner._replayable_prefill_sizes == frozenset(range(1, 257))
+        return
+    assert manager.dispatch(1, 17, None, 0).num_tokens == sizes[1]
+    for n in (16, 17, 32, 47, 48):
+        batch = SimpleNamespace(has_prefill=True, req_ids=["text"], num_tokens=n)
+        desc, _ = runner._dispatch_batch_descriptor(
+            num_reqs=1,
+            num_toks=n,
+            uniform_tok_count=None,
+            num_active_loras=0,
+            use_eager=runner._requires_eager_prefill(batch),
+            max_query_len=None,
+        )
+        assert desc.cg_mode == (mode if n in sizes else minicpmo_runner.CUDAGraphMode.NONE)
+        assert desc.num_tokens == n
+
+
+@pytest.mark.parametrize(
+    ("lengths", "prefilling", "stage", "expected"),
+    [
+        ([39958], [True], "llm", False),
+        ([39958, 39925], [True, True], "llm", False),
+        ([39958, 39925], [True, False], "llm", True),
+        ([8192, 39925], [True, False], "llm", False),
+        ([39958, 39925], [True, False], "tts", False),
+    ],
+)
+def test_only_active_long_prefill_with_a_decode_peer_uses_eager(lengths, prefilling, stage, expected):
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage=stage)
+    runner.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_batched_tokens=8192))
+    runner._visual_a16_prefill = False
     batch = SimpleNamespace(
+        req_ids=[str(i) for i in range(len(lengths))],
         has_prefill=any(prefilling),
-        is_dummy=is_dummy,
         is_prefilling_np=np.array(prefilling),
         prefill_len_np=np.array(lengths),
     )
-    assert _minicpmo_mixed_long_prefill(config, batch) is expected
+    assert runner._requires_eager_prefill(batch) is expected
+
+
+def test_visual_a16_prefill_bypasses_graph_and_restores_precision(monkeypatch):
+    from vllm_omni.platforms.npu.models import minicpmo_visual_precision
+
+    runner = object.__new__(MiniCPMONPUARModelRunner)
+    runner.model_config = SimpleNamespace(model_stage="llm")
+    runner._visual_a16_prefill = True
+    runner._visual_a16_reqs = set()
+    assert not runner._requires_eager_prefill(SimpleNamespace(has_prefill=True, req_ids=[]))
+    runner._visual_a16_reqs.add("image")
+    batch = SimpleNamespace(req_ids=["image"], has_prefill=True, is_dummy=False)
+    assert runner._requires_eager_prefill(batch)
+
+    def forward(*args, **kwargs):
+        assert minicpmo_visual_precision.visual_prefill_active
+        raise RuntimeError("forward failed")
+
+    monkeypatch.setattr(NPUOmniARModelRunner, "_call_model", forward)
+    with pytest.raises(RuntimeError, match="forward failed"):
+        runner._call_model({}, input_batch=batch, batch_desc=None)
+    assert not minicpmo_visual_precision.visual_prefill_active
+
+    batch.has_prefill = False
+    assert not runner._requires_eager_prefill(batch)
+    batch.has_prefill = True
+    batch.req_ids = ["text"]
+    assert not runner._requires_eager_prefill(batch)
 
 
 @pytest.mark.parametrize(
@@ -294,35 +381,6 @@ def test_optional_import_propagates_internal_import_failure(monkeypatch, tmp_pat
     assert minicpmo_runner._optional_import("minicpmo_optional_probe.absent") is None
     with pytest.raises(ModuleNotFoundError, match="minicpmo_probe_missing_dependency"):
         minicpmo_runner._optional_import("minicpmo_optional_probe.inner")
-
-
-@pytest.mark.parametrize(
-    ("mode", "request_rope", "native_request", "expected_graph"),
-    [
-        ("turn", False, False, True),
-        ("turn", True, False, False),
-        ("duplex", True, True, True),
-        ("duplex", False, False, False),
-    ],
-)
-def test_thinker_prefill_graph_accepts_fixed_rope_turn(monkeypatch, mode, request_rope, native_request, expected_graph):
-    runner = object.__new__(MiniCPMONPUARModelRunner)
-    runner.model_config = SimpleNamespace(model_stage="llm", enforce_eager=False, session_mode=mode)
-    runner.vllm_config = SimpleNamespace(model_config=runner.model_config)
-    runner._visual_a16_prefill = False
-    runner._minicpmo_native_rope_reqs = {"request"} if native_request else set()
-    runner.model = SimpleNamespace(
-        thinker=SimpleNamespace(
-            rope_row_offsets=object() if request_rope else None,
-            llm=SimpleNamespace(config=SimpleNamespace(rope_parameters={"rope_type": "yarn"})),
-        ),
-    )
-    monkeypatch.setattr(runner, "_kstep_active", lambda: False)
-    monkeypatch.setattr(minicpmo_runner, "_minicpmo_mixed_long_prefill", lambda *_: False)
-    monkeypatch.setattr(OmniGPUModelRunner, "_call_model", lambda *_args, **_kwargs: "ordinary")
-    monkeypatch.setattr(prefill_graph, "run_prefill", lambda *_args, **_kwargs: "graph")
-    batch = SimpleNamespace(has_prefill=True, num_reqs=1, req_ids=["request"])
-    assert runner._call_model({}, input_batch=batch, batch_desc=None) == ("graph" if expected_graph else "ordinary")
 
 
 def test_thinker_sets_yarn_offset_above_native_context(monkeypatch):

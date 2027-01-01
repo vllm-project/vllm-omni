@@ -94,6 +94,73 @@ def test_build_and_log_summary_e2e_only() -> None:
     assert stage_entry["stages"] == []
 
 
+def test_aggregator_counts_prompt_tokens_from_bypassed_entry_stage() -> None:
+    agg = OrchestratorAggregator(num_stages=2, log_stats=True, wall_start_ts=0.0, final_stage_id_for_e2e=1)
+    agg.stage_first_ts[1] = 0.0
+    agg.stage_last_ts[1] = 0.02
+    agg.on_stage_metrics(
+        1,
+        "r-bypass",
+        StageRequestStats(
+            batch_id=1,
+            batch_size=1,
+            num_tokens_in=30,
+            num_tokens_out=16,
+            stage_gen_time_ms=20.0,
+            rx_transfer_bytes=0,
+            rx_decode_time_ms=0.0,
+            rx_in_flight_time_ms=0.0,
+            stage_stats=StageStats(),
+        ),
+    )
+    agg.on_finalize_request(1, "r-bypass", req_start_ts=0.0)
+
+    assert agg.stage_total_tokens[0] == 0
+    assert agg.stage_total_tokens[1] == 46
+    summary = agg.build_and_log_summary()
+    assert _get_request_entry(summary["e2e_table"], "r-bypass")["e2e_total_tokens"] == 46
+
+
+@pytest.mark.parametrize("entry_stage_id", [0, 1], ids=["stage0-entry", "stage1-entry"])
+def test_aggregator_counts_entry_stage_prompt_tokens_once_across_two_stages(entry_stage_id: int) -> None:
+    downstream_stage_id = entry_stage_id + 1
+    agg = OrchestratorAggregator(
+        num_stages=downstream_stage_id + 1,
+        log_stats=True,
+        wall_start_ts=0.0,
+        final_stage_id_for_e2e=downstream_stage_id,
+    )
+    for stage_id, num_tokens_in, num_tokens_out in (
+        (entry_stage_id, 30, 16),
+        (downstream_stage_id, 0, 4),
+    ):
+        agg.on_stage_metrics(
+            stage_id,
+            "r-two-stage",
+            StageRequestStats(
+                batch_id=1,
+                batch_size=1,
+                num_tokens_in=num_tokens_in,
+                num_tokens_out=num_tokens_out,
+                stage_gen_time_ms=20.0,
+                rx_transfer_bytes=0,
+                rx_decode_time_ms=0.0,
+                rx_in_flight_time_ms=0.0,
+                stage_stats=StageStats(),
+                stage_id=stage_id,
+            ),
+        )
+    agg.on_finalize_request(downstream_stage_id, "r-two-stage", req_start_ts=0.0)
+
+    summary = agg.build_and_log_summary()
+    stage_rows = _get_request_entry(summary["stage_table"], "r-two-stage")["stages"]
+    assert [row["num_tokens_in"] for row in stage_rows] == [30, 0]
+    assert agg.stage_total_tokens[entry_stage_id] == 46
+    assert agg.stage_total_tokens[downstream_stage_id] == 4
+    assert summary["overall_summary"]["e2e_total_tokens"] == 50
+    assert _get_request_entry(summary["e2e_table"], "r-two-stage")["e2e_total_tokens"] == 50
+
+
 def test_build_and_log_summary_multiple_requests() -> None:
     agg = OrchestratorAggregator(
         num_stages=2, log_stats=True, wall_start_ts=0.0, final_stage_id_for_e2e={"r1": 1, "r2": 0}

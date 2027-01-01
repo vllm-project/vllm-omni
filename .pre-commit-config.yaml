@@ -216,6 +216,12 @@ repos:
       files: ^\.buildkite/.*\.ya?ml$
       additional_dependencies: [pyyaml, check-jsonschema==0.38.0]
 
+    - id: check-environment-variables
+      name: Check reviewed environment-variable inventory
+      entry: python tools/pre_commit/check_environment_variables.py
+      language: python
+      files: ^(vllm_omni/.*\.py|docs/configuration/environment_variables\.md|tools/pre_commit/check_environment_variables\.py)$
+
     # Keep `suggestion` as the final hook. Run after autofix hooks so the
     # bypass/SKIP tip is not displaced.
     - id: suggestion
