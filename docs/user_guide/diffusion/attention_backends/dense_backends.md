@@ -202,7 +202,6 @@ configurations require FlashInfer 0.6.16rc1 or newer. The shared quantization
 schema is also consumed by TRTLLM, but each backend validates its own allowed
 fields and values; see [TRTLLM SAGE quantization](trtllm.md#sage-quantization).
 
-
 ## Opt-in joint Q/K preparation on Ascend
 
 `VLLM_OMNI_NPU_JOINT_QK_ROPE=1` selects an experimental single-launch Q/K
