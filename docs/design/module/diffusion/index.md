@@ -6,9 +6,7 @@ owners:
   - "@Isotr0py"
   - "@princepride"
   - "@SamitHuang"
-  - "@wtomin"
   - "@ZJY0516"
-  - "@RuixiangMa"
   - "@david6666666"
   - "@xuechendi"
 primary_code_paths:

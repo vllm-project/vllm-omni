@@ -1697,6 +1697,52 @@ def test_identity_preprocess_skips_only_decode_rows(prefilling):
     assert torch.equal(embeds, torch.ones(1, 4))
 
 
+def test_identity_decode_preserves_sampled_row_beside_reordered_resumed_prefill():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+
+    state = _make_state(has_preprocess=True)
+    state._decode_preprocess_is_identity = True
+    state._decode_preprocess = None
+    _fill_buffers(state, "resume", "decode")
+    buffers = state.intermediate_buffer.buffers
+    buffers[0]["duplex"] = {
+        "session_id": "resume",
+        "data_plane": True,
+        "payload": {},
+        "open_input_start": 3,
+        "runtime_config": {},
+    }
+    session = _MiniCPMO45Stage0SessionState(session_id="resume", window_enabled=False)
+    suffix = torch.tensor([[2.0, 3.0, 5.0, 7.0]])
+    model = state.model
+    model.model_stage = "llm"
+    model._emits_downstream_latent = True
+    model._minicpmo45_duplex_session_state.return_value = session
+    model._minicpmo45_duplex_prefill_kwargs.return_value = {"epoch": 0, "seq": 2}
+    helper = model._duplex_data_plane_helper.return_value
+    helper.sessions = {"resume": session}
+    helper.stage_padding_token_id.return_value = 99
+    helper.take_staged_prefill.return_value = {"success": True, "inputs_embeds": suffix, "input_token_ids": [41]}
+    model.preprocess.side_effect = lambda *args, **kwargs: MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model, *args, **kwargs
+    )
+
+    batch = _eligibility_batch([1, 0], ["decode", "resume"], [1, 1], [2, 3], [2, 4], [False, True])
+    slots = SimpleNamespace(prompt_len=[4, 2], num_computed_tokens_np=[3, 2])
+    sampled = torch.tensor([11.0, 13.0, 17.0, 19.0])
+    inputs = {"input_ids": torch.tensor([37, 99]), "inputs_embeds": torch.stack([sampled, torch.zeros_like(sampled)])}
+    state.run_preprocess(batch, inputs, req_states=slots)
+
+    model.preprocess.assert_called_once()
+    assert model.preprocess.call_args.kwargs["req_id"] == "resume"
+    assert inputs["input_ids"].tolist() == [37, 41]
+    torch.testing.assert_close(inputs["inputs_embeds"][0], sampled)
+    torch.testing.assert_close(inputs["inputs_embeds"][1:], suffix)
+    assert buffers[0]["duplex"]["duplex_prompt_token_ids"] == [99, 99, 99, 41]
+    assert "duplex" not in buffers[1]
+
+
 def test_mm_embeddings_exclude_zero_length_graph_padding_rows():
     state = object.__new__(OmniModelState)
     state.supports_mm_inputs = True
