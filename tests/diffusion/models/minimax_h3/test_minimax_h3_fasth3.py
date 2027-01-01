@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+import vllm_omni.diffusion.models.minimax_h3.fasth3 as fasth3_mod
 from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_mmap_plan
 from vllm_omni.diffusion.models.minimax_h3.fasth3 import (
@@ -24,6 +25,7 @@ from vllm_omni.diffusion.models.minimax_h3.fasth3 import (
 )
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 from vllm_omni.errors import OmniClientError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -44,17 +46,6 @@ _HEAD_DIM = 2
 _HEADS = 3
 _INNER = _HEAD_DIM * _HEADS  # attention inner size
 _FFN = 5
-
-
-@dataclass
-class _OffloadConfig:
-    enable_cpu_offload: bool = False
-    enable_layerwise_offload: bool = False
-    enable_distributed_layerwise_offload: bool = False
-    enable_submodule_offload: bool = False
-    diffusion_attention_backend: str = ""
-    parallel_config: object | None = None
-    diffusion_offload_config: dict[str, object] | None = None
 
 
 def _factors(out_dim: int, in_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -439,102 +430,64 @@ def test_a_request_may_not_carry_a_lora_on_a_fused_server(tmp_path):
         _check_request(fusion, _sampling(lora_request=SimpleNamespace(lora_int_id=1)))
 
 
-@pytest.mark.parametrize(
-    "offload_kwargs",
-    [
-        pytest.param({"enable_cpu_offload": True}, id="legacy"),
-        pytest.param(
-            {"diffusion_offload_config": {"mode": "module", "components": ["dit", "text_encoder"]}},
-            id="compact",
-        ),
-    ],
-)
-def test_model_cpu_offload_keeps_checkpoint_fusion_enabled(offload_kwargs, tmp_path):
+def test_model_cpu_offload_keeps_checkpoint_fusion_enabled(tmp_path):
     fusion = _fusion(tmp_path)
+    od_config = SimpleNamespace(diffusion_offload_config={"mode": "module", "components": ["dit", "text_encoder"]})
+    assert resolve_offload_strategy(od_config) is OffloadStrategy.MODEL_LEVEL
 
     # Model-level CPU offload is installed after the ordinary checkpoint load,
     # so FastH3 still fuses every adapter delta and validates completeness.
     fusion.check_serving_contract(
         partition="fl2va",
-        od_config=_OffloadConfig(**offload_kwargs),
+        od_config=od_config,
         video_shift=12.0,
         audio_shift=3.0,
     )
 
 
-@pytest.mark.parametrize(
-    "offload_kwargs",
-    [
-        pytest.param({"enable_cpu_offload": True}, id="legacy"),
-        pytest.param(
-            {"diffusion_offload_config": {"mode": "module", "components": ["dit", "text_encoder"]}},
-            id="compact",
-        ),
-    ],
-)
-def test_model_cpu_offload_remains_dense_only(offload_kwargs, tmp_path):
-    sparse = tmp_path / "vsa" / "adapter_model.safetensors"
-    _write_adapter(sparse, tensors={"transformer_blocks.0.attn.to_gate_compress.set_weight": torch.ones((2, 2))})
-
-    with pytest.raises(ValueError, match="Dense / Data-Free"):
-        _load(sparse.parent).check_serving_contract(
-            partition="fl2va",
-            od_config=_OffloadConfig(
-                diffusion_attention_backend="FASTVIDEO_VSA",
-                **offload_kwargs,
-            ),
-            video_shift=12.0,
-            audio_shift=3.0,
-        )
+class _UnvalidatedStrategy(str, Enum):
+    FUTURE_OFFLOAD = "future_offload"
 
 
-@pytest.mark.parametrize(
-    "offload_config",
-    [
-        pytest.param(_OffloadConfig(enable_layerwise_offload=True), id="layerwise"),
-        pytest.param(_OffloadConfig(enable_distributed_layerwise_offload=True), id="distributed-layerwise"),
-        pytest.param(_OffloadConfig(enable_submodule_offload=True), id="submodule"),
-        pytest.param(
-            _OffloadConfig(diffusion_offload_config={"mode": "layer", "components": ["dit"]}),
-            id="compact-layerwise",
-        ),
-        pytest.param(
-            _OffloadConfig(
-                diffusion_offload_config={
-                    "mode": "layer",
-                    "components": ["dit"],
-                    "layer_options": {"dit": {"weight_transfer": "allgather"}},
-                }
-            ),
-            id="compact-distributed-allgather",
-        ),
-        pytest.param(
-            _OffloadConfig(
-                diffusion_offload_config={
-                    "mode": "layer",
-                    "components": ["dit"],
-                    "layer_options": {"dit": {"weight_transfer": "rank-local", "resident_layers": 1}},
-                }
-            ),
-            id="compact-distributed-resident-layers",
-        ),
-    ],
-)
 @pytest.mark.parametrize("requires_vsa", [False, True], ids=["dense", "vsa"])
-def test_layerwise_offload_is_refused_because_it_bypasses_the_fusion(offload_config, requires_vsa, tmp_path):
+@pytest.mark.parametrize("strategy", [*OffloadStrategy, _UnvalidatedStrategy.FUTURE_OFFLOAD])
+def test_offload_contract_enforces_supported_strategy_allowlist(monkeypatch, requires_vsa, strategy, tmp_path):
     if requires_vsa:
         sparse = tmp_path / "vsa" / "adapter_model.safetensors"
         _write_adapter(sparse, tensors={"transformer_blocks.0.attn.to_gate_compress.set_weight": torch.ones((2, 2))})
         fusion = _load(sparse.parent)
+        od_config = SimpleNamespace(diffusion_attention_backend="FASTVIDEO_VSA")
+        supported = {OffloadStrategy.NONE}
     else:
         fusion = _fusion(tmp_path)
+        od_config = SimpleNamespace()
+        supported = {OffloadStrategy.NONE, OffloadStrategy.MODEL_LEVEL}
 
-    # Distributed-layerwise and submodule host-weight paths can bypass
-    # load_weights(), while plain layerwise offload remains unvalidated.
-    with pytest.raises(ValueError, match="cannot be combined with") as exc_info:
+    monkeypatch.setattr(fasth3_mod, "resolve_offload_strategy", lambda _cfg: strategy)
+
+    if strategy in supported:
         fusion.check_serving_contract(
             partition="fl2va",
-            od_config=offload_config,
+            od_config=od_config,
+            video_shift=12.0,
+            audio_shift=3.0,
+        )
+        return
+
+    if requires_vsa and strategy is OffloadStrategy.MODEL_LEVEL:
+        with pytest.raises(ValueError, match="Dense / Data-Free"):
+            fusion.check_serving_contract(
+                partition="fl2va",
+                od_config=od_config,
+                video_shift=12.0,
+                audio_shift=3.0,
+            )
+        return
+
+    with pytest.raises(ValueError, match=f"cannot be combined with {strategy.value}") as exc_info:
+        fusion.check_serving_contract(
+            partition="fl2va",
+            od_config=od_config,
             video_shift=12.0,
             audio_shift=3.0,
         )

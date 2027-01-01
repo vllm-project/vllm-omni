@@ -643,16 +643,17 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
         if partition == "ref2va":
             raise ValueError("FastH3 preview v1 distills T2VA only, so it cannot serve a Ref2VA partition")
         offload_strategy = resolve_offload_strategy(od_config)
-        if offload_strategy in (
-            OffloadStrategy.LAYER_WISE,
-            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-            OffloadStrategy.SUBMODULE,
-        ):
-            # Distributed-layerwise and submodule host-weight paths can install
-            # the transformer without going through load_weights(), where the
-            # fusion and its completeness check live, and plain layerwise
-            # offload remains unvalidated with FastH3. Dense model-level CPU
-            # offload installs only after ordinary loading and is compatible.
+        supported_offload: tuple[OffloadStrategy, ...] = (
+            (OffloadStrategy.NONE,) if self.requires_vsa else (OffloadStrategy.NONE, OffloadStrategy.MODEL_LEVEL)
+        )
+        if offload_strategy not in supported_offload:
+            if self.requires_vsa and offload_strategy is OffloadStrategy.MODEL_LEVEL:
+                raise ValueError(
+                    "FastH3 model-level CPU offload currently supports only the Dense / Data-Free variant; "
+                    "serve VSA without offload."
+                )
+            # An allowlist keeps new offload backends fail-closed until their
+            # checkpoint-loading path is validated with stream-time fusion.
             remedy = (
                 "Serve VSA without offload."
                 if self.requires_vsa
@@ -661,11 +662,6 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
             raise ValueError(
                 f"FastH3 is fused while the checkpoint streams in, so it cannot be combined with "
                 f"{offload_strategy.value}. {remedy}"
-            )
-        if self.requires_vsa and offload_strategy is OffloadStrategy.MODEL_LEVEL:
-            raise ValueError(
-                "FastH3 model-level CPU offload currently supports only the Dense / Data-Free variant; "
-                "serve VSA without offload."
             )
         if self.requires_vsa:
             check_fasth3_vsa_strategy(od_config)
