@@ -3,7 +3,7 @@
 """Synthesize 24 kHz speech with the causal or original HiFT bundled with MiniCPM-o 5.5."""
 
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import torch
@@ -33,6 +33,7 @@ class _TurnState(BatchedToken2WavState):
     mel_floor: int = 0
     started: bool = True
     partial_frames: int = 0
+    flow_cache_buffers: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 class CausalVocoder:
@@ -163,6 +164,7 @@ class CausalVocoder:
         """Consume fresh codes, retaining the causal lookahead across units."""
         decoder = copy(self.decoder)
         decoder.bounded_vocoder = copy(self.decoder.bounded_vocoder)
+        flow_cache_buffers = {}
         if item.previous is None or not item.previous.token2wav.started:
             self._start_turn(decoder, item.prompt_wav)
             pending = [SILENCE_CODE] * 3 if self.silence_prefix else []
@@ -170,6 +172,7 @@ class CausalVocoder:
             flushed = False
         else:
             previous = item.previous.token2wav
+            flow_cache_buffers = previous.flow_cache_buffers
             decoder.stream_cache = previous.flow_cache
             decoder.hift_cache_dict = previous.hift_cache
             decoder._stream_prompt = item.prompt_wav
@@ -187,8 +190,7 @@ class CausalVocoder:
         elif 13 <= len(item.tokens) < CODES_PER_SECOND and not item.last_chunk and not item.tts_is_last_chunk:
             partial = unit_frames = len(item.tokens)
         audio = self._render(decoder, pending, flushed, item.last_chunk, unit_frames=unit_frames)
-        if not item.last_chunk:
-            self._isolate_flow_cache(decoder)
+        flow_cache_buffers = {} if item.last_chunk else self._isolate_flow_cache(decoder, flow_cache_buffers)
         state = _TurnState(
             decoder.stream_cache,
             decoder.hift_cache_dict,
@@ -196,23 +198,39 @@ class CausalVocoder:
             flushed=flushed or bool(audio.numel()),
             mel_floor=decoder.prefix_mel_floor_frames,
             partial_frames=partial,
+            flow_cache_buffers=flow_cache_buffers,
         )
         return audio, state
 
     @staticmethod
-    def _isolate_flow_cache(decoder) -> None:
+    def _isolate_flow_cache(decoder, buffers: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Keep a later stream from overwriting this turn's flow history."""
         solver = getattr(decoder.flow, "decoder", None)
+        owned = {}
         for kind in ("cnn", "att"):
             key = f"estimator_{kind}_cache"
             value = decoder.stream_cache.get(key)
+            buffer = buffers.get(key)
+            if buffer is not None and value is buffer:
+                owned[key] = buffer
+                continue
             scratch = getattr(solver, f"{kind}_cache_buffer", None)
             if (
                 value is not None
                 and scratch is not None
                 and value.untyped_storage().data_ptr() == scratch.untyped_storage().data_ptr()
             ):
-                decoder.stream_cache[key] = value.clone(memory_format=torch.contiguous_format)
+                if (
+                    buffer is None
+                    or value.shape != buffer.shape
+                    or value.dtype != buffer.dtype
+                    or value.device != buffer.device
+                ):
+                    buffer = value.clone(memory_format=torch.contiguous_format)
+                else:
+                    buffer.copy_(value)
+                decoder.stream_cache[key] = owned[key] = buffer
+        return owned
 
     def _render(
         self,

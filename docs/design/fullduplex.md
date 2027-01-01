@@ -3205,6 +3205,7 @@ codes of HiFT delay and one code of fresh audio.
 
 The StepAudio2 solver can return views into shared scratch buffers. Before serving another
 request the vocoder copies any such views into the current turn's state.
+Subsequent chunks reuse that turn's buffers when shape, dtype and device match.
 The scratch buffers hold only the configured number of Euler steps.
 The default CUDA duplex profile runs ten Flow steps with `tts_flow_fp16`
 and `tts_hift_fp16` enabled. FP16 HiFT requires causal CUDA graphs.
