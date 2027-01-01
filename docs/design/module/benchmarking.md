@@ -73,11 +73,9 @@ JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
 (EP4, VAE patch4, image generation, concurrency 1/4).
 DiT uses `quantization_config: {method: int8, quantize_experts: true}` for
 online INT8 routed experts and supported dense linears. Unsupported wide
-linear shards retain the existing BF16 fallback. AR uses the structured
-`quantization_config: {moe: {weight: int8_per_channel_static}}` spec for
-routed experts; its dense linears remain BF16 because the AR online registry
-has no INT8 linear method. The diffusion shorthand must not be passed as
-the AR engine's `quantization` method on Ascend.
+linear shards retain the existing BF16 fallback. HunyuanImage3 AR uses
+`quantization_config: {moe: {weight: int8_per_channel_static}}` to quantize
+routed experts and keep its dense linears in BF16.
 VAE tiling is enabled.
 The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
 dataset loader fetches the input image and encodes it as a PNG data URL before
@@ -112,6 +110,17 @@ the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
 
+With `extra_body.unit_receipts=true`, Omni-DuplexEval keeps the default
+clock and commit path. Each client audio unit is timed from the send that
+completes its input to delivery of `input_audio_buffer.unit_done`. The final
+partial unit becomes ready when the commit and last packet have both been
+sent. Server-generated continuation units consume no client audio.
+
+The replay sends fixed-size packets except for the tail. With 80 ms
+packets and one-second model units, packets 13 and 25 complete the first
+two units. Count the clip before reserving the commit residual or sending
+drain padding. A missing completion counts as a miss.
+
 With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
 per append. The client times each unit from send completion to its processed
 receipt. Missing and late units count against the clip's expected unit count.
@@ -131,6 +140,17 @@ existing behavior.
 Request failures are logged with their cause, and the DFX assertion includes
 the completed count and the first recorded request error.
 
+For `/v1/images/generations`, a DFX benchmark can set `image_warmup_batches`
+to a list of prompt lists. Before the first concurrency above one, the runner
+sends each group concurrently and validates all its images before starting the
+next group. Warmup and measured requests use the same image parameters from
+`extra_body` or `extra-body`, including image size, step count and the number
+of outputs per prompt. A failed warmup stops the sweep. These requests are separate from
+the per-point `num_warmups` and the measured requests. The Qwen-Image-2.1
+single-GPU step sweep uses mixed-length and equal-length groups to exercise
+both padded and unpadded paths. Three requests per group leave two available
+to batch even if the scheduler admits the first request alone.
+
 For opted-in multi-stage serving diagnostics, DFX result JSON preserves one
 compact stage snapshot per measured request. The snapshot keeps generation,
 engine phase, scheduler, transfer, pipeline, and event-driven dispatch timing;
@@ -143,6 +163,11 @@ tolerance as `--assert-baseline`, but fails when the measured hardware has no
 matching baseline. Existing `--assert-baseline` callers retain their warning and
 skip behavior for missing calibration. Baselines are selected by runtime device
 labels; a pytest selection marker does not establish physical hardware identity.
+
+A DFX sweep with `require_audio_coverage: true` checks every measured request
+at each concurrency. Each request must produce positive, finite audio duration,
+time to first packet and real-time factor, even when the hardware has no
+calibrated performance baseline.
 
 In Buildkite, a DFX pytest run exits with status 42 when all reported failures
 are performance metrics exceeding baseline thresholds. Hardware steps using
@@ -212,7 +237,11 @@ eight-chunk warmup; six attention-window chunks and the terminal chunk are
 excluded from steady cadence. Readiness does not inject an unrecorded full
 rollout. The 12 FPS playback target is a measurement basis, not an absolute
 acceptance gate. The H100 and A2 baselines come from recorded CI runs (latency
-x 1.10, throughput and FPS x 0.90).
+x 1.10, throughput and FPS x 0.90). The A2 eight-card case stores limits that
+already include their margin and sets `baseline_tolerance` to 0, so the runner
+does not add its default 10% to them. The comparison is inclusive at the limit.
+The eight-card nightly job is measurement-only for now and runs without
+`--assert-baseline`, while execution failures still fail it.
 
 `tests/e2e/accuracy/lingbot_world` contains three independent numerical, WBench
 and VBench tests. Each CI run captures one candidate server
@@ -243,3 +272,13 @@ retain their legacy benchmark entry and deploy configs; the entry delegates to
 the shared serving benchmark.
 CPU tests/rendering establish implementation contracts; matching-source native
 runs are still needed to establish actual accuracy, performance and capacity.
+
+The shared DFX LingBot CUDA stability case additionally checks stop, orderly
+WebSocket close and abrupt transport loss after each rollout. Recovery requires
+complete ordered follow-up requests with distinct request IDs. Each probe
+records device-wide memory before interruption and after recovery. Growth above
+256 MiB is flagged for investigation. The runner retains raw results and
+per-probe verdicts for the latest 20 successful and latest 20 failed batches per
+run. The existing resource monitor retains the sustained-run timeline. These
+instrumented probes do not contribute
+performance samples or establish GPU qualification through CPU testing.

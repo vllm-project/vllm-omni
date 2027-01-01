@@ -182,9 +182,8 @@ def log_token_record(
     fields: Mapping[str, object] | None = None,
     fold_ids: Collection[int] = (),
 ) -> None:
-    _logger.info(
-        "%s",
-        format_token_record(
+    try:
+        record = format_token_record(
             direction=direction,
             kind=kind,
             token_ids=token_ids,
@@ -192,8 +191,11 @@ def log_token_record(
             config=config,
             fields=fields,
             fold_ids=fold_ids,
-        ),
-    )
+        )
+    except Exception:
+        _logger.warning_once("Failed to format duplex token record; skipping debug output.")
+        return
+    _logger.info("%s", record)
 
 
 def _value(value: object) -> str:

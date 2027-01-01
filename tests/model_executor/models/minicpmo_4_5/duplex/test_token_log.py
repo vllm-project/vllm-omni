@@ -21,6 +21,7 @@ from vllm_omni.engine.duplex.token_log import (
     TOKEN_LOG_RUNTIME_KEY,
     TokenLogConfig,
     format_token_record,
+    log_token_record,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
@@ -187,6 +188,25 @@ def test_placeholder_runs_fold_losslessly_and_truncation_is_explicit() -> None:
     assert "truncated=true total=76" in cut
     assert "token_ids=[1, 11×64, ..., 209, 4]" in cut
     assert "decoded='<unit><[11]×64>…[209]<|speak|>'" in cut
+
+
+def test_debug_decode_failure_does_not_interrupt_request(records: list[str]) -> None:
+    def fail_decode(ids: list[int]) -> str:
+        raise ValueError("invalid token")
+
+    log_token_record(
+        direction="output", kind="unit", token_ids=[42], decode=fail_decode, config=TokenLogConfig(max_ids=0)
+    )
+    assert not any("[duplex_tokens]" in line for line in records)
+
+
+def test_server_config_preserves_context_caching_and_token_log() -> None:
+    plugin = MiniCPMO45DuplexPlugin(lambda *args: "pcm")
+    plugin.configure_server(
+        DuplexSessionRuntimeConfig(token_log=True, model_custom_options={"duplex_context_caching": True})
+    )
+    assert plugin._duplex_context_caching
+    assert plugin.data_plane.token_log is not None
 
 
 def test_runtime_and_deploy_settings_validate() -> None:

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import math
 import time as _time
 from collections import Counter, OrderedDict
@@ -16,16 +15,21 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
+from blake3 import blake3
 from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.config.watermarking import ALGORITHM_KEY, WatermarkConfig
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_full_payload_input_coordinator
+from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    uses_full_payload_input_coordinator,
+    uses_native_mrv2_data_plane,
+)
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_CONFIG_KEY, per_sample_kv_request_id
 from vllm_omni.distributed.omni_coordinator import (
@@ -46,12 +50,13 @@ from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
+    WEIGHT_TRANSFER_RPC_METHODS,
     DiffusionSubmitKwargs,
     StagePoolClient,
     StagePoolDiffusionClient,
     StagePoolLLMClient,
 )
-from vllm_omni.errors import OmniClientError
+from vllm_omni.errors import OmniClientError, WeightUpdateUnavailableError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniSamplingParams
 from vllm_omni.metrics import (
@@ -295,9 +300,8 @@ class StagePool:
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
-        self._has_chunk_transfer_adapter = bool(
-            getattr(getattr(stage_vllm_config, "model_config", None), "async_chunk", False)
-        )
+        model_config = getattr(stage_vllm_config, "model_config", None)
+        self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(model_config)
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
         self._pending_releases: dict[int, dict[str, None]] = {}
@@ -515,14 +519,8 @@ class StagePool:
         self._addr_to_replica_id[input_addr] = replica_id
         self._replica_id_to_addr[replica_id] = input_addr
 
-    def add_client(self, input_addr: str, client: Any, *, replica_id: int | None = None) -> int:
-        """Register a head-side client for ``input_addr``.
-
-        Returns the assigned ``replica_id`` (index into :attr:`clients`).
-        A coordinator-provided ``replica_id`` restores that exact slot after
-        unregister/re-register. Without one, a known address keeps its slot
-        and a new address takes the first vacant slot.
-        """
+    def validate_client_address(self, input_addr: str, replica_id: int | None) -> int | None:
+        """Check a proposed attachment without displacing the current worker."""
         if not input_addr:
             raise ValueError("input_addr must be a non-empty string")
         if replica_id is not None and replica_id < 0:
@@ -533,6 +531,17 @@ class StagePool:
             raise ValueError(
                 f"input address {input_addr!r} is already assigned to replica {existing}, not {replica_id}"
             )
+        return existing
+
+    def add_client(self, input_addr: str, client: Any, *, replica_id: int | None = None) -> int:
+        """Register a head-side client for ``input_addr``.
+
+        Returns the assigned ``replica_id`` (index into :attr:`clients`).
+        A coordinator-provided ``replica_id`` restores that exact slot after
+        unregister/re-register. Without one, a known address keeps its slot
+        and a new address takes the first vacant slot.
+        """
+        existing = self.validate_client_address(input_addr, replica_id)
         if replica_id is None:
             replica_id = existing
         if replica_id is None:
@@ -1010,14 +1019,15 @@ class StagePool:
         released_request_ids = list(dict.fromkeys(released_request_ids))
         for request_id in released_request_ids:
             self.release_binding(request_id)
-        # Sessions that lived here lost their history with the replica. Recording
-        # that lets a follow-up be told apart from a fresh start instead of
-        # silently continuing cold.
+        self._retire_replica_sessions(replica_id)
+        self._discard_aborted_processor_state(released_request_ids)
+        return released_request_ids
+
+    def _retire_replica_sessions(self, replica_id: int) -> None:
         for session_id, bound_replica_id in list(self._session_bindings.items()):
             if bound_replica_id == replica_id:
                 self._session_bindings.pop(session_id, None)
                 _remember_stale_session(self._stale_sessions, self._retired_sessions, session_id, bound_replica_id)
-        return released_request_ids
 
     def mark_replica_unavailable(self, replica_id: int) -> list[str]:
         """Evict a failed replica from admission and release its bindings."""
@@ -1178,7 +1188,7 @@ class StagePool:
             return None
         if ref.numel() * ref.element_size() > self._MAX_REFERENCE_HASH_BYTES:
             return None
-        return hashlib.blake2b(ref.detach().contiguous().view(torch.uint8).numpy(), digest_size=16).digest()
+        return blake3(ref.detach().contiguous().view(torch.uint8).numpy()).digest(length=16)
 
     def select_reference_replica(self, request_id: str, ref: torch.Tensor) -> int | None:
         """Prefer the last worker for this reference when its queue is comparable."""
@@ -1294,6 +1304,7 @@ class StagePool:
         request_timestamp: float,
         replica_id: int,
         sampling_params: Any | None = None,
+        entry_stage_id: int = 0,
     ) -> StageRequestMetrics:
         """Build stage metrics for outputs produced on one replica."""
         if submit_perf is not None:
@@ -1332,7 +1343,7 @@ class StagePool:
             else count_tokens_from_outputs(request_outputs)
         )
         num_tokens_in = 0
-        if self.stage_id == 0:
+        if self.stage_id == entry_stage_id:
             for ro in request_outputs:
                 ptids = getattr(ro, "prompt_token_ids", None)
                 if ptids is not None:
@@ -2053,7 +2064,7 @@ class StagePool:
                 async with self._watermark_lock:
                     self._discard_watermark_state(processed.reqs_to_abort)
 
-        if raw_outputs.scheduler_stats is not None:
+        if self.clients[replica_id] is client and raw_outputs.scheduler_stats is not None:
             processor.update_scheduler_stats(raw_outputs.scheduler_stats)
 
         if watermark_failed_request_ids:
@@ -2287,16 +2298,20 @@ class StagePool:
                 await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
             # An evicted engine cannot produce further output. Release its
             # retained processor state without sending another abort RPC.
-            if not is_diffusion and self._output_processor is not None:
-                commit = getattr(self._output_processor, "commit_aborted_request_state", None)
-                if callable(commit):
-                    commit(replica_request_ids, internal=False)
+            self._discard_aborted_processor_state(replica_request_ids)
 
         if self._watermarkers:
             async with self._watermark_lock:
                 self._discard_watermark_state(watermark_abort_ids)
 
         return abort_outputs
+
+    def _discard_aborted_processor_state(self, request_ids: list[str]) -> None:
+        if not request_ids or self.stage_type == "diffusion":
+            return
+        commit = getattr(self._output_processor, "commit_aborted_request_state", None)
+        if callable(commit):
+            commit(request_ids, internal=False)
 
     def schedule_release_request_resources(self, request_ids: list[str]) -> None:
         """Queue a best-effort release of *request_ids* on every live replica.
@@ -2310,7 +2325,7 @@ class StagePool:
         hung replica delays only its own batches (bounded by
         ``RELEASE_RPC_TIMEOUT_S`` per RPC).
         """
-        if not request_ids or not self._has_chunk_transfer_adapter:
+        if not request_ids or not self._has_native_mrv2_data_plane:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -2373,6 +2388,31 @@ class StagePool:
                 return f"Stage {self.stage_id} replica {replica_id} could not disable first-frame delivery: {ready}"
         return None
 
+    async def _llm_weight_rpc(
+        self,
+        client: StagePoolLLMClient,
+        method: str,
+        timeout: float | None,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> list[bool | None]:
+        """Collect every worker vote before combining internal DP engine results."""
+        engines = tuple(client.core_engines)
+        world_size = self._stage_vllm_config.parallel_config.world_size
+        if not engines or world_size < 1:
+            raise WeightUpdateUnavailableError("No workers available for weight transfer")
+
+        call = client.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+        results = await asyncio.wait_for(call, timeout=timeout)
+        if tuple(client.core_engines) != engines or len(results) != len(engines):
+            raise WeightUpdateUnavailableError(f"{method} did not confirm all {len(engines)} EngineCores")
+        for engine, replies in zip(engines, results):
+            if not isinstance(replies, list) or len(replies) != world_size:
+                raise WeightUpdateUnavailableError(
+                    f"{method} expected {world_size} worker replies from EngineCore {engine!r}"
+                )
+        return [reply for replies in results for reply in replies]
+
     async def collective_rpc(
         self,
         replica_id: int,
@@ -2408,6 +2448,9 @@ class StagePool:
                 "error": f"stage {self.stage_id} replica {replica_id} is not attached",
             }
         try:
+            if self.stage_type != "diffusion" and method in WEIGHT_TRANSFER_RPC_METHODS:
+                return await self._llm_weight_rpc(cast(StagePoolLLMClient, client), method, timeout, args, kwargs)
+
             if self.stage_type != "diffusion" and method in self._ENGINE_CORE_CONTROL_ASYNC_METHODS:
                 client_method = getattr(client, f"{method}_async", None)
                 if callable(client_method):
@@ -2441,12 +2484,15 @@ class StagePool:
                     return await asyncio.wait_for(result, timeout=timeout)
                 return await result
 
-            return await client.collective_rpc_async(
+            result = await client.collective_rpc_async(
                 method=method,
                 timeout=timeout,
                 args=args,
                 kwargs=kwargs,
             )
+            if method in WEIGHT_TRANSFER_RPC_METHODS and isinstance(result, dict) and result.get("error") is True:
+                raise RuntimeError(result.get("reason", "Diffusion weight RPC failed"))
+            return result
         except Exception as exc:
             logger.exception(
                 "[StagePool] collective_rpc failed: stage=%s replica=%s method=%s",
@@ -2460,14 +2506,22 @@ class StagePool:
                 # Same bool contract as above; the reason is in the log line
                 # emitted just above this branch.
                 return False
-            if isinstance(exc, TimeoutError):
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                 error = f"{type(exc).__name__}: {method} timed out after {timeout}s"
             else:
                 error = str(exc) or repr(exc)
-            return {
-                "supported": False,
-                "error": error,
-            }
+            failure: dict[str, str | bool] = {"supported": False, "error": error}
+            if method in WEIGHT_TRANSFER_RPC_METHODS:
+                worker_error = isinstance(exc, (TypeError, ValueError, RuntimeError)) or error.startswith(
+                    "Call to collective_rpc method failed:"
+                )
+                failure["unavailable"] = (
+                    not worker_error
+                    or isinstance(exc, (OSError, asyncio.TimeoutError, EngineDeadError, WeightUpdateUnavailableError))
+                    or "timed out" in error.lower()
+                    or "timeout" in error.lower()
+                )
+            return failure
 
     def shutdown_replica(self, replica_id: int) -> None:
         """Shutdown one backend handle in this stage pool."""
@@ -2507,5 +2561,6 @@ class StagePool:
         if not 0 <= replica_id < len(self.clients):
             raise ValueError(f"evict_replica: replica_id {replica_id} out of range (num_replicas={len(self.clients)})")
         self.shutdown_replica(replica_id)
+        self._retire_replica_sessions(replica_id)
         self.clients[replica_id] = None
         self._notify_membership_changed()

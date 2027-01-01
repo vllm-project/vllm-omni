@@ -10,9 +10,12 @@ import pytest
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.offloader.config import (
+    DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
     any_selected_component_uses_allgather,
+    host_weight_runtime_enabled,
+    offload_enabled,
     resolve_offload,
     resolve_offload_strategy,
 )
@@ -26,6 +29,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
     "kwargs",
     [
         {},
+        {"enable_cpu_offload": False, "enable_layerwise_offload": False},
+        {"enable_submodule_offload": True},
         {"enable_cpu_offload": True},
         {"enable_layerwise_offload": True},
         {"enable_distributed_layerwise_offload": True},
@@ -58,10 +63,19 @@ def test_legacy_execution_facts_match_original_expressions(kwargs):
     cfg = OmniDiffusionConfig(**kwargs)
     resolved = resolve_offload(cfg)
     expected = ExecutionOffloadFacts(
+        enabled=offload_enabled(cfg),
         weight_collectives=any_selected_component_uses_allgather(cfg),
         text_encoder_allgather=resolved.offloads(TEXT_ENCODER_COMPONENT)
         and resolved.uses_allgather(TEXT_ENCODER_COMPONENT),
         whole_component_offload=resolve_offload_strategy(cfg) is OffloadStrategy.MODEL_LEVEL,
+        requires_version_counters=resolved.strategy
+        in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE),
+        layerwise=resolved.strategy in (OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE),
+        distributed_layerwise=resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        dit_only=resolved.components == {DIT_COMPONENT},
+        pin_memory=resolved.pin_memory,
+        resident_layers=resolved.resident_layers,
+        host_runtime=host_weight_runtime_enabled(cfg),
     )
     assert execution_offload_facts(cfg) == expected
 
@@ -69,6 +83,7 @@ def test_legacy_execution_facts_match_original_expressions(kwargs):
 def test_unified_execution_facts_are_false_before_rfc05():
     cfg = OmniDiffusionConfig(weight_backend="unified")
     assert execution_offload_facts(cfg) == ExecutionOffloadFacts(
+        enabled=False,
         weight_collectives=False,
         text_encoder_allgather=False,
         whole_component_offload=False,
@@ -110,7 +125,10 @@ def test_dp_consumers_use_independent_execution_facts(monkeypatch, collectives):
     config = OmniDiffusionConfig()
     config.parallel_config = SimpleNamespace(data_parallel_size=2)
     facts = ExecutionOffloadFacts(
-        weight_collectives=collectives, text_encoder_allgather=not collectives, whole_component_offload=False
+        enabled=True,
+        weight_collectives=collectives,
+        text_encoder_allgather=not collectives,
+        whole_component_offload=False,
     )
     monkeypatch.setattr(startup, "execution_offload_facts", lambda cfg: facts)
     assert uses_rank_local_dp_concurrency(config) is collectives

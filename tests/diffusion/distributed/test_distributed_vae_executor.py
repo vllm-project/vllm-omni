@@ -4,6 +4,7 @@
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 import torch
@@ -187,6 +188,124 @@ def test_hccl_receive_oom_is_reported_before_collective(monkeypatch, rank: int):
         executor.gather_tensors(torch.zeros(4))
 
 
+def _xccl_executor(monkeypatch, rank: int):
+    """Executor on a mocked ``xccl`` group; counts workspace allocations."""
+    executor = DistributedVaeExecutor()
+    executor.rank = rank
+    monkeypatch.setattr(dist, "get_backend", lambda group: "xccl")
+    calls: dict[str, Any] = {"collectives": [], "allocs": 0}
+    empty = torch.empty
+
+    def counting_empty(*args, **kwargs):
+        calls["allocs"] += 1
+        return empty(*args, **kwargs)
+
+    def all_gather_into_tensor(output, source, *, group):
+        assert group is executor.group and source.is_contiguous()
+        assert output.shape == (executor.world_size, *source.shape)
+        calls["collectives"].append(output.data_ptr())
+        for peer in range(executor.world_size):
+            output[peer].copy_(source + peer)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("xccl gather must land in the persistent workspace")
+
+    monkeypatch.setattr(torch, "empty", counting_empty)
+    monkeypatch.setattr(torch, "empty_like", unexpected)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", all_gather_into_tensor)
+    monkeypatch.setattr(dist, "all_gather", unexpected)
+    monkeypatch.setattr(dist, "gather", unexpected)
+    return executor, calls
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_xccl_gather_reuses_persistent_workspace(monkeypatch, rank: int):
+    """XCCL keeps a registration per receive address: the address must be stable."""
+    executor, calls = _xccl_executor(monkeypatch, rank)
+    tile = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+    first = executor.gather_tensors(tile)
+    assert calls["allocs"] == 1  # every rank allocates its workspace once
+    if rank == 0:
+        assert [out.data_ptr() for out in first] == [
+            calls["collectives"][0] + peer * tile.numel() * tile.element_size() for peer in range(executor.world_size)
+        ]
+        for peer, out in enumerate(first):
+            torch.testing.assert_close(out, tile + peer, rtol=0, atol=0)
+    else:
+        assert first is None
+
+    second = executor.gather_tensors(tile * 2)
+    if rank == 0:
+        for peer, out in enumerate(second):
+            torch.testing.assert_close(out, tile * 2 + peer, rtol=0, atol=0)
+    smaller = executor.gather_tensors(torch.ones(3, dtype=torch.float32))
+    assert calls["allocs"] == 1  # same and smaller geometries reuse it
+    assert calls["collectives"][1] == calls["collectives"][0] == calls["collectives"][2]
+    if rank == 0:
+        assert [out.tolist() for out in smaller] == [[1.0 + p] * 3 for p in range(executor.world_size)]
+
+    executor.gather_tensors(torch.zeros(4, 3, dtype=torch.float32))
+    assert calls["allocs"] == 2  # a larger geometry grows the workspace once
+    executor.gather_tensors(torch.zeros(4, 3, dtype=torch.float32))
+    assert calls["allocs"] == 2
+    assert calls["collectives"][3] == calls["collectives"][4]
+    assert set(executor._gather_workspaces) == {"tile"}
+
+
+def test_xccl_gather_slots_do_not_alias(monkeypatch):
+    """Meta and tile results are alive together, so they need separate blocks."""
+    executor, calls = _xccl_executor(monkeypatch, 0)
+    meta = executor.gather_tensors(torch.zeros(2, 3, dtype=torch.int64), slot="meta")
+    tiles = executor.gather_tensors(torch.ones(2, 3, dtype=torch.bfloat16), slot="tile")
+    assert calls["allocs"] == 2 and set(executor._gather_workspaces) == {"meta", "tile"}
+    assert meta[0].untyped_storage().data_ptr() != tiles[0].untyped_storage().data_ptr()
+    assert [m.sum().item() for m in meta] == [0, 6]
+    executor.gather_tensors(torch.zeros(2, 3, dtype=torch.int64), slot="meta")
+    executor.gather_tensors(torch.ones(2, 3, dtype=torch.bfloat16), slot="tile")
+    assert calls["allocs"] == 2
+    assert calls["collectives"][:2] == calls["collectives"][2:]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_xccl_workspace_oom_is_reported_before_collective(monkeypatch, rank: int):
+    executor, _ = _xccl_executor(monkeypatch, rank)
+
+    def fail_allocation(*args, **kwargs):
+        raise torch.OutOfMemoryError("injected workspace allocation failure")
+
+    monkeypatch.setattr(torch, "empty", fail_allocation)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", lambda *a, **k: pytest.fail("collective after OOM"))
+    with pytest.raises(torch.OutOfMemoryError, match="Distributed VAE gather allocation failed"):
+        executor.gather_tensors(torch.zeros(4))
+
+
+@pytest.mark.parametrize("return_view", [False, True])
+def test_xccl_execute_result_survives_next_decode(monkeypatch, return_view: bool):
+    """A merge that returns a gathered tile must not hand out a workspace view."""
+    executor, calls = _xccl_executor(monkeypatch, 0)
+    executor.world_size = 1
+
+    class Operator(E2EOperator):
+        def merge(self, coord_tensor_map, grid_spec):
+            if return_view:
+                return coord_tensor_map[(1, 2)]
+            return super().merge(coord_tensor_map, grid_spec)
+
+    first = executor.execute(torch.zeros(4, 6), Operator(), broadcast_result=False)
+    expected = first.clone()
+
+    class Overwrite(Operator):
+        def exec(self, task):
+            return torch.full_like(task.tensor, fill_value=-1.0)
+
+    executor.execute(torch.zeros(4, 6), Overwrite(), broadcast_result=False)
+    assert calls["collectives"][1] == calls["collectives"][3]  # second decode reused the tile block
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)
+    tile_block = executor._gather_workspaces["tile"].untyped_storage().data_ptr()
+    assert first.untyped_storage().data_ptr() != tile_block
+
+
 def test_publish_tensor_broadcasts_from_rank0(monkeypatch):
     executor = DistributedVaeExecutor()
     executor.rank = 1
@@ -249,6 +368,12 @@ def test_balance_tasks():
     assert len(assigned) == 2
     total_work = [sum(t.workload for t in group) for group in assigned]
     assert total_work[0] == total_work[1]
+
+    executor.parallel_size = 2
+    executor.world_size = 3
+    for rank in range(3):
+        executor.rank = rank
+        assert executor.local_tasks(tasks) == (assigned[rank] if rank < 2 else [])
 
 
 def test_compute_global_padding_shape():
@@ -330,7 +455,7 @@ def test_execute_releases_copied_buffers(monkeypatch, boundary: str, return_view
                 return coord_tensor_map[(1, 2)]
             return super().merge(coord_tensor_map, grid_spec)
 
-    def gather(tensor):
+    def gather(tensor, slot="tile"):
         nonlocal packed_ref
         if tensor.dtype == torch.float32:
             if boundary == "gather":
@@ -348,3 +473,92 @@ def test_execute_releases_copied_buffers(monkeypatch, boundary: str, return_view
         else torch.arange(6, dtype=torch.float32).reshape(2, 3).repeat_interleave(2, 0).repeat_interleave(2, 1)
     )
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_execute_dispatches_single_tail_through_exec_many(monkeypatch):
+    from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+    executor = DistributedVaeExecutor()
+    executor.world_size = 1
+    monkeypatch.setattr(executor, "gather_tensors", lambda tensor, slot="tile": [tensor.clone()])
+    calls = []
+
+    def forward(packed):
+        calls.append(("many", tuple(packed.shape)))
+        return packed + 1
+
+    class BatchOperator(E2EOperator):
+        runner = VaeTileRunner(
+            runner_id="dispatch",
+            backend=ControlledBackend(),
+            device=torch.device("cpu"),
+            execute_fn=forward,
+            contract=VaeTileContract("decode", True, False, "none", True, 0),
+            limits=VaeTileLimits(batch_size=5),
+        )
+
+        def split(self, z):
+            tasks, grid = super().split(z[0, 0, 0])
+            grid.split_dims = (3, 4)
+            for task in tasks:
+                task.tensor = task.tensor.reshape(1, 1, 1, 2, 2)
+            return tasks, grid
+
+        def exec(self, task):
+            calls.append(("single", task.tile_id))
+            return task.tensor + 1
+
+        def merge(self, outputs, grid):
+            return (
+                super().merge({key: value.reshape(2, 2) for key, value in outputs.items()}, grid).reshape(1, 1, 1, 4, 6)
+            )
+
+    inputs = torch.arange(24, dtype=torch.float32).reshape(1, 1, 1, 4, 6)
+    op = BatchOperator()
+    prepare_tiles(op.runner, op.split(inputs)[0])
+    calls.clear()
+    result = executor.execute(inputs, op, broadcast_result=False)
+    assert calls == [("many", (5, 1, 1, 2, 2)), ("many", (1, 1, 1, 2, 2))]
+    torch.testing.assert_close(result, inputs + 1)
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_image_tiles_share_dispatch(monkeypatch, distributed):
+    from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+    calls = []
+
+    def forward(tensor):
+        calls.append(tensor.size(0))
+        return tensor + 1
+
+    runner = VaeTileRunner(
+        runner_id="image",
+        backend=ControlledBackend(),
+        device=torch.device("cpu"),
+        execute_fn=forward,
+        contract=VaeTileContract("decode", True, False, "none", True, 0),
+        limits=VaeTileLimits(batch_size=2),
+    )
+    vae = DummyMixin()
+    vae.distributed_executor.world_size = 1
+    monkeypatch.setattr(vae.distributed_executor, "gather_tensors", lambda x, slot="tile": [x.clone()])
+    monkeypatch.setattr(vae, "is_distributed_enabled", lambda: distributed)
+    inputs = torch.arange(3, dtype=torch.float32).reshape(1, 1, 1, 1, 3)
+
+    def split(x):
+        return [TileTask(i, (i,), tile) for i, tile in enumerate(x.split(1, dim=4))], GridSpec((4,), (3,))
+
+    def merge(outputs, grid):
+        return torch.cat([outputs[(i,)] for i in range(grid.grid_shape[0])], dim=4)
+
+    prepare_tiles(runner, split(inputs)[0])
+    vae.attach_vae_tile_runner(runner)
+    vae.tile_split = split
+    vae.tile_exec = lambda _: pytest.fail("packed input reached native exec")
+    vae.tile_merge = merge
+    result = vae.execute_tiled_decode(inputs, lambda _: pytest.fail("native fallback"))
+    assert calls == [2, 1]
+    torch.testing.assert_close(result, inputs + 1)

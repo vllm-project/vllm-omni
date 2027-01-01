@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Regression tests for MiniCPM-o 4.5 chat reference audio transport."""
+"""Regression tests for MiniCPM-o chat reference audio transport."""
 
 from __future__ import annotations
 
@@ -23,6 +23,46 @@ from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_turn_pcm_matches_connector_and_respects_limits(monkeypatch):
+    import io
+    import wave
+
+    import pybase64
+    from vllm import envs
+    from vllm.multimodal.media.audio import AudioMediaIO
+    from vllm.multimodal.media.connector import MediaConnector
+
+    from vllm_omni.entrypoints.openai.turn_pcm import decode_pcm_reference
+
+    samples = np.array([-32768, -1, 0, 1, 32767], dtype="<i2")
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", ""))
+        wav.writeframes(samples.tobytes())
+    uri = "data:audio/wav;base64," + pybase64.b64encode(stream.getvalue()).decode()
+    connector = MediaConnector()
+    decoded = decode_pcm_reference(connector, uri)
+    assert decoded is not None
+    expected, rate = connector.fetch_audio(uri)
+    assert decoded[1] == rate
+    np.testing.assert_array_equal(decoded[0], expected)
+    tagged = bytearray(stream.getvalue() + b"_PMX\x03\0\0\0abc\0")
+    tagged[4:8] = (len(tagged) - 8).to_bytes(4, "little")
+    tagged_uri = "data:audio/wav;base64," + pybase64.b64encode(tagged).decode()
+    tagged_pcm = decode_pcm_reference(connector, tagged_uri)
+    assert tagged_pcm is not None
+    np.testing.assert_array_equal(tagged_pcm[0], expected)
+    assert decode_pcm_reference(connector, uri[:-4]) is None
+    assert decode_pcm_reference(connector, uri[:-1] + "!") is None
+    assert decode_pcm_reference(MediaConnector(media_io_kwargs={"audio": {"audio_backend": "soundfile"}}), uri) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(AudioMediaIO, "get_max_bytes", lambda self: len(stream.getvalue()) - 1)
+        assert decode_pcm_reference(connector, uri) is None
+        assert decode_pcm_reference(connector, tagged_uri) is None
+    monkeypatch.setattr(envs, "VLLM_MAX_AUDIO_DECODE_BYTES", 4)
+    assert decode_pcm_reference(connector, uri) is None
 
 
 @dataclass
@@ -215,6 +255,18 @@ async def test_reference_audio_accepts_request_extra_mappings(
     assert isinstance(preserved_reference, tuple)
     np.testing.assert_array_equal(preserved_reference[0], reference_waveform)
     assert preserved_reference[1] == 16000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arch", ["MiniCPMO45OmniForConditionalGeneration", "MiniCPMO55OmniForConditionalGeneration"])
+async def test_invalid_reference_audio_reports_the_shared_requirement(
+    serving_chat: OmniOpenAIServingChat, arch: str
+) -> None:
+    serving_chat.engine_client = _EngineClientStub([_stage_config(arch)])
+    prompt: TokensPrompt = {"type": "tokens", "prompt_token_ids": [1]}
+    request = _chat_request("ref.wav").model_copy(update={"ref_audio": 123})
+    with pytest.raises(ValueError, match="^MiniCPM-o chat ref_audio must be a URI string$"):
+        await serving_chat._attach_minicpmo45_reference_audio(prompt, request)
 
 
 @pytest.mark.asyncio

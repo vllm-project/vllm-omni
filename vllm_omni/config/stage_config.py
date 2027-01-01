@@ -46,6 +46,8 @@ _STAGE_RUNNER_FIELDS = (
     "use_v2_model_runner",
     "supports_native_mrv2_data_plane",
     "supports_duplex_mrv2",
+    "duplex_verifier_method",
+    "supports_resumable_speech",
     "supports_live_sessions",
 )
 
@@ -54,6 +56,8 @@ _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset(
         "requires_full_payload_input",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
+        "supports_local_pd_rotation",
+        "supports_parallel_graph_warmup",
     }
 )
 
@@ -473,6 +477,7 @@ class StagePipelineConfig:
     final_output_type: str | None = None
     owns_tokenizer: bool = False
     requires_multimodal_data: bool = False
+    supports_transcription: bool = False
     hf_config_name: str | None = None
     engine_output_type: str | None = None
     model_arch: str | None = None
@@ -499,6 +504,8 @@ class StagePipelineConfig:
     sync_process_input_func: str | None = None
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
+    supports_resumable_speech: bool = False
     # Sampling keys this stage's V2 runner does not
     # support. Checked against ``default_sampling_params`` at deploy-merge time
     # and request sampling at the frontend admission boundary. An unsupported
@@ -579,6 +586,21 @@ class StagePipelineConfig:
 
 
 @dataclass(frozen=True)
+class PipelineCapabilities:
+    """Runtime behavior declared by the selected pipeline."""
+
+    local_pd_rotation: bool = False
+    chat_reference_audio_key: str | None = None
+    completion_audio_handoff: bool = False
+    # Scope startup workspace reservations to the owning pipeline and stage.
+    # Derivatives can share the same capabilities without inheriting the allocation.
+    parallel_graph_warmup_target: tuple[str, str] | None = None
+
+    def allows_pd_rotation(self, stage: StagePipelineConfig) -> bool:
+        return self.local_pd_rotation and stage.model_stage == "llm"
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Complete pipeline topology for a model (frozen)."""
 
@@ -637,6 +659,10 @@ class PipelineConfig:
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
+    capabilities: PipelineCapabilities = PipelineCapabilities()
+
+    def allows_parallel_graph_warmup(self, stage: StagePipelineConfig) -> bool:
+        return self.capabilities.parallel_graph_warmup_target == (self.model_type, stage.model_stage)
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -820,6 +846,8 @@ class StageDeployConfig:
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
+    vae_tile_auto_batch: bool | None = None
+    vae_tile_graph: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
     vae_spatial_temporal_chunk_size: int | None = None
@@ -848,6 +876,8 @@ class StageDeployConfig:
     dlo_use_allgather: bool | None = None
     dlo_chunk_size_mb: int | None = None
     dlo_resident_layers: int | None = None
+    mh_moe_num_head_groups: int | None = None
+    mh_moe_prefetch_overlap_layers: int | None = None
     host_weight_runtime_mode: str | None = None
     host_weight_runtime_root: str | None = None
     dlo_host_registration_limit_gib: float | None = None
@@ -1783,20 +1813,42 @@ def validate_stage_runner_overrides(stage_id: int, overrides: Mapping[str, Any])
             )
 
 
-def resolve_stage_runner_args(deploy: DeployConfig, ps: StagePipelineConfig) -> dict[str, bool]:
+def resolve_stage_runner_args(
+    deploy: DeployConfig,
+    ps: StagePipelineConfig,
+    stage: StageDeployConfig | None = None,
+    *,
+    has_downstream_stages: bool = False,
+) -> dict[str, bool]:
     """Resolve the stage's runner and transport capabilities for both config projections."""
     if ps.unsupported_runner_reason:
         raise ValueError(f"stage {ps.stage_id} ({ps.model_stage}): {ps.unsupported_runner_reason}")
-    validate_native_mrv2_session(deploy, ps)
+    use_mrv2 = ps.execution_type is not StageExecutionType.DIFFUSION
+    streaming = use_mrv2 and resolve_stage_async_chunk(deploy, stage)
+    validate_native_mrv2_session(deploy, ps, streaming=streaming)
+    if (
+        use_mrv2
+        and not streaming
+        and not ps.supports_native_mrv2_data_plane
+        and (
+            (has_downstream_stages and ps.custom_process_next_stage_input_func)
+            or (bool(ps.input_sources) and ps.requires_full_payload_input)
+        )
+    ):
+        raise ValueError(
+            f"stage {ps.stage_id} ({ps.model_stage}): non-streaming worker connector transport "
+            "requires supports_native_mrv2_data_plane=True (or enable async_chunk: true)"
+        )
     return {
-        "use_v2_model_runner": ps.execution_type is not StageExecutionType.DIFFUSION,
-        "supports_native_mrv2_data_plane": ps.supports_native_mrv2_data_plane,
+        "use_v2_model_runner": use_mrv2,
+        "supports_native_mrv2_data_plane": streaming or ps.supports_native_mrv2_data_plane,
+        "supports_resumable_speech": ps.supports_resumable_speech,
     }
 
 
-def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig) -> None:
+def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig, *, streaming: bool = False) -> None:
     """Reject session modes a downstream MRv2 native-data-plane stage lacks."""
-    if not ps.supports_native_mrv2_data_plane or not ps.input_sources:
+    if not (streaming or ps.supports_native_mrv2_data_plane) or not ps.input_sources:
         return
     if deploy.session_mode == "duplex" and ps.supports_duplex_mrv2:
         return
@@ -1933,18 +1985,18 @@ def _build_engine_args(
     # silently veto or force it per stage.
     if ds is not None:
         validate_stage_runner_overrides(ps.stage_id, ds.engine_extras)
-    engine_args.update(resolve_stage_runner_args(deploy, ps))
-    engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
-    engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
-    if engine_args["use_v2_model_runner"] and not ps.supports_native_mrv2_data_plane:
-        logger.warning(
-            "Stage %s (%s) uses Model Runner V2 without declaring "
-            "supports_native_mrv2_data_plane. It will use the legacy transport path; "
-            "MRV2 support for this pipeline has not been validated. "
-            "Validate its V2 hooks before deployment.",
-            ps.stage_id,
-            ps.model_arch or pipeline.model_arch or pipeline.model_type,
+    engine_args.update(
+        resolve_stage_runner_args(
+            deploy,
+            ps,
+            ds,
+            has_downstream_stages=bool(engine_args["has_downstream_stages"]),
         )
+    )
+    engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    if deploy.session_mode == "duplex" and ps.duplex_verifier_method:
+        engine_args["duplex_verifier_method"] = ps.duplex_verifier_method
+    engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if ps.omni_kv_config:
         engine_args["omni_kv_config"] = dict(ps.omni_kv_config)
     engine_args["requires_full_payload_input"] = ps.requires_full_payload_input
@@ -1952,6 +2004,8 @@ def _build_engine_args(
         engine_args["supports_running_prefix_cache_reset"] = False
     if ps.execution_type is StageExecutionType.LLM_AR and ps.recompute_preemption != "allow":
         engine_args["recompute_preemption"] = ps.recompute_preemption
+    engine_args["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(ps)
+    engine_args["supports_parallel_graph_warmup"] = pipeline.allows_parallel_graph_warmup(ps)
     engine_args["scheduling_metadata_adapter"] = ps.scheduling_metadata_adapter
     if ps.scheduler_window_policy is not None:
         engine_args["scheduler_window_policy"] = ps.scheduler_window_policy
@@ -2204,6 +2258,10 @@ def merge_pipeline_deploy(
                 yaml_extras=extras,
             )
         )
+    if pipeline.model_type == "minimax_h3_disaggregated_decode":
+        from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_legacy_component_offload
+
+        distribute_legacy_component_offload(result, cli_overrides or {})
     return result
 
 
