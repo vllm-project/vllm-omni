@@ -170,6 +170,7 @@ the local URL printed in the terminal.
 | [`SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md`](./SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | MAGI-2 BF16, W8A8-FP8 (Block-128) and W4A16 checkpoints on Moore Threads MUSA | MTT S5000 |
 | [`SandAI/MAGI-2/MAGI-2-NPU.md`](./SandAI/MAGI-2/MAGI-2-NPU.md) | MAGI-2 online serving for builds with `Magi2BasePipeline` | 8x Ascend 950DT |
 | [`SandAI/MAGI-2/MAGI-2-XPU.md`](./SandAI/MAGI-2/MAGI-2-XPU.md) | MAGI-2 T2VA with BF16 offload or online MXFP8 experts | 8x Intel® GPU D-series, 160 GB each |
+| [`SandAI/MAGI-2-preview/MAGI-2-preview-AMD.md`](./SandAI/MAGI-2-preview/MAGI-2-preview-AMD.md) | Native Preview-stage T2VA at 272p with layerwise offload | 1x AMD Instinct MI325X 256 GiB |
 | [`SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md`](./SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md) | Native Preview-stage text/image-to-video-and-audio generation | 1x/4x NVIDIA L20X 140 GiB qualified |
 | [`SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md`](./SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md) | Online Preview-stage T2VA at 272p | 4x NPU, 112 GiB each; TP1/SP4 eager |
 | [`Robbyant/LingBot-World-2.0.md`](./Robbyant/LingBot-World-2.0.md) | Offline and streaming interactive world generation | 1x H200/B200 or 2x B200 for TP=2 |

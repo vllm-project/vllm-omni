@@ -590,7 +590,7 @@ steps:
         # marker from this one-GPU job.
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 255
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 296
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py

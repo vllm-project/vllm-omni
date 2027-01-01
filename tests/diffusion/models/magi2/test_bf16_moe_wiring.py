@@ -134,7 +134,7 @@ def test_align_bf16_routes_preserves_routes_and_pads_expert_blocks(route_ids):
 @pytest.mark.parametrize(
     "device_type",
     [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
         pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
     ],
 )
@@ -250,9 +250,11 @@ def test_local_forward_dispatch_contract(
     sort = Mock(return_value=(gather_ids, sorted_probs, offsets))
     fast = Mock(return_value="bf16-output")
     route_buffers = object()
+    packed_w13 = object()
     torch_kernel = Mock(return_value="torch-output")
     triton_kernel = Mock(return_value="triton-output")
     monkeypatch.setattr(layer, "_route", route)
+    monkeypatch.setattr(layer, "_get_bf16_packed_w13", Mock(return_value=packed_w13))
     monkeypatch.setattr(backend, "global_sort_routes", sort)
     monkeypatch.setattr(backend, "_bf16_fused_moe_forward", fast)
     monkeypatch.setattr(layer, "_get_bf16_route_buffers", Mock(return_value=route_buffers))
@@ -275,7 +277,7 @@ def test_local_forward_dispatch_contract(
             x_heads,
             probabilities,
             indices,
-            layer._get_bf16_packed_w13(),
+            packed_w13,
             layer.W_down,
             route_buffers,
         )
@@ -365,7 +367,7 @@ def test_local_forward_fast_path_propagates_kernel_failure(monkeypatch):
 
 
 @pytest.mark.cpu
-def test_bf16_weight_and_route_caches_are_reused_and_invalidated():
+def test_bf16_packed_weights_follow_updates_and_route_buffers_are_reused():
     config = moe.Magi2MultiHeadMoEConfig(
         hidden_size=4,
         num_heads=1,
@@ -380,11 +382,10 @@ def test_bf16_weight_and_route_caches_are_reused_and_invalidated():
         layer.W_up.fill_(-0.5)
 
     first = layer._get_bf16_packed_w13()
-    assert layer._get_bf16_packed_w13() is first
     with torch.no_grad():
         layer.W_gate.add_(1)
     second = layer._get_bf16_packed_w13()
-    assert second is not first
+    assert not torch.equal(second, first)
     torch.testing.assert_close(second, moe._pack_bf16_w13(layer.W_gate, layer.W_up))
 
     buffers = layer._get_bf16_route_buffers(8, layer.W_gate.device)
@@ -396,7 +397,10 @@ def _gpu_device(device_type: str) -> torch.device:
     if device_type == "musa":
         if getattr(torch.version, "musa", None) is None or not hasattr(torch, "musa") or not torch.musa.is_available():
             pytest.skip("MUSA runtime and device required")
-    elif not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() == 0:
+    elif (
+        not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
+        or current_omni_platform.get_device_count() == 0
+    ):
         pytest.skip("CUDA runtime and device required")
     return torch.device(device_type)
 
@@ -404,7 +408,7 @@ def _gpu_device(device_type: str) -> torch.device:
 @pytest.mark.parametrize(
     "device_type",
     [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
         pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
     ],
 )
@@ -449,7 +453,7 @@ def test_bf16_forward_real_kernel_parity(
 @pytest.mark.parametrize(
     "device_type",
     [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
         pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
     ],
 )
@@ -522,7 +526,7 @@ def test_bf16_forward_matches_reference_routes_and_fp32_reduction(
 @pytest.mark.parametrize(
     "device_type",
     [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
         pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
     ],
 )
