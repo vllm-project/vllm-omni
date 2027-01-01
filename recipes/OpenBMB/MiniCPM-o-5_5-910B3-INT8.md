@@ -1,8 +1,8 @@
 # MiniCPM-o 5.5 INT8 duplex speech on one Ascend 910B3
 
 This [experimental profile](MiniCPM-o-5_5-910B3-INT8.yaml) targets one
-64 GB 910B3 and one audio session. Spoken input and streamed text and
-audio output have been tested on one 910B3. Peak memory has not been measured.
+64 GB 910B3 and one audio session. The test covered spoken input and
+streamed text and audio output.
 
 The Thinker runs at TP1 with 8,192 tokens of context. The recipe allows one
 image per prompt and disables video clips. The duplex camera sends JPEG frames.
@@ -15,8 +15,9 @@ FP32 HiFT. It captures four Flow graphs at startup for the 13 + 12 code
 opening, the next 25 codes and subsequent units with full history.
 With only three graphs, each full-history unit falls back to eager execution.
 Another 25 graphs handle final packets of different lengths after the history
-has filled. They share history input buffers. To reduce startup time and
-memory use, set `code2wav_npu_graph_warmup_tails: false` and
+has filled. They share history input buffers. To skip tail capture and
+reduce [peak HBM usage](#device-wide-hbm-usage), set
+`code2wav_npu_graph_warmup_tails: false` and
 `code2wav_max_npu_graphs: 4`. This can cause a pause at the end of a reply.
 
 Match `code2wav_npu_graph_warmup_ref` to the reference WAV under
@@ -25,6 +26,31 @@ reference lengths run eagerly. HiFT processes up to 54 mel frames per call to av
 history processing. Remove `tts_hift_block_frames` to compare with the
 decoder's original block size. Changing the block size can cause small
 numerical differences in the waveform.
+
+## Device-wide HBM usage
+
+Both configurations reached their highest sampled HBM usage during the
+first spoken request. The default 29-graph configuration used 1,773 MB
+more at its sampled peak than the four-graph configuration.
+
+| Flow graphs captured | Idle (MB) | Startup peak (MB) | First speech peak (MB) | Minimum free (MB) |
+| --- | ---: | ---: | ---: | ---: |
+| 4/4 | 3,571 | 48,721 | 49,641 | 15,895 |
+| 29/29 | 3,572 | 50,714 | 51,414 | 14,122 |
+
+We tested each configuration once on the same 910B3 with 65,536 MB
+of HBM. Each run started a fresh server and used the
+[speech check](#check-spoken-input-and-both-outputs) as the first request.
+Startup included graph capture and ended at the first observed HTTP 200
+from `/health`. First speech ran from then until the client exited.
+Minimum free HBM is total capacity minus the higher of the two sampled peaks.
+
+We polled the device-wide `HBM-Usage(MB)` field of `npu-smi info` and
+assigned each reading to the midpoint of the poll. We collected 2,660
+samples with no failed polls. The target interval was 200 ms. Across
+the four measurement windows, median intervals ranged from 445.88 to
+451.93 ms. The longest gap within a window was 514.25 ms. Sampling can
+miss shorter spikes.
 
 ## Prepare the environment
 
