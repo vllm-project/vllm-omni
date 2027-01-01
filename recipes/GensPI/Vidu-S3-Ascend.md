@@ -158,7 +158,9 @@ BF16 norm weights of length 128 and FP32 cosine and sine tables shaped
 `[tokens, 64]` with rotary widths `(32, 48, 48)`. It computes in FP32 and
 stores BF16 Q/K. V and audio processing are unchanged.
 
-Other devices and unsupported layouts keep the original path. Reduction
+The shared `apply_refiner_qkv` helper delegates to the NPU platform. A5
+retains the MindIE-SD Eagle path for video and audio, independent of the
+A2 switch. Unsupported inputs use the original normalization and RoPE. Reduction
 order can affect rounding. To compare outputs or disable only this fusion,
 set `model_config.fuse_refiner_video_qk: false`.
 

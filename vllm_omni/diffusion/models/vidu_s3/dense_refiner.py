@@ -331,7 +331,7 @@ class RefinerAttention(nn.Module):
     ):
         super().__init__()
         self.cp_group = cp_group
-        self.fuse_video_qk = False
+        self.fuse_video_qk = True
         self.heads, self.head_dim = heads, hidden // heads
         cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
         self.local_heads = heads // cp_size
@@ -366,22 +366,13 @@ class RefinerAttention(nn.Module):
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        qkv = self.project_qkv(video, self.x_qkv, video_counts)
-        fused = None
-        if self.fuse_video_qk:
-            from vllm_omni.platforms.npu.models.vidu_s3_refiner import try_refiner_video_qk
-
-            fused = try_refiner_video_qk(qkv, self.q_layernorm.weight, self.k_layernorm.weight, video_rope)
-        if fused is None:
-            q, k, v = apply_refiner_qkv(
-                qkv.permute(2, 0, 1, 3, 4),
-                video_rope,
-                self.q_layernorm.weight,
-                self.k_layernorm.weight,
-            )
-        else:
-            q, k = fused
-            v = qkv.select(-2, 2).permute(2, 1, 0, 3)
+        q, k, v = apply_refiner_qkv(
+            self.project_qkv(video, self.x_qkv, video_counts).permute(2, 0, 1, 3, 4),
+            video_rope,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
+            fuse_video_qk=self.fuse_video_qk,
+        )
         if audio is not None:
             band = slice(self.head_start, self.head_start + self.local_heads)
             audio_tokens = audio.size(1)

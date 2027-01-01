@@ -1347,10 +1347,44 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
 
 
-@pytest.mark.parametrize("device", [_ASCEND[0]], indirect=True)
+@pytest.mark.cpu
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("a2", [True, False])
+def test_refiner_qkv_platform_dispatch(monkeypatch, enabled, a2):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm import triton_utils
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    packed = torch.randn(7, 2, 3, 128, dtype=torch.bfloat16)
+    w = torch.ones(128, dtype=packed.dtype)
+    phases = RotaryPhases(torch.ones(7, 64), torch.zeros(7, 64), (32, 48, 48))
+    monkeypatch.setattr(vidu_s3, "_is_910b", lambda device: a2)
+    eagle = Mock(return_value=tuple(packed.transpose(0, 1).unsqueeze(0).unbind(-2)))
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv", eagle)
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", True)
+    monkeypatch.setattr(triton_utils, "triton", SimpleNamespace(backends=SimpleNamespace(backends={"cuda": None})))
+    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu.models.vidu_s3_refiner", None)
+    result = vidu_s3.try_refiner_qkv(packed, w, w, phases, fuse_video_qk=enabled)
+    if a2:
+        assert result is None
+        eagle.assert_not_called()
+    else:
+        assert result is eagle.return_value
+        eagle.assert_called_once_with(packed, w, w, phases, output_bnsd=True, norm_out_fp32=True)
+
+
+@pytest.mark.parametrize("device", [_A2], indirect=True)
 @pytest.mark.parametrize("tokens", [1, 33, 65])
 def test_refiner_video_qk(device, tokens):
-    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
+    from unittest.mock import patch
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_refiner_qkv
+    from vllm_omni.platforms.npu.models import vidu_s3_refiner
     from vllm_omni.platforms.npu.models.vidu_s3 import _is_910b
     from vllm_omni.platforms.npu.models.vidu_s3_refiner import try_refiner_video_qk
 
@@ -1362,13 +1396,25 @@ def test_refiner_video_qk(device, tokens):
     weights = torch.randn(2, 128, generator=generator).to(device, torch.bfloat16)
     angles = torch.randn(tokens, 64, generator=generator).to(device)
     phases = RotaryPhases(angles.cos(), angles.sin(), (32, 48, 48))
-    result = try_refiner_video_qk(qkv, *weights, phases)
-    assert result is not None
-    for actual, x, weight in zip(result, qkv.permute(2, 1, 0, 3, 4).unbind(-2)[:2], weights, strict=True):
-        expected = apply_rotary(
-            x, phases, norm_weight=weight, apply_norm=True, intermediate_cast=False, output_dtype=x.dtype
-        )
-        torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
+    packed = qkv.permute(2, 0, 1, 3, 4)
+    launched = []
+
+    def observe(*args):
+        result = try_refiner_video_qk(*args)
+        assert result is not None
+        launched.append(result)
+        return result
+
+    with patch.object(vidu_s3_refiner, "try_refiner_video_qk", side_effect=observe) as launch:
+        baseline = apply_refiner_qkv(packed, phases, *weights, fuse_video_qk=False)
+        launch.assert_not_called()
+        q, k, v = apply_refiner_qkv(packed, phases, *weights, fuse_video_qk=True)
+        launch.assert_called_once()
+        assert launch.call_args.args[0].data_ptr() == qkv.data_ptr()
+    assert q is launched[0][0] and k is launched[0][1]
+    assert v.data_ptr() == baseline[2].data_ptr()
+    torch.testing.assert_close(v, baseline[2], rtol=0, atol=0)
+    torch.testing.assert_close((q, k), baseline[:2], rtol=0.008, atol=1e-5)
     assert torch.equal(qkv, original)
     assert try_refiner_video_qk(qkv.float(), *weights, phases) is None
     assert try_refiner_video_qk(qkv, *weights, phases._replace(widths=(64, 32, 32))) is None
@@ -1410,7 +1456,7 @@ def test_vidu_eagle_qkv(device, eagle_calls, monkeypatch, widths, save_kv) -> No
     phases = rope.RotaryPhases(angles.cos().to(device), angles.sin().to(device), widths)
     if save_kv is None:
         packed = packed[:, 8:] if widths == (32,) else packed
-        run = partial(rope.apply_refiner_qkv, packed.unsqueeze(0), phases, qw, kw)
+        run = partial(rope.apply_refiner_qkv, packed.unsqueeze(0), phases, qw, kw, fuse_video_qk=widths == (32, 48, 48))
     else:
         run = partial(rope.apply_avatar_qkv, packed, phases, qw, kw, save_kv=save_kv)
     actual = run()
@@ -1468,7 +1514,7 @@ def test_vidu_qkv_fallback(device, monkeypatch) -> None:
     monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: pytest.fail("unsupported input reached Eagle"))
     empty = rope.RotaryPhases(phases.cos[:0], phases.sin[:0], phases.widths)
     assert vidu_s3.try_eagle_avatar_qkv(packed[:0], w, w, empty, save_kv=True) is None
-    assert vidu_s3.try_eagle_refiner_qkv(packed.float(), w, w, phases) is None
+    assert vidu_s3.try_refiner_qkv(packed.float(), w, w, phases, fuse_video_qk=True) is None
 
 
 @pytest.mark.cpu

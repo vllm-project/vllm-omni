@@ -454,13 +454,13 @@ def apply_avatar_qkv(
 
 
 def apply_refiner_qkv(
-    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor
+    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor, *, fuse_video_qk: bool = False
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Split [B,T,H,3,D] into [B,H,T,D], keeping Q/K in FP32 through rotation."""
     if packed.device.type == "npu" and packed.shape[0] == 1:
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        out = vidu_s3.try_eagle_refiner_qkv(packed[0], q_weight, k_weight, phases)
+        out = vidu_s3.try_refiner_qkv(packed[0], q_weight, k_weight, phases, fuse_video_qk=fuse_video_qk)
         if out is not None:
             return out
 

@@ -161,85 +161,29 @@ def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
         ViduS3Pipeline(od_config=od_config)
 
 
-@pytest.mark.parametrize(
-    "device_type,option,expected",
-    [
-        ("npu", {}, True),
-        ("npu", {"fuse_refiner_video_qk": True}, True),
-        ("npu", {"fuse_refiner_video_qk": False}, False),
-        ("cuda", {}, False),
-        ("cpu", {}, False),
-    ],
-)
-def test_refiner_video_qk_defaults(monkeypatch, device_type, option, expected):
-    from vllm_omni.platforms.npu.models import vidu_s3
-
-    device = SimpleNamespace(type=device_type)
-    probe = Mock(return_value=True)
-    monkeypatch.setattr(vidu_s3, "supports_refiner_video_qk", probe)
-    assert pipeline_vidu_s3._use_refiner_video_qk(option, device) is expected
-    if expected:
-        probe.assert_called_once_with(device)
-    else:
-        probe.assert_not_called()
-
-
-@pytest.mark.parametrize("a2,ascend_triton", [(False, True), (True, False)])
-def test_refiner_video_qk_unsupported_backend(monkeypatch, a2, ascend_triton):
-    from vllm_omni.platforms.npu.models import vidu_s3
-
-    device = SimpleNamespace(type="npu")
-    monkeypatch.setattr(vidu_s3, "_is_910b", lambda device: a2)
-    monkeypatch.setattr(vidu_s3, "_has_ascend_triton", lambda: ascend_triton)
-    for cfg in ({}, {"fuse_refiner_video_qk": True}):
-        assert not pipeline_vidu_s3._use_refiner_video_qk(cfg, device)
-
-
-def test_refiner_video_qk_dispatch_and_fallback(monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_refiner_video_qk_dispatch(monkeypatch, enabled):
     from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
 
+    assert pipeline_vidu_s3._use_refiner_video_qk({}) is True
+    assert pipeline_vidu_s3._use_refiner_video_qk({"fuse_refiner_video_qk": enabled}) is enabled
     monkeypatch.setattr(dense_refiner, "build_vidu_attention", lambda *args, **kwargs: None)
     layer = dense_refiner.RefinerAttention(128, 1, avatar=True, quantized=False)
+    layer.fuse_video_qk = enabled
     packed = torch.randn(5, 1, 1, 3, 128, dtype=torch.bfloat16)
     phases = RotaryPhases(torch.ones(5, 64), torch.zeros(5, 64), (32, 48, 48))
     monkeypatch.setattr(layer, "project_qkv", lambda *args: packed)
     monkeypatch.setattr(layer, "attend", lambda q, k, v: (q, k, v))
     monkeypatch.setattr(layer, "project_output", lambda out, *_: out)
-    shared_calls = []
-
-    def shared(qkv, rope, qw, kw):
-        assert rope is phases
-        assert qw is layer.q_layernorm.weight and kw is layer.k_layernorm.weight
-        torch.testing.assert_close(qkv, packed.permute(2, 0, 1, 3, 4))
-        shared_calls.append(True)
-        q, k, v = qkv.transpose(1, 2).unbind(-2)
-        return q + 1, k + 1, v
-
+    shared = Mock(return_value=packed.permute(2, 1, 0, 3, 4).unbind(-2))
     monkeypatch.setattr(dense_refiner, "apply_refiner_qkv", shared)
-    calls = []
-
-    def fused(qkv, qw, kw, rope):
-        assert qkv is packed and rope is phases
-        assert qw is layer.q_layernorm.weight and kw is layer.k_layernorm.weight
-        calls.append(True)
-        return outputs
-
-    module = SimpleNamespace(try_refiner_video_qk=fused)
-    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu.models.vidu_s3_refiner", module)
-    baseline, _ = layer(None, None, phases, None)
-    assert not calls
-    layer.fuse_video_qk = True
-    outputs = None
-    fallback, _ = layer(None, None, phases, None)
-    torch.testing.assert_close(fallback, baseline)
-    outputs = (torch.zeros_like(baseline[0]), torch.ones_like(baseline[1]))
-    actual, _ = layer(None, None, phases, None)
-    assert len(calls) == 2
-    assert actual[0] is outputs[0] and actual[1] is outputs[1]
-    assert len(shared_calls) == 2
-    torch.testing.assert_close(actual[2], baseline[2])
-    assert actual[2].data_ptr() == baseline[2].data_ptr()
+    layer(None, None, phases, None)
+    shared.assert_called_once()
+    qkv, rope, qw, kw = shared.call_args.args
+    torch.testing.assert_close(qkv, packed.permute(2, 0, 1, 3, 4))
+    assert rope is phases and qw is layer.q_layernorm.weight and kw is layer.k_layernorm.weight
+    assert shared.call_args.kwargs == {"fuse_video_qk": enabled}
 
 
 @pytest.mark.parametrize("value", ["yes", None, 1])
@@ -1974,7 +1918,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.expert_int8_weights = False
     pipe.fp8_linear = "off"
     pipe.sm90_int8_kernel = False
-    pipe.fuse_refiner_video_qk = False
+    pipe.fuse_refiner_video_qk = True
     pipe.avatar_cuda_graph = False
     pipe.refiner_cuda_graph = False
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)

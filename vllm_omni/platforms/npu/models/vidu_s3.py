@@ -362,9 +362,21 @@ def try_eagle_avatar_qkv(
     )
 
 
-def try_eagle_refiner_qkv(
-    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases
+def try_refiner_qkv(
+    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases, *, fuse_video_qk: bool
 ) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Dispatch single-batch [T,H,3,D] inputs without copying the packed projection."""
+    if _is_910b(packed.device):
+        if not fuse_video_qk or not _has_ascend_triton():
+            return None
+        from .vidu_s3_refiner import try_refiner_video_qk
+
+        # Restore the singleton batch axis expected by the A2 video kernel.
+        fused = try_refiner_video_qk(packed.unsqueeze(2), q_weight, k_weight, phases)
+        if fused is None:
+            return None
+        q, k = fused
+        return q, k, packed.select(-2, 2).transpose(0, 1).unsqueeze(0)
     return _eagle_qkv(packed, q_weight, k_weight, phases, output_bnsd=True, norm_out_fp32=True)
 
 
