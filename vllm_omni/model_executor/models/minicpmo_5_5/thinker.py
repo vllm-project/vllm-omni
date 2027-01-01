@@ -498,7 +498,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 if tok is None:
                     fallback_entries.append((pos, row))
                 else:
-                    # A previous single-row fallback may already own the device cache.
                     history = st.generated_tokens
                     if getattr(st, "spoken_history", None) is not None:
                         history = SpokenHistory.for_session(st, logits)
