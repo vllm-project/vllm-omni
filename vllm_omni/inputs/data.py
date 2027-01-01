@@ -4,7 +4,7 @@
 import copy
 import math
 import pprint
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, TypeAlias, TypeVar, cast
 
@@ -470,7 +470,21 @@ class OmniDiffusionSamplingParams:
             known = set(cls.__dataclass_fields__)
             mapped = {k: extra.pop(k) for k in list(extra) if k in known}
             if extra:
-                mapped["extra_args"] = extra
+                existing_extra = mapped.get("extra_args")
+                if existing_extra is None:
+                    mapped["extra_args"] = extra
+                elif isinstance(existing_extra, Mapping):
+                    for key, value in extra.items():
+                        if key in existing_extra:
+                            existing_val = existing_extra[key]
+                            if isinstance(existing_val, bool) != isinstance(value, bool) or existing_val != value:
+                                raise ValueError(f"conflicting {key!r} values in extra_args")
+                    mapped["extra_args"] = {**existing_extra, **extra}
+                else:
+                    raise TypeError(
+                        "extra_args must be a mapping when merging additional unknown extra_args, "
+                        f"got {type(existing_extra).__name__!r}."
+                    )
             seed = getattr(params, "seed", None)
             if seed is not None:
                 mapped.setdefault("seed", seed)

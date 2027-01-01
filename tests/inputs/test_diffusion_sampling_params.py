@@ -179,3 +179,75 @@ def test_null_extra_args_schedule_keeps_the_typed_value(field, kind):
 def test_attention_schedule_rejects_request_profile_definitions():
     with pytest.raises(InvalidAttentionScheduleError, match="attention_schedule"):
         OmniDiffusionSamplingParams(extra_args={"attention_schedule": {"profiles": {"new": {}}}})
+
+
+def test_from_params_merges_nested_and_flat_extra_args() -> None:
+    nested = {"custom": 1}
+    params = _sampling_params(
+        extra_args={
+            "height": 512,
+            "extra_args": nested,
+            "pipeline_specific": "kept",
+        },
+    )
+
+    converted = OmniDiffusionSamplingParams.from_params(params)
+
+    assert converted.height == 512
+    assert converted.extra_args == {"custom": 1, "pipeline_specific": "kept"}
+    assert nested == {"custom": 1}
+
+
+def test_from_params_accepts_equal_duplicate_extra_args() -> None:
+    params = _sampling_params(extra_args={"extra_args": {"custom": 1}, "custom": 1})
+
+    converted = OmniDiffusionSamplingParams.from_params(params)
+
+    assert converted.extra_args == {"custom": 1}
+
+
+@pytest.mark.parametrize(
+    ("nested_val", "flat_val"),
+    [
+        (1, 2),
+        (True, 1),
+    ],
+)
+def test_from_params_rejects_conflicting_extra_args(nested_val: Any, flat_val: Any) -> None:
+    params = _sampling_params(extra_args={"extra_args": {"custom": nested_val}, "custom": flat_val})
+
+    with pytest.raises(ValueError, match="conflicting 'custom' values"):
+        OmniDiffusionSamplingParams.from_params(params)
+
+
+def test_from_params_rejects_non_mapping_extra_args_when_merging_flat_keys() -> None:
+    params = _sampling_params(extra_args={"extra_args": "not-a-dict", "other": 99})
+
+    with pytest.raises(TypeError, match="extra_args must be a mapping"):
+        OmniDiffusionSamplingParams.from_params(params)
+
+
+def test_from_params_handles_none_nested_extra_args_with_flat_keys() -> None:
+    params = _sampling_params(extra_args={"extra_args": None, "other": 99})
+
+    converted = OmniDiffusionSamplingParams.from_params(params)
+
+    assert converted.extra_args == {"other": 99}
+
+
+def test_from_params_preserves_nested_attention_schedule_alongside_flat_extra_args() -> None:
+    schedule = [{"start": 3, "end": 6, "profile": "sparse"}]
+    params = _sampling_params(
+        extra_args={
+            "extra_args": {"attention_schedule": copy.deepcopy(schedule)},
+            "pipeline_specific": "kept",
+        },
+    )
+
+    converted = OmniDiffusionSamplingParams.from_params(params)
+    expected = OmniDiffusionSamplingParams(
+        attention_schedule=copy.deepcopy(schedule), extra_args={"pipeline_specific": "kept"}
+    )
+
+    assert converted.attention_schedule == expected.attention_schedule
+    assert converted.extra_args == {"pipeline_specific": "kept"}
