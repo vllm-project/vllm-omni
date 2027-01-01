@@ -662,6 +662,49 @@ both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
 their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
 for new text-only configurations.
 
+For an experimental two-GPU **encoder and prefill/decode split (E/PD)**,
+enable `minicpmo_duplex_split_encoders` on the standard `minicpmo_5_5.yaml`
+via `--stage-overrides`. Expose exactly two CUDA devices in the desired order
+and leave `--parallel-stage-init` off. Parallel stage admission requires
+explicit device assignments.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
+    --stage-overrides '{"0":{"additional_config":{"minicpmo_duplex_split_encoders":true}}}'
+```
+
+This switch moves vision and audio encoding to the Talker and vocoder GPU
+to leave more room for the language model's KV cache on GPU 0. When enabled,
+`MiniCPMO55DuplexPlugin.configure_resolved_stages` clears Stage 0's `devices`
+so it inherits both visible devices while keeping TP at one, enables
+`minicpmo_duplex_encoder_lookahead` by default and allows up to two prefill
+admissions per step. It sets the default Talker and vocoder memory fractions
+to `0.15` and `0.40` on GPU 1 and extends the audio graph cache buckets.
+The selected deployment still controls the Thinker's context length, token
+budget and GPU memory fraction, including the larger H200 context.
+Any setting explicitly overridden in `--stage-overrides` (for example,
+`"minicpmo_duplex_encoder_lookahead": false` to disable lookahead, or scaled
+`gpu_memory_utilization` values on an L20X pair) is preserved. The Thinker
+loads the weights on GPU 0 before moving the encoders, so initial loading
+must still fit. Budget GPU 1 for encoder graphs and per-session audio state
+as well as speech synthesis.
+
+For a busy server, tune `minicpmo_duplex_max_prefill_admissions` against
+both the share of input units processed within one second and p95 time to
+first audio. This limit also caps the number of inputs the encoders can
+prepare ahead of the Thinker. To try four inputs per step, launch with the
+following override.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
+    --stage-overrides '{"0":{"additional_config":{"minicpmo_duplex_split_encoders":true,"minicpmo_duplex_max_prefill_admissions":4}}}'
+```
+
+This setting leaves the audio graph batch sizes and session capacity
+unchanged. To test 32 concurrent sessions, also set
+`duplex_session.max_sessions: 32` in the deployment and size the stage
+sequence limits and decode graph capture sizes accordingly.
+
 In the [client example](#open-a-session), pass the served model name to
 `DuplexClient` and request `("text", "audio")` for speech or `("text",)`
 for text. Send 16 kHz audio in

@@ -206,6 +206,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     _pd_rotator: LocalPDRotator | None = None
     input_ready: Callable[[str, dict[str, Any]], bool] | None = None
     flush_encoder_inputs: Callable[[], None] | None = None
+    select_encoder_inputs: Callable[[Iterable[tuple[str, dict]]], None] | None = None
+
+    def _waiting_encoder_inputs(self) -> Iterator[tuple[str, dict]]:
+        """Only offer applied, unscheduled updates. Never inspect the streaming backlog."""
+        for queue in (self.kv_holding_waiting, self.waiting):
+            for request in queue:
+                if request.status != RequestStatus.WAITING or request.num_stale_output_tokens:
+                    continue
+                buffer = getattr(request, "model_intermediate_buffer", None)
+                if isinstance(buffer, dict):
+                    yield request.request_id, buffer
 
     def _encoder_input_ready_for_admission(self, request: Request) -> bool:
         """Return False while a local encoder is still preparing *request* within its deferral bound."""
@@ -1604,6 +1615,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if scheduled_tokens is None and isinstance(scheduler_output, dict):
                 scheduled_tokens = scheduler_output.get("num_scheduled_tokens")
             scheduled_any = bool(scheduled_tokens)
+            if self.select_encoder_inputs is not None:
+                self.select_encoder_inputs(self._waiting_encoder_inputs() if scheduled_any else ())
         finally:
             if paused_ckpt_reqs:
                 self.running.extend(paused_ckpt_reqs)

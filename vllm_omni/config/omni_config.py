@@ -364,6 +364,7 @@ class _StageEngineValues:
     diffusion: _DiffusionEngineOverrides
     compilation_config: Mapping[str, Any] | VllmCompilationConfig | None
     compilation_config_overridden: bool
+    cli_overridden_fields: frozenset[str]
     kernel_config: Mapping[str, Any] | KernelConfig | None
     profiler_config: Mapping[str, Any] | VllmProfilerConfig | None
     speculative_config: Mapping[str, Any] | VllmSpeculativeConfig | None
@@ -1916,6 +1917,18 @@ def _stage_engine_overrides(stage_deploy: StageDeployConfig | None) -> dict[str,
     return overrides
 
 
+def _collect_cli_overridden_fields(stage_cli_overrides: Mapping[str, Any] | None) -> frozenset[str]:
+    if not stage_cli_overrides:
+        return frozenset()
+    overridden: set[str] = set()
+    for key, value in stage_cli_overrides.items():
+        overridden.add(key)
+        if isinstance(value, Mapping):
+            for nested_key in value:
+                overridden.add(f"{key}.{nested_key}")
+    return frozenset(overridden)
+
+
 def _stage_engine_values(
     stage_deploy: StageDeployConfig | None,
     topology: StagePipelineConfig,
@@ -2002,6 +2015,7 @@ def _stage_engine_values(
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
         compilation_config_overridden=bool(stage_cli_overrides and "compilation_config" in stage_cli_overrides),
+        cli_overridden_fields=_collect_cli_overridden_fields(stage_cli_overrides),
         kernel_config=_copy_value(engine.get("kernel_config")),
         profiler_config=_copy_value(engine.get("profiler_config")),
         # Same category as the other vLLM config objects above: pass it through
@@ -2073,6 +2087,10 @@ class BaseVllmOmniStageConfig:
     speculative_config: Mapping[str, Any] | None = None
     weight_transfer_config: Mapping[str, Any] | VllmWeightTransferConfig | None = None
     quantization_config: _QuantizationConfigType = None
+
+    @property
+    def cli_overridden_fields(self) -> frozenset[str]:
+        return getattr(self, "_cli_overridden_fields", frozenset())
 
     @property
     def compilation_config_overridden(self) -> bool:
@@ -2403,6 +2421,7 @@ def _build_stage_config(
         ),
     )
     object.__setattr__(stage, "_compilation_config_overridden", engine.compilation_config_overridden)
+    object.__setattr__(stage, "_cli_overridden_fields", engine.cli_overridden_fields)
     return stage
 
 

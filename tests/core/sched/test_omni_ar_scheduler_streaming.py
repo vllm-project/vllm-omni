@@ -2516,3 +2516,17 @@ def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_f
         scheduler.input_ready.return_value = True
     step = scheduler.schedule()
     assert set(step.num_scheduled_tokens) == {"prefill"}
+
+
+def test_encoder_lookahead_only_receives_waiting_inputs(route_scheduler_factory):
+    scheduler = route_scheduler_factory()
+    rows: list[tuple[str, dict]] = []
+    scheduler.select_encoder_inputs = rows.extend
+    for i in range(3):
+        request = _route_request(str(i), max_tokens=5, resumable=True)
+        request.model_intermediate_buffer = {"duplex": {"seq": i}}
+        scheduler.add_request(request)
+    step = scheduler.schedule()
+    assert set(step.num_scheduled_tokens) == {"0", "1"}
+    assert rows == [("2", {"duplex": {"seq": 2}})]
+    assert [req.request_id for req in scheduler.waiting] == ["2"]

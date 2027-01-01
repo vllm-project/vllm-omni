@@ -13,6 +13,7 @@ from typing import Any
 import torch
 from PIL import Image
 
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.epd import on_encoder
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 
 from ..graphs import UnitGraphs
@@ -99,6 +100,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         if self._silent_prefix is not None:
             self._silent_prefix.units.clear()
 
+    @on_encoder
     def _stage_audio_embeddings_batch(self, requests, *, streams=None):
         encode = super()._stage_audio_embeddings_batch
         prefix = self._silent_prefix
@@ -218,6 +220,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             normalized = self._camera_lut[pixels.int()]
         return {"tgt_sizes": frame["tgt_sizes"], "pixel_values": [[normalized]]}
 
+    @on_encoder
     def _encode_processed_vision_batch(self, processed):
         if self._pinned_camera_bytes:
             processed = [self._upload_camera_frame(frame) for frame in processed]

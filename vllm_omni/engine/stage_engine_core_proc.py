@@ -184,6 +184,9 @@ class StageEngineCoreProc(EngineCoreProc):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model = getattr(getattr(worker, "model_runner", None), "model", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
+            select = getattr(model, "select_encoder_inputs", None)
+            if callable(select) and hasattr(self.scheduler, "select_encoder_inputs"):
+                self.scheduler.select_encoder_inputs = select
             input_ready = getattr(model, "input_ready", None)
             if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
                 self.scheduler.input_ready = input_ready

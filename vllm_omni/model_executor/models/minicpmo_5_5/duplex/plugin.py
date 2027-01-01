@@ -9,6 +9,7 @@ from io import BytesIO
 
 import pybase64
 from pydantic import ValidationError
+from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
@@ -17,6 +18,10 @@ from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, reject_chan
 from vllm_omni.model_executor.common.audio.pcm import PCM_F32LE_BYTES_PER_SAMPLE, decode_pcm_f32le_base64
 from vllm_omni.model_executor.common.duplex.payload import payload_audio, payload_sample_count
 from vllm_omni.model_executor.common.request_outputs import first_completion
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.epd import (
+    ENCODER_LOOKAHEAD_CONFIG_KEY,
+    validate_split_encoders_config,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
     MiniCPMO45DuplexPlugin,
@@ -32,7 +37,12 @@ from .data_plane import MiniCPMO55DataPlane
 from .geometry import frame_grid, vision_embedding_count
 from .tools import CONTEXT, EVENTS, TOOLS, ToolProtocol, tool_definitions
 
+logger = init_logger(__name__)
+
 _AUDIO_UNIT_SAMPLES = 16000
+_EPD_AUDIO_CACHE_BUCKETS = (250, 500, 750, 900, *range(950, 1401, 50))
+_EPD_SPEECH_MEMORY = {"tts": (0.25, 0.15), "code2wav": (0.58, 0.40)}
+_EPD_MAX_PREFILL_ADMISSIONS = 2
 
 
 def vision_slots(grid: tuple[int, int]) -> int:
@@ -157,6 +167,64 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
 
     def action_capture_stage_ids(self) -> frozenset[int]:
         return frozenset()
+
+    def configure_resolved_stages(self, stages, *, local_full_pipeline: bool) -> None:
+        thinker = next((stage for stage in stages if stage.model_stage == "llm"), None)
+        if thinker is None:
+            return
+        extra = dict(thinker.runtime_config.additional_config or {})
+        split_encoders, lookahead = validate_split_encoders_config(extra)
+        if not split_encoders:
+            return
+        if (
+            thinker.parallel_config.tensor_parallel_size != 1
+            or thinker.parallel_config.pipeline_parallel_size != 1
+            or thinker.parallel_config.data_parallel_size != 1
+            or thinker.runtime_config.num_replicas != 1
+        ):
+            raise ValueError("MiniCPM-o 5.5 split encoding requires a single-replica TP=1 Thinker")
+        early = extra.get("minicpmo_duplex_early_cpu_preprocessing") is True
+        async_scheduling = bool(thinker.scheduler_config.async_scheduling)
+        if lookahead is True:
+            if async_scheduling:
+                raise ValueError("MiniCPM-o encoder lookahead requires synchronous scheduling")
+            if not early:
+                raise ValueError("MiniCPM-o encoder lookahead requires minicpmo_duplex_early_cpu_preprocessing")
+        elif lookahead is None:
+            extra[ENCODER_LOOKAHEAD_CONFIG_KEY] = early and not async_scheduling
+        overridden = thinker.cli_overridden_fields
+        if (thinker.runtime_config.devices or "").strip() == "0" and "devices" not in overridden:
+            thinker.runtime_config.devices = None
+        if (
+            extra.get("minicpmo_duplex_max_prefill_admissions", 1) == 1
+            and "additional_config.minicpmo_duplex_max_prefill_admissions" not in overridden
+        ):
+            extra["minicpmo_duplex_max_prefill_admissions"] = _EPD_MAX_PREFILL_ADMISSIONS
+        thinker.runtime_config.additional_config = extra
+        hf_overrides = dict(thinker.model_config.hf_overrides or {})
+        hf_overrides.setdefault("duplex_audio_encoder_cuda_graph_cache_buckets", list(_EPD_AUDIO_CACHE_BUCKETS))
+        thinker.model_config.hf_overrides = hf_overrides
+        sched = thinker.scheduler_config
+        if local_full_pipeline:
+            for stage in stages:
+                budgets = _EPD_SPEECH_MEMORY.get(stage.model_stage)
+                if budgets is None or (stage.runtime_config.devices or "").strip() != "1":
+                    continue
+                default, split = budgets
+                if (
+                    stage.cache_config.gpu_memory_utilization == default
+                    and "gpu_memory_utilization" not in stage.cli_overridden_fields
+                ):
+                    stage.cache_config.gpu_memory_utilization = split
+        logger.info(
+            "MiniCPM-o 5.5 E/PD split enabled: Stage 0 devices=%s, lookahead=%s, "
+            "max_prefill_admissions=%s, max_model_len=%s, max_num_batched_tokens=%s",
+            thinker.runtime_config.devices,
+            extra.get(ENCODER_LOOKAHEAD_CONFIG_KEY),
+            extra.get("minicpmo_duplex_max_prefill_admissions"),
+            sched.max_model_len,
+            sched.max_num_batched_tokens,
+        )
 
     async def prepare_runtime_config(self, config, *, model_config=None):
         hf_config = getattr(model_config, "hf_config", None)

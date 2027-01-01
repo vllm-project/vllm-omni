@@ -25,6 +25,10 @@ from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing.processor import MultiModalPromptUpdates
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.epd import (
+    move_encoders_to_device,
+    validate_split_encoders_config,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration as StreamingAudio,
@@ -210,7 +214,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self.make_empty_intermediate_tensors = self.thinker.make_empty_intermediate_tensors
         self._prefill_graphs = None
         self._sampling_graphs = None
+        split_encoders, lookahead_cfg = validate_split_encoders_config(vllm_config.additional_config)
         if mc.session_mode == "turn":
+            if split_encoders:
+                raise ValueError("MiniCPM-o 5.5 split encoding requires duplex mode")
             self.has_preprocess = False
             self.prefer_model_sampler = False
             self.preprocess_keeps_mm_inputs = False
@@ -238,6 +245,17 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self.preprocess_batch_mrv2 = self._preprocess_batch_mrv2
         self.prepare_positions_mrv2 = apply_canvas_positions
         self._minicpmo45_duplex_data_plane_helper = helper
+        if split_encoders:
+            helper.configure_split(next(self.thinker.parameters()).device, vllm_config.parallel_config.world_size)
+            limit = vllm_config.additional_config.get("minicpmo_duplex_max_prefill_admissions") or 1
+            lookahead = helper.configure_lookahead(
+                lookahead=lookahead_cfg,
+                early_cpu_preprocessing=early,
+                async_scheduling=bool(vllm_config.scheduler_config.async_scheduling),
+                limit=limit,
+            )
+            if lookahead is not None:
+                self.select_encoder_inputs = lookahead.select
         self._minicpmo45_tokenizer_cache = helper.tokenizer
         if not mc.enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_sampling_graphs", False):
             self._sampling_graphs = UnitGraphs("text sampling", 4)
@@ -253,7 +271,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return self.thinker.language_model.lm_head
 
     def get_multimodal_embeddings(self, **kwargs):
-        return self.thinker.embed_multimodal(**kwargs)
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        if getattr(helper, "encoder_device", None) is None:
+            return self.thinker.embed_multimodal(**kwargs)
+        return helper.embed_multimodal_on_encoder(self.thinker.embed_multimodal, **kwargs)
 
     def get_input_embeddings(self, input_ids, multimodal_embeddings=None):
         return self.thinker.embed_input_ids(input_ids, multimodal_embeddings)
@@ -288,7 +309,23 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = self.thinker.load_weights(weights)
-        self._capture_duplex_audio_graphs()
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        if getattr(helper, "encoder_device", None) is not None:
+            towers = ("vpm", "vit_merger", "merger", "apm", "audio_projection_layer", "audio_avg_pooler")
+            move_encoders_to_device(
+                self.thinker,
+                towers,
+                decoder_prefix="language_model.",
+                decoder_device=helper.decoder_device,
+                encoder_device=helper.encoder_device,
+                label="MiniCPM-o 5.5",
+            )
+            with torch.cuda.stream(torch.cuda.current_stream(helper.encoder_device)):
+                self._capture_duplex_audio_graphs()
+                if getattr(self.thinker, "_duplex_audio_cuda_graph_encoder", None) is None:
+                    raise RuntimeError("MiniCPM-o 5.5 split encoding requires streaming audio CUDA graphs")
+        else:
+            self._capture_duplex_audio_graphs()
         return {f"thinker.{name}" for name in loaded}
 
     def process_weights_after_loading(self) -> None:
