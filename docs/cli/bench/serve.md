@@ -113,7 +113,7 @@ Specify to save benchmark results to a json file
   the nightly summary leaves the cell blank. `request_cached_tokens` keeps
   the raw values for all requests in order.
 
-  For `sovbench-o`, both sums use qualifying turns from successful sessions.
+  For `sovbench-o` and `c3`, both sums use qualifying turns from successful sessions.
   The session prompt length for throughput still includes all turns.
   `request_cached_tokens` keeps one `null` per session because the server
   reports usage per turn.

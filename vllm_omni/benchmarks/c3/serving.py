@@ -95,6 +95,7 @@ from vllm_omni.benchmarks.http_utils import (
     unwrap_api_key,
     validate_http_endpoint_url,
 )
+from vllm_omni.benchmarks.metrics.prefix_cache import prefix_cache_totals
 
 logger = logging.getLogger(__name__)
 
@@ -748,6 +749,7 @@ async def async_request_c3_chat_omni(
         else:
             agg.text_latency = float(getattr(first_out, "text_latency", 0.0) or 0.0)
         agg.prompt_len = sum(int(getattr(t, "prompt_len", 0) or 0) for t in turn_outputs)
+        agg.prefix_cache_totals = prefix_cache_totals(turn_outputs)
         agg.output_tokens = sum(int(getattr(t, "output_tokens", 0) or 0) for t in turn_outputs)
         agg.audio_ttfp = next(
             (
