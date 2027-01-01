@@ -25,6 +25,8 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_omni.platforms import current_omni_platform
+
 try:  # Triton's precise exp; ``tl.sigmoid`` lowers to the 29-ULP ex2 approximation.
     from triton.language.extra import libdevice as _tl_libdevice
 except ImportError:  # pragma: no cover - non-CUDA Triton builds
@@ -277,6 +279,65 @@ def norm_permute_rope(
             num_warps=4,
         )
     return out
+
+
+@triton.jit
+def _sink_kernel(
+    src, lse, sinks, dst, valid, stride_lh, stride_lr, heads: tl.constexpr, block: tl.constexpr, pad: tl.constexpr
+):
+    pid = tl.program_id(0)
+    row = pid // (heads // block)
+    head = pid % (heads // block) * block + tl.arange(0, block)
+    offset = (row * heads + head[:, None]) * 128 + tl.arange(0, 128)[None, :]
+    if pad and row >= valid:
+        tl.store(dst + offset, tl.full((block, 128), 0, tl.bfloat16))
+    else:
+        score = tl.load(lse + head * stride_lh + row * stride_lr) - tl.load(sinks + head)
+        scale = tl.div_rn(tl.full((block,), 1.0, tl.float32), 1.0 + _tl_libdevice.exp(-score))
+        x = tl.load(src + offset).to(tl.float32)
+        tl.store(dst + offset, (x * scale[:, None]).to(tl.bfloat16))
+
+
+def try_scale_sink(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, q: torch.Tensor) -> torch.Tensor | None:
+    """Fuse the FP32 sigmoid and row scaling for the stock SM80 attention layout."""
+    rows, heads, dim = q.shape
+    valid = len(out)
+    if (
+        not HAS_TRITON
+        or not _HAS_PRECISE_EXP
+        or not hasattr(tl, "div_rn")
+        or torch.is_grad_enabled()
+        or not out.is_cuda
+        or not current_omni_platform.is_cuda()
+        or not (out.device == q.device == sinks.device == lse.device)
+        or torch.accelerator.current_device_index() != out.get_device()
+        or current_omni_platform.is_graph_capturing()
+        or dim != 128
+        or heads not in (8, 16, 32, 64)
+        or not 0 < valid <= rows
+        or q.numel() >= 2**31
+        or out.shape != (valid, heads, dim)
+        or not out.is_contiguous()
+        or out.dtype != torch.bfloat16
+        or q.dtype != out.dtype
+        or sinks.shape != (heads,)
+        or not sinks.is_contiguous()
+        or lse.layout != torch.strided
+        or lse.shape != (heads, valid)
+        or lse.dtype != torch.float32
+        or sinks.dtype != torch.float32
+        or (heads - 1) * lse.stride(0) + (valid - 1) * lse.stride(1) >= 2**31
+    ):
+        return None
+    capability = current_omni_platform.get_device_capability(out.get_device())
+    if capability is None or (capability.major, capability.minor) != (8, 0):
+        return None
+    result = q.new_empty(rows, heads, dim)
+    block = 8
+    _sink_kernel[(rows * (heads // block),)](
+        out, lse, sinks, result, valid, *lse.stride(), heads, block, valid != rows, num_warps=1
+    )
+    return result
 
 
 def scale_rows(
