@@ -349,11 +349,18 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
     for sub, s in summary["subtypes"].items():
         if len(summary["subtypes"]) > 1:
             w(f"      {sub[:20]:<20} {s['pass_rate']:>5.0%}   {s['steps']} steps")
+    for sub, s in summary["subtypes"].items():
+        if s.get("request_errors"):
+            w(f"  errors        {s['request_errors']} of {s['steps']} steps produced no scored image ({sub})")
+            w(f"                first: {' '.join(s.get('first_error', '').split())[:120]}")
     lat = summary["latency_s"]
-    w(
-        f"  latency       p50 {lat['p50']}s   p90 {lat['p90']}s   p99 {lat['p99']}s"
-        f"   (incl. queueing, concurrency {summary['concurrency']})"
-    )
+    if lat["p50"] is None:
+        w("  latency       n/a (no request produced an image)")
+    else:
+        w(
+            f"  latency       p50 {lat['p50']}s   p90 {lat['p90']}s   p99 {lat['p99']}s"
+            f"   (incl. queueing, concurrency {summary['concurrency']})"
+        )
     if summary.get("images_per_minute"):
         w(f"  throughput    {summary['images_per_minute']} images/min")
     for sub, s in summary["subtypes"].items():
@@ -520,6 +527,9 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
             "blame": blame(rs),
             "pass_rate_by": breakdowns(ok),
         }
+        failed = [r for r in rs if not r["ok"]]
+        if failed:
+            by_sub[sub]["first_error"] = failed[0].get("error", "")
         keep = [r["score"]["keep_similarity"] for r in ok if r["score"].get("keep_similarity") is not None]
         if keep:
             by_sub[sub]["keep_similarity"] = {"median": pctl(keep, 0.5), "p10": pctl(keep, 0.1), "n": len(keep)}

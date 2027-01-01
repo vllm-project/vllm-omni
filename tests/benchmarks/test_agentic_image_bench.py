@@ -977,6 +977,26 @@ def test_an_image_that_cannot_be_saved_fails_its_row_and_the_run_still_reports(t
     assert (run / "summary.json").exists()
 
 
+def test_a_run_where_every_request_fails_says_why_in_the_report(tmp_path, monkeypatch, capsys):
+    """An all-400 run printed 0% accepted, no cause and `p50 None`; the error sat only in the JSON."""
+    import benchmarks.agentic.bench as bench
+
+    class Rejecting(_FakeClient):
+        def _page(self, width, height):
+            raise RuntimeError("400 Bad Request:\nnum_inference_steps must be 6")
+
+    monkeypatch.setattr(bench, "ImageClient", Rejecting)
+    args = ["--base-url", "http://fake", "--model", "m", "--dataset", "coloring_page", "--num-steps", "4"]
+    assert main([*args, "--output-dir", str(tmp_path)]) == 0
+    report = capsys.readouterr().out
+    assert "4 of 4 steps produced no scored image (coloring_page)" in report
+    assert "first: 400 Bad Request: num_inference_steps must be 6" in report
+    assert "latency       n/a" in report and "None" not in report
+    (run,) = tmp_path.iterdir()
+    sub = json.loads((run / "summary.json").read_text())["subtypes"]["coloring_page"]
+    assert sub["request_errors"] == 4 and sub["first_error"].startswith("400 Bad Request")
+
+
 def test_non_integer_step_fields_are_a_counted_skip(tmp_path):
     p = write_jsonl(
         tmp_path,
