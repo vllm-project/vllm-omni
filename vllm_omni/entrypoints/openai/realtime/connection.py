@@ -277,6 +277,7 @@ class OpenAIFullDuplexConnection:
         self._abandoned_renders: set[asyncio.Task[EngineInput]] = set()
         self._response_cancel_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
+        self._announcement_lock = asyncio.Lock()
         self._session_trace: SessionTrace | None = None
         self._unannounced_item_ids: set[str] = set()
 
@@ -1693,10 +1694,10 @@ class OpenAIFullDuplexConnection:
             nonlocal total_audio_samples
             if not chunk.size:
                 return
-            await self._flush_unannounced_conversation_items()
             # Honor the requested modality and suppress audio after a tool call.
             if not is_audio or tool_call_seen:
                 return
+            await self._flush_unannounced_conversation_items()
             total_audio_samples += chunk.shape[0]
             await self._send_event(
                 types.ResponseAudioDeltaEvent(
@@ -2037,10 +2038,11 @@ class OpenAIFullDuplexConnection:
                     # than splice raw tool markup into it.
                     if not pending_tool_calls:
                         s.item_token_ids[item_obj.id] = full_token_ids
-                if item_id in self._unannounced_item_ids:
-                    self._unannounced_item_ids.discard(item_id)
-                    await self._send_conversation_item_added(history_item, chain_after)
-                await self._send_conversation_item_done(history_item, chain_after)
+                async with self._announcement_lock:
+                    if item_id in self._unannounced_item_ids:
+                        if await self._send_conversation_item_added(history_item, chain_after):
+                            self._unannounced_item_ids.discard(item_id)
+                    await self._send_conversation_item_done(history_item, chain_after)
                 chain_after = history_item.id
 
             # Only now -- after item_duration_ms/item_token_ids are finally
@@ -2716,32 +2718,37 @@ class OpenAIFullDuplexConnection:
     # ------------------------------------------------------------------ #
 
     async def _retire_unfinished_item(self, s: AudioFullDuplexSessionState, item_id: str) -> None:
-        announced = item_id not in self._unannounced_item_ids
-        self._unannounced_item_ids.discard(item_id)
-        s.pending_truncations_ms.pop(item_id, None)
-        removed = s.remove_item(item_id) is not None
-        if announced and removed:
-            await self._send_conversation_item_deleted(item_id)
+        async with self._announcement_lock:
+            announced = item_id not in self._unannounced_item_ids
+            self._unannounced_item_ids.discard(item_id)
+            s.pending_truncations_ms.pop(item_id, None)
+            removed = s.remove_item(item_id) is not None
+            if announced and removed:
+                await self._send_conversation_item_deleted(item_id)
 
     async def _flush_unannounced_conversation_items(self) -> None:
-        while self._unannounced_item_ids:
-            item_id = next(iter(self._unannounced_item_ids))
-            self._unannounced_item_ids.discard(item_id)
-            idx = self.session.find_item_index(item_id)
-            if idx is None:
-                continue
-            previous_item_id = self.session.items[idx - 1].id if idx > 0 else None
-            await self._send_conversation_item_added(self.session.items[idx], previous_item_id)
+        async with self._announcement_lock:
+            while self._unannounced_item_ids:
+                item_id = next(iter(self._unannounced_item_ids))
+                idx = self.session.find_item_index(item_id)
+                if idx is None:
+                    self._unannounced_item_ids.discard(item_id)
+                    continue
+                previous_item_id = self.session.items[idx - 1].id if idx > 0 else None
+                delivered = await self._send_conversation_item_added(self.session.items[idx], previous_item_id)
+                if not delivered:
+                    return
+                self._unannounced_item_ids.discard(item_id)
 
-    async def _send_conversation_item_event(self, event_type: str, item: Any, previous_item_id: str | None) -> None:
+    async def _send_conversation_item_event(self, event_type: str, item: Any, previous_item_id: str | None) -> bool:
         try:
             item_data = self._dump_model(item)
         except Exception:
             logger.exception("[realtime] failed to serialize conversation item")
             self._connected = False
-            return
+            return False
 
-        await self._send_json(
+        return await self._send_json(
             {
                 "event_id": _gen_id("evt"),
                 "type": event_type,
@@ -2750,8 +2757,8 @@ class OpenAIFullDuplexConnection:
             }
         )
 
-    async def _send_conversation_item_added(self, item: Any, previous_item_id: str | None) -> None:
-        await self._send_conversation_item_event("conversation.item.added", item, previous_item_id)
+    async def _send_conversation_item_added(self, item: Any, previous_item_id: str | None) -> bool:
+        return await self._send_conversation_item_event("conversation.item.added", item, previous_item_id)
 
     async def _send_conversation_item_done(self, item: Any, previous_item_id: str | None) -> None:
         await self._send_conversation_item_event("conversation.item.done", item, previous_item_id)
@@ -2790,18 +2797,20 @@ class OpenAIFullDuplexConnection:
             )
             return model.model_dump(mode="json", exclude_none=True)
 
-    async def _send_json(self, payload: dict) -> None:
-        await self._send_payload(payload, payload.get("type"))
+    async def _send_json(self, payload: dict) -> bool:
+        return await self._send_payload(payload, payload.get("type"))
 
-    async def _send_payload(self, payload: Any, event_type: str | None) -> None:
+    async def _send_payload(self, payload: Any, event_type: str | None) -> bool:
         if not self._connected:
-            return
+            return False
         try:
             async with self._send_lock:
                 await self.ws.send_text(json.dumps(payload))
         except Exception:
             logger.warning("[realtime] send failed, marking connection dead: %s", event_type, exc_info=True)
             self._connected = False
+            return False
+        return True
 
     async def _send_error(
         self,
