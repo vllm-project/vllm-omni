@@ -29,23 +29,31 @@ numerical differences in the waveform.
 ## Prepare the environment
 
 Use the [NPU installation guide](../../docs/getting_started/installation/npu/npu.inc.md)
-to install **this checkout** in a Linux Ascend A2 environment. Use a matching
-vLLM build with [MiniCPM-o 5.5](https://github.com/vllm-project/vllm/pull/76852)
-and vLLM-Ascend with V2 hybrid model states and ModelSlim dynamic W8A8
-support for both linear layers and MoE. A stock vLLM 0.36.0 installation
-lacks the 5.5 model.
+to install **this checkout** in a Linux Ascend A2 environment. The 910B3
+test used CANN 9.3.0.P253, Python 3.12, PyTorch `2.13.0+cpu` and
+torch-npu `2.13.0.post1+dev20261216`.
 
-Install an external StepAudio2 package that runs reference encoding,
-Flow and HiFT on NPU in the Omni environment. See the
-[Ascend speech prerequisites](../../docs/serving/realtime_duplex_api.md#ascend-duplex-recipes).
+- **vLLM 0.36.0** with MiniCPM-o 5.5 support backported from
+  [vllm-project/vllm#76852 at `d5969fd676fa`](https://github.com/vllm-project/vllm/commit/d5969fd676fa992f5bd4e3198f564cf0a75525b1).
+  Stock vLLM 0.36.0 lacks this model.
+- **vLLM-Ascend** `0.30.0.post2.dev535+gd1b0a62c8.d20261217`
+  ([`d1b0a62c8`](https://github.com/vllm-project/vllm-ascend/commit/d1b0a62c886d3fdf2ae5524cef62cf4eab5baa1a))
+  with V2 hybrid model states and ModelSlim dynamic W8A8 support for
+  both linear layers and MoE.
 
-For a local StepAudio2 NPU port in a sibling directory, run from the
-repository root and put the port ahead of any other `stepaudio2` installation:
+Install the tested [StepAudio2 NPU port](https://github.com/wenj-yan/minicpmo55-stepaudio2-npu/tree/ce39164357cc77ac3b1d598a000ffb303b7846ed)
+and `s3tokenizer` in the same Python environment as vLLM-Omni.
+Use `--no-deps` to preserve the Ascend PyTorch stack.
 
 ```bash
-pip install --no-deps s3tokenizer==0.3.0
-export PYTHONPATH="$PWD/../minicpmo55-stepaudio2-npu:${PYTHONPATH:-}"
+python -m pip install --no-deps --no-build-isolation --force-reinstall \
+  "git+https://github.com/wenj-yan/minicpmo55-stepaudio2-npu.git@ce39164357cc77ac3b1d598a000ffb303b7846ed"
+python -m pip install --no-deps --force-reinstall s3tokenizer==0.3.0
 ```
+
+Stage 2 (Code2Wav) imports `stepaudio2` directly and needs no extra
+server flags. See the [Ascend speech prerequisites](../../docs/serving/realtime_duplex_api.md#ascend-duplex-recipes)
+for the required decoder assets.
 
 Set `MODEL_PATH` to a trusted local snapshot of
 [jattb2003/MiniCPM-o-5_5-int8](https://www.modelscope.cn/models/jattb2003/MiniCPM-o-5_5-int8).
