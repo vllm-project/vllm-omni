@@ -43,7 +43,7 @@ def _wrap(pred: torch.Tensor | tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, 
     A list (MixFusion's per-request packed output) passes through unchanged so
     ``combine_cfg_noise`` can combine it request by request.
     """
-    return pred if isinstance(pred, (tuple, list)) else (pred,)
+    return pred if isinstance(pred, (tuple, list)) else (pred,)  # type: ignore[return-value]
 
 
 def _unwrap(pred: tuple[torch.Tensor, ...]) -> torch.Tensor | tuple[torch.Tensor, ...]:

@@ -260,10 +260,12 @@ class MagCacheBackend(CacheBackend):
 
             logger.info(f"MagCache: Using mag_ratios from {type(strategy).__name__}")
         elif mag_ratios is not None and not self.config.mag_calibrate:
-            mag_ratios = torch.as_tensor(mag_ratios, dtype=torch.float32)
+            mag_ratios_tensor = torch.as_tensor(mag_ratios, dtype=torch.float32)
             strategy = MagCacheStrategyRegistry.get_if_exists(transformer_type)
-            if len(mag_ratios) != total_steps and strategy is not None and hasattr(strategy, "nearest_interp"):
-                mag_ratios = strategy.nearest_interp(mag_ratios, total_steps)
+            if len(mag_ratios_tensor) != total_steps and strategy is not None and hasattr(strategy, "nearest_interp"):
+                mag_ratios = strategy.nearest_interp(mag_ratios_tensor, total_steps)
+            else:
+                mag_ratios = mag_ratios_tensor
 
         if mag_ratios is None and not self.config.mag_calibrate:
             raise ValueError(
@@ -359,7 +361,8 @@ class MagCacheBackend(CacheBackend):
             if not blocks_with_hooks:
                 logger.warning("No hooks found on transformer blocks, re-registering")
                 cfg = self._expert_configs.get(id(transformer), self._magcache_config)
-                apply_mag_cache_hook(transformer, cfg, strategy=self._strategy)
+                if cfg is not None:
+                    apply_mag_cache_hook(transformer, cfg, strategy=self._strategy)
             else:
                 for _name, block, registry in blocks_with_hooks:
                     for hook in registry._hooks.values():
@@ -406,7 +409,7 @@ class MagCacheBackend(CacheBackend):
 
         self._reset_hook_states(transformers)
 
-    def refresh(self, pipeline: Any, num_inference_steps: int) -> None:
+    def refresh(self, pipeline: Any, num_inference_steps: int, verbose: bool = True) -> None:
         """Refresh MagCache state for a new generation request.
 
         Clears all cached residuals and resets counters/accumulators across all

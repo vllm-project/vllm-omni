@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
 MagCache strategy definitions for different model architectures.
@@ -144,12 +144,14 @@ class MagCacheStrategy(ABC):
         if previous_residual is None:
             return 1.0, 0.0, 0.0
 
-        curr_norm = torch.linalg.norm(current_residual.float(), dim=-1)
-        prev_norm = torch.linalg.norm(previous_residual.float(), dim=-1)
+        curr = current_residual[1] if isinstance(current_residual, tuple) else current_residual
+        prev = previous_residual[1] if isinstance(previous_residual, tuple) else previous_residual
+        curr_norm = torch.linalg.norm(curr.float(), dim=-1)
+        prev_norm = torch.linalg.norm(prev.float(), dim=-1)
 
         ratio = (curr_norm / (prev_norm + 1e-8)).mean().item()
         std = (curr_norm / (prev_norm + 1e-8)).std().item()
-        cos_dis = (1 - F.cosine_similarity(current_residual, previous_residual, dim=-1, eps=1e-8)).mean().item()
+        cos_dis = (1 - F.cosine_similarity(curr, prev, dim=-1, eps=1e-8)).mean().item()
 
         return ratio, std, cos_dis
 

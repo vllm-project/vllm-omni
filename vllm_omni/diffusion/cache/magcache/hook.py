@@ -23,6 +23,7 @@ Architecture:
 from __future__ import annotations
 
 import weakref
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -45,6 +46,7 @@ class MagCacheHeadHook(ModelHook):
     """Head block hook for MagCache - decides whether to skip computation."""
 
     _HOOK_NAME = "mag_cache_head"
+    fn_ref: Any
 
     def __init__(
         self,
@@ -58,7 +60,7 @@ class MagCacheHeadHook(ModelHook):
         self.state_manager = state_manager
         self.config = config
         self._strategy = strategy
-        self._metadata = None
+        self._metadata: Any = None
         self._is_tail = is_tail
         self._cfg_branch_source = cfg_branch_source
 
@@ -126,10 +128,10 @@ class MagCacheHeadHook(ModelHook):
             should_compute = True
         else:
             current_step = state.step_index
-            if current_step >= len(self.config.mag_ratios):
+            if self.config.mag_ratios is None or current_step >= len(self.config.mag_ratios):
                 current_scale = 1.0
             else:
-                current_scale = self.config.mag_ratios[current_step]
+                current_scale = float(self.config.mag_ratios[current_step])
 
             retention_step = int(self.config.retention_ratio * self.config.num_inference_steps + 0.5)
 
@@ -180,7 +182,7 @@ class MagCacheHeadHook(ModelHook):
                         f"MagCache residual is tuple but no strategy available for {self._metadata.transformer_type}. "
                         f"Please register a MagCacheStrategy for this model."
                     )
-            elif res.device != hidden_states.device:
+            elif res is not None and res.device != hidden_states.device:
                 res = res.to(hidden_states.device)
 
             if self._strategy is not None:
@@ -284,6 +286,7 @@ class MagCacheHeadHook(ModelHook):
 
     def log_cache_hit(self, state: MagCacheState, output, ret):
         step = state.step_index
+        residual_shape: Any
         if state.previous_residual is not None:
             if isinstance(state.previous_residual, tuple):
                 residual_shape = tuple(r.shape for r in state.previous_residual)
@@ -322,6 +325,7 @@ class MagCacheBlockHook(ModelHook):
     """Block hook for MagCache - computes residuals at tail block."""
 
     _HOOK_NAME = "mag_cache_block"
+    fn_ref: Any
 
     def __init__(
         self,
@@ -333,9 +337,9 @@ class MagCacheBlockHook(ModelHook):
         super().__init__()
         self.state_manager = state_manager
         self.is_tail = is_tail
-        self.config = config
+        self.config: Any = config
         self._strategy = strategy
-        self._metadata = None
+        self._metadata: Any = None
 
     def initialize_hook(self, module: torch.nn.Module) -> torch.nn.Module:
         unwrapped_module = unwrap_module(module)
@@ -422,10 +426,13 @@ class MagCacheBlockHook(ModelHook):
 
             if self._strategy is not None:
                 residual = self._strategy.compute_residual(output, in_hidden)
-            elif out_hidden.shape == in_hidden.shape:
-                residual = out_hidden - in_hidden
-            elif out_hidden.ndim == 3 and in_hidden.ndim == 3 and out_hidden.shape[2] == in_hidden.shape[2]:
-                residual = out_hidden - in_hidden
+            elif isinstance(out_hidden, torch.Tensor) and isinstance(in_hidden, torch.Tensor):
+                if out_hidden.shape == in_hidden.shape or (
+                    out_hidden.ndim == 3 and in_hidden.ndim == 3 and out_hidden.shape[2] == in_hidden.shape[2]
+                ):
+                    residual = out_hidden - in_hidden
+                else:
+                    residual = out_hidden
             else:
                 residual = out_hidden
 
@@ -445,6 +452,7 @@ class MagCacheBlockHook(ModelHook):
         residual: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     ) -> None:
         step = state.step_index
+        residual_shape: Any
         if residual is None:
             residual_norm = 0.0
             residual_shape = "None"
@@ -479,14 +487,18 @@ class MagCacheBlockHook(ModelHook):
                 prev_norm = _get_norm(state.previous_residual)
                 ratio = (curr_norm / (prev_norm + 1e-8)).mean().item()
                 std = (curr_norm / (prev_norm + 1e-8)).std().item()
+                curr = current_residual[1] if isinstance(current_residual, tuple) else current_residual
+                prev = (
+                    state.previous_residual[1]
+                    if isinstance(state.previous_residual, tuple)
+                    else state.previous_residual
+                )
                 cos_dis = (
                     (
                         1
                         - F.cosine_similarity(
-                            current_residual.flatten(0, -2) if current_residual.ndim > 2 else current_residual,
-                            state.previous_residual.flatten(0, -2)
-                            if state.previous_residual.ndim > 2
-                            else state.previous_residual,
+                            curr.flatten(0, -2) if curr.ndim > 2 else curr,
+                            prev.flatten(0, -2) if prev.ndim > 2 else prev,
                             dim=-1,
                             eps=1e-8,
                         )
@@ -548,8 +560,9 @@ def apply_mag_cache_hook(
     else:
         strategy_name = type(strategy).__name__
         logger.info(f"MagCache: Applying {strategy_name} for '{transformer_type}'")
-        if hasattr(type(strategy), "register_blocks"):
-            type(strategy).register_blocks()
+        register_blocks = getattr(type(strategy), "register_blocks", None)
+        if callable(register_blocks):
+            register_blocks()
 
     state_manager = StateManager(MagCacheState, (), {})
     remaining_blocks = []
