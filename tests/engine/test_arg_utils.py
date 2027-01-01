@@ -196,12 +196,16 @@ def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
         stage_id=1,
         requires_full_payload_input=True,
         supports_resumable_speech=True,
+        supports_local_pd_rotation=True,
+        supports_parallel_graph_warmup=True,
         scheduling_metadata_adapter="pipeline.Adapter",
         worker_cls="test_connector_worker.ConnectorWorker",
     ).create_model_config()
 
     assert captured["requires_full_payload_input"] is True
     assert captured["supports_resumable_speech"] is True
+    assert captured["supports_local_pd_rotation"] is True
+    assert captured["supports_parallel_graph_warmup"] is True
     assert captured["scheduling_metadata_adapter"] == "pipeline.Adapter"
 
 
@@ -351,6 +355,8 @@ def test_compute_hash_is_stable_across_launches(stage_id):
 def test_scheduler_window_policy_preserves_the_model_compile_key():
     config = OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config()
     assert "scheduler_window_policy" not in config.model_config.compile_factors()
+    assert "supports_local_pd_rotation" not in config.model_config.compile_factors()
+    assert "supports_parallel_graph_warmup" not in config.model_config.compile_factors()
     original = hash_config(config)
     config.model_config.scheduler_window_policy = (
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"

@@ -61,7 +61,7 @@ class Gr00tPolicy:
         model_dir = Path(model_path)
 
         # Load directly into bfloat16 to avoid a transient fp32 copy at load time.
-        self.model: Gr00tN1d7 = AutoModel.from_pretrained(model_dir, torch_dtype=torch.bfloat16)
+        self.model: Gr00tN1d7 = AutoModel.from_pretrained(model_dir, torch_dtype=torch.bfloat16, use_kernels=False)
         self.model.eval()
         self.model.to(device=device)
 

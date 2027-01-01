@@ -50,6 +50,7 @@ class OpenDuplexSessionMessage(EngineQueueMessage, kw_only=True):
     #: In-process, bounded output shared with the single consumer; no media in the engine-wide queue.
     output_buffer: DuplexOutputBuffer
     trace_headers: dict[str, str] | None = None
+    wait_for_closing_slot: bool = True
 
 
 class CloseDuplexSessionMessage(EngineQueueMessage, kw_only=True):
