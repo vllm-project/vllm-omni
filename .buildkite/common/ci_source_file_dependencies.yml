@@ -600,6 +600,7 @@ x-sparse-ulysses: &sparse_ulysses
   - vllm_omni/diffusion/hooks/
   - vllm_omni/diffusion/layers/
   - vllm_omni/diffusion/model_metadata.py
+  - vllm_omni/diffusion/module_residency.py
   - vllm_omni/diffusion/offloader/
   - vllm_omni/diffusion/utils/
   - vllm_omni/platforms/
@@ -936,6 +937,7 @@ source_file_dependencies:
 
   diffusion_minimax_h3_adaln:
     - tests/diffusion/models/minimax_h3/test_adaln_cache_device.py
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/module_residency.py
 
   diffusion_ring_ce:
