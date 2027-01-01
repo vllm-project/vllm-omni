@@ -17,18 +17,45 @@ from .test_talker_kstep_feedback import _cuda_prepare_stub
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("enforce_eager", [True, False])
-def test_decoder_graph_owner_respects_stage_eager_mode(monkeypatch, enforce_eager):
+@pytest.mark.parametrize(
+    ("enforce_eager", "mrv2", "mode", "extra", "expected"),
+    [
+        (True, True, "duplex", {}, False),
+        (False, True, "duplex", {}, False),
+        (False, True, "duplex", {"talker_mixed_prefill": True}, False),
+        (False, True, "duplex", {"talker_prefill_graphs": False}, False),
+        (False, True, "duplex", {"talker_prefill_graphs": True}, True),
+        (False, True, "duplex", {"talker_prefill_graphs": True, "talker_mixed_prefill": True}, True),
+        (True, True, "duplex", {"talker_prefill_graphs": True}, False),
+        (False, False, "duplex", {"talker_prefill_graphs": True}, False),
+        (False, True, "turn", {"talker_prefill_graphs": True}, False),
+    ],
+)
+def test_decoder_graph_owners_respect_stage_config(monkeypatch, enforce_eager, mrv2, mode, extra, expected):
     hf_config = SimpleNamespace(duplex_talker_backbone_graph=True)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf_config, enforce_eager=enforce_eager),
+        model_config=SimpleNamespace(
+            hf_config=hf_config,
+            enforce_eager=enforce_eager,
+            use_v2_model_runner=mrv2,
+            session_mode=mode,
+            max_model_len=4096,
+        ),
         scheduler_config=SimpleNamespace(max_num_seqs=16),
+        additional_config=extra,
     )
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(MiniCPMO45OmniTTSForConditionalGeneration, "_init_native_talker", lambda self, prefix: None)
     model = MiniCPMO45OmniTTSForConditionalGeneration(vllm_config=config)
     assert model._enforce_eager is enforce_eager
     assert isinstance(model._native_backbone_graphs, talker_backbone.NativeTalkerGraphs) is (not enforce_eager)
+    if expected:
+        from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import PrefillGraphs
+
+        assert isinstance(model._prompt_graphs, PrefillGraphs)
+        assert model._prompt_graphs.talker and model._prompt_graphs.max_model_len == 4096
+    else:
+        assert model._prompt_graphs is None
 
 
 @pytest.mark.parametrize(

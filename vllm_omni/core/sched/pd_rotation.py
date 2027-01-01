@@ -118,8 +118,9 @@ class LocalPDRotator:
     def _has_free_slot(scheduler: OmniARScheduler) -> bool:
         return len(scheduler.running) + scheduler.num_waiting_for_streaming_input < scheduler.max_num_active_reqs
 
-    def _waiting_prefill_fits(self, scheduler: OmniARScheduler, request: Request, chunk: int) -> bool:
-        """Probe local KV admission without allocating blocks or starting transfers."""
+    @staticmethod
+    def _blocks_needed(scheduler: OmniARScheduler, request: Request, chunk: int) -> int:
+        """Probe local KV demand without allocating blocks or starting transfers."""
         cache = scheduler.kv_cache_manager
         computed = request.num_computed_tokens
         total_computed = min(computed, scheduler.max_model_len)
@@ -144,8 +145,12 @@ class LocalPDRotator:
         if scheduler.scheduler_reserve_full_isl:
             full_tokens = min(request.num_tokens, scheduler.max_model_len)
             required = max(required, blocks_needed(full_tokens, full_tokens, apply_admission_cap=True))
+        return required
+
+    def _waiting_prefill_fits(self, scheduler: OmniARScheduler, request: Request, chunk: int) -> bool:
+        cache = scheduler.kv_cache_manager
         watermark = cache.watermark_blocks if scheduler.running else 0
-        return required + watermark <= cache.block_pool.get_num_free_blocks()
+        return self._blocks_needed(scheduler, request, chunk) + watermark <= cache.block_pool.get_num_free_blocks()
 
     def _waiting_prefill_for_rotation(
         self,

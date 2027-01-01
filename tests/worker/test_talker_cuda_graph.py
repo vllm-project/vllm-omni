@@ -368,6 +368,111 @@ def _check_metadata_groups(device):
     assert begin(True, 4) is shared
 
 
+def _check_mixed_prefill_slots(device):
+    from dataclasses import replace
+
+    from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    from vllm_omni.worker.talker_cuda_graph import MixedTalkerStep
+
+    positions = torch.arange(60, device=device)
+    embeds = positions[:, None].float()
+    slots = positions + 100
+    original = FlashAttentionMetadata(
+        num_actual_tokens=57,
+        max_query_len=16,
+        query_start_loc=torch.tensor([0, 13, 26, 41, 57, 60], device=device, dtype=torch.int32),
+        max_seq_len=128,
+        seq_lens=torch.tensor([40, 60, 70, 80, 0], device=device, dtype=torch.int32),
+        block_table=torch.arange(10, device=device, dtype=torch.int32).view(5, 2),
+        slot_mapping=slots,
+        scheduler_metadata=torch.ones(4, device=device),
+    )
+    context = ForwardContext(
+        no_compile_layers={}, attn_metadata={"a": original, "b": original}, slot_mapping={"a": slots, "b": slots}
+    )
+    owner = SimpleNamespace()
+    layout = MixedTalkerStep(13, 2, [(0, 13), (13, 26), (26, 41), (41, 57)])
+    spans = [(0, 13), (13, 26), (26, 39), (39, 52)]
+    pure = replace(
+        original,
+        num_actual_tokens=52,
+        max_query_len=13,
+        query_start_loc=torch.arange(0, 53, 13, device=device, dtype=torch.int32),
+        seq_lens=original.seq_lens[:4],
+        block_table=original.block_table[:4] + 10,
+        slot_mapping=slots[:52] + 10,
+    )
+    warm = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={"a": pure, "b": pure},
+        slot_mapping={"a": pure.slot_mapping, "b": pure.slot_mapping},
+    )
+    cached = begin_cuda_narrow_step(
+        forward_context=warm,
+        frames=13,
+        positions=positions[:52],
+        inputs_embeds=embeds[:52],
+        spans=spans,
+        graph_owner=owner,
+    )
+    assert cached is not None
+    cached.restore()
+    with override_forward_context(context):
+        head, blocks = layout.contexts(context)
+        item = head.attn_metadata["a"]
+        assert item is head.attn_metadata["b"] and item is not original
+        assert item.num_actual_tokens == 5 and item.max_query_len == 3
+        assert item.scheduler_metadata is None
+        assert item.query_start_loc.tolist() == [0, 2, 5]
+        assert item.seq_lens.tolist() == [57, 67]
+        assert item.block_table.tolist() == [[4, 5], [6, 7]]
+        assert item.slot_mapping.tolist() == [126, 127, 141, 142, 143]
+        assert head.slot_mapping["a"] is item.slot_mapping
+        assert blocks.attn_metadata["a"] is blocks.attn_metadata["b"]
+        assert blocks.attn_metadata["a"].query_start_loc.tolist() == [0, 13, 26, 39, 52]
+        assert blocks.attn_metadata["a"].scheduler_metadata is None
+        assert sorted(item.slot_mapping.tolist() + blocks.slot_mapping["a"].tolist()) == list(range(100, 157))
+        step = begin_cuda_narrow_step(
+            forward_context=blocks,
+            frames=13,
+            positions=layout.blocks(positions),
+            inputs_embeds=layout.blocks(embeds),
+            spans=spans,
+            graph_owner=owner,
+        )
+        assert step is cached
+        assert step.metadata["a"].block_table.tolist() == [[0, 1], [2, 3], [4, 5], [6, 7]]
+        assert step.inputs_embeds.flatten().tolist() == [0, 13, 28, 44]
+        try:
+            for frame in range(13):
+                step.select(frame)
+                starts = [0, 13, 28, 44]
+                assert step.positions.tolist() == [x + frame for x in starts]
+                assert blocks.slot_mapping["a"].tolist() == [100 + x + frame for x in starts]
+                assert blocks.attn_metadata["a"].seq_lens.tolist() == [x + frame for x in (28, 48, 58, 68)]
+        finally:
+            step.restore()
+        assert get_forward_context() is context
+        assert context.attn_metadata["a"] is original and context.slot_mapping["a"] is slots
+        assert original.query_start_loc.tolist() == [0, 13, 26, 41, 57, 60]
+        assert original.scheduler_metadata is not None
+        original.max_dcp_context_kv_len = 32
+        with pytest.raises(ValueError, match="causal FlashAttention"):
+            layout.contexts(context)
+
+
+@pytest.mark.cpu
+def test_mixed_prefill_disjoint_kv_slots_cpu():
+    _check_mixed_prefill_slots("cpu")
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_mixed_prefill_disjoint_kv_slots_cuda():
+    _check_mixed_prefill_slots("cuda")
+
+
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_talker_first_replay_uses_original_embeddings_after_inplace_warmup():
     from vllm.forward_context import ForwardContext, override_forward_context
@@ -408,6 +513,56 @@ def test_talker_first_replay_uses_original_embeddings_after_inplace_warmup():
             expected = torch.full_like(inputs, seed + 1)
             torch.testing.assert_close(result, expected)
             torch.testing.assert_close(cache.view_as(inputs), expected)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("lengths", [(4,), (1, 4), (3, 5)])
+def test_talker_prefill_graph_refreshes_kv_and_inputs(lengths):
+    from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import PrefillGraphs
+
+    cache = torch.full((128,), -1.0, device="cuda")
+    expected = cache.clone()
+    layer = SimpleNamespace(kv_cache=cache)
+    starts = [0]
+    for length in lengths:
+        starts.append(starts[-1] + length)
+    n = starts[-1]
+    graphs = PrefillGraphs(4096, talker=True)
+
+    def forward(*, input_ids, positions, intermediate_tensors, inputs_embeds):
+        assert intermediate_tensors is None
+        ctx = get_forward_context()
+        info = ctx.attn_metadata["layer"]
+        values = inputs_embeds[:, 0] + positions + info.seq_lens.sum() + info.block_table.sum()
+        cache.index_copy_(0, ctx.slot_mapping["layer"], values)
+        return values[:, None]
+
+    for step in range(6):
+        slots = torch.arange(n, device="cuda") + 10 * step
+        positions = torch.arange(n, device="cuda") + 7 * step
+        embeds = torch.full((n, 1), float(step + 1), device="cuda")
+        info = FlashAttentionMetadata(
+            num_actual_tokens=n,
+            max_query_len=max(lengths),
+            query_start_loc=torch.tensor(starts, dtype=torch.int32, device="cuda"),
+            max_seq_len=128,
+            seq_lens=torch.tensor(lengths, dtype=torch.int32, device="cuda") + step,
+            block_table=torch.full((len(lengths), 1), step + 1, dtype=torch.int32, device="cuda"),
+            slot_mapping=slots,
+        )
+        ctx = ForwardContext(
+            no_compile_layers={"layer": layer}, attn_metadata={"layer": info}, slot_mapping={"layer": slots}
+        )
+        with override_forward_context(ctx):
+            result = graphs.run(forward, embeds, positions, lengths)
+        values = embeds[:, 0] + positions + sum(lengths) + len(lengths) * (2 * step + 1)
+        expected.index_copy_(0, slots, values)
+        torch.testing.assert_close(result[:, 0], values, atol=0, rtol=0)
+        torch.testing.assert_close(cache, expected, atol=0, rtol=0)
+    assert len(graphs.graphs._graphs) == 1
 
 
 @pytest.mark.cpu

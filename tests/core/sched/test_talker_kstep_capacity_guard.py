@@ -20,6 +20,7 @@ import pytest
 import torch
 from vllm.config import CacheConfig, DeviceConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -952,6 +953,412 @@ def test_kstep_stats_interval_ignored_by_thinker(talker_config):
     talker_config.model_config.architecture = "MiniCPMO55OmniForConditionalGeneration"
     talker_config.additional_config = {"talker_kstep_stats_interval": 1}
     assert OmniARScheduler(talker_config)._talker_kstep_stats is None
+
+
+@pytest.fixture
+def mixed_talker_config(talker_config):
+    talker_config.model_config.model_arch = "MiniCPMO45OmniForConditionalGeneration"
+    talker_config.model_config.architecture = talker_config.model_config.model_arch
+    talker_config.model_config.session_mode = "duplex"
+    talker_config.model_config.use_v2_model_runner = True
+    talker_config.scheduler_config.async_scheduling = False
+    talker_config.device_config = SimpleNamespace(device_type="cuda")
+    talker_config.attention_config = SimpleNamespace(backend=AttentionBackendEnum.FLASH_ATTN, backend_per_kind={})
+    talker_config.parallel_config.data_parallel_size = 1
+    talker_config.parallel_config.prefill_context_parallel_size = 1
+    talker_config.parallel_config.use_ubatching = False
+    return talker_config
+
+
+@pytest.mark.parametrize(
+    ("enabled", "stage", "mode", "mrv2", "device", "asynchronous", "coalesce", "expected"),
+    [
+        (None, "tts", "duplex", True, "cuda", False, False, False),
+        (True, "tts", "duplex", True, "cuda", False, False, True),
+        (True, "llm", "duplex", True, "cuda", False, False, False),
+        (True, "tts", "turn", True, "cuda", False, False, False),
+        (True, "tts", "duplex", False, "cuda", False, False, False),
+        (True, "tts", "duplex", True, "npu", False, False, False),
+        (True, "tts", "duplex", True, "cuda", True, False, False),
+        (True, "tts", "duplex", True, "cuda", False, True, False),
+    ],
+)
+def test_talker_mixed_prefill_config(
+    mixed_talker_config, enabled, stage, mode, mrv2, device, asynchronous, coalesce, expected
+):
+    config = mixed_talker_config
+    config.model_config.model_stage = stage
+    config.model_config.session_mode = mode
+    config.model_config.use_v2_model_runner = mrv2
+    config.scheduler_config.async_scheduling = asynchronous
+    config.device_config.device_type = device
+    if enabled is not None:
+        config.additional_config = {"talker_mixed_prefill": enabled, "coalesce_kstep_refill": coalesce}
+    assert OmniARScheduler(config)._talker_mixed_prefill is expected
+
+
+@pytest.mark.parametrize(
+    ("target", "wait_ms", "async_chunk", "expected"),
+    [(4, 0, True, True), (4, 12, True, False), (4, 12, False, True), (1, 12, True, True)],
+)
+def test_mixed_prefill_respects_effective_generation_wait(mixed_talker_config, target, wait_ms, async_chunk, expected):
+    mixed_talker_config.model_config.async_chunk = async_chunk
+    mixed_talker_config.additional_config = {
+        "talker_mixed_prefill": True,
+        "generation_min_batch_size": target,
+        "generation_max_wait_ms": wait_ms,
+    }
+    scheduler = OmniARScheduler(mixed_talker_config)
+    assert scheduler._generation_max_wait_s == (wait_ms / 1000 if async_chunk else 0)
+    assert scheduler._talker_mixed_prefill is expected
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("model_config", "model_arch", "OtherTTS"),
+        ("attention_config", "backend", None),
+        ("attention_config", "backend", AttentionBackendEnum.FLASHINFER),
+        ("attention_config", "backend_per_kind", {"decoder": AttentionBackendEnum.FLASHINFER}),
+        ("parallel_config", "use_ubatching", True),
+        ("parallel_config", "tensor_parallel_size", 2),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "data_parallel_size", 2),
+        ("parallel_config", "prefill_context_parallel_size", 2),
+    ],
+)
+def test_mixed_prefill_requires_a_single_flash_talker(mixed_talker_config, section, field, value):
+    mixed_talker_config.additional_config = {"talker_mixed_prefill": True}
+    setattr(getattr(mixed_talker_config, section), field, value)
+    assert not OmniARScheduler(mixed_talker_config)._talker_mixed_prefill
+
+
+def test_talker_mixed_prefill_rejects_string(talker_config):
+    talker_config.additional_config = {"talker_mixed_prefill": "false"}
+    with pytest.raises(ValueError, match="talker_mixed_prefill"):
+        OmniARScheduler(talker_config)
+
+
+def _cached_row(sched, name, *, cached=8, length=4):
+    row = Request(
+        name, [0] * (cached + length), SamplingParams(max_tokens=64, stop_token_ids=[1]), None, resumable=True
+    )
+    row.additional_information = None
+    if cached:
+        assert sched.kv_cache_manager.allocate_slots(row, cached) is not None
+        row.num_computed_tokens = cached
+    sched.add_request(row)
+    return row
+
+
+def _complete_talker_step(sched, step, counts):
+    assert set(step.num_scheduled_tokens) == set(counts)
+    sched.update_from_output(step, _model_runner_output(list(counts), [[0] * n for n in counts.values()]))
+    for req in sched.running:
+        req.spec_token_ids = [0] * sched.num_spec_tokens
+
+
+@pytest.fixture
+def first_decode(mocker):
+    sched = _real_kstep_scheduler(mocker, num_spec_tokens=12)
+    sched._talker_mixed_prefill = True
+    sched._talker_kstep_stats = TalkerKStepStats(interval=100)
+    active = _cached_row(sched, "a")
+    _complete_talker_step(sched, sched.schedule(), {"a": 1})
+    assert active.num_computed_tokens == active.num_prompt_tokens
+    return sched, active
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(("cached", "lengths"), [(8, (3,)), (8, (4, 4)), (8, (2, 13, 5)), (0, (5, 4))])
+def test_first_decode_mixed_prefill(first_decode, enabled, cached, lengths):
+    sched, active = first_decode
+    sched._talker_mixed_prefill = enabled
+    prompts = {f"p{i}": n for i, n in enumerate(lengths)}
+    arrivals = [_cached_row(sched, name, cached=cached, length=n) for name, n in prompts.items()]
+    before = active.num_computed_tokens
+    saved_lookahead = sched.num_lookahead_tokens
+    step = sched.schedule()
+    assert sched.num_lookahead_tokens == saved_lookahead
+    width = 13 if enabled else 1
+    expected = {"a": width, **{rid: n + width - 1 for rid, n in prompts.items()}}
+    assert step.num_scheduled_tokens == expected
+    assert step.total_num_scheduled_tokens == sum(expected.values())
+    assert step.scheduled_spec_decode_tokens == (dict.fromkeys(expected, [0] * 12) if enabled else {})
+    assert (active.num_computed_tokens, active.num_in_flight_tokens) == (before + width, width)
+    for row in arrivals:
+        assert row.num_computed_tokens == row.num_prompt_tokens + width - 1
+        assert row.num_in_flight_tokens == expected[row.request_id]
+        groups = sched.kv_cache_manager.get_blocks(row.request_id).blocks
+        assert all(len(group) * sched.block_size >= row.num_computed_tokens for group in groups)
+    stats = sched._talker_kstep_stats
+    assert (stats.steps, stats.frames) == (1, width)
+    assert stats.paths == ({} if enabled else {"pre_clear": 1})
+    assert stats.fallbacks == ({} if enabled else {"mixed_prefill": 1})
+    _complete_talker_step(sched, step, dict.fromkeys(expected, width))
+    assert active.num_output_tokens == 1 + width
+    assert all(row.num_output_tokens == width for row in arrivals)
+    assert sched.schedule().num_scheduled_tokens == dict.fromkeys(["a", *prompts], 13)
+    assert sched._talker_mixed_plan is None
+
+
+@pytest.mark.parametrize("stop", [0, 1, 11, 12])
+def test_first_decode_mixed_stop_and_cancel(first_decode, stop):
+    sched, active = first_decode
+    aborted = _cached_row(sched, "b")
+    _cached_row(sched, "c", length=13)
+    step = sched.schedule()
+    assert step.num_scheduled_tokens == {"a": 13, "b": 16, "c": 25}
+    sched.finish_requests(aborted.request_id, RequestStatus.FINISHED_ABORTED)
+    tail = [0] * stop + [1]
+    outputs = sched.update_from_output(
+        step, _model_runner_output(["a", "b", "c"], [tail + [999] * (13 - len(tail)), [0] * 13, [0] * 13])
+    )
+    observed = {o.request_id: o.new_token_ids for batch in outputs.values() for o in batch.outputs}
+    assert observed == {"a": tail, "b": [], "c": [0] * 13}
+    assert aborted.status == RequestStatus.FINISHED_ABORTED
+    assert active.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert "b" not in sched.requests
+    assert [r.request_id for r in sched.running] == ["c"]
+    sched.running[0].spec_token_ids = [0] * 12
+    assert sched.schedule().num_scheduled_tokens == {"c": 13}
+
+
+@pytest.mark.parametrize("case", ["budget", "partial", "one", "inflight", "limit", "preempted", "prefix"])
+def test_first_decode_rejects_unsafe_work(first_decode, case):
+    sched, active = first_decode
+    other = _cached_row(sched, "b", cached=0 if case == "prefix" else 8, length=1 if case == "one" else 4)
+    if case == "budget":
+        sched.max_num_scheduled_tokens = 16
+    elif case == "partial":
+        active.spec_token_ids.pop()
+    elif case == "inflight":
+        active.num_in_flight_tokens = 1
+    elif case == "limit":
+        active.max_tokens = active.num_output_tokens + 12
+    elif case == "preempted":
+        other.status = RequestStatus.PREEMPTED
+    elif case == "prefix":
+        sched.vllm_config.cache_config.enable_prefix_caching = True
+    assert sched._plan_talker_mixed_prefill() is None
+    sched._drop_talker_drafts_if_prefill_pending()
+    assert active.spec_token_ids == []
+
+
+@pytest.mark.parametrize("stop", [0, 1, 11, 12])
+def test_first_decode_arrival_stops_inside_block(first_decode, stop):
+    sched, active = first_decode
+    other = _cached_row(sched, "b", length=5)
+    step = sched.schedule()
+    assert step.num_scheduled_tokens == {"a": 13, "b": 17}
+    sampled = [0] * stop + [1]
+    outputs = sched.update_from_output(step, _model_runner_output(["a", "b"], [[0] * 13, sampled]))
+    observed = {o.request_id: o.new_token_ids for batch in outputs.values() for o in batch.outputs}
+    assert observed == {"a": [0] * 13, "b": sampled}
+    assert other.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert other.num_in_flight_tokens == 0 and active.num_in_flight_tokens == 0
+    assert other.num_computed_tokens == other.num_prompt_tokens + stop
+    active.spec_token_ids = [0] * 12
+    assert sched.schedule().num_scheduled_tokens == {"a": 13}
+
+
+@pytest.mark.parametrize("limit", ["tokens", "output", "context", "kv"])
+def test_first_decode_reserves_the_entire_arrival(first_decode, limit, mocker):
+    sched, _ = first_decode
+    other = _cached_row(sched, "b", cached=8, length=25)
+    if limit == "tokens":
+        sched.max_num_scheduled_tokens = 13 + 25 + 11
+    elif limit == "output":
+        other.max_tokens = 12
+    elif limit == "context":
+        sched.max_model_len = other.num_tokens + 12
+    else:
+        mocker.patch.object(sched.kv_cache_manager.block_pool, "get_num_free_blocks", return_value=0)
+    assert sched._plan_talker_mixed_prefill() is None
+
+
+def test_first_decode_restores_lookahead_on_failure(first_decode, mocker):
+    sched, _ = first_decode
+    _cached_row(sched, "b")
+    saved = sched.num_lookahead_tokens
+    mocker.patch.object(sched.kv_cache_manager, "allocate_slots", side_effect=RuntimeError("allocation failed"))
+    with pytest.raises(RuntimeError, match="allocation failed"):
+        sched.schedule()
+    assert sched.num_lookahead_tokens == saved
+
+
+@pytest.mark.parametrize("cached", [0, 8])
+def test_first_decode_then_another_arrival_finishes_in_four_steps(first_decode, cached):
+    sched, a = first_decode
+    b = _cached_row(sched, "b", cached=cached, length=4)
+    first = sched.schedule()
+    assert first.num_scheduled_tokens == {"a": 13, "b": 16}
+    _complete_talker_step(sched, first, {"a": 13, "b": 13})
+    assert [r.num_computed_tokens - r.num_prompt_tokens for r in (a, b)] == [13, 12]
+
+    c = _cached_row(sched, "c", cached=cached, length=5)
+    second = sched.schedule()
+    assert second.num_scheduled_tokens == {"a": 13, "b": 13, "c": 17}
+    assert second.total_num_scheduled_tokens == 43
+    tails = {"a": [0] * 11 + [1], "b": [0] * 12 + [1], "c": [0] * 13}
+    outputs = sched.update_from_output(second, _model_runner_output(list(tails), list(tails.values())))
+    assert {o.request_id: o.new_token_ids for group in outputs.values() for o in group.outputs} == tails
+    assert all(r.num_in_flight_tokens == 0 for r in (a, b, c))
+    assert all(r.status == RequestStatus.WAITING_FOR_STREAMING_REQ for r in (a, b))
+
+    c.spec_token_ids = [0] * 12
+    final = sched.schedule()
+    assert final.num_scheduled_tokens == {"c": 13}
+    last = [0] * 12 + [1]
+    response = sched.update_from_output(final, _model_runner_output(["c"], [last]))
+    assert [o.new_token_ids for group in response.values() for o in group.outputs] == [last]
+    assert not sched.schedule().num_scheduled_tokens
+    stats = sched._talker_kstep_stats
+    assert (stats.steps, stats.frames) == (3, 39)
+    assert not stats.fallbacks and not stats.paths
+
+
+@pytest.fixture
+def mixed_pair(mocker):
+    sched = _real_kstep_scheduler(mocker, num_spec_tokens=12)
+    sched._talker_mixed_prefill = False
+    sched._talker_kstep_stats = TalkerKStepStats(interval=100)
+    a = _cached_row(sched, "a")
+    _complete_talker_step(sched, sched.schedule(), {"a": 1})
+    b = _cached_row(sched, "b")
+    first = sched.schedule()
+    assert first.num_scheduled_tokens == {"a": 1, "b": 4}
+    _complete_talker_step(sched, first, {"a": 1, "b": 1})
+    second = sched.schedule()
+    assert second.num_scheduled_tokens == {"a": 13, "b": 13}
+    _complete_talker_step(sched, second, {"a": 13, "b": 13})
+    assert [r.num_computed_tokens - r.num_prompt_tokens for r in (a, b)] == [14, 13]
+    sched._talker_mixed_prefill = True
+    return sched, a, b
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("lengths", [(4,), (13,), (4, 17)])
+def test_mixed_prefill_keeps_admission_and_decode_accounting(mixed_pair, enabled, lengths):
+    sched, a, b = mixed_pair
+    sched._talker_mixed_prefill = enabled
+    prompts = dict(zip("cd", lengths))
+    incoming = [_cached_row(sched, rid, length=n) for rid, n in prompts.items()]
+    before = {r.request_id: r.num_computed_tokens for r in (a, b, *incoming)}
+    width = 13 if enabled else 1
+    expected = {"a": width, "b": width, **{rid: n + width - 1 for rid, n in prompts.items()}}
+    step = sched.schedule()
+    assert step.num_scheduled_tokens == expected
+    assert step.total_num_scheduled_tokens == sum(expected.values())
+    assert step.scheduled_spec_decode_tokens == (dict.fromkeys(expected, [0] * 12) if enabled else {})
+    for r in (a, b, *incoming):
+        assert r in sched.running
+        assert r.num_computed_tokens == before[r.request_id] + expected[r.request_id]
+        assert r.num_in_flight_tokens == expected[r.request_id]
+    stats = sched._talker_kstep_stats
+    assert (stats.steps, stats.frames) == (3, 14 + width)
+    assert stats.paths == {"pre_clear": 1 if enabled else 2}
+    assert stats.fallbacks == {"mixed_prefill": 1 if enabled else 2}
+
+    tails = {"a": [0] * 10 + [1], "b": [0] * 11 + [1]}
+    observed: dict[str, list[int]] = {rid: [] for rid in expected}
+    for _ in range(1 if enabled else 2):
+        samples = {}
+        for rid, n in step.num_scheduled_tokens.items():
+            if rid in tails:
+                rest = tails[rid][len(observed[rid]) :]
+                samples[rid] = (rest + [999] * n)[:n]
+            else:
+                samples[rid] = [0] * (13 if enabled or observed[rid] else 1)
+        result = sched.update_from_output(step, _model_runner_output(list(samples), list(samples.values())))
+        for batch in result.values():
+            for output in batch.outputs:
+                observed[output.request_id].extend(output.new_token_ids)
+        for req in sched.running:
+            req.spec_token_ids = [0] * sched.num_spec_tokens
+        step = sched.schedule()
+    assert all(observed[rid] == tail for rid, tail in tails.items())
+    assert all(r.status == RequestStatus.WAITING_FOR_STREAMING_REQ for r in (a, b))
+    assert all(observed[rid] == [0] * (13 if enabled else 14) for rid in prompts)
+    assert step.num_scheduled_tokens == dict.fromkeys(prompts, 13)
+    assert sched._talker_mixed_plan is None
+
+
+@pytest.mark.parametrize("change", ["partial_prompt", "partial_draft", "undrafted", "wrong_request", "prompt_draft"])
+def test_mixed_prefill_rechecks_actual_spans_before_booking(mixed_pair, change):
+    sched, _, _ = mixed_pair
+    _cached_row(sched, "c")
+    sched._talker_mixed_plan = sched._plan_talker_mixed_prefill()
+    assert sched._talker_mixed_plan is not None
+    spans = {"a": 13, "b": 13, "c": 4}
+    drafts = {"a": [0] * 12, "b": [0] * 12}
+    if change == "partial_prompt":
+        spans["c"] = 2
+    elif change == "partial_draft":
+        spans["b"] -= 1
+        drafts["b"].pop()
+    elif change == "undrafted":
+        del drafts["b"]
+        spans["b"] = 1
+    elif change == "wrong_request":
+        spans["d"] = spans.pop("c")
+    else:
+        drafts["c"] = [0] * 12
+        spans["c"] += 12
+    output = SimpleNamespace(
+        num_scheduled_tokens=spans, scheduled_spec_decode_tokens=drafts, total_num_scheduled_tokens=sum(spans.values())
+    )
+    reason = sched._enforce_kstep_span_uniformity(output)
+    assert reason == ("post_prompt" if change == "prompt_draft" else "post_rewrite")
+    assert spans == {"a": 1, "b": 1, "d" if change == "wrong_request" else "c": 2 if change == "partial_prompt" else 4}
+    assert not drafts
+    assert output.total_num_scheduled_tokens == sum(spans.values())
+
+
+@pytest.mark.parametrize("reason", ["context", "budget", "draft", "one", "stale", "preempted", "offset", "fresh", "kv"])
+def test_mixed_prefill_unsafe_span_keeps_guards(mixed_pair, reason, mocker):
+    sched, a, _ = mixed_pair
+    c = _cached_row(sched, "c", length=1 if reason == "one" else 4)
+    if reason == "context":
+        sched.max_model_len = a.num_tokens + 12
+    elif reason == "budget":
+        sched.max_num_scheduled_tokens = 29
+    elif reason == "draft":
+        a.spec_token_ids = []
+    elif reason == "offset":
+        a.num_prompt_tokens += 1
+    elif reason == "stale":
+        c.num_stale_output_tokens = 1
+    elif reason == "preempted":
+        c.status = RequestStatus.PREEMPTED
+    elif reason == "fresh":
+        sched.vllm_config.cache_config.enable_prefix_caching = True
+        _cached_row(sched, "d", cached=0)
+    elif reason == "kv":
+        mocker.patch.object(sched.kv_cache_manager.block_pool, "get_num_free_blocks", return_value=1)
+    assert sched._plan_talker_mixed_prefill() is None
+    sched._drop_talker_drafts_if_prefill_pending()
+    assert not any(r.spec_token_ids for r in sched.running)
+
+
+@pytest.mark.parametrize("remaining", [1, 12, 13])
+def test_mixed_prefill_respects_output_budget(mixed_pair, remaining):
+    sched, a, _ = mixed_pair
+    _cached_row(sched, "c")
+    a.max_tokens = a.num_output_tokens + remaining
+    width = 13 if remaining == 13 else 1
+    assert sched.schedule().num_scheduled_tokens == {"a": width, "b": width, "c": 4 + width - 1}
+
+
+def test_cancel_continuation_in_mixed_step(mixed_pair):
+    sched, _, _ = mixed_pair
+    c = _cached_row(sched, "c")
+    step = sched.schedule()
+    assert step.num_scheduled_tokens == {"a": 13, "b": 13, "c": 16}
+    sched.finish_requests(c.request_id, RequestStatus.FINISHED_ABORTED)
+    _complete_talker_step(sched, step, {"a": 13, "b": 13, "c": 13})
+    assert c not in sched.running and c.request_id not in sched.requests
+    assert sched.schedule().num_scheduled_tokens == {"a": 13, "b": 13}
 
 
 @pytest.mark.parametrize("stage", ["llm", "tts"])

@@ -793,6 +793,34 @@ Stage 2 enables the three-code silence prefix and turn-start smoothing
 by default. For checkpoints trained with the earlier empty-buffer policy,
 set `additional_config.tts_silence_prefix` to `false` on that stage.
 
+#### Experimental mixed Talker prefill
+
+Set `additional_config.talker_mixed_prefill` to `true` on stage 1 to try
+this policy with the MiniCPM-o 5.5 audio profile. It defaults to `false`.
+It requires synchronous duplex decoding on one CUDA Talker worker with
+MRv2 and an explicit `FLASH_ATTN` backend. Per-kind attention overrides,
+microbatching, refill coalescing or generation coalescing disable it.
+
+When all active decoders have complete drafts, the scheduler checks
+that every ready prompt can finish and that each request has room for
+K frames. The worker processes the first P-1 positions of each prompt
+of length P. Its last embedding then generates the first frame in a
+shared K-frame loop alongside the decoders. The scheduler reserves K-1
+extra KV positions per prompt for feedback. Sampling and early stops
+remain per request. Partial drafts, single-token prompts, prefix caching
+and insufficient capacity retain the existing guards.
+
+A successful mixed step counts as one K-step in the diagnostics below.
+Measure time to the first audio packet as well as the number of steps.
+A wider step changes when each session reaches the vocoder.
+
+For repeated short prompts, set `additional_config.talker_prefill_graphs`
+to `true` on stage 1. This optional cache uses the CUDA backbone graph
+profile and is independent of the scheduling policy. It replays only the
+Talker backbone, leaving sampling and stop checks outside the graph.
+It accepts up to eight rows and 64 query tokens per batch. New layouts
+run eagerly before capture, and the cache holds up to 24 layouts.
+
 #### Talker decode diagnostics
 
 For MiniCPM-o 4.5 or 5.5 with multi-frame decoding, set

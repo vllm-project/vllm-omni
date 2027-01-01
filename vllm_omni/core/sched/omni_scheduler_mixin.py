@@ -58,7 +58,7 @@ from vllm_omni.data_entry_keys import (
 from vllm_omni.distributed.omni_connectors.utils.config import stage_receives_chunks
 from vllm_omni.engine import AdditionalInformationPayload, OmniEngineCoreOutput
 from vllm_omni.engine.serialization import serialize_additional_information
-from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import talker_kstep_frames
+from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import CONTINUE_TOKEN_ID, talker_kstep_frames
 from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
 
 logger = init_logger(__name__)
@@ -276,8 +276,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         upstream books computed/in-flight tokens. Static graphs and NPU keep
         the full-or-single-frame guard above.
 
-        Rows wider than 1 without drafts are prefill/extend rows; they may
-        only coexist with single-frame decode rows, so any drafts go.
+        Undrafted prompt rows require single-frame decode peers unless the
+        CUDA runner can execute the exact mixed plan selected before scheduling.
         """
         if not self._talker_kstep_armed():
             return None
@@ -300,6 +300,20 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             spec_tokens.clear()
             scheduler_output.total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
             return "post_prompt"
+        plan = getattr(self, "_talker_mixed_plan", None)
+        if plan is not None:
+            widths, decode = plan
+            if (
+                num_scheduled_tokens == widths
+                and spec_tokens.keys() == decode
+                and self.num_lookahead_tokens >= self.num_spec_tokens
+                and all(len(drafts) + 1 == widths[rid] for rid, drafts in spec_tokens.items())
+            ):
+                for rid in widths.keys() - decode:
+                    spec_tokens[rid] = [CONTINUE_TOKEN_ID] * self.num_spec_tokens
+                    num_scheduled_tokens[rid] += self.num_spec_tokens
+                    scheduler_output.total_num_scheduled_tokens += self.num_spec_tokens
+                return None
         dynamic_lookup = getattr(self, "dynamic_sd_lookup", None)
         vllm_config = getattr(self, "vllm_config", None)
         device_config = getattr(vllm_config, "device_config", None)

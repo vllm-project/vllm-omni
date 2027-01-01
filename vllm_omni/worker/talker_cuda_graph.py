@@ -8,13 +8,17 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 
 from vllm_omni.platforms.interface import pause_gc_during_capture
+
+if TYPE_CHECKING:
+    from vllm.forward_context import ForwardContext
+    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
 NARROW_STATS: dict[str, int] = {}
@@ -600,6 +604,134 @@ def run_cuda_fused_step(
     return output, stops.clone()
 
 
+@dataclass(frozen=True)
+class MixedTalkerStep:
+    """Split [old decode K, prompt P + K - 1, ...] into prefixes and uniform K-frame rows.
+
+    The last prompt embedding is frame zero. Its KV slot, and all feedback
+    slots after it, belong to the frame loop, never to the prefix forward.
+    """
+
+    frames: int
+    decode_rows: int
+    spans: list[tuple[int, int]]
+
+    @classmethod
+    def from_batch(cls, batch: InputBatch, frames: int) -> MixedTalkerStep:
+        n = batch.num_reqs
+        prefill = batch.is_prefilling_np[:n].tolist()
+        rows = prefill.count(False)
+        if not 0 < rows < n or prefill != [False] * rows + [True] * (n - rows):
+            raise ValueError("Mixed Talker requires decode before prefill")
+        spans = []
+        for i in range(n):
+            start, end = map(int, batch.query_start_loc_np[i : i + 2])
+            pending = int(batch.prefill_len_np[i]) - int(batch.num_computed_prefill_tokens_np[i])
+            prefix = pending - 1 if prefill[i] else 0
+            if (
+                (prefill[i] and prefix < 1)
+                or end - start != frames + prefix
+                or batch.num_draft_tokens_per_req[i] != frames - 1
+            ):
+                raise ValueError("Mixed Talker requires a complete prompt and K controls per request")
+            spans.append((start, end))
+        return cls(frames, rows, spans)
+
+    @property
+    def prefix_lengths(self) -> list[int]:
+        return [end - start - self.frames for start, end in self.spans[self.decode_rows :]]
+
+    def preprocess_batch(self, batch: InputBatch, control_id: int) -> InputBatch:
+        sizes = batch.num_scheduled_tokens.copy()
+        for i, (_, end) in enumerate(self.spans):
+            if i >= self.decode_rows:
+                batch.input_ids[end - self.frames + 1 : end].fill_(control_id)
+                sizes[i] -= self.frames - 1
+        return replace(batch, num_scheduled_tokens=sizes)
+
+    def prefixes(self, tensor: torch.Tensor) -> torch.Tensor:
+        return torch.cat([tensor[a : b - self.frames] for a, b in self.spans[self.decode_rows :]])
+
+    def blocks(self, tensor: torch.Tensor) -> torch.Tensor:
+        return torch.cat([tensor[b - self.frames : b] for _, b in self.spans])
+
+    def restore_hidden(self, prefix: torch.Tensor, decoded: torch.Tensor) -> torch.Tensor:
+        rows = list(decoded.split(self.frames))
+        pieces = prefix.split(self.prefix_lengths)
+        parts = [decoded[: self.decode_rows * self.frames]]
+        for head, block in zip(pieces, rows[self.decode_rows :], strict=True):
+            parts.extend((head, block))
+        return torch.cat(parts)
+
+    def contexts(self, context: ForwardContext) -> tuple[ForwardContext, ForwardContext]:
+        from vllm.forward_context import BatchDescriptor
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+        if context.dp_metadata is not None or context.ubatch_slices or not isinstance(context.attn_metadata, dict):
+            raise ValueError("Mixed Talker prefill requires a single local attention batch")
+        rows, n, k = self.decode_rows, len(self.spans), self.frames
+        tokens = sum(self.prefix_lengths)
+        groups: dict[int, tuple[FlashAttentionMetadata, FlashAttentionMetadata]] = {}
+        heads, blocks = {}, {}
+        for name, item in context.attn_metadata.items():
+            if (
+                not isinstance(item, FlashAttentionMetadata)
+                or item.causal is not True
+                or item.max_dcp_context_kv_len
+                or item.rswa_prefix_lens is not None
+                or getattr(item, "mm_prefix_query_range_tensor", getattr(item, "mm_prefix_range_tensor", None))
+                is not None
+                or getattr(item, "use_cascade", False)
+                or getattr(item, "local_attn_metadata", None) is not None
+            ):
+                raise ValueError("Mixed Talker prefill requires causal FlashAttention")
+            if id(item) not in groups:
+                loc = item.query_start_loc
+                offsets = torch.arange(n + 1, dtype=loc.dtype, device=loc.device) * k
+                head = replace(
+                    item,
+                    num_actual_tokens=tokens,
+                    max_query_len=max(self.prefix_lengths),
+                    query_start_loc=loc[rows : n + 1] - offsets[rows:],
+                    seq_lens=item.seq_lens[rows:n] - k,
+                    block_table=item.block_table[rows:n],
+                    slot_mapping=self.prefixes(item.slot_mapping),
+                    num_decode_reqs=0,
+                    num_decode_tokens=0,
+                    num_prefill_reqs=n - rows,
+                    num_prefill_tokens=tokens,
+                    scheduler_metadata=None,
+                )
+                block = replace(
+                    item,
+                    num_actual_tokens=n * k,
+                    max_query_len=k,
+                    query_start_loc=offsets,
+                    seq_lens=item.seq_lens[:n],
+                    block_table=item.block_table[:n],
+                    slot_mapping=self.blocks(item.slot_mapping),
+                    num_decode_reqs=n,
+                    num_decode_tokens=n * k,
+                    num_prefill_reqs=0,
+                    num_prefill_tokens=0,
+                    scheduler_metadata=None,
+                )
+                groups[id(item)] = head, block
+            heads[name], blocks[name] = groups[id(item)]
+
+        def view(meta: dict[str, FlashAttentionMetadata], count: int) -> ForwardContext:
+            return replace(
+                context,
+                attn_metadata=meta,
+                slot_mapping={name: item.slot_mapping for name, item in meta.items()},
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                batch_descriptor=BatchDescriptor(num_tokens=count),
+                is_padding=None,
+            )
+
+        return view(heads, tokens), view(blocks, n * k)
+
+
 def begin_cuda_narrow_step(
     *,
     forward_context: Any,
@@ -644,6 +776,9 @@ def begin_cuda_narrow_step(
         if not isinstance(m.causal, bool) or not m.causal:
             _decline(f"attention-layout:causal:{group}")
             return None
+        if m.block_table.shape[0] < rows:
+            _decline(f"attention-layout:block-table:{group}")
+            return None
         if m.seq_lens.numel() < rows:
             _decline(f"attention-layout:seq-len:{group}")
             return None
@@ -666,7 +801,7 @@ def begin_cuda_narrow_step(
             (
                 name,
                 aliases[name],
-                tuple(m.block_table.shape),
+                tuple(m.block_table.shape[1:]),
                 m.block_table.dtype,
                 m.seq_lens.dtype,
                 m.slot_mapping.dtype,
