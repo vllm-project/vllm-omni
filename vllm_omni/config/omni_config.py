@@ -718,6 +718,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     scheduling_metadata_adapter: str | None = None
     scheduler_window_policy: str | None = None
     supports_local_pd_rotation: bool = False
+    supports_parallel_graph_warmup: bool = False
     # Upstream ModelConfig inputs that users pass as global CLI flags.
     served_model_name: str | list[str] | None = None
     allowed_local_media_path: str | None = None
@@ -1735,6 +1736,7 @@ _DIFFUSION_ENGINE_ADAPTER_METADATA_FIELDS = frozenset(
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
         "supports_local_pd_rotation",
+        "supports_parallel_graph_warmup",
         "session_mode",
     }
 )
@@ -2432,6 +2434,7 @@ def _build_model_config(
     kwargs["scheduling_metadata_adapter"] = topology.scheduling_metadata_adapter
     kwargs["scheduler_window_policy"] = topology.scheduler_window_policy
     kwargs["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(topology)
+    kwargs["supports_parallel_graph_warmup"] = pipeline.allows_parallel_graph_warmup(topology)
     if "model_arch" not in kwargs:
         kwargs["model_arch"] = topology.model_arch or pipeline.model_arch or None
     if "trust_remote_code" not in kwargs and deploy.trust_remote_code is not None:
