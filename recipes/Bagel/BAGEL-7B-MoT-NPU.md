@@ -138,8 +138,12 @@ python examples/offline_inference/image_to_image/image_edit.py \
   --output /tmp/bagel_img2img.png
 ```
 
-`--seed` makes generation reproducible. On the verified stack the same seed
-produces byte-identical PNGs across runs.
+`--seed` makes generation reproducible. On the verified stack, two 1024x1024
+`TORCH_SDPA` text-to-image runs with seed 42 and 10 requested inference steps
+produce byte-identical PNGs. The image-to-image path is not guaranteed
+byte-identical across runs: its conditioning image is VAE-encoded with a
+stochastic sample (`DiagonalGaussian` / `torch.randn_like`) **before** `--seed`
+is applied, so two runs with the same seed can differ.
 
 ## Attention backend
 
@@ -154,35 +158,42 @@ Select explicitly for benchmarking or reproducibility:
 export DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA   # or FLASH_ATTN
 ```
 
-Both backends agree: on 1024x1024 / 10 steps / seed 42 the two outputs are
-byte-identical (MAE 0/255, full-image correlation 1.0000).
+Both backends agree: on 1024x1024 / 10 requested steps / seed 42 the two outputs
+are byte-identical (MAE 0/255, full-image correlation 1.0000).
 
 ## Benchmarks (Atlas 800I A2, 1x 910B3)
 
-Offline generation wall time, batch size 1; model load is ~27.5 GiB and ~16 s.
-Single-stage topology, BF16, verified on the 0.30.0 pins above (vLLM-Omni
-checkout `a8576cc`, measured 2026-12-21). The timing column is the examples'
-`Total generation time`, i.e. the wall time of the `omni.generate()` call
-**excluding** model load and PNG writing; it is not a denoise-only measurement.
+Offline generation wall time, batch size 1; model load is 27.4897 GiB and
+10.76–13.96 s (`Model loading took`, median 11.60 s). Single-stage topology,
+BF16, verified on the 0.30.0 pins above (vLLM-Omni checkout `a8576cc`, measured
+2026-12-21). The timing column is the examples' reported **total generation
+time**: the example timer starts before prompt and sampling setup and stops
+after generation, so it includes that setup plus `omni.generate()` and
+**excludes** model load and PNG writing; it is not a denoise-only measurement.
+The `Steps` column is the requested `--num-inference-steps` value; BAGEL drops
+the terminal timestep, so N requested steps perform N-1 Euler updates.
 Peak memory is the allocator peak reserved memory (`OmniRequestOutput.peak_memory_mb`,
 `max_memory_reserved() / 1024**2`) in MiB, not total device HBM usage; the `—`
-entry (I2I peak memory) was not captured in this run. Runs are reproducible with
-the commands and `--seed` above; sample outputs and raw run records are
-available in the
+entry (I2I peak memory) was not captured in this run. The two T2I runs are
+reproducible with the commands and `--seed` above; sample outputs and raw run
+records are available in the
 [evidence branch](https://github.com/hereisaway/vllm-omni/tree/2013de8eaed7adfed79fbc37bd026664c091321a/evidence/bagel-7b-mot-ascend-npu).
 
-| Task | Resolution | Steps | Backend | Offline gen. wall time | s/step | Peak reserved memory |
-| --- | --- | --- | --- | --- | --- | --- |
-| T2I | 512x512 | 4 | SDPA | 1.22 s | 0.31 | 30,096 MiB |
-| T2I | 1024x1024 | 10 | SDPA | 10.90 s | 1.09 | 32,390 MiB |
-| T2I | 1024x1024 | 10 | FLASH_ATTN | 10.65 s | 1.06 | 32,390 MiB |
-| T2I | 1024x1024 | 50 | SDPA | 54.88 s | 1.10 | 32,390 MiB |
-| I2I | 512x512 | 10 | SDPA | 7.13 s | 0.71 | — |
+| Task | Resolution | Steps (`--num-inference-steps`) | Backend | Example-reported total generation time | Peak reserved memory |
+| --- | --- | --- | --- | --- | --- |
+| T2I | 512x512 | 4 | SDPA | 1.22 s | 30,096 MiB |
+| T2I | 1024x1024 | 10 | SDPA | 10.90 s | 32,390 MiB |
+| T2I | 1024x1024 | 10 | FLASH_ATTN | 10.65 s | 32,390 MiB |
+| T2I | 1024x1024 | 50 | SDPA | 54.88 s | 32,390 MiB |
+| I2I | 512x512 | 10 | SDPA | 7.13 s | — |
 
 ## Verification
 
 - Weight loading keeps 1467/1467 tensors (no shape mismatch).
-- Two runs with the same `--seed` produce byte-identical images (sha256 match).
+- Two 1024x1024 `TORCH_SDPA` text-to-image runs with seed 42 and 10 requested
+  inference steps produce byte-identical images (sha256 match); the
+  image-to-image path is not guaranteed byte-identical because its conditioning
+  image is VAE-encoded stochastically before `--seed` is applied.
 - `TORCH_SDPA` and `FLASH_ATTN` outputs are byte-identical on the verified
   stack (MAE 0/255, correlation 1.0000, computed by a pixel-wise comparison of
   the two output PNGs generated with the same seed).
