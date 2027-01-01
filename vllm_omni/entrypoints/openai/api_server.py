@@ -1806,6 +1806,7 @@ def _unsupported_api_response(raw_request: Request, api_name: str) -> JSONRespon
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+        HTTPStatus.GATEWAY_TIMEOUT.value: {"model": ErrorResponse},
     },
 )
 @with_cancellation
@@ -1838,6 +1839,8 @@ async def create_speech(request: OpenAICreateSpeechRequest, raw_request: Request
         return result
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
+    except OmniRequestError as exc:
+        return _create_speech_error_json_response(exc.message, err_type=exc.error_type, status_code=exc.status_code)
     except Exception as e:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(e)) from e
 

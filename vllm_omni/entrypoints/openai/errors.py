@@ -51,11 +51,7 @@ def _create_speech_error_json_response(
     message: str,
     *,
     err_type: str = "BadRequestError",
-    status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
+    status_code: HTTPStatus | int = HTTPStatus.BAD_REQUEST,
 ) -> JSONResponse:
-    err = create_error_response(
-        message=message,
-        err_type=err_type,
-        status_code=status_code,
-    )
+    err = create_error_response(message=message, err_type=err_type)
     return _error_response_to_json_response(err, status_code=status_code)

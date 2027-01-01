@@ -1953,6 +1953,20 @@ async def test_wire_close_of_an_idle_session_still_emits_session_closed() -> Non
 # --------------------------------------------------------------------------- #
 
 
+async def test_reaper_loop_continues_after_asyncio_timeouts(mocker) -> None:
+    class LegacyAsyncioTimeoutError(Exception):
+        pass
+
+    shutdown = mocker.Mock(spec=asyncio.Event)
+    shutdown.is_set.side_effect = [False, False, True]
+    shutdown.wait.side_effect = LegacyAsyncioTimeoutError
+    async with Harness.create() as harness:
+        mocker.patch.object(session_manager_module, "asyncio", wraps=asyncio, TimeoutError=LegacyAsyncioTimeoutError)
+        reap = mocker.patch.object(harness.manager, "reap_expired")
+        await harness.manager.reaper_loop(shutdown)
+        assert reap.await_count == 2
+
+
 async def test_reaper_loop_waits_between_ticks() -> None:
     """The loop paces itself; it does not spin on the expiry check.
 

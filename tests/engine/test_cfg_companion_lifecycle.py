@@ -15,6 +15,7 @@ longer complete.
 from __future__ import annotations
 
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -90,6 +91,7 @@ class _FakePool:
         self.final_output = False
         self.stage_vllm_config = None
         self.stage_client = SimpleNamespace(requires_multimodal_data=False, custom_process_input_func=None)
+        self.clients = [self.stage_client]
         self.aborted: list[list[str]] = []
         self.submitted: list[str] = []
 
@@ -124,6 +126,8 @@ def _make_orchestrator(num_stages: int = 2) -> Orchestrator:
     orch.output_async_queue = asyncio.Queue()
     orch.async_chunk = False
     orch.duplex_control_plane = None
+    orch._stage_input_processors = {}
+    orch._prompt_processing_lock = threading.RLock()
     orch._pd_kv_params = {}
     orch._pd_pair = None
     orch._running_counter = None

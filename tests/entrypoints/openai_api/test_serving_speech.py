@@ -8045,6 +8045,27 @@ class TestSpeechRequestErrors:
             )
         return OmniClientError("Too many requests", status_code=429, error_type="RateLimitError")
 
+    @pytest.mark.parametrize("stream_format", [None, "sse"])
+    def test_speech_route_preserves_raised_request_error(self, mocker, request_error, stream_format):
+        app = FastAPI()
+        handler = mocker.Mock(spec=OmniOpenAIServingSpeech)
+        handler.create_speech.side_effect = request_error
+        app.state.openai_serving_speech = handler
+        app.add_api_route("/v1/audio/speech", api_server_module.create_speech, methods=["POST"])
+
+        response = TestClient(app).post(
+            "/v1/audio/speech",
+            json={"input": "Hello", "response_format": "pcm", "stream_format": stream_format},
+        )
+
+        assert response.status_code == request_error.status_code, response.text
+        assert response.json()["error"] == {
+            "message": request_error.message,
+            "type": request_error.error_type,
+            "param": None,
+            "code": request_error.status_code,
+        }
+
     @pytest.mark.parametrize("stream_format", [None, "sse", "audio"])
     def test_speech_request_error_before_response(self, test_app, mocker, request_error, stream_format):
         server = test_app.state.openai_serving_speech
@@ -8100,7 +8121,8 @@ class TestSpeechRequestErrors:
 
     @pytest.mark.parametrize("partial_audio", [False, True])
     @pytest.mark.parametrize("status_code", [504, 429, 500])
-    def test_sse_error_metadata(self, test_app, mocker, partial_audio, status_code):
+    @pytest.mark.parametrize("stream_args", [{"stream_format": "sse"}, {"stream": True}], ids=["sse", "stream"])
+    def test_sse_error_metadata(self, test_app, mocker, partial_audio, status_code, stream_args):
         server = test_app.state.openai_serving_speech
         server._adapter = None
         server._tts_model_type = None
@@ -8127,10 +8149,11 @@ class TestSpeechRequestErrors:
         app.state.openai_serving_speech = server
         app.add_api_route("/v1/audio/speech", api_server_module.create_speech, methods=["POST"])
         response = TestClient(app).post(
-            "/v1/audio/speech", json={"input": "Hello", "stream_format": "sse", "response_format": "pcm"}
+            "/v1/audio/speech", json={"input": "Hello", "response_format": "pcm", **stream_args}
         )
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
+        assert response.text.count("event: speech.audio.error\n") == 1
         events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
         assert [event["type"] for event in events] == (
             (["speech.audio.delta"] if partial_audio else []) + ["speech.audio.error"]
