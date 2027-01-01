@@ -119,7 +119,7 @@ def _scatter_routes(
     tl.store(REVERSE_INDICES + route, tl.where(active, destination, -1), valid)
 
 
-def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
+def dispatch(indices: Tensor, num_experts: int, *, native_g16: bool = False) -> ExpertRouting:
     """Group accelerator int32/int64 top-k IDs into a fixed-size expert-major buffer."""
     if (
         indices.ndim != 2
@@ -135,9 +135,10 @@ def dispatch(indices: Tensor, num_experts: int) -> ExpertRouting:
     tokens, top_k = indices.shape
     routes = tokens * top_k
     if indices.device.type == "npu":
-        from vllm_omni.platforms.npu.models.vidu_s3 import dispatch_expert_routes
+        from vllm_omni.platforms.npu.models.vidu_s3 import dispatch_expert_routes, dispatch_expert_routes_fused
 
-        return ExpertRouting(*dispatch_expert_routes(indices, num_experts, expert_tile_rows(routes, num_experts)))
+        routes_fn = dispatch_expert_routes_fused if native_g16 else dispatch_expert_routes
+        return ExpertRouting(*routes_fn(indices, num_experts, expert_tile_rows(routes, num_experts)))
     counts = torch.zeros(num_experts, device=indices.device, dtype=torch.int32)
     cursors = torch.empty_like(counts)
     row_offsets = torch.empty(num_experts + 1, device=indices.device, dtype=torch.int32)
