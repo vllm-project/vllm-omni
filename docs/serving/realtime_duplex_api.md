@@ -811,7 +811,10 @@ Each fallback increments one reason in `fallbacks` and one path in
 unprocessed prompt tokens alongside a single-frame decode. A width of
 two alone does not establish prefill. Other reasons are `prefill_pending`
 (a prefill guard cleared drafts but no prompt joined), `context_limit`,
-`span_mismatch` and `no_drafts`.
+`span_mismatch` and `no_drafts`. A KV-holding request waiting for
+streaming input does not trigger the guard. Once runnable, a resumed
+decode near the context limit can trigger `prefill_pending` even if
+it has no prompt tokens left to process.
 
 `pre_clear` means a scheduled decode row lost nonempty drafts before
 scheduling. `post_prompt` is the resumed-prompt guard, which returns

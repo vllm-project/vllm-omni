@@ -122,9 +122,15 @@ def test_flashinfer_requires_immutable_u8(monkeypatch):
     with pytest.raises(ValueError, match="requires SM100"):
         weight_loading.validate_flashinfer_moe(config, "nvfp4")
     device.major = 12
+    monkeypatch.delenv("MAGI2_NVFP4_PROTECT_NONVIDEO", raising=False)
     weight_loading.validate_flashinfer_moe(config, "nvfp4")
     weight_loading.validate_flashinfer_moe(config, "mxfp8")
+    monkeypatch.setenv("MAGI2_NVFP4_PROTECT_NONVIDEO", "1")
+    with pytest.raises(ValueError, match="W4A16 requires SM100"):
+        weight_loading.validate_flashinfer_moe(config, "nvfp4")
+    weight_loading.validate_flashinfer_moe(config, "fp8")
     device.major = 10
+    weight_loading.validate_flashinfer_moe(config, "nvfp4")
     weight_loading.validate_flashinfer_moe(config, "mxfp8")
     with pytest.raises(ValueError, match="expert precision"):
         weight_loading.validate_flashinfer_moe(config, "int8")
@@ -159,3 +165,73 @@ def test_diffusion_fp8_keeps_native_weights():
     config = SimpleNamespace(quantization_config=build_quant_config({"method": "fp8"}))
     assert weight_loading.flashinfer_precision(config) is None
     assert weight_loading._online_experts(config.quantization_config) == "fp8"
+
+
+@pytest.fixture
+def nvfp4_experts(monkeypatch):
+    from vllm_omni.diffusion.models.magi2.layers.cuda import protected_nvfp4
+
+    def prepare(gate, up, down, router, *, quantization):
+        assert quantization == "nvfp4"
+        return SimpleNamespace(router3=router, experts=())
+
+    def run(x, packed, bias, *, top_k, route_scale):
+        assert len(x) > 0
+        return x + 1
+
+    def protected(x, probs, ids):
+        assert len(x) > 0 and (probs, ids) == (2, 3)
+        return x + 2
+
+    monkeypatch.setattr(flashinfer_moe, "require_flashinfer", lambda: (prepare, run))
+    monkeypatch.setattr(protected_nvfp4, "ProtectedExperts", lambda gate, up, down: protected)
+    return lambda: flashinfer_moe.FlashInferExperts(_bank(), "nvfp4")
+
+
+@pytest.mark.parametrize("video_rows", [0, 2, 4])
+def test_nvfp4_protects_nonvideo_suffix(monkeypatch, nvfp4_experts, video_rows):
+    monkeypatch.setenv("MAGI2_NVFP4_PROTECT_NONVIDEO", "1")
+    experts = nvfp4_experts()
+    x = torch.arange(32, dtype=torch.bfloat16).view(4, 2, 4)
+
+    def route(other):
+        assert len(other) > 0 and torch.equal(other, x[video_rows:])
+        return 2, 3
+
+    out = experts(x, video_rows=video_rows, route=route)
+    assert torch.equal(out, torch.cat((x[:video_rows] + 1, x[video_rows:] + 2)))
+
+
+def test_nvfp4_video_rows_validation_and_default(monkeypatch, nvfp4_experts):
+    x = torch.zeros(4, 2, 4, dtype=torch.bfloat16)
+    monkeypatch.delenv("MAGI2_NVFP4_PROTECT_NONVIDEO", raising=False)
+    default = nvfp4_experts()
+    assert default.protected is None and torch.equal(default(x), x + 1)
+
+    monkeypatch.setenv("MAGI2_NVFP4_PROTECT_NONVIDEO", "1")
+    experts = nvfp4_experts()
+    for rows in (None, -1, len(x) + 1):
+        with pytest.raises(ValueError):
+            experts(x, video_rows=rows, route=lambda _: (2, 3))
+
+    with pytest.raises(ValueError, match="local router"):
+        experts(x, video_rows=2)
+
+
+def test_mixed_route_after_packing(monkeypatch, nvfp4_experts):
+    monkeypatch.setenv("MAGI2_NVFP4_PROTECT_NONVIDEO", "1")
+    monkeypatch.setattr(model, "_optimized_kernels_enabled", lambda _: True)
+    bank = _bank()
+    x = torch.arange(32, dtype=torch.bfloat16).view(4, 2, 4)
+    weight_loading.prepare_flashinfer_moe(bank, "nvfp4")
+    assert not hasattr(bank, "W_gate_up") and not hasattr(bank, "W_down")
+    seen = []
+
+    def route(tail):
+        seen.append(tail)
+        return 2, 3
+
+    monkeypatch.setattr(bank, "_route", route)
+    out = bank._local_experts(x, video_rows=3)
+    assert torch.equal(out, torch.cat((x[:3] + 1, x[3:] + 2)))
+    assert len(seen) == 1 and torch.equal(seen[0], x[3:])
