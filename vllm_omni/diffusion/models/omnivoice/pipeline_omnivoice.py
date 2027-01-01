@@ -45,7 +45,10 @@ from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.omnivoice.duration import RuleDurationEstimator
-from vllm_omni.model_executor.models.omnivoice.omnivoice_decoder import OmniVoiceDecoder
+from vllm_omni.model_executor.models.omnivoice.omnivoice_decoder import (
+    OmniVoiceDecoder,
+    resolve_audio_tokenizer_path,
+)
 from vllm_omni.model_executor.models.omnivoice.omnivoice_generator import (
     OmniVoiceGenerator,
     _build_cu_seqs,
@@ -70,6 +73,26 @@ logger = init_logger(__name__)
 _MAX_AUDIO_CHUNKS = 64
 _ASR_MODEL_NAME = "openai/whisper-large-v3-turbo"
 _INLINE_CACHE_MAX_ENTRIES = 8
+
+
+def check_reference_codes(codes: object, num_codebooks: int, mask_id: int) -> torch.Tensor:
+    """Precomputed reference codes as a long tensor of [num_codebooks, frames] codec ids below ``mask_id``."""
+    expected = f"ref_audio_codes must be integer codes shaped [{num_codebooks}, frames]"
+    try:
+        codes = torch.as_tensor(codes)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise ValueError(f"{expected}, got {type(codes).__name__}") from exc
+    if (
+        codes.dim() != 2
+        or codes.shape[0] != num_codebooks
+        or codes.shape[1] == 0
+        or codes.is_floating_point()
+        or codes.is_complex()
+    ):
+        raise ValueError(f"{expected}, got {codes.dtype} {tuple(codes.shape)}")
+    if int(codes.min()) < 0 or int(codes.max()) >= mask_id:
+        raise ValueError(f"ref_audio_codes must lie in [0, {mask_id})")
+    return codes.long()
 
 
 @dataclass
@@ -254,6 +277,8 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
     support_audio_output: ClassVar[bool] = True
     supports_request_batch: ClassVar[bool] = True
     supports_step_execution: ClassVar[bool] = True
+    config_class: ClassVar[type[OmniVoiceConfig]] = OmniVoiceConfig
+    generator_class: ClassVar[type[nn.Module]] = OmniVoiceGenerator
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__()
@@ -264,30 +289,25 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         self._inline_reference_cache: OrderedDict[tuple[object, ...], dict[str, object]] = OrderedDict()
 
         # Resolve model path (HF hub ID → local cache)
-        if not os.path.isdir(self.model_path):
-            from vllm_omni.transformers_utils.repo_utils import hf_api
-
-            self.model_path = hf_api().snapshot_download(self.model_path)
+        self.model_path, self.weights_path, tokenizer_path = self._resolve_checkpoint(self.model_path)
 
         # Load OmniVoice config
-        config_path = os.path.join(self.model_path, "config.json")
-        with open(config_path) as f:
+        with open(os.path.join(self.weights_path, "config.json")) as f:
             hf_config = json.load(f)
-        self.config = OmniVoiceConfig(**hf_config)
+        self.config = self.config_class(**hf_config)
 
         # Build generator and decoder
-        self.generator = OmniVoiceGenerator(self.config, od_config)
+        self.generator = self.generator_class(self.config, od_config)
         self.decoder = OmniVoiceDecoder(self.config)
 
         # Tokenizer (low-level, avoids HF tokenizer extra_special_tokens issue)
-        tokenizer_path = os.path.join(self.model_path, "tokenizer.json")
         self.tokenizer = HFTokenizer.from_file(tokenizer_path)
 
         # Audio tokenizer for voice cloning (requires transformers>=5.3)
+        self.audio_tokenizer_path = resolve_audio_tokenizer_path(self.config, self.model_path)
         if HiggsAudioV2TokenizerModel is not None:
-            audio_tokenizer_path = os.path.join(self.model_path, "audio_tokenizer")
             self.audio_tokenizer = HiggsAudioV2TokenizerModel.from_pretrained(
-                audio_tokenizer_path, device_map=self.device
+                self.audio_tokenizer_path, device_map=self.device
             ).eval()
             logger.info("HiggsAudioV2 tokenizer loaded for voice cloning on %s", self.device)
         else:
@@ -308,6 +328,17 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         self.position_temperature = self.config.position_temperature
         self.class_temperature = self.config.class_temperature
         self.sample_rate = self.config.sample_rate
+
+    def _resolve_checkpoint(self, model: str) -> tuple[str, str, str]:
+        """Return the checkpoint root, its generator weights folder and its tokenizer.json.
+
+        k2-fsa/OmniVoice keeps config.json, model.safetensors and tokenizer.json at the root.
+        """
+        if not os.path.isdir(model):
+            from vllm_omni.transformers_utils.repo_utils import hf_api
+
+            model = hf_api().snapshot_download(model)
+        return model, model, os.path.join(model, "tokenizer.json")
 
     def _initialize_asr(self, additional_config: Mapping[str, object] | None) -> None:
         load_asr_on_startup, self._asr_model_name, self._asr_device = _parse_asr_config(additional_config)
@@ -384,6 +415,13 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
             return self._transcribe_ref_audio(ref_audio)
         return ref_text
 
+    def _prepare_asr_transcript(self, transcript: str, lang: str, sampling_params: OmniDiffusionSamplingParams) -> str:
+        """Write an ASR transcript of the reference the way the model reads text; OmniVoice reads it as is.
+
+        Runs after the speaker caches, which keep the transcript as ASR wrote it.
+        """
+        return transcript
+
     def _estimate_target_len(
         self,
         text: str,
@@ -455,6 +493,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
     ) -> _PreparedOmniVoiceRequest | DiffusionOutput:
         """Build one request's conditional/unconditional model inputs."""
         ref_audio = None
+        ref_codes = None
         ref_text = None
         lang = "None"
         instruct = "None"
@@ -481,6 +520,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         if isinstance(prompt, dict):
             text = prompt.get("input") or prompt.get("text") or prompt.get("prompt")
             ref_audio = prompt.get("ref_audio")
+            ref_codes = prompt.get("ref_audio_codes")
             ref_text = prompt.get("ref_text")
             voice_name = prompt.get("voice_name")
             lang = prompt.get("lang")
@@ -527,6 +567,22 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
 
         ref_audio_tokens = None
         reference_rms = None
+        if ref_codes is not None:
+            if ref_audio is not None:
+                return DiffusionOutput.from_exception(
+                    OmniClientError("Pass either ref_audio or ref_audio_codes, not both")
+                )
+            if not ref_text:
+                return DiffusionOutput.from_exception(
+                    OmniClientError("ref_audio_codes needs ref_text, the transcript of the reference")
+                )
+            try:
+                ref_audio_tokens = check_reference_codes(
+                    ref_codes, self.config.num_audio_codebook, self.config.audio_mask_id
+                ).to(self.device)
+            except ValueError as exc:
+                return DiffusionOutput.from_exception(OmniClientError(str(exc)))
+            ref_text = add_reference_punctuation(ref_text)
         if ref_audio is not None:
             needs_asr = ref_text is None
             if self.audio_tokenizer is None:
@@ -619,6 +675,8 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
                     logger.debug("Inline OmniVoice reference cache STORE")
 
             if ref_text:
+                if needs_asr:
+                    ref_text = self._prepare_asr_transcript(ref_text, lang, sampling_params)
                 ref_text = add_reference_punctuation(ref_text)
 
         target_len = self._estimate_target_len(text, ref_text, ref_audio_tokens)
@@ -895,7 +953,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
     def _decode_chunk(
         self, prepared: _PreparedOmniVoiceRequest, tokens: torch.Tensor
     ) -> tuple[DiffusionOutput | None, _PreparedOmniVoiceRequest | None]:
-        audio = self.decoder(tokens)
+        audio = self._decode_tokens(tokens)
         chunks = prepared.chunks
         if chunks is None:
             if prepared.reference_rms is not None:
@@ -927,6 +985,10 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
             reference_rms=prepared.reference_rms,
         )
         return None, next_prepared
+
+    def _decode_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Decode [B, 8, T] audio codes into [B, 1, samples] audio."""
+        return self.decoder(tokens)
 
     def _postprocess_audio(self, audio: torch.Tensor, reference_rms: float) -> torch.Tensor:
         audio_np = audio.squeeze(0).detach().cpu().float().numpy()
@@ -1019,9 +1081,9 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
             pass
 
         device = self.device
-        self.generator.load_weights(self.model_path, device)
+        self.generator.load_weights(self.weights_path, device)
         self.generator = self.generator.to(device).eval()
-        self.decoder.load_weights(self.model_path, device)
+        self.decoder.load_weights(self.audio_tokenizer_path, device)
         logger.info("OmniVoice pipeline loaded on %s", device)
 
         # Return all parameter names to indicate they're initialized

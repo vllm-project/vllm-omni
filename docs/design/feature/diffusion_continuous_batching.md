@@ -451,7 +451,10 @@ mapping, seeded concurrency, LoRA compatibility, and tensor IPC.
 - Request batching requires an explicit pipeline capability when
   `max_num_seqs>1`.
 - Step execution requires the standard stateful pipeline contract or
-  `SupportsSamplingStep`.
+  `SupportsSamplingStep` with `denoise_step_updates_state=True`. A pipeline
+  that sets `supports_step_execution = False` runs whole requests even when
+  it implements either contract. With `streaming_output` it stays in
+  `REQUEST_BATCH`, and `step_execution=True` fails at load.
 - Both batching paths currently require homogeneous compatibility keys.
 - FIFO scheduling can reduce batching opportunities.
 - `request_batch_max_wait_ms` trades first-request latency for burst

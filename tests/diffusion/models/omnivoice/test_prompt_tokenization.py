@@ -8,12 +8,15 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from tokenizers import Encoding, Tokenizer
 
 from vllm_omni.diffusion.models.omnivoice.pipeline_omnivoice import (
     OmniVoicePipeline,
     _tokenize_with_nonverbal_tags,
 )
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_executor.models.omnivoice.duration import RuleDurationEstimator
+from vllm_omni.transformers_utils.configs.omnivoice import OmniVoiceConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -76,3 +79,52 @@ def test_nonverbal_tags_are_tokenized_independently_without_repeating_segments()
 
     assert _tokenize_with_nonverbal_tags("hello[laughter]world", tokenizer) == [1, 2, 3, 4]
     assert [call.args for call in tokenizer.encode.call_args_list] == [("hello",), ("[laughter]",), ("world",)]
+
+
+def _code_pipeline():
+    pipeline = object.__new__(OmniVoicePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.sample_rate = 24000
+    pipeline.config = OmniVoiceConfig(audio_mask_id=99)
+    pipeline.duration_estimator = Mock(spec=RuleDurationEstimator)
+    pipeline.duration_estimator.estimate_duration.return_value = 2
+    pipeline.tokenizer = Mock(spec=Tokenizer)
+    pipeline.tokenizer.encode.side_effect = [Mock(spec=Encoding, ids=[1, 2]), Mock(spec=Encoding, ids=[5, 6, 7])]
+    pipeline._encode_ref_audio = Mock()
+    return pipeline
+
+
+def test_precomputed_reference_codes_skip_the_encoder():
+    pipeline = _code_pipeline()
+    codes = torch.arange(24).view(8, 3)
+    prompt = {"input": "hello world", "ref_audio_codes": codes.tolist(), "ref_text": "reference"}
+
+    prepared = pipeline._prepare_request_input(prompt, OmniDiffusionSamplingParams(seed=1))
+
+    pipeline._encode_ref_audio.assert_not_called()
+    assert pipeline.tokenizer.encode.call_args.args == ("<|text_start|>reference. hello world<|text_end|>",)
+    torch.testing.assert_close(prepared.input_ids[5:8], codes.T)
+    assert prepared.cond_len == 10
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"ref_audio": (np.zeros(240, dtype=np.float32), 24000)}, "either ref_audio or ref_audio_codes"),
+        ({"ref_text": None}, "needs ref_text"),
+        ({"ref_audio_codes": torch.zeros(4, 3, dtype=torch.long)}, "shaped [8, frames]"),
+        ({"ref_audio_codes": torch.zeros(8, 0, dtype=torch.long)}, "shaped [8, frames]"),
+        ({"ref_audio_codes": torch.zeros(8, 3)}, "integer codes"),
+        ({"ref_audio_codes": torch.zeros(8, 3, dtype=torch.complex64)}, "integer codes"),
+        ({"ref_audio_codes": "abc"}, "integer codes"),
+        ({"ref_audio_codes": [[1, 2], [3]]}, "integer codes"),
+        ({"ref_audio_codes": torch.full((8, 3), 99)}, "lie in [0, 99)"),
+    ],
+)
+def test_precomputed_reference_codes_are_checked(fields, error):
+    prompt = {"input": "hello", "ref_audio_codes": torch.zeros(8, 3, dtype=torch.long), "ref_text": "reference"}
+    prompt.update(fields)
+    output = _code_pipeline()._prepare_request_input(prompt, OmniDiffusionSamplingParams(seed=1))
+    assert error in output.error
+    assert output.error_status_code == 400

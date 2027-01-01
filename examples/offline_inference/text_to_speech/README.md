@@ -29,6 +29,7 @@ list of supported architectures across all modalities, see
 | Miso TTS | `MisoLabs/MisoTTS` | 2 (talker + Mimi) | — (speaker id) | ✓ | multi-speaker ids | 24 kHz |
 | OmniVoice | `k2-fsa/OmniVoice` | 2 (gen + dec) | ✓ | — | voice design, language hint | 24 kHz |
 | Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-{CustomVoice,VoiceDesign,Base}` | 2 (talker + code2wav) | ✓ (Base) | ✓ | 3 task variants | 24 kHz |
+| Reverb-TTS | `software-mansion/Reverb-TTS` (weights CC BY-NC 4.0) | 1 (diffusion) | ✓ | — | 16 preset voices; 7 languages (`lang`) | 24 kHz |
 | VibeVoice-1.5B | `vibevoice/VibeVoice-1.5B-hf` | 1 (LLM_AR, eager) | ✓ (optional) | — | requires the retired V1 runner | 24 kHz |
 | VoxCPM2 | `openbmb/VoxCPM2` | single (native AR) | ✓ | ✓ (online) | continuation | 48 kHz |
 | IndexTTS-2 | `IndexTeam/IndexTTS-2` | 2 (AR talker + S2Mel DiT + BigVGAN) | ✓ (required) | — | emotion control (`--emo-audio`, `--emo-text`, `--emo-vector`) | 22.05 kHz |
@@ -600,6 +601,10 @@ OmniVoice prepares the reference clip before it transcribes the clip or builds t
 
 After decoding, OmniVoice applies silence removal, RMS scaling, fades, and padding only to voice-cloning output. Text-only output returns the decoder tensor unchanged. Output audio is mono at 24 kHz.
 
+### Precomputed reference codes
+
+An offline prompt can pass `ref_audio_codes` with `ref_text` in place of `ref_audio`: the audio tokenizer's codes for the reference, as integers shaped `[8, frames]`. The reference is then not prepared or encoded again, and with no reference level to match, the output gets no post-processing. Reverb-TTS passes its preset voices this way. The speech API rejects `ref_audio_codes` for OmniVoice and Reverb-TTS.
+
 ### Voice design
 
 ```bash
@@ -636,6 +641,100 @@ python examples/offline_inference/text_to_speech/omnivoice/end2end.py \
   to load it during worker startup. Set `asr_device` in the same block to use a
   different GPU or the CPU. Supplying `--ref-text` avoids ASR.
 - Generated audio remains mono at 24 kHz.
+
+---
+
+## Reverb-TTS
+
+Reverb-TTS is a 297M-parameter OmniVoice, pruned and distilled so it needs no
+classifier-free guidance. It speaks German, English, Spanish, French, Italian,
+Polish and Portuguese, with one of 16 preset voices or a voice cloned from a
+reference recording. vLLM-Omni runs it in one diffusion stage with
+`vllm_omni/deploy/reverb_tts.yaml` and returns mono 24 kHz audio. See the
+[recipe](../../../recipes/software-mansion/Reverb-TTS-L4.md) for the full contract.
+
+The model weights are licensed CC BY-NC 4.0: non-commercial use only.
+
+### Prerequisites
+
+```bash
+pip install 'vllm-omni[reverb]'
+```
+
+From a source checkout, use `pip install -e '.[reverb]'`. The extra installs
+Verbalis. Reverb was trained on text with numbers, dates,
+money and units written out as words, and Verbalis rewrites the input that way.
+Without it, a request fails unless it sets `prepare_text` to false and its text
+is already written out ("seven", not "7"). Voice cloning needs
+`transformers>=5.3.0`, as for OmniVoice.
+
+The first load downloads the whole repository, about 6 GB with its fp32,
+quantized and ExecuTorch variants; the pipeline reads only the fp16 weights at
+tag `v1.0.0`, and the audio codec from `eustlb/higgs-audio-v2-tokenizer`.
+
+### Voice cloning
+
+The OmniVoice script runs Reverb-TTS when given its model and deploy config.
+`--lang` is required when cloning:
+
+```bash
+python examples/offline_inference/text_to_speech/omnivoice/end2end.py \
+    --model software-mansion/Reverb-TTS \
+    --deploy-config vllm_omni/deploy/reverb_tts.yaml \
+    --text "Hello, this is a cloned voice." \
+    --ref-audio ref.wav \
+    --ref-text "The exact transcript of the reference recording." \
+    --lang en \
+    --seed 42 \
+    --output reverb_clone.wav
+```
+
+Omit `--ref-text` to transcribe the reference with Whisper, as for OmniVoice.
+`--lang` takes a code or an English name (`en` or `English`). `--instruct` is
+rejected: Reverb-TTS has no voice design.
+
+### Preset voices
+
+The script has no preset voice flag, so call `Omni` directly, under a main guard
+because `Omni` starts its workers in subprocesses. The language defaults to the
+voice's; add `"lang"` to the prompt to speak another one.
+
+```python
+import numpy as np
+import soundfile as sf
+
+from vllm_omni.entrypoints.omni import Omni
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+if __name__ == "__main__":
+    omni = Omni(model="software-mansion/Reverb-TTS", deploy_config="vllm_omni/deploy/reverb_tts.yaml")
+    prompt = {"prompt": "The train leaves at 7 and costs 25 euros.", "voice": "en_male_narrator_1"}
+    params = OmniDiffusionSamplingParams(seed=42)
+    for output in omni.generate(prompt, sampling_params_list=[params]):
+        mm = getattr(output, "multimodal_output", None) or output.outputs[0].multimodal_output
+        audio = mm["audio"]
+        if not isinstance(audio, np.ndarray):
+            audio = audio.cpu().numpy().squeeze()
+        sf.write("reverb_preset.wav", audio, mm.get("sr", 24000))
+    omni.close()
+```
+
+The preset names are the release's `voices/*.json` files, such as
+`en_female_narrator`, `en_male_narrator_1` and `de_female_standard`; the
+[recipe](../../../recipes/software-mansion/Reverb-TTS-L4.md#supported-model-contract)
+lists all 16. A prompt with both `voice` and reference audio is rejected.
+
+### Sampling options
+
+- `seed`: an integer in `[0, 2**63)`. The same seed and input give the same take,
+  except that in bf16 a batch with requests of other lengths can change it.
+- `num_inference_steps`: main sampler passes, 8 by default. Two polish passes
+  always follow.
+- `extra_args={"prepare_text": False}`: skip Verbalis for text that is already
+  written out.
+- `extra_args={"audio_chunk_duration": ..., "audio_chunk_threshold": ...}`: long
+  texts are split as for OmniVoice; see the
+  [speech API](../../../docs/serving/speech_api.md#omnivoice).
 
 ---
 
