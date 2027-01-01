@@ -2991,6 +2991,31 @@ client requests a response, or `allow_proactive_speech` is enabled. Stage 0
 marks user speech and standalone video as pending input, so a quiet unit
 can still start the answer. The gate does not run during token decoding.
 
+For MiniCPM-o 5.5 on one NVIDIA GPU, set
+`minicpmo_duplex_ls_projection: true` under the Thinker's
+`additional_config` to try projecting only the Listen and Speak scores.
+This option defaults to off. It requires a plain BF16 output head and a
+batch of unit starts at the end of prefill. Incompatible heads and logits
+processors disable the optimization with a startup warning. Fixed Listen
+or Speak rows skip projection, even alongside binary decisions. A quiet
+unit can still need a decision when the Thinker has a pending reply.
+The sampler reuses the guard's host copy of the two scores. Text decoding,
+tool sessions, logprobs and speculative decoding keep the full projection.
+
+For non-fixed rows, the fast path accepts Speak thresholds from 0.001 through 0.999. Outside
+that interval it uses the full head because FP32 softmax can round a
+probability to an endpoint. The sampler accumulates two dot products in
+FP32 and rounds the scores back to BF16. If either score is nonfinite or
+a decision falls near its threshold, the sampler retries the whole
+batch with the original head. The margin accounts for large products
+that cancel in the sum. It is empirical, so check decision agreement
+on your hardware before enabling this option.
+
+Run `python benchmarks/minicpmo_5_5/bench_projection.py SHARD` with the
+shard containing `llm.lm_head.weight`. To replay identical inputs across
+devices, pass `--inputs FILE` with contiguous raw BF16 rows of width 2048.
+Use `--strict-sha` to require the reference output matrix.
+
 MiniCPM-o 5.5 advertises `tool_mode: declared`. Tool sessions require
 `slot_protocol`. The Thinker closes the spoken slot within the unit and
 continues decoding a non-spoken slot. Only spoken tokens condition the

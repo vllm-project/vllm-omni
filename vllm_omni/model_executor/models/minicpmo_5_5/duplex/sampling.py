@@ -214,6 +214,31 @@ class UnitSampler:
             ),
         )
 
+    def fixed_token(self, state, payload: dict) -> int | None:
+        """Resolve forced unit starts before deciding whether to project logits."""
+        if payload.get("force_listen"):
+            return self.listen
+        if not state.current_turn_ended:
+            return self.speak
+        if (
+            payload.get("is_speech") is False
+            and not state.tools_enabled
+            and not state.options.allow_proactive_speech
+            and not state.pending_speech_context
+            and not payload.get("open_assistant_turn")
+        ):
+            return self.listen
+        return None
+
+    def binary_decision(self, pair: torch.Tensor, options: DuplexOptions) -> int:
+        probability = pair.float().softmax(-1)[1].item()
+        threshold = options.ls_speak_threshold
+        if options.sampling_dtype == "float32":
+            threshold = float(np.float32(threshold))
+        if not math.isfinite(probability):
+            raise FloatingPointError("Invalid listen/speak logits")
+        return self.speak if probability > threshold else self.listen
+
     def decision(
         self,
         logits: torch.Tensor,
@@ -224,13 +249,7 @@ class UnitSampler:
         actions = (self.listen, self.speak)
         pair = torch.stack((logits[self.listen], logits[self.speak])).float()
         if options.ls_decision_mode == "binary":
-            probability = pair.softmax(-1)[1].item()
-            threshold = options.ls_speak_threshold
-            if options.sampling_dtype == "float32":
-                threshold = float(np.float32(threshold))
-            if not math.isfinite(probability):
-                raise FloatingPointError("Invalid listen/speak logits")
-            return self.speak if probability > threshold else self.listen
+            return self.binary_decision(pair, options)
         _validate_logits(pair, "listen/speak")
         _penalize(pair, history, options)
         action = int(pair.argmax()) if options.top_k == 1 else _draw(pair, options, generator)
