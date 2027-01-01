@@ -182,6 +182,7 @@ class HWRLoaderMixin:
                 source.fall_back_to_pt,
                 source.allow_patterns_overrides,
             )
+            self._notify_weight_source_resolved(model, source.prefix, resolved_root, weight_files)
             adapter = self._get_checkpoint_adapter(model, source, use_safetensors)
             adapter_identity = None
             if adapter is not None:

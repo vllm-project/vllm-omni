@@ -7,6 +7,10 @@ description: Add a new diffusion model (text-to-image, text-to-video, image-to-v
 
 ## Overview
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 This skill guides you through adding a new diffusion model to vLLM-Omni. The model may come from HuggingFace Diffusers (structured pipeline) or from a private/custom repo. The workflow differs significantly depending on the source.
 
 ## Prerequisites

@@ -51,8 +51,8 @@ vllm-omni serve nineninesix/gepard-1.0 --omni --port 8091 --trust-remote-code \
     --stage-init-timeout 900 \
     --deploy-config vllm_omni/deploy/gepard.yaml
 
-# Chatterbox Turbo (built-in voice or one reference recording; `pip install 'vllm-omni[chatterbox]'`)
-vllm serve ResembleAI/chatterbox-turbo --omni --port 8091
+# Chatterbox Original (built-in voice or one reference recording; `pip install 'vllm-omni[chatterbox]'`)
+vllm serve ResembleAI/chatterbox --omni --port 8091
 ```
 
 ### Generate Speech
@@ -289,6 +289,23 @@ context; adjust the Talker stage's `max_model_len` or split the text when needed
 Raw audio streams (`stream_format="audio"`) send their headers before
 generation ends, and the batch endpoint and WebSocket streaming do not carry the
 flag; use a non-streaming request or the SSE stream to detect truncation.
+
+Ming3's default single-stage pipeline reports reaching its model decode limit
+through the existing error response instead of returning the partial audio as a
+successful synthesis. A non-streaming request returns HTTP 500 with a JSON
+`error.message` naming the effective limit and `x-should-retry: false` to prevent
+OpenAI SDK clients from automatically retrying the same request. An SSE stream ends with
+`speech.audio.error`; if audio has already been sent, its error includes
+`partial_audio: true` and `action: "discard"`. Increase `max_new_tokens` up to
+800 for single-speaker requests, or split the input into shorter requests.
+Podcast's text-derived limit cannot be increased; split its input. At 800,
+split the input rather than increasing the limit further. Without the model
+decode-limit marker, Ming3 does not report a cutoff reason or truncation flag.
+These errors are not
+automatically retried with a different seed. Raw audio streams can terminate
+after partial bytes but cannot carry a terminal JSON error; use SSE when the
+client needs the reason. Custom two-stage Ming3 deployments do not carry the
+model decode-limit marker.
 
 **Raw audio stream** (`stream_format="audio"`). Streams raw audio bytes (PCM or
 WAV) as they are decoded.
@@ -699,15 +716,17 @@ the same sampling override validation, precedence, and normalization as REST.
 | `stream_audio` | bool | false | Stream one or more audio chunks for each synthesis request over WebSocket. Requires `response_format="pcm"` or `"wav"`. |
 | `text_input_mode` | `"buffered"` or `"commitment"` | `"buffered"` | Select whole-utterance buffering or M1 semantic-readiness commitment. Commitment requires Qwen3-TTS and explicit `language="Chinese"` or `"English"`. |
 | `model_input_mode` | `"complete"` or `"incremental"` | `"complete"` | Select one complete request per text segment or one incrementally fed request per utterance. Incremental input requires commitment, PCM streaming, and an opted-in model adapter (currently Qwen3-TTS CustomVoice with MRv2). |
-| `split_granularity` | string | `"none"` | `"none"`: one request per `input.done`. `"sentence"`: split on `.!?` plus CJK `。！？…`, Indic danda `।॥`, and Arabic `؟`. `"clause"`: also split on `,;，；،؛`. |
+| `split_granularity` | string | `"none"` | `"none"`: one request per `input.done`. `"sentence"`: split on `.!?` plus CJK `。！？…`, Indic danda `।॥`, Arabic `؟`, and the Urdu full stop `۔`. `"clause"`: also split on `,;，；،؛`. |
 | `seed` | integer | null | Forwarded to the speech engine for this session |
 | `seeded_isolation` | bool | false | Explicit opt-in to scheduler isolation for a seeded session: the request waits for the engine to drain and runs alone, which makes its output byte-reproducible under concurrency but lowers throughput while it runs. Requires a seed. A seed alone keeps normal continuous batching. |
 
-ASCII punctuation only ends a unit when whitespace or `input.done` follows it,
-and decimals (`3.14`), thousands separators (`1,000`), abbreviations (`Dr.`,
-`e.g.`) and initials (`J. R.`) are not treated as boundaries. A punctuation run
-and any closing quote or bracket stay with the unit they close, so `Wait...`
-and `He said "Hello."` are one request each.
+ASCII punctuation and the Urdu full stop `۔` only end a unit when whitespace or
+`input.done` follows them (`۔` also ends a unit when another terminator such as
+`؟` or `…` follows it directly), and decimals (`3.14`), thousands separators
+(`1,000`), abbreviations (`Dr.`, `e.g.`), initials (`J. R.`) and unspaced `۔`
+inside initialisms or numbers (`ایم۔اے`, `3۔5`) are not treated as boundaries.
+A punctuation run and any closing quote or bracket stay with the unit they
+close, so `Wait...` and `He said "Hello."` are one request each.
 
 ```bash
 DELETE /v1/audio/voices/{name}
@@ -1280,19 +1299,17 @@ parity should be checked against the upstream adapter on your deployment.
 | ------- | ------------- |
 | `BreezeBlue/Breeze-TTS-2` | Two-stage AR TTS (T5Gemma2 + Qwen3 talker with a depth decoder, bundled Qwen3-TTS codec) at 24 kHz. Four modes are selected from the request fields: plain (`input` + speaker tag `voice`, `S0`..`S9`), voice design (`instructions`), voice clone (`ref_audio` + `ref_text`, exactly one clip), and voice direction (reference + `instructions`). Greedy decoding only: `sample_rate` must be `24000`, `speed` must be `1.0`, and `guidance_scale`/`cfg_scale` other than `1.0`, `negative_prompt`, `temperature`/`top_p`/`top_k` overrides, `language`, and `speaker_embedding` are rejected. Streaming returns PCM `speech.audio.delta` events. See [`recipes/BreezeBlue/Breeze-TTS-2.md`](https://github.com/vllm-project/vllm-omni/blob/main/recipes/BreezeBlue/Breeze-TTS-2.md). |
 
-### Chatterbox Turbo and Original
+### Chatterbox Original
 
 | Model | Description |
 | ------- | ------------- |
-| `ResembleAI/chatterbox-turbo` | GPT-2 T3 with the two-step meanflow S3Gen decoder; English, built-in voice or voice cloning from one reference recording |
 | `ResembleAI/chatterbox` | Llama T3 with paired classifier-free guidance and the ten-step S3Gen decoder; adds `exaggeration` and `cfg_weight` controls |
 
-`ResembleAI/chatterbox-turbo` and `ResembleAI/chatterbox` serve English speech
+`ResembleAI/chatterbox` serves English speech
 at 24 kHz through `/v1/audio/speech` and the shared sentence-segmented WebSocket
 frontend. Use `voice: "default"` for the built-in voice, or one `ref_audio`
-recording (URL or data URL) without `ref_text`. Both use the shared one-second
-minimum; Turbo repeats a clip of five seconds or less until it is longer, where
-upstream refuses it.
+recording (URL or data URL) without `ref_text`. It uses the shared one-second
+minimum.
 
 Non-streaming formats are WAV, PCM, MP3 and FLAC. Streaming uses
 `stream: true`, `stream_format: "audio"` and `response_format: "pcm"` or `"wav"`.
@@ -1301,8 +1318,8 @@ are unsupported by this adapter.
 
 Original accepts nonnegative finite `extra_params.exaggeration` and
 `extra_params.cfg_weight`; a request without them gets the deploy file's stage 0
-`additional_config` values (0.5 each, upstream's defaults). Turbo rejects those fields.
-Both reject VoiceDesign, free-form instructions and multilingual synthesis.
+`additional_config` values (0.5 each, upstream's defaults).
+It rejects VoiceDesign, free-form instructions and multilingual synthesis.
 `max_new_tokens` accepts 1 to 1000 speech tokens, upstream's generation cap,
 and defaults to 1000. Admission capacity does not guarantee real-time playback.
 References queued together are encoded as one batch, and a reference evicted from
@@ -1310,7 +1327,20 @@ the speaker cache is encoded again in whatever batch is current, so cloned-voice
 output can vary slightly with concurrency and cache state; see the
 [H100 recipe](https://github.com/vllm-project/vllm-omni/tree/main/recipes/ResembleAI/Chatterbox-H100.md#reference-conditioning-batch).
 
-See the [online examples](../user_guide/examples/online_serving/text_to_speech.md#chatterbox-turbo-and-original)
+On NVIDIA CUDA, with the default `flow_dtype: bfloat16`, stage 1 runs the S3Gen
+flow on a BF16 copy of its weights. The stage's FP32 `state_dict` and the FP32
+HiFT vocoder do not change. With `hf_overrides: {flow_dtype: float32}` on stage
+1, the flow runs on its FP32 weights without a copy, mixed-length batches use
+masked SDPA, and startup skips the varlen kernel described below. Equal-length
+batches use PyTorch SDPA without a mask. Mixed-length BF16 batches use vLLM's
+FlashAttention varlen kernel (FA3 on Hopper, FA2 on Ampere/Ada/Blackwell) when
+the device supports it, and masked SDPA otherwise. On sm_12x Blackwell GPUs
+the FA2 varlen kernel is compiled from PTX at first use. Stage 1 runs it once
+during startup, before the server is ready, which adds about 9 seconds on an
+RTX 5070 when the CUDA compute cache is empty. Keep that cache across restarts
+to skip the compilation.
+
+See the [online examples](../user_guide/examples/online_serving/text_to_speech.md#chatterbox-original)
 and the [H100 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ResembleAI/Chatterbox-H100.md).
 
 ## Error Responses

@@ -9,7 +9,7 @@ import torch
 
 from tests.helpers.mark import hardware_test
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
+pytestmark = [pytest.mark.diffusion]
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +42,8 @@ def move_inputs(values, device):
     }
 
 
+@pytest.mark.core_model
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_sparse_head_shards_and_padding_on_one_gpu(monkeypatch):
@@ -325,6 +327,9 @@ def _worker(rank, offload_mode, init_method, degree=2):
                 dispatch = BlockSparseAttention._dispatch_request
 
                 def record_sparse(impl, query, key, value, prefix):
+                    assert prefix == 3
+                    assert query.shape[2] == 4 // degree and key.shape[2] == 2 // degree
+                    assert key.shape[1] == query.shape[1] + prefix
                     output = dispatch(impl, query, key, value, prefix)
                     index, executor = owners[id(impl)]
                     # Observe real execution inside the opaque request op,
@@ -399,7 +404,14 @@ def _worker(rank, offload_mode, init_method, degree=2):
 
 @hardware_test(res={"cuda": "H100"}, num_cards=2)
 @pytest.mark.parallel
-@pytest.mark.parametrize("offload_mode", ["none", "model", "layerwise"])
+@pytest.mark.parametrize(
+    "offload_mode",
+    [
+        pytest.param("none", marks=pytest.mark.core_model),
+        pytest.param("model", marks=pytest.mark.local_model),
+        pytest.param("layerwise", marks=pytest.mark.local_model),
+    ],
+)
 def test_static_sparse_ulysses_two_rank_parity(tmp_path, offload_mode):
     from vllm_omni.platforms import current_omni_platform
 
@@ -412,12 +424,16 @@ def test_static_sparse_ulysses_two_rank_parity(tmp_path, offload_mode):
     )
 
 
+@pytest.mark.core_model
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("offload_mode", ["model", "layerwise"])
 def test_static_sparse_offloading(tmp_path, offload_mode):
     _worker(0, offload_mode, f"file://{tmp_path / 'rendezvous'}", degree=1)
 
 
+@pytest.mark.core_model
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize("sparse_role", ["cosmos3.gen", "cosmos3.gen_multi_control"])
@@ -503,6 +519,8 @@ def test_cosmos3_sparse_tensor_parallel_local_heads(monkeypatch, tp_rank, sparse
     assert calls == [sparse_role] * (1 if sparse_role == "cosmos3.gen" else 2)
 
 
+@pytest.mark.core_model
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("multi_control_sparse", [False, True])
 @pytest.mark.usefixtures("_single_rank_tensor_parallel")

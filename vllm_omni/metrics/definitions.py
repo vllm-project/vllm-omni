@@ -30,6 +30,26 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
+# First-audio timestamp as reported by the active request backend; the
+# scope differs per backend and the printed header must not claim one:
+# - HTTP /v1/audio/speech (async_request_openai_audio_speech): client-side
+#   delivery arrival; includes the initial-burst reserve hold from #10194.
+# - HTTP openai-chat-omni audio path (async_request_openai_chat_omni_completions):
+#   client-side arrival of the first audio chunk; does not pass through the
+#   initial-burst reserve (that reserve is speech-endpoint only).
+# - WebSocket duplex backends (duplex eval / omniinteract /
+#   openai-realtime-duplex / openai-realtime-tts): the server's
+#   accepted-native-append -> first-audio measurement when the server
+#   reports ttfp_ms (engine_session stamps the origin server-monotonic;
+#   pending turns keep the latest append before first output, so
+#   overlapping user speech can shorten it; the client prefers the
+#   server number over its own receive delta), else the client receive
+#   delta.
+# - Realtime seed-TTS WS bench (run_realtime_seed_tts): the client
+#   receive delta measured from the end of reference speech; no server
+#   ttfp preference.
+# The generation-side stage metric is reported separately as AUDIO_TTFPS
+# ("Serving Time to First Packet").
 AUDIO_TTFP = "audio_ttfp"
 AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"
@@ -227,6 +247,19 @@ REALTIME_VAD_ACTIVE_SESSIONS = METRIC_PREFIX + "realtime_vad_active_sessions"
 REALTIME_VAD_INFERENCE_LATENCY_S = METRIC_PREFIX + "realtime_vad_inference_latency_s"
 REALTIME_VAD_ENDPOINT_DELAY_S = METRIC_PREFIX + "realtime_vad_endpoint_delay_s"
 REALTIME_VAD_ERRORS = METRIC_PREFIX + "realtime_vad_errors"
+
+HY_SIMULMT_QUEUE_S = METRIC_PREFIX + "hy_simulmt_queue_s"
+HY_SIMULMT_INFERENCE_S = METRIC_PREFIX + "hy_simulmt_inference_s"
+HY_SIMULMT_DELIVERY_S = METRIC_PREFIX + "hy_simulmt_delivery_s"
+HY_SIMULMT_SESSION_PENDING_HIGH_WATER = METRIC_PREFIX + "hy_simulmt_session_pending_high_water"
+HY_SIMULMT_WORK = METRIC_PREFIX + "hy_simulmt_work"
+
+# OpenAI Live (/v1/live/sessions) serving metrics.
+LIVE_ACTIVE_SESSIONS = METRIC_PREFIX + "live_active_sessions"
+LIVE_REJECTED_SESSIONS = METRIC_PREFIX + "live_rejected_sessions"
+LIVE_AUDIO_SECONDS = METRIC_PREFIX + "live_audio_seconds"
+LIVE_CONTEXT_TRIMS = METRIC_PREFIX + "live_context_trims"
+LIVE_ERRORS = METRIC_PREFIX + "live_errors"
 
 
 # ============================================================================

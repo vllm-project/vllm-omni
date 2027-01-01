@@ -12,19 +12,17 @@ from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import col
 pytestmark = pytest.mark.core_model
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
-    "rows,frames,vocab,last_frame",
-    [(1, 3, 31, False), (7, 16, 257, True), (64, 16, 31, True)],
+    "rows,frames,last_frame",
+    [(1, 3, False), (7, 16, True), (64, 16, True)],
 )
-def test_upload_preserves_strided_noise_and_independent_metadata(rows, frames, vocab, last_frame):
+def test_upload_preserves_strided_independent_metadata(rows, frames, last_frame):
     frame = frames - 1 if last_frame else 0
     cursor = torch.tensor(frame, device="cuda")
     positions = torch.arange(rows * frames * 3, device="cuda").reshape(rows, frames * 3)[:, ::3]
     slots = (torch.arange(rows * frames * 2, device="cuda") - 3).reshape(rows, frames * 2)[:, ::2]
     lengths = (torch.arange(rows * frames * 2, device="cuda", dtype=torch.int) + 17).reshape(rows, frames * 2)[:, ::2]
-    noise = torch.randn((frames, rows, vocab * 2), device="cuda")[:, :, ::2]
-    mini = SimpleNamespace(exponential_noise=torch.full((1, rows, vocab * 2), float("nan"), device="cuda")[:, :, ::2])
 
     def metadata():
         return SimpleNamespace(
@@ -42,17 +40,16 @@ def test_upload_preserves_strided_noise_and_independent_metadata(rows, frames, v
         metadata={"one": first, "alias": first, "two": second},
         layer_steps={"one": (slots, lengths), "alias": (slots, lengths), "two": (slots + 29, lengths + 77)},
     )
-    upload_frame(cursor, narrow, SimpleNamespace(exponential_noise=noise), mini)
+    upload_frame(cursor, narrow)
     torch.testing.assert_close(narrow.positions, positions[:, frame], rtol=0, atol=0)
     torch.testing.assert_close(first.slot_mapping, slots[:, frame], rtol=0, atol=0)
     torch.testing.assert_close(first.seq_lens, lengths[:, frame], rtol=0, atol=0)
     torch.testing.assert_close(second.slot_mapping, slots[:, frame] + 29, rtol=0, atol=0)
     torch.testing.assert_close(second.seq_lens, lengths[:, frame] + 77, rtol=0, atol=0)
-    torch.testing.assert_close(mini.exponential_noise[0], noise[frame], rtol=0, atol=0)
     assert cursor.item() == frame
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
     "rows,frames,width,last_frame,dtype",
     [

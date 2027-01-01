@@ -245,7 +245,7 @@ def test_duplex_immediate_recall_after_interrupt(
         assert _recalls_own_secret(transcript, secret, secrets), (secret, transcript)
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
     "omni_server",
     [

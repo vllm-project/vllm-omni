@@ -40,6 +40,7 @@ LATENT_W = 6
 IMAGE_SHAPE = (1, LATENT_H, LATENT_W)  # 1 * 2 * 3 = 6 rows
 VIDEO_SHAPE = (2, LATENT_H, LATENT_W)  # 2 * 2 * 3 = 12 rows
 BASE_IMAGE_ROWS = 6
+VIDEO_ROWS = 12
 NUM_FRAMES = 22
 # 107 = 17n+5 frame grid; 107/24s ~ 4.46s clears the 4s minimum output the
 # real request path validates (tests below that never pass through it use
@@ -51,8 +52,8 @@ SIGMAS_AUDIO = [1.0, 0.5, 0.25, 0.0]
 
 def _ref_blocks():
     return [
-        {"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W},
         {"kind": "video", "ref_audio_t": 0, "latent_t": 2, "latent_h": LATENT_H, "latent_w": LATENT_W},
+        {"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W},
     ]
 
 
@@ -196,7 +197,7 @@ def _inputs_kwargs():
         audio_condition=None,
         ref_audio_t=None,
         ref_blocks=_ref_blocks(),
-        visual_condition_shapes=[IMAGE_SHAPE, VIDEO_SHAPE],
+        visual_condition_shapes=[VIDEO_SHAPE, IMAGE_SHAPE],
     )
 
 
@@ -230,32 +231,36 @@ def test_keep_steps_builds_matching_base_layout(pipeline):
         VIDEO_SHAPE[0] * (VIDEO_SHAPE[1] // 2) * (VIDEO_SHAPE[2] // 2)
     )
     assert tuple(inputs["base_cond_rows"].shape) == (BASE_IMAGE_ROWS, 96)
-    # The base layout's non-update image rows are exactly the image condition
-    # rows: audio references and guides are rejected, so the anchor prefix
-    # covers precisely the image conditions.
     assert int((~base.update_mask).sum()) == BASE_IMAGE_ROWS
-    assert int((~branch.update_mask).sum()) == BASE_IMAGE_ROWS + 12
+    assert int((~branch.update_mask).sum()) == BASE_IMAGE_ROWS + VIDEO_ROWS
 
 
 def test_base_cond_rows_equal_image_only_anchor(pipeline):
-    """The base anchor is the full request's anchor with the video rows dropped.
-
-    The noise draw depends on the request's condition count (each condition
-    draws [1, 24, target_t + num_conditions, h, w] under its own seed), so an
-    anchor built from a standalone image-only presentation draws a different
-    RNG stream than the full request. The production switch keeps the running
-    rows on the original full anchor and only re-pins the condition rows to
-    its image-row prefix, so the exact expectation is that prefix of the full
-    anchor — asserted against the row count the base layout derives
-    independently.
-    """
     inputs = pipeline._build_denoise_inputs(**_keep_steps_kwargs())
     base = inputs["base_branch"]
     assert int((~base.update_mask).sum()) == BASE_IMAGE_ROWS
     torch.testing.assert_close(
         inputs["base_cond_rows"],
-        inputs["cond_anchor"][:BASE_IMAGE_ROWS],
+        inputs["cond_anchor"][VIDEO_ROWS:],
     )
+
+
+def test_base_cond_rows_do_not_depend_on_the_reference_order(pipeline):
+    video_rows, image_rows = _visual_rows()[:VIDEO_ROWS], _visual_rows()[VIDEO_ROWS:]
+    video_first = pipeline._build_denoise_inputs(
+        **{**_keep_steps_kwargs(), "visual_condition": torch.cat((video_rows, image_rows))}
+    )
+    image_first = pipeline._build_denoise_inputs(
+        **{
+            **_keep_steps_kwargs(),
+            "visual_condition": torch.cat((image_rows, video_rows)),
+            "ref_blocks": _ref_blocks()[::-1],
+            "visual_condition_shapes": [IMAGE_SHAPE, VIDEO_SHAPE],
+        }
+    )
+    assert torch.equal(video_first["base_cond_rows"], image_first["base_cond_rows"])
+    assert torch.equal(video_first["cond_anchor"][VIDEO_ROWS:], image_first["cond_anchor"][:BASE_IMAGE_ROWS])
+    assert torch.equal(video_first["base_branch"].img_pos, image_first["base_branch"].img_pos)
 
 
 @pytest.mark.parametrize(
@@ -269,13 +274,11 @@ def test_base_cond_rows_equal_image_only_anchor(pipeline):
         # noise-aug row check passes and the keep_steps guard is what rejects
         # the missing video reference.
         (
-            {"ref_blocks": [_ref_blocks()[0]], "visual_condition_shapes": [IMAGE_SHAPE, VIDEO_SHAPE]},
+            {"ref_blocks": [_ref_blocks()[1]], "visual_condition_shapes": [VIDEO_SHAPE, IMAGE_SHAPE]},
             "silent video reference",
         ),
-        # The packer requires images before the video block; the encoder and
-        # the API layer normalize upload order into exactly this order.
         (
-            {"ref_blocks": [_ref_blocks()[1], _ref_blocks()[0]], "visual_condition_shapes": [IMAGE_SHAPE, VIDEO_SHAPE]},
+            {"ref_blocks": [_ref_blocks()[0], _ref_blocks()[0]], "visual_condition_shapes": [VIDEO_SHAPE, IMAGE_SHAPE]},
             "silent video reference",
         ),
         ({"visual_condition": None, "visual_condition_shapes": None}, "silent video reference"),
@@ -465,10 +468,10 @@ def _keep_steps_conditioning(**overrides):
         latent_t=MINIMAX_H3_SHAPE_PLANNER.video_latent_t(NUM_FRAMES),
         audio_t=MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(NUM_FRAMES / MINIMAX_H3_FPS),
         ref_blocks=(
-            {"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W},
             {"kind": "video", "ref_audio_t": 0, "latent_t": 2, "latent_h": LATENT_H, "latent_w": LATENT_W},
+            {"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W},
         ),
-        visual_condition_shapes=(IMAGE_SHAPE, VIDEO_SHAPE),
+        visual_condition_shapes=(VIDEO_SHAPE, IMAGE_SHAPE),
         base_hidden_states=torch.ones(3, 8, dtype=torch.bfloat16),
         base_token_tags=torch.ones(3, dtype=torch.long),
     )
@@ -654,12 +657,13 @@ class _Prepared:
 def _local_pipeline(monkeypatch: pytest.MonkeyPatch):
     """Patch a bare pipeline so ``_prepare_local_conditioning`` runs without models."""
     pipeline = _validation_pipeline()
+    pipeline.audio_vae = None
     prepared = _Prepared(
         prompt="p",
         images=[object()],
         qwen_videos=[object()],
         video_timestamps=[[0.0]],
-        condition_labels=[("image", 1), ("video", 1)],
+        condition_labels=[("video", 1), ("image", 1)],
         media=SimpleNamespace(num_frames=NUM_FRAMES, height=64, width=64),
     )
     media_conditioning = MiniMaxH3EncoderMediaConditioning(
@@ -679,7 +683,7 @@ def _local_pipeline(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(pipeline, "_active_native_spec", lambda sampling: None)
     monkeypatch.setattr(pipeline, "_resolve_task", lambda task, multi_modal_data=None, **kwargs: "ref2va")
     monkeypatch.setattr(pipeline, "_extract_text_conditioning", lambda raw: None)
-    monkeypatch.setattr(pipeline, "_encode_local_media", lambda media: media_conditioning)
+    monkeypatch.setattr(pipeline, "_encode_local_media", lambda media, reference_audio=None: media_conditioning)
     monkeypatch.setattr(pipeline_minimax_h3, "prepare_encoder_inputs", lambda *args, **kwargs: prepared)
     monkeypatch.setattr(pipeline_minimax_h3, "resolve_continuation", lambda extra_args, **kwargs: None)
     # The conditioning contract validates the real 5120-wide Qwen3-VL hidden
@@ -872,13 +876,7 @@ def test_plain_requests_never_touch_the_keep_steps_resolver(monkeypatch: pytest.
 # ---------------------------------------------------------------------------
 
 
-def test_request_path_normalizes_video_first_references(monkeypatch: pytest.MonkeyPatch):
-    """Video uploaded before the image still packs image labels first.
-
-    This is the invariant the switch relies on: the image rows must be the
-    prefix of the full layout's condition rows. The loader layer is stubbed;
-    everything else (reference assembly, label ordering) is the real code.
-    """
+def _stub_reference_loaders(monkeypatch: pytest.MonkeyPatch):
     import numpy as np
     from PIL import Image
 
@@ -914,22 +912,58 @@ def test_request_path_normalizes_video_first_references(monkeypatch: pytest.Monk
             "frames": [np.zeros((8, 8, 3), dtype=np.uint8)] * 2,
         },
     )
+    return encoder_processing
+
+
+def _request_path_sampling(**extra_args):
+    return OmniDiffusionSamplingParams(
+        quality="lossless",
+        fps=24,
+        num_inference_steps=4,
+        height=64,
+        width=64,
+        num_frames=REQUEST_PATH_NUM_FRAMES,
+        extra_args={"task": "ref2va", **extra_args},
+    )
+
+
+@pytest.mark.parametrize(
+    ("order", "labels"),
+    [
+        (None, [("image", 1), ("video", 1)]),
+        (["video", "image"], [("video", 1), ("image", 1)]),
+        (["image", "video"], [("image", 1), ("video", 1)]),
+    ],
+)
+def test_request_path_packs_references_in_request_order(monkeypatch: pytest.MonkeyPatch, order, labels):
+    encoder_processing = _stub_reference_loaders(monkeypatch)
+    multi_modal_data = {"video": [b"v"], "image": [b"i"]}
+    if order is not None:
+        multi_modal_data["reference_order"] = order
     prepared = encoder_processing.prepare_encoder_inputs(
-        {"prompt": "p", "multi_modal_data": {"video": [b"v"], "image": [b"i"]}},
-        OmniDiffusionSamplingParams(
-            quality="lossless",
-            fps=24,
-            num_inference_steps=4,
-            height=64,
-            width=64,
-            num_frames=REQUEST_PATH_NUM_FRAMES,
-            extra_args={"task": "ref2va"},
-        ),
+        {"prompt": "p", "multi_modal_data": multi_modal_data},
+        _request_path_sampling(keep_steps=2),
         task="ref2va",
     )
-    assert prepared.condition_labels == [("image", 1), ("video", 1)]
+    assert prepared.condition_labels == labels
     assert len(prepared.images) == 1
     assert len(prepared.qwen_videos) == 1
+
+
+def test_refine_source_video_keeps_images_before_the_source_video(monkeypatch: pytest.MonkeyPatch):
+    import numpy as np
+
+    encoder_processing = _stub_reference_loaders(monkeypatch)
+    source = np.zeros((REQUEST_PATH_NUM_FRAMES, 64, 64, 3), dtype=np.uint8)
+    prepared = encoder_processing.prepare_encoder_inputs(
+        {"prompt": "p", "multi_modal_data": {"image": [b"i"], "video": [source], "source_video": source}},
+        _request_path_sampling(),
+        task="ref2va",
+        refine_source_video=True,
+    )
+    assert prepared.condition_labels == [("image", 1), ("video", 1)]
+    assert len(prepared.media.images) == 1 and not prepared.media.videos
+    assert prepared.media.video_edit is not None
 
 
 # ---------------------------------------------------------------------------

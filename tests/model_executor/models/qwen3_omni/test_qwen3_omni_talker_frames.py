@@ -22,10 +22,10 @@ from vllm_omni.data_entry_keys import OmniPayload, to_dict
 from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni as model_module
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 from vllm_omni.model_executor.stage_input_processors.qwen3_omni import thinker2talker_async_chunk
-from vllm_omni.worker_v2 import staged_writes
-from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker import staged_writes
+from vllm_omni.worker.model_states.mtp_model_state import MTPState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -51,7 +51,9 @@ def _talker(*, async_chunk: bool = True) -> Qwen3OmniMoeForConditionalGeneration
     nn.Module.__init__(model)
     model.model_stage = "talker"
     model.talker = _Talker()
-    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(async_chunk=async_chunk, use_v2_model_runner=True))
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(async_chunk=async_chunk, use_v2_model_runner=True, dtype=torch.float32)
+    )
     model.tts_eos_embed = torch.full((_H,), -1.0)
     model.tts_pad_embed = torch.full((_H,), -2.0)
     model._codec_codebook_size = 2048
@@ -59,13 +61,16 @@ def _talker(*, async_chunk: bool = True) -> Qwen3OmniMoeForConditionalGeneration
 
 
 @pytest.mark.parametrize("capacity", [1, 2])
-def test_projection_cache_follows_merged_rows_across_requests(capacity):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_projection_cache_follows_merged_rows_across_requests(capacity, dtype):
     model = _talker()
+    model.vllm_config.model_config.dtype = dtype
     model._projected_text = {}
     model._text_cache_bytes = 0
-    model._text_cache_max_bytes = capacity * _H * torch.float32.itemsize
+    model._text_cache_max_bytes = capacity * _H * dtype.itemsize
     model._text_cache_hits = model._text_cache_misses = 0
-    model.talker.text_projection = nn.Linear(_H, _H)
+    model._text_cache_verify_remaining = capacity
+    model.talker.text_projection = nn.Linear(_H, _H, dtype=dtype)
     device = torch.device("cpu")
     rows = torch.arange(3 * _H, dtype=torch.float32).view(3, _H)
     for _ in range(2):
@@ -76,7 +81,8 @@ def test_projection_cache_follows_merged_rows_across_requests(capacity):
                 embed.update(decode=rows[2:])
             update: OmniPayload = {}
             actual = model._thinker_decode_to_talker_decode({"embed": embed}, device, update)
-            torch.testing.assert_close(actual, model.talker.text_projection(rows[i : i + 1]), rtol=0, atol=0)
+            expected = model.talker.text_projection(rows[i : i + 1].to(dtype))
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             embed.update(update["embed"])
     assert (model._text_cache_hits, model._text_cache_misses) == (capacity, 4 - capacity)
     assert set(model._projected_text) == set(["a", "b"][:capacity])
@@ -129,7 +135,7 @@ def test_default_cuda_code2wav_selects_supported_decoder(monkeypatch, async_chun
     assert model._get_codec_ramp_windows() == []
     if async_chunk and not enforce_eager:
         stream = model.codec_stream
-        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 32)
+        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 64)
     else:
         assert not hasattr(model, "codec_stream")
 
@@ -291,6 +297,35 @@ def test_mtp_generator_state_persists_across_frames_and_batch_order():
 
 def _rows(*values: float) -> torch.Tensor:
     return torch.tensor([[value] * _H for value in values])
+
+
+def test_text_exhausted_requires_drained_terminal_stream():
+    model = _talker()
+    info = {"meta": {"eos_emitted": True}}
+    assert not model._text_exhausted(info)
+    info["meta"]["finished"] = True
+    assert model._text_exhausted(info)
+    for key in ("cached_decode", "decode"):
+        assert not model._text_exhausted({**info, "embed": {key: _rows(7)}})
+    info["meta"]["resumable"] = True
+    assert not model._text_exhausted(info)
+
+
+def test_frame_finalizer_uses_owned_offsets_and_last_valid_rows(mocker):
+    batch = mocker.Mock(num_reqs=3, num_scheduled_tokens=[2, 1, 1], query_start_loc_np=torch.tensor([0, 2, 3, 4]))
+    finalize = _talker()._frame_finalizer(batch)
+    batch.query_start_loc_np.zero_()
+    codes = torch.arange(4 * _Q).reshape(4, _Q)
+    snapshot = {
+        "codes": {"audio": codes},
+        "meta": {"codec_frame_valid": torch.tensor([0, 1, 0, 1]), "first_audio": torch.zeros(4)},
+    }
+    first, empty, last = finalize(snapshot, None).inter_stage
+    assert torch.equal(first["codes.audio"], codes[1:2])
+    assert empty is None
+    assert torch.equal(last["codes.audio"], codes[3:4])
+    snapshot["other"] = {}
+    assert finalize(snapshot, None) is snapshot
 
 
 def _step(model, payload: dict) -> torch.Tensor:
