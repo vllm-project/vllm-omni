@@ -98,6 +98,7 @@ class FakeAsyncOmni:
         self.model_class_name: str | None = "WanPipeline"
         self.captured_prompt = None
         self.captured_reference_video_bytes = None
+        self.captured_reference_audio_bytes = None
         self.captured_latent_edit_source_bytes = {}
         self.captured_control_reference_bytes = {}
         self.captured_sampling_params_list = None
@@ -122,6 +123,9 @@ class FakeAsyncOmni:
             and all(isinstance(item, str) for item in reference_videos)
         ):
             self.captured_reference_video_bytes = [Path(item).read_bytes() for item in reference_videos]
+        audio = prompt.get("multi_modal_data", {}).get("audio")
+        if isinstance(audio, list) and all(isinstance(item, str) for item in audio):
+            self.captured_reference_audio_bytes = [Path(item).read_bytes() for item in audio]
         for field_name in ("source_video", "source_audio"):
             source_path = prompt.get("multi_modal_data", {}).get(field_name)
             if isinstance(source_path, str):
@@ -1556,6 +1560,119 @@ def test_magi2_sync_muxes_native_half_rate_and_audio(test_client):
         assert video.frames == 13
         assert float(video.duration * video.time_base) == pytest.approx(13 / 12.5)
         assert container.streams.audio[0].codec_context.sample_rate == 44100
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("stage_override", [False, True])
+@pytest.mark.parametrize("paired_url", [False, True])
+def test_magi2_multipart_preserves_first_frame_and_paired_audio(
+    test_client, mocker, endpoint, stage_override, paired_url
+):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    if stage_override:
+        engine.model_class_name = "Magi2Pipeline"
+        test_client.app.state.stage_configs = [
+            {**vars(engine.stage_configs[0]), "diffusion_config": {"model_class_name": "Magi2VideoPipeline"}}
+        ]
+    else:
+        engine.model_class_name = "Magi2VideoPipeline"
+    sizes = [(32 + i, 32) for i in range(51)]
+    groups = [{"image": i} for i in reversed(range(51)) if i != 37]
+    groups.append({"video": 0, "audio": 10})
+    groups.extend({"audio": i} for i in range(10))
+    files = [("input_references", ("ref.png", _make_test_image_bytes(size), "image/png")) for size in sizes]
+    files.append(("input_references", ("clip.mp4", b"video", "video/mp4")))
+    files.extend(("input_references", ("ref.wav", bytes([i]), "audio/wav")) for i in range(10))
+    data = {"prompt": "p", "extra_params": json.dumps({"first_frame": 37, "reference_groups": groups})}
+    if paired_url:
+        data["audio_reference"] = json.dumps({"audio_url": "data:audio/wav;base64,cGFpcmVk"})
+    else:
+        files.append(("input_references", ("paired.wav", b"paired", "audio/wav")))
+
+    response = test_client.post(endpoint, data=data, files=files)
+
+    assert response.status_code == 200
+    if endpoint == "/v1/videos":
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    media = engine.captured_prompt["multi_modal_data"]
+    assert [image.size for image in media["image"]] == sizes
+    assert engine.captured_reference_video_bytes == [b"video"]
+    assert engine.captured_reference_audio_bytes == [bytes([i]) for i in range(10)] + [b"paired"]
+    assert "reference_order" not in media
+    extra = engine.captured_sampling_params_list[0].extra_args
+    assert extra["first_frame"] == 37
+    assert extra["reference_groups"] == groups
+    _wait_until(lambda: all(not Path(path).exists() for path in media["video"] + media["audio"]))
+
+
+@pytest.mark.parametrize(
+    ("model_class", "images", "videos", "audios", "error"),
+    [
+        ("Magi2VideoPipeline", 52, 0, 0, "51 image files"),
+        ("Magi2VideoPipeline", 0, 11, 0, "10 video files"),
+        ("Magi2VideoPipeline", 0, 0, 11, "10 audio files"),
+        ("Magi2VideoPipeline", 0, 1, 12, "11 audio files"),
+        ("MiniMaxH3Pipeline", 9, 3, 1, "12 total references"),
+        ("MiniMaxH3ModularPipeline", 9, 3, 1, "12 total references"),
+        ("WanPipeline", 9, 3, 1, "12 total references"),
+    ],
+)
+def test_mixed_reference_count_checked_before_read(test_client, mocker, model_class, images, videos, audios, error):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = model_class
+    if model_class == "WanPipeline":
+        config = engine.get_diffusion_od_config()
+        config.supports_mixed_reference_inputs = True
+        mocker.patch.object(engine, "get_diffusion_od_config", return_value=config)
+    read = mocker.spy(video_generation_helpers, "_read_upload_limited")
+    files = (
+        [("input_references", ("ref.png", b"x", "image/png"))] * images
+        + [("input_references", ("clip.mp4", b"x", "video/mp4"))] * videos
+        + [("input_references", ("ref.wav", b"x", "audio/wav"))] * audios
+    )
+    response = test_client.post("/v1/videos", data={"prompt": "p"}, files=files)
+    assert response.status_code == 400
+    assert error in response.json()["detail"]
+    read.assert_not_called()
+    assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize(("kind", "limit"), [("image", 51), ("video", 10)])
+def test_magi2_counts_visual_urls_before_decode(test_client, mocker, kind, limit):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2VideoPipeline"
+    decode = mocker.spy(video_generation_helpers, "decode_input_reference")
+    mime = "image/png" if kind == "image" else "video/mp4"
+    urls = [{f"{kind}_url": f"data:{mime};base64,eA=="}] * (limit + 1)
+    response = test_client.post("/v1/videos", data={"prompt": "p", f"{kind}_reference": json.dumps(urls)})
+    assert response.status_code == 400
+    assert f"{limit} {kind} files" in response.json()["detail"]
+    decode.assert_not_called()
+    assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize("field", [None, "input_reference", "input_references"])
+def test_magi2_counts_audio_urls_with_uploads_before_decode(test_client, mocker, field):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2VideoPipeline"
+    read = mocker.spy(video_generation_helpers, "_read_upload_limited")
+    decode = mocker.spy(video_generation_helpers, "decode_audio_url")
+    uploads = 10 if field == "input_references" else 0
+    files = [("input_references", ("ref.wav", b"x", "audio/wav"))] * uploads
+    if field == "input_reference":
+        files.append(("input_reference", ("ref.png", _make_test_image_bytes(), "image/png")))
+    urls = [{"audio_url": "data:audio/wav;base64,eA=="}] * (11 - uploads)
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "p", "audio_reference": json.dumps(urls)},
+        files=files,
+    )
+    assert response.status_code == 400
+    assert "10 audio files" in response.json()["detail"]
+    read.assert_not_called()
+    decode.assert_not_called()
+    assert engine.captured_prompt is None
 
 
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])

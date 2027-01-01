@@ -213,11 +213,13 @@ URL field. The multipart column applies to repeated `input_references`.
 | Standalone audio | Up to 10 clips, 2–30 s each, 60 s total | 15 MiB | 25 MiB | WAV or MP3. Each independent sound occupies a prompt slot. |
 | Video soundtracks | 0 or 1 per video, up to 10 | 15 MiB external | 25 MiB external | An embedded track needs no extra upload. Paired tracks do not count as standalone audio. |
 
-**At most 12 files per mixed upload.** Count the first frame and each
-separately uploaded file. One opening image, eight reference images,
-two videos with their own soundtracks and one WAV fill all 12 slots.
-Use the lower applicable limit. URL limits are configurable. Editing
-sources and masks use separate fields.
+The same reference counts apply to repeated `input_references` files and
+URL fields. For example, 10 images, two videos and one standalone WAV
+make 13 groups. Pair the WAV with a video in `reference_groups` and the
+same 13 files make 12 groups. A first frame uses a separate image slot.
+URL download limits are configurable. Inline data URLs also need to fit
+within the multipart parser's per-field size limit. Editing sources and
+masks use separate fields.
 
 ### Reference order
 
