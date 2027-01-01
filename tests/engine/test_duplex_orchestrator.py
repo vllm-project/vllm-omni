@@ -2809,6 +2809,30 @@ async def test_a_consumed_output_the_plugin_would_project_is_still_counted(monke
 
 
 @pytest.mark.asyncio
+async def test_a_stage0_projected_by_the_plugin_flag_alone_is_still_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded = []
+    monkeypatch.setattr(
+        DuplexEngineSession,
+        "observe_stage_request_stats",
+        lambda session, stage_id, event: recorded.append(stage_id),
+    )
+    orchestrator, _, rpc_q, _ = _build(stages=2)
+    await _open(orchestrator, rpc_q)
+    runner = orchestrator.session_manager.runners[SESSION_ID]
+    monkeypatch.setattr(runner.plugin, "projects_intermediate_outputs", True)
+    monkeypatch.setattr(runner.plugin, "project_intermediate_output", lambda **kwargs: False)
+    await _submit(orchestrator, _append_audio())
+    request_id = _stage0_request_id()
+
+    output, stats = _projected_stage_result(request_id)
+    await orchestrator._intercept_stage_output(0, 0, output, orchestrator.request_states[request_id], stats, None)
+    await _settle(orchestrator)
+
+    assert recorded == [0]
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_projected_stage_is_still_counted_while_the_session_closes(monkeypatch: pytest.MonkeyPatch) -> None:
     recorded = []
     monkeypatch.setattr(
