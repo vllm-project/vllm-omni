@@ -196,9 +196,12 @@ class NPUOmniV2RunnerMixin:
     kv_cache_config: KVCacheConfig
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from vllm_omni.platforms.npu.mamba_compat import apply_fast_gdn_state_index_patch
+
         _default_ascend_decode_graph_flag()
         _install_pcp_partition_stub()
         _install_v2_moe_comm_context()
+        apply_fast_gdn_state_index_patch()
         super().__init__(*args, **kwargs)
 
     def prepare_inputs(

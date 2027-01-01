@@ -3,6 +3,7 @@
 """Ascend Mamba allocator compatibility, installed before engine construction."""
 
 import os
+import sys
 from typing import Any
 
 
@@ -70,6 +71,23 @@ def _fast_gdn_state_index_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _rebind_loaded_gdn_module(gather_fn: Any, scatter_fn: Any) -> None:
+    """Rebind ``vllm_ascend.attention.gdn`` only if it is already loaded.
+
+    Eagerly importing ``vllm_ascend.attention.gdn`` pulls in ``fla_npu`` and
+    ``flash_linear_attention``, which queries ``triton.backends.ascend``
+    ``get_arch`` and initializes CANN/NPU before diffusion callers can import
+    ``mindiesd`` to register custom OPP tiling. When ``gdn`` is not loaded yet,
+    patching ``state_index`` alone is sufficient because ``gdn`` imports
+    ``gather_ssm_states`` / ``scatter_ssm_states_`` from ``state_index`` when a
+    GDN model is later loaded.
+    """
+    gdn_mod: Any = sys.modules.get("vllm_ascend.attention.gdn")
+    if gdn_mod is not None:
+        gdn_mod.gather_ssm_states = gather_fn
+        gdn_mod.scatter_ssm_states_ = scatter_fn
+
+
 def apply_fast_gdn_state_index_patch() -> bool:
     """Replace vllm-ascend's masked scalar GDN gather/scatter kernels on NPU.
 
@@ -95,6 +113,7 @@ def apply_fast_gdn_state_index_patch() -> bool:
     if not HAS_TRITON:
         return False
     if getattr(state_index, "_omni_fast_state_io_installed", False):
+        _rebind_loaded_gdn_module(state_index.gather_ssm_states, state_index.scatter_ssm_states_)
         return True
 
     orig_gather = state_index.gather_ssm_states
@@ -220,11 +239,5 @@ def apply_fast_gdn_state_index_patch() -> bool:
     state_index.gather_ssm_states = fast_gather_ssm_states
     state_index.scatter_ssm_states_ = fast_scatter_ssm_states_
     state_index._omni_fast_state_io_installed = True
-    try:
-        import vllm_ascend.attention.gdn as gdn_mod
-
-        gdn_mod.gather_ssm_states = fast_gather_ssm_states
-        gdn_mod.scatter_ssm_states_ = fast_scatter_ssm_states_
-    except ImportError:
-        pass
+    _rebind_loaded_gdn_module(fast_gather_ssm_states, fast_scatter_ssm_states_)
     return True

@@ -90,13 +90,78 @@ def test_only_npu_platform_installs_mamba_compat(monkeypatch):
 
 
 @pytest.mark.cpu
-def test_apply_fast_gdn_state_index_patch_rebinds_and_delegates_non_npu(monkeypatch):
+def test_npu_platform_init_skips_gdn_state_index_patch(monkeypatch):
+    pytest.importorskip("vllm_ascend")
+    from vllm_ascend import utils as ascend_utils
+
+    from vllm_omni.platforms.npu import _310p, ascend_warmup_patch, mamba_compat
+    from vllm_omni.platforms.npu import platform as npu_platform_mod
+    from vllm_omni.platforms.npu.models import (
+        minicpmo_4_5_code2wav,
+        qwen3_tts,
+        qwen3_tts_tokenizer_v2,
+    )
+    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+
+    calls: list[str] = []
+    monkeypatch.setattr(ascend_utils, "adapt_patch", lambda **kwargs: None)
+    monkeypatch.setattr(npu_platform_mod, "apply_contiguous_kv_patch", lambda: None)
+    monkeypatch.setattr(minicpmo_4_5_code2wav, "apply_minicpmo_4_5_code2wav_patch", lambda: None)
+    monkeypatch.setattr(qwen3_tts, "apply_qwen3_tts_code2wav_patch", lambda: None)
+    monkeypatch.setattr(qwen3_tts_tokenizer_v2, "apply_qwen3_tts_tokenizer_v2_patch", lambda: None)
+    monkeypatch.setattr(_310p, "apply_patches", lambda: None)
+    monkeypatch.setattr(ascend_warmup_patch, "apply_ascend_warmup_patch", lambda: None)
+
+    def _record_gdn() -> bool:
+        calls.append("gdn")
+        return True
+
+    monkeypatch.setattr(mamba_compat, "apply_fast_gdn_state_index_patch", _record_gdn)
+
+    # Platform construction must not touch GDN/Triton/fla_npu before MindIE-SD loads.
+    NPUOmniPlatform()
+    assert calls == []
+
+
+@pytest.mark.cpu
+def test_npu_v2_runner_mixin_installs_gdn_state_index_patch(monkeypatch):
+    from vllm.v1.worker.gpu import model_runner as gpu_runner
+
+    from tests.platforms.npu.test_npu_bound_kv_transfer_cpu import (
+        _install_vllm_ascend_stubs,
+        _load_isolated_npu_runner_module,
+    )
+    from vllm_omni.platforms.npu import mamba_compat
+
+    _install_vllm_ascend_stubs(monkeypatch)
+    monkeypatch.setattr(gpu_runner, "init_speculator", gpu_runner.init_speculator)
+    npu_omni_model_runner = _load_isolated_npu_runner_module(monkeypatch)
+
+    calls: list[str] = []
+
+    def _record_gdn() -> bool:
+        calls.append("gdn")
+        return True
+
+    monkeypatch.setattr(mamba_compat, "apply_fast_gdn_state_index_patch", _record_gdn)
+    monkeypatch.setattr(npu_omni_model_runner, "_default_ascend_decode_graph_flag", lambda: None)
+    monkeypatch.setattr(npu_omni_model_runner, "_install_pcp_partition_stub", lambda: None)
+    monkeypatch.setattr(npu_omni_model_runner, "_install_v2_moe_comm_context", lambda: None)
+
+    class _DummyBase:
+        def __init__(self) -> None:
+            calls.append("base_init")
+
+    runner_cls = type("_DummyRunner", (npu_omni_model_runner.NPUOmniV2RunnerMixin, _DummyBase), {})
+    runner_cls()
+    assert calls == ["gdn", "base_init"]
+
+
+def _install_fake_gdn_state_index_modules(monkeypatch, *, include_gdn: bool = True):
     import sys
     from types import ModuleType, SimpleNamespace
 
     import torch
-
-    from vllm_omni.platforms.npu.mamba_compat import apply_fast_gdn_state_index_patch
 
     orig_calls: list[str] = []
 
@@ -135,15 +200,33 @@ def test_apply_fast_gdn_state_index_patch_rebinds_and_delegates_non_npu(monkeypa
             monkeypatch.setattr(parent, child, pkg, raising=False)
         return pkg
 
-    for name, mod in (
+    modules: list[tuple[str, ModuleType]] = [
         ("vllm.triton_utils", fake_triton_utils),
         ("vllm_ascend.ops.triton.mamba.state_index", fake_state_index),
-        ("vllm_ascend.attention.gdn", fake_gdn),
-    ):
+    ]
+    if include_gdn:
+        modules.append(("vllm_ascend.attention.gdn", fake_gdn))
+    else:
+        monkeypatch.delitem(sys.modules, "vllm_ascend.attention.gdn", raising=False)
+
+    for name, mod in modules:
         parent_name, child = name.rsplit(".", 1)
         parent = _ensure_pkg(parent_name)
         monkeypatch.setitem(sys.modules, name, mod)
         monkeypatch.setattr(parent, child, mod, raising=False)
+
+    return fake_state_index, fake_gdn, orig_gather, orig_scatter, orig_calls
+
+
+@pytest.mark.cpu
+def test_apply_fast_gdn_state_index_patch_rebinds_and_delegates_non_npu(monkeypatch):
+    import torch
+
+    from vllm_omni.platforms.npu.mamba_compat import apply_fast_gdn_state_index_patch
+
+    fake_state_index, fake_gdn, orig_gather, orig_scatter, orig_calls = _install_fake_gdn_state_index_modules(
+        monkeypatch, include_gdn=True
+    )
 
     assert apply_fast_gdn_state_index_patch() is True
     assert fake_state_index._omni_fast_state_io_installed is True  # type: ignore[attr-defined]
@@ -164,6 +247,36 @@ def test_apply_fast_gdn_state_index_patch_rebinds_and_delegates_non_npu(monkeypa
     fake_state_index.gather_ssm_states(cpu_state, cpu_indices, cpu_has_init)  # type: ignore[attr-defined]
     fake_state_index.scatter_ssm_states_(cpu_state, cpu_indices, torch.zeros((1, 4)))  # type: ignore[attr-defined]
     assert orig_calls == ["gather", "scatter"]
+
+
+@pytest.mark.cpu
+def test_apply_fast_gdn_state_index_patch_does_not_eagerly_import_gdn(monkeypatch):
+    import sys
+
+    from vllm_omni.platforms.npu.mamba_compat import apply_fast_gdn_state_index_patch
+
+    fake_state_index, fake_gdn, orig_gather, orig_scatter, _ = _install_fake_gdn_state_index_modules(
+        monkeypatch, include_gdn=False
+    )
+
+    original_import = builtins.__import__
+
+    def _guarded_import(name, *args, **kwargs):
+        if name == "vllm_ascend.attention.gdn" or name.startswith("fla_npu"):
+            raise AssertionError(f"must not eagerly import {name}")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _guarded_import)
+    assert apply_fast_gdn_state_index_patch() is True
+    assert "vllm_ascend.attention.gdn" not in sys.modules
+    assert fake_state_index.gather_ssm_states is not orig_gather  # type: ignore[attr-defined]
+    assert fake_state_index.scatter_ssm_states_ is not orig_scatter  # type: ignore[attr-defined]
+
+    # If gdn was somehow loaded with stale bindings later, a repeated call rebinds it.
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.gdn", fake_gdn)
+    assert apply_fast_gdn_state_index_patch() is True
+    assert fake_gdn.gather_ssm_states is fake_state_index.gather_ssm_states  # type: ignore[attr-defined]
+    assert fake_gdn.scatter_ssm_states_ is fake_state_index.scatter_ssm_states_  # type: ignore[attr-defined]
 
 
 @pytest.mark.cpu

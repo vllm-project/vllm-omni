@@ -183,9 +183,6 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         from vllm_omni.platforms.npu.ascend_warmup_patch import (
             apply_ascend_warmup_patch,
         )
-        from vllm_omni.platforms.npu.mamba_compat import (
-            apply_fast_gdn_state_index_patch,
-        )
         from vllm_omni.platforms.npu.models.minicpmo_4_5_code2wav import (
             apply_minicpmo_4_5_code2wav_patch,
         )
@@ -199,7 +196,6 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         log_ascend_runtime_build()
         adapt_patch(is_global_patch=True)
         apply_contiguous_kv_patch()
-        apply_fast_gdn_state_index_patch()
         apply_minicpmo_4_5_code2wav_patch()
         apply_qwen3_tts_code2wav_patch()
         apply_qwen3_tts_tokenizer_v2_patch()
