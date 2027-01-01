@@ -1354,6 +1354,8 @@ class MixRequestFuncOutput(RequestFuncOutput):
     finish_reason: str | None = None
     #: Assembled audio container bytes captured when ``request_func_input.capture_output_audio`` is set.
     output_audio_bytes: bytes | None = None
+    #: (cached tokens, prompt tokens) for reporting turns in a multi-turn session.
+    prefix_cache_totals: tuple[int, int] | None = None
 
 
 _IMAGE_EDITS_EXTRA_BODY_FORM_FIELDS = (
@@ -2756,6 +2758,23 @@ async def async_request_openai_chat_omni_completions(
     return output
 
 
+def _prefix_cache_totals(outputs: Iterable[RequestFuncOutput]) -> tuple[int, int]:
+    """Sum cached and prompt tokens over the same successful requests or turns."""
+    total_cached = total_prompt = 0
+    for output in outputs:
+        if not output.success:
+            continue
+        cached: int | None
+        if isinstance(output, MixRequestFuncOutput) and output.prefix_cache_totals is not None:
+            cached, prompt_len = output.prefix_cache_totals
+        else:
+            cached, prompt_len = getattr(output, "cached_tokens", None), output.prompt_len
+        if cached is not None and prompt_len > 0:
+            total_cached += cached
+            total_prompt += prompt_len
+    return total_cached, total_prompt
+
+
 async def async_request_sovbench_o_completions(
     request_func_input: RequestFuncInput,
     session: aiohttp.ClientSession,
@@ -2800,7 +2819,7 @@ async def async_request_sovbench_o_completions(
         finish_reasons.append(turn_output.finish_reason or "")
         sovbench.turn_finish_reasons = finish_reasons
 
-    output = RequestFuncOutput()
+    output = MixRequestFuncOutput()
     # Per-turn prompt_len carries the server's usage.prompt_tokens (set by
     # the omni chat request function); sum them like output_tokens instead of
     # the sample-level placeholder, which is the first session's first stem.
@@ -2811,6 +2830,7 @@ async def async_request_sovbench_o_completions(
     output.success = bool(turn_outputs) and all(t.success for t in turn_outputs)
     output.error = next((t.error for t in turn_outputs if not t.success), "")
     output.latency = time.perf_counter() - started
+    output.prefix_cache_totals = _prefix_cache_totals(turn_outputs)
     if turn_outputs:
         output.ttft = turn_outputs[0].ttft
     sovbench.turn_predictions = predictions
@@ -5337,15 +5357,8 @@ async def benchmark(
         }
     result["benchmark_end_time"] = benchmark_end_time
     result.update(profile_status)
-    request_cached_tokens: list[int | None] = []
-    total_cached_tokens = reported_prompt_tokens = 0
-    for output in outputs:
-        cached = getattr(output, "cached_tokens", None)
-        request_cached_tokens.append(cached)
-        if output.success and cached is not None and output.prompt_len > 0:
-            total_cached_tokens += cached
-            reported_prompt_tokens += output.prompt_len
-    result["request_cached_tokens"] = request_cached_tokens
+    result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
+    total_cached_tokens, reported_prompt_tokens = _prefix_cache_totals(outputs)
     result["prefix_cache_hit_rate"] = total_cached_tokens / reported_prompt_tokens if reported_prompt_tokens else None
     result["request_latencies_s"] = [output.latency for output in outputs]
     result["request_audio_ttfp_s"] = [measured_audio_ttfp(output) for output in outputs]

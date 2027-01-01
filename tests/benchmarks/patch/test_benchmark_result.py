@@ -13,13 +13,14 @@ import sys
 import time
 import wave
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.serve import TaskType
 
 from tests.benchmarks.patch.test_patch import MockResponse, create_sse_chunk
+from vllm_omni.benchmarks.data_modules.sovbench_o_dataset import SOVBenchOSampleRequest, _parse_session
 from vllm_omni.benchmarks.patch import patch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
@@ -321,6 +322,38 @@ def test_prefix_cache_hit_rate_in_benchmark_result(monkeypatch, outputs, expecte
     ]
     saved = _run_text_benchmark(monkeypatch, request_func, requests)
     assert saved["request_cached_tokens"] == [cached for _, _, cached in outputs]
+    assert saved["prefix_cache_hit_rate"] == expected
+
+
+@pytest.mark.parametrize(
+    ("first_cached", "second_cached", "second_success", "expected"),
+    [
+        (0, 150, True, 0.5),
+        (None, 150, True, 0.75),
+        (0, None, True, 0.0),
+        (None, None, True, None),
+        (0, 150, False, None),
+    ],
+)
+def test_sovbench_o_prefix_cache_hit_rate(monkeypatch, first_cached, second_cached, second_success, expected):
+    turns = [
+        patch.MixRequestFuncOutput(success=True, prompt_len=100, cached_tokens=first_cached, generated_text="A"),
+        patch.MixRequestFuncOutput(
+            success=second_success, prompt_len=200, cached_tokens=second_cached, generated_text="A"
+        ),
+    ]
+    monkeypatch.setattr(patch, "async_request_openai_chat_omni_completions", AsyncMock(side_effect=turns))
+    messages = [
+        {"role": "user", "content": "<video>Choose.\n\nChoices:\n(A). one\n(B). two"},
+        {"role": "assistant", "content": "A"},
+    ]
+    session = _parse_session({"messages": messages * 2, "entry_metadata": [{"correct_indices": [0, 0]}]}, session_id=0)
+    assert session is not None
+    sample = SOVBenchOSampleRequest(prompt="session", prompt_len=7, expected_output_len=2, sovbench_session=session)
+    saved = _run_text_benchmark(monkeypatch, patch.async_request_sovbench_o_completions, [sample])
+    assert saved["input_lens"] == [300]
+    assert saved["total_input_tokens"] == (300 if second_success else 0)
+    assert saved["request_cached_tokens"] == [None]
     assert saved["prefix_cache_hit_rate"] == expected
 
 
