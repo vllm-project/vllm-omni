@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import sys
+import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -144,6 +145,28 @@ def test_config_and_media(tmp_path):
     assert not correct({"name": "click", "arguments": {"x": 0, "y": 0}}, [250, 250])
 
 
+def test_pcm_rejects_silence_after_resampling(tmp_path):
+    path = tmp_path / "48k.wav"
+    with wave.open(str(path), "wb") as f:
+        f.setparams((1, 2, 48000, 0, "NONE", ""))
+        f.writeframes(b"\x00\x00\x01\x00\x02\x00" * 160)
+    with pytest.raises(ValueError, match="contains no audio"):
+        pcm(path)
+
+
+@pytest.mark.parametrize("longer", ["reference", "alternate"])
+def test_assets_reject_silence_after_trimming(tmp_path, longer):
+    short = tmp_path / "short.wav"
+    long = tmp_path / "long.wav"
+    sound = b"\x01\x00" * 160
+    short.write_bytes(wav(sound))
+    long.write_bytes(wav(bytes(len(sound)) + sound))
+    ref, alt = (long, short) if longer == "reference" else (short, long)
+    args = SimpleNamespace(question=short, reference=ref, alternate=alt)
+    with pytest.raises(ValueError, match=r"long\.wav contains no audio"):
+        assets(args, tmp_path)
+
+
 def test_incomplete_snapshot(tmp_path):
     (tmp_path / "config.json").write_text("{}")
     (tmp_path / "fc_protocol.py").touch()
@@ -272,9 +295,9 @@ async def test_click_requires_final_audio_packet(tmp_path, monkeypatch, speech_m
         pytest.param(3.275, False, id="queued-during-tail"),
     ],
 )
-@pytest.mark.parametrize("block_ack", [False, True], ids=["ack-sent", "ack-pending"])
+@pytest.mark.parametrize("ack_state", ["sent", "pending", "timeout"], ids=["ack-sent", "ack-pending", "ack-timeout"])
 @pytest.mark.asyncio
-async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, early, block_ack):
+async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, early, ack_state):
     from vllm_omni.clients.duplex import DuplexClient
 
     now = 0.0
@@ -298,7 +321,7 @@ async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, ea
         nonlocal now
         if payload["type"] == "session.close":
             await self._dispatch({"type": "session.closed"})
-        elif payload["type"] == "conversation.item.create" and block_ack:
+        elif payload["type"] == "conversation.item.create" and ack_state == "pending":
             await ack
         elif payload.get("audio_end_ms") == 3000:
             if receipt < 3.250:
@@ -309,6 +332,10 @@ async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, ea
             now = receipt
             await self._dispatch({"type": "response.output_item.done", "item": item})
             now = 3.300
+        if payload.get("audio_end_ms") == 3200 and ack_state == "timeout":
+            feeder = asyncio.current_task()
+            assert feeder is not None
+            feeder.add_done_callback(lambda _: ack.set_exception(asyncio.TimeoutError("ack timed out")))
 
     monkeypatch.setattr(DuplexClient, "_open", open_transport)
     monkeypatch.setattr(DuplexClient, "_send_command", send)
@@ -316,11 +343,17 @@ async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, ea
     media = (bytes(32000), wav(bytes(32000)), wav(bytes(32000)))
     trace = dict(id="0001-repeat", case="repeat", session="sid")
     (tmp_path / "0001-repeat.json").write_text(json.dumps(trace))
-    result = await asyncio.wait_for(trial(args, tmp_path, "off", 1, "repeat", media), timeout=3)
+    replay_trial = trial(args, tmp_path, "off", 1, "repeat", media)
+    if ack_state == "timeout":
+        monkeypatch.setattr(DuplexClient, "send_function_call_output", lambda *_: ack)
+        with pytest.raises(asyncio.TimeoutError, match="ack timed out"):
+            await asyncio.wait_for(replay_trial, timeout=3)
+        return
+    result = await asyncio.wait_for(replay_trial, timeout=3)
     assert result["calls"] == 1
     assert result["early"] is early
     assert result["first_ms"] == pytest.approx((receipt - 3) * 1000)
-    assert ack.cancelled() is block_ack
+    assert ack.cancelled() is (ack_state == "pending")
     assert result.get("timeout", False) is early
     if early:
         assert result["correct_ms"] is None

@@ -33,12 +33,12 @@ def pcm(path):
             raise ValueError(f"{path} must be mono PCM16 WAV")
         rate = f.getframerate()
         data = np.frombuffer(f.readframes(f.getnframes()), dtype="<i2")
-    if not len(data) or not np.any(data):
-        raise ValueError(f"{path} contains no audio")
-    if rate != RATE:
+    if rate != RATE and data.size:
         data = np.interp(np.arange(round(len(data) * RATE / rate)) * rate / RATE, np.arange(len(data)), data).astype(
             "<i2"
         )
+    if not data.any():
+        raise ValueError(f"{path} contains no audio")
     return data.tobytes()
 
 
@@ -72,6 +72,9 @@ def assets(args, dest):
         b = pcm(args.alternate)
         size = min(len(a), len(b))
         a, b = a[:size], b[:size]
+        for path, audio in ((ref, a), (args.alternate, b)):
+            if not any(audio):
+                raise ValueError(f"{path} contains no audio after trimming")
     else:
         b = np.roll(np.frombuffer(a, dtype="<i2"), len(a) // 4).tobytes()
     if a == b:
@@ -235,14 +238,12 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
             done, _ = await asyncio.wait([reader, feeder], return_when=asyncio.FIRST_COMPLETED)
             if feeder in done:
                 feeder.result()
+            if reader not in done:
+                done, _ = await asyncio.wait([reader], timeout=args.grace)
             if reader in done:
                 reader.result()
-            else:
-                try:
-                    await asyncio.wait_for(reader, timeout=args.grace)
-                except asyncio.TimeoutError:
-                    if result["correct_ms"] is None:
-                        result["timeout"] = True
+            elif result["correct_ms"] is None:
+                result["timeout"] = True
         finally:
             for task in (reader, feeder):
                 task.cancel()
