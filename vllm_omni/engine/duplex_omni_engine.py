@@ -80,11 +80,11 @@ def _free_cuda_memory() -> int:
 
     if current_omni_platform.device_name != "cuda":
         return 0
-    device = resolve_stage_physical_devices(0, "0")
-    if not device or not (device.isdecimal() or device.startswith("GPU-")):
-        return 0
-    nvml = import_pynvml()
     try:
+        device = resolve_stage_physical_devices(0, "0")
+        if not device or not (device.isdecimal() or device.startswith("GPU-")):
+            return 0
+        nvml = import_pynvml()
         nvml.nvmlInit()
         try:
             handle = (
@@ -95,7 +95,7 @@ def _free_cuda_memory() -> int:
             return int(nvml.nvmlDeviceGetMemoryInfo(handle).free)
         finally:
             nvml.nvmlShutdown()
-    except nvml.NVMLError as exc:
+    except Exception as exc:
         logger.warning("Could not size CUDA deployment from free device memory: %s", exc)
         return 0
 

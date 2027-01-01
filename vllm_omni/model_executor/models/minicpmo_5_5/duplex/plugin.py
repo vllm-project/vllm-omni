@@ -30,6 +30,7 @@ from vllm_omni.protocol.duplex import base64_decoded_size
 from .config import OPTIONS_KEY, DuplexOptions
 from .data_plane import MiniCPMO55DataPlane
 from .geometry import frame_grid, vision_embedding_count
+from .scheduler_policy import TURN_TOKEN_IDS_KEY
 from .tools import CONTEXT, EVENTS, TOOLS, ToolProtocol, tool_definitions
 
 _AUDIO_UNIT_SAMPLES = 16000
@@ -80,7 +81,12 @@ def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) 
 def _apply_options(runtime: dict, opts: DuplexOptions) -> dict:
     runtime[OPTIONS_KEY] = opts.model_dump()
     runtime["duplex_window_config"]["sliding_window_mode"] = "off"
-    runtime.pop("duplex_boundary_token_ids", None)
+    boundary = runtime.pop("duplex_boundary_token_ids", None)
+    if isinstance(boundary, Mapping):
+        speak = boundary.get("speak_token_id")
+        turn_eos = boundary.get("turn_eos_token_id")
+        if type(speak) is int and type(turn_eos) is int:
+            runtime[TURN_TOKEN_IDS_KEY] = {"speak": speak, "turn_eos": turn_eos}
     runtime.setdefault("duplex_stage_max_tokens", {})["0"] = opts.max_new_speak_tokens_per_chunk
     sampling = runtime.setdefault("duplex_stage_sampling_params", {}).setdefault("0", {})
     sampling.update(opts.model_dump(include={"temperature", "top_k", "top_p", "repetition_penalty"}))
@@ -128,6 +134,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
     private_runtime_config_keys = MiniCPMO45DuplexPlugin.private_runtime_config_keys | {
         OPTIONS_KEY,
+        TURN_TOKEN_IDS_KEY,
         TOOLS,
         EVENTS,
         CONTEXT,
@@ -201,6 +208,15 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         runtime["duplex_first_append_context_tokens"] = (
             len(before) + len(after) + MiniCPMO45DuplexPolicy.audio_token_count(ref_sample_count or 0)
         )
+        speak = tokenizer.convert_tokens_to_ids("<|speak|>") if hasattr(tokenizer, "convert_tokens_to_ids") else None
+        unk = getattr(tokenizer, "unk_token_id", None)
+        turn_eos = getattr(self.protocol, "turn_end", None)
+        spoken_end = getattr(self.protocol, "spoken_end", None)
+        if type(speak) is int and speak >= 0 and speak != unk and type(turn_eos) is int and turn_eos >= 0:
+            turn_ids = {"speak": speak, "turn_eos": turn_eos}
+            if type(spoken_end) is int and spoken_end >= 0:
+                turn_ids["spoken_end"] = spoken_end
+            runtime[TURN_TOKEN_IDS_KEY] = turn_ids
         runtime["duplex_stage_sampling_params"]["0"]["stop_token_ids"] = [self.protocol.stop]
 
     def runtime_config_for_update(self, config, current):
@@ -305,6 +321,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             extra_tokens=delta,
             force_listen=seq <= opts["force_listen_count"],
         )
+        prompt["model_intermediate_buffer"]["duplex"]["session_window_replay"] = False
         if events:
             prompt[EVENTS] = events
         return DuplexAppendPlan(prompt=prompt)

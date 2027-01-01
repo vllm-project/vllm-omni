@@ -96,6 +96,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
     def clear_weight_caches(self) -> None:
         self._marker_embeddings.clear()
         self._last_ref = None
+        self.clear_reference_cache()
         if self._silent_prefix is not None:
             self._silent_prefix.units.clear()
 

@@ -106,6 +106,8 @@ def test_dedicated_npu_duplex_preparation(monkeypatch, additional_config, mrv2, 
 
 @torch.no_grad()
 def test_kernel_weight_reload_invalidates_duplex_audio_caches() -> None:
+    from collections import OrderedDict
+
     from vllm.model_executor.model_loader.reload.inplace import reload_weights_from_iterator
 
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
@@ -127,6 +129,7 @@ def test_kernel_weight_reload_invalidates_duplex_audio_caches() -> None:
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
     model._minicpmo45_duplex_data_plane_helper = runtime
     runtime._default_reference = (b"prompt", torch.ones(1, 1))
+    runtime._shared_context_cache = OrderedDict({("prompt", True, None, b"hash"): ([], [], [], [], [], [], False)})
 
     # Kernel-format updates copy the tensors without calling either model's load_weights.
     config = SimpleNamespace(
@@ -137,4 +140,5 @@ def test_kernel_weight_reload_invalidates_duplex_audio_caches() -> None:
     )
     assert thinker.audio_projection_layer.weight.item() == 2
     assert runtime._default_reference is None
+    assert not runtime._shared_context_cache
     assert graph._silent_start is None

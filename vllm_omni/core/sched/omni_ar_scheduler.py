@@ -1376,6 +1376,38 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return True
         return False
 
+    def _maybe_prefer_waiting_queue(
+        self,
+        occupied: int,
+        limit: int,
+        *,
+        waiting_ready: bool | None = None,
+    ) -> tuple[RequestQueue, RequestQueue] | None:
+        """Alternate between waiting and KV-holding queues below 80% KV usage under prefill caps."""
+        if (
+            occupied < limit
+            and self.waiting
+            and self.kv_holding_waiting
+            and self.policy == SchedulingPolicy.FCFS
+            and self._pause_state == PauseState.UNPAUSED
+            and self.kv_cache_manager.usage < 0.8
+            and (self._has_waiting_prefill_candidate() if waiting_ready is None else waiting_ready)
+        ):
+            self._prefer_waiting = not self._prefer_waiting
+            if self._prefer_waiting:
+                saved = self.waiting, self.kv_holding_waiting
+                self.kv_holding_waiting = create_request_queue(self.policy)
+                return saved
+        return None
+
+    def _restore_preferred_waiting_queues(self, saved: tuple[RequestQueue, RequestQueue]) -> None:
+        original_waiting, original_kv_holding = saved
+        if self.waiting is not original_waiting:
+            original_waiting.prepend_requests(self.waiting)
+        if self.kv_holding_waiting is not original_kv_holding:
+            original_kv_holding.prepend_requests(self.kv_holding_waiting)
+        self.waiting, self.kv_holding_waiting = saved
+
     def _prefer_decode(self, running: int) -> bool:
         prefer = getattr(self._window_policy, "prefer_decode", None)
         if prefer is None or self._pause_state != PauseState.UNPAUSED or self.policy != SchedulingPolicy.FCFS:
@@ -1547,8 +1579,14 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # budget happens to fit only the first few tokens of the append. Bound
         # newly scheduled rows without splitting units or capping live sessions.
         # Preserve atomic admissions (e.g. a seeded CFG pair) and drain steps.
+        # When local P/D phase rotation is active, LocalPDRotator.step() owns
+        # prefill admission, waiting fairness and turn priority on prefill steps.
         max_prefill_rows = getattr(self, "_max_prefill_rows", 0)
-        if max_prefill_rows and not (seeded_solo or deferred or drain_kv):
+        if (
+            max_prefill_rows
+            and getattr(self, "_pd_rotator", None) is None
+            and not (seeded_solo or deferred or drain_kv)
+        ):
             occupied = len(self.running) + parked_streaming_sessions
             prioritize_turns = getattr(self, "_prioritize_streaming_turns", False)
             running = len(self.running)
@@ -1564,19 +1602,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 else:
                     allowance = max(1, max_prefill_rows - running)
             limit = min(limit, occupied + allowance)
-            if (
-                occupied < limit
-                and self.waiting
-                and self.kv_holding_waiting
-                and self.policy == SchedulingPolicy.FCFS
-                and self._pause_state == PauseState.UNPAUSED
-                and self.kv_cache_manager.usage < 0.8
-                and self._has_waiting_prefill_candidate()
-            ):
-                self._prefer_waiting = not self._prefer_waiting
-                if self._prefer_waiting:
-                    original_wait_queues = self.waiting, self.kv_holding_waiting
-                    self.kv_holding_waiting = create_request_queue(self.policy)
+            original_wait_queues = self._maybe_prefer_waiting_queue(occupied, limit)
             if prioritize_turns:
                 self._prioritize_continuations(limit - occupied)
         async_chunk_transport = self._async_chunk_transport_enabled()
@@ -1611,12 +1637,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         origin = origins_by_member.get(id(leftover))
                         target = original_kv_holding if origin == "kv_holding" else original_waiting
                     target.prepend_requests([leftover])
+                self.waiting, self.kv_holding_waiting = saved
             else:
-                if self.waiting is not original_waiting:
-                    original_waiting.prepend_requests(self.waiting)
-                if self.kv_holding_waiting is not original_kv_holding:
-                    original_kv_holding.prepend_requests(self.kv_holding_waiting)
-            self.waiting, self.kv_holding_waiting = saved
+                self._restore_preferred_waiting_queues(saved)
         self._restore_omni_wait_queues()
         if not step.deferred:
             if step.drain:

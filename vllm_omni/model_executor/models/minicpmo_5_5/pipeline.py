@@ -13,6 +13,9 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_P
 from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_STOP_IDS
 
 MINICPMO55_ARCH = "MiniCPMO55OmniForConditionalGeneration"
+_MINICPMO55_SCHEDULER_POLICY = (
+    "vllm_omni.model_executor.models.minicpmo_5_5.duplex.scheduler_policy.MiniCPMO55SchedulerPolicy"
+)
 
 
 def _is_o55(config: object) -> bool:
@@ -35,6 +38,7 @@ MINICPMO_5_5_THINKER_ONLY_PIPELINE = PipelineConfig(
             final_output=True,
             final_output_type="text",
             owns_tokenizer=True,
+            scheduler_window_policy=_MINICPMO55_SCHEDULER_POLICY,
             requires_multimodal_data=True,
             engine_output_type="latent",
             supports_native_mrv2_data_plane=True,
@@ -75,6 +79,7 @@ MINICPMO_5_5_TURN_PIPELINE = replace(
     stages=(
         replace(
             MINICPMO_5_5_AUDIO_PIPELINE.stages[0],
+            scheduler_window_policy=None,
             sampling_constraints={"detokenize": True, "stop_token_ids": list(TURN_TTS_STOP_IDS)},
         ),
         replace(

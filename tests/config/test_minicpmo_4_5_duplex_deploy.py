@@ -320,6 +320,37 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert max(thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_cache_buckets"]) == 1450
 
 
+def test_duplex_cuda_capacity_falls_back_when_pynvml_unavailable(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "device_control_env_var", "CUDA_VISIBLE_DEVICES")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+    def missing_pynvml():
+        raise ImportError("pynvml unavailable")
+
+    monkeypatch.setattr("vllm.utils.import_utils.import_pynvml", missing_pynvml)
+    path = str(get_deploy_config_path(_DEPLOY))
+    deploy = load_deploy_config(path)
+    assert deploy.pipeline is not None
+    pipeline = resolve_pipeline_config(deploy.pipeline)
+    assert pipeline is not None
+    (tmp_path / "config.json").write_text(f'{{"model_type":"{pipeline.model_type}"}}')
+    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    engine.model = str(tmp_path)
+    engine.pipeline_config = pipeline
+    engine.deploy_config = deploy
+    engine._deploy_config_source = path
+    engine._audio_encoder = lambda *_: None
+    engine._collect_stats = False
+    engine._client_config = None
+    engine._single_stage_id_filter = None
+    engine.single_stage_mode = False
+    kwargs = {"deploy_config": path}
+    engine._apply_deployment_defaults(kwargs)
+    engine._validate_deployment()
+    assert engine.duplex_session_config.max_sessions == 16
+
+
 @pytest.mark.parametrize("source", ["cli", "yaml", "off"])
 @pytest.mark.parametrize(
     ("distributed", "stage_id"),

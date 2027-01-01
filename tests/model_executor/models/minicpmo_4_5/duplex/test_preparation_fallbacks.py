@@ -82,6 +82,9 @@ def test_prepare_session_context_reuses_default_reference_with_context_cache(con
     assert torch.equal(second.context_prefix_embeds[1], expected)
     assert first.context_prefix_embeds[1].data_ptr() != second.context_prefix_embeds[1].data_ptr()
     assert len(runtime._shared_context_cache) == (2 if context_caching else 0)
+    runtime.clear_reference_cache()
+    assert runtime._default_reference is None
+    assert not runtime._shared_context_cache
 
 
 def test_unfinished_prefetch_is_discarded_and_falls_back():

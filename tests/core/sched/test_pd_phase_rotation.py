@@ -413,3 +413,124 @@ def test_prefill_admission_limit_must_be_positive(limit):
     s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = limit
     with pytest.raises(ValueError, match="positive integer"):
         LocalPDRotator.from_vllm_config(s.vllm_config)
+
+
+def test_pd_rotation_prioritizes_streaming_turns_only_on_prefill_steps(monkeypatch):
+    from types import SimpleNamespace
+
+    s = _mock_rotation_scheduler(decode_next=True)
+    assert s._pd_rotator is not None
+    s._pd_rotator.max_prefill_admissions = 1
+    s._prioritize_streaming_turns = True
+    s._priority_steps = 0
+    s._prefer_waiting = False
+    s._decode_burst = 0
+    s._decode_steps = 0
+    s._max_prefill_rows = 0
+    s.kv_cache_manager = SimpleNamespace(usage=0.1)
+
+    decode = _duplex_request("decode")
+    decode.status = RequestStatus.RUNNING
+    decode.num_computed_tokens = decode.num_prompt_tokens
+    decode.num_output_placeholders = 1
+    s.running = [decode]
+
+    listener = _duplex_request("listener")
+    speaker = _duplex_request("speaker")
+    listener.arrival_time, speaker.arrival_time = 1.0, 2.0
+    ranks = {"listener": (2, 1.0), "speaker": (0, 0)}
+    s._window_policy = SimpleNamespace(continuation_priority=lambda req: ranks[req.request_id])
+    s.kv_holding_waiting.add_request(listener)
+    s.kv_holding_waiting.add_request(speaker)
+    monkeypatch.setattr(s._pd_rotator, "_waiting_prefill_for_rotation", lambda *a, **kw: (True, False))
+
+    # Decode step: queue order and _priority_steps must not change.
+    with s._pd_rotator.step(s, False):
+        assert s.max_num_active_reqs == 0
+    assert list(s.kv_holding_waiting) == [listener, speaker]
+    assert s._priority_steps == 0
+
+    # Prefill step: speaker is promoted to the head and _priority_steps increments.
+    with s._pd_rotator.step(s, False):
+        assert s.max_num_active_reqs == 2
+        assert s.kv_holding_waiting.peek_request() is speaker
+    assert s._priority_steps == 1
+
+    # On step 16 (when _priority_steps == 15), oldest listener is served to avoid starvation.
+    s._pd_rotator.decode_next = False
+    s._priority_steps = 15
+    with s._pd_rotator.step(s, False):
+        assert s.kv_holding_waiting.peek_request() is listener
+    assert s._priority_steps == 0
+
+
+def test_pd_rotation_decode_burst_and_waiting_fairness(monkeypatch):
+    from types import SimpleNamespace
+
+    s = _mock_rotation_scheduler(decode_next=True)
+    assert s._pd_rotator is not None
+    s._pd_rotator.max_prefill_admissions = 1
+    s._prioritize_streaming_turns = True
+    s._priority_steps = 0
+    s._prefer_waiting = False
+    s._decode_burst = 2
+    s._decode_steps = 0
+    s._max_prefill_rows = 0
+    s.kv_cache_manager = SimpleNamespace(usage=0.1)
+    s._window_policy = SimpleNamespace(
+        continuation_priority=lambda req: (2, req.arrival_time),
+        prefer_decode=lambda running, ready: True,
+    )
+
+    decode = _duplex_request("decode")
+    decode.status = RequestStatus.RUNNING
+    decode.num_computed_tokens = decode.num_prompt_tokens
+    decode.num_output_placeholders = 1
+    s.running = [decode]
+
+    holder = _duplex_request("holder")
+    newcomer = _duplex_request("newcomer")
+    s.kv_holding_waiting.add_request(holder)
+    s.waiting.add_request(newcomer)
+    monkeypatch.setattr(s._pd_rotator, "_waiting_prefill_for_rotation", lambda *a, **kw: (True, False))
+
+    # Burst=2 runs two decode steps before admitting a prefill step.
+    for expected_steps in (1, 2):
+        with s._pd_rotator.step(s, False):
+            assert s.max_num_active_reqs == 0
+        assert s._decode_steps == expected_steps
+        assert list(s.kv_holding_waiting) == [holder]
+
+    # Third step is a prefill step; waiting fairness hides kv_holding_waiting and restores it in finally.
+    with s._pd_rotator.step(s, False):
+        assert s.max_num_active_reqs == 2
+        assert len(s.kv_holding_waiting) == 0
+        assert list(s.waiting) == [newcomer]
+    assert s._decode_steps == 0
+    assert s._pd_rotator.decode_next is True
+    assert list(s.kv_holding_waiting) == [holder]
+    assert list(s.waiting) == [newcomer]
+
+
+def test_pd_rotation_waiting_fairness_keeps_kv_holder_when_waiting_deferred():
+    s = _rotation_scheduler(max_num_seqs=4, model_arch="MiniCPMO55OmniForConditionalGeneration")
+    s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = 1
+    s._pd_rotator = LocalPDRotator.from_vllm_config(s.vllm_config)
+    assert s._pd_rotator is not None
+    _add_running_decode(s)
+
+    holder = _duplex_request("holder", prompt_len=8, max_tokens=4)
+    deferred = _duplex_request("deferred", prompt_len=8, max_tokens=4)
+    deferred.model_intermediate_buffer = {"duplex": {"data_plane": True}}
+    s.requests[holder.request_id] = holder
+    s.requests[deferred.request_id] = deferred
+    s.kv_holding_waiting.add_request(holder)
+    s.waiting.add_request(deferred)
+    s.input_ready = lambda req_id, _buf: req_id != "deferred"
+    s._pd_rotator.decode_next = False
+    s._prefer_waiting = False
+
+    # Waiting request is still awaiting encoder prep, so fairness must not hide the ready KV holder.
+    with s._pd_rotator.step(s, False):
+        assert list(s.kv_holding_waiting) == [holder]
+    assert s._prefer_waiting is False

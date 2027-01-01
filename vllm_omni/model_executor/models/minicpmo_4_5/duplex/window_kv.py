@@ -111,7 +111,7 @@ from __future__ import annotations
 
 import functools
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import fields as dataclass_fields
 from dataclasses import replace
 from itertools import chain, islice
@@ -882,6 +882,56 @@ class MiniCPMO45DuplexWindowPolicy:
         )
 
 
+def duplex_prefer_decode(
+    rank_fn: Callable[[Request], tuple[int, float] | None],
+    running: int,
+    ready: Iterable[Request],
+) -> bool:
+    """Protect streaming replies unless several speakers are waiting for prefill."""
+    if running >= 2:
+        return True
+    queued = 0
+    for request in ready:
+        rank = rank_fn(request)
+        if rank and rank[0] == 1:
+            queued += 1
+            if queued >= 4:
+                return False
+    return True
+
+
+def duplex_continuation_priority(
+    request: Request,
+    *,
+    current_turn_ended: bool | None = None,
+    pending_speech_context: bool = False,
+) -> tuple[int, float] | None:
+    """Rank live replies, then the shortest queued path to already received speech."""
+    if current_turn_ended is False:
+        return (0, 0)
+    if pending_speech_context:
+        return (1, 0)
+    # Limit work per scheduler tick even if a peer has sent a very long
+    # backlog. Only read speech flags, never decode audio in the scheduler.
+    pending = getattr(request, "streaming_queue", None) or ()
+    backlog = 0
+    for distance, update in enumerate(chain((request,), islice(pending, 64))):
+        info = getattr(update, "model_intermediate_buffer", None)
+        duplex = info.get("duplex") if isinstance(info, dict) else None
+        if not isinstance(duplex, dict) or not duplex.get("data_plane"):
+            if not distance:
+                return None
+            break
+        payload = duplex.get("payload")
+        if isinstance(payload, dict) and payload.get("is_speech") is True:
+            return (1, distance)
+        backlog = distance
+    # A separate priority class for delayed listeners can starve them
+    # indefinitely. Limit how far newer quiet appends can overtake them.
+    delay = _MAX_LISTENER_HEAD_START_S if backlog > _MAX_LIVE_LISTENER_BACKLOG else 0.0
+    return (2, request.arrival_time + delay)
+
+
 class MiniCPMO45SchedulerWindowPolicy:
     """Scheduler-side window planning and request compaction helper for MiniCPM-o 4.5 duplex."""
 
@@ -1175,16 +1225,7 @@ class MiniCPMO45SchedulerWindowPolicy:
     @classmethod
     def prefer_decode(cls, running: int, ready: Iterable[Request]) -> bool:
         """Protect streaming replies unless several speakers are waiting for prefill."""
-        if running >= 2:
-            return True
-        queued = 0
-        for request in ready:
-            rank = cls.continuation_priority(request)
-            if rank and rank[0] == 1:
-                queued += 1
-                if queued >= 4:
-                    return False
-        return True
+        return duplex_prefer_decode(cls.continuation_priority, running, ready)
 
     @staticmethod
     def continuation_priority(request: Request) -> tuple[int, float] | None:
@@ -1192,29 +1233,12 @@ class MiniCPMO45SchedulerWindowPolicy:
         settled = getattr(request, "_minicpmo45_settled", None)
         if settled is not None:
             turn = settled["turn"]
-            if not turn.current_turn_ended:
-                return (0, 0)
-            if turn.pending_speech_context:
-                return (1, 0)
-        # Limit work per scheduler tick even if a peer has sent a very long
-        # backlog. Only read speech flags, never decode audio in the scheduler.
-        pending = getattr(request, "streaming_queue", None) or ()
-        backlog = 0
-        for distance, update in enumerate(chain((request,), islice(pending, 64))):
-            info = getattr(update, "model_intermediate_buffer", None)
-            duplex = info.get("duplex") if isinstance(info, dict) else None
-            if not isinstance(duplex, dict) or not duplex.get("data_plane"):
-                if not distance:
-                    return None
-                break
-            payload = duplex.get("payload")
-            if isinstance(payload, dict) and payload.get("is_speech") is True:
-                return (1, distance)
-            backlog = distance
-        # A separate priority class for delayed listeners can starve them
-        # indefinitely. Limit how far newer quiet appends can overtake them.
-        delay = _MAX_LISTENER_HEAD_START_S if backlog > _MAX_LIVE_LISTENER_BACKLOG else 0.0
-        return (2, request.arrival_time + delay)
+            return duplex_continuation_priority(
+                request,
+                current_turn_ended=turn.current_turn_ended,
+                pending_speech_context=bool(getattr(turn, "pending_speech_context", False)),
+            )
+        return duplex_continuation_priority(request)
 
     @staticmethod
     def observe_progress(request: Request) -> None:

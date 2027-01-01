@@ -82,6 +82,12 @@ class DuplexThinker(MiniCPMO5_5):
     _project_pooled_audio = StreamingAudio._project_pooled_audio
     _encode_audio_features = StreamingAudio._encode_audio_features
 
+    def process_weights_after_loading(self) -> None:
+        super_hook = getattr(super(), "process_weights_after_loading", None)
+        if callable(super_hook):
+            super_hook()
+        StreamingAudio.process_weights_after_loading(self)
+
     def get_audio_embedding(self, data, chunk_length=None):
         return StreamingAudio.get_audio_hidden_states(self, data)
 
@@ -90,11 +96,22 @@ class DuplexThinker(MiniCPMO5_5):
         if (
             getattr(self, "_vision_graphs", None) is not None
             and pixels
-            and pixels[0].is_cuda
+            and all(p.is_cuda for p in pixels)
             and data["tgt_sizes"].device.type == "cpu"
             and downsample_mode in (None, "16x")
         ):
-            result = encode_uniform_frames(self, pixels, data["tgt_sizes"], self._vision_graphs)
+            sizes = data["tgt_sizes"]
+            if (
+                getattr(getattr(self, "config", None), "duplex_split_vision_grids", False)
+                and len(pixels) == 2
+                and sizes[0].tolist() != sizes[1].tolist()
+            ):
+                first = encode_uniform_frames(self, pixels[:1], sizes[:1], self._vision_graphs)
+                if first is not None:
+                    second = encode_uniform_frames(self, pixels[1:], sizes[1:], self._vision_graphs)
+                    if second is not None:
+                        return [first[0], second[0]]
+            result = encode_uniform_frames(self, pixels, sizes, self._vision_graphs)
             if result is not None:
                 return result
         if len(pixels) > 1 and any(p.shape[-1] != pixels[0].shape[-1] for p in pixels[1:]):

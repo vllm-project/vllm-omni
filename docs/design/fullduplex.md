@@ -2499,8 +2499,9 @@ Larger encoders cache a pair. Each row must have empty encoder history,
 the expected initial geometry and features entirely equal to the silence
 floor. Other batch sizes, mixed inputs and all later windows take the
 original encoder path. Every session receives private embeddings and KV.
-The model's post-load hooks discard both audio caches after checkpoint
-and kernel-format weight updates, before another session can reuse them.
+The model's post-load hooks discard both audio caches and the optional
+shared context cache after checkpoint and kernel-format weight updates,
+before another session can reuse them.
 
 For Omni-DuplexEval video at one frame per second the 64-session setting
 reserves 26 GiB for Thinker KV. The admission limit and `max_num_seqs` alone
@@ -3167,17 +3168,21 @@ Paused streams retain their slots, and the scheduler restores the original
 capacity before the next step. It does not cap the number of decodes.
 
 The `duplex` profile also overlaps the encoders and prepares camera frames
-on the CPU as soon as they arrive. Early preprocessing is limited to TP1.
+on the CPU as soon as they arrive, with `duplex_vision_cpu_prefetch_batches: 256`
+bounding queued pinned-memory frame batches during concurrent bursts. Early
+preprocessing is limited to TP1. With `duplex_split_vision_grids`, two frames
+with different grid dimensions replay separate batch-1 vision graphs in input
+order instead of falling back to eager vision execution.
 The streaming audio encoder uses pinned host transfers and captures its
 CUDA graphs during model loading, before KV cache sizing. It captures
-batches of one and two and splits larger groups at replay. To keep long
-listening intervals on the graph path, set the Thinker's
-`duplex_audio_encoder_cuda_graph_cache_buckets` in the duplex
-`hf_overrides` to
-`[250, 500, 750, 900, 950, 1000, 1050, 1100, 1150, 1200, 1250, 1300, 1350, 1400]`.
-Each extra bucket matches one 50-position step before the existing
-1500-position cache reset. These extra captures consume GPU memory
-that would otherwise be available for the Thinker's KV cache.
+batches of one and two across cache buckets `[250, 500, 750, 900, 1200, 1450]`
+so steady units stay on the graph path through the 1500-position cache reset,
+and splits larger groups at replay.
+On prefill steps, `ar_prioritize_streaming_turns` works with local P/D rotation
+to prioritize active replies and queued speech ahead of silent listeners while
+serving the oldest ready append every sixteenth contested step; 5.5 sets
+`session_window_replay: false` so this lightweight turn-state policy never
+enables sliding-window KV replay or replica pinning.
 
 With vision graphs enabled, repeated camera sizes also reuse a graph for
 bicubic resizing, patch packing and byte normalization. The resize uses Pillow's 22-bit fixed-point coefficients. It rounds
@@ -3218,10 +3223,12 @@ Changing `cache_salt` does not partition the reference embedding cache.
 Set `duplex_cache_ref_audio: false` in the Thinker's `hf_overrides` to
 disable this cross-session reuse. When vLLM finishes reloading weights
 in checkpoint or kernel format, the worker clears the reference embedding,
-cached marker embeddings and silent-prefix units.
+shared context cache, cached marker embeddings, silent-prefix units, and
+batched silent-start cache.
 
 The profile also enables `duplex_cache_silent_prefix` for a single
-streaming audio input per encoder call. For up to 29 initial units
+streaming audio input per encoder call and `duplex_cache_silent_start` for
+batched silent initial units. For up to 29 initial units
 before the 1500-position cache reset with
 exactly matching silent log-mel frames, the worker can copy the stored
 embedding and new KV rows into the session's own buffers. Every unit

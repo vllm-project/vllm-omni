@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -15,6 +15,7 @@ from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.sched.request_queue import RequestQueue
 
     from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 
@@ -147,26 +148,13 @@ class LocalPDRotator:
         watermark = cache.watermark_blocks if scheduler.running else 0
         return required + watermark <= cache.block_pool.get_num_free_blocks()
 
-    def _waiting_prefill_for_rotation(
+    def _queues_prefill_for_rotation(
         self,
         scheduler: OmniARScheduler,
+        queues: Iterable[RequestQueue],
         *,
         allow_encoder_defer: bool = False,
     ) -> tuple[bool, bool]:
-        """Check admission, skipping blocked/failed heads and flagging pending-grammar races.
-
-        Returns ``(ready, hold_admission)``. Failed grammars are skipped
-        just like upstream ``_handle_blocked_waiting_request`` so a ready prompt
-        behind a failed grammar is still separated from decode, while a failed
-        grammar with no ready follower leaves admission open so upstream records
-        its compile error while decode runs. When ``allow_encoder_defer`` is set,
-        waiting requests still awaiting a local encoder within their deferral
-        bound are skipped and hold admission for this decode step so decode runs
-        instead of taking an empty prefill step.
-        """
-        queues = [scheduler.kv_holding_waiting]
-        if scheduler._pause_state == PauseState.UNPAUSED:
-            queues.extend((scheduler.waiting, scheduler.async_kv_waiting))
         hold_admission = False
         for queue in queues:
             for request in queue:
@@ -197,6 +185,28 @@ class LocalPDRotator:
                     continue
                 return self._waiting_prefill_fits(scheduler, request, chunk), hold_admission
         return False, hold_admission
+
+    def _waiting_prefill_for_rotation(
+        self,
+        scheduler: OmniARScheduler,
+        *,
+        allow_encoder_defer: bool = False,
+    ) -> tuple[bool, bool]:
+        """Check admission, skipping blocked/failed heads and flagging pending-grammar races.
+
+        Returns ``(ready, hold_admission)``. Failed grammars are skipped
+        just like upstream ``_handle_blocked_waiting_request`` so a ready prompt
+        behind a failed grammar is still separated from decode, while a failed
+        grammar with no ready follower leaves admission open so upstream records
+        its compile error while decode runs. When ``allow_encoder_defer`` is set,
+        waiting requests still awaiting a local encoder within their deferral
+        bound are skipped and hold admission for this decode step so decode runs
+        instead of taking an empty prefill step.
+        """
+        queues = [scheduler.kv_holding_waiting]
+        if scheduler._pause_state == PauseState.UNPAUSED:
+            queues.extend((scheduler.waiting, scheduler.async_kv_waiting))
+        return self._queues_prefill_for_rotation(scheduler, queues, allow_encoder_defer=allow_encoder_defer)
 
     def select_phase(
         self,
@@ -246,7 +256,14 @@ class LocalPDRotator:
             if not ready:
                 return [], not hold_admission, False
         prefill_throttled = throttle_prefills and not scheduler.prefill_capacity_bound
-        serve_decode = self.decode_next or prefill_throttled
+        decode_burst = (
+            getattr(scheduler, "_prioritize_streaming_turns", False)
+            and getattr(scheduler, "_decode_burst", 0) > 0
+            and not prefill
+            and getattr(scheduler, "_decode_steps", 0) < getattr(scheduler, "_decode_burst", 0)
+            and scheduler._prefer_decode(len(decode))
+        )
+        serve_decode = self.decode_next or prefill_throttled or decode_burst
         logger.info_once("MiniCPM-o duplex scheduling ready prefill and decode in separate steps")
         if serve_decode:
             return prefill, False, False
@@ -266,25 +283,59 @@ class LocalPDRotator:
             request.next_decode_eligible_step = _HELD_DECODE_STEP
         saved_max_num_active_reqs: int | None = None
         saved_prefill_capacity_bound: bool | None = None
+        saved_wait_queues = None
         if not admit_prefills and self._has_free_slot(scheduler):
             saved_max_num_active_reqs = scheduler.max_num_active_reqs
             saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
             scheduler.max_num_active_reqs = 0
-        elif next_decode is True and self.max_prefill_admissions is not None:
+        elif admit_prefills and next_decode is True:
             active = len(scheduler.running) + scheduler.num_waiting_for_streaming_input
-            limit = active + self.max_prefill_admissions
-            if limit < scheduler.max_num_active_reqs:
-                saved_max_num_active_reqs = scheduler.max_num_active_reqs
-                saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
-                scheduler.max_num_active_reqs = limit
+            cap = self.max_prefill_admissions
+            if cap is None:
+                max_rows = getattr(scheduler, "_max_prefill_rows", 0)
+                cap = max_rows or None
+            if cap is not None:
+                limit = active + cap
+                if limit < scheduler.max_num_active_reqs:
+                    saved_max_num_active_reqs = scheduler.max_num_active_reqs
+                    saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
+                    scheduler.max_num_active_reqs = limit
+            slots = scheduler.max_num_active_reqs - active
+            if slots > 0:
+                if cap is not None and hasattr(scheduler, "_maybe_prefer_waiting_queue"):
+                    waiting_ready: bool | None = None
+                    if (
+                        scheduler.waiting
+                        and scheduler.kv_holding_waiting
+                        and (
+                            scheduler.connector is not None
+                            or hasattr(getattr(scheduler, "kv_cache_manager", None), "coordinator")
+                        )
+                    ):
+                        waiting_ready = self._queues_prefill_for_rotation(
+                            scheduler,
+                            (scheduler.waiting,),
+                            allow_encoder_defer=bool(deferred_running),
+                        )[0]
+                    saved_wait_queues = scheduler._maybe_prefer_waiting_queue(
+                        active,
+                        scheduler.max_num_active_reqs,
+                        waiting_ready=waiting_ready,
+                    )
+                if getattr(scheduler, "_prioritize_streaming_turns", False):
+                    scheduler._prioritize_continuations(slots)
         try:
             yield
             if next_decode is not None:
                 self.decode_next = next_decode
+                if getattr(scheduler, "_decode_burst", 0) > 0:
+                    scheduler._decode_steps = 0 if next_decode else getattr(scheduler, "_decode_steps", 0) + 1
         finally:
             for request, eligible_step in held_steps:
                 if request.next_decode_eligible_step == _HELD_DECODE_STEP:
                     request.next_decode_eligible_step = eligible_step
+            if saved_wait_queues is not None:
+                scheduler._restore_preferred_waiting_queues(saved_wait_queues)
             if saved_prefill_capacity_bound is not None:
                 scheduler.prefill_capacity_bound = saved_prefill_capacity_bound
             if saved_max_num_active_reqs is not None:

@@ -385,10 +385,11 @@ class MiniCPMO45Stage0DuplexRuntime:
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
         batches = getattr(config, "duplex_vision_cpu_prefetch_batches", 0)
-        cuda_prefetch = (
-            self._cuda_bf16_frames and self._bf16_vision_processor is not None and type(batches) is int and batches > 0
+        valid_batches = type(batches) is int and batches > 0
+        cuda_prefetch = self._cuda_bf16_frames and self._bf16_vision_processor is not None and valid_batches
+        self._early_vision_capacity = (
+            batches if cuda_prefetch or (early_cpu_preprocessing and valid_batches) else _MAX_EARLY_FRAME_BATCHES
         )
-        self._early_vision_capacity = batches if cuda_prefetch else _MAX_EARLY_FRAME_BATCHES
         if (
             colocated_npu_duplex
             or early_cpu_preprocessing
@@ -2213,8 +2214,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         return decode_native_ref_audio_from_config({"extra_body": session_config})
 
     def clear_reference_cache(self) -> None:
-        """Invalidate the bundled speaker embedding before a weight reload."""
+        """Invalidate cached reference and shared context embeddings after a weight reload."""
         self._default_reference = None
+        shared_cache = getattr(self, "_shared_context_cache", None)
+        if shared_cache is not None:
+            shared_cache.clear()
 
     def _default_reference_embeddings(
         self, ref_audio: NDArray[np.float32], state: _MiniCPMO45Stage0SessionState

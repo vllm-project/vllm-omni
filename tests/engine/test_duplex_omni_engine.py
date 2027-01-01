@@ -313,9 +313,21 @@ def test_cuda_memory_probe_uses_visible_device_and_falls_back_on_error(monkeypat
     assert _free_cuda_memory() == 0
     nvml.nvmlDeviceGetHandleByUUID.assert_called_once_with("GPU-abc")
     assert nvml.nvmlShutdown.call_count == 2
+    nvml.nvmlDeviceGetMemoryInfo.side_effect = ValueError("unexpected driver value")
+    assert _free_cuda_memory() == 0
+    assert nvml.nvmlShutdown.call_count == 3
+    monkeypatch.setattr("vllm.utils.import_utils.import_pynvml", Mock(side_effect=ImportError("pynvml not installed")))
+    assert _free_cuda_memory() == 0
+    assert nvml.nvmlInit.call_count == 3
+    assert nvml.nvmlShutdown.call_count == 3
+    monkeypatch.setattr(
+        "vllm_omni.entrypoints.stage_utils.resolve_stage_physical_devices",
+        Mock(side_effect=RuntimeError("bad device spec")),
+    )
+    assert _free_cuda_memory() == 0
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     assert _free_cuda_memory() == 0
-    assert nvml.nvmlInit.call_count == 2
+    assert nvml.nvmlInit.call_count == 3
 
 
 def test_validate_deployment_requires_a_plugin_and_duplex_session_mode() -> None:
