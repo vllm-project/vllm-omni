@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import torch
@@ -43,6 +43,50 @@ def _build_model() -> StepAudio2Token2WavForConditionalGeneration:
         device_config=SimpleNamespace(device="cpu"),
     )
     return StepAudio2Token2WavForConditionalGeneration(vllm_config=vllm_config)
+
+
+@pytest.mark.parametrize("explicit_codec", [False, True])
+def test_step_audio2_token2wav_separate_codec_resolves_model_prompt(monkeypatch, tmp_path, explicit_codec):
+    model_root = tmp_path / "r11"
+    model_root.mkdir()
+    prompt = model_root / "default_female.wav"
+    prompt.touch()
+    codec_root = tmp_path / "mini"
+    monkeypatch.delenv("STEP_AUDIO2_DEFAULT_PROMPT_WAV", raising=False)
+    hub = MagicMock()
+    hub.snapshot_download.side_effect = [str(model_root), str(codec_root)]
+    monkeypatch.setattr("vllm_omni.transformers_utils.repo_utils.hf_api", lambda: hub)
+
+    config = SimpleNamespace(
+        model="stepfun-ai/Step-Audio-R1.1",
+        revision="model-revision",
+        hf_config=SimpleNamespace(
+            token2wav_path=str(tmp_path / "offline-codec") if explicit_codec else None,
+            token2wav_repo="stepfun-ai/Step-Audio-2-mini",
+            token2wav_revision="pinned-revision",
+        ),
+    )
+
+    model = StepAudio2Token2WavForConditionalGeneration(
+        vllm_config=SimpleNamespace(model_config=config, device_config=SimpleNamespace(device="cpu"))
+    )
+
+    assert model._default_prompt_wav == str(prompt)
+    expected_downloads = [
+        call(
+            config.model,
+            revision=config.revision,
+            allow_patterns=["config.json", "default_female.wav", "assets/default_female.wav"],
+        )
+    ]
+    if explicit_codec:
+        assert model.token2wav.model_path == config.hf_config.token2wav_path
+    else:
+        assert model.token2wav.model_path == str(codec_root / "token2wav")
+        expected_downloads.append(
+            call("stepfun-ai/Step-Audio-2-mini", revision="pinned-revision", allow_patterns=["token2wav/*"])
+        )
+    assert hub.snapshot_download.call_args_list == expected_downloads
 
 
 def test_step_audio2_token2wav_sync_path_not_misdetected_by_empty_runtime_info(monkeypatch):
