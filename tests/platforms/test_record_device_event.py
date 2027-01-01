@@ -10,7 +10,7 @@ pytestmark = [pytest.mark.core_model]
 
 
 class TestOmniPlatformRecordDeviceEventInterface:
-    """The base implementation serves every backend; only NPU still overrides."""
+    """The base implementation serves every backend, NPU included."""
 
     @pytest.mark.cpu
     def test_base_class_records_when_an_accelerator_is_available(self, mocker):
