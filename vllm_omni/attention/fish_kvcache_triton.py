@@ -1,8 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # ruff: noqa: N803
 
 from __future__ import annotations
 
 import torch
+from vllm.utils.mem_utils import get_max_shared_memory_bytes
 
 try:
     import triton
@@ -17,6 +20,14 @@ else:
 _BLOCK_SIZE = 16
 _HEAD_DIM = 128
 _BLOCK_N = 128
+_SMEM_64KB_LIMIT = 65536
+
+
+def _long_decode_launch_config(device: torch.device) -> tuple[int, int]:
+    gpu_index = 0 if device.index is None else int(device.index)
+    if get_max_shared_memory_bytes(gpu_index) <= _SMEM_64KB_LIMIT:
+        return 64, 2
+    return _BLOCK_N, 3
 
 
 def is_available() -> bool:
@@ -48,7 +59,7 @@ if is_available():
             + offs_d[None, :].to(tl.int64) * STRIDE_DIM
         )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["MAX_BLOCKS_PER_SEQ"])
     def _small_decode_kernel(
         Q,
         K,
@@ -56,9 +67,8 @@ if is_available():
         BLOCK_TABLE,
         SEQ_LENS,
         OUT,
+        MAX_BLOCKS_PER_SEQ,
         SCALE: tl.constexpr,
-        MAX_SEQ_LEN: tl.constexpr,
-        MAX_BLOCKS_PER_SEQ: tl.constexpr,
         NUM_Q_HEADS: tl.constexpr,
         NUM_KV_HEADS: tl.constexpr,
         KV_GROUP: tl.constexpr,
@@ -145,7 +155,7 @@ if is_available():
         out_offsets = batch_id * NUM_Q_HEADS * BLOCK_D + q_heads[:, None] * BLOCK_D + offs_d[None, :]
         tl.store(OUT + out_offsets, result, mask=mask_h[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["MAX_BLOCKS_PER_SEQ", "BATCH_SIZE"])
     def _split_partial_decode_kernel(
         Q,
         K,
@@ -155,8 +165,9 @@ if is_available():
         PARTIAL_M,
         PARTIAL_L,
         PARTIAL_ACC,
+        MAX_BLOCKS_PER_SEQ,
+        BATCH_SIZE,
         SCALE: tl.constexpr,
-        MAX_BLOCKS_PER_SEQ: tl.constexpr,
         NUM_Q_HEADS: tl.constexpr,
         NUM_KV_HEADS: tl.constexpr,
         KV_GROUP: tl.constexpr,
@@ -172,7 +183,6 @@ if is_available():
         V_STRIDE_HEAD: tl.constexpr,
         V_STRIDE_DIM: tl.constexpr,
         SPLIT_TOKENS: tl.constexpr,
-        BATCH_SIZE: tl.constexpr,
         MIN_SEQ_LEN: tl.constexpr,
     ):
         batch_id = tl.program_id(0)
@@ -253,20 +263,20 @@ if is_available():
         tl.store(PARTIAL_L + partial_head_offsets, l_i, mask=mask_h)
         tl.store(PARTIAL_ACC + partial_acc_offsets, acc, mask=mask_h[:, None])
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["BATCH_SIZE", "NUM_SPLITS"])
     def _split_combine_decode_kernel(
         SEQ_LENS,
         PARTIAL_M,
         PARTIAL_L,
         PARTIAL_ACC,
         OUT,
+        BATCH_SIZE,
+        NUM_SPLITS,
         NUM_Q_HEADS: tl.constexpr,
         NUM_KV_HEADS: tl.constexpr,
         KV_GROUP: tl.constexpr,
         BLOCK_H: tl.constexpr,
         BLOCK_D: tl.constexpr,
-        BATCH_SIZE: tl.constexpr,
-        NUM_SPLITS: tl.constexpr,
         MIN_SEQ_LEN: tl.constexpr,
     ):
         batch_id = tl.program_id(0)
@@ -345,9 +355,8 @@ def fish_decode_kvcache_attn_triton(
             block_table,
             seq_lens,
             out,
+            max_blocks_per_seq,
             SCALE=float(scale),
-            MAX_SEQ_LEN=int(max_seq_len),
-            MAX_BLOCKS_PER_SEQ=max_blocks_per_seq,
             NUM_Q_HEADS=num_q_heads,
             NUM_KV_HEADS=num_kv_heads,
             KV_GROUP=kv_group,
@@ -368,6 +377,7 @@ def fish_decode_kvcache_attn_triton(
         )
         return out
 
+    long_block_n, long_stages = _long_decode_launch_config(query.device)
     _small_decode_kernel[(batch_size, num_kv_heads)](
         query,
         key_cache,
@@ -375,9 +385,8 @@ def fish_decode_kvcache_attn_triton(
         block_table,
         seq_lens,
         out,
+        max_blocks_per_seq,
         SCALE=float(scale),
-        MAX_SEQ_LEN=small_path_max_seq_len,
-        MAX_BLOCKS_PER_SEQ=max_blocks_per_seq,
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         KV_GROUP=kv_group,
@@ -412,14 +421,15 @@ def fish_decode_kvcache_attn_triton(
         partial_m,
         partial_l,
         partial_acc,
+        max_blocks_per_seq,
+        batch_size,
         SCALE=float(scale),
-        MAX_BLOCKS_PER_SEQ=max_blocks_per_seq,
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         KV_GROUP=kv_group,
         BLOCK_H=block_h,
         BLOCK_D=head_dim,
-        BLOCK_N=_BLOCK_N,
+        BLOCK_N=long_block_n,
         K_STRIDE_BLOCK=k_stride_block,
         K_STRIDE_TOKEN=k_stride_token,
         K_STRIDE_HEAD=k_stride_head,
@@ -429,10 +439,9 @@ def fish_decode_kvcache_attn_triton(
         V_STRIDE_HEAD=v_stride_head,
         V_STRIDE_DIM=v_stride_dim,
         SPLIT_TOKENS=long_split_tokens,
-        BATCH_SIZE=batch_size,
         MIN_SEQ_LEN=small_path_max_seq_len + 1,
         num_warps=4,
-        num_stages=3,
+        num_stages=long_stages,
     )
     _split_combine_decode_kernel[(batch_size, num_kv_heads)](
         seq_lens,
@@ -440,13 +449,13 @@ def fish_decode_kvcache_attn_triton(
         partial_l,
         partial_acc,
         out,
+        batch_size,
+        num_splits,
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         KV_GROUP=kv_group,
         BLOCK_H=block_h,
         BLOCK_D=head_dim,
-        BATCH_SIZE=batch_size,
-        NUM_SPLITS=num_splits,
         MIN_SEQ_LEN=small_path_max_seq_len + 1,
         num_warps=4,
         num_stages=3,
