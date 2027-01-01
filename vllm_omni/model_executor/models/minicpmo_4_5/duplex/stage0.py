@@ -1845,9 +1845,14 @@ class MiniCPMO45Stage0DuplexRuntime:
             return
         state.token_log_last_identity = identity
         raw_ids = result.get("input_token_ids") or () if token_ids is None else token_ids
-        logged_ids = [int(token_id) for token_id in raw_ids]
         decode = self._token_log_decode
         carried = result.get("carried_terminator_token_id")
+        try:
+            logged_ids = [int(token_id) for token_id in raw_ids]
+            carried_label = f"{carried}:{decode([carried])}" if isinstance(carried, int) else None
+        except Exception:
+            logger.warning_once("Failed to prepare duplex input token record; skipping debug output.")
+            return
         replaced = (result.get("stage0_window_replaced") is True) if window_replaced is None else window_replaced
         fold_ids = {self.unit_token_id}
         for placeholder in (
@@ -1875,7 +1880,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "force_listen": force_listen,
                 "window_replaced": replaced,
                 # Re-fed from the previous unit's output; it is not a token this unit generated.
-                "carried_terminator": f"{carried}:{decode([int(carried)])}" if isinstance(carried, int) else None,
+                "carried_terminator": carried_label,
             },
         )
 

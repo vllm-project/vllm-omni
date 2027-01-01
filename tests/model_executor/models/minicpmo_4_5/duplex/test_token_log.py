@@ -200,6 +200,24 @@ def test_debug_decode_failure_does_not_interrupt_request(records: list[str]) -> 
     assert not any("[duplex_tokens]" in line for line in records)
 
 
+def test_carried_token_decode_failure_does_not_interrupt_append(records: list[str]) -> None:
+    runtime, state = _stage0(_Decoder(), enabled=True)
+
+    def fail_decode(*args, **kwargs):
+        raise ValueError("unknown special token")
+
+    runtime.tokenizer.decode = fail_decode
+    runtime.log_input_tokens(
+        state,
+        {"success": True, "input_token_ids": [LISTEN], "carried_terminator_token_id": LISTEN},
+        request_id="r1",
+        epoch=0,
+        seq=2,
+        force_listen=False,
+    )
+    assert records == []
+
+
 def test_server_config_preserves_context_caching_and_token_log() -> None:
     plugin = MiniCPMO45DuplexPlugin(lambda *args: "pcm")
     plugin.configure_server(
