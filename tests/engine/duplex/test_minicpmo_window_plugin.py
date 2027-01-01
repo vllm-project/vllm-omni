@@ -133,6 +133,22 @@ async def test_audio_session_uses_the_model_bundled_reference_audio(monkeypatch,
     assert second_runtime["ref_audio_data"] == runtime["ref_audio_data"]
 
 
+def test_normalize_ref_audio_resamples_long_arm_npu_prompt(monkeypatch):
+    def fail_resample(*args, **kwargs):
+        pytest.fail("ARM NPU reference audio must bypass the TorchAudio resampler")
+
+    monkeypatch.setattr(module.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    monkeypatch.setattr("torchaudio.functional.resample", fail_resample)
+    reference = np.full((698_793, 2), (0.25, 0.75), dtype=np.float32)
+
+    normalized = module.normalize_ref_audio(reference, 48_000, target_sr=16_000)
+
+    assert normalized.shape == (232_931,)
+    assert normalized.dtype == np.float32
+    np.testing.assert_allclose(normalized[100:-100], 0.5, atol=1e-3)
+
+
 @pytest.mark.asyncio
 async def test_missing_model_reference_audio_is_retried_when_asset_appears(tmp_path: Path):
     model_dir = tmp_path / "model"

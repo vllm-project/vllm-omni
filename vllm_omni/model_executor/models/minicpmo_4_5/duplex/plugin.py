@@ -16,6 +16,7 @@ import asyncio
 import base64
 import json
 import math
+import platform
 from base64 import b64decode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
@@ -672,6 +673,12 @@ def normalize_ref_audio(wav_np: NDArray[np.float32], sample_rate: int, *, target
     wav_np = wav_np.reshape(-1)
     if sample_rate <= 0 or sample_rate == target_sr or wav_np.size == 0:
         return wav_np.astype(np.float32, copy=False)
+    if platform.machine().lower() in {"aarch64", "arm64"} and current_omni_platform.is_npu():
+        # The oneDNN ARM conv1d used by TorchAudio can fail on long prompt audio.
+        from scipy.signal import resample_poly
+
+        divisor = math.gcd(sample_rate, target_sr)
+        return resample_poly(wav_np, target_sr // divisor, sample_rate // divisor).astype(np.float32, copy=False)
     import torch
     import torchaudio
 
