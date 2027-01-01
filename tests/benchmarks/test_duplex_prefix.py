@@ -7,7 +7,7 @@ import contextlib
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import yaml
@@ -272,8 +272,9 @@ async def test_click_requires_final_audio_packet(tmp_path, monkeypatch, speech_m
         pytest.param(3.275, False, id="queued-during-tail"),
     ],
 )
+@pytest.mark.parametrize("block_ack", [False, True], ids=["ack-sent", "ack-pending"])
 @pytest.mark.asyncio
-async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, early):
+async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, early, block_ack):
     from vllm_omni.clients.duplex import DuplexClient
 
     now = 0.0
@@ -288,6 +289,7 @@ async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, ea
     monkeypatch.setattr(asyncio, "sleep", advance)
     x, y = screen(8)[1]
     item = dict(type="function_call", call_id="c1", name="click", arguments=dict(x=x, y=y))
+    ack = asyncio.get_running_loop().create_future()
 
     async def open_transport(self):
         await self._dispatch({"type": "session.created", "session": {"id": "sid"}})
@@ -296,6 +298,8 @@ async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, ea
         nonlocal now
         if payload["type"] == "session.close":
             await self._dispatch({"type": "session.closed"})
+        elif payload["type"] == "conversation.item.create" and block_ack:
+            await ack
         elif payload.get("audio_end_ms") == 3000:
             if receipt < 3.250:
                 now = receipt
@@ -316,10 +320,44 @@ async def test_queued_click_uses_receipt_time(tmp_path, monkeypatch, receipt, ea
     assert result["calls"] == 1
     assert result["early"] is early
     assert result["first_ms"] == pytest.approx((receipt - 3) * 1000)
+    assert ack.cancelled() is block_ack
+    assert result.get("timeout", False) is early
     if early:
         assert result["correct_ms"] is None
     else:
         assert result["correct_ms"] == result["first_ms"]
+
+
+@pytest.mark.parametrize(
+    ("origin", "speech_samples", "tail", "expected_packets"),
+    [
+        pytest.param(0.0, 28800, 7, 54, id="zero-origin"),
+        pytest.param(2**20, 28800, 7, 54, id="large-origin"),
+        pytest.param(2**20, 28801, 7, 55, id="one-extra-sample"),
+        pytest.param(2**20, 30400, 7.1, 55, id="fractional-tail"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_replay_packet_count(tmp_path, monkeypatch, origin, speech_samples, tail, expected_packets):
+    monkeypatch.setattr(replay, "time", SimpleNamespace(monotonic=lambda: origin))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    packets = []
+
+    async def append_audio(data, *, video_frames):
+        packets.append(bool(video_frames))
+
+    async def events():
+        yield await asyncio.Future()
+
+    client = MagicMock(session_id="sid", append_audio=append_audio, events=events)
+    args = SimpleNamespace(seed=7, port=0, model="m", tail=tail, grace=0.01)
+    speech = bytes(speech_samples * 2)
+    media = (speech, wav(bytes(32000)), wav(bytes(32000)))
+    trace = dict(id="0001-repeat", case="repeat", session="sid")
+    (tmp_path / "0001-repeat.json").write_text(json.dumps(trace))
+    result = await trial(args, tmp_path, "off", 1, "repeat", media, client_cls=Mock(return_value=client))
+    assert result["timeout"]
+    assert packets == [i % 5 == 0 for i in range(1, expected_packets + 1)]
 
 
 def test_local_socket(tmp_path):

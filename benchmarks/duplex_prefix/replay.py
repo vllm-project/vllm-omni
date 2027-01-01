@@ -181,15 +181,16 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
         tmp.write_text(json.dumps(trial_info))
         tmp.replace(ticket)
         lead = 2.0
-        origin = time.monotonic()
-        end = origin + lead + len(speech) / (RATE * 2)
         buffer = bytes(int(lead * RATE) * 2) + speech
         packet_bytes = RATE * 2 // 5
+        packet_count = math.ceil((len(buffer) + args.tail * RATE * 2) / packet_bytes)
+        origin = time.monotonic()
+        end = origin + len(buffer) / (RATE * 2)
         speech_sent_at: float | None = None
 
         async def feed():
             nonlocal speech_sent_at
-            for i in range(1, math.ceil((end - origin + args.tail) * 5) + 1):
+            for i in range(1, packet_count + 1):
                 await asyncio.sleep(max(0, origin + i / 5 - time.monotonic()))
                 stop = i * packet_bytes
                 data = buffer[stop - packet_bytes : stop].ljust(packet_bytes, b"\0")
@@ -221,9 +222,10 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
                 result["calls"] += 1
                 if result["first"] is None:
                     result.update(first=call, first_ms=ms, early=not eligible)
-                await client.send_function_call_output(item["call_id"], "ok")
                 if eligible and correct(call, target):
                     result["correct_ms"] = ms
+                await client.send_function_call_output(item["call_id"], "ok")
+                if result["correct_ms"] is not None:
                     return
             raise RuntimeError("Session ended before a correct click")
 
@@ -239,7 +241,8 @@ async def trial(args, dest, arm, index, case, media, client_cls=None):
                 try:
                     await asyncio.wait_for(reader, timeout=args.grace)
                 except asyncio.TimeoutError:
-                    result["timeout"] = True
+                    if result["correct_ms"] is None:
+                        result["timeout"] = True
         finally:
             for task in (reader, feeder):
                 task.cancel()
