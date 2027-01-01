@@ -1056,9 +1056,17 @@ class Magi2MultiHeadMoE(nn.Module):
         """Weighted sum of every token's routed experts."""
 
         if self._use_routed_kernels(x):
-            from .layers.cuda.moe_kernels import routed_experts_bf16
+            from .layers.cuda.moe_kernels import routed_experts
 
-            return routed_experts_bf16(x, probs, ids, self.W_gate_up, self.W_down)
+            return routed_experts(
+                x,
+                probs,
+                ids,
+                self.W_gate_up,
+                self.W_down,
+                w_gate_up_scale=getattr(self, "W_gate_up_scale", None),
+                w_down_scale=getattr(self, "W_down_scale", None),
+            )
         if _use_musa_kernels(x) and self.head_start + self.local_heads <= self.head_stop:
             from .layers.musa.moe_ops import routed_experts
 
@@ -1081,18 +1089,29 @@ class Magi2MultiHeadMoE(nn.Module):
 
         They reorder the FP32 sums (and round fewer intermediates), so the
         result is not bit-identical to the loop. Deterministic mode
-        keeps the loop, whose arithmetic is the reference's.
+        keeps the loop, whose arithmetic is the reference's. Online FP8 scales
+        the minimum token threshold down by ``8 * local_heads`` because the
+        reference loop dequantizes each active expert individually in Python.
         """
 
+        min_tokens = _ROUTED_KERNEL_MIN_TOKENS
+        if self.online_fp8:
+            min_tokens = max(1, min_tokens // (8 * max(1, self.local_heads)))
         if (
             not _optimized_kernels_enabled(x)
-            or x.shape[0] < _ROUTED_KERNEL_MIN_TOKENS
+            or x.shape[0] < min_tokens
             or self.head_start + self.local_heads > self.head_stop
         ):
             return False
         from .layers.cuda.moe_kernels import routed_experts_supported
 
-        return routed_experts_supported(x, self.W_gate_up, self.W_down)
+        return routed_experts_supported(
+            x,
+            self.W_gate_up,
+            self.W_down,
+            getattr(self, "W_gate_up_scale", None),
+            getattr(self, "W_down_scale", None),
+        )
 
     def _experts_reference(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         """The reference arithmetic: one GEMM chain per expert, routes summed in sorted order."""
