@@ -9,7 +9,6 @@ import torch.nn as nn
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.registry import _LazyRegisteredModel, _ModelRegistry
-from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_diffusers_adapter, uses_rank_local_dp_concurrency
@@ -41,6 +40,7 @@ def resolve_native_single_file(model_class_name: str | None) -> str | None:
 
 
 _DIFFUSION_MODELS = {
+    "MatrixGame4Pipeline": ("matrix_game4", "pipeline_matrix_game4", "MatrixGame4Pipeline"),
     # arch:(mod_folder, mod_relname, cls_name)
     "ViduS3Pipeline": ("vidu_s3", "pipeline_vidu_s3", "ViduS3Pipeline"),
     "HyNomasPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
@@ -298,6 +298,7 @@ _DIFFUSION_MODELS = {
         "pipeline_gr00t",
         "Gr00tN1d7Pipeline",
     ),
+    "DM1FlashPipeline": ("dm1_flash", "pipeline_dm1_flash", "DM1FlashPipeline"),
     "Pi0Pipeline": (
         "pi.pi0",
         "pipeline_pi0",
@@ -583,25 +584,9 @@ def resolve_diffusion_pipeline_cls(od_config: OmniDiffusionConfig) -> type | Non
     then the native registry lookup by ``model_class_name``. Returns ``None``
     when no class can be resolved.
     """
-    custom_pipeline_args = getattr(od_config, "custom_pipeline_args", None)
-    if custom_pipeline_args and "pipeline_class" in custom_pipeline_args:
-        pipeline_cls = custom_pipeline_args["pipeline_class"]
-        if isinstance(pipeline_cls, type):
-            return pipeline_cls
-        if isinstance(pipeline_cls, str):
-            try:
-                return resolve_obj_by_qualname(pipeline_cls)
-            except (AttributeError, ImportError, ValueError) as exc:
-                raise ValueError(f"Failed to resolve custom diffusion pipeline class {pipeline_cls!r}.") from exc
-        raise TypeError(
-            "custom_pipeline_args['pipeline_class'] must be a qualified name string or a class, "
-            f"got {type(pipeline_cls).__name__}"
-        )
+    from vllm_omni.diffusion.utils.pipeline_utils import resolve_pipeline_cls
 
-    if uses_diffusers_adapter(od_config):
-        return DiffusionModelRegistry._try_load_model_cls("DiffusersAdapterPipeline")
-
-    return DiffusionModelRegistry._try_load_model_cls(getattr(od_config, "model_class_name", None))
+    return resolve_pipeline_cls(od_config)
 
 
 def supports_mixfusion(od_config: OmniDiffusionConfig) -> bool:
@@ -632,6 +617,7 @@ _NO_CACHE_ACCELERATION = {
     # DiT-style ``.transformer`` block list, so cache_dit / tea_cache cannot apply
     # to it; list it here so a stray cache_backend override disables gracefully
     # instead of erroring.
+    "DM1FlashPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     # SAM3 is a single forward pass with no denoising steps to cache.
@@ -927,6 +913,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "MingImagePipeline": "get_ming_image_post_process_func",
     "MingImageDiffusionPipeline": "get_ming_image_post_process_func",
     "InternVLAA1Pipeline": "get_internvla_a1_post_process_func",
+    "DM1FlashPipeline": "get_dm1_flash_post_process_func",
     "Pi0Pipeline": "get_pi0_post_process_func",
     "Pi05Pipeline": "get_pi05_post_process_func",
     "LongCatImageEditPipeline": "get_longcat_image_post_process_func",
@@ -986,6 +973,7 @@ _DIFFUSION_IR_OP_PRIORITY_FUNCS = {
 }
 
 _DIFFUSION_PRE_PROCESS_FUNCS = {
+    "MatrixGame4Pipeline": "get_matrix_game4_pre_process_func",
     "MOSSImagePipeline": "get_mossimage_pre_process_func",
     "SeedVR2Pipeline": "get_seedvr2_pre_process_func",
     # arch: pre_process_func

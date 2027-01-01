@@ -7,7 +7,6 @@ owners:
   - "@yuanheng-zhao"
   - "@xuechendi"
   - "@natureofnature"
-  - "@fake0fan"
 primary_code_paths:
   - vllm_omni/distributed/omni_connectors/**
 related_code_paths:

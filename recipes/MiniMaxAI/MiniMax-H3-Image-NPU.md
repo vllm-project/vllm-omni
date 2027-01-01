@@ -238,6 +238,12 @@ dies: its 8-NPU command is 8 dies (4 cards).
 export MODEL=/path/to/MiniMax-H3-Image
 ```
 
+Every block below passes `--enforce-eager`, which also turns off the NPU VAE
+graph paths and the decoder options that ride on them, so these profiles decode
+one tile per call. See
+[MiniMax-H3-Image on Ascend](../../docs/user_guide/diffusion/minimax_h3_image_npu.md)
+for those options and for the controls a matched graph-off comparison needs.
+
 The MiniMax-H3 encoder's object payloads no longer cross HCCL: they travel
 over the gloo CPU group (issue #10645). Automatic NPU-side socket port
 allocation (`HCCL_NPU_SOCKET_PORT_RANGE=auto`) was observed to make the first

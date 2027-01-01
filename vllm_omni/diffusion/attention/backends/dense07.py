@@ -137,10 +137,18 @@ def run(q, k, v, n, mode, layer=-1, step=None):
     return out
 
 
+_ATTENTION_SWITCHES = {
+    "PROJECTION": "ATTN_QUANT_PROJECTION",
+    "QK": "ATTN_QUANT_QK",
+    "PV": "ATTN_QUANT_PV",
+}
+
+
 def switch(name):
-    value = os.getenv("ATTN_QUANT_" + name)
+    key = _ATTENTION_SWITCHES[name]
+    value = os.getenv(key)
     if value not in (None, "0", "1"):
-        raise ValueError(f"ATTN_QUANT_{name} must be 0 or 1")
+        raise ValueError(f"{key} must be 0 or 1")
     return None if value is None else value == "1"
 
 
