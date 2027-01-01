@@ -160,6 +160,13 @@ def _is_box(box: object) -> bool:
     return 0 <= left < right <= 1 and 0 <= top < bottom <= 1
 
 
+def _integer(value: object) -> int:
+    """A whole number as written; 1.9 and true are not steps."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"not an integer: {value!r}")
+    return int(value)
+
+
 def _resolve(dataset_file: Path, value: str) -> Path:
     """A path from a record, relative to the dataset file unless absolute."""
     p = Path(value)
@@ -223,7 +230,7 @@ def from_jsonl(path: Path) -> Dataset:
                 continue
             seen.add(rid.lower())
             try:
-                numbers = {k: int(rec[k]) for k in ("step", "task_steps", "source_from_step") if rec.get(k)}
+                numbers = {k: _integer(rec[k]) for k in ("step", "task_steps", "source_from_step") if rec.get(k)}
             except (TypeError, ValueError):
                 skip("non-integer step, task_steps or source_from_step")
                 continue

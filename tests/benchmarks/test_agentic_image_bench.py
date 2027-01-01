@@ -960,17 +960,42 @@ def test_an_unreadable_source_fails_its_row_and_the_run_still_reports(tmp_path, 
     assert row["ok"] is False and row["passed"] is False
 
 
+def test_an_image_that_cannot_be_saved_fails_its_row_and_the_run_still_reports(tmp_path, monkeypatch):
+    """A write error between the request and the score aborted the run before results.json."""
+    import benchmarks.agentic.bench as bench
+
+    def full_disk(path, image):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(bench, "ImageClient", _FakeClient)
+    monkeypatch.setattr(bench, "save_image", full_disk)
+    args = ["--base-url", "http://fake", "--model", "m", "--dataset", "coloring_page", "--num-steps", "4"]
+    assert main([*args, "--output-dir", str(tmp_path)]) == 0
+    (run,) = tmp_path.iterdir()
+    rows = json.loads((run / "results.json").read_text())["results"]
+    assert rows and all(not r["ok"] and r["error"].startswith("could not save") for r in rows)
+    assert (run / "summary.json").exists()
+
+
 def test_non_integer_step_fields_are_a_counted_skip(tmp_path):
     p = write_jsonl(
         tmp_path,
         [
             {"id": "a", "category": "coloring_page", "prompt": "x", "task": "t", "step": "first"},
             {"id": "b", "category": "coloring_page", "prompt": "x", "task": "t", "step": 2},
+            {"id": "c", "category": "coloring_page", "prompt": "x", "task": "t", "step": 2.0, "task_steps": 1.5},
+            {"id": "d", "category": "photo_edit", "prompt": "x", "task": "t", "step": 3, "source_from_step": 1.9},
+            {"id": "e", "category": "photo_edit", "prompt": "x", "task": "t", "step": 4, "source_from_step": True},
         ],
     )
     ds = dataset.from_jsonl(p)
     assert [s.id for s in ds.steps] == ["b"]
-    assert ds.skipped == {"non-integer step, task_steps or source_from_step": 1}
+    assert ds.skipped == {"non-integer step, task_steps or source_from_step": 4}
+
+
+def test_whole_float_step_fields_are_accepted(tmp_path):
+    p = write_jsonl(tmp_path, [{"id": "a", "category": "coloring_page", "prompt": "x", "task": "t", "step": 1.0}])
+    assert dataset.from_jsonl(p).steps[0].meta["step"] == 1
 
 
 def test_extra_generation_fields_reach_the_server_and_named_ones_win(monkeypatch):

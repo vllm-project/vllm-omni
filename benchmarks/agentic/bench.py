@@ -167,7 +167,11 @@ def run_one(
     except Exception as e:  # noqa: BLE001
         return _failed(step, str(e), time.perf_counter() - t0)
     latency = time.perf_counter() - t0
-    save_image(out / "images" / f"{step.id}.png", image)
+    try:
+        save_image(out / "images" / f"{step.id}.png", image)
+        digest = image_digest(image)
+    except Exception as e:  # noqa: BLE001
+        return _failed(step, f"could not save: {e}", latency)
     if src_path and not step.meta.get("source_image"):
         step.meta = {**step.meta, "source_image": src_path}
     try:
@@ -181,7 +185,7 @@ def run_one(
         "latency_s": latency,
         "passed": score.passed,
         "score": score.to_dict(),
-        "digest": image_digest(image),
+        "digest": digest,
         "meta": step.meta,
     }
 
