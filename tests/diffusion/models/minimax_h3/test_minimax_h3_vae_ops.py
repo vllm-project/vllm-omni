@@ -74,7 +74,6 @@ def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     qk_norm_rope = operators.qk_norm_rope
     if qk_norm_rope is None:
         pytest.skip("This target keeps the eager QK RMSNorm + RoPE")
-        return
 
     torch.manual_seed(17)
     qkv = torch.randn(
