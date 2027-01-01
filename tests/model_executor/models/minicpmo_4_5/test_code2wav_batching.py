@@ -38,6 +38,43 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize(
+    ("profile", "startup", "expected"),
+    [
+        ("minicpmo_4_5_turn", True, 64),
+        ("minicpmo_4_5_turn", False, 0),
+        ("minicpmo_4_5", True, 0),
+        ("sage_interaction_turn", True, 0),
+        ("realtime_venus_omni_turn", True, 0),
+        ("minicpmo_5_5", True, 0),
+    ],
+)
+def test_cuda_turn_deployment_opt_ins(monkeypatch, profile, startup, expected):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, merge_pipeline_deploy
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "turn")
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path(f"{profile}.yaml")), platform="cuda")
+    pipeline = OMNI_PIPELINES[deploy.pipeline]
+    resolved = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+    for stage in merge_pipeline_deploy(pipeline, deploy):
+        enabled = profile in ("minicpmo_4_5", "minicpmo_4_5_turn") and stage.stage_id == 2
+        assert stage.yaml_engine_args["supports_parallel_graph_warmup"] is enabled
+        assert resolved.stage_by_id(stage.stage_id).model_config.supports_parallel_graph_warmup is enabled
+    config = SimpleNamespace(
+        model_config=resolved.stage_by_id(2).model_config, scheduler_config=SimpleNamespace(max_num_seqs=64)
+    )
+    model = SimpleNamespace(vllm_config=config, _startup_sweep_enabled=lambda: startup)
+    assert MiniCPMO45Code2Wav._startup_batch_limit(model) == expected
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    assert MiniCPMO45Code2Wav._startup_batch_limit(model) == 0
+
+
 def _upstream_att(att: object) -> object:
     """Hand the split K/V cache to upstream ``blocks_forward_chunk``.
 
@@ -85,7 +122,7 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
     x = Mock()
     x.clone.side_effect = torch.OutOfMemoryError("clone")
 
-    def capture(features, *, setup_batch_limit):
+    def capture(features, *, setup_batch_limit, startup_batch_limit):
         assert setup_batch_limit == 4
         return WholeEulerCFMGraphWrapper._record(
             graph, (), SimpleNamespace(x=x), None, None, graph_batch=1, where="prompt"
@@ -100,7 +137,10 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
         precapture_chunk_encoder=lambda features, *, setup_batch_limit: 0,
     )
     model = SimpleNamespace(
-        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+        backend=backend,
+        _normalized_default_prompt=lambda: (None, "prompt"),
+        _ref_setup_batch_size=4,
+        _startup_batch_limit=lambda: 0,
     )
     MiniCPMO45Code2Wav._precapture_default_prompt(model)
     x.clone.assert_called_once()
@@ -120,12 +160,15 @@ def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
         _chunk_encoder_graph=graph,
         precapture_hift=lambda: 0,
         prepare_prompt=lambda *args: object(),
-        precapture_whole_euler=lambda features, *, setup_batch_limit: 0,
+        precapture_whole_euler=lambda features, *, setup_batch_limit, startup_batch_limit: 0,
         precapture_flow_encoder=lambda features: 0,
         precapture_chunk_encoder=fail,
     )
     model = SimpleNamespace(
-        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+        backend=backend,
+        _normalized_default_prompt=lambda: (None, "prompt"),
+        _ref_setup_batch_size=4,
+        _startup_batch_limit=lambda: 0,
     )
     with pytest.raises(RuntimeError, match="encoder capture failed"):
         MiniCPMO45Code2Wav._precapture_default_prompt(model)

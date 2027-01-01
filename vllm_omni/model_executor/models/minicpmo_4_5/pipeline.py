@@ -39,9 +39,13 @@ _SCHEDULER_WINDOW_POLICY = (
     "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
 )
 MINICPMO45_ARCH = "MiniCPMO45OmniForConditionalGeneration"
+_MODEL_TYPE = "minicpmo_4_5"
 MINICPMO45_REFERENCE_AUDIO_KEY = "_minicpmo45_reference_audio"
 _MINICPMO_CAPABILITIES = PipelineCapabilities(
-    local_pd_rotation=True, chat_reference_audio_key=MINICPMO45_REFERENCE_AUDIO_KEY, completion_audio_handoff=True
+    local_pd_rotation=True,
+    chat_reference_audio_key=MINICPMO45_REFERENCE_AUDIO_KEY,
+    completion_audio_handoff=True,
+    parallel_graph_warmup_target=(_MODEL_TYPE, "code2wav"),
 )
 _CODEC_EOS_TOKEN_ID = 6561  # tts_config.num_audio_tokens - 1
 
@@ -64,7 +68,7 @@ def _talker_stop_token_ids() -> list[int]:
 
 
 MINICPMO_4_5_PIPELINE = PipelineConfig(
-    model_type="minicpmo_4_5",
+    model_type=_MODEL_TYPE,
     default_deploy_config_name="minicpmo_4_5.yaml",
     model_arch=MINICPMO45_ARCH,
     capabilities=_MINICPMO_CAPABILITIES,
