@@ -3403,7 +3403,9 @@ class BatchedToken2Wav(nn.Module):
 
     @torch.inference_mode()
     @_cfm_matmul_tf32
-    def precapture_whole_euler(self, features: PromptFeatures, *, setup_batch_limit: int = 1) -> int:
+    def precapture_whole_euler(
+        self, features: PromptFeatures, *, setup_batch_limit: int = 1, startup_batch_limit: int = 0
+    ) -> int:
         """Capture the Whole-Euler graphs of every cache length this prompt's streams pass through.
 
         Runs in ``_decode_cfm``'s precision (``_cfm_matmul_tf32``, ``_autocast``):
@@ -3417,6 +3419,7 @@ class BatchedToken2Wav(nn.Module):
         with self._cfm_autocast(wrapper.device):
             captured = wrapper.precapture(
                 offsets=range(prompt_len, steady + 1),
+                startup_batch_limit=startup_batch_limit,
                 steady=steady,
                 channels=int(features.mels.shape[2]),
                 spk_dim=int(self.flow.spk_embed_affine_layer.out_features),

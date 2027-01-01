@@ -197,7 +197,11 @@ class OmniChunkCommit:
 
 @dataclass
 class OmniSchedulerOutput(SchedulerOutput):
-    """Scheduler output with omni-specific transfer metadata."""
+    """Scheduler output with omni-specific transfer metadata.
+
+    ``parked_duplex_req_ids`` identifies temporary Stage 0 row releases in
+    ``preempted_req_ids``, including sessions with an append already queued.
+    """
 
     finished_requests_needing_kv_transfer: dict[str, dict] = field(default_factory=dict)
     pending_input_registrations: list[OmniChunkRecvHandle] = field(default_factory=list)
@@ -218,3 +222,4 @@ class OmniSchedulerOutput(SchedulerOutput):
     #: Next-queued duplex append envelopes peeked (not popped) for CPU-only
     #: lookahead during the current step's GPU execution shadow (TP1/PP1 only).
     duplex_lookahead_buffers: list[dict[str, object]] | None = None
+    parked_duplex_req_ids: set[str] = field(default_factory=set)

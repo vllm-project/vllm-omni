@@ -16,6 +16,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
 def _pipeline(cls, mocker):
+    mocker.patch(
+        "vllm_omni.diffusion.models.hunyuan_video.pipeline_hunyuan_video_1_5.current_omni_platform"
+    ).is_available.return_value = False
     pipe = cls.__new__(cls)
     torch.nn.Module.__init__(pipe)
     pipe.device = torch.device("cpu")
@@ -26,7 +29,7 @@ def _pipeline(cls, mocker):
     pipe.vision_num_semantic_tokens = 3
     pipe.vision_states_dim = 4
     pipe.scheduler = FlowMatchEulerDiscreteScheduler()
-    pipe.transformer = mocker.MagicMock()
+    pipe.transformer = mocker.MagicMock(spec=["transformer_blocks"])
     pipe.transformer.transformer_blocks[0].norm1.linear.weight = torch.ones(1)
 
     def predict_text_value(hidden_states, encoder_hidden_states, **kwargs):

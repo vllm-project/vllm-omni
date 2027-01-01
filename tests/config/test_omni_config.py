@@ -2528,6 +2528,7 @@ def test_sub_config_fields_match_structured_scopes():
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
         "supports_local_pd_rotation",
+        "supports_parallel_graph_warmup",
     }
     vllm_load_fields = {f.name for f in fields(VllmLoadConfig)}
     assert issubclass(OmniStageLoadConfig, VllmLoadConfig)

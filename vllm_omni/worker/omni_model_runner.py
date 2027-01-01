@@ -63,6 +63,7 @@ from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
     from vllm_omni.outputs import OmniModelRunnerOutput
@@ -354,13 +355,18 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             type(p) for p in getattr(sampler, "logits_processors", ())
         ] == [LogitBiasState, PenaltiesState, BadWordsState]
 
-    def _evict_request_slots(self, remove_ids: set[str], suspend_ids: set[str]) -> None:
-        suspend_state = getattr(self.model_state, "on_request_preempted", None)
-        if suspend_ids and callable(suspend_state):
+    def _evict_request_slots(
+        self, remove_ids: set[str], suspend_ids: set[str], parked_ids: set[str] | tuple[()] = ()
+    ) -> None:
+        if suspend_ids:
+            on_preempt = getattr(self.model_state, "on_request_preempted", None)
+            # A parked duplex row keeps its live session. Without a park hook, fall back to preemption.
+            on_park = getattr(self.model_state, "on_request_parked", on_preempt)
             for req_id in suspend_ids:
                 idx = self.req_states.req_id_to_index.get(req_id)
-                if idx is not None:
-                    suspend_state(req_id, idx)
+                callback = on_park if req_id in parked_ids else on_preempt
+                if idx is not None and callable(callback):
+                    callback(req_id, idx)
         for req_id in remove_ids:
             idx = self.req_states.req_id_to_index.get(req_id)
             if idx is not None:
@@ -817,6 +823,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         kwargs.pop("num_actual_tokens", None)
         return set_forward_context(attn_metadata, vllm_config, **kwargs)
 
+    def _requires_eager_prefill(self, batch: BatchReqState) -> bool:
+        """Allow model-specific prefill paths to opt out before graph dispatch."""
+        return False
+
     def _dispatch_batch_descriptor(
         self,
         *,
@@ -1086,6 +1096,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # Encoder-decoder models: disable compilation when encoder inputs
         # are scheduled (dynamic cross-attention cache updates).
         skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
+        if batch_req_state is not None and batch_req_state.has_prefill:
+            skip_compiled = skip_compiled or self._requires_eager_prefill(batch_req_state)
         decode_guard = getattr(self.model_state, "can_replay_decode", None)
         if decode_guard is not None and not dummy_run and not getattr(self, "_exclude_full_graph", True):
             skip_compiled = (
@@ -1494,7 +1506,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             finish_state(finished)
         preempted = scheduler_output.preempted_req_ids
         all_done = finished | preempted if preempted else finished
-        self._evict_request_slots(all_done, preempted - finished if preempted else set())
+        self._evict_request_slots(
+            all_done,
+            preempted - finished if preempted else set(),
+            getattr(scheduler_output, "parked_duplex_req_ids", ()),
+        )
         super().finish_requests(scheduler_output)
         if lifecycle is not None:
             for req_id in sorted(lifecycle.release_req_ids - all_done):

@@ -48,7 +48,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.utils.device_copy import PinnedHostBuffer, index_to_device, to_device_nonblocking
 
 from .duplex.canvas import Canvas, apply_canvas_positions, prewarm_canvas_pinned_buffer
-from .duplex.sampling import UnitSampler, _draw, must_end_spoken
+from .duplex.sampling import SpokenHistory, UnitSampler, _draw, must_end_spoken
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings, encode_uniform_frames
@@ -60,6 +60,18 @@ if TYPE_CHECKING:
     from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
 logger = init_logger(__name__)
+
+
+def _append_spoken_token(state: Any, token: int, window: int) -> None:
+    """Record a spoken token sampled by a batched path.
+
+    SpokenHistory caches device IDs for this same list and expects only its
+    append() to change the list, so drop the cache and let the next row rebuild it.
+    """
+    state.generated_tokens.append(token)
+    del state.generated_tokens[:-window]
+    if getattr(state, "spoken_history", None) is not None:
+        state.spoken_history = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1456,8 +1468,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     if state is not None:
                         window_size = pending.repetition_window_sizes[pos]
                         if token not in sampler.controls and window_size:
-                            state.generated_tokens.append(token)
-                            del state.generated_tokens[:-window_size]
+                            _append_spoken_token(state, token, window_size)
                 self._record_minicpmo45_duplex_terminator(row_idx, token, pending.token_ids)
         finally:
             self._minicpmo45_duplex_row_sessions, self._minicpmo45_duplex_row_payloads = saved
@@ -1820,8 +1831,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             for (row, state, options), tok in zip(group, chosen, strict=True):
                 token = int(tok)
                 if token not in sampler.controls and options.repetition_window_size:
-                    state.generated_tokens.append(token)
-                    del state.generated_tokens[: -options.repetition_window_size]
+                    _append_spoken_token(state, token, options.repetition_window_size)
                 results[row] = token
 
         # Batched unseeded stochastic text decode: 1 GPU->CPU transfer per group.
@@ -1891,8 +1901,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             for (row, state, options), tok in zip(group, chosen, strict=True):
                 token = int(tok)
                 if token not in sampler.controls and options.repetition_window_size:
-                    state.generated_tokens.append(token)
-                    del state.generated_tokens[: -options.repetition_window_size]
+                    _append_spoken_token(state, token, options.repetition_window_size)
                 results[row] = token
 
         for row in fallback_rows:
@@ -1938,18 +1947,26 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
-        history = state.generated_tokens
         if state.tools_enabled:
             decoder = self.slot_decoder
+            history = None
+            if (
+                decoder.spoken_end not in generated
+                and generated[-1] not in (sampler.listen, sampler.chunk_eos)
+                and not must_end_spoken(generated, sampler.turn_eos, options)
+            ):
+                history = SpokenHistory.for_session(state, logits)
             token = decoder.sample(logits, generated, sampler, options, generator, history)
-            if token == decoder.spoken_end or decoder.spoken_end in generated:
+            if history is None or token == decoder.spoken_end:
                 return token
         else:
             if must_end_spoken(generated, sampler.turn_eos, options):
                 return sampler.chunk_eos
+            history = SpokenHistory.for_session(state, logits)
             slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
             token = sampler.text(logits, options, history, slots, generator, self._sampling_graphs)
         if token not in sampler.controls and options.repetition_window_size:
             history.append(token)
-            del history[: -options.repetition_window_size]
+            if isinstance(history, list):
+                del history[: -options.repetition_window_size]
         return token

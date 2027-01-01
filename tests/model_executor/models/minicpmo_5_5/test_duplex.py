@@ -993,7 +993,7 @@ def test_camera_graph_uses_target_grid_and_exact_pixels():
     pixels = torch.arange(56 * 56 * 3).byte().view(56, 56, 3)
     keys = []
 
-    def run(key, operation, rgb, *filters):
+    def run(key, operation, device, rgb, *filters):
         keys.append((key, len(filters)))
         return operation(rgb, *filters)
 
@@ -1001,7 +1001,7 @@ def test_camera_graph_uses_target_grid_and_exact_pixels():
         frame = {"pixel_values": [[pixels]], "camera_grid": grid, "tgt_sizes": [torch.tensor([grid])]}
         worker._camera_graphs = None
         eager = worker._upload_camera_frame(frame)["pixel_values"][0][0]
-        worker._camera_graphs = SimpleNamespace(run=run)
+        worker._camera_graphs = SimpleNamespace(run_with_upload=run)
         actual = worker._upload_camera_frame(frame)["pixel_values"][0][0]
         assert torch.equal(eager, actual)
     assert keys == [((4, 4), 0), ((2, 4), 2), ((2, 2), 4)]
