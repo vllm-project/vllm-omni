@@ -243,6 +243,7 @@ the local URL printed in the terminal.
 | [`GLM/GLM-Image-B200.md`](./GLM/GLM-Image-B200.md) | Online text-to-image generation and reference-image editing | 1x NVIDIA B200 (180 GB HBM3e) |
 | [`JD/JoyAI-VL-Interaction.md`](./JD/JoyAI-VL-Interaction.md) | Real-time streaming video-language interaction (proactive speak/silence/delegate) | 1x GPU 80GB+ |
 | [`JD/JoyAI-VL-Interaction-RTX-PRO-6000.md`](./JD/JoyAI-VL-Interaction-RTX-PRO-6000.md) | JoyAI-VL-Interaction visual duplex profile | 1x RTX PRO 6000 Blackwell Max-Q 96GB (measured) |
+| [Zyphra/ZONOS2-A40.md](./Zyphra/ZONOS2-A40.md) | Native offline/API TTS, streaming; B1 recommended | 1x NVIDIA A40 48GB |
 | [`Zyphra/Zonos3-Small-H100.md`](./Zyphra/Zonos3-Small-H100.md) | Streaming TTS, voice cloning, sound generation and continuation, ASR, translation, captioning and chat (requires ZONOS3-Small support) | 1x H100 80 GB (INT8 MoE) / 2x H100 80 GB (BF16) |
 
 Keep one accelerator model or platform per recipe file. Add a separately
