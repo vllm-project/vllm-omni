@@ -89,9 +89,7 @@ def test_rope_bands_do_not_depend_on_the_default_device():
     assert torch.equal(host, 1.0 / (10000.0**exponent))
 
 
-@hardware_test(res={"cuda": "B300"}, num_cards=1)
-@torch.inference_mode()
-def test_sol_attn2_matches_native_packed_attention():
+def _sol_attn2_inputs(total: int):
     from vllm_omni.diffusion.data import build_attention_config
     from vllm_omni.diffusion.models.magi2.layers.cuda.approx_attention import resolve_attention
     from vllm_omni.platforms import current_omni_platform
@@ -102,9 +100,16 @@ def test_sol_attn2_matches_native_packed_attention():
     config = build_attention_config({"per_role": {"self": "SOL_ATTN2"}})
     kernel = resolve_attention(config, deterministic=False, window=0)
     assert kernel is not None
-    video, total = 4097, 4160
     rng = torch.Generator().manual_seed(42)
     q, k, v = [torch.randn(total, h, 128, generator=rng, dtype=torch.bfloat16).cuda() for h in (8, 1, 1)]
+    return sol_attn2, kernel, q, k, v
+
+
+@hardware_test(res={"cuda": "B300"}, num_cards=1)
+@torch.inference_mode()
+def test_sol_attn2_matches_native_packed_attention():
+    video, total = 4097, 4160
+    sol_attn2, kernel, q, k, v = _sol_attn2_inputs(total)
     out, lse = kernel(q, k, v, video)
     assert out.shape == q.shape and lse.shape == (8, total)
     assert torch.isfinite(out).all() and torch.isfinite(lse).all()
@@ -117,6 +122,31 @@ def test_sol_attn2_matches_native_packed_attention():
     native_lse = state.denominator.log() + math.log(2) * state.basis
     torch.testing.assert_close(out, torch.cat((native[0, prefix:], native[0, :prefix])))
     torch.testing.assert_close(lse, torch.cat((native_lse[:, prefix:], native_lse[:, :prefix]), dim=1))
+
+
+@hardware_test(res={"cuda": "B300"}, num_cards=1)
+@torch.inference_mode()
+def test_sol_attn2_against_dense_with_learned_sinks():
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+    from vllm_omni.diffusion.models.magi2.attention_parallel import _SINGLE, BaseParallel
+
+    video, total = 193, 256
+    _, kernel, q, k, v = _sol_attn2_inputs(total)
+    layer = modeling_module.Magi2AttentionKernel(BaseParallel(_SINGLE, _SINGLE))
+    layer.approximate = kernel
+    # On head zero, uniform token logits and a log(T) sink give the sink exactly half the dense mass.
+    q[:, 0].zero_()
+    sinks = torch.linspace(math.log(total), 0, q.shape[1], device=q.device)
+    metadata = AttentionMetadata(extra={"magi2_valid": total, "magi2_video_rows": video, "magi2_sinks": sinks})
+    actual = layer(q, k, v, metadata)
+
+    # Include a zero-value sink directly in the FP32 softmax, independent of the provider's saved state.
+    scores = q.float().transpose(0, 1) @ k[:, 0].float().T / math.sqrt(q.shape[-1])
+    logits = torch.cat((scores, sinks[:, None, None].expand(-1, total, 1)), dim=-1)
+    dense = (logits.softmax(-1)[..., :-1] @ v[:, 0].float()).transpose(0, 1)
+    # Bound relative L2 on this FP4 fixture. Check head zero separately so the other heads cannot hide a sink error.
+    assert _relative_error(actual, dense) < 0.35
+    assert _relative_error(actual[:, 0], dense[:, 0]) < 0.20
 
 
 @hardware_test(res=_CUDA, num_cards=1)
