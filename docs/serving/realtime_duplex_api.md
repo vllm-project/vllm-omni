@@ -662,6 +662,33 @@ both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
 their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
 for new text-only configurations.
 
+For opt-in input timing on the MiniCPM-o 5.5 duplex GPU runner, add
+`minicpmo_duplex_input_timing: true` to the Thinker stage's existing
+`additional_config` in a copy of the deployment YAML. Leave the other
+settings in place. Timing is off by default. It does not enable new graph modes.
+
+Look for `DuplexInputTiming` in the worker's INFO logs. Group records
+within one run and worker by `members[].session_id`, `epoch` and
+`chunk_seq` to follow an append through successive steps. Use the
+optional `perf_chunk` for ledger correlation. Do not assume a clock
+unit number equals a chunk number. A missing or mismatched identity
+has a null chunk key. Logs include session identifiers.
+
+Each record describes the **whole batch**. Its `ms` fields measure
+stream intervals for streaming audio encoding, vision encoding and
+one language-model forward (`prefill`, `decode` or `mixed`). Do not
+assign the entire batch to each member. `measured_union` counts
+overlapping intervals once. A missing phase is null, and
+`encoder_overlap` is zero only if both encoders ran without overlap.
+These intervals can include launch gaps. They exclude input transport,
+camera preparation outside the encoder, sampling and downstream synthesis.
+
+The worker polls device events on subsequent steps and drains the tail
+on orderly shutdown. An idle worker can retain the last record until then.
+Check `DuplexInputTimingSummary` for incomplete steps, queue overflow,
+readout failures and unmatched rows before comparing runs. A missing
+summary or filtered logs cannot establish complete coverage.
+
 In the [client example](#open-a-session), pass the served model name to
 `DuplexClient` and request `("text", "audio")` for speech or `("text",)`
 for text. Send 16 kHz audio in

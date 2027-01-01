@@ -39,6 +39,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
 from .duplex.canvas import Canvas, apply_canvas_positions
 from .duplex.sampling import SpokenHistory, UnitSampler, must_end_spoken
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+from .duplex.timing import InputTiming, timed_encoder
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings, encode_uniform_frames
 from .graphs import UnitGraphs
@@ -72,9 +73,9 @@ class DuplexThinker(MiniCPMO5_5):
         return MiniCPMWhisperEncoder(audio)
 
     get_audio_hidden_states = StreamingAudio.get_audio_hidden_states
-    get_audio_embedding_streaming = StreamingAudio.get_audio_embedding_streaming
+    get_audio_embedding_streaming = timed_encoder("audio", StreamingAudio.get_audio_embedding_streaming)
     supports_streaming_audio_batch = StreamingAudio.supports_streaming_audio_batch
-    get_audio_embedding_streaming_batch = StreamingAudio.get_audio_embedding_streaming_batch
+    get_audio_embedding_streaming_batch = timed_encoder("audio", StreamingAudio.get_audio_embedding_streaming_batch)
     build_streaming_audio_graph_encoder = StreamingAudio.build_streaming_audio_graph_encoder
     _duplex_audio_kv_page_positions = StreamingAudio._duplex_audio_kv_page_positions
     subsequent_chunk_mask = StreamingAudio.subsequent_chunk_mask
@@ -100,6 +101,8 @@ class DuplexThinker(MiniCPMO5_5):
         if len(pixels) > 1 and any(p.shape[-1] != pixels[0].shape[-1] for p in pixels[1:]):
             data = {**data, "tgt_sizes": data["tgt_sizes"].to(pixels[0].device, non_blocking=True)}
         return super().get_vision_hidden_states(data, downsample_mode or "16x")
+
+    get_vision_hidden_states = timed_encoder("vision", get_vision_hidden_states)
 
 
 class MiniCPMO55DataParser(MiniCPMVMultiModalDataParser, MiniCPMOMultiModalDataParser):
@@ -237,6 +240,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             self.early_input_prefetch = helper.prefetch_vision_cpu
         self.preprocess_batch_mrv2 = self._preprocess_batch_mrv2
         self.prepare_positions_mrv2 = apply_canvas_positions
+        if vllm_config.additional_config.get("minicpmo_duplex_input_timing", False):
+            self.duplex_input_timing = InputTiming(torch.Event)
+            self.thinker.duplex_input_timing = self.duplex_input_timing
         self._minicpmo45_duplex_data_plane_helper = helper
         self._minicpmo45_tokenizer_cache = helper.tokenizer
         if not mc.enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_sampling_graphs", False):

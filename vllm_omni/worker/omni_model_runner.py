@@ -126,6 +126,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     speculator: Any = None
     num_speculative_steps: int = 0
     _kstep_frames: int = 0
+    _input_timing: Any = None
     _last_aux_output: Any
     _last_multimodal_outputs: dict[str, Any] | None
     _model_returns_tuple: bool
@@ -399,6 +400,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     apply_update(self.model_state.intermediate_buffer.buffers[req_idx], payload, replace=True)
 
     def shutdown(self) -> None:
+        if self._input_timing is not None:
+            self._input_timing.close()
         if self._mm_rng_state is not None:
             self._mm_rng_state.clear()
         # Every owner must release its resources even if an earlier drain fails.
@@ -552,6 +555,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     super().load_model(*args, **kwargs)
             finally:
                 _mr_module.init_model_state = _orig
+        self._input_timing = getattr(self.model, "duplex_input_timing", None)
         self._kstep_frames = self._resolve_talker_kstep_frames()
         self._last_aux_output = None
         self._last_multimodal_outputs = None
@@ -1033,6 +1037,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
+        timing = None if dummy_run or is_profile else self._input_timing
         if not dummy_run:
             # Before finish_requests: finished writes escalate while their slots are live.
             self._prefix_cache_step_begin(scheduler_output)
@@ -1150,6 +1155,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
             if self.lora_config:
                 self._set_lora_inputs(input_batch)
+            if timing is not None:
+                timing.begin(input_batch, self.model_state)
             # Encode vision and audio before language-model attention metadata:
             # a long video's ViT FlashAttention workspace and the prefill's FA3
             # scheduler workspace do not fit together.
@@ -1283,7 +1290,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 if stepped.multimodal_outputs:
                     self._last_multimodal_outputs = cast(dict[str, Any], stepped.multimodal_outputs)
             else:
+                if timing is not None:
+                    forward_start = timing.mark()
                 replayed = self.cudagraph_manager.run_fullgraph(batch_desc)
+                if timing is not None:
+                    timing.finish(forward_start, self.model)
                 shared_aux = self._shares_drafter_aux_output()
                 if self.use_aux_hidden_state_outputs and not shared_aux:
                     replayed, draft_aux_hidden_states = replayed
@@ -1318,6 +1329,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     is_padding=input_batch.is_padding,
                 ):
                     self.kv_connector.pre_forward(scheduler_output)
+                    if timing is not None:
+                        forward_start = timing.mark()
                     if kstep_frames > 1:
                         model_output = self._run_kstep_model_forward(model_inputs, kstep_frames, kstep_extra)
                     elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
@@ -1332,6 +1345,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                             input_batch=input_batch,
                             batch_desc=batch_desc,
                         )
+                    if timing is not None:
+                        timing.finish(forward_start, self.model)
             finally:
                 if runner_assisted_full_attn:
                     self.model.set_runner_assisted_full_attention_metadata_context(enabled=False)
