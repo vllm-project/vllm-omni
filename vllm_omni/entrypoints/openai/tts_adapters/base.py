@@ -162,11 +162,16 @@ def apply_max_new_tokens(
 
 
 class TTSGenerationError(RuntimeError):
-    """A completed TTS generation that must not be returned as valid audio."""
+    """A completed TTS generation that must not be returned as valid audio.
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    ``retryable`` allows an internal seed retry; ``suppress_client_retry``
+    requests an HTTP hint against repeating a deterministic failure.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False, suppress_client_retry: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.suppress_client_retry = suppress_client_retry
 
 
 @dataclass
@@ -341,6 +346,9 @@ class TTSModelAdapter(ABC):
     #: Target sample rates validated for this adapter's output path. An empty
     #: set means that the adapter does not expose per-request resampling.
     supported_output_sample_rates: ClassVar[frozenset[int]] = frozenset()
+    #: Whether sequential mode (``async_chunk=False``) emits the full payload
+    #: once on completion, so streaming requests must keep ``FINAL_ONLY``.
+    sequential_full_payload: ClassVar[bool] = False
 
     max_new_tokens_min = 1
 

@@ -71,19 +71,21 @@ def parse_size(size_str: str) -> tuple[int, int]:
     return width, height
 
 
-def encode_image_base64(image: PIL.Image.Image) -> str:
-    """Encode PIL Image to base64 PNG string.
+def _png_compress_level(output_compression: int) -> int:
+    return max(0, min(9, 9 - output_compression // 11))
 
-    Args:
-        image: PIL Image object
 
-    Returns:
-        Base64-encoded PNG image as string
-    """
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    buffer.seek(0)
-    return base64.b64encode(buffer.read()).decode("utf-8")
+def encode_image_base64(image: PIL.Image.Image, *, output_compression: int | None = None) -> str:
+    """Encode a generated image as a base64 PNG for a Chat response."""
+    compress_level = _png_compress_level(output_compression) if output_compression is not None else None
+    if compress_level == 0 and image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
+        return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
+
+    # Pillow handles palette images and ancillary chunks such as tRNS and iCCP.
+    save_kwargs = {} if compress_level is None else {"compress_level": compress_level}
+    with io.BytesIO() as buffer:
+        image.save(buffer, format="PNG", **save_kwargs)
+        return base64.b64encode(buffer.getbuffer()).decode("utf-8")
 
 
 def prepare_image_for_output_format(image: PIL.Image.Image, format: str) -> PIL.Image.Image:
@@ -113,7 +115,7 @@ def encode_image_with_compression(
     if format in ("jpg", "jpeg", "webp"):
         save_kwargs["quality"] = output_compression
     elif format == "png":
-        save_kwargs["compress_level"] = max(0, min(9, 9 - output_compression // 11))
+        save_kwargs["compress_level"] = _png_compress_level(output_compression)
 
     if save_kwargs.get("compress_level") == 0 and image.mode in _UNCOMPRESSED_PNG_MODES:
         # Level 0 stores the image uncompressed; PIL still runs per-row
@@ -137,6 +139,7 @@ _STORED_BLOCK = 65535
 _IDAT_CHUNK = 8 << 20
 _PNG_THREADS = 8
 _PNG_POOL: ThreadPoolExecutor | None = None
+_MOD_ADLER = 65521
 
 
 def _png_pool() -> ThreadPoolExecutor:
@@ -166,16 +169,156 @@ def _parallel_ranges(fn, total: int) -> None:
     list(_png_pool().map(lambda index: fn(index * step, min(total, (index + 1) * step)), range(-(-total // step))))
 
 
+def _encode_rgb_png_single_idat(image: PIL.Image.Image, stream_size: int) -> memoryview:
+    width, height = image.size
+    # The raw encoder zero-pads each row to this stride. Prefix a zero and
+    # omit the last padding byte to obtain the PNG's filter-0 scanlines.
+    padded = memoryview(image.tobytes("raw", "RGB", 3 * width + 1))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+    end = _png_chunk(b"IEND", b"")
+    output = np.empty(len(head) + 12 + stream_size + len(end), dtype=np.uint8).data
+    output[: len(head)] = head
+    struct.pack_into(">I4s", output, len(head), stream_size, b"IDAT")
+    offset = len(head) + 8
+    output[offset : offset + 2] = b"\x78\x01"
+    offset += 2
+
+    for start in range(0, len(padded), _STORED_BLOCK):
+        stop = min(start + _STORED_BLOCK, len(padded))
+        length = stop - start
+        struct.pack_into("<BHH", output, offset, stop == len(padded), length, 0xFFFF - length)
+        offset += 5
+        if start == 0:
+            output[offset] = 0
+            output[offset + 1 : offset + length] = padded[: stop - 1]
+        else:
+            output[offset : offset + length] = padded[start - 1 : stop - 1]
+        offset += length
+
+    struct.pack_into(">I", output, offset, zlib.adler32(padded[:-1], zlib.adler32(b"\0")))
+    offset += 4
+    struct.pack_into(">I", output, offset, zlib.crc32(output[len(head) + 4 : offset]))
+    output[offset + 4 :] = end
+    return output
+
+
+def _adler32_combine(adler1: int, adler2: int, len2: int) -> int:
+    """Combine two Adler-32 checksums in O(1) (matches zlib ``adler32_combine``)."""
+    rem = len2 % _MOD_ADLER
+    s1_1, s2_1 = adler1 & 0xFFFF, (adler1 >> 16) & 0xFFFF
+    s1_2, s2_2 = adler2 & 0xFFFF, (adler2 >> 16) & 0xFFFF
+    sum1 = (s1_1 + s1_2 - 1) % _MOD_ADLER
+    sum2 = (s2_1 + s2_2 + rem * (s1_1 - 1)) % _MOD_ADLER
+    return sum1 | (sum2 << 16)
+
+
+def _encode_png_row_aligned(image: PIL.Image.Image, color_type: int, channels: int) -> memoryview:
+    width, height = image.size
+    row_bytes = 1 + width * channels
+    pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
+    rows_per_block = _STORED_BLOCK // row_bytes
+    blocks = -(-height // rows_per_block)
+    full_block_len = rows_per_block * row_bytes
+    max_blocks_per_chunk = ((1 << 31) - 7) // (5 + full_block_len)
+    blocks_per_chunk = min(max(1, -(-blocks // _PNG_THREADS)), max_blocks_per_chunk)
+    chunks = -(-blocks // blocks_per_chunk)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    head = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+    end = _png_chunk(b"IEND", b"")
+
+    chunk_specs: list[tuple[int, int, int, int, int]] = []
+    pos = len(head)
+    for chunk_idx in range(chunks):
+        b0 = chunk_idx * blocks_per_chunk
+        b1 = min(blocks, b0 + blocks_per_chunk)
+        n_rows = min(height, b1 * rows_per_block) - b0 * rows_per_block
+        payload_len = (2 * (chunk_idx == 0)) + n_rows * row_bytes + 5 * (b1 - b0) + (4 * (chunk_idx == chunks - 1))
+        chunk_specs.append((chunk_idx, pos, b0, b1, payload_len))
+        pos += 8 + payload_len + 4
+
+    output = np.empty(pos + len(end), dtype=np.uint8)
+    out_mv = output.data.cast("B")
+    out_mv[: len(head)] = head
+    out_mv[pos:] = end
+    idat_crc = zlib.crc32(b"IDAT")
+    full_header = np.frombuffer(struct.pack("<BHH", 0, full_block_len, 0xFFFF - full_block_len), dtype=np.uint8)
+
+    def fill_chunk(spec: tuple[int, int, int, int, int]) -> tuple[int, int, int]:
+        chunk_idx, out_pos, b0, b1, payload_len = spec
+        struct.pack_into(">I4s", out_mv, out_pos, payload_len, b"IDAT")
+        cur = out_pos + 8
+        if chunk_idx == 0:
+            out_mv[cur : cur + 2] = b"\x78\x01"
+            cur += 2
+        adler, raw_len = 1, 0
+        full_count = b1 - b0 - int(b1 == blocks)
+        if full_count:
+            r0 = b0 * rows_per_block
+            step = 5 + full_block_len
+            end_cur = cur + full_count * step
+            packed = output[cur:end_cur].reshape(full_count, step)
+            packed[:, :5] = full_header
+            data_3d = packed[:, 5:].reshape(full_count, rows_per_block, row_bytes)
+            data_3d[:, :, 0] = 0
+            data_3d[:, :, 1:] = pixels[r0 : r0 + full_count * rows_per_block].reshape(
+                full_count, rows_per_block, width * channels
+            )
+            for idx in range(full_count):
+                block_start = cur + idx * step + 5
+                adler = zlib.adler32(out_mv[block_start : block_start + full_block_len], adler)
+            raw_len += full_count * full_block_len
+            cur = end_cur
+        if b1 == blocks:
+            rb0 = (blocks - 1) * rows_per_block
+            n_rows = height - rb0
+            block_len = n_rows * row_bytes
+            struct.pack_into("<BHH", out_mv, cur, 1, block_len, 0xFFFF - block_len)
+            cur += 5
+            block_view = output[cur : cur + block_len].reshape(n_rows, row_bytes)
+            block_view[:, 0] = 0
+            block_view[:, 1:] = pixels[rb0:height]
+            adler = zlib.adler32(out_mv[cur : cur + block_len], adler)
+            raw_len += block_len
+        payload_start = out_pos + 8
+        if chunk_idx < chunks - 1:
+            crc = zlib.crc32(out_mv[payload_start : payload_start + payload_len], idat_crc) & 0xFFFFFFFF
+            struct.pack_into(">I", out_mv, payload_start + payload_len, crc)
+            return adler, raw_len, 0
+        body_crc = zlib.crc32(out_mv[payload_start : payload_start + payload_len - 4], idat_crc)
+        return adler, raw_len, body_crc
+
+    results = list(_png_pool().map(fill_chunk, chunk_specs))
+    total_adler = results[0][0]
+    for chunk_adler, chunk_raw_len, _ in results[1:]:
+        total_adler = _adler32_combine(total_adler, chunk_adler, chunk_raw_len)
+    _, out_pos, _, _, payload_len = chunk_specs[-1]
+    adler_pos = out_pos + 8 + payload_len - 4
+    struct.pack_into(">I", out_mv, adler_pos, total_adler & 0xFFFFFFFF)
+    crc = zlib.crc32(out_mv[adler_pos : adler_pos + 4], results[-1][2]) & 0xFFFFFFFF
+    struct.pack_into(">I", out_mv, adler_pos + 4, crc)
+    return out_mv
+
+
 def encode_png_uncompressed(image: PIL.Image.Image) -> memoryview:
     """Encode an 8-bit L/RGB/RGBA image as an uncompressed (zlib level 0) PNG.
 
     Every scanline uses filter type None and the zlib stream holds stored
-    deflate blocks, so this decodes to exactly the pixels of ``image``. The
-    file is assembled in one buffer with the copies and checksums spread over
-    a thread pool; it is several times faster than PIL's level-0 encoder.
+    deflate blocks, so this decodes to exactly the pixels of ``image``.
+    Single-IDAT RGB outputs and row-aligned images write directly into the final
+    buffer.
     """
     color_type, channels = _UNCOMPRESSED_PNG_MODES[image.mode]
     width, height = image.size
+    if image.mode == "RGB" and width and height:
+        scanline_bytes = height * (1 + width * channels)
+        blocks = -(-scanline_bytes // _STORED_BLOCK)
+        stream_size = 2 + scanline_bytes + 5 * blocks + 4
+        if stream_size <= _IDAT_CHUNK:
+            return _encode_rgb_png_single_idat(image, stream_size)
+    if width and height and 1 + width * channels <= _STORED_BLOCK:
+        return _encode_png_row_aligned(image, color_type, channels)
     pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(height, width * channels)
     raw = np.empty((height, 1 + width * channels), dtype=np.uint8)
 

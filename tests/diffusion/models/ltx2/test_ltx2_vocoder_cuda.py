@@ -52,7 +52,7 @@ def test_ltx_vocoder_rocm_does_not_require_deterministic_miopen(monkeypatch):
         assert cudnn.deterministic
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI300"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_ltx_bwe_vocoder_runs_real_cuda_autocast_in_fp32():
     from vllm_omni.diffusion.models.ltx2.ltx2_runtime import _run_ltx_vocoder
 

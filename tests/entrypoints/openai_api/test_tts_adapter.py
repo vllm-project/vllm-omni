@@ -90,7 +90,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 # Every dedicated TTS model-type must have an adapter so the orchestrator's
 # uniform ``self._adapter.build(...)`` dispatch covers it.
 EXPECTED_MODEL_TYPES = {
-    "chatterbox",
     "chatterbox_original",
     "phonon",
     "qwen3_tts",
@@ -113,7 +112,6 @@ EXPECTED_MODEL_TYPES = {
     "indextts2_5",
     "auk",
     "gepard",
-    "kimi_audio",
 }
 
 
@@ -170,13 +168,14 @@ def test_auk_adapter_detection(mocker):
     server._drop_shadowing_uploads.assert_called_once_with()
 
 
-def test_auk_source_length_default_and_complete_instruction(auk_adapter):
+@pytest.mark.parametrize("vae_sample", [False, True])
+def test_auk_source_length_default_and_complete_instruction(auk_adapter, vae_sample):
     request = OpenAICreateSpeechRequest(
         input="",
         ref_audio="reference.wav",
         ref_text="Accepted transcript",
         instructions="Change the pitch by one semitone.",
-        extra_params={"sway": -0.5, "t_grid": [0, 0.25, 1], "vae_sample": True},
+        extra_params={"sway": -0.5, "t_grid": [0, 0.25, 1], "vae_sample": vae_sample},
     )
     assert auk_adapter.validate(request) is None
     prepared = asyncio.run(auk_adapter.build(request, [], True))
@@ -184,7 +183,7 @@ def test_auk_source_length_default_and_complete_instruction(auk_adapter):
     assert "content to speak" not in prepared.prompt["prompt"]
     knobs = prepared.prompt["additional_information"]["auk"]
     assert knobs["gen_seconds"] is None
-    assert knobs["vae_sample"] is True
+    assert knobs["vae_sample"] is vae_sample
     assert knobs["t_grid"] == [0, 0.25, 1]
     auk_adapter.ctx.server._resolve_ref_audio.assert_awaited_once_with("reference.wav")
 
@@ -198,6 +197,7 @@ def test_auk_source_length_default_and_complete_instruction(auk_adapter):
         [0.5, 0.25],
         [0.0, float("nan")],
         [0.0, float("inf")],
+        [0.0, 10**400],
         [0.0, "invalid"],
         "0,1",
     ],
@@ -213,6 +213,59 @@ def test_auk_rejects_invalid_t_grid_before_dispatch(auk_adapter, t_grid):
 
     assert error == "AuK extra_params.t_grid must contain at least two finite, strictly increasing values"
     auk_adapter.ctx.server._resolve_ref_audio.assert_not_awaited()
+
+
+@pytest.mark.parametrize("name", ["num_inference_steps", "guidance_scale", "sway"])
+@pytest.mark.parametrize("value", [None, [], {}, float("nan"), float("inf"), "NaN", "Infinity", 10**400])
+def test_auk_rejects_invalid_numeric_knobs_before_dispatch(auk_adapter, name, value):
+    request = OpenAICreateSpeechRequest(input="Say hello.", duration_seconds=1, extra_params={name: value})
+
+    error = auk_adapter.validate(request)
+
+    assert error is not None and f"extra_params.{name}" in error
+    auk_adapter.ctx.server._resolve_ref_audio.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value", [None, "false", 0, 1, [], {}])
+def test_auk_rejects_nonboolean_vae_sample_before_dispatch(auk_adapter, value):
+    request = OpenAICreateSpeechRequest(input="Say hello.", duration_seconds=1, extra_params={"vae_sample": value})
+
+    assert auk_adapter.validate(request) == "AuK extra_params.vae_sample must be a boolean"
+    auk_adapter.ctx.server._resolve_ref_audio.assert_not_awaited()
+
+
+@pytest.mark.parametrize("steps", [0, -1])
+def test_auk_rejects_nonpositive_step_count(auk_adapter, steps):
+    request = OpenAICreateSpeechRequest(
+        input="Say hello.", duration_seconds=1, extra_params={"num_inference_steps": steps}
+    )
+
+    assert auk_adapter.validate(request) == "AuK extra_params.num_inference_steps must resolve to a positive integer"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"num_inference_steps": "4", "guidance_scale": "1.5", "sway": "-0.5"},
+        {"num_inference_steps": True, "guidance_scale": True, "sway": True},
+        {"num_inference_steps": 4.9},
+    ],
+)
+def test_auk_numeric_knob_defaults_and_coercions(auk_adapter, extra):
+    request = OpenAICreateSpeechRequest(input="Say hello.", duration_seconds=1, extra_params=extra)
+    defaults = [SamplingParams(max_tokens=1), OmniDiffusionSamplingParams(num_inference_steps=32, guidance_scale=2.0)]
+
+    assert auk_adapter.validate(request) is None
+    prepared = asyncio.run(auk_adapter.build(request, defaults, False))
+    updated = auk_adapter.apply_sampling_overrides(defaults, request)
+
+    assert updated[1].num_inference_steps == int(extra.get("num_inference_steps", 32))
+    assert updated[1].guidance_scale == float(extra.get("guidance_scale", 2.0))
+    assert prepared.prompt["additional_information"]["auk"]["sway"] == float(extra.get("sway", -1.0))
+    assert prepared.prompt["additional_information"]["auk"]["vae_sample"] is False
+    assert defaults[1].num_inference_steps == 32
+    assert defaults[1].guidance_scale == 2.0
 
 
 @pytest.mark.parametrize(
@@ -1280,6 +1333,12 @@ def test_step_audio2_base_encodes_upstream_segments():
     assert prepared.model_type == "step_audio2"
 
 
+def test_step_audio2_rejects_think_variant():
+    adapter = StepAudio2Adapter(SimpleNamespace(engine_client=_step_audio2_engine("think")))
+    with pytest.raises(ValueError, match=r"think.*chat/completions"):
+        asyncio.run(adapter.build(OpenAICreateSpeechRequest(input="hello"), [], False))
+
+
 def test_step_audio2_rejects_unknown_variant():
     adapter = StepAudio2Adapter(SimpleNamespace(engine_client=_step_audio2_engine("unknown")))
     with pytest.raises(ValueError, match="unknown"):
@@ -1573,6 +1632,11 @@ def test_indextts_adapters_are_versioned():
     assert resolve_adapter("indextts2_5") is IndexTTS25Adapter
     assert IndexTTS25Adapter.stage_keys == frozenset({"indextts2_5_talker"})
     assert detect_tts_model_type("indextts2_5_talker", None) == "indextts2_5"
+
+
+@pytest.mark.parametrize("adapter_cls", [IndexTTS2Adapter, IndexTTS25Adapter])
+def test_indextts_adapters_declare_the_native_sample_rate(adapter_cls):
+    assert adapter_cls.supported_output_sample_rates == frozenset({22050})
 
 
 def test_indextts25_validates_explicit_language():

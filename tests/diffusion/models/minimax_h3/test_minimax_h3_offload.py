@@ -81,6 +81,30 @@ def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
     pipeline._release_stage_cache.assert_called_once_with()
 
 
+def test_file_backed_vaes_are_recognized_as_manual_offload_stages():
+    """Per-stage VAEs must be staged even though the shared policy omits them."""
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.vae import (
+        MiniMaxH3AudioVAE,
+        MiniMaxH3VideoVAE,
+        _VideoVAEPartProxy,
+    )
+
+    pipeline = SimpleNamespace(
+        od_config=SimpleNamespace(diffusion_offload_config={}),
+        _file_backed_vae_factories=(object(), object()),
+        text_encoder=None,
+    )
+    pipeline._uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload.__get__(pipeline)
+
+    video_vae = object.__new__(MiniMaxH3VideoVAE)
+    audio_vae = object.__new__(MiniMaxH3AudioVAE)
+    assert pipeline._uses_manual_component_offload(video_vae) is True
+    assert pipeline._uses_manual_component_offload(audio_vae) is True
+    assert pipeline._uses_manual_component_offload(_VideoVAEPartProxy(video_vae, "decoder")) is True
+    assert pipeline._uses_manual_component_offload(torch.nn.Linear(1, 1)) is False
+
+
 def test_h3_full_pipeline_profiler_includes_local_encoding():
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
@@ -91,6 +115,7 @@ def test_h3_full_pipeline_profiler_includes_local_encoding():
         "diffuse",
         "decode",
         "video_vae.decode_latent",
+        "_decode_video_to_mp4",
         "audio_vae.decode_latent",
         "prepare_encode",
         "denoise_step",
@@ -492,31 +517,27 @@ def test_h3_model_cpu_offload_scopes_direct_vae_call(monkeypatch, decode_fails):
     ]
 
 
-def _encode_media(pipeline, **kwargs):
-    from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
-    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import encode_media
+@pytest.fixture
+def media_pipeline(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+    from vllm_omni.diffusion.models.minimax_h3.vae import _VideoVAEPartProxy
 
-    media = MiniMaxH3EncoderMediaInput(
-        task="ref2va", height=32, width=32, num_frames=124, latent_t=31, audio_t=208, **kwargs
-    )
-    return encode_media(
-        media,
-        video_vae=getattr(pipeline, "video_vae", None),
-        audio_vae=getattr(pipeline, "audio_vae", None),
-        emit_conditioning=True,
-        component_scope=pipeline._component_on_device,
-    )
+    pipeline = object.__new__(module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.video_vae = Mock(spec=module.MiniMaxH3VideoVAE)
+    pipeline.video_vae.is_distributed_enabled.return_value = False
+    pipeline.video_vae.encoder_component = _VideoVAEPartProxy(pipeline.video_vae, "encoder")
+    pipeline.audio_vae = Mock()
+    pipeline._model_cpu_offload_modules = [pipeline.video_vae, pipeline.audio_vae]
+    monkeypatch.setattr(module, "_dit_cpu_rank_world", lambda: (None, 0, 1))
+    return pipeline
 
 
 @pytest.mark.parametrize("encode_fails", [False, True])
-def test_h3_model_cpu_offload_batches_visual_reference_scope(monkeypatch, encode_fails):
-    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+def test_h3_model_cpu_offload_batches_visual_reference_scope(monkeypatch, media_pipeline, encode_fails):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
 
-    pipeline = object.__new__(MiniMaxH3Pipeline)
-    torch.nn.Module.__init__(pipeline)
-    pipeline.video_vae = Mock()
-    pipeline._model_cpu_offload_modules = [pipeline.video_vae]
+    pipeline = media_pipeline
     events = []
 
     @contextmanager
@@ -539,9 +560,9 @@ def test_h3_model_cpu_offload_batches_visual_reference_scope(monkeypatch, encode
 
     if encode_fails:
         with pytest.raises(RuntimeError, match="encode failed"):
-            _encode_media(pipeline, images=images)
+            pipeline._encode_local_media(_media(images=images))
     else:
-        result = _encode_media(pipeline, images=images)
+        result = pipeline._encode_local_media(_media(images=images))
         assert result.visual_condition.shape == (3, 4)
         assert result.visual_condition_shapes == ((1, 1, 1), (1, 1, 2))
 
@@ -553,14 +574,10 @@ def test_h3_model_cpu_offload_batches_visual_reference_scope(monkeypatch, encode
     ]
 
 
-def test_h3_model_cpu_offload_shares_image_and_video_scope(monkeypatch):
-    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+def test_h3_model_cpu_offload_shares_image_and_video_scope(monkeypatch, mocker, media_pipeline):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
 
-    pipeline = object.__new__(MiniMaxH3Pipeline)
-    torch.nn.Module.__init__(pipeline)
-    pipeline.video_vae = Mock()
-    pipeline._model_cpu_offload_modules = [pipeline.video_vae]
+    pipeline = media_pipeline
     events = []
 
     @contextmanager
@@ -582,13 +599,15 @@ def test_h3_model_cpu_offload_shares_image_and_video_scope(monkeypatch):
     pipeline.video_vae.encode_image.side_effect = encode_image
     pipeline.video_vae.encode_video.side_effect = encode_video
     monkeypatch.setattr(module, "sequential_offload_component", record_component)
-    result = _encode_media(
-        pipeline,
+    media = _media(
         images=(torch.zeros(16, 16, 3, dtype=torch.uint8), torch.zeros(16, 32, 3, dtype=torch.uint8)),
         videos=(torch.zeros(12, 32, 32, 3, dtype=torch.uint8),),
         video_audios=(None,),
     )
+    scope = mocker.spy(pipeline, "_component_on_device")
+    result = pipeline._encode_local_media(media)
 
+    scope.assert_called_once_with(pipeline.video_vae.encoder_component)
     assert result.visual_condition.shape == (5, 4)
     assert result.visual_condition_shapes == ((1, 1, 1), (1, 1, 2), (3, 2, 2))
     assert events == [
@@ -601,14 +620,10 @@ def test_h3_model_cpu_offload_shares_image_and_video_scope(monkeypatch):
 
 
 @pytest.mark.parametrize("encode_fails", [False, True])
-def test_h3_model_cpu_offload_shares_embedded_and_standalone_audio_scope(monkeypatch, encode_fails):
-    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+def test_h3_model_cpu_offload_shares_embedded_and_standalone_audio_scope(monkeypatch, media_pipeline, encode_fails):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
 
-    pipeline = object.__new__(MiniMaxH3Pipeline)
-    torch.nn.Module.__init__(pipeline)
-    pipeline.audio_vae = Mock()
-    pipeline._model_cpu_offload_modules = [pipeline.audio_vae]
+    pipeline = media_pipeline
     events: list[tuple] = []
 
     @contextmanager
@@ -628,18 +643,13 @@ def test_h3_model_cpu_offload_shares_embedded_and_standalone_audio_scope(monkeyp
     pipeline.audio_vae.encode_waveform.side_effect = encode_waveform
     monkeypatch.setattr(module, "sequential_offload_component", record_component)
 
-    def call():
-        return _encode_media(
-            pipeline,
-            video_audios=(),
-            audios=((torch.ones(32_000), 16_000),),
-        )
+    media = _media(audios=((torch.ones(32_000), 16_000),))
 
     if encode_fails:
         with pytest.raises(RuntimeError, match="audio encode failed"):
-            call()
+            pipeline._encode_local_media(media)
     else:
-        result = call()
+        result = pipeline._encode_local_media(media)
         assert result.audio_condition.shape == (80, 32)
         assert result.audio_condition_lengths == (80,)
         assert events[1:-1] == [("audio", 1, 16_000)]
@@ -656,6 +666,7 @@ def test_manual_component_offload_wins_over_requested_model_offload(distributed)
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = SimpleNamespace(
         diffusion_offload_config=None,
         enable_cpu_offload=True,
@@ -684,6 +695,7 @@ def test_requested_model_offload_without_backend_uses_resident_components():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = SimpleNamespace(
         diffusion_offload_config=None,
         enable_cpu_offload=True,

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Fish Speech S2 Pro -- Slow AR model (Stage 0).
 
 Uses vLLM's ``Qwen3Model`` as the transformer backbone.  Adds:
@@ -192,15 +195,17 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
 
         self.have_multimodal_outputs = True
         self.has_preprocess = True
-        self.has_postprocess = True
+        self.has_postprocess = False
+        self.has_talker_mtp = True
         self.mtp_hidden_size = int(self.text_config.hidden_size)
-        self.talker_mtp_output_key = ("codes", "audio")
-        self.gpu_resident_buffer_keys: set[tuple[str, str]] = {("hidden_states", "last")}
+        self.mtp_output_key = ("codes", "audio")
+        self.talker_mtp_output_key = self.mtp_output_key
         # NPU (Ascend) ACL graphs cannot capture the Fast-AR random-sampling ops
         # (torch.nonzero / torch.multinomial used for top-p), so keep the talker
         # MTP eager on NPU to fall back to native (non-graph) execution. Mirrors
         # the 310P patch for Qwen3-TTS (talker_mtp_graph_safe=False).
         self.talker_mtp_graph_safe = not current_omni_platform.is_npu()
+        self.mtp_graph_safe = self.talker_mtp_graph_safe
 
         # Qwen3 transformer backbone.
         self.model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
@@ -340,28 +345,15 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
 
-        hidden = model_outputs
-        info_dicts = kwargs.get("model_intermediate_buffer")
-        if info_dicts is None:
-            info_dicts = kwargs.get("runtime_additional_information") or []
-
-        audio_codes_list: list[torch.Tensor] = []
-        for info in info_dicts:
-            if not isinstance(info, dict):
-                continue
-            ac = info.get("codes", {}).get("audio")
-            if isinstance(ac, torch.Tensor):
-                audio_codes_list.append(ac)
-
-        if not audio_codes_list:
-            logger.debug("make_omni_output: no audio_codes found in info_dicts (len=%d)", len(info_dicts))
-            return OmniOutput(text_hidden_states=hidden, multimodal_outputs={})
-
-        audio_codes = torch.cat(audio_codes_list, dim=0)
-        span_len = int(audio_codes.shape[0])
-        hidden = hidden[:span_len]
-        mm: dict[str, torch.Tensor] = {"audio_codes": audio_codes}
-        return OmniOutput(text_hidden_states=hidden, multimodal_outputs=mm)
+        spans = kwargs.get("request_token_spans")
+        num_tokens = (spans[-1][1] if spans else 0) if spans is not None else model_outputs.shape[0]
+        return OmniOutput(
+            text_hidden_states=model_outputs,
+            multimodal_outputs={
+                "codes": {"audio": model_outputs.new_zeros((num_tokens, self._num_codebooks), dtype=torch.long)},
+                "meta": {"codec_frame_valid": model_outputs.new_zeros(num_tokens, dtype=torch.bool)},
+            },
+        )
 
     # -------------------- preprocess / postprocess --------------------
 
@@ -382,7 +374,7 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         if span_len <= 0:
             return input_ids, input_embeds if input_embeds is not None else self.embed_input_ids(input_ids), {}
 
-        if span_len > 1:
+        if info_dict.get("_omni_is_prefill", span_len > 1):
             # --- Prefill ---
             embed = info_dict.get("embed", {})
             prompt_embeds_buf = embed.get("prefill")
@@ -394,18 +386,23 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
                     prompt_embeds = self._build_structured_voice_clone_prefill_embeds(info_dict)
                 else:
                     prompt_embeds = self._build_prefill_embeds(input_ids, info_dict)
-                prompt_embeds_buf = prompt_embeds.detach().to("cpu").contiguous()
-                if not prompt_embeds_buf.is_pinned():
-                    prompt_embeds_buf = prompt_embeds_buf.pin_memory()
-                total_prompt_len = int(prompt_embeds_buf.shape[0])
+                total_prompt_len = int(prompt_embeds.shape[0])
                 next_offset = min(span_len, total_prompt_len)
+                # A complete prefill has no suffix to retain. Keep its
+                # embeddings on device instead of synchronizing a D2H copy
+                # and immediately sending the same tensor back to the GPU.
+                prompt_embeds_buf = None
+                if next_offset < total_prompt_len:
+                    prompt_embeds_buf = prompt_embeds.detach().to("cpu").contiguous()
+                    if not prompt_embeds_buf.is_pinned():
+                        prompt_embeds_buf = prompt_embeds_buf.pin_memory()
 
                 info_update: dict[str, Any] = {
-                    "embed": {"prefill": prompt_embeds_buf if next_offset < total_prompt_len else None},
+                    "embed": {"prefill": prompt_embeds_buf},
                     "meta": {"prefill_offset": next_offset},
                 }
 
-                take = prompt_embeds_buf[:span_len]
+                take = prompt_embeds[:span_len].detach()
                 if int(take.shape[0]) < span_len:
                     pad_n = span_len - int(take.shape[0])
                     pad_embed = self.embed_input_ids(
@@ -455,35 +452,17 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
 
         # --- Decode: span_len == 1 ---
         dev = input_ids.device
+        embeds = (
+            input_embeds
+            if input_embeds is not None
+            else self.embed_input_ids(input_ids.reshape(1, 1).to(torch.long)).reshape(1, -1)
+        ).to(device=dev, dtype=torch.bfloat16)
 
-        hs = info_dict.get("hidden_states", {})
-        last_hidden = hs.get("last")
-        if not isinstance(last_hidden, torch.Tensor):
-            # First decode step after prefill -- just embed the token directly.
-            logger.warning(
-                "preprocess decode: hidden_states.last not found (keys=%s), "
-                "returning plain embed (mtp_inputs will NOT be set)",
-                list(info_dict.keys()),
-            )
-            embeds = self.embed_input_ids(input_ids.reshape(1, 1).to(torch.long)).reshape(1, -1)
-            return input_ids, embeds.to(dtype=torch.bfloat16), {}
-
-        token_embed = self.embed_input_ids(input_ids.reshape(1, 1).to(torch.long)).to(
-            device=dev, dtype=torch.bfloat16
-        )  # [1, 1, H]
-
-        # Codebook embeddings are added by talker_mtp (using the CURRENT step's
-        # FastAR hidden state) instead of here (which would use the PREVIOUS step's
-        # codes, one step too old).  Preprocess always returns plain text embed.
-        inputs_embeds_out = token_embed.reshape(1, -1)
-
-        info_update = {
-            "mtp_inputs": (
-                last_hidden.to(device=dev, dtype=torch.bfloat16).reshape(1, -1),
-                torch.zeros(1, self.text_config.hidden_size, device=dev, dtype=torch.bfloat16),
-            ),
-        }
-        return input_ids, inputs_embeds_out, info_update
+        # Current-step MTP runs ``talker_mtp`` during post_sample and caches
+        # the combined frame embedding for the next decode step; preprocess
+        # signals ``mtp_inputs`` with zero text step so OmniModelState applies
+        # the cached frame embedding directly.
+        return input_ids, embeds, {"mtp_inputs": (None, torch.zeros_like(embeds))}
 
     def postprocess(self, hidden_states: torch.Tensor, **_: Any) -> dict[str, Any]:
         if hidden_states.numel() == 0:
@@ -653,6 +632,9 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         return result.to(dtype=torch.bfloat16)
 
     # -------------------- GPU-side MTP fast-path --------------------
+
+    def mtp_frame_valid(self, semantic_ids: torch.Tensor) -> torch.Tensor:
+        return (semantic_ids >= self._semantic_begin_id) & (semantic_ids <= self._semantic_end_id)
 
     @torch.inference_mode()
     def talker_mtp(

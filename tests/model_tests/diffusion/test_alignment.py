@@ -56,6 +56,8 @@ EXCLUDED_MODELS = [
     "PhysisWanPipeline",
     "MiniMaxH3Pipeline",
     "MiniMaxH3ModularPipeline",
+    "RegenerateH3Pipeline",
+    "PH3ImageModularPipeline",
     # Needs the full MiniMax-H3-Image checkpoint (126 GiB); covered by
     # tests/diffusion/models/minimax_h3/test_minimax_h3_image*.py.
     "MiniMaxH3ImagePipeline",
@@ -66,6 +68,7 @@ EXCLUDED_MODELS = [
     # Loads a single upstream model.safetensors + T5Gemma, no diffusers tiny
     # config; covered by the gated-checkpoint offline/online E2E tests.
     "StableAudio3Pipeline",
+    "LongCatAudioDiT",
     "WanImageToVideoPipeline",
     "WanS2VPipeline",
     "WanT2VDMD2Pipeline",
@@ -101,12 +104,24 @@ EXCLUDED_MODELS = [
     # Requires camera/action assets and persistent AR state; covered by its
     # dedicated CPU contract tests and manual real-checkpoint smoke tests instead.
     "ABotWorldCausalPipeline",
+    # Native scene checkpoints and RGB geometry chunks have no tiny builder;
+    # covered by tests/diffusion/models/matrix_game4 and benchmark_matrix_game4.py.
+    "MatrixGame4Pipeline",
     # Requires full MiniMax-H3 FL2VA weights, the TaoMate LoRA, and AR sessions;
     # covered by tests/diffusion/models/taomate_h3 and manual real-checkpoint E2E.
     "TaoMateH3Pipeline",
+    # Ref2VA needs two LoRA banks and AR sessions. The dedicated CPU suite in
+    # tests/diffusion/models/taomate_r1 covers bank switching and chunk history.
+    "TaoMateR1Pipeline",
+    "InvokerRenderPipeline",
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.
     "Magi2Pipeline",
+    # The released checkpoint needs multiple GPUs. See tests/diffusion/models/magi2/.
+    "Magi2VideoPipeline",
+    # Native checkpoint (no Diffusers layout) loaded from three Hub repos; covered by
+    # tests/diffusion/models/kyutai_aura and the reference parity run in the recipe.
+    "KyutaiAuraPipeline",
     # Pro DiT is ~56 GiB bf16 and the Hub checkpoint is gated. Covered by
     # tests/diffusion/models/kandinsky6 and the real-checkpoint E2E smoke.
     "Kandinsky6TI2VAPipeline",
@@ -120,6 +135,9 @@ EXCLUDED_MODELS = [
     # Causal AR bimanual sim model requiring action/camera assets and
     # persistent AR state; covered by tests/diffusion/models/cosmos3_nano_sim_bimanual.
     "Cosmos3NanoSimBimanualPipeline",
+    # Shares the bimanual pipeline and needs transfer control assets; covered by
+    # tests/diffusion/models/cosmos3_nano_sim_bimanual.
+    "Cosmos3NanoSimTransferPipeline",
     # Causal rolling multiview AV model; needs a converted checkpoint with an
     # embedded cosmos3_nano_sim_auto manifest and persistent AR state; covered
     # by tests/diffusion/models/cosmos3_nano_sim_auto.
@@ -136,6 +154,7 @@ EXCLUDED_MODELS = [
     "Gr00tN1d7Pipeline",
     "Alpamayo2EdgePipeline",
     "Alpamayo2SuperPipeline",
+    "DM1FlashPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     "SanaWmPipeline",

@@ -8,6 +8,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import yaml
 
@@ -251,6 +252,23 @@ def modify_stage_config(
     with os.fdopen(output_fd, "w", encoding="utf-8") as f:
         yaml.dump(config, f, default_flow_style=None, sort_keys=False, allow_unicode=True, indent=2)
 
+    return str(output_path)
+
+
+def write_deploy_overlay(base_path: str, overlay: dict[str, Any]) -> str:
+    """Write a deploy overlay inheriting ``base_path`` and return its path.
+
+    For deploy YAMLs that are themselves overlays (``modify_stage_config`` only
+    updates stages the file already lists, and its temp copy would break a
+    relative ``base_config``). Stage entries merge by ``stage_id``.
+    """
+    path = Path(base_path).resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"yaml does not exist: {path}")
+    output_fd, output_path = tempfile.mkstemp(prefix=f"{path.stem}_", suffix=".yaml")
+    atexit.register(Path(output_path).unlink, missing_ok=True)
+    with os.fdopen(output_fd, "w", encoding="utf-8") as f:
+        yaml.dump({"base_config": str(path), **overlay}, f, default_flow_style=None, sort_keys=False)
     return str(output_path)
 
 
@@ -809,6 +827,12 @@ def load_stage_replica_counts(resolved_config: dict[str, Any]) -> dict[int, int]
     return replica_counts
 
 
+def minicpmo_5_5_deploy(mode: str, updates: dict[str, Any] | None = None) -> str:
+    """Resolve the packaged profile before pytest starts workers or collects another mode."""
+    with patch.dict(os.environ, VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=mode):
+        return modify_stage_config(get_deploy_config_path("minicpmo_5_5.yaml"), updates=updates)
+
+
 def get_deploy_config_path(rel_path: str) -> str:
     """Resolve a deploy yaml; ``ci/<model>.yaml`` materializes from ``_CI_OVERLAYS``."""
     if rel_path.startswith("ci/") and rel_path.endswith(".yaml"):
@@ -906,6 +930,7 @@ __all__ = [
     "get_stage_entries",
     "load_stage_ids",
     "load_stage_replica_counts",
+    "minicpmo_5_5_deploy",
     "modify_stage_config",
     "stage_config_path_for_run_level",
 ]

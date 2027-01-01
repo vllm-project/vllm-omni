@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 from functools import cached_property
+from typing import Any
 
 import torch
 from aenum import extend_enum
@@ -422,20 +423,19 @@ def _patch_scaled_mm_fp8_contiguous_activation():
     routes through the CUTLASS NVFP4 path and is unaffected.
     """
     try:
-        from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-            ScaledMMLinearKernel,
-        )
+        from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearKernel
     except ImportError:
         return
 
-    _original_apply_weights = ScaledMMLinearKernel.apply_weights
+    _original_apply_weights = Fp8LinearKernel.apply_weights
 
     def _patched_apply_weights(self, layer, x, bias=None):
-        if not x.is_contiguous():
+        # A pre-quantized ``QuantizedActivation`` is passed through untouched.
+        if isinstance(x, torch.Tensor) and not x.is_contiguous():
             x = x.contiguous()
         return _original_apply_weights(self, layer, x, bias)
 
-    ScaledMMLinearKernel.apply_weights = _patched_apply_weights
+    Fp8LinearKernel.apply_weights = _patched_apply_weights
 
 
 _patch_scaled_mm_fp8_contiguous_activation()
@@ -444,7 +444,7 @@ _patch_scaled_mm_fp8_contiguous_activation()
 def _patch_flashinfer_fp8_scaled_mm_output_shape():
     """Restore the N-D output shape for the FlashInfer FP8 ScaledMM kernel.
 
-    ``FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm`` returns the raw 2-D
+    ``FlashInferFp8LinearKernel.apply_scaled_mm`` returns the raw 2-D
     GEMM result and ignores ``output_shape``, unlike the CUTLASS / PyTorch
     ScaledMM kernels which reshape to it. A 3-D activation ``(B, S, D)`` thus
     collapses to ``(B*S, D)``, breaking diffusion DiTs that reshape the linear
@@ -456,13 +456,11 @@ def _patch_flashinfer_fp8_scaled_mm_output_shape():
     becomes a harmless no-op once vLLM honors ``output_shape`` itself.
     """
     try:
-        from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-            FlashInferFP8ScaledMMLinearKernel,
-        )
+        from vllm.model_executor.kernels.linear.fp8.flashinfer import FlashInferFp8LinearKernel
     except ImportError:
         return
 
-    _original_apply_scaled_mm = FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm
+    _original_apply_scaled_mm = FlashInferFp8LinearKernel.apply_scaled_mm
     if getattr(_original_apply_scaled_mm, "_omni_output_shape_patched", False):
         return
 
@@ -475,7 +473,7 @@ def _patch_flashinfer_fp8_scaled_mm_output_shape():
         return out
 
     setattr(_patched_apply_scaled_mm, "_omni_output_shape_patched", True)
-    FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm = _patched_apply_scaled_mm
+    FlashInferFp8LinearKernel.apply_scaled_mm = _patched_apply_scaled_mm
 
 
 _patch_flashinfer_fp8_scaled_mm_output_shape()
@@ -864,7 +862,7 @@ _patch_mrv2_stop_token_capacity()
 def _patch_ascend_ngram() -> None:
     # Runner selection happens here. Both speculator factory bindings are
     # handled in platforms/npu/worker/npu_omni_model_runner.py.
-    from vllm_omni.worker_v2.ngram_adapter import allow_ascend_scheduler_ngram
+    from vllm_omni.worker.ngram_adapter import allow_ascend_scheduler_ngram
 
     allow_ascend_scheduler_ngram()
 
@@ -920,3 +918,207 @@ def _patch_weak_ref_tensors_dict_payloads() -> None:
 
 
 _patch_weak_ref_tensors_dict_payloads()
+
+
+_STREAMING_PARSER_ENGINE_MODULE = "vllm.parser.engine.streaming_parser_engine"
+
+
+def _apply_streaming_parser_drop_info_cache(spe: Any) -> None:
+    """Wrap ``spe._build_drop_info`` with a bounded LRU cache (idempotent).
+
+    vLLM's ``_build_drop_info`` compiles one pattern per unused special token
+    every time a streaming parser is instantiated. For vocabularies with
+    thousands of audio special tokens, repeated per-request compilation stalls
+    request handling. Cache the compiled ``_DropInfo`` in a bounded LRU keyed
+    by immutable snapshots of the tokenizer's special tokens/IDs and the
+    parser's full terminal/preserve configuration so mutations invalidate
+    automatically without retaining tokenizer references.
+    """
+    original = getattr(spe, "_build_drop_info", None)
+    if not callable(original) or getattr(original, "_omni_drop_info_cached", False):
+        return
+
+    import threading
+    from functools import lru_cache
+
+    cache_maxsize = 64
+    call_ctx = threading.local()
+
+    def _terminal_key(terminal: Any) -> tuple[Any, ...]:
+        pat = getattr(terminal, "pattern", None)
+        return (
+            getattr(terminal, "name", None),
+            getattr(pat, "pattern", pat),
+            getattr(pat, "flags", None),
+            getattr(terminal, "is_literal", None),
+            getattr(terminal, "literal", None),
+            getattr(terminal, "priority", None),
+        )
+
+    def _config_key(config: Any) -> tuple[Any, ...]:
+        return (
+            tuple(_terminal_key(t) for t in getattr(config, "terminal_defs", ())),
+            frozenset(getattr(config, "token_id_terminals", {}).items()),
+            frozenset(getattr(config, "terminal_literals", ())),
+            frozenset(getattr(config, "preserve_tokens", ())),
+        )
+
+    @lru_cache(maxsize=cache_maxsize)
+    def _cached_compile(cache_key: tuple[Any, ...]) -> Any:
+        del cache_key
+        return original(call_ctx.config, call_ctx.tokenizer)
+
+    def _cached_build_drop_info(config: Any, tokenizer: Any) -> Any:
+        try:
+            special_tokens = tuple(tokenizer.all_special_tokens)
+            special_ids = tuple(tokenizer.all_special_ids)
+        except (AttributeError, NotImplementedError):
+            return original(config, tokenizer)
+        key = (special_tokens, special_ids, _config_key(config))
+        prev_cfg = getattr(call_ctx, "config", None)
+        prev_tok = getattr(call_ctx, "tokenizer", None)
+        call_ctx.config = config
+        call_ctx.tokenizer = tokenizer
+        try:
+            return _cached_compile(key)
+        finally:
+            call_ctx.config = prev_cfg
+            call_ctx.tokenizer = prev_tok
+
+    _cached_build_drop_info._omni_drop_info_cached = True  # type: ignore[attr-defined]
+    _cached_build_drop_info.__wrapped__ = original  # type: ignore[attr-defined]
+    _cached_build_drop_info.cache_info = _cached_compile.cache_info  # type: ignore[attr-defined]
+    _cached_build_drop_info.cache_clear = _cached_compile.cache_clear  # type: ignore[attr-defined]
+    spe._build_drop_info = _cached_build_drop_info
+
+
+class _StreamingParserPatchLoader:
+    """Loader wrapper that applies the drop-info cache right after module exec."""
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    def create_module(self, spec: Any) -> Any:
+        create = getattr(self._wrapped, "create_module", None)
+        return create(spec) if callable(create) else None
+
+    def exec_module(self, module: Any) -> None:
+        self._wrapped.exec_module(module)
+        _apply_streaming_parser_drop_info_cache(module)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+class _StreamingParserPatchFinder:
+    """Defer patching ``streaming_parser_engine`` until it is actually imported.
+
+    Importing ``vllm.parser`` eagerly from ``vllm_omni.patch`` pulls in
+    ``openai_harmony`` (a Rust cdylib with a PT_TLS segment) on every
+    ``import vllm_omni``, which can push unrelated CUDA/cuDNN test processes
+    over glibc's dynamic TLS slotinfo limit.
+    """
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname != _STREAMING_PARSER_ENGINE_MODULE:
+            return None
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        for finder in list(sys.meta_path):
+            find_spec = getattr(finder, "find_spec", None)
+            if not callable(find_spec):
+                continue
+            spec = find_spec(fullname, path, target)
+            if spec is not None:
+                if spec.loader is not None and not isinstance(spec.loader, _StreamingParserPatchLoader):
+                    spec.loader = _StreamingParserPatchLoader(spec.loader)
+                return spec
+        return None
+
+
+def _patch_streaming_parser_drop_info_cache() -> None:
+    """Cache vLLM's streaming parser special-token drop-info compilation lazily."""
+    spe = sys.modules.get(_STREAMING_PARSER_ENGINE_MODULE)
+    if spe is not None:
+        _apply_streaming_parser_drop_info_cache(spe)
+        return
+    if not any(isinstance(f, _StreamingParserPatchFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _StreamingParserPatchFinder())  # type: ignore[arg-type]
+
+
+_patch_streaming_parser_drop_info_cache()
+
+
+_ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE: Any = None
+
+
+def _patched_speculative_hf_config_override(
+    hf_config: Any,
+    transformers_mtp_overrides: dict[str, Any] | None = None,
+) -> Any:
+    """Module-level override (picklable across EngineCore multiprocessing spawn)."""
+    if (
+        transformers_mtp_overrides is None
+        and getattr(hf_config, "model_type", None) == "fish_omni"
+        and getattr(hf_config, "audio_decoder_config", None) is None
+    ):
+        archs = getattr(hf_config, "architectures", None) or []
+        if not archs or "FishOmniModel" in archs:
+            text_cfg = getattr(hf_config, "text_config", None)
+            if isinstance(text_cfg, dict):
+                n_predict = text_cfg.get("mtp_num_hidden_layers")
+            else:
+                n_predict = getattr(text_cfg, "mtp_num_hidden_layers", None)
+            if n_predict is None:
+                n_predict = getattr(hf_config, "mtp_num_hidden_layers", None)
+            if n_predict is not None and int(n_predict) > 0:
+                hf_config.model_type = "qwen3_5_mtp"
+                hf_config.update(
+                    {
+                        "n_predict": int(n_predict),
+                        "architectures": ["FishRealtimeThinkerMTP"],
+                    }
+                )
+                return hf_config
+    assert _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE is not None
+    return _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE(hf_config, transformers_mtp_overrides)
+
+
+def _patch_fish_realtime_mtp_config_override() -> None:
+    """Map Fish Audio Realtime1-Mini-Thinker (``fish_omni``) MTP configs to ``FishRealtimeThinkerMTP``.
+
+    vLLM's ``SpeculativeConfig.hf_config_override`` only rewrites built-in model
+    types; without this mapping, enabling MTP on ``FishOmniModel`` leaves the
+    draft architecture as ``FishOmniModel`` and fails with duplicate layer names.
+    Drama 3 checkpoints (``audio_decoder_config is not None``) and non-MTP
+    configs are left untouched.
+    """
+    global _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE
+    try:
+        from vllm.config.speculative import SpeculativeConfig
+    except ImportError:
+        return
+
+    original = getattr(SpeculativeConfig, "hf_config_override", None)
+    if not callable(original) or getattr(original, "_omni_fish_realtime_mtp", False):
+        return
+
+    _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE = original
+    _patched_speculative_hf_config_override._omni_fish_realtime_mtp = True  # type: ignore[attr-defined]
+    _patched_speculative_hf_config_override.__wrapped__ = original  # type: ignore[attr-defined]
+    SpeculativeConfig.hf_config_override = staticmethod(_patched_speculative_hf_config_override)  # type: ignore[method-assign]
+
+
+_patch_fish_realtime_mtp_config_override()
+
+
+def _patch_minicpmo_5_5_vllm_compat() -> None:
+    """Install lazy MiniCPM-o 5.5 vLLM 0.36.0 compatibility hook (no-op on vLLM >= 0.37.0)."""
+    from vllm_omni.model_executor.models.minicpmo_5_5.vllm_compat import install_minicpmo5_5_vllm_patch
+
+    install_minicpmo5_5_vllm_patch()
+
+
+_patch_minicpmo_5_5_vllm_compat()

@@ -13,25 +13,25 @@ The recommended way to use vLLM-Omni on NPU is through the vLLM-Ascend pre-built
 === "A2"
 
     ```bash
-    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.34.0
+    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.36.0
     ```
 
 === "A3"
 
     ```bash
-    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.34.0-a3
+    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.36.0-a3
     ```
 
 === "A5"
 
     ```bash
-    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.34.0-a5
+    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.36.0-a5
     ```
 
 === "310P (Experimental)"
 
     ```bash
-    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.34.0-310p
+    export IMAGE=quay.io/atlas-ci/vllm-ascend:v0.36.0-310p
     ```
 
 ```bash
@@ -56,7 +56,7 @@ docker run --rm \
 
 # Inside the container, install vLLM-Omni from source
 cd /vllm-workspace
-git clone -b v0.34.0 https://github.com/vllm-project/vllm-omni.git
+git clone -b v0.36.0 https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation \
     --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
@@ -75,14 +75,14 @@ We are keeping [issue #886](https://github.com/vllm-project/vllm-omni/issues/886
 # --8<-- [start:installation-main]
 
 To install vLLM-Omni from the main branch, start with the published vLLM-Ascend
-`v0.34.0` base image for your hardware:
+`v0.36.0` base image for your hardware:
 
 | Hardware | Base image |
 | - | - |
-| A2 | `quay.io/atlas-ci/vllm-ascend:v0.34.0` |
-| A3 | `quay.io/atlas-ci/vllm-ascend:v0.34.0-a3` |
-| A5 | `quay.io/atlas-ci/vllm-ascend:v0.34.0-a5` |
-| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.34.0-310p` |
+| A2 | `quay.io/atlas-ci/vllm-ascend:v0.36.0` |
+| A3 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a3` |
+| A5 | `quay.io/atlas-ci/vllm-ascend:v0.36.0-a5` |
+| 310P (experimental) | `quay.io/atlas-ci/vllm-ascend:v0.36.0-310p` |
 
 ```bash
 # Inside a container with matching vLLM and vLLM-Ascend, install Omni from source
@@ -114,7 +114,7 @@ The following examples expose four NPUs. Use the image tag for your hardware.
 === "A2"
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-omni:v0.34.0
+    export IMAGE=quay.io/ascend/vllm-omni:v0.36.0
     docker run --rm \
         --name vllm-omni-a2 \
         --shm-size=64g \
@@ -138,7 +138,7 @@ The following examples expose four NPUs. Use the image tag for your hardware.
 === "A3"
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
+    export IMAGE=quay.io/ascend/vllm-omni:v0.36.0-a3
     docker run --rm \
         --name vllm-omni-a3 \
         --shm-size=64g \
@@ -162,7 +162,7 @@ The following examples expose four NPUs. Use the image tag for your hardware.
 === "A5"
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a5
+    export IMAGE=quay.io/ascend/vllm-omni:v0.36.0-a5
     docker run --rm \
         --name vllm-omni-a5 \
         --shm-size=64g \
@@ -186,7 +186,7 @@ The following examples expose four NPUs. Use the image tag for your hardware.
 === "310P (Experimental)"
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-310p
+    export IMAGE=quay.io/ascend/vllm-omni:v0.36.0-310p
     docker run --rm \
         --name vllm-omni-310p \
         --shm-size=64g \
@@ -217,8 +217,13 @@ git clone https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 ```
 
-All hardware variants use `docker/Dockerfile.npu`, which defaults to the
-published vLLM-Ascend `v0.34.0` base. Choose the device suffix for your hardware:
+Both NPU Dockerfiles use vLLM `0.36.0` and the Ascend plugin included in the
+`v0.36.0` base image. After installing the Omni dependencies, the build verifies
+the imported vLLM version, package metadata and KV planning API.
+Use `--build-arg VLLM_ASCEND_VERSION=<published-tag>` without a device suffix
+to select another Ascend base.
+
+Choose the device suffix for your hardware:
 
 `requirements/npu.txt` includes `cann-shmem` for `--ulysses-a2a-backend copy_engine`.
 The backend loads the wheel's native libraries automatically; no separate

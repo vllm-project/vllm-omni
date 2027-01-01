@@ -42,6 +42,7 @@ def sparse_adapter(request):
         torch.compiler.reset()
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.parametrize(
     "sparse_adapter,kv_heads,dtype,pattern,compile_case,value_size",
     [

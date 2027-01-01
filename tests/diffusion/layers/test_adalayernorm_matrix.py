@@ -20,7 +20,11 @@ from vllm_omni.diffusion.layers.adalayernorm import (
     _adaln_fused_forward,
 )
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+]
 
 TOL_STRICT = {"bf16": (2e-2, 2e-2), "fp16": (1e-2, 1e-2), "fp32": (1e-3, 1e-3)}
 TOL_LOOSE = {"bf16": (5e-2, 2e-2), "fp16": (2e-2, 1e-2), "fp32": (5e-3, 5e-3)}
@@ -416,7 +420,7 @@ def test_matrix_cross_device_fallback(dtype):
         m.forward_cuda(x, cpu_scale, shift)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_matrix_large_offset_small_variance(dtype):
     """A large constant offset with a small variance must stay stable.
 
@@ -430,8 +434,8 @@ def test_matrix_large_offset_small_variance(dtype):
     eager chain: at mean/std = 1e5 the native chain itself carries a
     ~0.07 absolute deviation from the fp64 truth (its own fp32 dynamic-range
     floor), while the fused kernel stays within ~2e-6. For fp16/bf16 inputs
-    the +/-0.1 perturbation quantizes away at magnitude 1e4, so the
-    meaningful assertion is that outputs stay finite and match native.
+    the +/-0.1 perturbation quantizes away at magnitude 1e4. A constant
+    row normalizes to zero, so both paths must return the shift exactly.
     """
     device = "cuda"
     hidden = 3072
@@ -442,8 +446,14 @@ def test_matrix_large_offset_small_variance(dtype):
     x = x * 0.1 + 10000
     out_cuda = _adaln_fused_forward(m, x, scale, shift)
     assert out_cuda is not None, "large-offset stability must exercise the fused path"
-    out_native = m.forward_native(x, scale, shift)
     assert torch.isfinite(out_cuda).all()
+
+    if dtype in (torch.bfloat16, torch.float16):
+        torch.testing.assert_close(x, x[..., :1].expand_as(x), atol=0, rtol=0)
+        expected = shift.expand_as(x)
+        torch.testing.assert_close(out_cuda, expected, atol=0, rtol=0)
+        torch.testing.assert_close(m.forward_native(x, scale, shift), expected, atol=0, rtol=0)
+        return
 
     # fp64 reference computed from the SAME fp32 input the implementations see
     # (the kernel cannot recover bits that fp32 quantization never stored).
@@ -452,12 +462,4 @@ def test_matrix_large_offset_small_variance(dtype):
     var64 = x64.var(dim=-1, unbiased=False, keepdim=True)
     ref64 = (x64 - mean64) * torch.rsqrt(var64 + 1e-6) * (1 + scale.double()[:, None, :]) + shift.double()[:, None, :]
 
-    if dtype is torch.float32:
-        # fp32 fused output vs the fp64 truth of the same input: within the
-        # fp32 representation floor (~2e-6 measured). The native eager chain
-        # deviates ~0.07 on the same input (its own dynamic-range floor) -
-        # documented, not asserted.
-        torch.testing.assert_close(out_cuda.double(), ref64, atol=1e-4, rtol=1e-4)
-    else:
-        # bf16/fp16 quantize the perturbation away: no NaN, matches native.
-        assert_close(out_cuda, out_native, dtype, loose=True)
+    torch.testing.assert_close(out_cuda.double(), ref64, atol=1e-4, rtol=1e-4)

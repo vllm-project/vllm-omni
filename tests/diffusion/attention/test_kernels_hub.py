@@ -200,6 +200,7 @@ def test_explicit_sage_attention_unsupported_arch_does_not_reach_kernel(monkeypa
         CudaOmniPlatform.get_diffusion_attn_backend_cls("SAGE_ATTN", head_size=64)
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.core_model
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_kernels_hub_execution():
