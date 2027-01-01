@@ -18,6 +18,7 @@ from torch import nn
 from transformers import AutoConfig, ByT5Tokenizer, Qwen2_5_VLTextModel, Qwen2Tokenizer
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan_video_15 import (
     DistributedAutoencoderKLHunyuanVideo15,
@@ -87,9 +88,12 @@ def get_hunyuan_video_15_post_process_func(od_config: OmniDiffusionConfig):
     return post_process_func
 
 
-class HunyuanVideo15Pipeline(
+class _HunyuanVideo15PipelineBase(
     nn.Module, CFGParallelMixin, ProgressBarMixin, DiffusionPipelineProfilerMixin, SupportsComponentDiscovery
 ):
+    """Shared model loading and denoising for HunyuanVideo 1.5 T2V and I2V."""
+
+    support_image_input: ClassVar[bool] = False
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder", "text_encoder_2"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -112,7 +116,10 @@ class HunyuanVideo15Pipeline(
         # See ``hub_prefetch.py`` for the transformers v5 multi-worker subfolder
         # race; prefetch the whole component set before any from_pretrained so
         # peer workers load from a warm, complete cache.
-        hv_subfolders = ["tokenizer", "text_encoder", "tokenizer_2", "text_encoder_2", "vae", "scheduler"]
+        hv_subfolders = ["tokenizer", "text_encoder", "tokenizer_2", "text_encoder_2"]
+        if self.support_image_input:
+            hv_subfolders.extend(["image_encoder", "feature_extractor"])
+        hv_subfolders.extend(["vae", "scheduler"])
         prefetch_subfolders(model, hv_subfolders, local_files_only=local_files_only)
 
         self.tokenizer = Qwen2Tokenizer.from_pretrained(model, subfolder="tokenizer", local_files_only=local_files_only)
@@ -130,6 +137,9 @@ class HunyuanVideo15Pipeline(
         )
         t5_config = AutoConfig.from_pretrained(model, subfolder="text_encoder_2", local_files_only=local_files_only)
         self.text_encoder_2 = T5EncoderModel(t5_config, prefix="text_encoder_2").to(dtype=dtype, device=self.device)
+
+        if self.support_image_input:
+            self._load_image_encoder(model, hv_subfolders, local_files_only, dtype)
 
         self.vae = from_pretrained_with_prefetch(
             DistributedAutoencoderKLHunyuanVideo15.from_pretrained,
@@ -380,15 +390,6 @@ class HunyuanVideo15Pipeline(
         latents = randn_tensor(shape, generator=generator, device=device, dtype=dtype)
         return latents
 
-    def prepare_cond_latents_and_mask(
-        self, latents: torch.Tensor, dtype: torch.dtype, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prepare zero condition latents and mask for T2V mode."""
-        batch, channels, frames, height, width = latents.shape
-        cond_latents = torch.zeros(batch, channels, frames, height, width, dtype=dtype, device=device)
-        mask = torch.zeros(batch, 1, frames, height, width, dtype=dtype, device=device)
-        return cond_latents, mask
-
     def predict_noise(self, **kwargs: Any) -> torch.Tensor:
         return self.transformer(**kwargs)[0]
 
@@ -410,7 +411,10 @@ class HunyuanVideo15Pipeline(
             prompt = req.prompts[0] if isinstance(req.prompts[0], str) else req.prompts[0].get("prompt")
             negative_prompt = None if isinstance(req.prompts[0], str) else req.prompts[0].get("negative_prompt")
         else:
-            raise ValueError("Prompt is required for HunyuanVideo-1.5 generation.")
+            mode = " I2V" if self.support_image_input else ""
+            raise ValueError(f"Prompt is required for HunyuanVideo-1.5{mode} generation.")
+
+        image = self._get_input_image(req) if self.support_image_input else None
 
         height = req.sampling_params.height or height
         width = req.sampling_params.width or width
@@ -447,8 +451,12 @@ class HunyuanVideo15Pipeline(
             negative_prompt=negative_prompt,
             do_classifier_free_guidance=do_cfg,
         )
+        do_true_cfg = do_cfg and negative_prompt_embeds is not None
 
         batch_size = prompt_embeds.shape[0]
+
+        if image is not None:
+            image_embeds = self._get_image_embeds(image, device).to(dtype=dtype)
 
         latents = self.prepare_latents(
             batch_size=batch_size,
@@ -460,17 +468,17 @@ class HunyuanVideo15Pipeline(
             generator=generator,
             latents=req.sampling_params.latents,
         )
-        cond_latents, mask = self.prepare_cond_latents_and_mask(latents, dtype, device)
-
-        # Image embeds (zeros for T2V, no mask — let the transformer detect T2V
-        # via the all-zeros check, matching the diffusers reference behaviour)
-        image_embeds = torch.zeros(
-            batch_size,
-            self.vision_num_semantic_tokens,
-            self.vision_states_dim,
-            dtype=dtype,
-            device=device,
-        )
+        if image is not None:
+            cond_latents, mask = self.prepare_cond_latents_and_mask(latents, image, height, width, dtype, device)
+        else:
+            cond_latents, mask = self.prepare_cond_latents_and_mask(latents, dtype, device)
+            image_embeds = torch.zeros(
+                batch_size,
+                self.vision_num_semantic_tokens,
+                self.vision_states_dim,
+                dtype=dtype,
+                device=device,
+            )
 
         # Timesteps — the scheduler handles flow_shift via its config (`shift` param).
         # We just provide unshifted linear sigmas, matching the diffusers reference.
@@ -478,6 +486,8 @@ class HunyuanVideo15Pipeline(
         self.scheduler.set_timesteps(sigmas=sigmas, device=device)
         timesteps = self.scheduler.timesteps
         self._num_timesteps = len(timesteps)
+
+        set_separate_cfg(self.transformer, do_true_cfg)
 
         with self.progress_bar(total=len(timesteps)) as pbar:
             for i, t in enumerate(timesteps):
@@ -507,7 +517,7 @@ class HunyuanVideo15Pipeline(
                 }
 
                 negative_kwargs = None
-                if do_cfg and negative_prompt_embeds is not None:
+                if do_true_cfg:
                     negative_kwargs = {
                         "hidden_states": latent_model_input,
                         "timestep": timestep,
@@ -521,7 +531,7 @@ class HunyuanVideo15Pipeline(
                     }
 
                 noise_pred = self.predict_noise_maybe_with_cfg(
-                    do_true_cfg=do_cfg and negative_kwargs is not None,
+                    do_true_cfg=do_true_cfg,
                     true_cfg_scale=guidance_scale,
                     positive_kwargs=positive_kwargs,
                     negative_kwargs=negative_kwargs,
@@ -532,7 +542,7 @@ class HunyuanVideo15Pipeline(
                     noise_pred,
                     t,
                     latents,
-                    do_true_cfg=do_cfg and negative_kwargs is not None,
+                    do_true_cfg=do_true_cfg,
                 )
 
                 pbar.update()
@@ -556,3 +566,14 @@ class HunyuanVideo15Pipeline(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
+
+
+class HunyuanVideo15Pipeline(_HunyuanVideo15PipelineBase):
+    def prepare_cond_latents_and_mask(
+        self, latents: torch.Tensor, dtype: torch.dtype, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prepare zero condition latents and mask for T2V mode."""
+        batch, channels, frames, height, width = latents.shape
+        cond_latents = torch.zeros(batch, channels, frames, height, width, dtype=dtype, device=device)
+        mask = torch.zeros(batch, 1, frames, height, width, dtype=dtype, device=device)
+        return cond_latents, mask

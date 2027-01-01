@@ -11,14 +11,14 @@ import torch
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_prompt_snapshot import unpack_duplex_prompt_ids
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_native_input_item_identity_is_per_row_and_cleared_by_next_unit():
     from vllm_omni.utils.mm_outputs import partition_flat_payload, to_payload_element
-    from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+    from vllm_omni.worker.omni_ar_model_runner import _ensure_tensor_values
 
     first = omni._duplex_row_outputs(
         [
@@ -175,17 +175,17 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
     from tests.core.test_prefix_cache_block_ledger import input_batch, sched_output
-    from tests.worker_v2.test_omni_ar_model_runner import _async_output
+    from tests.worker.test_omni_ar_model_runner import _async_output
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
     from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView
     from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig
     from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
     # Exercise the real cache manager and MRv2 save/rewrite path on CPU.
     # Only device streams and distributed rank discovery are replaced.
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     mocker.patch("vllm.distributed.parallel_state.get_pp_group", return_value=SimpleNamespace(is_last_rank=True))
     mocker.patch("vllm.distributed.parallel_state.get_tp_group", return_value=SimpleNamespace(is_first_rank=True))
     model = _model(mocker, async_chunk=async_chunk)
@@ -421,7 +421,7 @@ def test_mrv2_thinker_custom_sampler_and_lifecycle(mocker):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
         MiniCPMO45DuplexSampler,
     )
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     model = _model(mocker, session="duplex")
     base_sampler = mocker.MagicMock()
@@ -576,7 +576,7 @@ def test_mrv2_native_drafter_output_survives_runner_load_and_capture(mocker, mon
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
-    from vllm_omni.worker_v2 import staged_writes
+    from vllm_omni.worker import staged_writes
 
     hidden = torch.randn(3, 4)
 
@@ -657,7 +657,7 @@ def test_talker_stage_hands_drafter_hooks_to_the_talker(mocker):
 
 def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     """Single-stage Thinker-only omits llm2tts-only latent/prompt payloads while keeping control meta."""
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, _async_copy_mm
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner, _async_copy_mm
 
     model = _model(mocker, session="duplex", has_downstream_stages=False)
     assert model.omni_pooler_payload_include_hidden is False
@@ -706,7 +706,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     assert out.multimodal_outputs["meta"]["turn_eos_token_id"][1].item() == 151704
     assert out.multimodal_outputs["meta"]["listen_token_id"][0].device.type == "cpu"
 
-    snapshot = _async_copy_mm(out.multimodal_outputs, total_tokens=2)
+    snapshot = _async_copy_mm(out.multimodal_outputs)
     inter_stage, client_mm = OmniARModelRunner._build_async_chunk_outputs_from_mm(
         snapshot,
         query_start_loc_np=np.array([0, 1, 2]),
@@ -732,7 +732,7 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     )
     assert decode_out.text_hidden_states is hidden
     assert decode_out.multimodal_outputs == {}
-    decode_snapshot = _async_copy_mm(decode_out.multimodal_outputs, total_tokens=2)
+    decode_snapshot = _async_copy_mm(decode_out.multimodal_outputs)
     assert decode_snapshot == {}
     decode_inter, decode_client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
         decode_snapshot,
@@ -745,3 +745,145 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
         engine_output_type="latent",
     )
     assert decode_inter is None and decode_client is None
+
+
+@pytest.mark.parametrize(
+    ("session", "live", "expected"),
+    [
+        ("duplex", False, True),
+        ("turn", True, True),
+        ("turn", False, False),
+    ],
+)
+def test_mrv2_thinker_declares_identity_decode_preprocess(mocker, session, live, expected):
+    model = _model(mocker, session=session, live=live)
+    assert getattr(model, "mrv2_decode_preprocess_is_identity", False) is expected
+
+
+@pytest.mark.parametrize("emit_latent", [False, True])
+def test_duplex_incremental_prefill_skips_pad_embedding_materialization(emit_latent):
+    """Steady-state incremental prefill must slice directly without allocating pad_len GPU rows."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45WindowUnit
+
+    suffix_embeds = torch.arange(13 * 4, dtype=torch.float32).reshape(13, 4)
+    suffix_ids = list(range(200, 213))
+    state = _MiniCPMO45Stage0SessionState(session_id="s-long", window_enabled=True)
+    state.pending_window_unit = _MiniCPMO45WindowUnit(seq=2)
+    helper = SimpleNamespace(
+        sessions={"s-long": state},
+        take_staged_prefill=lambda *_: {
+            "success": True,
+            "inputs_embeds": suffix_embeds,
+            "input_token_ids": suffix_ids,
+        },
+        stage_padding_token_id=lambda: 99,
+    )
+    embed_calls = 0
+
+    def _forbid_embed(ids):
+        nonlocal embed_calls
+        embed_calls += 1
+        return ids.float().reshape(-1, 1).expand(-1, 4)
+
+    model = SimpleNamespace(
+        model_stage="llm",
+        _emits_downstream_latent=emit_latent,
+        _duplex_data_plane_helper=lambda: helper,
+        _minicpmo45_duplex_session_state=lambda *args: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *args: {"epoch": 0, "seq": 2},
+        _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+        get_input_embeddings=_forbid_embed,
+    )
+    ids, embeds, updates = omni.MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(13, dtype=torch.long),
+        torch.zeros(13, 4, dtype=torch.float32),
+        _omni_prompt_len=6013,
+        _omni_num_computed_tokens=6000,
+        duplex={
+            "session_id": "s-long",
+            "data_plane": True,
+            "payload": {},
+            "open_input_start": 6000,
+            "runtime_config": {},
+        },
+    )
+    assert embed_calls == 0
+    assert ids.tolist() == suffix_ids
+    torch.testing.assert_close(embeds, suffix_embeds)
+    assert state.replay_inputs[2][2] == suffix_ids
+    assert state.replay_inputs[2][3].untyped_storage().nbytes() == suffix_embeds.untyped_storage().nbytes()
+    if emit_latent:
+        prompt_ids = updates["duplex"]["duplex_prompt_token_ids"]
+        assert len(prompt_ids) == 6013
+        assert prompt_ids[-13:] == suffix_ids
+    else:
+        assert "duplex_prompt_token_ids" not in updates["duplex"]
+
+
+def test_duplex_oversized_suffix_aligns_scheduled_replay_and_handoff_ids():
+    """Overflowing suffix rows must truncate scheduled IDs, replay slice, and handoff IDs identically."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45WindowUnit
+
+    suffix_embeds = torch.arange(4 * 4, dtype=torch.float32).reshape(4, 4)
+    suffix_ids = [200, 201, 202, 203]
+    state = _MiniCPMO45Stage0SessionState(session_id="s-overflow", window_enabled=True)
+    state.pending_window_unit = _MiniCPMO45WindowUnit(seq=2)
+    helper = SimpleNamespace(
+        sessions={"s-overflow": state},
+        take_staged_prefill=lambda *_: {
+            "success": True,
+            "inputs_embeds": suffix_embeds,
+            "input_token_ids": suffix_ids,
+        },
+        stage_padding_token_id=lambda: 99,
+    )
+    model = SimpleNamespace(
+        model_stage="llm",
+        _emits_downstream_latent=True,
+        _duplex_data_plane_helper=lambda: helper,
+        _minicpmo45_duplex_session_state=lambda *args: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *args: {"epoch": 0, "seq": 2},
+        _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+        get_input_embeddings=lambda ids: ids.float().reshape(-1, 1).expand(-1, 4),
+    )
+    duplex = {
+        "session_id": "s-overflow",
+        "data_plane": True,
+        "payload": {},
+        "open_input_start": 1,
+        "runtime_config": {},
+    }
+
+    ids0, embeds0, updates0 = omni.MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, 4, dtype=torch.float32),
+        _omni_prompt_len=3,
+        _omni_num_computed_tokens=0,
+        duplex=duplex,
+    )
+    ids1, embeds1, updates1 = omni.MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(1, dtype=torch.long),
+        torch.zeros(1, 4, dtype=torch.float32),
+        _omni_prompt_len=3,
+        _omni_num_computed_tokens=2,
+        duplex=duplex,
+    )
+
+    scheduled_ids = ids0.tolist() + ids1.tolist()
+    handoff_ids0 = updates0["duplex"]["duplex_prompt_token_ids"]
+    handoff_ids1 = updates1["duplex"]["duplex_prompt_token_ids"]
+    replay_start = state.replay_inputs[2][1]
+    replay_ids = state.replay_inputs[2][2]
+    replay_embeds = state.replay_inputs[2][3]
+
+    assert scheduled_ids == [200, 201, 202]
+    assert handoff_ids0 == scheduled_ids
+    assert handoff_ids1 == scheduled_ids
+    assert replay_start == 1
+    assert replay_ids == scheduled_ids[replay_start:]
+    assert state.pending_window_unit.token_ids == replay_ids
+    torch.testing.assert_close(torch.cat((embeds0, embeds1), dim=0), suffix_embeds[:3])
+    torch.testing.assert_close(replay_embeds, suffix_embeds[1:3])

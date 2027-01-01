@@ -90,6 +90,8 @@ class _FakeAudioEncoder:
 
 
 class _FakeVisionModel:
+    _vision_reference = MiniCPMO45OmniLLMForConditionalGeneration._vision_reference
+
     def __init__(self, vision_batch_size: int) -> None:
         self.config = _VisionConfig(vision_batch_size=vision_batch_size)
         self.resampler_max_frames = 0

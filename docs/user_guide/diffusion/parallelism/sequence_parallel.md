@@ -124,13 +124,19 @@ Constraints:
 - Every rank's region must be equally long, so the shared sequence must be evenly
   shardable across the SP group (or the model's `_sp_plan` must use `auto_pad`).
   A mismatch fails fast instead of corrupting the collective.
-- 2D key masks are supported: an image mask must cover the gathered *global*
-  image keys replicated across SP ranks (the same contract as plain
-  AllGather-KV), and a joint text-padding mask (`joint_attn_mask`, e.g.
-  Qwen-Image with unequal prompt lengths) is merged automatically in
-  `joint_strategy` order. Masks covering only the local shard fail fast.
-  `mask_sp_padding=True` builds exactly such a global 2D mask, so strict
-  padding masking works under this topology; 4D masks keep query-range slicing.
+- Both plain AllGather-KV and Ulysses × AllGather-KV merge a 2D text-padding
+  mask (`joint_attn_mask`) with the image mask (`attn_mask`) in `joint_strategy`
+  order (`front` or `rear`). For example, Qwen-Image uses the text mask when
+  prompts have different lengths. If either mask is missing, all keys on that
+  side are treated as valid.
+- The image mask must cover the gathered *global* image keys on every rank.
+  `mask_sp_padding=True` builds this mask automatically. Ulysses × AllGather-KV
+  rejects masks that cover only the local shard.
+- With a separate 2D `joint_attn_mask`, a 4D `attn_mask` raises
+  `NotImplementedError`. A full-key `(B, K_full)` mask that already includes
+  joint keys raises `ValueError`. Without a separate joint mask, plain
+  AllGather-KV still accepts a full-key mask. Both strategies continue to
+  slice 4D masks to the local query range.
 - Not supported with Scheduler-paged KV or with `diffusion_attention_backend="TRTLLM_ATTN"`.
 
 ---

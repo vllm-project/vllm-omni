@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Talker -> Code2Wav input processors for PersonaPlex.
 
 The talker (stage 0) emits, per frame, the ``dep_q`` depformer audio codes under
@@ -213,11 +213,6 @@ def talker2code2wav_async_chunk(
     # N + 1 raw depformer rows.
     available_frames = max(0, len(frames) - 1)
     if available_frames < target_frames and not finished:
-        # Each full-duplex input frame is a resumable stage-0 segment. Returning
-        # None would make the generic chunk adapter synthesize a
-        # segment-finished marker, wake Code2Wav with its one-token placeholder,
-        # and discard the buffered de-delay tail. Explicitly keep this transport
-        # chunk non-terminal until enough successor frames exist.
         pending = torch.tensor(False, dtype=torch.bool)
         return OmniPayloadStruct(
             meta=MetaStruct(
