@@ -174,6 +174,26 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
 Captioner / Thinking checkpoints (`enable_audio_output=false`) still auto-select
 the same single-stage pipeline without `--deploy-config`.
 
+### Overlap prompt transfer with Thinker computation
+
+For long multimodal requests, add this option to the Thinker stage of an
+existing `async_chunk` deployment. It is disabled by default.
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      qwen3_omni_early_transfer: true
+```
+
+The optimization targets a single-rank CUDA Thinker using MRv2 and
+sampled embeddings. A complete prompt must fit in one step. Text-only,
+resumable and partial prompts use the usual handoff. Speculative decoding,
+LoRA and weight transfer are excluded. Use the same software revision on
+both stages. The Talker still waits for a complete input. The option
+changes the Thinker compilation boundary, so compare first audio and
+output quality on the intended deployment before enabling it.
+
 ### Thinking checkpoint chat template
 
 Serving `Qwen/Qwen3-Omni-30B-A3B-Thinking` with function tools through

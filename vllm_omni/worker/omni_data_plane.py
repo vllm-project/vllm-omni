@@ -114,6 +114,14 @@ class _NativeRequestState:
 
 
 @dataclass(frozen=True)
+class _PromptTransfer:
+    """A non-terminal publication. It owns no samples or output reservations."""
+
+    ready: torch.Event
+    entries: list[tuple[_NativeRequestState, OmniPayload]]
+
+
+@dataclass(frozen=True)
 class _NativeOutputBatch:
     req_ids: list[str]
     inter_stage_outputs: list[Any | None] | None
@@ -237,7 +245,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
     def _start_output_worker(self, *, max_pending_batches: int) -> None:
         if max_pending_batches <= 0:
             raise ValueError("max_pending_batches must be positive")
-        self._native_output_queue: Queue[_NativeOutputBatch | object] = Queue(maxsize=max_pending_batches)
+        self._native_output_queue: Queue[_NativeOutputBatch | _PromptTransfer | object] = Queue(
+            maxsize=max_pending_batches
+        )
         self._native_output_error_lock = threading.Lock()
         self._native_output_error: BaseException | None = None
         self._connector_send_error_sink = self._record_output_error
@@ -274,6 +284,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 if batch is _NATIVE_OUTPUT_STOP:
                     return
                 if self._native_output_error is not None:
+                    continue
+                if isinstance(batch, _PromptTransfer):
+                    self._publish_prompt_transfer(batch)
                     continue
                 assert isinstance(batch, _NativeOutputBatch)
                 self.complete_outputs(
@@ -334,6 +347,59 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             ):
                 output.multimodal_outputs = None
         output.inter_stage_outputs = None
+
+    def prompt_transfer_candidate(self, req_id: str, num_rows: int) -> _NativeRequestState | None:
+        """Only an unsent, single-step prompt can be published early."""
+        with self._native_output_lock, self._state_lock():
+            state = self._native_requests.get(req_id)
+            if (
+                not self._async_chunk
+                or not self._can_send
+                or state is None
+                or state.resumable
+                or returns_stage_payload(state.additional_information)
+                or getattr(state.sampling_params, "ignore_eos", False)
+                or getattr(state.sampling_params, "max_tokens", None) == 1
+                or getattr(state.sampling_params, "min_tokens", 0) > 0
+                or state.aborted
+                or state.finished
+                or state.output_stopped
+                or state.output_token_ids
+                or num_rows < 2
+                or num_rows != len(state.prompt_token_ids)
+                or self._put_req_chunk.get(state.external_req_id, 0)
+                or state.skip_chunk_send
+            ):
+                return None
+            return state
+
+    def enqueue_prompt_transfer(
+        self, entries: list[tuple[_NativeRequestState, OmniPayload]], ready: torch.Event
+    ) -> None:
+        """Join the same FIFO as the future sample. Backpressure uses normal handoff."""
+        self._raise_output_error()
+        if self._native_output_closed:
+            return
+        try:
+            self._native_output_queue.put_nowait(_PromptTransfer(ready, entries))
+        except Full:
+            return
+
+    def _publish_prompt_transfer(self, batch: _PromptTransfer) -> None:
+        batch.ready.synchronize()
+        with self._native_output_lock:
+            entries: list[tuple[SimpleNamespace, object | None]] = [
+                (state.snapshot(include_token_history=True), payload)
+                for state, payload in batch.entries
+                if self.prompt_transfer_candidate(state.request_id, len(state.prompt_token_ids)) is state
+            ]
+            if not entries:
+                return
+            self._native_send_lock.acquire()
+        try:
+            self._send_chunk_entries(entries, send_lock_held=True)
+        finally:
+            self._native_send_lock.release()
 
     def enqueue_outputs(
         self,

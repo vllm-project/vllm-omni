@@ -112,6 +112,7 @@ def _merge_talker_prefill_rows(
 # Set once chunk 0 carried the first generated token taken from the prefill
 # sample: from then on each chunk carries the token its step sampled.
 _SAMPLED_TEXT_STREAM = "_qwen3_omni_sampled_text_stream"
+_PENDING_PROMPT_IDS = "_qwen3_omni_pending_prompt_ids"
 # Lives in ``request_payload``, which sender and MRv2 cleanup already drop.
 # A later decode embed is a tool-call token and must not be spoken.
 _TOOL_SPEECH_CUT = "_qwen3_tool_speech_cut"
@@ -599,7 +600,7 @@ def _starts_with_tool_call(transfer_manager: Any, request: OmniEngineCoreRequest
 
 def thinker2talker_async_chunk(
     transfer_manager: Any,
-    multimodal_output: OmniPayload | dict[str, Any],
+    multimodal_output: OmniPayload | dict[str, Any] | None,
     request: OmniEngineCoreRequest,
     is_finished: bool = False,
     new_token_ids: Iterable[int] | None = None,
@@ -618,6 +619,35 @@ def thinker2talker_async_chunk(
         if not is_finished:
             return None
         return OmniPayloadStruct(meta=MetaStruct(finished=torch.tensor(True), skip_generation=True))
+    pending = transfer_manager.request_payload.get(request_id) if chunk_id == 1 else None
+    if isinstance(pending, dict) and _PENDING_PROMPT_IDS in pending:
+        if is_finished:
+            transfer_manager.request_payload.pop(request_id, None)
+            return OmniPayloadStruct(meta=MetaStruct(finished=torch.tensor(True), skip_generation=True))
+        if _sampled_token_is_tool_call(request):
+            _mark_tool_speech_cut(transfer_manager, request_id)
+        if pending.get(_TOOL_SPEECH_CUT) or _is_final_token(request) or not isinstance(multimodal_output, Mapping):
+            return None
+        embed = multimodal_output.get("embed", {})
+        sample = _sampled_token_embed(embed, request)
+        if sample is None:
+            if getattr(request, "last_output_token_id", None) is None:
+                return None
+            raise RuntimeError("Missing sampled embedding for staged Thinker prompt")
+        prompt = pending[_PENDING_PROMPT_IDS]
+        transfer_manager.request_payload[request_id] = {_SAMPLED_TEXT_STREAM: True}
+        return OmniPayloadStruct(
+            embed=EmbeddingsStruct(
+                prefill=sample,
+                tts_bos=_as_tensor_or_none(embed.get("tts_bos")),
+                tts_eos=_as_tensor_or_none(embed.get("tts_eos")),
+                tts_pad=_as_tensor_or_none(embed.get("tts_pad")),
+            ),
+            ids=IdsStruct(all=[*prompt, request.last_output_token_id], prompt=prompt),
+            meta=MetaStruct(finished=torch.tensor(False), prefill_holds_accept_hidden=True),
+            speaker=extract_speaker_from_request(request),
+            language=extract_language_from_request(request),
+        )
     if not isinstance(multimodal_output, Mapping):
         logger.debug("thinker2talker_async_chunk: skip non-dict multimodal_output for req=%s", request_id)
         return None
@@ -627,6 +657,16 @@ def thinker2talker_async_chunk(
     thinker_embed_raw = multimodal_output.get("embed", {})
     thinker_embed = thinker_embed_raw if isinstance(thinker_embed_raw, dict) else {}
     payload_meta = multimodal_output.get("meta", {})
+    if chunk_id == 0 and isinstance(payload_meta, Mapping) and payload_meta.get("prefill_fragment") is True:
+        prompt = list(request.prompt_token_ids)
+        rows = thinker_embed["prefill"]
+        if request.resumable or is_finished or rows.shape[0] != len(prompt):
+            raise ValueError("Invalid early Thinker prompt")
+        transfer_manager.request_payload[request_id] = {_PENDING_PROMPT_IDS: prompt}
+        return OmniPayloadStruct(
+            embed=EmbeddingsStruct(prefill=rows),
+            meta=MetaStruct(finished=torch.tensor(False), prefill_fragment=True),
+        )
     decode_span = bool(payload_meta.get("decode_span", False)) if isinstance(payload_meta, Mapping) else False
     if decode_span and _tool_speech_is_cut(transfer_manager, request_id):
         return None

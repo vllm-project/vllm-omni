@@ -352,7 +352,27 @@ class Qwen3OmniMoeForConditionalGeneration(
             # sampling, so prefix-cache hits can be merged from cached rows.
             self.supports_mrv2_prefix_cache_outputs = True
             # Initialize thinker model (multimodal processing + text generation)
-            # Create a new vllm_config with thinker_config as the hf_config
+            early_layer = None
+            if (
+                (getattr(vllm_config, "additional_config", None) or {}).get("qwen3_omni_early_transfer") is True
+                and self.publishes_sampled_embeddings
+                and current_omni_platform.is_cuda()
+                and vllm_config.parallel_config.world_size == 1
+                and vllm_config.lora_config is None
+                and getattr(vllm_config, "weight_transfer_config", None) is None
+                and getattr(model_config, "async_chunk", False)
+                and getattr(model_config, "supports_native_mrv2_data_plane", False)
+                and getattr(self.talker_config, "accept_hidden_layer", None) is not None
+            ):
+                from .prompt_transfer import PUBLISH_OP, PromptTransfer
+
+                splits = vllm_config.compilation_config.splitting_ops
+                if splits is not None:
+                    if PUBLISH_OP not in splits:
+                        splits.append(PUBLISH_OP)
+                    early_layer = int(self.talker_config.accept_hidden_layer)
+                    self.prepare_prompt_transfer = PromptTransfer(self)
+                    logger.info_once("Qwen3-Omni early prompt transfer enabled at layer %d", early_layer)
             thinker_vllm_config = vllm_config.with_hf_config(
                 thinker_config, architectures=["Qwen3OmniMoeThinkerForConditionalGeneration"]
             )
@@ -362,6 +382,8 @@ class Qwen3OmniMoeForConditionalGeneration(
                 hf_config=thinker_config,
                 architectures=["Qwen3OmniMoeThinkerForConditionalGeneration"],
             )
+            if early_layer is not None:
+                self.thinker.language_model.model.prompt_transfer_layer = early_layer
             self.model = self.thinker
             self.talker = None
             self.code2wav = None

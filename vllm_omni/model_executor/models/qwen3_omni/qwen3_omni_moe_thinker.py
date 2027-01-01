@@ -676,6 +676,8 @@ ISO639_1_SUPPORTED_LANGS = {
     }
 )
 class Qwen3MoeLLMModel(_Qwen3MoeLLMModel):
+    prompt_transfer_layer: int | None = None
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         hf_numerics = bool(vllm_config.additional_config.get("hf_numerics", False))
         super().__init__(
@@ -730,6 +732,8 @@ class Qwen3MoeLLMModel(_Qwen3MoeLLMModel):
                     # Reconstruct the logical decoder state before capturing it.
                     captured = hidden_states.clone() if residual is None else hidden_states + residual
                     layers[layer_idx] = captured.view(-1, captured.shape[-1])
+                    if layer_idx == self.prompt_transfer_layer:
+                        torch.ops.vllm_omni.publish_qwen3_prompt.default(hidden_states, layers[layer_idx])
 
             hidden_states, residual = layer(
                 positions,
@@ -1601,6 +1605,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             embedding_capture = inputs_embeds.clone()
             capture_layer_indices = [index for index in capture_layer_indices if index != _EMBEDDING_LAYER_INDEX]
 
+        if getattr(self.language_model.model, "prompt_transfer_layer", None) is not None:
+            from .prompt_transfer import bind_embeddings
+
+            bind_embeddings(embedding_capture)
         model_output = self.language_model.model(
             input_ids,
             positions,

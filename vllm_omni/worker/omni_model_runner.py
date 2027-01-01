@@ -1304,18 +1304,31 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     self.model.set_runner_assisted_full_attention_metadata_context(
                         enabled=True, num_reqs=input_batch.num_reqs
                     )
-                with self._forward_context(
-                    attn_metadata,
-                    self.vllm_config,
-                    num_tokens=input_batch.num_tokens_after_padding,
-                    num_actual_tokens=input_batch.num_tokens,
-                    in_profile_run=is_profile,
-                    cudagraph_runtime_mode=CUDAGraphMode.FULL if runner_assisted_full_attn else batch_desc.cg_mode,
-                    num_tokens_across_dp=dp_sync.num_tokens_across_dp if dp_sync is not None else None,
-                    batch_descriptor=batch_descriptor,
-                    slot_mapping=slot_mappings_by_layer,
-                    skip_compiled=skip_compiled,
-                    is_padding=input_batch.is_padding,
+                prepare_transfer = getattr(self.model, "prepare_prompt_transfer", None)
+                scope = nullcontext()
+                if (
+                    prepare_transfer is not None
+                    and not dummy_run
+                    and getattr(self, "_omni_data_plane", None) is not None
+                    and batch_desc.cg_mode != CUDAGraphMode.FULL
+                    and input_batch.num_tokens > input_batch.num_reqs
+                ):
+                    scope = prepare_transfer(self._omni_data_plane, input_batch)
+                with (
+                    scope,
+                    self._forward_context(
+                        attn_metadata,
+                        self.vllm_config,
+                        num_tokens=input_batch.num_tokens_after_padding,
+                        num_actual_tokens=input_batch.num_tokens,
+                        in_profile_run=is_profile,
+                        cudagraph_runtime_mode=CUDAGraphMode.FULL if runner_assisted_full_attn else batch_desc.cg_mode,
+                        num_tokens_across_dp=dp_sync.num_tokens_across_dp if dp_sync is not None else None,
+                        batch_descriptor=batch_descriptor,
+                        slot_mapping=slot_mappings_by_layer,
+                        skip_compiled=skip_compiled,
+                        is_padding=input_batch.is_padding,
+                    ),
                 ):
                     self.kv_connector.pre_forward(scheduler_output)
                     if kstep_frames > 1:
