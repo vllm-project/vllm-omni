@@ -213,7 +213,8 @@ def _compare_exchange(rank, rendezvous):
     q = torch.arange(sizes[rank] * 8 * 2).view(-1, 8, 2).float() + 100 * rank
     sink = torch.arange(8).view(1, 8).float()
 
-    def attend(q, k, v, varlen, *, softcap, sink):
+    def attend(q, k, v, varlen, *, softcap, sink, mxfp8):
+        assert mxfp8 is quantized
         return q + 2 * k + 3 * v + sink.unsqueeze(-1)
 
     try:
@@ -227,11 +228,21 @@ def _compare_exchange(rank, rendezvous):
             patch.object(torch.Tensor, "record_stream", lambda *_: None),
             patch.object(attention, "packed_attention_with_sink", side_effect=attend),
         ):
-            result = attention.ulysses_packed_attention_with_sink(
-                q, q + 1, q + 2, None, sizes, sink=sink, group=group, options=Magi2NpuOptions(ulysses_overlap=True)
-            )
-            assert "uneven" in attention._OVERLAP_VALIDATED
-            torch.testing.assert_close(result, 6 * q + 8 + sink.unsqueeze(-1), atol=0, rtol=0)
+            for quantized in (False, True):
+                result = attention.ulysses_packed_attention_with_sink(
+                    q,
+                    q + 1,
+                    q + 2,
+                    None,
+                    sizes,
+                    sink=sink,
+                    group=group,
+                    options=Magi2NpuOptions(ulysses_overlap=True),
+                    mxfp8=quantized,
+                )
+                assert "uneven" in attention._OVERLAP_VALIDATED
+                torch.testing.assert_close(result, 6 * q + 8 + sink.unsqueeze(-1), atol=0, rtol=0)
+            assert len(attention._OVERLAP_VALIDATED) == 2
     finally:
         dist.destroy_process_group()
 

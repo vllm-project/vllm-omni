@@ -228,17 +228,20 @@ class DiffusionMXFP4Config(QuantizationConfig):
         "or use online MXFP4 mode without is_checkpoint_mxfp4_serialized."
     )
 
+    def _skips_layer(self, prefix: str) -> bool:
+        return is_layer_skipped(
+            prefix=prefix,
+            ignored_layers=self.ignored_layers,
+            fused_mapping=self.packed_modules_mapping,
+        )
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
         prefix: str,
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, LinearBase):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-            ):
+            if self._skips_layer(prefix):
                 return UnquantizedLinearMethod()
             if self.mxfp4_recipe == "mxfp4_c7" and not current_omni_platform.is_npu():
                 raise NotImplementedError("native C7 execution requires Ascend NPU")
@@ -273,7 +276,28 @@ class DiffusionMXFP4Config(QuantizationConfig):
                 "DiffusionMXFP4Config (W4A4 MXFP4) is currently only supported "
                 "on NPU (Ascend), ROCm (AMD, gfx950) and XPU (Intel) platforms."
             )
-        return None
+        create_grouped = getattr(layer, "create_grouped_quant_method", None)
+        if create_grouped is None or self._skips_layer(prefix):
+            return None
+        if (
+            self.mxfp4_recipe != "default"
+            or self.w4a8_fallback_steps
+            or prefix in self.w4a8_fallback_layers
+            or self.require_smooth_scale
+        ):
+            raise NotImplementedError("Grouped W4A4 does not support C7, fallback policies or Smooth scales")
+        if not current_omni_platform.is_npu():
+            raise NotImplementedError("Grouped MXFP4 requires Ascend NPU")
+        from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
+
+        return create_grouped(
+            prefix,
+            GroupedMXWeightSpec(
+                "mxfp4",
+                offline=self.is_checkpoint_mxfp4_serialized,
+                scale_alg=self.mxfp4_scale_alg,
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------

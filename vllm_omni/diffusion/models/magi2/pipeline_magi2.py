@@ -25,6 +25,7 @@ import time
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import fields, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -35,10 +36,12 @@ import torch.nn as nn
 from diffusers.utils import load_image
 from diffusers.video_processor import VideoProcessor
 from PIL import Image
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
     enable_cross_card_experts,
+    get_head_group_layout,
     prepare_cross_card_context,
     resolve_layout,
 )
@@ -63,6 +66,7 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization.component_config import ComponentQuantizationConfig, resolve_component_quant_config
 
 from .audio_decoder import Magi2AudioDecoder
 from .conditioning import Magi2Qwen35TextEncoder
@@ -302,8 +306,6 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             unsupported.append(f"{name}={value}")
     if getattr(parallel, "enable_expert_parallel", False):
         unsupported.append("enable_expert_parallel")
-    if od_config.quantization_config is not None:
-        unsupported.append("quantization")
     if unsupported:
         raise ValueError(
             "MAGI-2 Preview uses Ulysses sequence parallelism and MoE-head "
@@ -453,10 +455,116 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         )
 
 
+def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root: str) -> QuantizationConfig | None:
+    """Use the Preview subfolder as the source of transformer storage metadata."""
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    raw = (
+        None
+        if getattr(od_config, "quantization_config_is_auto_detected", False)
+        else getattr(od_config, "quantization_config", None)
+    )
+    component_config = resolve_component_quant_config(raw, "transformer")
+    shared_config = None
+    if isinstance(raw, ComponentQuantizationConfig):
+        components = raw.component_configs
+        if any(name.startswith("transformer.") and name != "transformer.shared_experts" for name in components):
+            raise ValueError("Only transformer.shared_experts may override transformer. Use ignored_layers for BF16.")
+        if "transformer.shared_experts" in components:
+            shared_config = components["transformer.shared_experts"]
+            if shared_config is None:
+                raise ValueError("Preview shared_experts must use MXFP8 when specified")
+
+    def resolve_policy(active: QuantizationConfig | None, metadata: dict | str | None) -> QuantizationConfig | None:
+        if active is not None and isinstance(metadata, dict) and "act_quant" in metadata:
+            raise TypeError("Preview derives activation precision from quant_method. Remove the act_quant override.")
+        return resolve_quant_config_from_disk(active, metadata)
+
+    path = Path(checkpoint_root) / "preview" / "config.json"
+    disk_config = json.loads(path.read_text()).get("quantization_config") if path.is_file() else None
+    if isinstance(disk_config, dict) and "shared_experts" in disk_config:
+        shared_disk = disk_config.pop("shared_experts")
+        if not isinstance(shared_disk, dict) or str(shared_disk.get("quant_method")).lower() != "mxfp8":
+            raise ValueError("Serialized Preview shared_experts must specify MXFP8")
+        shared_config = resolve_policy(shared_config, shared_disk)
+    resolved = resolve_policy(component_config, disk_config)
+    if resolved is not None:
+        if isinstance(raw, ComponentQuantizationConfig) and component_config is None:
+            raise ValueError("Quantization is disabled for transformer but its checkpoint declares quantization")
+        if not current_omni_platform.is_npu() or not isinstance(resolved, (DiffusionMXFP4Config, DiffusionMXFP8Config)):
+            raise NotImplementedError("MAGI-2 Preview quantization supports only Ascend MXFP4 and MXFP8")
+    if shared_config is not None:
+        if not isinstance(resolved, DiffusionMXFP4Config) or not isinstance(shared_config, DiffusionMXFP8Config):
+            raise ValueError("Preview mixed MH-MoE requires transformer MXFP4 and shared_experts MXFP8")
+        if resolved.mxfp4_scale_alg != 2:
+            raise ValueError("Preview mixed MH-MoE requires mxfp4_scale_alg=2 (clip 7.25)")
+        if resolved.is_checkpoint_mxfp4_serialized != shared_config.is_checkpoint_mxfp8_serialized:
+            raise ValueError("Preview routed and shared experts must use the same checkpoint serialization mode")
+        return ComponentQuantizationConfig({"transformer": resolved, "transformer.shared_experts": shared_config})
+    return resolved
+
+
+def _use_sd_moe(group: Magi2ParallelGroup, quant_config: QuantizationConfig | None) -> bool:
+    from .attention_parallel import agree_enabled
+    from .sd import check_local_moe_backend
+
+    error = None
+    try:
+        if quant_config is None:
+            check_local_moe_backend(False)
+        else:
+            _check_preview_moe_backend(quant_config)
+    except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+        error = exc
+    if agree_enabled(group, error is None):
+        return True
+    if quant_config is None:
+        logger.debug("MindIE-SD Preview BF16 operator unavailable: %s", error or "another rank")
+        return False
+    if error is not None:
+        raise error
+    raise RuntimeError("MAGI-2 Preview requires MindIE-SD MoE on all ranks, but another rank lacks support")
+
+
+def _check_preview_moe_backend(quant_config: QuantizationConfig) -> None:
+    from .sd import check_local_moe_backend
+
+    main = resolve_component_quant_config(quant_config, "transformer")
+    routes = {f"transformer.block.layers.{i}.mlp.moe_mlp" for i in MAGI2_PREVIEW_CONFIG.moe.layers}
+    ignored = set(main.ignored_layers or []) if main is not None else routes
+    if routes & ignored:
+        check_local_moe_backend(False)
+    if routes - ignored:
+        if not isinstance(quant_config, ComponentQuantizationConfig):
+            raise ValueError(
+                "Preview d256 has no uniform MX expert kernel. Use transformer MXFP4 with mxfp4_scale_alg=2 "
+                "and transformer.shared_experts MXFP8, or keep all experts in BF16."
+            )
+        check_local_moe_backend(True)
+
+
 def _seed_request(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed % (2**32))
     torch.manual_seed(seed)
+
+
+def _resolve_kv_quant_dtype(od_config: OmniDiffusionConfig) -> str | None:
+    dtype = getattr(od_config, "diffusion_kv_cache_dtype", None)
+    if dtype in (None, "auto", "float", ""):
+        return None
+    if dtype != "mxfp8" or not current_omni_platform.is_npu():
+        raise NotImplementedError("MAGI-2 Preview quantized attention requires Ascend MXFP8")
+    if getattr(od_config, "diffusion_kv_cache_skip_layer_indices", None) or getattr(
+        od_config, "diffusion_kv_cache_skip_step_indices", None
+    ):
+        raise ValueError(
+            "MAGI-2 Preview MXFP8 packed attention cannot skip layers or steps. "
+            "Remove --diffusion-kv-cache-skip-layers and --diffusion-kv-cache-skip-steps."
+        )
+    return dtype
 
 
 def _resolve_request_seed(sampling: object) -> int:
@@ -681,16 +789,45 @@ class Magi2Pipeline(
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
         model_config = MAGI2_PREVIEW_CONFIG
+        quant_config = _resolve_magi2_quant_config(od_config, self.checkpoint_root)
+        if mmap_dlo and quant_config is not None:
+            raise ValueError(
+                "MAGI-2 quantization requires materialized weights and is "
+                "incompatible with the AllGather mmap DLO path (which binds "
+                "checkpoint tensors as mmap views and cannot run the online "
+                "quantization pass). Use DLO without allgather or the "
+                "resident/layerwise path."
+            )
+        kv_quant_dtype = _resolve_kv_quant_dtype(od_config)
+        prepare_cross_card_context(od_config, model_config.moe.num_heads, model_config.moe.num_experts)
+        cross_card = get_head_group_layout() is not None
+        if cross_card and quant_config is not None:
+            raise ValueError("Preview cross-card expert gathering supports only unquantized weights")
         if current_omni_platform.is_npu():
+            from vllm_omni.platforms.npu import is_a5
+
+            from .attention_parallel import agree_enabled
+
             group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
-            model_config = replace(model_config, npu=_npu_options(od_config, group, self.device_str))
-        prepare_cross_card_context(od_config, MAGI2_PREVIEW_CONFIG.moe.num_heads, MAGI2_PREVIEW_CONFIG.moe.num_experts)
+            if kv_quant_dtype is not None and quant_config is None and not agree_enabled(group, is_a5()):
+                raise NotImplementedError("MAGI-2 Preview MXFP8 attention requires Ascend 950 (A5) on every rank")
+            use_sd = not cross_card and _use_sd_moe(group, quant_config)
+            model_config = replace(
+                model_config,
+                npu=_npu_options(od_config, group, self.device_str),
+                use_sd_bf16_moe=quant_config is None and use_sd,
+            )
+            if not use_sd:
+                logger.info("MAGI-2 Preview selected native NPU BF16 MoE")
+        build_transformer = partial(
+            Magi2PreviewTransformer, model_config, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype
+        )
         if mmap_dlo:
             # AllGather DLO binds checkpoint tensors as mmap views and copies
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
             # Preview transformer on CPU first would defeat that memory model.
             with torch.device("meta"):
-                self.transformer = Magi2PreviewTransformer(model_config)
+                self.transformer = build_transformer()
             # The mmap path is inference-only. Removing autograd ownership here
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
@@ -698,12 +835,12 @@ class Magi2Pipeline(
         elif self._transformer_is_magi_offloaded:
             ensure_magi2_compiler_available(self._magi_compiler_settings)
             with torch.device("cpu"):
-                self.transformer = Magi2PreviewTransformer(model_config)
+                self.transformer = build_transformer()
             self.transformer.pre_adapter.to(self.device_str)
             self.transformer.post_adapter.to(self.device_str)
             install_magi2_preload_cpu_guard(self.transformer)
         else:
-            self.transformer = Magi2PreviewTransformer(model_config)
+            self.transformer = build_transformer()
         enable_cross_card_experts(od_config, self.transformer)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(

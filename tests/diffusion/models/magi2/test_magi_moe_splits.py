@@ -11,11 +11,17 @@ import torch.distributed as dist
 
 import vllm_omni.diffusion.models.magi2.layers.native.mh_moe as mh_moe
 from tests.diffusion.models.magi2.test_native_packing import _tiny_model
+from vllm_omni.diffusion.models.magi2 import modeling_magi2
 from vllm_omni.diffusion.models.magi2.attention import VarlenHandler
 from vllm_omni.diffusion.models.magi2.magi_compile_boundaries import bind_block_exec_context, install_layer_boundary_ops
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
+
+
+@pytest.fixture(autouse=True)
+def native_moe(monkeypatch):
+    monkeypatch.setattr(modeling_magi2, "Magi2MultiHeadMoE", mh_moe.Magi2MultiHeadMoE)
 
 
 @pytest.mark.parametrize("pass_moe_weights", [False, True])

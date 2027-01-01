@@ -255,6 +255,45 @@ or full training/runtime C7 parity. H3 requires adapters to be merged first and 
 projections outside this route. See the
 [reference configuration](../../user_guide/quantization/mxfp4.md#explicit-fake-quantization-reference).
 
+### Grouped MX weight preparation on Ascend
+
+Custom grouped projections and expert layers can opt in by implementing
+`create_grouped_quant_method(prefix, spec)`. The hook returns the layer's
+`QuantizeMethodBase` implementation. The MX config checks `ignored_layers`
+first and returns `None` for a skipped group. Standard `LinearBase` and
+`RoutedExperts` keep their existing dispatch and layouts.
+
+The hook receives a `GroupedMXWeightSpec`. The method determines
+the pair of formats. `mxfp4` uses FP4 weights and FP4 activations.
+`mxfp8` uses FP8 weights and FP8 activations. Both support floating
+and serialized checkpoints. The layer checks which policies it supports.
+
+When `resolve_quant_config_from_disk()` auto-detects a serialized
+`mxfp4` checkpoint or rebuilds an online config for it, the constructor
+rejects `act_quant="fp8"` before grouped dispatch. The resolver can also
+reuse a matching active config, for example with a floating checkpoint.
+In that case the grouped hook still receives W4A4 because `spec.act_quant`
+comes from the method. Model loaders that read activation metadata must
+reject conflicting values before calling the resolver.
+
+The layer owns sharding and passes a local
+`[N, K]` or `[groups, N, K]` matrix to `spec.prepare`. Each K shard must
+contain complete pairs of 32-element MX blocks. `spec.storage_shapes`
+returns the data and scale shapes for allocating checkpoint parameters.
+MXFP4 stores two values per uint8 byte. MXFP8 stores one
+`float8_e4m3fn` value per element. Both formats use one uint8
+E8M0 scale per 32 inputs in row order.
+
+For online loading, pass BF16 or FP16 weights on Ascend 950 to
+`prepare(weight)` once per local shard. Offline conversion can reuse
+the same call before deployment. Save both returned tensors in logical
+row order. At load time, set `is_checkpoint_mxfp4_serialized` or
+`is_checkpoint_mxfp8_serialized` for the selected method and pass
+`prepare(weight, weight_scale)` the serialized tensors. This checks
+the stored dtypes, device and shapes without requantizing.
+Execution, activation quantization and any runtime-specific
+packing belong to the layer's backend.
+
 ## Platform and parallelism boundaries
 
 Platform checks belong in the method implementation rather than in the common

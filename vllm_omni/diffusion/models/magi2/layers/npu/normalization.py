@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import torch
-import torch_npu
 
 from ...common_layers import ModalityDispatcher
 from ..native.normalization import MultiModalityRMSNorm as NativeMultiModalityRMSNorm
@@ -24,6 +23,8 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
     ) -> torch.Tensor:
         if tensor.device.type != "npu" or self.num_patterns != 1 or tensor.shape[-1] != self.dim:
             return super().forward(tensor, modality_dispatcher)
+
+        import torch_npu
 
         out_dtype = self.out_dtype or tensor.dtype
         fused_bf16 = self.use_bf16_input and tensor.dtype == torch.bfloat16 and out_dtype == torch.bfloat16
@@ -51,6 +52,8 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
         """Apply the supplied scales to sorted rows without expanding weights per token."""
+        import torch_npu
+
         weights = weight.view(-1, x.shape[-1]).float()
         if not x.shape[0]:
             return x.to(out_dtype)

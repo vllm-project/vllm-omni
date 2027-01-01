@@ -123,10 +123,17 @@ def packed_attention_with_sink(
     *,
     softcap: float = -1.0,
     sink: torch.Tensor | None = None,
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """Run the selected platform layer after Ulysses head exchange."""
 
     bounds_q, bounds_k, max_q, max_k = varlen.resolved(q.shape[0], k.shape[0])
+    if mxfp8:
+        from .layers.npu.attention_ops import mxfp8_attention_with_sink
+
+        if softcap > 0 or not torch.equal(bounds_q, bounds_k):
+            raise NotImplementedError("Preview MXFP8 requires packed self-attention without softcap")
+        return mxfp8_attention_with_sink(q, k, v, bounds_q, sink)
     return varlen_attention_with_sink(
         q,
         k,
@@ -236,6 +243,7 @@ def _ulysses_packed_attention_plain(
     softcap: float,
     sink: torch.Tensor | None,
     group: Magi2ParallelGroup,
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """Current synchronous Ulysses path (also the exactness reference)."""
 
@@ -245,7 +253,7 @@ def _ulysses_packed_attention_plain(
             if sink.shape[-1] % group.world_size:
                 raise ValueError("attention sink heads must divide across Ulysses ranks")
             sink = torch.chunk(sink, group.world_size, dim=-1)[group.rank].contiguous()
-    output = packed_attention_with_sink(q, k, v, varlen, softcap=softcap, sink=sink)
+    output = packed_attention_with_sink(q, k, v, varlen, softcap=softcap, sink=sink, mxfp8=mxfp8)
     if group.world_size > 1:
         output = scatter_seqlen_gather_heads(output.contiguous(), split_sizes, group)
         assert isinstance(output, torch.Tensor)
@@ -263,6 +271,7 @@ def _ulysses_packed_attention_overlap(
     sink: torch.Tensor | None,
     group: Magi2ParallelGroup,
     chunks: int,
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """Chunked QKV pre exchange overlapped with attention; single post at the end.
 
@@ -322,7 +331,9 @@ def _ulysses_packed_attention_overlap(
         if sink is not None:
             base = group.rank * hpr_q
             sink_c = sink[:, base + c * hc_q : base + (c + 1) * hc_q].contiguous()
-        chunk_outputs.append(packed_attention_with_sink(q_c, k_c, v_c, varlen, softcap=softcap, sink=sink_c))
+        chunk_outputs.append(
+            packed_attention_with_sink(q_c, k_c, v_c, varlen, softcap=softcap, sink=sink_c, mxfp8=mxfp8)
+        )
 
     merged = torch.cat(chunk_outputs, dim=1).contiguous()
     return scatter_seqlen_gather_heads(merged, split_sizes, group)
@@ -339,6 +350,7 @@ def ulysses_packed_attention_with_sink(
     sink: torch.Tensor | None = None,
     group: Magi2ParallelGroup | None = None,
     options: Magi2NpuOptions = Magi2NpuOptions(),
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """MAGI-2 attention with optional chunked Ulysses exchange."""
 
@@ -349,15 +361,20 @@ def ulysses_packed_attention_with_sink(
     chunks = 2 if options.ulysses_overlap else 1
     layout = _overlap_layout(q, k, v, split_sizes, group, chunks, sink=sink)
 
+    if layout is not None and mxfp8:
+        layout = (layout, "mxfp8")
+
     def plain() -> torch.Tensor:
-        return _ulysses_packed_attention_plain(q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group)
+        return _ulysses_packed_attention_plain(
+            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, mxfp8=mxfp8
+        )
 
     if layout is None or layout in _OVERLAP_BAD_LAYOUTS:
         return plain()
 
     def overlap() -> torch.Tensor:
         return _ulysses_packed_attention_overlap(
-            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks
+            q, k, v, varlen, split_sizes, softcap=softcap, sink=sink, group=group, chunks=chunks, mxfp8=mxfp8
         )
 
     if layout in _OVERLAP_VALIDATED:
@@ -387,12 +404,22 @@ def ulysses_packed_attention_with_sink(
 
 
 class Magi2PackedAttentionKernel(nn.Module):
-    """Model kernel plugged into the shared diffusion Attention contract."""
+    """Model kernel plugged into the shared diffusion Attention contract.
 
-    def __init__(self, softcap: float, options: Magi2NpuOptions = Magi2NpuOptions()) -> None:
+    The ``diffusion_kv_cache_dtype`` selection is passed in at construction
+    and owned by this kernel. MAGI-2 holds no persistent KV cache, so the
+    selection only decides how Q/K/V are quantized at the attention boundary.
+    """
+
+    def __init__(
+        self, softcap: float, options: Magi2NpuOptions = Magi2NpuOptions(), *, kv_quant_dtype: str | None = None
+    ) -> None:
         super().__init__()
+        if kv_quant_dtype not in (None, "mxfp8"):
+            raise NotImplementedError("MAGI-2 Preview supports only MXFP8 quantized attention")
         self.options = options
         self.softcap = softcap
+        self.mxfp8 = kv_quant_dtype == "mxfp8"
 
     def forward(
         self,
@@ -421,6 +448,7 @@ class Magi2PackedAttentionKernel(nn.Module):
             softcap=self.softcap,
             options=self.options,
             sink=sink,
+            mxfp8=self.mxfp8,
         )
 
 

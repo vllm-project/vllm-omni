@@ -184,12 +184,54 @@ Selection is automatic. Matching BF16 inputs use fusion, which can normalize
 the sum before BF16 rounding; this policy does not enforce the native rounding
 boundary for that case. Calls without a residual still use `npu_rms_norm`.
 
+## MAGI-2 Preview on Ascend with MindIE-SD
+
+Preview checks the [MindIE-SD d256 operators](https://gitcode.com/Ascend/MindIE-SD/blob/d82eda8123b861ea3e43b3848aa5672799d05830/mindiesd/layers/mhmoe/local_moe_ffn.py)
+before allocating the transformer. For unquantized weights, all ranks
+must run on Ascend 950 (A5) and agree that the BF16 operator is
+available. Otherwise the group uses native NPU MoE and separate shared
+projections. Cross-card expert gathering keeps the native BF16 layout
+and rejects quantized weights before transformer construction.
+With quantized weights, every rank must support the selected expert
+precisions or the whole group fails before loading weights. MXFP8
+attention also requires A5 on every rank, even with floating weights.
+It can run with native BF16 MoE. Errors after backend selection propagate.
+Base keeps its own dispatch. See the [Preview precision policy](../../../user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950)
+and [grouped MX weight preparation](../../feature/quantization.md#grouped-mx-weight-preparation-on-ascend).
+
+Shard before conversion. Online loading transposes routed matrices to
+`[N, K]` and prepares floating shards on the worker NPU even with CPU offload.
+Serialized loading copies payloads and E8M0 scales directly. Split row-parallel
+weights at K/2 for W4 and K for W8, and scales at K/32. Split column-parallel
+Q/K/V weights and scales at identical segment boundaries.
+
+Omni exchanges routed heads, selects Top-6 with bias and normalizes the
+unbiased FP32 scores with route scale 4.9. SD receives FP32 probabilities
+and int32 indices shaped `[heads, tokens, 6]`. Shared tokens stay local during
+SP. Keep empty video, audio and text groups in the bank order.
+
+- `local_moe_ffn_bf16` takes routed weights in `[experts, K, N]` order
+  and interleaved shared FC1 rows.
+- `local_moe_ffn_mixed_w4a4_w8a8` takes packed bytes and scales. Preserve
+  W8 E4M3FN bits. Stack global before modality banks, grouping gate rows
+  before up rows in each FC1 bank for both weights and scales.
+
+SD performs expert activation quantization, SwiGLU and aggregation. Only
+the routed output goes through the inverse exchange and merge projection.
+Add the shared output once after TP reduction.
+
+Outside MoE, copy nonempty FP4 activation slices and weight banks before
+`npu_quant_matmul` to avoid packed storage offsets. After plain or overlapped
+Ulysses, MXFP8 attention rotates Q/K, scales Q/K over K and V over tokens,
+and pads each sequence to 64-token alignment. Remove the zero-key contribution
+from the normalizer before applying the learned sink.
+
 ## MAGI-2 TurboVAE on Ascend
 
 Acceleration requires a MindIE-SD build that includes
 [MindIE-SD !1174](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1174).
-The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
-`channel_rms_norm_act`, so a standard installation uses PyTorch.
+The older `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
+`channel_rms_norm_act`. Installations without this operator use PyTorch.
 
 Ascend A2 and A3 use the native PyTorch path even when MindIE-SD provides
 the operator. The 512-channel kernel can exceed the unified buffer on A3.

@@ -73,6 +73,7 @@ class Magi2PreviewConfig:
     mhc: Magi2MHCConfig = field(default_factory=Magi2MHCConfig)
     moe: Magi2MoEConfig = field(default_factory=Magi2MoEConfig)
     npu: Magi2NpuOptions = field(default_factory=Magi2NpuOptions)
+    use_sd_bf16_moe: bool = False
 
     @property
     def num_attention_heads(self) -> int:
