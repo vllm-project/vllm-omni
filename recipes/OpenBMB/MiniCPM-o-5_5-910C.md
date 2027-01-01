@@ -71,6 +71,16 @@ vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
   --stage-init-timeout 650 --init-timeout 750
 ```
 
+## Streaming audio graph profile
+
+To reproduce the 16-session benchmark on two 64 GiB 910C NPUs, serve from a
+checkout containing the NPU streaming audio graph implementation and pass
+`--deploy-config recipes/OpenBMB/MiniCPM-o-5_5-910C-duplex-graph.yaml`.
+This profile batches the Thinker's steady streaming audio units and captures
+NPU graphs for batch sizes 1, 2, and 4. Irregular units use eager execution.
+Set `duplex_audio_encoder_cuda_graph: false` under stage 0 `hf_overrides`
+to measure the eager audio encoder with the rest of the profile held fixed.
+
 ## Verify
 
 In a second shell, set `MODEL_PATH` to the same snapshot and follow the

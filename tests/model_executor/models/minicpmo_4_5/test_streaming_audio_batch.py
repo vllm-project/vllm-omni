@@ -33,6 +33,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     SiglipVisionTransformer,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
+    NPUAudioGraphCaptureError,
     StreamingAudioChunk,
     StreamingAudioGraphEncoder,
 )
@@ -222,6 +223,69 @@ def test_graph_build_honors_eager_without_engine_config() -> None:
     thinker._enforce_eager = True
     assert thinker.build_streaming_audio_graph_encoder(unit_frames=24) is False
     assert thinker._duplex_audio_cuda_graph_encoder is None
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("opt_in", "capture_fails"), [(False, False), (True, False), (True, True)])
+def test_npu_audio_graph_capture_scopes_runtime_settings(mocker, opt_in: bool, capture_fails: bool) -> None:
+    from vllm_omni.platforms import npu
+
+    device = SimpleNamespace(type="npu")
+    thinker = _thinker()
+    thinker._enforce_eager = False
+    if opt_in:
+        thinker.config.duplex_audio_encoder_cuda_graph = True
+    mocker.patch.object(thinker, "supports_streaming_audio_batch", return_value=True)
+    weight = mocker.PropertyMock(return_value=SimpleNamespace(device=device))
+    mocker.patch.object(type(thinker.apm.conv1), "weight", new=weight, create=True)
+    mocker.patch("torch.accelerator.memory_allocated", return_value=0)
+    graph = mocker.patch.object(streaming_audio_encoder, "StreamingAudioGraphEncoder").return_value
+    graph.device = device
+    graph.capture.side_effect = RuntimeError("capture failed") if capture_fails else None
+    settings = mocker.patch.object(npu, "npu_runtime_settings")
+
+    if not opt_in:
+        assert not thinker.build_streaming_audio_graph_encoder(unit_frames=24)
+        settings.assert_not_called()
+        graph.capture.assert_not_called()
+        return
+    assert thinker.build_streaming_audio_graph_encoder(unit_frames=24) is (not capture_fails)
+    settings.assert_called_once_with(disable_internal_format=True, disable_jit_compile=False)
+    settings.return_value.__enter__.assert_called_once()
+    graph.capture.assert_called_once()
+    settings.return_value.__exit__.assert_called_once()
+    assert thinker._duplex_audio_cuda_graph_encoder is (None if capture_fails else graph)
+
+
+@pytest.mark.cpu
+def test_native_audio_cache_keeps_eager_encoder(mocker) -> None:
+    thinker = _thinker()
+    graph = thinker._duplex_audio_cuda_graph_encoder = mocker.Mock()
+    eager = mocker.patch.object(streaming_audio_encoder, "encode_streaming_audio_batch")
+    chunks = [StreamingAudioChunk(torch.empty((1, N_MELS, 24)), None)]
+    assert thinker.get_audio_embedding_streaming_batch(chunks, native_cache=True) is eager.return_value
+    assert eager.call_args.kwargs["native_cache"] is True
+    graph.encode.assert_not_called()
+
+
+@pytest.mark.cpu
+def test_stage0_stops_using_audio_encoder_after_npu_capture_failure(mocker) -> None:
+    runtime = stage0_vision_runtime()
+    runtime.processor = object()
+    mocker.patch.object(
+        runtime,
+        "_configure_streaming_processor",
+        return_value=SimpleNamespace(process_audio_streaming=lambda *_a, **_k: {"audio_features": torch.empty(1, 24)}),
+    )
+    mocker.patch.object(runtime, "_streaming_chunk_size", return_value=1)
+    runtime.thinker.build_streaming_audio_graph_encoder = mocker.Mock(
+        side_effect=NPUAudioGraphCaptureError("restart the stage worker"),
+    )
+    with pytest.raises(NPUAudioGraphCaptureError, match="restart"):
+        runtime._batched_audio_encoder()
+    with pytest.raises(RuntimeError, match="restart the stage worker"):
+        runtime._batched_audio_encoder()
+    runtime.thinker.build_streaming_audio_graph_encoder.assert_called_once_with(unit_frames=24)
 
 
 @pytest.mark.cpu
@@ -477,6 +541,7 @@ def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
     )
     graph.device = torch.device("cpu")
 
+    monkeypatch.setattr(torch, "get_device_module", lambda _device: torch.cuda)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
     monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())

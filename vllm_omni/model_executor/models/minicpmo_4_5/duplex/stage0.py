@@ -535,7 +535,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             self._handed_window_units.pop(session_id)
 
     def build_audio_cuda_graph(self) -> bool:
-        """Capture the streaming-encoder CUDA graphs once weights are loaded (idempotent; failures stay eager).
+        """Capture streaming-encoder graphs once weights are loaded.
 
         The steady unit's mel-frame count comes from a probe processor configured like a session's: the
         shared processor's default chunk is no model unit, and a first unit has its own size.
@@ -544,7 +544,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         config = getattr(thinker, "config", None)
         attempted = getattr(self, "_audio_graph_attempted", False)
         self._audio_graph_attempted = True
-        if attempted or not bool(getattr(config, "duplex_audio_encoder_cuda_graph", True)):
+        if (
+            attempted
+            or getattr(self, "_colocated_npu_duplex", False)
+            or not bool(getattr(config, "duplex_audio_encoder_cuda_graph", True))
+        ):
             return False
         apm = getattr(self.thinker, "apm", None)
         if getattr(apm, "training", False) is True and callable(getattr(apm, "eval", None)):
@@ -568,7 +572,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                 exc_info=True,
             )
             return False
-        return bool(build(unit_frames=frames))
+        from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import NPUAudioGraphCaptureError
+
+        try:
+            return bool(build(unit_frames=frames))
+        except NPUAudioGraphCaptureError as exc:
+            self._audio_graph_error = str(exc)
+            raise
 
     def _stage_runtime_ready(self) -> bool:
         return self.processor is not None and self.tokenizer is not None and self.thinker is not None
@@ -2019,6 +2029,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         return results
 
     def _batched_audio_encoder(self) -> Callable[[list[Any]], tuple[list[Any], list[Any]]] | None:
+        if error := getattr(self, "_audio_graph_error", None):
+            raise RuntimeError(error)
         encoder = getattr(self, "_batched_audio_encoder_fn", False)
         if encoder is False:
             if not getattr(self, "_audio_graph_attempted", False):
