@@ -531,6 +531,25 @@ class TestDistributedLayerwiseOffloadHook:
         hook.offload_layer()
         assert not hook.is_materialized
 
+    def test_prefetch_ready_event_follows_latest_prefetched_slot(self, patched_offload_runtime):
+        hook = DistributedLayerwiseOffloadHook(
+            next_block=nn.Linear(2, 2),
+            device=torch.device("cpu"),
+            dp_group=None,
+            dp_size=1,
+            rank=0,
+            pin_memory=False,
+        )
+        assert hook.prefetch_ready_event() is None
+
+        hook.ready_events[1] = second_event = object()
+        hook._prefetched_slot = 1
+        assert hook.prefetch_ready_event() is second_event
+
+        hook.ready_events[0] = first_event = object()
+        hook._prefetched_slot = 0
+        assert hook.prefetch_ready_event() is first_event
+
     def test_initialize_failure_keeps_next_block_materialized(self, monkeypatch, patched_offload_runtime):
         current_block = nn.Linear(2, 2)
         next_block = nn.Linear(2, 2)
@@ -4373,3 +4392,48 @@ class TestDistributedComponentSelection:
 
         with pytest.raises(ValueError, match="not declared replicated"):
             resolve_offload_plan(StubEncoderPipeline(), config)
+
+
+@pytest.mark.parametrize(
+    ("threads", "cpus", "mib", "expected"),
+    [(8, 64, 1024, 1), (1, 64, 128, 1), (1, 4, 512, 1), (1, 8, 1024, 2), (1, 64, 512, 4)],
+)
+def test_mmap_staging_copy_budget(monkeypatch, threads, cpus, mib, expected):
+    monkeypatch.setattr(dist_backend_module.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch, "get_num_threads", lambda: threads)
+    monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", lambda _: range(cpus), raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    assert dist_backend_module._host_copy_lanes(mib << 20) == expected
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@torch.inference_mode()
+def test_mmap_staging_joins_every_slice(monkeypatch, pinned):
+    monkeypatch.setattr(dist_backend_module, "_host_copy_lanes", lambda _: 4)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: pinned)
+    src = torch.arange(65539, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    out = torch.zeros(src.numel() + 2, dtype=src.dtype)
+    dist_backend_module._copy_mmap_tensor(out[1:-1], src)
+    assert torch.equal(out[1:-1].view(torch.int16), src.view(torch.int16))
+    assert not out[0] and not out[-1]
+
+
+def test_mmap_staging_survives_partial_thread_start(monkeypatch):
+    monkeypatch.setattr(dist_backend_module, "_host_copy_lanes", lambda _: 4)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    pool = dist_backend_module.ThreadPoolExecutor
+    submit = pool.submit
+
+    def limited(executor, fn, *args):
+        if len(calls) == 1:
+            raise RuntimeError("thread creation unavailable")
+        calls.append(args)
+        return submit(executor, fn, *args)
+
+    calls: list[tuple] = []
+    monkeypatch.setattr(pool, "submit", limited)
+    src = torch.arange(37)
+    dst = torch.full_like(src, -1)
+    dist_backend_module._copy_mmap_tensor(dst, src)
+    assert len(calls) == 1 and torch.equal(dst, src)

@@ -2234,7 +2234,9 @@ def summarize_session_request_metrics(
     return summary
 
 
-async def acknowledge_collected_playback(client: DuplexClientBase, collector: EventCollector) -> None:
+async def acknowledge_collected_playback(
+    client: DuplexClientBase, collector: EventCollector, *, acknowledged_bytes: dict[str, int] | None = None
+) -> None:
     """Ack playback of every collected response's audio (probe shorthand).
 
     A response that has produced no audio yet is still acked (0 ms) unless it
@@ -2249,6 +2251,8 @@ async def acknowledge_collected_playback(client: DuplexClientBase, collector: Ev
     output_format = AudioFormat("pcm16", collector.output_sample_rate_hz)
     for response_id in collector.response_ids:
         pcm16 = collector.audio_bytes(response_id)
+        if acknowledged_bytes is not None and acknowledged_bytes.get(response_id) == len(pcm16):
+            continue
         if not pcm16 and collector.response_is_done(response_id):
             continue
         played_ms = output_format.duration_ms(len(pcm16))
@@ -2257,3 +2261,5 @@ async def acknowledge_collected_playback(client: DuplexClientBase, collector: Ev
             response_id=response_id,
             item_id=f"item_{response_id}",
         )
+        if acknowledged_bytes is not None:
+            acknowledged_bytes[response_id] = len(pcm16)

@@ -19,7 +19,13 @@ from transformers.models.whisper.modeling_whisper import WhisperConfig
 from tests.helpers.mark import hardware_test
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.model_executor.models.minicpmo_4_5 import streaming_audio_encoder
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+    supports_colocated_npu_duplex_preparation,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    MiniCPMO45Stage0DuplexRuntime,
     _MiniCPMO45AudioEncodeRequest,
     _MiniCPMO45Stage0SessionState,
 )
@@ -64,11 +70,11 @@ def test_streaming_graph_unit_must_fit_position_table(mocker):
         StreamingAudioGraphEncoder(encoder, nn.Identity(), nn.Identity(), unit_frames=24, pool_step=1)
 
 
-def _thinker() -> Any:
+def _thinker(*, max_positions: int = 40) -> Any:
     """The audio half of the thinker: real modules and methods, toy sizes."""
     torch.manual_seed(0)
     config = WhisperConfig(num_mel_bins=N_MELS, d_model=32, encoder_layers=2, encoder_attention_heads=2)
-    config.update(dict(encoder_ffn_dim=128, max_source_positions=40, dropout=0.0, attention_dropout=0.0))
+    config.update(dict(encoder_ffn_dim=128, max_source_positions=max_positions, dropout=0.0, attention_dropout=0.0))
     config._attn_implementation = "sdpa"
     thinker = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
     nn.Module.__init__(thinker)
@@ -174,12 +180,89 @@ def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -
     assert concatenations and set(concatenations) == {2}
 
 
-@pytest.mark.cpu
-@pytest.mark.parametrize("batch_fails", [False, True])
-def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
-    """Keep two-row batches and disable them for the remaining groups after a failure."""
+def _ascend_audio_runtime(mocker, soc, *, colocated=True, requested=None):
+    mocker.patch("vllm_omni.platforms.npu.ascend_warmup_patch._probe_soc_name", return_value=soc)
     runtime = stage0_vision_runtime()
-    runtime._colocated_npu_duplex = True
+    runtime._colocated_npu_duplex = colocated and supports_colocated_npu_duplex_preparation()
+    runtime._audio_graph_attempted = True
+    placement = {COLOCATED_NPU_DUPLEX_PLACEMENT_KEY: MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU}
+    runtime.stage_model.vllm_config = SimpleNamespace(additional_config=placement if colocated else {})
+    runtime.thinker = _thinker()
+    runtime.thinker.apm.conv1 = nn.Module()
+    runtime.thinker.apm.conv1.weight = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
+    if requested is not None:
+        runtime.thinker.config.duplex_audio_encoder_batching = requested
+    return runtime
+
+
+@pytest.mark.cpu
+def test_native_audio_cache_without_stage_model(mocker):
+    runtime = object.__new__(MiniCPMO45Stage0DuplexRuntime)
+    probe = mocker.patch("vllm_omni.platforms.npu.ascend_warmup_patch._probe_soc_name")
+    assert runtime._use_native_audio_cache is False
+    probe.assert_not_called()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("soc", "colocated", "requested", "route"),
+    [
+        ("Ascend910B1", True, None, "native"),
+        ("Ascend910B1", True, True, "native"),
+        ("Ascend910B1", True, False, "single"),
+        ("Ascend910_9382", True, None, "native"),
+        ("ascend910_9382", True, None, "native"),
+        (" Ascend910_9382-rev1 ", True, None, "native"),
+        ("Ascend910_9382", True, True, "native"),
+        ("Ascend910_9382", True, False, "single"),
+        ("Ascend910_9382", False, None, "single"),
+        ("Ascend910_9382", False, True, "generic"),
+        ("Ascend910_9362", True, None, "single"),
+        ("Ascend910_9362", True, True, "generic"),
+        ("Ascend910C", True, None, "single"),
+        ("", True, None, "single"),
+        ("Ascend910B2", True, None, "single"),
+        ("Ascend910B2", True, True, "generic"),
+    ],
+)
+def test_stage0_ascend_audio_batching(mocker, soc, colocated, requested, route):
+    runtime = _ascend_audio_runtime(mocker, soc, colocated=colocated, requested=requested)
+    assert runtime._colocated_npu_duplex is (soc == "Ascend910B1")
+    batch = mocker.patch.object(runtime.thinker, "get_audio_embedding_streaming_batch")
+    encoder = runtime._batched_audio_encoder()
+    if route == "native":
+        assert encoder is not None
+        encoder([])
+        batch.assert_called_once_with([], native_cache=True)
+    elif route == "generic":
+        assert encoder is batch
+    else:
+        assert encoder is None
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("device", "dtype", "attention"),
+    [("npu", torch.float32, "sdpa"), ("npu", torch.bfloat16, "eager"), ("cpu", torch.bfloat16, "sdpa")],
+)
+def test_stage0_9382_native_batch_requires_bf16_sdpa(mocker, device, dtype, attention):
+    runtime = _ascend_audio_runtime(mocker, "Ascend910_9382")
+    runtime.thinker.apm.conv1.weight.device.type = device
+    runtime.thinker.apm.conv1.weight.dtype = dtype
+    runtime.thinker.apm.config._attn_implementation = attention
+    info = mocker.patch("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0.logger.info")
+    for _ in range(2):
+        assert runtime._batched_audio_encoder() is None
+    info.assert_called_once()
+    assert "Encoding per session" in info.call_args.args[0]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("soc", ["Ascend910B1", "Ascend910_9382"])
+@pytest.mark.parametrize("batch_fails", [False, True])
+def test_stage0_ascend_audio_pairs_and_fallback(mocker, soc, batch_fails):
+    """Keep two-row batches and disable them for the remaining groups after a failure."""
+    runtime = _ascend_audio_runtime(mocker, soc)
     states = [_MiniCPMO45Stage0SessionState(session_id=str(index)) for index in range(5)]
     requests = [
         _MiniCPMO45AudioEncodeRequest(
@@ -193,14 +276,15 @@ def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
     ]
     caches: list[object] = [object() for _ in requests]
 
-    def encode_pair(chunks):
+    def encode_pair(chunks, *, native_cache):
+        assert native_cache
         assert len(chunks) == 2
         if batch_fails:
             raise RuntimeError("injected audio batch failure")
         ids = [int(chunk.features[0, 0, 0]) for chunk in chunks]
         return [torch.tensor(index) for index in ids], [caches[index] for index in ids]
 
-    batch = runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=encode_pair)
+    batch = mocker.patch.object(runtime.thinker, "get_audio_embedding_streaming_batch", side_effect=encode_pair)
     single = mocker.patch.object(
         runtime, "_stage_audio_embeddings", side_effect=lambda _feature, *, state: torch.tensor(int(state.session_id))
     )
@@ -210,7 +294,7 @@ def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
     assert [int(output) for output in outputs if output is not None] == list(range(5))
     assert batch.call_count == (1 if batch_fails else 2)
     assert single.call_count == (5 if batch_fails else 1)
-    assert runtime._batched_audio_encoder_fn is (None if batch_fails else batch)
+    assert (runtime._batched_audio_encoder() is None) is batch_fails
     expected_caches: list[object] = [None] * 5 if batch_fails else [*caches[:4], None]
     assert [state.audio_past_key_values for state in states] == expected_caches
 
@@ -293,6 +377,37 @@ def test_graph_build_captures_on_cuda(mocker) -> None:
             torch.testing.assert_close(output, saved, rtol=0, atol=0)
         previous_outputs.extend((output, output.clone()) for output in outputs)
     assert replay.call_count > 0
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_bf16_long_audio_graph_matches_fallback_across_cache_reset(mocker) -> None:
+    def build(buckets):
+        model = _thinker(max_positions=1500).cuda().bfloat16()
+        model._enforce_eager = False
+        model.config.duplex_audio_encoder_cuda_graph_cache_buckets = buckets
+        model.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1]
+        assert model.build_streaming_audio_graph_encoder(unit_frames=104)
+        return model
+
+    short = [250, 500, 750, 900]
+    baseline = build(short)
+    extended = build([*short, *range(950, 1450, 50)])
+    replay = mocker.spy(extended._duplex_audio_cuda_graph_encoder, "_replay")
+    fallback = mocker.spy(baseline._duplex_audio_cuda_graph_encoder, "_replay")
+    cache = reference = None
+    rng = torch.Generator().manual_seed(42)
+    for index in range(31):
+        mel = torch.randn((1, N_MELS, 104 if index else 102), generator=rng)
+        extra = dict(prefix_extra_frames=2 if index else 0, suffix_extra_frames=2)
+        (output,), (cache,) = extended.get_audio_embedding_streaming_batch([StreamingAudioChunk(mel, cache, **extra)])
+        (want,), (reference,) = baseline.get_audio_embedding_streaming_batch(
+            [StreamingAudioChunk(mel, reference, **extra)]
+        )
+        assert cache.length == reference.length == (index % 29 + 1) * 50
+        torch.testing.assert_close(output, want, rtol=0, atol=0)
+        torch.testing.assert_close(cache.history(cache.length), reference.history(reference.length), rtol=0, atol=0)
+    assert replay.call_count - fallback.call_count == 10
 
 
 @pytest.mark.cpu

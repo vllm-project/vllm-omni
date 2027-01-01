@@ -20,7 +20,7 @@ from .kernels.fused import refiner_affine
 from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import (
     RotaryPhases,
-    apply_rotary,
+    apply_refiner_qkv,
     temporal_rotary,
     video_rotary,
 )
@@ -253,16 +253,16 @@ class ViduS3DenseRefiner(nn.Module):
         avatar = self.task == "avatar"
         head_dim = self.patch_embed[0].out_features // self.num_heads
         video_rope = video_rotary(((frames, height, width),), 0, head_dim, state.device, mode="exp")
-        if not avatar:
-            counts = sequence_counts(frames * height * width, self.cp_group)
-            rank = dist.get_rank(self.cp_group) if self.cp_group is not None else 0
-            start = sum(counts[:rank])
-            boundary = (frames - 1) * height * width
-            if start >= boundary or start + counts[rank] <= boundary:
-                return int(start >= boundary), video_rope, None
-        selector = torch.arange(frames, device=state.device) >= (1 if avatar else frames - 1)
-        selector = selector.repeat_interleave(height * width).long()
-        selector = split_sequence(selector, self.cp_group)
+        boundary = (1 if avatar else frames - 1) * height * width
+        counts = sequence_counts(frames * height * width, self.cp_group)
+        rank = dist.get_rank(self.cp_group) if self.cp_group is not None else 0
+        start = sum(counts[:rank])
+        selector: Tensor | int
+        if start >= boundary or start + counts[rank] <= boundary:
+            selector = int(start >= boundary)
+        else:
+            tokens = torch.arange(start, start + counts[rank], device=state.device)
+            selector = (tokens >= boundary).long()
         audio_rope = None
         if avatar:
             audio_rope = temporal_rotary(
@@ -365,45 +365,20 @@ class RefinerAttention(nn.Module):
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        qkv = self.project_qkv(video, self.x_qkv, video_counts)
-        q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
-        # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
-        q = apply_rotary(
-            q,
+        q, k, v = apply_refiner_qkv(
+            self.project_qkv(video, self.x_qkv, video_counts).permute(2, 0, 1, 3, 4),
             video_rope,
-            norm_weight=self.q_layernorm.weight,
-            apply_norm=True,
-            intermediate_cast=False,
-            output_dtype=q.dtype,
-        )
-        k = apply_rotary(
-            k,
-            video_rope,
-            norm_weight=self.k_layernorm.weight,
-            apply_norm=True,
-            intermediate_cast=False,
-            output_dtype=k.dtype,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
         )
         if audio is not None:
             band = slice(self.head_start, self.head_start + self.local_heads)
-            aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
-            aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
             audio_tokens = audio.size(1)
-            aq = apply_rotary(
-                aq,
+            aq, ak, av = apply_refiner_qkv(
+                self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band],
                 audio_rope,
-                norm_weight=self.a_q_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=aq.dtype,
-            )
-            ak = apply_rotary(
-                ak,
-                audio_rope,
-                norm_weight=self.a_k_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=ak.dtype,
+                self.a_q_layernorm.weight,
+                self.a_k_layernorm.weight,
             )
             q, k, v = (
                 torch.cat((q, aq), dim=2),

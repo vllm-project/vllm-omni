@@ -417,6 +417,7 @@ _NON_LLM_STAGE = "non-LLM audio/codec/encoder stage without merged-LoRA linear a
 
 DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     # Migrated to SupportsMergedLoRA
+    "Magi2VideoPipeline": _SUPPORTED,
     "QwenImagePipeline": _SUPPORTED,
     "QwenImageDMD2Pipeline": _SUPPORTED,
     "HunyuanImage3ForCausalMM": _SUPPORTED,
@@ -528,6 +529,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "PhysisH3Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisLTXPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "DM1FlashPipeline": _not_capable("Packed VLA projections have no merged-LoRA contract"),
     "Pi05Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Pi0Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Praxis1Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -575,6 +577,10 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     ),
     "MiniCPMO45OmniTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MiniCPMO45Code2Wav": _not_capable(_NON_LLM_STAGE),
+    "MiniCPMO55OmniForConditionalGeneration": _not_capable(
+        "merged LoRA weight loading has not been validated for the MiniCPM-o 5.5 duplex Thinker"
+    ),
+    "MiniCPMO55Code2Wav": _not_capable(_NON_LLM_STAGE),
     # Qwen3-Omni / Qwen2.5-Omni non-thinker stages
     "Qwen3OmniMoeTalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "Qwen3OmniMoeCode2Wav": _not_capable(_NON_LLM_STAGE),
@@ -629,6 +635,7 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "HiggsAudioV3Code2WavForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "HiggsAudioV3TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "HiggsMultimodalQwen3ForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "HYV3SpeechForCausalLM": _not_capable(_PENDING_AR_MAPPING),
     "IndexTTS25S2MelDecoder": _not_capable(_NON_LLM_STAGE),
     "IndexTTS25TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "IndexTTS2S2MelDecoder": _not_capable(_NON_LLM_STAGE),

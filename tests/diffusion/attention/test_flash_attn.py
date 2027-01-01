@@ -451,7 +451,7 @@ def test_vllm_dense_adapter_builds_varlen_metadata_and_restores_lse(monkeypatch)
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "B200"]}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="vLLM FlashAttention requires CUDA")
 def test_vllm_dense_adapter_cuda_matches_sdpa_and_lse():
     """Exercise the real versioned vLLM dispatcher and its LSE contract."""
@@ -835,11 +835,14 @@ def test_cross_attn_key_padding_vs_sdpa(k_len):
 
 
 @pytest.mark.cpu
-def test_varlen_masked_routing_by_role(monkeypatch):
-    """The unpad route is picked by role, not Q/K length equality; runs without a GPU."""
-    calls = []
+@pytest.mark.parametrize(("query_length", "cache_length"), [(2, 4), (4, 4), (2, 6), (4, 6), (6, 6)])
+def test_varlen_masked_routing_by_role(monkeypatch, query_length, cache_length):
+    """Only self-attention with equal Q/K lengths after cache slicing masks query rows."""
+    calls: list[tuple[int, torch.Tensor, torch.Tensor]] = []
 
     def fake_varlen_func(q, k, v, **kwargs):
+        torch.testing.assert_close(k, key[:, :seq_len][metadata.attn_mask])
+        torch.testing.assert_close(v, key[:, :seq_len][metadata.attn_mask])
         calls.append((q.shape[0], kwargs["cu_seqlens_q"], kwargs["cu_seqlens_k"]))
         return q
 
@@ -847,25 +850,30 @@ def test_varlen_masked_routing_by_role(monkeypatch):
     monkeypatch.setattr(fa, "flash_attn_varlen_func", fake_varlen_func)
 
     batch_size, seq_len, num_heads, head_dim = 2, 4, 2, 8
-    query = torch.randn(batch_size, seq_len, num_heads, head_dim)
+    query = torch.randn(batch_size, query_length, num_heads, head_dim)
+    key = torch.arange(batch_size * cache_length * num_heads * head_dim, dtype=torch.float32).reshape(
+        batch_size, cache_length, num_heads, head_dim
+    )
     metadata = AttentionMetadata(attn_mask=torch.tensor([[True, True, False, False], [True, True, True, False]]))
 
     cross_impl = FlashAttentionImpl(
         num_heads=num_heads, head_size=head_dim, softmax_scale=0.5, causal=False, role="cross"
     )
-    output = cross_impl.forward_cuda(query, query, query, metadata)
-    assert output.shape == query.shape
+    output = cross_impl.forward_cuda(query, key, key, metadata)
+    torch.testing.assert_close(output, query)
     num_q_rows, cu_seqlens_q, cu_seqlens_k = calls[-1]
-    assert num_q_rows == batch_size * seq_len
-    assert cu_seqlens_q.tolist() == [0, 4, 8]
+    assert num_q_rows == batch_size * query_length
+    assert cu_seqlens_q.tolist() == [0, query_length, 2 * query_length]
     assert cu_seqlens_k.tolist() == [0, 2, 5]
 
     self_impl = FlashAttentionImpl(num_heads=num_heads, head_size=head_dim, softmax_scale=0.5, causal=False)
-    output = self_impl.forward_cuda(query, query, query, metadata)
-    assert output.shape == query.shape
+    output = self_impl.forward_cuda(query, key, key, metadata)
+    mask_queries = query_length == seq_len
+    expected = query.masked_fill(~metadata.attn_mask[:, :, None, None], 0) if mask_queries else query
+    torch.testing.assert_close(output, expected)
     num_q_rows, cu_seqlens_q, cu_seqlens_k = calls[-1]
-    assert num_q_rows == 5
-    assert cu_seqlens_q.tolist() == [0, 2, 5]
+    assert num_q_rows == (5 if mask_queries else batch_size * query_length)
+    assert cu_seqlens_q.tolist() == ([0, 2, 5] if mask_queries else [0, query_length, 2 * query_length])
     assert cu_seqlens_k.tolist() == [0, 2, 5]
 
 

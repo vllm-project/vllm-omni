@@ -91,6 +91,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.utils.pipeline_utils import validate_custom_pipeline_config
 from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
 from vllm_omni.diffusion.vae_tile_runtime import GateClosure, VaeTileDrainTimeoutError
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
@@ -1667,6 +1668,9 @@ class DiffusionWorker:
         Args:
             level: Sleep level. Level 1 offloads weights, level 2 also saves buffers.
         """
+        backend = getattr(getattr(self, "model_runner", None), "offload_backend", None)
+        if getattr(backend, "retains_resident_storage", False) is True:
+            raise ValueError("Cannot sleep while DLO retains resident layers")
         progress = getattr(getattr(self, "model_runner", None), "_kv_receive_progress", None)
         if progress is not None and progress.submitted:
             raise RuntimeError("Cannot sleep with live native KV prefetch reservations; finish requests first")
@@ -2886,6 +2890,7 @@ class WorkerWrapperBase:
         self.worker_extension_cls: str | type | None = worker_extension_cls
         self.custom_pipeline_args = custom_pipeline_args
         self.uses_custom_pipeline = bool(custom_pipeline_args and "pipeline_class" in custom_pipeline_args)
+        validate_custom_pipeline_config(custom_pipeline_args, worker_extension_cls)
 
         # Prepare worker class with extension support
         worker_class = self._prepare_worker_class()
