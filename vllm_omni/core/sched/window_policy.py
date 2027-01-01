@@ -58,6 +58,10 @@ class SchedulerWindowPolicy(Protocol):
         """Prepare the initial prefill, or return its required length if it cannot fit."""
         ...
 
+    def prefix_cache_hit_limit(self, scheduler: OmniARScheduler, request: Request) -> int | None:
+        """Bound the request's native prefix-cache hit, or return None. Only asked with caching enabled."""
+        ...
+
     def observe_progress(self, request: Request) -> None:
         """Observe settled model inputs and accepted samples before segment rollover."""
         ...

@@ -29,7 +29,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler
 from vllm_omni.model_executor.models.minicpmo_4_5 import handoff
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import window_kv
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs, ends_with_own_row
+from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.request import OmniRequest
 
@@ -75,7 +77,10 @@ def _speculative_config():
     return spec
 
 
-def _scheduler(prefix_caching, num_spec=NUM_SPEC, async_chunk=False):
+THINKER_POLICY = MINICPMO_4_5_PIPELINE.stages[0].scheduler_window_policy
+
+
+def _scheduler(prefix_caching, num_spec=NUM_SPEC, async_chunk=False, session_mode="turn", window_policy=THINKER_POLICY):
     config = VllmConfig()
     config.model_config = SimpleNamespace(
         multimodal_config=None,
@@ -90,7 +95,8 @@ def _scheduler(prefix_caching, num_spec=NUM_SPEC, async_chunk=False):
         # Stage 0 of minicpmo_4_5_turn.yaml, with a stage-0 draft unless num_spec is 0.
         model_arch="MiniCPMO45OmniForConditionalGeneration",
         model_stage="llm",
-        session_mode="turn",
+        session_mode=session_mode,
+        scheduler_window_policy=window_policy,
         use_v2_model_runner=True,
         async_chunk=async_chunk,
         supports_native_mrv2_data_plane=True,
@@ -121,7 +127,7 @@ def _scheduler(prefix_caching, num_spec=NUM_SPEC, async_chunk=False):
         ],
     )
     scheduler = OmniARAsyncScheduler(config, kv_config, Mock(spec=StructuredOutputManager), BLOCK)
-    assert scheduler._minicpmo45_terminal_rows_enabled() is not async_chunk
+    assert scheduler._minicpmo45_terminal_rows_enabled() is (session_mode == "turn" and not async_chunk)
     assert scheduler.num_spec_tokens == num_spec
     return scheduler
 
@@ -525,6 +531,20 @@ def test_reply_bound_leaves_other_hits_alone(prompt, extra):
     scheduler = _scheduler(True, async_chunk=True)
     b, start, _ = _repeat(scheduler, prompt, **extra)
     assert b.prefix_cache_hit_limit is None and start == (len(prompt) - 1) // BLOCK * BLOCK
+
+
+@pytest.mark.parametrize(
+    "prefix_caching,overrides",
+    [(False, {}), (True, {"num_spec": 0}), (True, {"session_mode": "duplex"}), (True, {"window_policy": None})],
+    ids=["caching_off", "output_cache", "duplex", "stage_without_policy"],
+)
+def test_reply_scan_runs_only_where_a_native_hit_can_drop_rows(monkeypatch, prefix_caching, overrides):
+    scan = Mock(wraps=handoff.turn_reply_hit_limit)
+    monkeypatch.setattr(window_kv, "turn_reply_hit_limit", scan)
+    scheduler = _scheduler(prefix_caching, **{"async_chunk": True, **overrides})
+    request = _request("A", PREFILLED, 4)
+    scheduler.add_request(request)
+    assert scan.call_count == 0 and request.prefix_cache_hit_limit is None
 
 
 @pytest.mark.parametrize(

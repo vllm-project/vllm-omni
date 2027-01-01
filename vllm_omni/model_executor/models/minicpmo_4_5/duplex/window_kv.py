@@ -152,6 +152,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     record_window_eviction,
     stage0_unit_closure_tokens,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs, turn_reply_hit_limit
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -1274,6 +1275,23 @@ class MiniCPMO45SchedulerWindowPolicy:
             for rid, previous in live.items()
             if duplex_stage0_session_id(rid) == sid and _stage0_order(rid)[1] < epoch and not previous.is_finished()
         ]
+
+    def prefix_cache_hit_limit(self, scheduler: OmniARScheduler, request: Request) -> int | None:
+        """Keep a turn prompt's reply span out of native prefix-cache hits.
+
+        Without the stage-0 output cache (a Thinker draft turns it off) a hit
+        restores KV but no Thinker rows. A template that puts assistant text
+        after ``<|tts_bos|>`` would then hand the Talker an empty span, so that
+        text is recomputed; the history before it still hits.
+        """
+        config = scheduler.vllm_config
+        if (
+            config.model_config.session_mode != "turn"
+            or caches_turn_outputs(config)
+            or not scheduler._minicpmo45_feeds_talker(request)
+        ):
+            return None
+        return turn_reply_hit_limit(request.prompt_token_ids or ())
 
     def prepare_admission(self, request: Request, max_prompt_len: int) -> int | None:
         sid = duplex_stage0_session_id(request.request_id)
