@@ -619,6 +619,7 @@ _NO_CACHE_ACCELERATION = {
     # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
     "KyutaiAuraPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
+    "Ideogram46Pipeline",
     "NextStep11Pipeline",
     "AnimaPipeline",
     "LTX2TextToAudioPipeline",

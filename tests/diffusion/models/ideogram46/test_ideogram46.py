@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.ideogram46.ideogram46_transformer import IMAGE_POSITION_OFFSET, Ideogram46MRoPE
+from vllm_omni.diffusion.data import DiffusionCacheConfig
+from vllm_omni.diffusion.models.ideogram46.ideogram46_transformer import (
+    IMAGE_POSITION_OFFSET,
+    Ideogram46MRoPE,
+    Ideogram46Transformer2DModel,
+)
 from vllm_omni.diffusion.models.ideogram46.pipeline_ideogram46 import (
     Ideogram46Pipeline,
     _logit_normal_sigmas,
@@ -14,6 +20,7 @@ from vllm_omni.diffusion.models.ideogram46.pipeline_ideogram46 import (
     _validate_dimensions,
 )
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
+from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -72,3 +79,22 @@ def test_warmup_accepts_engine_guidance_sentinel():
     request.request_id = "user-request"
     with pytest.raises(OmniClientError, match="guidance scale"):
         Ideogram46Pipeline.forward(pipeline, batch)
+
+
+@pytest.mark.parametrize("backend", ["tea_cache", "cache_dit"])
+def test_runner_disables_unsupported_cache(backend, monkeypatch):
+    monkeypatch.setattr(runner_module.InteractionCoordinator, "build", lambda *_: None)
+    runner = object.__new__(runner_module.DiffusionModelRunner)
+    runner.pipeline = Mock(spec=Ideogram46Pipeline)
+    runner.pipeline.transformer = Mock(spec=Ideogram46Transformer2DModel)
+    runner.od_config = SimpleNamespace(
+        model_class_name=Ideogram46Pipeline.__name__,
+        cache_backend=backend,
+        cache_config=DiffusionCacheConfig(),
+        diffusion_attention_schedule=None,
+    )
+
+    runner._install_runtime_services(enable_pec=False, pec_size=0)
+
+    assert runner.cache_backend is None
+    assert runner.od_config.cache_backend is None
