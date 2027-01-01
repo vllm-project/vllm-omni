@@ -599,3 +599,27 @@ def test_peer_failure_prevents_entering_the_next_collective(pipeline, stage, mon
         if stage == "step request":
             pipeline._shared_conditions.assert_not_called()
     pipeline.transformer.assert_not_called()
+
+
+def test_unified_decoder_transfer_failure_reaches_stage_agreement(pipeline, monkeypatch):
+    from contextlib import contextmanager
+
+    from vllm_omni.diffusion.models.magi2.pipeline import _UnifiedAuxiliary
+
+    @contextmanager
+    def agree(name):
+        try:
+            yield
+        except torch.OutOfMemoryError as exc:
+            raise RuntimeError(f"{name} failed") from exc
+
+    monkeypatch.setattr(pipeline, "_agree_stage", agree)
+    pipeline.video_decoder_name = "turbo"
+    pipeline._distributed_video_decode = True
+    decoder = torch.nn.Module()
+    decoder.decode = Mock()
+    pipeline.video_decoder = _UnifiedAuxiliary(decoder)
+    pipeline.video_decoder.register_forward_pre_hook(Mock(side_effect=torch.OutOfMemoryError("load decoder")))
+    with pytest.raises(RuntimeError, match="stage Turbo decoder failed"):
+        Magi2VideoPipeline._decode_video(pipeline, torch.ones(48, 2, 4, 4))
+    decoder.decode.assert_not_called()

@@ -13,7 +13,7 @@ The MAGI checkpoint embeds Stable Audio's Oobleck VAE under the
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,8 @@ import torch
 import torch.nn as nn
 from diffusers import AutoencoderOobleck
 from safetensors import safe_open
+
+from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights, is_building_structure
 
 _CHECKPOINT_PREFIX = "pretransform.model.decoder."
 _BLOCK_COMPONENTS = {
@@ -100,6 +102,24 @@ def convert_stable_audio_decoder_state_dict(
     return converted
 
 
+def _write_audio_decoder(module: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+    """Stream the released decoder into bound Oobleck parameters."""
+    targets = dict(module.named_parameters())
+    for key, tensor in weights:
+        name = convert_stable_audio_decoder_key(key)
+        if name is None:
+            raise ValueError(f"Unexpected Stable Audio parameter: {key}")
+        if name.endswith((".alpha", ".beta")):
+            tensor = tensor.reshape(1, -1, 1)
+        elif name.endswith((".weight_g", ".weight_v")):
+            original = "original0" if name.endswith(".weight_g") else "original1"
+            name = name.rsplit(".", 1)[0] + ".parametrizations.weight." + original
+        target = targets[name]
+        if target.shape != tensor.shape:
+            raise ValueError(f"Stable Audio shape mismatch for {key}: {tensor.shape} != {target.shape}")
+        target.copy_(tensor)
+
+
 def _load_oobleck_config(model_path: Path) -> tuple[dict[str, Any], int]:
     config_path = model_path / "model_config.json"
     if not config_path.is_file():
@@ -166,14 +186,25 @@ class Magi2AudioDecoder(nn.Module):
         weights_path = model_path / "model.safetensors"
         if not weights_path.is_file():
             raise FileNotFoundError(f"Stable Audio weights do not exist: {weights_path}")
-        selected: dict[str, torch.Tensor] = {}
-        with safe_open(weights_path, framework="pt", device=str(device)) as checkpoint:
-            for key in checkpoint.keys():
-                if key.startswith(_CHECKPOINT_PREFIX):
-                    selected[key] = checkpoint.get_tensor(key)
-        converted = convert_stable_audio_decoder_state_dict(selected)
-        converted = {key: value.to(dtype=dtype) for key, value in converted.items()}
-        self.decoder.load_state_dict(converted, strict=True)
+        if is_building_structure():
+            for layer in list(self.decoder.modules()):
+                if hasattr(layer, "weight_g"):
+                    nn.utils.remove_weight_norm(layer)
+                    nn.utils.parametrizations.weight_norm(layer)
+            declare_weights(
+                self.decoder,
+                sources=WeightSource(str(weights_path), include=(_CHECKPOINT_PREFIX + "*",)),
+                writer=_write_audio_decoder,
+            )
+        else:
+            selected: dict[str, torch.Tensor] = {}
+            with safe_open(weights_path, framework="pt", device=str(device)) as checkpoint:
+                for key in checkpoint.keys():
+                    if key.startswith(_CHECKPOINT_PREFIX):
+                        selected[key] = checkpoint.get_tensor(key)
+            converted = convert_stable_audio_decoder_state_dict(selected)
+            converted = {key: value.to(dtype=dtype) for key, value in converted.items()}
+            self.decoder.load_state_dict(converted, strict=True)
         self.eval().requires_grad_(False)
 
     @property

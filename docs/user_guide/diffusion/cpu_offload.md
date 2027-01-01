@@ -29,6 +29,9 @@ text encoder and codecs as whole modules, use the following policy.
 --diffusion-offload-policy '{"components":{"dit":{"mode":"layer"},"text_encoder":{"mode":"module"},"vae":{"mode":"module"}}}'
 ```
 
+For native MAGI-2 and MAGI-2 Preview, see the [migration guide](weight_management_migration.md)
+for launch settings and the released model’s separate dense and expert groups.
+
 ### Custom policy reference
 
 | JSON field | Meaning |

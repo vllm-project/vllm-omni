@@ -809,13 +809,33 @@ class LanceWanVAE(nn.Module):
             temperal_downsample=(False, True, True),
             dropout=0.0,
         )
-        logger.info("Loading Wan2.2 VAE state dict from %s", self._vae_path)
-        state = torch.load(self._vae_path, map_location="cpu", weights_only=True)
-        missing, unexpected = model.load_state_dict(state, strict=False)
-        if missing:
-            logger.warning("Wan2.2 VAE missing keys (%d): %s", len(missing), missing[:5])
-        if unexpected:
-            logger.warning("Wan2.2 VAE unexpected keys (%d): %s", len(unexpected), unexpected[:5])
+        from vllm_omni.diffusion.model_loader.construct import (
+            RuleTable,
+            RuntimeDtype,
+            WeightSource,
+            declare_weights,
+            is_building_structure,
+        )
+
+        if is_building_structure():
+            declare_weights(
+                model,
+                sources=WeightSource(str(self._vae_path), format="torch"),
+                rules=RuleTable(
+                    cls=f"{__name__}.WanVAE_",
+                    version=1,
+                    validated_with={},
+                    runtime_dtype=(RuntimeDtype("*", self._dtype, "stage_rounded"),),
+                ),
+            )
+        else:
+            logger.info("Loading Wan2.2 VAE state dict from %s", self._vae_path)
+            state = torch.load(self._vae_path, map_location="cpu", weights_only=True)
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            if missing:
+                logger.warning("Wan2.2 VAE missing keys (%d): %s", len(missing), missing[:5])
+            if unexpected:
+                logger.warning("Wan2.2 VAE unexpected keys (%d): %s", len(unexpected), unexpected[:5])
         model = model.to(device=device, dtype=self._dtype).eval()
         model.requires_grad_(False)
         # Register as submodule so .to() / .parameters() pick it up.

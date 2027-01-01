@@ -1,0 +1,14 @@
+{
+  "vocab_size": 3,
+  "hidden_size": 32,
+  "intermediate_size": 64,
+  "num_hidden_layers": 3,
+  "layer_types": ["linear_attention", "full_attention", "linear_attention"],
+  "num_attention_heads": 2,
+  "num_key_value_heads": 1,
+  "head_dim": 16,
+  "linear_num_key_heads": 2,
+  "linear_num_value_heads": 2,
+  "linear_key_head_dim": 16,
+  "linear_value_head_dim": 16
+}

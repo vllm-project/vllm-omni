@@ -76,6 +76,7 @@ def _fused_moe_bf16_kernel(
     compute_type: tl.constexpr,
     even_Ks: tl.constexpr,
     FUSE_SWIGLU: tl.constexpr,
+    BANK_STRIDE: tl.constexpr,
     SWIGLU_ALPHA: tl.constexpr,
     SWIGLU_LIMIT: tl.constexpr,
 ):
@@ -117,6 +118,8 @@ def _fused_moe_bf16_kernel(
         return
 
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+    if BANK_STRIDE:
+        offs_bn = offs_bn // 2 + (offs_bn % 2) * BANK_STRIDE
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = a_ptr + (offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = b_ptr + off_experts * stride_be + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
@@ -170,7 +173,8 @@ def invoke_fused_moe_bf16(
 ) -> None:
     """Launch one BF16 MAGI-2 GEMM in the original route order.
 
-    Gate/up calls use interleaved ``B=[experts, 2*intermediate, hidden]`` and
+    Gate/up calls accept interleaved ``B=[experts, 2*intermediate, hidden]``
+    or contiguous ``B=[2, experts, intermediate, hidden]`` banks and
     retain FP32 accumulators through SwiGLU7 before writing BF16
     ``C=[routes, intermediate]``. Down calls use ``B=[experts, hidden,
     intermediate]`` and write ``C=[tokens, router_top_k, hidden]``. The latter
@@ -178,6 +182,10 @@ def invoke_fused_moe_bf16(
     """
     if any(t.dtype != torch.bfloat16 for t in (A, B, C)):
         raise ValueError("MAGI-2 fused MoE requires BF16 activations, weights, and output")
+    bank_stride = 0
+    if fuse_swiglu and B.ndim == 4 and B.shape[0] == 2 and B.is_contiguous():
+        bank_stride = B.shape[1] * B.shape[2]
+        B = B.view(B.shape[1], 2 * B.shape[2], B.shape[3])
     if A.ndim != 2 or B.ndim != 3 or topk_weights.ndim != 2:
         raise ValueError("MAGI-2 fused MoE expects A [tokens, K], B [experts, N, K], and 2D routing weights")
     if not isinstance(fuse_swiglu, bool) or not isinstance(top_k, int) or top_k < 1:
@@ -246,7 +254,7 @@ def invoke_fused_moe_bf16(
         topk_weights.numel(),
         A.stride(0),
         A.stride(1),
-        B.stride(0),
+        B.stride(0) // 2 if bank_stride else B.stride(0),
         B.stride(2),
         B.stride(1),
         C.stride(-2),
@@ -256,6 +264,7 @@ def invoke_fused_moe_bf16(
         compute_type=tl.bfloat16,
         even_Ks=B.shape[2] % config["BLOCK_SIZE_K"] == 0,
         FUSE_SWIGLU=fuse_swiglu,
+        BANK_STRIDE=bank_stride,
         SWIGLU_ALPHA=1.702 if fuse_swiglu else 0.0,
         SWIGLU_LIMIT=7.0 if fuse_swiglu else 0.0,
         **config,

@@ -22,6 +22,7 @@ import torch.nn as nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.model_loader.construct import is_building_structure
 from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
 
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
@@ -718,6 +719,7 @@ class Magi2PreviewTransformer(nn.Module):
 
     def __init__(self, config: Magi2PreviewConfig | None = None) -> None:
         super().__init__()
+        self._unified_weights = is_building_structure()
         self.config = config or Magi2PreviewConfig()
         self.config.validate()
         self.pre_adapter = Magi2PreAdapter(self.config)
@@ -810,7 +812,7 @@ class Magi2PreviewTransformer(nn.Module):
         if ".moe_mlp." not in name:
             return None
         module_name = name.split(".moe_mlp.", 1)[0] + ".moe_mlp"
-        module = dict(self.named_modules()).get(module_name)
+        module = self.get_submodule(module_name)
         return module if isinstance(module, Magi2MultiHeadMoE) else None
 
     def validate_loaded_weights(self, loaded_names: set[str]) -> None:
@@ -832,6 +834,18 @@ class Magi2PreviewTransformer(nn.Module):
         """
 
         targets = self.state_dict(keep_vars=True)
+        unified = self._unified_weights
+        parameter_names = set(targets)
+        packed: set[str] = set()
+        for name in parameter_names:
+            if name.endswith(".moe_mlp.W13"):
+                prefix = name.removesuffix(".W13")
+                packed_moe = self.get_submodule(prefix)
+                del targets[name]
+                for part in ("W_gate", "W_up"):
+                    source = f"{prefix}.{part}"
+                    targets[source] = packed_moe.unified_weight_target(part)
+                    packed.add(source)
         loaded: set[str] = set()
         for raw_name, checkpoint_tensor in weights:
             name = raw_name.removeprefix("transformer.")
@@ -844,15 +858,19 @@ class Magi2PreviewTransformer(nn.Module):
                 checkpoint_tensor = checkpoint_transform(checkpoint_tensor)
             elif moe is not None and name.endswith(self._EP_SHARDED_SUFFIXES):
                 checkpoint_tensor = moe.ep_slice(checkpoint_tensor)
+                if name in packed:
+                    checkpoint_tensor = checkpoint_tensor.transpose(1, 2)
             if tuple(target.shape) != tuple(checkpoint_tensor.shape):
                 raise ValueError(
                     f"MAGI-2 weight {name!r} has shape {tuple(checkpoint_tensor.shape)}, expected {tuple(target.shape)}"
                 )
             with torch.no_grad():
-                target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
+                if not unified:
+                    checkpoint_tensor = checkpoint_tensor.to(device=target.device, dtype=target.dtype)
+                target.copy_(checkpoint_tensor)
             loaded.add(name)
 
-        if (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main":
+        if not unified and os.getenv("MAGI2_ROUTER_BIAS_SOURCE", "ema").strip().lower() != "main":
             for module_name, module in self.named_modules():
                 if not isinstance(module, Magi2MultiHeadMoE):
                     continue
@@ -866,7 +884,7 @@ class Magi2PreviewTransformer(nn.Module):
         missing = set(targets) - loaded
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
-        return loaded
+        return parameter_names
 
 
 __all__ = [

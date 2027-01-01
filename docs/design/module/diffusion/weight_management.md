@@ -467,3 +467,47 @@ device resources. Summing per-process resident bytes can count a shared
 mapping more than once. Use the proportional memory fields when comparing
 workers. See `tests/diffusion/weight_management/test_startup_faults.py`
 and `tests/metrics/test_weight_memory_exporter.py`.
+
+Shared audio decoder parameters have multiple checkpoint names. The
+loader validates the values for those aliases and writes the underlying
+storage once. The video decoder stages its module before the ranks agree
+to enter decoder collectives. For image conditioning, the Wan encoder
+rounds weights to the constructor dtype before promoting them to FP32.
+
+## MAGI-2 Base checkpoint ownership
+
+With the released `sand-ai/MAGI-2` BF16 weights, the standard declarations
+select the local rows of the expert banks and tensor-parallel text weights.
+The transformer uses native loading for quantized or padded experts. Text
+weights that need a dtype conversion are materialized individually.
+
+With `--weight-backend unified`, the `distributed-layerwise` preset selects
+the DiT. For eight-way Ulysses with text TP8 and tiled VAE parallelism,
+use this `--diffusion-offload-policy` JSON to offload the encoders and
+codecs as well.
+
+```json
+{
+  "components": {
+    "dit": {"mode": "layer", "weight_transfer": "allgather"},
+    "text_encoder": {"mode": "module"},
+    "vae": {"mode": "module"}
+  }
+}
+```
+
+The 40 attention modules and four dense MLPs use AllGather. Each rank
+owns distinct expert heads, so each of the 36 MoE banks transfers locally.
+Hyperconnection weights stay resident. The explicit pair of
+`transformer` with `units=["dense"]` and rank-local `moe` with
+`units=["banks"]` remains supported. Selecting `rank-local` for the DiT
+retains whole-block transfers. These choices do not change the model's
+sequence or text-encoder parallelism.
+
+The unified pipeline routes the truncated Qwen3.5 language model and its vision
+backbone, Wan encoder, Turbo decoder and audio VAE through the loader. The
+audio statistics file belongs to the audio VAE and is outside the indexed
+transformer tensors. Use module offload for text and codec components.
+Reference and VAE encoder parallel groups must each have size one. See
+`tests/diffusion/models/magi2/test_unified_base.py` and
+`tests/diffusion/weight_management/loader/test_magi2_base.py`.

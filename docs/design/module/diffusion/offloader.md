@@ -29,6 +29,9 @@ prefetch, and teardown for diffusion execution.
 The unified transaction owns placement and runtime resources separately from legacy strategies.
 See [weight management](weight_management.md#unified-resident-offloader).
 
+MAGI-2 and MAGI-2 Preview can opt into this backend. For replicated and rank-specific layers, see
+[MAGI-2 checkpoint ownership](weight_management.md#magi-2-base-checkpoint-ownership).
+
 ## Candidate invariants
 
 ### OFFLOAD-INV-001: Residency is explicit

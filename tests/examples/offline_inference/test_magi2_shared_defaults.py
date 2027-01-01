@@ -130,3 +130,42 @@ def test_base_cli_rejects_conflicting_rates(text_to_video: ModuleType, monkeypat
     monkeypatch.setattr(sys, "argv", args)
     with pytest.raises(ValueError, match="fps"):
         text_to_video.main()
+
+
+@pytest.mark.parametrize("name", ["text_to_video", "image_to_video"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_preview_forwards_unified_policy(name, custom, tmp_path, monkeypatch):
+    import sys
+
+    from PIL import Image
+
+    example = _load_example(name, f"examples/offline_inference/{name}/{name}.py")
+    argv = [name, "--model", str(tmp_path), "--model-class-name", "Magi2Pipeline", "--weight-backend", "unified"]
+    if name == "image_to_video":
+        image = tmp_path / "source.png"
+        Image.new("RGB", (448, 256)).save(image)
+        argv.extend(["--image", str(image)])
+    if custom:
+        argv.extend(["--diffusion-offload-policy", '{"components":{"dit":{"mode":"layer"}}}'])
+    else:
+        argv.extend(["--diffusion-offload", "layerwise"])
+    monkeypatch.setattr(sys, "argv", argv)
+    options = {}
+
+    class EngineCreatedError(Exception):
+        pass
+
+    def capture(**kwargs):
+        options.update(kwargs)
+        raise EngineCreatedError
+
+    monkeypatch.setattr(example, "Omni", capture)
+    with pytest.raises(EngineCreatedError):
+        example.main()
+    assert options["weight_backend"] == "unified"
+    if custom:
+        assert options["diffusion_offload_policy"] == '{"components":{"dit":{"mode":"layer"}}}'
+        assert "diffusion_offload" not in options
+    else:
+        assert options["diffusion_offload"] == "layerwise"
+        assert "diffusion_offload_policy" not in options

@@ -12,6 +12,7 @@ import os
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_omni.diffusion.model_loader.construct import is_building_structure
 from vllm_omni.platforms import current_omni_platform
 
 from ...parallel import Magi2ParallelGroup
@@ -372,7 +373,7 @@ def _bf16_fused_moe_forward(
 
     num_tokens, num_heads, hidden_size = x_heads.shape
     top_k = probabilities.shape[-1]
-    num_experts = packed_w13.shape[0]
+    num_experts = packed_w13.shape[-3]
     if num_experts % num_heads:
         raise ValueError("expert bank must be divisible by local MoE heads")
     experts_per_head = num_experts // num_heads
@@ -387,7 +388,7 @@ def _bf16_fused_moe_forward(
     sorted_ids, expert_ids, num_padded = _align_bf16_routes(route_ids, num_experts, 128, route_buffers)
 
     hidden = x_heads.reshape(num_tokens * num_heads, hidden_size)
-    intermediate_size = packed_w13.shape[1] // 2
+    intermediate_size = packed_w13.shape[2] if packed_w13.ndim == 4 else packed_w13.shape[1] // 2
     intermediate = torch.empty(
         (num_tokens * num_heads * top_k, intermediate_size), device=x_heads.device, dtype=x_heads.dtype
     )
@@ -429,6 +430,13 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         ep_group: Magi2ParallelGroup | None = None,
     ) -> None:
         super().__init__(config, ep_group=ep_group)
+        self._unified_weights = is_building_structure()
+        if self._unified_weights:
+            self.W13 = torch.nn.Parameter(
+                self.W_gate.new_empty((2, self.local_flatten_num_experts, self.d_expert, self.d_head)),
+                requires_grad=False,
+            )
+            del self.W_gate, self.W_up
         # Copy-packed W13 fallback, used only when the owned bank below is
         # absent (direct layer construction, host-loaded weights, foreign
         # ``.data`` rebinding).  Non-persistent; built lazily on first use.
@@ -463,7 +471,17 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             self.prepare_owned_layout()
         return applied
 
+    def unified_weight_target(self, name: str) -> torch.Tensor:
+        return self.W13[{"W_gate": 0, "W_up": 1}[name]]
+
+    def _gate_up(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._unified_weights:
+            return self.W13[0].transpose(1, 2), self.W13[1].transpose(1, 2)
+        return self.W_gate, self.W_up
+
     def _get_bf16_packed_w13(self) -> torch.Tensor:
+        if self._unified_weights:
+            return self.W13
         # When gate/up already live inside one packed bank, that bank *is* the
         # fused layout: return it and never allocate a derived copy beside it.
         owned = self._get_owned_w13()
@@ -552,7 +570,7 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         A no-op on host and meta weights, where the fused path never runs.
         """
 
-        if not _can_own_fused_w13(self.W_gate):
+        if self._unified_weights or not _can_own_fused_w13(self.W_gate):
             return
         self._rebind_w13_to_owned_bank()
         self._owns_fused_layout = True
@@ -600,6 +618,7 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
                 config=_BF16_MOE_CONFIG,
             )
+        gate, up = self._gate_up()
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
         if x_heads.device.type == "cuda":
             return triton_mh_moe_forward(
@@ -607,12 +626,12 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 gather_ids,
                 sorted_probs,
                 offsets,
-                self.W_gate,
-                self.W_up,
+                gate,
+                up,
                 self.W_down,
                 deterministic=os.environ.get("MAGI2_DETERMINISTIC", "0") == "1",
             )
-        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)
+        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, gate, up, self.W_down)
 
 
 __all__ = [

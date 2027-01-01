@@ -197,6 +197,10 @@ The following tables show which models support each feature:
 - ❌ = Not supported
 - ❓ = Not verified; not recommended
 
+The CPU offload entries below describe the default `legacy` backend.
+For native MAGI-2 and MAGI-2 Preview, see the separate
+[unified weight policies and limits](diffusion/weight_management_migration.md).
+
 > Notes:
 
 > 1. CPU Offload has three strategies: model-level, layerwise, and distributed

@@ -7,6 +7,8 @@ from types import MappingProxyType
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from ...errors import ConstructionError
+from .qwen3_5 import TABLE as QWEN3_5
+from .qwen3_5_text import TABLE as QWEN3_5_TEXT
 from .types import (
     Conversion,
     DtypeRule,
@@ -20,7 +22,7 @@ from .types import (
 )
 from .umt5_encoder import TABLE as UMT5_ENCODER
 
-TABLES = MappingProxyType({UMT5_ENCODER.cls: UMT5_ENCODER})
+TABLES = MappingProxyType({table.cls: table for table in (UMT5_ENCODER, QWEN3_5_TEXT, QWEN3_5)})
 
 
 def resolve_table(reference: RuleTable | str) -> RuleTable:

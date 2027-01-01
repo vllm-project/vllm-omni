@@ -1,5 +1,10 @@
 # Distributed Layerwise Offloading
 
+This guide covers the default `legacy` backend. For the unified
+`distributed-layerwise` preset, see the [MAGI-2 migration guide](../weight_management_migration.md).
+On released MAGI-2, the preset gathers replicated weights and keeps each
+rank's expert banks local.
+
 Distributed layerwise offloading (DLO) extends block streaming to multi-device
 deployments. Each selected component chooses its transfer independently. With
 `allgather`, each rank stores roughly one shard per member of the effective DLO
@@ -46,7 +51,7 @@ for existing callers and model-specific stage lifecycles. Existing
 combinations retain their priority (`distributed layerwise` > `layerwise` >
 `module`). A compact config rejects conflicting compatibility strategies and
 non-default legacy DLO tuning.
-`distributed-layerwise` remains an internal backend name; users select
+In the legacy configuration, `distributed-layerwise` is an internal backend name. Users select
 `mode="layer"`, and the runtime chooses the capable backend.
 
 ## Usage
