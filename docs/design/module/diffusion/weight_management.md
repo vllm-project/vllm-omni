@@ -453,6 +453,25 @@ the weight generation counter. See `tests/diffusion/weight_management/loader/`
 for bounded reads, final manifests, online quantization, HSDP and overlay
 tests.
 
+## Native MiniMax H3 checkpoint ownership
+
+The FL2VA pipeline declares the DiT, text encoder, video VAE encoder and
+decoder, and audio VAE separately. The DiT exposes AdaLN projections as
+the `adaln` unit group. The text encoder declares its own tensor parallel
+group so only ranks with matching shards can share transfers.
+
+The native DiT loader reorders grouped QKV rows and the text encoder
+fuses checkpoint projections. These transformations require materialized
+weights even at TP1. The unified loader controls the source reads and the
+host weight manager shares the resulting storage across replicas. Native
+VAE writers load the parameters and persistent buffers while excluding
+derived rotary caches. For the H3 audio fast path, the writer rounds
+checkpoint values to the construction dtype, then folds convolution weights
+and computes SnakeBeta coefficients in FP32 on the load device. Offloaded
+decoders stage these CPU results with the rest of the audio VAE.
+FastH3 and VDN adapters validate their branch
+assignments against the component catalog before the loader writes weights.
+
 ## Startup and execution
 
 The default backend remains legacy. With unified loading, the worker

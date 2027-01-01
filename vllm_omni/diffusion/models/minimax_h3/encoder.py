@@ -35,7 +35,7 @@ import re
 from collections.abc import Iterable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -46,11 +46,15 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.utils.platform_utils import is_pin_memory_available
 
 from vllm_omni.diffusion.layers.norm import RMSNorm as DiffusionRMSNorm
+from vllm_omni.diffusion.models.minimax_h3.ops.encoder_sdpa import encoder_sdpa
 from vllm_omni.diffusion.models.minimax_h3.qwen3vl_offload import Qwen3VLBlockOffloader
 from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
     PinnedModuleStager,
 )
+
+if TYPE_CHECKING:
+    from transformers import Qwen3VLVisionConfig
 
 MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER = 50
 MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
@@ -126,8 +130,11 @@ class MiniMaxH3Qwen3VLVocabParallelEmbedding(nn.Module):
         self.weight.weight_loader = self.weight_loader  # type: ignore[attr-defined]
         self._tp_rank = tp_rank
         self._tp_size = tp_size
+        self.supports_host_embedding = tp_size == 1
 
-    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_: torch.Tensor, *, embedding_rows: torch.Tensor | None = None) -> torch.Tensor:
+        if embedding_rows is not None:
+            return embedding_rows
         if self._tp_size == 1:
             return F.embedding(input_, self.weight)
         # Mirror vLLM's `VocabParallelEmbedding`: token ids that fall outside
@@ -439,13 +446,7 @@ def _scaled_dot_product_attention(
     if num_key_value_groups != 1:
         key = key.repeat_interleave(num_key_value_groups, dim=1)
         value = value.repeat_interleave(num_key_value_groups, dim=1)
-    return F.scaled_dot_product_attention(
-        query,
-        key,
-        value,
-        dropout_p=0.0,
-        is_causal=True,
-    )
+    return encoder_sdpa(query, key, value, is_causal=True)
 
 
 def _apply_interleaved_mrope(freqs: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
@@ -518,17 +519,35 @@ class MiniMaxH3Qwen3VLVisionPatchEmbed(nn.Module):
 
 
 class MiniMaxH3Qwen3VLVisionRotaryEmbedding(nn.Module):
-    def __init__(self, dim: int, theta: float = 10000.0) -> None:
+    """Keep vision inverse frequencies in FP32 outside module dtype casts."""
+
+    def __init__(
+        self,
+        dim: int,
+        theta: float = 10000.0,
+        *,
+        device: torch.device | None = None,
+        compute_device: torch.device | None = None,
+    ) -> None:
+        """Build frequencies for ``dim`` and ``theta`` on the requested device.
+
+        Without an explicit device, preserve ambient construction placement,
+        falling back to CPU for meta construction. ``compute_device`` defers
+        arithmetic placement until use without retaining device tensors.
+        """
         super().__init__()
         self.dim = dim
         self.theta = theta
-        # Plain attribute (not a registered buffer): the reference keeps this
-        # table in float32 and module-wide dtype casts must not touch it.
-        freq_device = "cpu" if torch.get_default_device().type == "meta" else None
+        self.compute_device = compute_device
+        freq_device = device or ("cpu" if torch.get_default_device().type == "meta" else None)
         self._inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float, device=freq_device) / dim))
 
     def forward(self, seqlen: int) -> torch.Tensor:
-        inv_freq = self._inv_freq.to(device=self._inv_freq.device)
+        inv_freq = self._inv_freq
+        if self.compute_device is not None and self.compute_device != inv_freq.device:
+            inv_freq = 1.0 / (
+                self.theta ** (torch.arange(0, self.dim, 2, dtype=torch.float, device=self.compute_device) / self.dim)
+            )
         seq = torch.arange(seqlen, device=inv_freq.device, dtype=torch.float)
         freqs = torch.outer(seq, inv_freq)
         return freqs
@@ -609,9 +628,7 @@ class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
 
         lengths = cu_seqlens[1:] - cu_seqlens[:-1]
         splits = [torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)]
-        attn_outputs = [
-            F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False) for q, k, v in zip(*splits)
-        ]
+        attn_outputs = [encoder_sdpa(q, k, v, is_causal=False) for q, k, v in zip(*splits)]
         attn_output = torch.cat(attn_outputs, dim=2)
         # The SDPA kernel may return a non-contiguous (1, num_heads, seq_len, head_dim)
         # tensor whose memory layout is seq-major; transpose before flattening exactly
@@ -648,7 +665,18 @@ class MiniMaxH3Qwen3VLVisionBlock(nn.Module):
 class MiniMaxH3Qwen3VLVisionModel(nn.Module):
     """Qwen3-VL vision tower (patch embed + blocks + merger + DeepStack)."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(
+        self,
+        config: Qwen3VLVisionConfig,
+        *,
+        rotary_device: torch.device | None = None,
+        rotary_compute_device: torch.device | None = None,
+    ) -> None:
+        """Build the upstream-configured tower and its FP32 rotary table.
+
+        ``rotary_device`` places only derived frequencies. Parameters retain
+        ambient construction placement, including unified meta construction.
+        """
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
@@ -660,7 +688,9 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
 
         head_dim = config.hidden_size // config.num_heads
-        self.rotary_pos_emb = MiniMaxH3Qwen3VLVisionRotaryEmbedding(head_dim // 2)
+        self.rotary_pos_emb = MiniMaxH3Qwen3VLVisionRotaryEmbedding(
+            head_dim // 2, device=rotary_device, compute_device=rotary_compute_device
+        )
 
         self.blocks = nn.ModuleList([MiniMaxH3Qwen3VLVisionBlock(config=config) for _ in range(config.depth)])
         self.merger = MiniMaxH3Qwen3VLVisionPatchMerger(config=config, use_postshuffle_norm=False)
@@ -1126,9 +1156,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     """Frozen, TP-capable Qwen3-VL backbone returning layer-50 states.
 
     ``encoder_group`` is a ``GroupCoordinator`` over the encoder tensor-parallel
-    ranks (by default the first ``text_encoder_tp_size`` DiT ranks).  Only
-    ranks inside the group load weights; other ranks construct a parameter-free
-    stub that never runs the forward.
+    ranks. Legacy ranks outside that group construct a parameter-free stub.
+    Unified constructs and runs every actual tiled encoder TP replica; weight
+    assembly uses each replica's real shard coordinates.
     """
 
     quant_config: QuantizationConfig | None = None
@@ -1146,8 +1176,19 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
         text_model_init_device: torch.device | None = None,
+        vision_rotary_device: torch.device | None = None,
     ) -> None:
+        """Build layers from ``model_path`` for ``device`` when ``load_model`` is true.
+
+        ``encoder_group`` supplies TP coordinates and ``quant_config`` controls
+        text linears. Unified parameters remain meta and vision arithmetic follows
+        ``vision_rotary_device`` on use without retaining device tensors. Unsupported
+        checkpoint quantization raises ``ValueError``.
+        """
         super().__init__()
+        from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
+        self._unified_weights = using_unified_weights()
         self.device_target = device
         self.encoder_group = encoder_group
         self.quant_config = quant_config
@@ -1165,6 +1206,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self._tp_size = int(encoder_group.world_size) if encoder_group is not None else 1
         from .checkpoint_quantization import FastH3NVFP4Config
 
+        if self._unified_weights and getattr(config, "quantization_config", None):
+            raise ValueError("native H3 unified does not support quantized Qwen checkpoints")
         hf_quant_config = getattr(config, "quantization_config", None)
         if not isinstance(hf_quant_config, dict):
             hf_quant_config = {}
@@ -1196,7 +1239,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
-        self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
+        self.vision = MiniMaxH3Qwen3VLVisionModel(
+            config.vision_config,
+            rotary_device=torch.device("cpu") if self._unified_weights else None,
+            rotary_compute_device=vision_rotary_device if self._unified_weights else None,
+        )
         self.vision.to(dtype=dtype)
         text_init_context = text_model_init_device if text_model_init_device is not None else nullcontext()
         with text_init_context:
@@ -1266,9 +1313,22 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Consume source weights and return the fully loaded parameter names.
+
+        Unified quantization sorts lazy descriptors by destination layer before
+        reading payloads so each layer's preweights can be released together.
+        """
         from .checkpoint_quantization import FastH3NVFP4Config
 
         serialized_map = self.quant_config.weight_map if isinstance(self.quant_config, FastH3NVFP4Config) else {}
+        if getattr(self, "_unified_weights", False) and self.quant_config is not None:
+
+            def destination_layer(item: tuple[str, torch.Tensor]) -> str:
+                """Group lazy descriptors by the layer identified by the existing mapper."""
+                mapped = self._map_weight_name(item[0])
+                return mapped[0].rpartition(".")[0] if mapped is not None else ""
+
+            weights = sorted(weights, key=destination_layer)
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         # Seeded from modules that own a multi-shard loader, so a fused weight
@@ -1338,6 +1398,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         return offloader
 
     def load_to_device(self) -> None:
+        """Leave unified residency transitions to its runtime hooks."""
+        if getattr(self, "_unified_weights", False):
+            return
         if not self.is_loaded:
             return
         if self.text_model.block_offloader is not None:
@@ -1361,6 +1424,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self.text_model.to(self.device_target)
 
     def offload_to_cpu(self) -> None:
+        """Leave unified residency transitions to its runtime hooks."""
+        if getattr(self, "_unified_weights", False):
+            return
         if not self.is_loaded:
             return
         if self.text_model.block_offloader is not None:
@@ -1521,7 +1587,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             return video_mask, deepstack_video_embeds
         return None, None
 
-    @torch.inference_mode()
     def encode_ids(
         self,
         input_ids: torch.Tensor,
@@ -1535,7 +1600,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         """Encode inputs, returning hidden states on the CPU by default.
 
         The pipeline sets ``return_on_device`` to broadcast directly from the
-        activation device.
+        activation device. Unified weights preserve the caller's inference mode.
         """
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
@@ -1550,15 +1615,17 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
         torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
+        mode = torch.no_grad() if self._unified_weights else torch.inference_mode()
         try:
-            hidden = self._encode(
-                input_ids,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-            )
-            return hidden if return_on_device else hidden.cpu()
+            with mode:
+                hidden = self._encode(
+                    input_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                )
+                return hidden if return_on_device else hidden.cpu()
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 

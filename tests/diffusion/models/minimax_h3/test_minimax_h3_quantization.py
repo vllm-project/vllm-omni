@@ -191,9 +191,9 @@ def test_model_load_weights_transforms_before_calling_vllm_loader():
     qkv_calls = []
     fc1_calls = []
 
-    def qkv_loader(param, loaded_weight):
+    def qkv_loader(param, loaded_weight, shard_id):
         del param
-        qkv_calls.append(loaded_weight.clone())
+        qkv_calls.append((shard_id, loaded_weight.clone()))
 
     def fc1_loader(param, loaded_weight, shard_id):
         del param
@@ -226,7 +226,11 @@ def test_model_load_weights_transforms_before_calling_vllm_loader():
         "blocks.0.attn.qkv_proj.weight",
         "blocks.0.mlp.fc1.weight",
     }
-    assert qkv_calls[0][:, 0].tolist() == [0, 3, 1, 4, 2, 5]
+    assert [(shard, tensor[:, 0].tolist()) for shard, tensor in qkv_calls] == [
+        ("q", [0, 3]),
+        ("k", [1, 4]),
+        ("v", [2, 5]),
+    ]
     assert [(shard_id, tensor[:, 0].tolist()) for shard_id, tensor in fc1_calls] == [
         (0, [0, 1]),
         (1, [2, 3]),

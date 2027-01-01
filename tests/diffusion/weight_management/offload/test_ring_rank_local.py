@@ -340,3 +340,43 @@ def test_vae_reuses_idle_ring_and_reloads_prefetched_block(fixed_case, monkeypat
             assert model.decoder[0].weight.numel() == 0
     finally:
         case.runtime.close()
+
+
+def test_tp1_embedding_reads_only_requested_host_rows(fixed_case, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLVocabParallelEmbedding
+
+    case = fixed_case
+    model = nn.Module()
+    model.dit = case.model.dit
+    model.encoder = nn.Module()
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    model.encoder.embed = MiniMaxH3Qwen3VLVocabParallelEmbedding(group, 8, 3, torch.float32)
+    model.encoder.blocks = nn.ModuleList([nn.Linear(3, 3, bias=False)])
+    declare_components(
+        model,
+        (
+            ComponentDecl("dit", "dit", "dit", repeated_blocks=("blocks",)),
+            ComponentDecl("encoder", "text_encoder", "encoder", repeated_blocks=("blocks",)),
+        ),
+    )
+    case.model = model
+    case.catalog = build_catalog(model)
+    policy = parse_policy_choice(
+        None, {"mode": "layer", "components": {"dit": {}, "text_encoder": {}}}, host=HostPolicy(False, 0)
+    )
+    case.plan = case.planner.plan(case.catalog, topology(), policy)
+    case.plan = replace(case.plan, _request=replace(case.plan.host_request(), staging_bytes=32))
+    case.plan.bind_groups({})
+    case.storage = Storage(case.plan, model)
+    configure_case(case, monkeypatch)
+    ids = torch.tensor([[3, 1, 3]])
+    try:
+        with case.runtime.execution(), case.runtime.grad_mode():
+            actual = model.encoder.embed(ids)
+            assert torch.equal(actual, case.values["encoder.embed.weight"][ids])
+            assert model.encoder.embed.weight.numel() == 0
+            forward_block(case, 0)
+    finally:
+        case.runtime.close()

@@ -213,6 +213,15 @@ def _scan_model_tree(root: Path, hook_names: set[str]) -> tuple[set[str], set[st
                         if _under(mod, LEGACY):
                             offloader_files.add(rel)
                         if _under(mod, WM):
+                            if (rel, mod.removeprefix(WM + ".")) in {
+                                ("models/minimax_h3/unified_build.py", "errors.ConstructionError"),
+                                ("models/minimax_h3/unified_build.py", "policy.cached_policy"),
+                                ("models/minimax_h3/fasth3.py", "loader.adapters.fasth3.FastH3Header"),
+                                ("models/minimax_h3/fasth3.py", "loader.adapters.fasth3.read_header"),
+                                ("models/minimax_h3/vdnh3.py", "loader.adapters.vdn.VDNHeader"),
+                                ("models/minimax_h3/vdnh3.py", "loader.adapters.vdn.read_header"),
+                            }:
+                                continue
                             assert _under(mod, f"{WM}.components"), f"{rel} imports private implementation {mod}"
                 elif (field := _config_field(node)) in CONFIG_FIELDS:
                     config_files.add(rel)

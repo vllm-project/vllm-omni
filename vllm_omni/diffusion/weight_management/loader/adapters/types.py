@@ -136,6 +136,24 @@ class PreparedAdapters:
     peak_bytes: int
 
 
+def check_assignments(catalog: ComponentCatalog, entries: tuple[AdapterEntry, ...], marker: str, label: str) -> None:
+    """Require the adapter to initialize every tensor in the branch it introduces."""
+    expected = {
+        tensor.name for component in catalog.entries.values() for tensor in component.tensors if marker in tensor.name
+    }
+    actual = {entry.checkpoint_name for entry in entries if entry.assignment}
+    if expected != actual:
+        raise PreflightError(
+            f"{label} mismatch: missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)}"
+        )
+
+
+def configured_paths(model: torch.nn.Module) -> tuple[str, ...]:
+    """Identify native adapter sources already validated by the pipeline."""
+    paths = getattr(getattr(model, "od_config", None), "lora_path", ()) or ()
+    return (paths,) if isinstance(paths, str) else tuple(paths)
+
+
 def references(path: Path) -> tuple[dict[str, TensorRef], dict[str, str]]:
     """Read validated safetensors headers and their small string metadata only."""
     tensors, stamp, digest, metadata = read_safetensors(path)

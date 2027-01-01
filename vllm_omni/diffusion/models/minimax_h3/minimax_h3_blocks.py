@@ -203,6 +203,12 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
     return RMSNorm(size, eps=eps, dtype=dtype)
 
 
+def _refiner_norm(norm: RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    if torch.compiler.is_compiling() and x.is_cuda and torch.version.hip is None and x.numel() != 0:
+        return norm._forward_fused(x)
+    return norm(x)
+
+
 class MiniMaxH3Attention(nn.Module):
     enrc_partitions: int = 1
     attention_impl_overrides: ClassVar[Mapping[str, type[AttentionImpl]]] = {}
@@ -571,8 +577,8 @@ class MiniMaxH3Attention(nn.Module):
         if rope_table is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
             q_raw, k_raw, v = packed.split(head_counts, dim=1)
-            q = self.q_norm(q_raw)
-            k = self.k_norm(k_raw)
+            q = _refiner_norm(self.q_norm, q_raw)
+            k = _refiner_norm(self.k_norm, k_raw)
             return q, k, v, q_raw, k_raw
 
         q, k, v, q_raw, k_raw = fused_qkv_split_norm_rope(

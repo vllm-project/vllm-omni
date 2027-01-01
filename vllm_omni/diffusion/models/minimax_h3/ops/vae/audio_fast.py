@@ -153,13 +153,20 @@ def _has_legacy_weight_norm(module: nn.Module) -> bool:
     return any(isinstance(hook, WeightNorm) for hook in module._forward_pre_hooks.values())
 
 
-def _fold_weight_norms(root: nn.Module) -> int:
+def _fold_weight_norms(root: nn.Module, *, live_weights: bool) -> int:
     folded = 0
     for name, module in root.named_modules():
         try:
             if _has_weight_norm_parametrization(module):
+                if live_weights:
+                    params = module.parametrizations.weight
+                    if len(params) != 1:
+                        continue
+                    spec = (params.original0.shape, params.original1.shape, params[0].dim)
                 nn.utils.parametrize.remove_parametrizations(module, "weight")
-            elif _has_legacy_weight_norm(module):
+                if live_weights:
+                    module._omni_weight_norm = spec
+            elif not live_weights and _has_legacy_weight_norm(module):
                 nn.utils.remove_weight_norm(module)
             else:
                 continue
@@ -168,6 +175,13 @@ def _fold_weight_norms(root: nn.Module) -> int:
             continue
         folded += 1
     return folded
+
+
+def _polyphase_taps(filt: torch.Tensor, pad_left: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reverse the six tap pairs and select the even phase from the left padding."""
+    taps = filt.detach().float().view(6, 2).T.flip(1).contiguous() * 2
+    even = pad_left % 2
+    return taps[even], taps[1 - even]
 
 
 def _extract_polyphase_upsample(up: nn.Module) -> tuple[torch.Tensor, torch.Tensor, int, int, int] | None:
@@ -190,13 +204,9 @@ def _extract_polyphase_upsample(up: nn.Module) -> tuple[torch.Tensor, torch.Tens
         return None
 
     half_k = 6
-    scaled = filt.detach().float().view(12) * float(up.ratio)
-    p_even = pad_left % 2
+    w_even, w_odd = _polyphase_taps(filt, pad_left)
     j0_even = pad_left // 2
-    p_odd = (pad_left + 1) % 2
     j0_odd = (pad_left + 1) // 2
-    w_even = torch.stack([scaled[2 * (half_k - 1 - u) + p_even] for u in range(half_k)]).contiguous()
-    w_odd = torch.stack([scaled[2 * (half_k - 1 - u) + p_odd] for u in range(half_k)]).contiguous()
     s_even = int(j0_even - (half_k - 1))
     s_odd = int(j0_odd - (half_k - 1))
     return w_even, w_odd, s_even, s_odd, int(pad)
@@ -229,6 +239,15 @@ def _extract_lowpass_downsample(dn_wrap: nn.Module) -> tuple[torch.Tensor, int] 
     return filt.detach().float().view(12).contiguous(), int(pad_left)
 
 
+def _snake_coefficient(act: nn.Module, value: torch.Tensor, *, inverse: bool) -> torch.Tensor:
+    value = value.detach().float()
+    if getattr(act, "alpha_logscale", False):
+        value = torch.exp(value)
+    if inverse:
+        value = (value + float(getattr(act, "no_div_by_zero", 1e-9))).reciprocal()
+    return value.view(-1).contiguous()
+
+
 def _extract_snake_beta(act: nn.Module) -> tuple[torch.Tensor, torch.Tensor] | None:
     if type(act).__name__ != "SnakeBeta":
         return None
@@ -236,13 +255,7 @@ def _extract_snake_beta(act: nn.Module) -> tuple[torch.Tensor, torch.Tensor] | N
     beta = getattr(act, "beta", None)
     if not isinstance(alpha, torch.Tensor) or not isinstance(beta, torch.Tensor):
         return None
-    alpha_f = alpha.detach().float()
-    beta_f = beta.detach().float()
-    if getattr(act, "alpha_logscale", False):
-        alpha_f = torch.exp(alpha_f)
-        beta_f = torch.exp(beta_f)
-    eps = float(getattr(act, "no_div_by_zero", 1e-9))
-    return alpha_f.view(-1).contiguous(), (beta_f.view(-1) + eps).reciprocal().contiguous()
+    return _snake_coefficient(act, alpha, inverse=False), _snake_coefficient(act, beta, inverse=True)
 
 
 def _fast_activation1d_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -251,6 +264,13 @@ def _fast_activation1d_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor
     batch_size, channels, length = x.shape
     if length == 0 or batch_size == 0 or channels == 0:
         return self._omni_orig_forward(x)
+    if self._omni_live_weights:
+        w_even, w_odd = _polyphase_taps(self.upsample.filter, self.upsample.pad_left)
+        dn_filter = self.downsample.lowpass.filter.view(12)
+    else:
+        w_even, w_odd = self._omni_w_even, self._omni_w_odd
+        dn_filter = self._omni_dn_filter
+    alpha, inv_beta = self._omni_sn_alpha, self._omni_sn_inv_beta
     xc = x.contiguous()
     mid = torch.empty((batch_size, channels, 2 * length), device=xc.device, dtype=xc.dtype)
     out = torch.empty_like(xc)
@@ -259,10 +279,10 @@ def _fast_activation1d_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor
     _audio_fused_upsample2_snake_kernel[grid](
         xc,
         mid,
-        self._omni_w_even,
-        self._omni_w_odd,
-        self._omni_sn_alpha,
-        self._omni_sn_inv_beta,
+        w_even,
+        w_odd,
+        alpha,
+        inv_beta,
         channels,
         length,
         s_even=self._omni_s_even,
@@ -274,7 +294,7 @@ def _fast_activation1d_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor
     _audio_fused_downsample2_kernel[grid](
         mid,
         out,
-        self._omni_dn_filter,
+        dn_filter,
         2 * length,
         length,
         pad_l=self._omni_dn_pad_left,
@@ -309,12 +329,13 @@ def resolve_audio_vae_operators(device: torch.device) -> AudioVAEOperatorSet | N
     return None
 
 
-def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device) -> tuple[int, int]:
+def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device, live_weights: bool = False) -> tuple[int, int]:
     """Fold ``weight_norm`` and install the fused Triton ``Activation1d`` on ``root``.
 
     Returns ``(weight_norms_folded, activations_patched)``. A device without an
     operator set keeps the reference implementation. Safe to call more than
-    once on the same module.
+    once on the same module. With live weights the native writer fills the
+    folded weights and registered coefficients before the component is staged.
     """
     if getattr(root, "_omni_audio_vae_fast_installed", False):
         return 0, 0
@@ -322,7 +343,7 @@ def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device) -> tupl
     if operators is None:
         return 0, 0
 
-    wn_folded = _fold_weight_norms(root)
+    wn_folded = _fold_weight_norms(root, live_weights=live_weights)
     act_patched = 0
     for name, module in root.named_modules():
         if type(module).__name__ != "Activation1d":
@@ -342,15 +363,20 @@ def install_audio_vae_fast_ops(root: nn.Module, *, device: torch.device) -> tupl
         w_even, w_odd, s_even, s_odd, up_pad = up_spec
         dn_filter, dn_pad_left = dn_spec
         sn_alpha, sn_inv_beta = snake_spec
-        module.register_buffer("_omni_w_even", w_even, persistent=False)
-        module.register_buffer("_omni_w_odd", w_odd, persistent=False)
+        module._omni_live_weights = live_weights
         module._omni_s_even = s_even
         module._omni_s_odd = s_odd
         module._omni_up_pad = up_pad
-        module.register_buffer("_omni_dn_filter", dn_filter, persistent=False)
         module._omni_dn_pad_left = dn_pad_left
-        module.register_buffer("_omni_sn_alpha", sn_alpha, persistent=False)
-        module.register_buffer("_omni_sn_inv_beta", sn_inv_beta, persistent=False)
+        if live_weights:
+            module._omni_sn_alpha = nn.Parameter(torch.empty_like(sn_alpha), requires_grad=False)
+            module._omni_sn_inv_beta = nn.Parameter(torch.empty_like(sn_inv_beta), requires_grad=False)
+        else:
+            module.register_buffer("_omni_w_even", w_even, persistent=False)
+            module.register_buffer("_omni_w_odd", w_odd, persistent=False)
+            module.register_buffer("_omni_dn_filter", dn_filter, persistent=False)
+            module.register_buffer("_omni_sn_alpha", sn_alpha, persistent=False)
+            module.register_buffer("_omni_sn_inv_beta", sn_inv_beta, persistent=False)
         module._omni_orig_forward = module.forward
         module.forward = MethodType(operators.fused_activation, module)
         act_patched += 1

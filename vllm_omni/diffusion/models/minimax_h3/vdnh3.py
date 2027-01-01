@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.weight_management.loader.adapters.vdn import VDNHeader
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     from .minimax_h3_transformer import MiniMaxH3DiTModel
@@ -139,6 +140,41 @@ def _lora_scale(config: Mapping[str, Any], module: str, rank: int) -> float:
     return float(alpha) / rank
 
 
+def _vdn_spec(root: Path) -> dict[str, Any] | None:
+    """Identify a VDN artifact before validating the supported release."""
+    path = root / "model_spec.json"
+    if not path.is_file():
+        return None
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    if any(t.get("type") == "hybrid_attention" for t in spec.get("transforms") or ()):
+        return spec
+    return None
+
+
+def _vdn_metadata(root: Path, spec: Mapping[str, Any]) -> dict[str, Any]:
+    transforms = spec["transforms"]
+    if [(t.get("type"), t.get("version")) for t in transforms] != [("hybrid_attention", 2)]:
+        raise ValueError(f"{root}: unsupported VDN transforms {transforms!r}")
+    if spec.get("base", {}).get("class_name") != "MiniMaxH3Transformer3DModel":
+        raise ValueError(f"{root}: VDN base is not MiniMax-H3: {spec.get('base')!r}")
+    metadata = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+    if metadata.get("kind") != "weights":
+        raise ValueError(f"{root}: not a VDN weights artifact")
+    return metadata
+
+
+def _vdn_adapters(root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield adapters in fusion order, including the older config filename."""
+    adapters = root / "adapters"
+    if not adapters.is_dir():
+        return
+    for adapter in sorted(p for p in adapters.iterdir() if p.is_dir()):
+        path = adapter / "adapter_spec.json"
+        if not path.is_file():
+            path = adapter / "adapter_config.json"
+        yield adapter, json.loads(path.read_text(encoding="utf-8"))["config"]
+
+
 def _checkpoint_dir(path: str, *, from_hub: bool) -> Path | None:
     """The checkpoint directory ``--lora-path`` names.
 
@@ -157,7 +193,71 @@ def _checkpoint_dir(path: str, *, from_hub: bool) -> Path | None:
     return nested if (nested / "model_spec.json").is_file() else local
 
 
-class VDNCheckpoint:
+def _reconstruct_lora(a: torch.Tensor, b: torch.Tensor, scale: float, device: torch.device) -> torch.Tensor:
+    """Retain the released fp32 product and intrinsic scaling order."""
+    return (b.to(device).float() @ a.to(device).float()) * scale
+
+
+class VDNServingContract:
+    """Serving checks shared by eager and metadata-only VDN construction."""
+
+    metadata: Mapping[str, Any]
+    num_inference_steps: int
+
+    def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
+        """Require the partition, attention backend and parallelism used by VDN."""
+        if partition != "fl2va":
+            raise ValueError("VDN-H3 is trained on the FL2VA partition; serve it with --task-type fl2va")
+        backend = _resolve_dit_attention_backend(od_config)
+        if backend != "VDNH3_ATTN":
+            raise ValueError(
+                "VDN-H3 needs --diffusion-attention-backend VDNH3_ATTN; any other backend would skip the "
+                f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
+            )
+        parallel = od_config.parallel_config
+        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree")):
+            raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
+        from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
+        if using_unified_weights():
+            return
+        resolved_offload = resolve_offload(od_config)
+        if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
+            raise ValueError(
+                "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
+            )
+        if resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and resolved_offload.offloads(
+            DIT_COMPONENT
+        ):
+            if resolved_offload.uses_allgather(DIT_COMPONENT):
+                raise ValueError(
+                    "VDN-H3 supports only rank-local DLO; set --dlo-no-use-allgather or "
+                    "layer_options.dit.weight_transfer='rank-local'"
+                )
+            # DLO may stream the fused tensors, but the loader must materialize
+            # them through load_weights() first. The host-weight planner rejects
+            # a direct-mmap plan for load-time fusion (``lora_is_fused``).
+            logger.info("VDN-H3: DLO will use the ordinary fused loader before streaming blocks")
+
+    def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
+        """Reject request settings outside the released student's serving contract."""
+        if task not in VDN_TASKS:
+            raise OmniClientError(f"VDN-H3 serves {sorted(VDN_TASKS)}, got task={task!r}")
+        if sampling.lora_request is not None:
+            raise OmniClientError("VDN-H3 fuses its adapters at startup; per-request LoRA is unavailable")
+        steps = self.num_inference_steps
+        if int(sampling.num_inference_steps or 0) != steps:
+            raise OmniClientError(f"this VDN-H3 checkpoint is a {steps}-step student; set num_inference_steps={steps}")
+        extra = sampling.extra_args or {}
+        if extra.get("sampler") not in (None, "euler"):
+            raise OmniClientError("this VDN-H3 checkpoint was distilled with the Euler sampler; omit sampler")
+        for key, meta_key in (("flow_shift", "video_shift"), ("audio_flow_shift", "audio_shift")):
+            expected = self.metadata.get(meta_key)
+            if expected is not None and key in extra and float(extra[key]) != float(expected):
+                raise OmniClientError(f"this VDN-H3 checkpoint was distilled at {key}={expected:g}")
+
+
+class VDNCheckpoint(VDNServingContract):
     """An exploded OpenVDN ``weights`` artifact applied over base H3 FL2VA."""
 
     def __init__(self, root: Path, spec: Mapping[str, Any], metadata: Mapping[str, Any], *, head_dim: int) -> None:
@@ -170,13 +270,7 @@ class VDNCheckpoint:
         self._head_dim = head_dim
         # native parameter -> [(layout, lora_A, lora_B, scale)], in merge order.
         self._loras: dict[str, list[tuple[str, torch.Tensor, torch.Tensor, float]]] = {}
-        adapters = root / "adapters"
-        for adapter in sorted(p for p in adapters.iterdir() if p.is_dir()) if adapters.is_dir() else ():
-            # Current releases name the file adapter_spec.json, earlier ones adapter_config.json.
-            spec_file = adapter / "adapter_spec.json"
-            if not spec_file.is_file():
-                spec_file = adapter / "adapter_config.json"
-            config = json.loads(spec_file.read_text(encoding="utf-8"))["config"]
+        for adapter, config in _vdn_adapters(root):
             factors: dict[str, dict[str, torch.Tensor]] = {}
             with safe_open(adapter / "adapter_model.safetensors", framework="pt", device="cpu") as f:
                 for name in f.keys():
@@ -196,27 +290,26 @@ class VDNCheckpoint:
         self._branch_names: set[str] = set()
 
     @classmethod
+    def header_from_path(cls, path: str | Path, *, head_dim: int) -> VDNHeader | None:
+        """Read VDN structure and factors as headers, with no eager fusion state."""
+        from vllm_omni.diffusion.weight_management.loader.adapters.vdn import read_header
+
+        return read_header(path, head_dim=head_dim)
+
+    @classmethod
     def from_path(cls, path: str | Path, *, head_dim: int) -> VDNCheckpoint | None:
         """The checkpoint at ``path``, or None when it is not a VDN artifact."""
         root = Path(path)
-        spec_path = root / "model_spec.json"
-        if not spec_path.is_file():
+        spec = _vdn_spec(root)
+        if spec is None:
             return None
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        transforms = spec.get("transforms") or []
-        if not any(t.get("type") == "hybrid_attention" for t in transforms):
-            return None
-        if [(t.get("type"), t.get("version")) for t in transforms] != [("hybrid_attention", 2)]:
-            raise ValueError(f"{root}: unsupported VDN transforms {transforms!r}")
-        if spec.get("base", {}).get("class_name") != "MiniMaxH3Transformer3DModel":
-            raise ValueError(f"{root}: VDN base is not MiniMax-H3: {spec.get('base')!r}")
-        metadata = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
-        if metadata.get("kind") != "weights":
-            raise ValueError(f"{root}: not a VDN weights artifact")
+        metadata = _vdn_metadata(root, spec)
         return cls(root, spec, metadata, head_dim=head_dim)
 
     @classmethod
-    def from_od_config(cls, od_config: OmniDiffusionConfig, transformer: MiniMaxH3DiTModel) -> VDNCheckpoint | None:
+    def from_od_config(
+        cls, od_config: OmniDiffusionConfig, transformer: MiniMaxH3DiTModel
+    ) -> VDNCheckpoint | VDNHeader | None:
         """Claim ``--lora-path`` when it names a VDN checkpoint.
 
         Only a ``VDNH3_ATTN`` deployment resolves a Hub repository id, so another
@@ -229,7 +322,10 @@ class VDNCheckpoint:
         strategy_active = getattr(attention_config, "strategy", None) is not None
         vdn_backend = not strategy_active and _resolve_dit_attention_backend(od_config) == "VDNH3_ATTN"
         root = _checkpoint_dir(path, from_hub=vdn_backend) if path else None
-        checkpoint = cls.from_path(root, head_dim=transformer.arch.attention_head_dim) if root is not None else None
+        from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
+        factory = cls.header_from_path if using_unified_weights() else cls.from_path
+        checkpoint = factory(root, head_dim=transformer.arch.attention_head_dim) if root is not None else None
         if checkpoint is not None and strategy_active:
             raise ValueError("VDN-H3 checkpoints do not support attention strategies")
         if checkpoint is None and vdn_backend:
@@ -247,7 +343,7 @@ class VDNCheckpoint:
         device = weight.device if weight.device.type != "cpu" else current_omni_platform.get_torch_device()
         weight = weight.to(device, copy=True)
         for layout, a, b, scale in loras:
-            delta = (b.to(device).float() @ a.to(device).float()) * scale
+            delta = _reconstruct_lora(a, b, scale, device)
             if layout in ("q", "k", "v"):
                 # H3 stores QKV grouped per head: [heads, (q, k, v), head_dim, in].
                 grouped = weight.view(-1, 3, self._head_dim, weight.shape[-1])
@@ -291,52 +387,6 @@ class VDNCheckpoint:
             len(self._branch_names),
         )
         self._loras.clear()
-
-    def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
-        if partition != "fl2va":
-            raise ValueError("VDN-H3 is trained on the FL2VA partition; serve it with --task-type fl2va")
-        backend = _resolve_dit_attention_backend(od_config)
-        if backend != "VDNH3_ATTN":
-            raise ValueError(
-                "VDN-H3 needs --diffusion-attention-backend VDNH3_ATTN; any other backend would skip the "
-                f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
-            )
-        parallel = od_config.parallel_config
-        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree")):
-            raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
-        resolved_offload = resolve_offload(od_config)
-        if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
-            raise ValueError(
-                "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
-            )
-        if resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and resolved_offload.offloads(
-            DIT_COMPONENT
-        ):
-            if resolved_offload.uses_allgather(DIT_COMPONENT):
-                raise ValueError(
-                    "VDN-H3 supports only rank-local DLO; set --dlo-no-use-allgather or "
-                    "layer_options.dit.weight_transfer='rank-local'"
-                )
-            # DLO may stream the fused tensors, but the loader must materialize
-            # them through load_weights() first. The host-weight planner rejects
-            # a direct-mmap plan for load-time fusion (``lora_is_fused``).
-            logger.info("VDN-H3: DLO will use the ordinary fused loader before streaming blocks")
-
-    def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
-        if task not in VDN_TASKS:
-            raise OmniClientError(f"VDN-H3 serves {sorted(VDN_TASKS)}, got task={task!r}")
-        if sampling.lora_request is not None:
-            raise OmniClientError("VDN-H3 fuses its adapters at startup; per-request LoRA is unavailable")
-        steps = self.num_inference_steps
-        if int(sampling.num_inference_steps or 0) != steps:
-            raise OmniClientError(f"this VDN-H3 checkpoint is a {steps}-step student; set num_inference_steps={steps}")
-        extra = sampling.extra_args or {}
-        if extra.get("sampler") not in (None, "euler"):
-            raise OmniClientError("this VDN-H3 checkpoint was distilled with the Euler sampler; omit sampler")
-        for key, meta_key in (("flow_shift", "video_shift"), ("audio_flow_shift", "audio_shift")):
-            expected = self.metadata.get(meta_key)
-            if expected is not None and key in extra and float(extra[key]) != float(expected):
-                raise OmniClientError(f"this VDN-H3 checkpoint was distilled at {key}={expected:g}")
 
 
 # --------------------------------------------------------------------------

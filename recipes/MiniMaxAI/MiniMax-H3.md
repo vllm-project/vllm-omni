@@ -199,6 +199,26 @@ To use whole-component behavior, change the config to
 offload swaps the complete encoder and DiT and therefore has a higher
 encode-phase peak than encoder blockwise offload.
 
+### Two GPUs with Unified weight management
+
+For native BF16 FL2VA weights, this example runs text-to-video with audio
+on two GPUs using Ulysses. Each rank transfers its own DiT and text encoder
+layers from host memory. The audio and video VAEs move as whole modules.
+
+```bash
+vllm serve "${MODEL}" --omni --trust-remote-code --task-type fl2va \
+  --num-gpus 2 --usp 2 --tensor-parallel-size 1 --text-encoder-tp-size 1 \
+  --enforce-eager --diffusion-attention-backend FLASH_ATTN --vae-use-tiling \
+  --cache-config '{"minimax_h3_adaln_cache": false}' \
+  --weight-backend unified \
+  --diffusion-offload-policy '{"components":{"dit":{"mode":"layer","weight_transfer":"rank-local","resident_layers":0},"text_encoder":{"mode":"layer","weight_transfer":"rank-local"},"vae":{"mode":"module"}}}'
+```
+
+Omit legacy DLO flags when using a Unified policy. Keep the default
+`legacy` backend for Ref2VA, packed DiT checkpoints, LiteVAE, ControlNet
+and file-backed AdaLN caches. Current validation covers this policy via
+offline `Omni(...)` T2VA runs.
+
 ### Two 24/32 GB GPUs: TP2 distributed layerwise offload
 
 For two PCIe consumer GPUs, combine TP2 with distributed layerwise offload

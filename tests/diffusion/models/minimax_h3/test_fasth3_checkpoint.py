@@ -831,7 +831,7 @@ def test_native_load_weights_keeps_grouped_qkv_and_gate_first_layouts():
         )
     )
     assert loaded == {"blocks.0.attn.qkv_proj.weight", "blocks.0.mlp.fc1.weight"}
-    assert [shard_id for shard_id, _ in qkv_calls] == [None]
+    assert [shard_id for shard_id, _ in qkv_calls] == ["q", "k", "v"]
     assert [shard_id for shard_id, _ in fc1_calls] == [0, 1]
     torch.testing.assert_close(model.blocks[0].attn.qkv_proj.weight, expected_qkv)
     torch.testing.assert_close(model.blocks[0].mlp.fc1.weight, fc1)
@@ -843,9 +843,9 @@ def test_native_load_weights_reorders_grouped_qkv_scales():
     qkv = model.blocks[0].attn.qkv_proj
     qkv.weight_scale = nn.Parameter(torch.zeros(12, 2), requires_grad=False)
 
-    def scale_loader(param: nn.Parameter, loaded_weight: torch.Tensor, shard_id: str | None = None) -> None:
-        assert shard_id is None
-        param.data.copy_(loaded_weight)
+    def scale_loader(param: nn.Parameter, loaded_weight: torch.Tensor, shard_id: str) -> None:
+        offset = {"q": 0, "k": 4, "v": 8}[shard_id]
+        param.data[offset : offset + 4].copy_(loaded_weight)
 
     qkv.weight_scale.weight_loader = scale_loader
     grouped_scale = torch.arange(24, dtype=torch.float32).reshape(12, 2)

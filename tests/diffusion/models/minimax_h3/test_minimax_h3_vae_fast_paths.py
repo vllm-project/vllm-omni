@@ -187,9 +187,8 @@ def test_vae_compile_allowed_priority(enforce_eager, supports_inductor, expected
 
 def test_pipeline_passes_the_compile_decision_to_the_vae():
     """The ctor default is False, so the gate only means anything if the
-    pipeline actually passes it. Pin the one production construction site:
-    ``allow_decoder_compile=vae_compile_allowed(bool(od_config.enforce_eager),
-    current_omni_platform)``. Deleting the keyword or the call turns this red.
+    pipeline actually passes it. Unified skips constructor-time compilation.
+    Legacy must pass the platform and eager decision to vae_compile_allowed.
     The site may call the class directly or bind it with ``partial`` (the
     file-backed path builds the VAEs per stage from that factory).
     Source-level: importing the pipeline module needs the full serving stack.
@@ -212,6 +211,10 @@ def test_pipeline_passes_the_compile_decision_to_the_vae():
     keywords = {kw.arg: kw.value for kw in calls[0].keywords}
     assert "allow_decoder_compile" in keywords, "pipeline no longer passes the compile decision"
     value = keywords["allow_decoder_compile"]
+    assert isinstance(value, ast.IfExp), ast.unparse(value)
+    assert ast.unparse(value.test) == "self._unified_weights"
+    assert isinstance(value.body, ast.Constant) and value.body.value is False
+    value = value.orelse
     assert isinstance(value, ast.Call), ast.unparse(value)
     assert (getattr(value.func, "id", None) or getattr(value.func, "attr", None)) == "vae_compile_allowed"
     assert [ast.unparse(a) for a in value.args] == ["bool(od_config.enforce_eager)", "current_omni_platform"]

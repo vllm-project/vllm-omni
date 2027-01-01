@@ -170,7 +170,7 @@ def test_pipeline_controlnet_checks_checkpoint_quantization_before_model_constru
     (model_path / "model_index.json").write_text(
         json.dumps({"_minimax_h3": {"partition": task_type, "tasks": [task_type]}})
     )
-    metadata = (
+    metadata: dict[str, object] = (
         {"quantization_config": {"quant_method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"}}
         if checkpoint_quantization == "c7"
         else {}
@@ -220,7 +220,7 @@ def test_pipeline_controlnet_checks_checkpoint_quantization_before_model_constru
         assert dit.call_args.kwargs["quant_config"] is None
 
 
-_WeightCall = tuple[str, torch.Tensor, tuple[int, ...]]
+_WeightCall = tuple[str, torch.Tensor, tuple[int | str, ...]]
 
 
 def _native_model():
@@ -238,7 +238,7 @@ def _native_model():
 def _target(module: nn.Module, field: str, value: torch.Tensor, calls: list[_WeightCall]) -> None:
     param = nn.Parameter(torch.empty_like(value), requires_grad=False)
 
-    def loader(param: nn.Parameter, weight: torch.Tensor, *shard: int) -> None:
+    def loader(param: nn.Parameter, weight: torch.Tensor, *shard: int | str) -> None:
         del param
         calls.append((field, weight.clone(), shard))
 
@@ -259,10 +259,14 @@ def test_native_qkv_scales_follow_weight_rows_and_smooth_keeps_input_order():
         _target(model.blocks[0].attn.qkv_proj, field, value, calls)
     loaded = model.load_weights((f"blocks.0.attn.qkv_proj.{field}", value) for field, value in values.items())
     assert len(loaded) == len(values)
-    for field, value, shard in calls:
-        expected = values[field] if field == "mul_scale" else values[field][[0, 3, 1, 4, 2, 5]]
-        torch.testing.assert_close(value, expected)
-        assert shard == ()
+    for field in ("weight", "weight_scale", "weight_dual_scale"):
+        parts = [(shard, tensor) for name, tensor, shard in calls if name == field]
+        assert [shard for shard, _ in parts] == [("q",), ("k",), ("v",)]
+        for index, (_, tensor) in enumerate(parts):
+            torch.testing.assert_close(tensor, values[field][index::3])
+    assert len(calls) == 10
+    assert calls[-1][0] == "mul_scale" and calls[-1][2] == ()
+    torch.testing.assert_close(calls[-1][1], values["mul_scale"])
 
 
 def test_native_fc1_scales_split_gate_up_and_smooth_is_replicated():

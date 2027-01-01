@@ -7,6 +7,9 @@ must use the same backend.
 
 ## Unified weight management
 
+Native MiniMax H3 (FL2VA) supports unified loading and CPU offload. See the
+[H3 launch example](../../../recipes/MiniMaxAI/MiniMax-H3.md#two-gpus-with-unified-weight-management).
+
 Set `--weight-backend unified` and choose a preset with `--diffusion-offload`
 or supply JSON with `--diffusion-offload-policy`. Python and stage YAML use
 `weight_backend`, `diffusion_offload` and `diffusion_offload_policy`.
