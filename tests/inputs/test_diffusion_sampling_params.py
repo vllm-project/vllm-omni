@@ -10,7 +10,9 @@ from dataclasses import asdict
 from typing import Any
 
 import msgspec
+import numpy as np
 import pytest
+import torch
 from vllm.sampling_params import SamplingParams
 
 from vllm_omni.diffusion.attention.schedule import InvalidAttentionScheduleError
@@ -211,12 +213,123 @@ def test_from_params_accepts_equal_duplicate_extra_args() -> None:
     [
         (1, 2),
         (True, 1),
+        (1, True),
+        (False, 0),
+        (float("nan"), float("nan")),
     ],
 )
 def test_from_params_rejects_conflicting_extra_args(nested_val: Any, flat_val: Any) -> None:
     params = _sampling_params(extra_args={"extra_args": {"custom": nested_val}, "custom": flat_val})
 
     with pytest.raises(ValueError, match="conflicting 'custom' values"):
+        OmniDiffusionSamplingParams.from_params(params)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "same_tensor",
+        "equal_tensors",
+        "same_nan_tensor",
+        "equal_scalar_tensors",
+        "equal_empty_tensors",
+        "same_ndarray",
+        "equal_ndarrays",
+        "same_nan_ndarray",
+    ],
+)
+def test_from_params_accepts_equal_duplicate_tensor_and_array_extra_args(kind: str) -> None:
+    same_object = kind in {"same_tensor", "same_nan_tensor", "same_ndarray", "same_nan_ndarray"}
+    if kind == "same_tensor":
+        nested_val: Any = torch.zeros((1, 4, 32), dtype=torch.float32)
+        flat_val: Any = nested_val
+    elif kind == "equal_tensors":
+        nested_val = torch.zeros((1, 4, 32), dtype=torch.float32)
+        flat_val = torch.zeros((1, 4, 32), dtype=torch.float32)
+    elif kind == "same_nan_tensor":
+        nested_val = torch.tensor([1.0, float("nan")], dtype=torch.float32)
+        flat_val = nested_val
+    elif kind == "equal_scalar_tensors":
+        nested_val = torch.tensor(1.5, dtype=torch.float32)
+        flat_val = torch.tensor(1.5, dtype=torch.float32)
+    elif kind == "equal_empty_tensors":
+        nested_val = torch.empty((0, 4), dtype=torch.float32)
+        flat_val = torch.empty((0, 4), dtype=torch.float32)
+    elif kind == "same_ndarray":
+        nested_val = np.zeros((2, 3), dtype=np.float32)
+        flat_val = nested_val
+    elif kind == "same_nan_ndarray":
+        nested_val = np.array([1.0, np.nan], dtype=np.float32)
+        flat_val = nested_val
+    else:
+        nested_val = np.zeros((2, 3), dtype=np.float32)
+        flat_val = np.zeros((2, 3), dtype=np.float32)
+
+    if same_object:
+        assert nested_val is flat_val
+    else:
+        assert nested_val is not flat_val
+
+    nested = {"noise": nested_val}
+    params = _sampling_params(extra_args={"extra_args": nested, "noise": flat_val})
+
+    converted = OmniDiffusionSamplingParams.from_params(params)
+
+    result = converted.extra_args["noise"]
+    if isinstance(flat_val, torch.Tensor):
+        assert isinstance(result, torch.Tensor)
+        assert result.shape == flat_val.shape
+        assert result.dtype == flat_val.dtype
+        assert result.device == flat_val.device
+        if same_object:
+            assert result is nested_val
+        else:
+            assert result is flat_val
+            assert result is not nested_val
+            assert torch.equal(result, nested_val)
+    else:
+        assert isinstance(result, np.ndarray)
+        assert result.shape == flat_val.shape
+        assert result.dtype == flat_val.dtype
+        if same_object:
+            assert result is nested_val
+        else:
+            assert result is flat_val
+            assert result is not nested_val
+            assert np.array_equal(result, nested_val)
+    assert list(nested.keys()) == ["noise"]
+    assert nested["noise"] is nested_val
+
+
+@pytest.mark.parametrize(
+    ("nested_val", "flat_val"),
+    [
+        (torch.zeros((1, 4, 32), dtype=torch.float32), torch.ones((1, 4, 32), dtype=torch.float32)),
+        (torch.zeros((1, 4, 32), dtype=torch.float32), torch.zeros((1, 4, 16), dtype=torch.float32)),
+        (torch.tensor([1, 2], dtype=torch.int64), torch.tensor([1, 2], dtype=torch.float32)),
+        (torch.tensor([True, False]), torch.tensor([1, 0], dtype=torch.int64)),
+        (torch.empty((2,), device="meta"), torch.empty((2,), device="cpu")),
+        (torch.empty((2,), device="meta"), torch.empty((2,), device="meta")),
+        (
+            torch.tensor([1.0, float("nan")], dtype=torch.float32),
+            torch.tensor([1.0, float("nan")], dtype=torch.float32),
+        ),
+        (torch.tensor(1.0, dtype=torch.float32), torch.tensor(2.0, dtype=torch.float32)),
+        (torch.empty((0, 4), dtype=torch.float32), torch.empty((0, 3), dtype=torch.float32)),
+        (torch.tensor([1.0, 2.0], dtype=torch.float32), 1),
+        (torch.tensor([1.0, 2.0], dtype=torch.float32), [1.0, 2.0]),
+        (torch.tensor([1.0, 2.0], dtype=torch.float32), None),
+        (torch.tensor(1, dtype=torch.int64), 1),
+        (torch.tensor(True), True),
+        (np.zeros((2, 3), dtype=np.float32), np.ones((2, 3), dtype=np.float32)),
+        (np.array([True, False]), np.array([1, 0], dtype=np.int64)),
+        (np.array([1.0, 2.0], dtype=np.float32), [1.0, 2.0]),
+    ],
+)
+def test_from_params_rejects_conflicting_tensor_and_array_extra_args(nested_val: Any, flat_val: Any) -> None:
+    params = _sampling_params(extra_args={"extra_args": {"noise": nested_val}, "noise": flat_val})
+
+    with pytest.raises(ValueError, match="conflicting 'noise' values in extra_args"):
         OmniDiffusionSamplingParams.from_params(params)
 
 

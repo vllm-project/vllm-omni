@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, TypeAlias, TypeVar, cast
 
 import msgspec
+import numpy as np
 import torch
 from typing_extensions import NotRequired, TypedDict
 from vllm.inputs import EmbedsPrompt, PromptType, TextPrompt, TokensPrompt
@@ -475,10 +476,8 @@ class OmniDiffusionSamplingParams:
                     mapped["extra_args"] = extra
                 elif isinstance(existing_extra, Mapping):
                     for key, value in extra.items():
-                        if key in existing_extra:
-                            existing_val = existing_extra[key]
-                            if isinstance(existing_val, bool) != isinstance(value, bool) or existing_val != value:
-                                raise ValueError(f"conflicting {key!r} values in extra_args")
+                        if key in existing_extra and not _extra_args_values_equal(existing_extra[key], value):
+                            raise ValueError(f"conflicting {key!r} values in extra_args")
                     mapped["extra_args"] = {**existing_extra, **extra}
                 else:
                     raise TypeError(
@@ -508,6 +507,40 @@ class OmniDiffusionSamplingParams:
         elif lora_request is not None and not isinstance(lora_request, LoRARequest):
             params["lora_request"] = msgspec.convert(lora_request, LoRARequest)
         return cls(**params)
+
+
+def _extra_args_values_equal(existing_val: Any, value: Any) -> bool:
+    """Compare duplicate ``extra_args`` values safely without evaluating tensors/arrays as bool."""
+    if isinstance(existing_val, bool) != isinstance(value, bool):
+        return False
+    if existing_val is value:
+        return True
+    existing_is_tensor = isinstance(existing_val, torch.Tensor)
+    value_is_tensor = isinstance(value, torch.Tensor)
+    if existing_is_tensor or value_is_tensor:
+        if not (existing_is_tensor and value_is_tensor):
+            return False
+        if (
+            existing_val.shape != value.shape
+            or existing_val.dtype != value.dtype
+            or existing_val.device != value.device
+            or existing_val.layout != value.layout
+            or existing_val.layout != torch.strided
+            or existing_val.is_meta
+            or existing_val.is_nested
+            or value.is_nested
+        ):
+            return False
+        return bool(torch.equal(existing_val, value))
+    existing_is_array = isinstance(existing_val, np.ndarray)
+    value_is_array = isinstance(value, np.ndarray)
+    if existing_is_array or value_is_array:
+        if not (existing_is_array and value_is_array):
+            return False
+        if existing_val.shape != value.shape or existing_val.dtype != value.dtype:
+            return False
+        return bool(np.array_equal(existing_val, value))
+    return bool(existing_val == value)
 
 
 # Request schedule fields that extra_args may carry, with the parser for each.
