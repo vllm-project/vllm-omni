@@ -204,6 +204,23 @@ whole reply waits for the Thinker. It also drops the Talker's 50-code floor for
 every request, non-streaming ones included, so short replies sound different
 from `minicpmo_4_5_turn.yaml`.
 
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_turn_chunked.yaml \
+  --chat-template vllm_omni/transformers_utils/chat_templates/minicpmo45_native.jinja \
+  --chat-template-content-format openai
+
+curl -N http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openbmb/MiniCPM-o-4_5",
+    "messages": [{"role": "user", "content": "Tell me a short story about a lighthouse keeper."}],
+    "modalities": ["text", "audio"],
+    "stream": true,
+    "chat_template_kwargs": {"use_tts_template": true}
+  }'
+```
+
 Its Talker has 16 GiB of KV, 12 GiB more than `minicpmo_4_5_turn.yaml`, so 64
 long replies fit at once. On a smaller GPU lower `max_num_seqs` and
 `kv_cache_memory_bytes` of stage 1 together (256 MiB per request); a request
