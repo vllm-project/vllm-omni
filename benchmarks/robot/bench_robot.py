@@ -418,6 +418,25 @@ def non_negative_float(text: str) -> float:
     return value
 
 
+def non_negative_int(text: str) -> int:
+    """Argument type for counts, ids and seeds: an integer >= 0."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 0, got {text!r}")
+    return value
+
+
+def positive_int(text: str) -> int:
+    """Argument type for counts that must not be empty: an integer >= 1."""
+    value = non_negative_int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1, got {text!r}")
+    return value
+
+
 def npz_path(text: str) -> str:
     """Argument type for ``--save-actions``: a path with a name before its
     ``.npz`` suffix, so the file that is replaced is the file that is written."""
@@ -465,24 +484,29 @@ def make_parser() -> argparse.ArgumentParser:
         "--num-robots", type=parse_robot_counts, default=[1], help="Robot counts to sweep, e.g. 1,2,4,8."
     )
     workload.add_argument(
-        "--robot-offset", type=int, default=0, help="First robot id (to replay one robot's stream alone)."
+        "--robot-offset",
+        type=non_negative_int,
+        default=0,
+        help="First robot id (to replay one robot's stream alone).",
     )
-    workload.add_argument("--num-requests", type=int, default=50, help="Timed inferences per robot.")
-    workload.add_argument("--warmup", type=int, default=3, help="Untimed inferences per robot before timing.")
+    workload.add_argument("--num-requests", type=positive_int, default=50, help="Timed inferences per robot.")
+    workload.add_argument(
+        "--warmup", type=non_negative_int, default=3, help="Untimed inferences per robot before timing. 0 = none."
+    )
     workload.add_argument(
         "--episode-length",
-        type=int,
+        type=non_negative_int,
         default=0,
         help="Inferences per episode; robots reset their session in between. 0 = one episode.",
     )
     workload.add_argument(
         "--seed",
-        type=int,
+        type=non_negative_int,
         default=None,
         help="Seed observations and send a per-request seed, so runs can be compared.",
     )
     workload.add_argument("--prompt", default=None, help="Instruction text (default: the profile's).")
-    workload.add_argument("--state-dim", type=int, default=None, help="Override the profile's state width.")
+    workload.add_argument("--state-dim", type=positive_int, default=None, help="Override the profile's state width.")
     workload.add_argument("--static-obs", action="store_true", help="Reuse one observation per robot.")
     workload.add_argument(
         "--request-timeout",

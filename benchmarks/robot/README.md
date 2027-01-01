@@ -62,6 +62,14 @@ robot at once and be counted as late replies.
 
 ## Examples
 
+The client needs the `websockets` package, which a normal vLLM-Omni install
+does not declare (the `dev` extra does). `--list-profiles` and `--compare` work
+without it.
+
+```bash
+pip install websockets
+```
+
 Start a server, e.g. π0.5:
 
 ```bash

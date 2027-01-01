@@ -509,11 +509,19 @@ def test_text_frame_refusal_aborts_with_the_message():
 @pytest.mark.parametrize(
     ("flag", "value"),
     [("--keepalive-s", "-1"), ("--request-timeout", "-1"), ("--cooldown", "-1"), ("--slo-ms", "nan"),
-     ("--slo-ms", "-5"), ("--max-miss-rate", "1.5")],
+     ("--slo-ms", "-5"), ("--max-miss-rate", "1.5"), ("--seed", "-1"), ("--robot-offset", "-1"), ("--seed", "1.5"),
+     ("--num-requests", "0"), ("--num-requests", "-1"), ("--warmup", "-1"), ("--episode-length", "-1"),
+     ("--state-dim", "0")],
 )  # fmt: skip
 def test_bad_numbers_are_rejected(flag, value):
     with pytest.raises(SystemExit):
         bench_robot.make_parser().parse_args(["--profile", "pi05", flag, value])
+
+
+@pytest.mark.parametrize("flag", ["--seed", "--robot-offset", "--warmup", "--episode-length"])
+def test_zero_is_accepted_where_it_has_a_meaning(flag):
+    args = bench_robot.make_parser().parse_args(["--profile", "pi05", flag, "0"])
+    assert getattr(args, flag.strip("-").replace("-", "_")) == 0
 
 
 DENSE = {"action_horizon": HORIZON, "action_dim": DIM}
