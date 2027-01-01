@@ -228,6 +228,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
+    enable_whisper_paged_kv: bool
     use_v2_model_runner: bool
     supports_native_mrv2_data_plane: bool
     supports_duplex_mrv2: bool
@@ -364,6 +365,7 @@ class _StageEngineValues:
     diffusion: _DiffusionEngineOverrides
     compilation_config: Mapping[str, Any] | VllmCompilationConfig | None
     compilation_config_overridden: bool
+    speculative_config_overridden: bool
     kernel_config: Mapping[str, Any] | KernelConfig | None
     profiler_config: Mapping[str, Any] | VllmProfilerConfig | None
     speculative_config: Mapping[str, Any] | VllmSpeculativeConfig | None
@@ -688,6 +690,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     active_stream_window: int = Field(default=0, ge=0)
     session_mode: str = "turn"
     duplex_max_sessions: int = Field(default=1, ge=1)
+    enable_whisper_paged_kv: bool = False
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
@@ -718,6 +721,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     scheduling_metadata_adapter: str | None = None
     scheduler_window_policy: str | None = None
     supports_local_pd_rotation: bool = False
+    supports_parallel_graph_warmup: bool = False
     # Upstream ModelConfig inputs that users pass as global CLI flags.
     served_model_name: str | list[str] | None = None
     allowed_local_media_path: str | None = None
@@ -1130,6 +1134,8 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     dlo_use_allgather: bool = True
     dlo_chunk_size_mb: int = Field(default=64, gt=0, strict=True)
     dlo_resident_layers: int = Field(default=0, ge=0)
+    mh_moe_num_head_groups: int = Field(default=0, ge=0)
+    mh_moe_prefetch_overlap_layers: int = Field(default=0, strict=True)
     host_weight_runtime_mode: Literal["disabled", "preferred", "required"] = "disabled"
     host_weight_runtime_root: str | None = None
     dlo_host_registration_limit_gib: float = Field(default=0.0, ge=0)
@@ -1733,6 +1739,7 @@ _DIFFUSION_ENGINE_ADAPTER_METADATA_FIELDS = frozenset(
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
         "supports_local_pd_rotation",
+        "supports_parallel_graph_warmup",
         "session_mode",
     }
 )
@@ -1972,6 +1979,16 @@ def _stage_engine_values(
         scheduler_engine_fields = _SCHEDULER_ENGINE_FIELDS
         runtime_engine_fields = _RUNTIME_ENGINE_FIELDS - {"additional_config"}
         lora_engine_fields = frozenset()
+
+    def explicitly_configured(option: str) -> bool:
+        if stage_cli_overrides and option in stage_cli_overrides:
+            return True
+        return (
+            deploy is not None
+            and pipeline is not None
+            and deploy.has_explicit_stage_option(topology.stage_id, option, pipeline.default_deploy_config_name)
+        )
+
     return _StageEngineValues(
         quantization=cast(
             _QuantizationEngineOverrides,
@@ -1997,7 +2014,8 @@ def _stage_engine_values(
         lora=cast(_LoRAEngineOverrides, _select_engine_overrides(engine, lora_engine_fields)),
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
-        compilation_config_overridden=bool(stage_cli_overrides and "compilation_config" in stage_cli_overrides),
+        compilation_config_overridden=explicitly_configured("compilation_config"),
+        speculative_config_overridden=explicitly_configured("speculative_config"),
         kernel_config=_copy_value(engine.get("kernel_config")),
         profiler_config=_copy_value(engine.get("profiler_config")),
         # Same category as the other vLLM config objects above: pass it through
@@ -2073,6 +2091,10 @@ class BaseVllmOmniStageConfig:
     @property
     def compilation_config_overridden(self) -> bool:
         return getattr(self, "_compilation_config_overridden", False)
+
+    @property
+    def speculative_config_overridden(self) -> bool:
+        return getattr(self, "_speculative_config_overridden", False)
 
     @property
     def stage_id(self) -> int:
@@ -2399,6 +2421,7 @@ def _build_stage_config(
         ),
     )
     object.__setattr__(stage, "_compilation_config_overridden", engine.compilation_config_overridden)
+    object.__setattr__(stage, "_speculative_config_overridden", engine.speculative_config_overridden)
     return stage
 
 
@@ -2430,6 +2453,7 @@ def _build_model_config(
     kwargs["scheduling_metadata_adapter"] = topology.scheduling_metadata_adapter
     kwargs["scheduler_window_policy"] = topology.scheduler_window_policy
     kwargs["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(topology)
+    kwargs["supports_parallel_graph_warmup"] = pipeline.allows_parallel_graph_warmup(topology)
     if "model_arch" not in kwargs:
         kwargs["model_arch"] = topology.model_arch or pipeline.model_arch or None
     if "trust_remote_code" not in kwargs and deploy.trust_remote_code is not None:

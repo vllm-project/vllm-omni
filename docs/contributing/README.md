@@ -19,7 +19,7 @@ source .venv/bin/activate
 vLLM-Omni is quickly evolving, please see the [installation guide](../getting_started/installation/README.md) for details. It's recommended to build from source to provide the latest development environment.
 
 !!! tip
-    This source checkout requires Python 3.11 to 3.14, matching vLLM 0.35. We recommend developing with Python 3.12 to match our CI environment.
+    This source checkout requires Python 3.11 to 3.14, matching vLLM 0.36. We recommend developing with Python 3.12 to match our CI environment.
 
 ### Adding a new model to vLLM-Omni
 
@@ -112,6 +112,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
 | `check-buildkite` | Buildkite schema, CUDA step dependencies and hardware limits, and source dependency registry references | runs |
 | `sync-example-docs` | Regenerates `docs/user_guide/examples/` and the `User Guide -> Examples` nav block from `examples/`, stages the pages it wrote, and removes a page whose example is gone. With nothing staged under `examples/`, it rejects a staged edit of a generated page or of that nav block | runs, over the index only — a no-op on a clean checkout, see `--check` above |
+| `check-environment-variables` | Statically resolvable `os.getenv` / `os.environ` accesses in `vllm_omni/` are classified in `environment_variable_inventory.py`, transitional rows remain referenced, and `PUBLIC_OMNI` variables are documented | runs |
 
 CUDA Ready and Merge jobs must not newly target B200 through a hardware
 preset or inferred pytest markers. Outside AMD's separate pipeline flow, new

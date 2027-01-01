@@ -97,7 +97,7 @@ def _make_talker(*, k_step_frames: int, scripted_samples: list[int]):
         # bare-tensor fallback the old stub used to hit has been removed
         # (review follow-up).
         device_state = make_device_state(codes, step=step, max_tokens=max_tokens, finished=False)
-        return codec_sample_result(device_state, torch.tensor(next(queue), dtype=torch.long), eos_token_id=_EOS_ID)
+        return codec_sample_result(device_state, codes.new_tensor(next(queue), dtype=torch.long), eos_token_id=_EOS_ID)
 
     model._sample_audio_code_greedy = _greedy
     return model
@@ -1407,6 +1407,112 @@ def test_native_kstep_condition_ceiling_crops_each_history_before_fallback():
     assert states["b"]["codes"].tolist() == [21, 22, 40, 41, 42, 43]
     assert model._request_codec_history["a"] == [11, 30, 31]
     assert states["a"]["step"] == 5 and states["b"]["step"] == 8
+
+
+def test_turn_drafting_accepts_pending_first_frame_only_for_the_live_request():
+    model, states, _ = _cuda_prepare_stub()
+    ready = MiniCPMO45OmniTTSForConditionalGeneration.kstep_rows_ready.__get__(model)
+    states["a"]["step"] = 0
+    assert not ready(["a", "b"])
+    # No event or host tensor is available to synchronize during drafting.
+    model._cuda_kstep_pending = (None, None, 1, [states["a"]], ["a"], (), (), (), 0)
+    assert ready(["a", "b"])
+    assert states["a"]["step"] == 0
+    assert not ready(["a", "missing"])
+    model._deferred_cleanup_ids = {"a"}
+    assert not ready(["a"])
+    model._deferred_cleanup_ids.clear()
+    states["a"] = dict(states["a"])
+    assert not ready(["a"])
+
+
+def test_turn_prefill_reuses_decode_prelude_and_pinned_storage(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import _cuda_kstep_pinned_buffer
+
+    model, _, prepare = _cuda_prepare_stub()
+    model._codec_fused_prelude = True
+    model._warmed_codec_prelude = (torch.device("cpu"), _EOS_ID)
+    assert prepare()._native_prelude_eos == _EOS_ID
+    assert prepare(("a",))._native_prelude_eos == _EOS_ID
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *shape, dtype, pin_memory: empty(*shape, dtype=dtype))
+    full = _cuda_kstep_pinned_buffer(model, 1, 4)
+    narrow = _cuda_kstep_pinned_buffer(model, 1, 2)
+    assert narrow.shape == (1, 2, 3)
+    assert narrow.data_ptr() == full.data_ptr()
+
+
+@pytest.mark.parametrize("history_source", ["state", "accumulated"])
+def test_turn_prefill_batch_commits_one_sample_per_request(history_source):
+    model, states, _ = _cuda_prepare_stub()
+    model._codec_repetition_penalty = 1.5
+    del model._request_codec_history["a"]
+    states["a"]["step"] = 1
+    row: dict = {"request_id": "a"}
+    if history_source == "state":
+        states["a"]["codes"] = torch.tensor([37])
+    else:
+        row["audio_codes"] = {"accumulated": torch.tensor([37])}
+    cls = MiniCPMO45OmniTTSForConditionalGeneration
+    model.prepare_cuda_kstep = cls.prepare_cuda_kstep.__get__(model)
+    model.commit_cuda_kstep = cls.commit_cuda_kstep.__get__(model)
+    hidden = torch.zeros(6, 8)
+    logits = torch.zeros(2, _NUM_AUDIO_TOKENS)
+    logits[:, 37] = 10
+    logits[:, 42] = 9
+    kwargs = {
+        "model_intermediate_buffer": [{"request_id": "b"}, row],
+        "request_token_spans": [(0, 5), (5, 6)],
+    }
+    output = cls._sample_turn_prefill_batch(model, hidden, logits, kwargs)
+    assert output.text_hidden_states is hidden
+    assert kwargs["request_token_spans"] == [(0, 5), (5, 6)]
+    assert [states[r]["last_code"] for r in ("b", "a")] == [37, 42]
+    assert row["audio_codes"]["accumulated"].tolist() == [37, 42]
+    assert [states[r]["step"] for r in ("b", "a")] == [5, 2]
+    assert model._request_codec_history == {"a": [42], "b": [22, 37]}
+    kwargs["request_sample_eligible"] = [False, True]
+    assert cls._sample_turn_prefill_batch(model, hidden, logits, kwargs) is None
+    assert [states[r]["step"] for r in ("b", "a")] == [5, 2]
+
+
+@pytest.mark.parametrize("history_source", ["state", "accumulated"])
+@pytest.mark.parametrize(("device", "fused"), [("cpu", False), ("cuda", False), ("cuda", True)])
+def test_turn_prefill_preserves_seed_across_per_row_step(history_source, device, fused):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    model = _make_talker(k_step_frames=8, scripted_samples=[43]).to(device)
+    model._codec_fused_prelude = fused
+    model._codec_repetition_penalty = 1.5
+    model._codec_top_k, model._codec_top_p = 0, 1.0
+    state: dict = {"step": 1}
+    model._request_audio_states["r1"] = state
+    row: dict = {"request_id": "r1"}
+    if history_source == "state":
+        state["codes"] = torch.tensor([37])
+    else:
+        row["audio_codes"] = {"accumulated": torch.tensor([37])}
+    logits = torch.zeros(2, _NUM_AUDIO_TOKENS, device=device)
+    logits[:, [37, 42, 43, 44]] = logits.new_tensor([10.0, 9.0, 8.0, 7.5])
+
+    def mixed(peer):
+        kwargs = {
+            "model_intermediate_buffer": [{"request_id": peer}, row],
+            "request_token_spans": [(0, 5), (5, 6)],
+        }
+        assert model._sample_turn_prefill_batch(torch.zeros(6, 8, device=device), logits, kwargs) is not None
+        if device == "cuda":
+            assert model._request_audio_states[peer].get("step", 0) == 0
+            assert model.kstep_rows_ready([peer, "r1"])
+            model.flush_cuda_kstep_feedback()
+
+    mixed("first")
+    assert state["codes"].tolist() == [37, 42]
+    _frame_call(model, torch.zeros(1, 8, device=device))
+    assert state["codes"].tolist() == [37, 42, 43]
+    mixed("second")
+    assert state["codes"].tolist() == [37, 42, 43, 44]
+    assert model._request_codec_history["r1"] == [42, 43, 44]
 
 
 def test_cuda_kstep_bank_migrates_rows_without_host_refresh(monkeypatch):

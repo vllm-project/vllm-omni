@@ -199,3 +199,60 @@ if vllm_omni.AsyncOmni is None:
 """,
         timeout=180,
     )
+
+
+def test_duplex_encode_audio_without_pyav() -> None:
+    """A fresh audio-only worker must return the entire first PCM chunk."""
+    _assert_isolated_import_succeeds(
+        """
+import io
+import sys
+import wave
+
+sys.modules["av"] = None
+
+import numpy as np
+import pybase64
+
+from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio
+
+samples = np.zeros(2400, dtype=np.float32)
+encoded = encode_audio(samples, 24000, "pcm", None)
+assert isinstance(encoded, str)
+assert pybase64.b64decode(encoded, validate=True) == bytes(4800)
+assert "vllm_omni.entrypoints.openai.audio_utils_mixin" not in sys.modules
+
+encoded = encode_audio(np.array([-1.0, 0.0, 0.5], dtype=np.float32), 24000, "wav", None)
+assert isinstance(encoded, str)
+with wave.open(io.BytesIO(pybase64.b64decode(encoded, validate=True))) as wav:
+    assert wav.getframerate() == 24000
+    assert wav.readframes(wav.getnframes()) == np.array([-32768, 0, 16384], dtype="<i2").tobytes()
+assert "vllm_omni.entrypoints.openai.api_server" not in sys.modules
+""",
+        timeout=360,
+    )
+
+
+@pytest.mark.parametrize("first_export", ["build_async_omni", "OmniOpenAIServingChat"])
+def test_openai_package_lazy_exports_still_resolve(first_export: str) -> None:
+    pytest.importorskip("av", reason="The video server requires PyAV")
+    _assert_isolated_import_succeeds(
+        f"""
+import sys
+
+from vllm_omni.entrypoints import openai
+
+assert "vllm_omni.entrypoints.openai.api_server" not in sys.modules
+assert "vllm_omni.entrypoints.openai.serving_chat" not in sys.modules
+first = openai.{first_export}
+
+from vllm_omni.entrypoints.openai import api_server, serving_chat
+
+assert first is openai.{first_export}
+assert openai.build_async_omni is api_server.build_async_omni
+assert openai.omni_init_app_state is api_server.omni_init_app_state
+assert openai.omni_run_server is api_server.omni_run_server
+assert openai.OmniOpenAIServingChat is serving_chat.OmniOpenAIServingChat
+""",
+        timeout=360,
+    )
