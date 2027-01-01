@@ -185,13 +185,19 @@ def check_device_layout(
         )
 
 
-def _check_devices(runtime: dict[str, Any], cfg: OmniParallelConfig, *, role: RoleKey) -> None:
-    """Pre-spawn check on the strategy-derived snapshot (see :func:`check_device_layout`)."""
+def _check_devices(
+    engine_args: Mapping[str, Any],
+    runtime: dict[str, Any],
+    cfg: OmniParallelConfig,
+    *,
+    role: RoleKey,
+) -> None:
+    """Pre-spawn check using the stage's effective parallel layout (see :func:`check_device_layout`)."""
     check_device_layout(
         runtime.get("devices"),
-        tensor_parallel_size=cfg.tensor_parallel_size,
-        data_parallel_size=cfg.data_parallel_size,
-        pipeline_parallel_size=cfg.pipeline_parallel_size,
+        tensor_parallel_size=int(engine_args.get("tensor_parallel_size") or cfg.tensor_parallel_size),
+        data_parallel_size=int(engine_args.get("data_parallel_size") or cfg.data_parallel_size),
+        pipeline_parallel_size=int(engine_args.get("pipeline_parallel_size") or cfg.pipeline_parallel_size),
         num_replicas=int(runtime.get("num_replicas", 1) or 1),
         role=role,
     )
@@ -224,9 +230,11 @@ def _apply_to_stage(stage: Any, cfg: OmniParallelConfig, *, role: RoleKey, check
         if check_devices:
             check_device_layout(
                 stage.runtime_config.devices,
-                tensor_parallel_size=cfg.tensor_parallel_size,
-                data_parallel_size=cfg.data_parallel_size,
-                pipeline_parallel_size=cfg.pipeline_parallel_size,
+                tensor_parallel_size=int(getattr(parallel, "tensor_parallel_size", None) or cfg.tensor_parallel_size),
+                data_parallel_size=int(getattr(parallel, "data_parallel_size", None) or cfg.data_parallel_size),
+                pipeline_parallel_size=int(
+                    getattr(parallel, "pipeline_parallel_size", None) or cfg.pipeline_parallel_size
+                ),
                 num_replicas=int(stage.runtime_config.num_replicas or 1),
                 role=role,
             )
@@ -242,7 +250,7 @@ def _apply_to_stage(stage: Any, cfg: OmniParallelConfig, *, role: RoleKey, check
     if "stage_replica" in declared:
         _set_num_replicas(runtime, cfg.stage_replica_size, role=role)
     if check_devices:
-        _check_devices(runtime, cfg, role=role)
+        _check_devices(engine_args, runtime, cfg, role=role)
 
 
 def apply_strategy_specs(

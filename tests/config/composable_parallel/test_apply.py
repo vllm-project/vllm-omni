@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from vllm_omni.config.composable_parallel import (
@@ -16,6 +18,7 @@ from vllm_omni.config.composable_parallel import (
     TakeRank,
     apply_strategy_specs,
 )
+from vllm_omni.config.omni_config import OmniStageParallelConfig, OmniStageRuntimeConfig
 from vllm_omni.config.stage_config import StageConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -27,6 +30,31 @@ def _tp(size: int) -> StrategySpec:
 
 def _stage_replica(size: int, policy: str = "round_robin") -> StrategySpec:
     return StrategySpec("stage_replica", MeshAxisSpec("stage_replica", size), RouteByStage(policy), FanInByStage())
+
+
+def _structured_stage(
+    stage_id: int,
+    model_stage: str,
+    *,
+    tp: int | None = 1,
+    dp: int | None = 1,
+    pp: int | None = 1,
+    devices: str | None = None,
+    num_replicas: int = 1,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        stage_id=stage_id,
+        model_stage=model_stage,
+        parallel_config=OmniStageParallelConfig(
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
+            pipeline_parallel_size=pp,
+        ),
+        runtime_config=OmniStageRuntimeConfig(
+            devices=devices,
+            num_replicas=num_replicas,
+        ),
+    )
 
 
 def _stage(stage_id: int, model_stage: str, engine_args=None, runtime=None) -> StageConfig:
@@ -146,3 +174,70 @@ def test_conflicting_lb_policy_across_roles():
                 "code2wav": [_stage_replica(2, "least_queue")],
             },
         )
+
+
+@pytest.mark.parametrize("devices", ["0,1,2,3", "0,1,2,3,4,5,6,7"])
+def test_partial_strategy_validates_against_existing_yaml_parallel_size(devices: str):
+    stages = _qwen_stages()
+    stages[0].yaml_engine_args["tensor_parallel_size"] = 4
+    stages[0].yaml_runtime["devices"] = devices
+
+    apply_strategy_specs(stages, {"thinker": [_stage_replica(2)]})
+
+    assert stages[0].yaml_engine_args["tensor_parallel_size"] == 4
+    assert stages[0].yaml_runtime["num_replicas"] == 2
+
+
+def test_partial_strategy_rejects_device_count_inconsistent_with_existing_yaml_parallel_size():
+    # Effective world size is tp=4 (world=4), so with stage_replica=2 only 4 or 8
+    # devices are valid — 2 devices must be rejected rather than passing against
+    # the default tp=1 world size.
+    stages = _qwen_stages()
+    stages[0].yaml_engine_args["tensor_parallel_size"] = 4
+    stages[0].yaml_runtime["devices"] = "0,1"
+
+    with pytest.raises(StrategyApplyError, match="world size is 4"):
+        apply_strategy_specs(stages, {"thinker": [_stage_replica(2)]})
+
+
+def test_partial_strategy_validates_against_existing_structured_parallel_size():
+    valid_template = _structured_stage(0, "thinker", tp=4, devices="0,1,2,3")
+    apply_strategy_specs([valid_template], {"thinker": [_stage_replica(2)]})
+    assert valid_template.parallel_config.tensor_parallel_size == 4
+    assert valid_template.runtime_config.num_replicas == 2
+
+    valid_pool = _structured_stage(0, "thinker", tp=4, devices="0,1,2,3,4,5,6,7")
+    apply_strategy_specs([valid_pool], {"thinker": [_stage_replica(2)]})
+    assert valid_pool.runtime_config.num_replicas == 2
+
+    invalid = _structured_stage(0, "thinker", tp=4, devices="0,1")
+    with pytest.raises(StrategyApplyError, match="world size is 4"):
+        apply_strategy_specs([invalid], {"thinker": [_stage_replica(2)]})
+
+
+def test_partial_strategy_combines_declared_and_existing_structured_axes():
+    stage = _structured_stage(0, "thinker", tp=1, dp=2, devices="0,1,2,3")
+    apply_strategy_specs([stage], {"thinker": [_tp(2)]})
+    assert stage.parallel_config.tensor_parallel_size == 2
+    assert stage.parallel_config.data_parallel_size == 2
+
+
+@pytest.mark.parametrize(
+    ("engine_args", "devices"),
+    [
+        ({"tensor_parallel_size": 4}, "0,1,2,3"),
+        ({"data_parallel_size": 2}, "0,1,2,3"),
+        ({"pipeline_parallel_size": 2}, "0,1,2,3"),
+        ({"tensor_parallel_size": 2, "pipeline_parallel_size": 2}, "0,1,2,3"),
+    ],
+)
+def test_partial_strategy_validates_against_existing_yaml_parallel_axes(engine_args: dict[str, int], devices: str):
+    stages = _qwen_stages()
+    stages[0].yaml_engine_args.update(engine_args)
+    stages[0].yaml_runtime["devices"] = devices
+
+    apply_strategy_specs(stages, {"thinker": [_stage_replica(2)]})
+
+    for key, value in engine_args.items():
+        assert stages[0].yaml_engine_args[key] == value
+    assert stages[0].yaml_runtime["num_replicas"] == 2
