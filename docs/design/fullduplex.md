@@ -1793,7 +1793,13 @@ are unavailable measurements. Compare the same live owners across samples.
   storage, for example after shared context cache eviction. Weights, graph
   pools, processor internals, in-flight preprocessing, Python and NumPy
   buffers and allocator overhead are outside this measurement.
-- **Cost and release.** No background sampling or sample history is added.
+- **Cost and release.** The administrative RPC itself keeps no history.
+  With `duplex_session.collect_stats` enabled, MiniCPM-o 5.5 sessions use
+  the same RPC in a background task that waits 10 seconds between queries.
+  The ledger keeps up to 32 snapshots. The session manager attempts a final
+  report before emitting the close or expiry event.
+  See [session stats](../serving/realtime_duplex_api.md#session-lifecycle)
+  for timeout and cleanup semantics.
   A call scans active request keys, matching block tables and tensor roots
   plus shared cache metadata, without reading device values or copying
   tensors. Worker RPCs can queue behind execution and delay scheduling.
