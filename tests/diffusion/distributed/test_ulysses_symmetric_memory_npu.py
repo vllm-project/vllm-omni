@@ -22,6 +22,7 @@ import json
 import math
 import os
 import statistics
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ import torch.distributed as dist
 from vllm.triton_utils import tl, triton
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
 from vllm_omni.diffusion.distributed.ulysses_symmetric_memory_npu import _tile_offsets
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A2"}, num_cards=2)]
@@ -284,6 +286,35 @@ def test_production_symmetric_memory_subgroups(npu_world, topology, layout):
 
     try:
         with torch.inference_mode():
+            if layout == "contiguous":
+                direct_requested = (1 << 20) if is_slow_group else (2 << 20)
+                direct_ws = NPUUlyssesSymmetricMemory(direct_requested, group=sub_pg)
+                try:
+                    size_mismatch = int(
+                        direct_ws.capacity_bytes != (2 << 20) or direct_ws.allocation.numel() != (2 << 20)
+                    )
+                    size_failed = torch.tensor(size_mismatch, device=device)
+                    dist.all_reduce(size_failed, op=dist.ReduceOp.MAX)
+                    assert size_failed.item() == 0, (
+                        f"{topology}: direct subgroup capacity mismatch "
+                        f"(capacity={direct_ws.capacity_bytes}, alloc={direct_ws.allocation.numel()})"
+                    )
+                    direct_x = torch.randn(1, 16, divisible_heads(8), 64, device=device, dtype=torch.bfloat16)
+                    direct_actual = direct_ws(direct_x)
+                    direct_expected = SeqAllToAll4D.apply(sub_pg, direct_x, 2, 1, False)
+                    direct_equal = torch.equal(
+                        direct_actual.cpu().contiguous().view(torch.uint8),
+                        direct_expected.cpu().contiguous().view(torch.uint8),
+                    )
+                    parity_failed = torch.tensor(int(not direct_equal), device=device)
+                    dist.all_reduce(parity_failed, op=dist.ReduceOp.MAX)
+                    assert parity_failed.item() == 0, (
+                        f"{topology}: direct subgroup symmetric memory/HCCL output differs"
+                    )
+                finally:
+                    direct_ws.close()
+                dist.barrier()
+
             asym_seq = 4096 if is_slow_group else 64
             asym_heads = divisible_heads(24) if is_slow_group else divisible_heads(16)
             asym_dim = 128 if is_slow_group else 64
@@ -426,10 +457,11 @@ def test_production_symmetric_memory_subgroups(npu_world, topology, layout):
                         dist.destroy_process_group(bad_pg)
     finally:
         clear_a2a_permute_workspaces()
-        dist.barrier()
-        for g in groups:
-            if g is not dist.GroupMember.NON_GROUP_MEMBER:
-                dist.destroy_process_group(g)
+        if not isinstance(sys.exc_info()[1], DistributedExecutionError):
+            dist.barrier()
+            for g in groups:
+                if g is not dist.GroupMember.NON_GROUP_MEMBER:
+                    dist.destroy_process_group(g)
 
 
 @pytest.mark.skipif("LOCAL_RANK" not in os.environ, reason="Requires a scheduled multi-NPU torchrun job")

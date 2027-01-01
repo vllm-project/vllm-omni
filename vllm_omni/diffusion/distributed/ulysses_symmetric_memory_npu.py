@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
@@ -381,6 +382,14 @@ def _preflight_workspace(group: dist.ProcessGroup | None) -> _WorkspacePreflight
     )
 
 
+def _check_failed_init() -> None:
+    if _FAILED_INIT_KEY is not None:
+        raise DistributedExecutionError(
+            f"NPU symmetric memory Ulysses initialization previously failed for {_FAILED_INIT_KEY}; "
+            "retaining partial allocations and refusing standalone retry until process exit"
+        )
+
+
 class NPUUlyssesSymmetricMemory:
     """Owned outputs over one eager Ulysses symmetric-memory workspace.
 
@@ -396,6 +405,7 @@ class NPUUlyssesSymmetricMemory:
         *,
         _preflight: _WorkspacePreflight | None = None,
     ) -> None:
+        _check_failed_init()
         if _preflight is None and not dist.is_initialized():
             raise RuntimeError("Symmetric memory exchange requires an initialized process group")
         if capacity_bytes <= 0:
@@ -417,24 +427,27 @@ class NPUUlyssesSymmetricMemory:
         self.world = group_size
         self.rank = dist.get_rank(target_group)
         self.capacity_bytes = capacity_bytes
-        self.stream = torch.npu.current_stream(self.device)
-        # Use the same existing bindings as current_stream(), without rebuilding
-        # its Python Stream wrapper and resolving a generic accelerator device.
-        self._stream_key = self._npu._npu_getCurrentStream(self.device.index)
         self._barrier_all: Callable[[ctypes.c_void_p], None] = library.aclshmemx_barrier_all_on_stream
         self._barrier_team: Callable[[int, ctypes.c_void_p], int] | None = (
             library.aclshmemx_barrier_on_stream if not is_world else None
         )
         self._team = _ACLSHMEM_TEAM_WORLD
-        self._raw_stream = int(self.stream.npu_stream)
         self._plans: dict[tuple[bool, int], _ExchangePlan] = {}
         self._closed = False
         self._unusable = False
         self.allocation: Any = None
         self.handle: Any = None
         self.peer_ptrs: Any = None
+        global _FAILED_INIT_KEY
         try:
-            self.allocation = symm_mem.empty(capacity_bytes, dtype=torch.uint8, device=self.device)
+            self.stream = torch.npu.current_stream(self.device)
+            self._stream_key = self._npu._npu_getCurrentStream(self.device.index)
+            self._raw_stream = int(self.stream.npu_stream)
+            if not is_world:
+                cap_tensor = torch.tensor([capacity_bytes], dtype=torch.int64, device=self.device)
+                dist.all_reduce(cap_tensor, op=dist.ReduceOp.MAX)
+                self.capacity_bytes = int(cap_tensor.item())
+            self.allocation = symm_mem.empty(self.capacity_bytes, dtype=torch.uint8, device=self.device)
             self.handle = symm_mem.rendezvous(self.allocation, self.group_name)
             pointers = self.handle.buffer_ptrs
             if len(pointers) != self.world or any(ptr == 0 for ptr in pointers):
@@ -444,11 +457,13 @@ class NPUUlyssesSymmetricMemory:
                 assert team_spec is not None
                 self._team = _get_or_create_team(library, self.device, team_spec, group_ranks)
         except BaseException as exc:
+            if _FAILED_INIT_KEY is None:
+                _FAILED_INIT_KEY = (self.device, self.group_name)
             self._mark_unusable()
             if isinstance(exc, DistributedExecutionError):
                 raise
             raise DistributedExecutionError(
-                f"NPU symmetric memory Ulysses initialization failed after collective setup started ({exc}); "
+                f"NPU symmetric memory Ulysses initialization failed during stream or collective setup ({exc}); "
                 "retaining workspace storage until process exit"
             ) from exc
 
@@ -460,6 +475,9 @@ class NPUUlyssesSymmetricMemory:
     def _check_stream(self) -> None:
         if self._closed:
             raise RuntimeError("Symmetric memory workspace is closed")
+        if _FAILED_INIT_KEY is not None:
+            self._mark_unusable()
+            _check_failed_init()
         if self._unusable:
             raise DistributedExecutionError(
                 "Symmetric memory workspace lost synchronization or failed teardown; "
@@ -668,6 +686,9 @@ class NPUUlyssesSymmetricMemory:
         """Collectively complete peer reads before releasing staging memory."""
         if self._closed:
             return
+        if isinstance(sys.exc_info()[1], DistributedExecutionError):
+            self._mark_unusable()
+            return
         self._check_stream()
         try:
             self._fence()
@@ -712,12 +733,7 @@ def _get_workspace(
     subgroup-local HCCL exchange without risking an uncoordinated WORLD
     collective deadlock.
     """
-    global _FAILED_INIT_KEY
-    if _FAILED_INIT_KEY is not None:
-        raise DistributedExecutionError(
-            f"NPU symmetric memory Ulysses initialization previously failed for {_FAILED_INIT_KEY}; "
-            "refusing standalone retry until process exit"
-        )
+    _check_failed_init()
     for existing in _WORKSPACES.values():
         if existing._unusable:
             existing._check_stream()
@@ -741,21 +757,7 @@ def _get_workspace(
     # The first exchange may be a joint-only CFG prefill with zero image
     # tokens. Rendezvous still needs a positive symmetric allocation.
     capacity = max(64 << 20, ((required + (64 << 20) - 1) // (64 << 20)) * (64 << 20))
-    try:
-        if not preflight.is_world:
-            cap_tensor = torch.tensor([capacity], dtype=torch.int64, device=device)
-            dist.all_reduce(cap_tensor, op=dist.ReduceOp.MAX)
-            capacity = int(cap_tensor.item())
-        workspace = NPUUlyssesSymmetricMemory(capacity, group=group, _preflight=preflight)
-    except BaseException as exc:
-        if _FAILED_INIT_KEY is None:
-            _FAILED_INIT_KEY = key
-        if isinstance(exc, DistributedExecutionError):
-            raise
-        raise DistributedExecutionError(
-            f"NPU symmetric memory Ulysses collective initialization failed ({exc}); "
-            "refusing standalone retry until process exit"
-        ) from exc
+    workspace = NPUUlyssesSymmetricMemory(capacity, group=group, _preflight=preflight)
     _WORKSPACES[key] = workspace
     logger.info(
         "NPU symmetric memory Ulysses initialized (global_rank=%d, group=%s, group_rank=%d/%d, "
@@ -766,7 +768,7 @@ def _get_workspace(
         workspace.world,
         list(ranks),
         workspace._team,
-        capacity,
+        workspace.capacity_bytes,
     )
     return workspace
 
@@ -830,11 +832,12 @@ def _resolve_group(group_name: str, world_size: int) -> dist.ProcessGroup:
 
 def clear_ulysses_symmetric_memory_workspace() -> None:
     """Collectively release all cached workspaces before destroying process groups."""
-    if _FAILED_INIT_KEY is not None:
-        raise DistributedExecutionError(
-            f"NPU symmetric memory Ulysses initialization previously failed for {_FAILED_INIT_KEY}; "
-            "retaining partial allocations until exit"
-        )
+    if isinstance(sys.exc_info()[1], DistributedExecutionError):
+        for workspace in _WORKSPACES.values():
+            if not workspace._closed:
+                workspace._mark_unusable()
+        return
+    _check_failed_init()
     for workspace in _WORKSPACES.values():
         if workspace._unusable:
             workspace._check_stream()

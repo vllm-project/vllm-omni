@@ -327,6 +327,7 @@ def test_world_workspace_keeps_barrier_all_without_team_split(fake_npu_env):
 
     ws._fence()
     ws.close()
+    assert fake_npu_env.all_reduce_calls == []
     assert fake_npu_env.lib.calls == [
         ("barrier_all", 0xBEEF),
         ("barrier_all", 0xBEEF),
@@ -395,11 +396,19 @@ def test_distinct_subgroups_allocate_distinct_cached_teams(fake_npu_env):
     ]
 
 
-def test_non_strided_subgroup_rejected_before_allocation(fake_npu_env):
-    pg = fake_npu_env.make_group("bad", [0, 1, 5, 7])
-    with pytest.raises(ValueError, match="constant-stride"):
-        npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
-    assert fake_npu_env.alloc_calls == []
+def test_direct_subgroup_constructor_synchronizes_capacity_with_single_world_all_reduce(fake_npu_env):
+    pg = fake_npu_env.make_group("cfg1", [4, 5, 6, 7])
+    fake_npu_env.set_peer_capacity(128 << 20)
+
+    ws = npu_symm.NPUUlyssesSymmetricMemory(64 << 20, group=pg)
+    assert ws.capacity_bytes == 128 << 20
+    assert fake_npu_env.alloc_calls == [128 << 20]
+    assert len(fake_npu_env.all_reduce_calls) == 1
+    cap, op, group = fake_npu_env.all_reduce_calls[0]
+    assert cap == 64 << 20
+    assert op == npu_symm.dist.ReduceOp.MAX
+    assert group is None or group is fake_npu_env.world_group
+    ws.close()
 
 
 @pytest.mark.parametrize(
@@ -437,52 +446,340 @@ def test_subgroup_rejected_when_each_team_symbol_missing(fake_npu_env, with_spli
     assert fake_npu_env.alloc_calls == []
 
 
-def test_team_split_and_barrier_errors_propagate(fake_npu_env):
-    pg = fake_npu_env.make_group("sub", [4, 5, 6, 7])
-    fake_npu_env.set_lib(_FakeLibrary(split_rc=7))
-    with pytest.raises(DistributedExecutionError, match="aclshmem_team_split_strided failed") as split_exc:
-        npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
-    assert not isinstance(split_exc.value, Exception)
-    assert isinstance(split_exc.value.__cause__, RuntimeError)
-    assert len(npu_symm._RETAINED_WORKSPACES) == 1
-    assert npu_symm._RETAINED_WORKSPACES[0].allocation is not None
-    assert npu_symm._RETAINED_WORKSPACES[0].handle is not None
+def _assert_failed_init_blocks_retries(
+    fake_npu_env: _FakeNpuEnv,
+    *,
+    match: str,
+    groups: tuple[_FakeProcessGroup, ...],
+) -> None:
+    all_reduce_before = len(fake_npu_env.all_reduce_calls)
+    alloc_before = list(fake_npu_env.alloc_calls)
+    rendezvous_before = list(fake_npu_env.rendezvous_calls)
+    lib_calls_before = list(fake_npu_env.lib.calls)
+    small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
+    for pg in groups:
+        with pytest.raises(DistributedExecutionError, match=match):
+            npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
+        with pytest.raises(DistributedExecutionError, match=match):
+            npu_symm._get_workspace((small_tensor,), pg.group_name, len(pg.ranks))
+    with pytest.raises(DistributedExecutionError, match=match):
+        npu_symm.NPUUlyssesSymmetricMemory(4096)
+    with pytest.raises(DistributedExecutionError, match=match):
+        npu_symm.clear_ulysses_symmetric_memory_workspace()
+    assert len(fake_npu_env.all_reduce_calls) == all_reduce_before
+    assert fake_npu_env.alloc_calls == alloc_before
+    assert fake_npu_env.rendezvous_calls == rendezvous_before
+    assert fake_npu_env.lib.calls == lib_calls_before
 
-    fake_npu_env.set_lib(_FakeLibrary(barrier_rc=9))
-    ws = npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
-    with pytest.raises(RuntimeError, match="aclshmemx_barrier_on_stream failed"):
-        ws._fence()
 
-
-def test_partial_init_failure_after_rendezvous_is_fatal_and_blocks_standalone_retry(fake_npu_env):
-    fake_npu_env.make_group("cfg1", [4, 5, 6, 7])
+@pytest.mark.parametrize("entry_point", ["direct", "cached"])
+def test_team_split_failure_after_rendezvous_is_fatal_and_blocks_retries(fake_npu_env, entry_point):
+    pg1 = fake_npu_env.make_group("cfg1", [4, 5, 6, 7])
+    pg2 = fake_npu_env.make_group("cfg2", [1, 3, 5, 7])
     fake_npu_env.set_lib(_FakeLibrary(split_rc=7))
     small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
 
-    with pytest.raises(DistributedExecutionError, match="aclshmem_team_split_strided failed") as init_exc:
-        npu_symm._get_workspace((small_tensor,), "cfg1", 4)
-    assert not isinstance(init_exc.value, Exception)
-    assert isinstance(init_exc.value.__cause__, RuntimeError)
+    with pytest.raises(DistributedExecutionError, match="aclshmem_team_split_strided failed") as split_exc:
+        if entry_point == "direct":
+            npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg1)
+        else:
+            npu_symm._get_workspace((small_tensor,), "cfg1", 4)
+    assert not isinstance(split_exc.value, Exception)
+    assert isinstance(split_exc.value.__cause__, RuntimeError)
     assert (fake_npu_env.device, "cfg1") not in npu_symm._WORKSPACES
     assert npu_symm._FAILED_INIT_KEY == (fake_npu_env.device, "cfg1")
     assert len(npu_symm._RETAINED_WORKSPACES) == 1
     assert npu_symm._RETAINED_WORKSPACES[0].allocation is not None
     assert npu_symm._RETAINED_WORKSPACES[0].handle is not None
     assert len(fake_npu_env.all_reduce_calls) == 1
-    assert len(fake_npu_env.alloc_calls) == 1
+    expected_alloc = 4096 if entry_point == "direct" else (64 << 20)
+    assert fake_npu_env.alloc_calls == [expected_alloc]
     assert fake_npu_env.rendezvous_calls == ["cfg1"]
 
-    fake_npu_env.make_group("cfg2", [1, 3, 5, 7])
-    fake_npu_env.set_lib(_FakeLibrary(split_rc=0))
-    with pytest.raises(DistributedExecutionError, match="cfg1"):
+    fake_npu_env.set_lib(fake_npu_env.lib)
+    _assert_failed_init_blocks_retries(fake_npu_env, match="cfg1", groups=(pg1, pg2))
+
+
+def test_direct_all_reduce_failure_is_fatal_and_blocks_retries(fake_npu_env, monkeypatch):
+    pg = fake_npu_env.make_group("sub", [4, 5, 6, 7])
+    calls = 0
+
+    def failing_all_reduce(_tensor, op=None, group=None):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("world all_reduce failed")
+
+    monkeypatch.setattr(npu_symm.dist, "all_reduce", failing_all_reduce)
+    with pytest.raises(DistributedExecutionError, match="world all_reduce failed") as exc_info:
+        npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
+    assert not isinstance(exc_info.value, Exception)
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert npu_symm._FAILED_INIT_KEY == (fake_npu_env.device, "sub")
+    assert calls == 1
+    assert fake_npu_env.alloc_calls == []
+
+    small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        npu_symm._get_workspace((small_tensor,), "sub", 4)
+    assert calls == 1
+    assert fake_npu_env.alloc_calls == []
+
+
+def test_capacity_tensor_base_exception_is_fatal_and_blocks_retries(fake_npu_env, monkeypatch):
+    class _SentinelBaseError(BaseException):
+        pass
+
+    pg = fake_npu_env.make_group("sub", [4, 5, 6, 7])
+    sentinel = _SentinelBaseError("capacity tensor interrupted")
+    real_tensor = npu_symm.torch.tensor
+    tensor_calls = 0
+
+    def failing_tensor(data, *args, device=None, **kwargs):
+        nonlocal tensor_calls
+        tensor_calls += 1
+        raise sentinel
+
+    monkeypatch.setattr(npu_symm.torch, "tensor", failing_tensor)
+    with pytest.raises(DistributedExecutionError, match="capacity tensor interrupted") as exc_info:
+        npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
+    assert not isinstance(exc_info.value, Exception)
+    assert exc_info.value.__cause__ is sentinel
+    assert tensor_calls == 1
+    assert npu_symm._FAILED_INIT_KEY == (fake_npu_env.device, "sub")
+    assert len(npu_symm._RETAINED_WORKSPACES) == 1
+    assert npu_symm._RETAINED_WORKSPACES[0]._unusable is True
+    assert npu_symm._RETAINED_WORKSPACES[0].allocation is None
+    assert fake_npu_env.all_reduce_calls == []
+    assert fake_npu_env.alloc_calls == []
+    assert fake_npu_env.rendezvous_calls == []
+    assert fake_npu_env.lib.calls == []
+
+    monkeypatch.setattr(npu_symm.torch, "tensor", real_tensor)
+    _assert_failed_init_blocks_retries(fake_npu_env, match="sub", groups=(pg,))
+
+
+@pytest.mark.parametrize("failure_point", ["current_stream", "npu_stream"])
+def test_cold_cached_stream_setup_failure_is_fatal_and_blocks_retries(fake_npu_env, monkeypatch, failure_point):
+    pg1 = fake_npu_env.make_group("cfg1", [4, 5, 6, 7])
+    pg2 = fake_npu_env.make_group("cfg2", [1, 3, 5, 7])
+    small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
+    stream_err = RuntimeError(f"{failure_point} failed")
+    real_current_stream = fake_npu_env.npu_ns.current_stream
+
+    class _FailingStream:
+        @property
+        def npu_stream(self) -> int:
+            raise stream_err
+
+    if failure_point == "current_stream":
+
+        def failing_current_stream(_dev):
+            raise stream_err
+
+        monkeypatch.setattr(fake_npu_env.npu_ns, "current_stream", failing_current_stream)
+    else:
+        monkeypatch.setattr(fake_npu_env.npu_ns, "current_stream", lambda _dev: _FailingStream())
+
+    with pytest.raises(DistributedExecutionError, match=f"{failure_point} failed") as exc_info:
         npu_symm._get_workspace((small_tensor,), "cfg1", 4)
-    with pytest.raises(DistributedExecutionError, match="cfg1"):
-        npu_symm._get_workspace((small_tensor,), "cfg2", 4)
-    assert len(fake_npu_env.all_reduce_calls) == 1
-    assert len(fake_npu_env.alloc_calls) == 1
-    assert fake_npu_env.rendezvous_calls == ["cfg1"]
-    with pytest.raises(DistributedExecutionError, match="cfg1"):
+    assert not isinstance(exc_info.value, Exception)
+    assert exc_info.value.__cause__ is stream_err
+    assert (fake_npu_env.device, "cfg1") not in npu_symm._WORKSPACES
+    assert npu_symm._FAILED_INIT_KEY == (fake_npu_env.device, "cfg1")
+    assert len(npu_symm._RETAINED_WORKSPACES) == 1
+    assert npu_symm._RETAINED_WORKSPACES[0]._unusable is True
+    assert npu_symm._RETAINED_WORKSPACES[0].allocation is None
+    assert fake_npu_env.all_reduce_calls == []
+    assert fake_npu_env.alloc_calls == []
+    assert fake_npu_env.rendezvous_calls == []
+    assert fake_npu_env.lib.calls == []
+
+    monkeypatch.setattr(fake_npu_env.npu_ns, "current_stream", real_current_stream)
+    _assert_failed_init_blocks_retries(fake_npu_env, match="cfg1", groups=(pg1, pg2))
+
+
+def test_warm_world_cache_hit_blocked_after_failed_subgroup_init_before_clear(fake_npu_env, monkeypatch):
+    small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
+    ws_cached = npu_symm._get_workspace((small_tensor,), "world", 8)
+    assert ws_cached._unusable is False
+    pg_sub = fake_npu_env.make_group("sub", [4, 5, 6, 7])
+    cap_err = RuntimeError("subgroup capacity tensor failed")
+    real_tensor = npu_symm.torch.tensor
+
+    all_reduce_before = list(fake_npu_env.all_reduce_calls)
+    alloc_before = list(fake_npu_env.alloc_calls)
+    rendezvous_before = list(fake_npu_env.rendezvous_calls)
+    lib_calls_before = list(fake_npu_env.lib.calls)
+    sync_before = len(fake_npu_env.npu_ns.sync_calls)
+
+    monkeypatch.setattr(npu_symm.torch, "tensor", lambda *_a, **_k: (_ for _ in ()).throw(cap_err))
+    with pytest.raises(DistributedExecutionError, match="subgroup capacity tensor failed") as init_exc:
+        npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg_sub)
+    assert init_exc.value.__cause__ is cap_err
+    assert npu_symm._FAILED_INIT_KEY == (fake_npu_env.device, "sub")
+    assert ws_cached._unusable is False
+
+    monkeypatch.setattr(npu_symm.torch, "tensor", real_tensor)
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        npu_symm._get_workspace((small_tensor,), "world", 8)
+    assert fake_npu_env.all_reduce_calls == all_reduce_before
+    assert fake_npu_env.alloc_calls == alloc_before
+    assert fake_npu_env.rendezvous_calls == rendezvous_before
+    assert fake_npu_env.lib.calls == lib_calls_before
+    assert len(fake_npu_env.npu_ns.sync_calls) == sync_before
+
+
+def test_failed_subgroup_init_blocks_existing_live_handle_cleanup_and_reuse(fake_npu_env, monkeypatch):
+    small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
+    ws_world = npu_symm.NPUUlyssesSymmetricMemory(4096)
+    ws_other = npu_symm.NPUUlyssesSymmetricMemory(4096)
+    ws_cached = npu_symm._get_workspace((small_tensor,), "world", 8)
+    pg_sub = fake_npu_env.make_group("sub", [4, 5, 6, 7])
+    cap_err = RuntimeError("subgroup capacity tensor failed")
+    real_tensor = npu_symm.torch.tensor
+
+    lib_calls_before = list(fake_npu_env.lib.calls)
+    sync_before = len(fake_npu_env.npu_ns.sync_calls)
+    alloc_before = list(fake_npu_env.alloc_calls)
+    all_reduce_before = list(fake_npu_env.all_reduce_calls)
+    rendezvous_before = list(fake_npu_env.rendezvous_calls)
+
+    def failing_tensor(data, *args, device=None, **kwargs):
+        raise cap_err
+
+    monkeypatch.setattr(npu_symm.torch, "tensor", failing_tensor)
+    with pytest.raises(DistributedExecutionError, match="subgroup capacity tensor failed") as exc_info:
+        try:
+            npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg_sub)
+        finally:
+            ws_world.close()
+            npu_symm.clear_ulysses_symmetric_memory_workspace()
+
+    assert not isinstance(exc_info.value, Exception)
+    assert exc_info.value.__cause__ is cap_err
+    assert npu_symm._FAILED_INIT_KEY == (fake_npu_env.device, "sub")
+    assert ws_world._unusable is True
+    assert ws_world._closed is False
+    assert ws_world.allocation is not None
+    assert ws_world.handle is not None
+    assert ws_world in npu_symm._RETAINED_WORKSPACES
+    assert ws_cached._unusable is True
+    assert ws_cached._closed is False
+    assert ws_cached.allocation is not None
+    assert ws_cached in npu_symm._RETAINED_WORKSPACES
+    assert npu_symm._WORKSPACES[(fake_npu_env.device, "world")] is ws_cached
+    assert fake_npu_env.lib.calls == lib_calls_before
+    assert len(fake_npu_env.npu_ns.sync_calls) == sync_before
+    assert fake_npu_env.alloc_calls == alloc_before
+    assert fake_npu_env.all_reduce_calls == all_reduce_before
+    assert fake_npu_env.rendezvous_calls == rendezvous_before
+
+    monkeypatch.setattr(npu_symm.torch, "tensor", real_tensor)
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        ws_world.close()
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        ws_world(small_tensor)
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        ws_world.qkv(small_tensor, small_tensor, small_tensor)
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        ws_world._check_stream()
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        ws_other(small_tensor)
+    assert ws_other._unusable is True
+    assert ws_other._closed is False
+    assert ws_other.allocation is not None
+    assert ws_other in npu_symm._RETAINED_WORKSPACES
+    with pytest.raises(DistributedExecutionError, match="sub"):
+        ws_other.close()
+    with pytest.raises(DistributedExecutionError, match="sub"):
         npu_symm.clear_ulysses_symmetric_memory_workspace()
+    assert fake_npu_env.lib.calls == lib_calls_before
+    assert len(fake_npu_env.npu_ns.sync_calls) == sync_before
+    assert fake_npu_env.alloc_calls == alloc_before
+    assert fake_npu_env.all_reduce_calls == all_reduce_before
+    assert fake_npu_env.rendezvous_calls == rendezvous_before
+
+
+def test_non_init_exchange_fatal_error_preserves_identity_and_skips_cleanup_barriers(fake_npu_env, monkeypatch):
+    fake_npu_env.make_group("cfg1", [4, 5, 6, 7])
+    small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
+    ws_world = npu_symm.NPUUlyssesSymmetricMemory(32768)
+    ws_other = npu_symm.NPUUlyssesSymmetricMemory(32768)
+    ws_cached = npu_symm._get_workspace((small_tensor,), "cfg1", 4)
+
+    orig_cause = RuntimeError("non-init exchange failed")
+    original = DistributedExecutionError("pre-created exchange failure")
+    original.__cause__ = orig_cause
+
+    def raising_plan(self, tensors, outputs, reverse, interleaved):
+        raise original
+
+    monkeypatch.setattr(npu_symm.NPUUlyssesSymmetricMemory, "_make_plan", raising_plan)
+    lib_calls_before = list(fake_npu_env.lib.calls)
+    sync_before = len(fake_npu_env.npu_ns.sync_calls)
+    alloc_before = list(fake_npu_env.alloc_calls)
+    all_reduce_before = list(fake_npu_env.all_reduce_calls)
+
+    with pytest.raises(DistributedExecutionError) as exc_info:
+        try:
+            ws_world(small_tensor)
+        finally:
+            ws_world.close()
+            ws_other.close()
+            npu_symm.clear_ulysses_symmetric_memory_workspace()
+
+    assert exc_info.value is original
+    assert exc_info.value.__cause__ is orig_cause
+    assert npu_symm._FAILED_INIT_KEY is None
+    for ws in (ws_world, ws_other, ws_cached):
+        assert ws._unusable is True
+        assert ws._closed is False
+        assert ws.allocation is not None
+        assert ws in npu_symm._RETAINED_WORKSPACES
+    assert npu_symm._WORKSPACES[(fake_npu_env.device, "cfg1")] is ws_cached
+    assert fake_npu_env.lib.calls == lib_calls_before
+    assert len(fake_npu_env.npu_ns.sync_calls) == sync_before
+    assert fake_npu_env.alloc_calls == alloc_before
+    assert fake_npu_env.all_reduce_calls == all_reduce_before
+
+
+def test_team_barrier_error_propagates(fake_npu_env):
+    pg = fake_npu_env.make_group("sub", [4, 5, 6, 7])
+    fake_npu_env.set_lib(_FakeLibrary(barrier_rc=9))
+    ws = npu_symm.NPUUlyssesSymmetricMemory(4096, group=pg)
+    with pytest.raises(RuntimeError, match="aclshmemx_barrier_on_stream failed"):
+        ws._fence()
+
+
+def test_direct_local_preflight_errors_remain_recoverable(fake_npu_env):
+    bad_pg = fake_npu_env.make_group("bad", [0, 1, 5, 7])
+    good_pg = fake_npu_env.make_group("sub", [4, 5, 6, 7])
+
+    with pytest.raises(ValueError, match="capacity_bytes must be positive"):
+        npu_symm.NPUUlyssesSymmetricMemory(0, group=good_pg)
+    with pytest.raises(ValueError, match="constant-stride"):
+        npu_symm.NPUUlyssesSymmetricMemory(4096, group=bad_pg)
+    fake_npu_env.npu_c.capturing = True
+    with pytest.raises(RuntimeError, match="graph capture is unsupported"):
+        npu_symm.NPUUlyssesSymmetricMemory(4096, group=good_pg)
+    fake_npu_env.npu_c.capturing = False
+
+    assert npu_symm._FAILED_INIT_KEY is None
+    assert fake_npu_env.all_reduce_calls == []
+    assert fake_npu_env.alloc_calls == []
+
+    ws = npu_symm.NPUUlyssesSymmetricMemory(4096, group=good_pg)
+    assert ws.capacity_bytes == 4096
+    assert len(fake_npu_env.all_reduce_calls) == 1
+    assert fake_npu_env.alloc_calls == [4096]
+    ws.close()
+
+    small_tensor = _FakeNpuTensor(device=fake_npu_env.device, shape=(1, 16, 8, 64))
+    cached = npu_symm._get_workspace((small_tensor,), "sub", 4)
+    assert cached.capacity_bytes == 64 << 20
+    npu_symm.clear_ulysses_symmetric_memory_workspace()
 
 
 def test_workspace_cache_isolates_multiple_subgroups_and_replaces_reused_name(fake_npu_env):
