@@ -123,6 +123,7 @@ def test_native_audio_cache_bypasses_silent_prefix_and_clears_cursors(silent_wor
     for row in batch:
         row.state._silent_prefix_cursor = object()
     worker._use_native_audio_cache = True
+    worker._whisper_paged_kv = False
     actual = worker._stage_audio_embeddings_batch(batch)
     assert calls == [1, 2]
     assert all(row.state._silent_prefix_cursor is None for row in batch)
