@@ -215,6 +215,30 @@ Group binding checks the planned rank and size against the process group.
 
 ## Host storage
 
+For checkpoint views the host manager verifies the file identity, size and
+modification time, opens a read-only shared mapping and checks the file again
+at seal. Keep the checkpoint immutable for the worker lifetime. The regular
+writer tracks coverage using meta targets and seal binds the final views.
+`logical_view(name)` borrows the complete file tensor including peer rows.
+Registration and transfer use the local slice. For AllGather they use the
+rank's per-dtype fragments and zero any padding in the device slot.
+
+After page alignment, merging and budget
+selection, two CPU workers per rank read ahead on immutable
+checkpoint mappings. Up to four 128 MiB ranges are queued. The startup
+thread waits for each range in order, registers it while reads continue
+on later ranges, and joins the readers before rollback or handoff.
+Before publishing the transfer plan, startup splits direct copy spans at
+registration boundaries. Even adjacent registrations require separate
+host-to-device copies.
+AllGather uses only the local fragments. For staged checkpoint
+transfers, startup touches the source pages needed by this rank. The OS can
+still evict unpinned pages.
+
+Admission counts the union of mapped file pages by device and inode on each
+machine. The `checkpoint` host metric measures mapped address space per
+worker. It does not measure resident physical memory.
+
 `PrivateHostStorage` maps local files and exposes tensor views into them.
 A declared local replacement can require rebuilding every private file.
 Admission counts the original mappings and a second set of page-rounded
@@ -322,6 +346,14 @@ unmatched keys are returned to the caller for replica-wide validation.
 Malformed documents raise `ConfigError`. Incompatible component selections,
 including HSDP-managed components, raise `PlanningError`.
 
+Layer AllGather operates within a group of replicas of the same weight
+shard. The planner partitions by TP, EP and declared shard coordinates.
+A component with no other replica transfers locally and needs no collective
+slots. At startup ranks confirm matching content identities and layouts.
+When a model declares `repeated_blocks=()` and a single unit group, that
+group supplies the default layer partition if no units or resident layers
+are specified.
+
 The legacy offloader and policy translator share the structured config parser
 in `diffusion/offload_config.py`. Legacy imports remain available from
 `offloader.config`. Legacy distributed resident counts are resolved once the
@@ -343,3 +375,42 @@ Capacity is a separate observation. The sampler takes the smallest readable
 headroom among visible cgroup ancestors with finite limits, accounting for
 reclaimable file pages. Without a usable limit it tries MemAvailable. Missing
 capacity remains unknown. See `tests/diffusion/weight_management/host/test_record.py`.
+
+## Unified resident Offloader
+
+The planner assigns a single owner to each movable tensor. It resolves
+selectors against registered roots and computes the device budget before
+allocation. Resident entries stay on device. Module transfers use call
+boundaries, and layer transfers reuse ring buffers in declared execution
+order. A layer unit can select its root with an empty relative path or
+match one child segment with a wildcard. Each participating rank must
+agree on the collective signature before the first transfer.
+
+The transaction retains host mappings and registration handles until
+transfers complete. Commit installs hooks, binds cache generation and
+publishes residency for compilation. An abort unwinds staged resources.
+After an unsafe collective failure, the worker rejects further use of the
+runtime. The opt-in backend remains separate from legacy dispatch.
+
+See `tests/diffusion/weight_management/offload/test_planner.py`,
+`test_module_transaction.py` and `test_ring_allgather_multiproc.py` in the
+same directory for budget, rollback and reconstruction checks.
+
+The module layout keeps convolution filters aligned to 16 bytes. A
+preceding small bias can otherwise change the cuDNN kernel choice and
+BF16 rounding. The transfer ring uses independent storage for identity
+checks so it can overlap them with copies while guarding payload reuse.
+
+A module-offloaded VAE can reuse idle layer buffers when every streaming
+component evicts it before returning to layer execution. The runtime drains
+pending work and detaches prefetched weights first. It splits the module at
+a tensor boundary and allocates only the remaining aligned suffix. AllGather
+peers restart after a terminal block even if only one peer ran the VAE.
+Shard slots stay separate and admission still budgets for the full module.
+
+### Module placement planning
+
+A module transfer must cover all tensors in its unit, including tied
+storage. The planner accounts for rounding, alignment, and staging when
+direct host registration is unavailable. Placement is fixed before hooks
+are installed.

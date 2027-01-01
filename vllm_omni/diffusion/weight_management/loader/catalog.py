@@ -414,7 +414,9 @@ def _validate_fields(
     for name, patterns in decl.unit_groups.items():
         if not isinstance(name, str) or not name.isidentifier():
             fail("unit_groups names must be identifiers")
-        if not isinstance(patterns, tuple) or not all(_valid_path(pattern, wildcard=True) for pattern in patterns):
+        if not isinstance(patterns, tuple) or not all(
+            _valid_path(pattern, wildcard=True, empty=True) for pattern in patterns
+        ):
             fail("unit_groups pattern must be a relative path with * matching one segment")
     group = decl.shard_group
     if group is not None:

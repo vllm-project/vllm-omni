@@ -7,8 +7,8 @@ from __future__ import annotations
 import os
 import struct
 import warnings
-from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -32,7 +32,8 @@ class Mapping:
     mapping_id: str
     address: int
     length: int
-    kind: Literal["private", "shared", "shard"] = "private"
+    kind: Literal["private", "shared", "shard", "checkpoint"] = "private"
+    prefault: Callable[[int, int], None] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,13 @@ class Storage:
         self._phase = "allocated"
         self._views: dict[str, torch.Tensor] = {}
         self._notified: set[str] = set()
+
+    def logical_view(self, tensor_key: str) -> torch.Tensor:
+        """Borrow a complete canonical tensor until close, independently of device binding."""
+        self._require("sealed", "logical views require sealed storage")
+        if any(t.name == tensor_key for c in self._layout.sharded for t in c.tensors):
+            raise LifecycleError("thin storage has no complete logical view")
+        return self._views[tensor_key].detach()
 
     def _require(self, phase: str, message: str) -> None:
         if self._phase == "closed" or self._pid != os.getpid():
@@ -136,6 +144,11 @@ class PrivateHostStorage(Storage):
             if not isinstance(exc, Exception):
                 raise
             raise AllocationError("private host mapping allocation failed") from exc
+
+    def sealed_ranges(self) -> dict[str, MemoryRange]:
+        """Expose sealed intervals for units spanning private and checkpoint storage."""
+        self._require("sealed", "host ranges require sealed storage")
+        return self._ranges
 
     def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
         """Private storage owns each complete tensor."""
@@ -293,6 +306,7 @@ def validate_replacement_budget(layout: HostLayout, changed: dict[str, TensorLay
 def validate_host_names(layout: HostLayout, final_manifest: FinalManifest) -> None:
     """Check the complete host partition once before any backend publishes bindings."""
     names = set(layout.local_tensors)
+    names.update(t.name for t, _ in layout.checkpoint)
     names.update(t.name for component in layout.sharded for t in component.tensors)
     entries = {entry.name: entry for entry in final_manifest.entries}
     if len(entries) != len(final_manifest.entries):
@@ -319,9 +333,9 @@ def validate_bindings(
             "residency": "host",
             "storage_key": name,
         }
-        for field, value in expected.items():
-            if getattr(entry, field) != value:
-                raise FinalizeError(f"host final {field} mismatch", where=name)
+        for attribute, value in expected.items():
+            if getattr(entry, attribute) != value:
+                raise FinalizeError(f"host final {attribute} mismatch", where=name)
         view = views[name]
         for alias in (name, *tensor.aliases):
             live = final_manifest.live(alias)

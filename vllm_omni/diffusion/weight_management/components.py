@@ -63,8 +63,9 @@ class FixedAdapter:
 class ComponentDecl:
     """Named component role, one or more pipeline roots, and closed planning fields.
 
-    Repeated-block and adapter targets are relative to roots. Assembly validates
-    fields; declaration registration alone does not consume them."""
+    Repeated blocks, unit groups and adapter targets are relative to roots.
+    An empty unit-group path targets each root itself. A wildcard consumes
+    exactly one child path segment."""
 
     name: str
     role: Role

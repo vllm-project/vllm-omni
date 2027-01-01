@@ -61,3 +61,30 @@ reset, eviction, or teardown behavior.
 ## Safe-change guide
 
 Test hit, miss, invalidation, disabled, concurrent-request, and teardown paths.
+
+Cache-DiT discovers unified DiT roots through `component_paths` in declaration
+order. Its legacy attribute discovery remains a lazy callback with the original
+fallback and missing-module filtering. Query/consumer equivalence is covered by
+`tests/diffusion/weight_management/loader/test_query_api.py`.
+
+## Exact projection weight identity
+
+ExactProjectionCache keeps its existing version/address/layout signature in
+legacy mode. Unified reuse depends on module and quantization-method identity,
+active LoRA slices, catalog write generation, and named object identities for
+parameters, buffers and all stacked A/B tensors, including inactive slots.
+It does not inspect weight payloads, pointers, versions, devices or current
+shapes/dtypes. Offload placeholders and restored views therefore preserve a hit
+when logical weights and object identities are unchanged. Replaced objects and
+dynamic slot copies invalidate through identity and generation respectively.
+
+The cache's generation is zero before binding. Commit passively discovers
+Python generation-binding methods on ordinary module attributes and binds the
+existing catalog counter once per cache, including aliased references.
+Binding does not clear eval-seeded generation-zero entries. HOOKS cleanup
+rebinds zero on abort/close to release the callback's model ownership. Attribute
+probing does not invoke opaque proxy `__class__`, `__getattr__` or descriptors.
+The existing explicit clear operation still owns cached output eviction.
+
+PyTorch global/local/child forward hooks continue to disable reuse. HookRegistry
+is a separate dispatch mechanism and does not itself trigger that exclusion.

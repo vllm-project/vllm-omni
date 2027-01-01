@@ -124,6 +124,18 @@ class HostMapping:
         if exported() is not None:
             raise BufferError("host mapping has exported buffers")
 
+    def prefault(self, address: int, length: int) -> None:
+        """Read one byte per selected file page, including the last partial page."""
+        import numpy as np
+
+        offset = address - self.address
+        if not self._read_only or offset < 0 or offset % mmap.PAGESIZE or length <= 0:
+            raise ValueError("invalid read-only mapping interval")
+        if offset + length > (self._size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE:
+            raise ValueError("prefault outside mapping")
+        view = np.frombuffer(self.buffer, dtype=np.uint8)
+        view[offset : offset + length : mmap.PAGESIZE].copy()
+
     def discard(self, offset: int, length: int) -> None:
         """Synchronously discard checked whole pages in a writable private reservation."""
         self._require_live()

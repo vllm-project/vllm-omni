@@ -51,6 +51,13 @@ class StateManager:
         self._states.clear()
 
 
+@dataclass
+class _FnRef:
+    """Mutable original-forward handle shared by hooks and compilation."""
+
+    original_forward: Callable[..., Any]
+
+
 class ModelHook:
     """Base class for model hooks that can override a module's forward.
 
@@ -64,6 +71,8 @@ class ModelHook:
     For more complex behavior, override new_forward to completely replace
     the forward logic.
     """
+
+    fn_ref: _FnRef
 
     def initialize_hook(self, module: nn.Module) -> nn.Module:
         """Initialize the hook when it's registered to a module.
@@ -100,6 +109,9 @@ class ModelHook:
             The (possibly modified) output.
         """
         return output
+
+    def on_forward_error(self, module: nn.Module, error: BaseException) -> None:
+        """Unwind successful pre-forward state if post-forward has not started."""
 
     def new_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> Any:
         """Override the module's forward pass. This should be overridden for more complex
@@ -239,10 +251,6 @@ class HookRegistry:
         else:
             original_forward = self.module._omni_original_forward  # type: ignore[attr-defined]
 
-            class _FnRef:
-                def __init__(self, orig_forward):
-                    self.original_forward = orig_forward
-
             hook.fn_ref = _FnRef(original_forward)
 
         self._hooks[name] = hook
@@ -303,22 +311,32 @@ class HookRegistry:
         if not self._hooks:
             return self.module._omni_original_forward(*args, **kwargs)  # type: ignore[attr-defined]
 
-        # Apply all pre_forward hooks; if _new_fwd_impl_hook is set, it's last
-        for hook in self._sorted_hooks:
-            args, kwargs = hook.pre_forward(self.module, *args, **kwargs)
-
-        # If we have a hook that overrides new_forward, call it directly
-        if self._new_fwd_impl_hook is not None:
-            output = self._new_fwd_impl_hook.new_forward(self.module, *args, **kwargs)
-        # Otherwise just call the original forward.
-        else:
-            output = self.module._omni_original_forward(*args, **kwargs)  # type: ignore[attr-defined]
-
-        # Apply all post_forward hooks in reverse order; if _new_fwd_impl_hook is set, it's first
-        for hook in reversed(self._sorted_hooks):
-            output = hook.post_forward(self.module, output)
-
-        return output
+        hooks = self._sorted_hooks
+        pending = 0
+        try:
+            for hook in hooks:
+                args, kwargs = hook.pre_forward(self.module, *args, **kwargs)
+                pending += 1
+            if self._new_fwd_impl_hook is not None:
+                output = self._new_fwd_impl_hook.new_forward(self.module, *args, **kwargs)
+            else:
+                output = self.module._omni_original_forward(*args, **kwargs)  # type: ignore[attr-defined]
+            for hook in reversed(hooks):
+                pending -= 1
+                output = hook.post_forward(self.module, output)
+            return output
+        except BaseException as error:
+            cancellation: BaseException | None = None
+            for hook in reversed(hooks[:pending]):
+                try:
+                    hook.on_forward_error(self.module, error)
+                except BaseException as cleanup_error:
+                    logger.error("Hook exceptional exit failed: %s", cleanup_error, exc_info=True)
+                    if not isinstance(cleanup_error, Exception) and cancellation is None:
+                        cancellation = cleanup_error
+            if cancellation is not None and isinstance(error, Exception):
+                raise cancellation from error
+            raise
 
     def reset_hook(self, name: str) -> None:
         """Reset a hook's state by name.

@@ -165,7 +165,7 @@ def test_numerical_settings_follow_projection_context(mocker, autocast_at_prepar
     "setting",
     ["allow_tf32", "allow_bf16_reduced_precision_reduction", "allow_fp16_reduced_precision_reduction"],
 )
-def test_matmul_settings_invalidate_prepared_projection(monkeypatch, mocker, setting):
+def test_matmul_settings_invalidate_prepared_projection(mocker, setting):
     cache = ExactProjectionCache()
     linear = torch.nn.Linear(2, 2)
     x = torch.ones(1, 2)
@@ -173,8 +173,12 @@ def test_matmul_settings_invalidate_prepared_projection(monkeypatch, mocker, set
     with torch.no_grad():
         cache.prepare(x)
         cache.project("a", linear, x, compute)
-        monkeypatch.setattr(torch.backends.cuda.matmul, setting, not getattr(torch.backends.cuda.matmul, setting))
-        assert torch.equal(cache.project("a", linear, x, compute), linear(x))
+        original = getattr(torch.backends.cuda.matmul, setting)
+        try:
+            setattr(torch.backends.cuda.matmul, setting, not original)
+            assert torch.equal(cache.project("a", linear, x, compute), linear(x))
+        finally:
+            setattr(torch.backends.cuda.matmul, setting, original)
     assert compute.call_count == 2
 
 

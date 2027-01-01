@@ -3,6 +3,11 @@
 """Registered weight backend selectors and frozen legacy allowlists."""
 
 SELECTOR_CALL_LIMITS: dict[str, int] = {
+    "vllm_omni/diffusion/cache/exact_projection_cache.py::ExactProjectionCache._cache_signature": 1,
+    "vllm_omni/diffusion/compile.py::compile_callable": 1,
+    "vllm_omni/diffusion/compile.py::compile_module_forward": 1,
+    "vllm_omni/diffusion/compile.py::regionally_compile": 1,
+    "vllm_omni/diffusion/compile.py::resolve_compile_mode": 1,
     "vllm_omni/diffusion/data.py::OmniDiffusionConfig.__post_init__": 1,
     "vllm_omni/diffusion/models/utils.py::create_transformers_model": 1,
     "vllm_omni/diffusion/models/utils.py::create_transformers_model_with_vllm_linears": 1,

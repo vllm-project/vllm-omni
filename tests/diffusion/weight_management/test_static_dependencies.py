@@ -147,6 +147,17 @@ def _check_import_direction(path: Path) -> list[str]:
                 _under(mod, f"{WM}.{name}") for name in ("loader", "host", "offload")
             ):
                 violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
+            if rel.startswith("offload/") and mod != f"{WM}.host.layout.flatten_shard_unit":
+                blocked = (
+                    f"{WM}.loader",
+                    f"{WM}.host",
+                    "vllm_omni.diffusion.cache",
+                    "vllm_omni.diffusion.model_loader",
+                    "vllm.model_executor.model_loader",
+                    "safetensors",
+                )
+                if any(_under(mod, name) for name in blocked):
+                    violations.append(f"{rel}:{scope} imports concrete implementation {mod}")
     return violations
 
 
