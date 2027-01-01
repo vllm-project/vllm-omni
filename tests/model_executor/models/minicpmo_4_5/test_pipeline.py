@@ -168,7 +168,8 @@ class TestDeployTopology:
     def test_cuda_attention_backends_are_stage_scoped(self, filename: str, platform: str) -> None:
         deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / filename), platform=platform)
         stages = {stage.stage_id: stage for stage in deploy.stages}
-        cuda_thinker_backend = "FLASH_ATTN" if filename == "minicpmo_4_5_turn.yaml" else "TRITON_ATTN"
+        flash_thinker_profiles = {"minicpmo_4_5_turn.yaml", "minicpmo_4_5_turn_chunked.yaml"}
+        cuda_thinker_backend = "FLASH_ATTN" if filename in flash_thinker_profiles else "TRITON_ATTN"
         assert stages[0].attention_backend == (cuda_thinker_backend if platform == "cuda" else None)
         cuda_flash_talker_profiles = {
             "minicpmo_4_5.yaml",
@@ -499,6 +500,7 @@ class TestTurnChunkedProfile:
         assert default.get_stage(1).custom_process_input_func.endswith(".llm2tts")
         assert variant.get_stage(0) == default.get_stage(0)
         assert variant.get_stage(2) == default.get_stage(2)
+        assert variant.capabilities == default.capabilities
         assert variant.hf_architectures == ()
         assert variant.duplex_plugin is None
         assert variant.default_deploy_config_name == "minicpmo_4_5_turn_chunked.yaml"
