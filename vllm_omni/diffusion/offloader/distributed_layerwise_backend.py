@@ -1662,7 +1662,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             if target is None:
                 raise RuntimeError(f"Host-weight plan target tensor {runtime_name!r} no longer exists")
             if not isinstance(binding, FusedTensorBinding) and binding.transform is not None:
-                expected_runtime_metadata[runtime_name] = (target.dtype, tuple(target.shape))
+                local_target = target.to_local() if hasattr(target, "to_local") else target
+                expected_runtime_metadata[runtime_name] = (local_target.dtype, tuple(local_target.shape))
 
             if is_parameter:
                 requires_grad = target.requires_grad
