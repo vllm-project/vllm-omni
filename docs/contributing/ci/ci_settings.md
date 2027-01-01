@@ -16,7 +16,7 @@ Retry/rebuild of an earlier Buildkite build is not supported from comments.
 
 ### Selected jobs
 
-Post `/ci-cuda Simple Test` or `/ci-npu ready-platforms-test` with the exact YAML
+Post `/ci-cuda Simple · Diffusion` or `/ci-npu ready-platforms-test` with the exact YAML
 `key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
 or in NPU ready or nightly. If a label is shared across tiers, prefix it with
 the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni E2E Test`. Steps with their own `if` or `skip` condition and steps that require
@@ -28,6 +28,9 @@ image prerequisite, and uploads one test step. If that step uses automatic
 sharding, the same shard planner determines how many parallel jobs to run. Each
 shard keeps the step's timeout and hardware configuration. NPU builds only the
 image used by the selected job.
+
+Use `/ci-cuda Simple Test` to run all five directory jobs in the CUDA Ready
+Simple Test group. Each directory job can also be selected by its own label.
 
 Select multiple jobs on the same platform with ` | ` between selectors, as in
 `/ci-cuda Simple Test | merge/Distributed Test`. The build uploads the selected
@@ -739,7 +742,32 @@ Unit coverage: `tests/buildkite/test_skip_ci.py`.
 
 CUDA **L2** (`.buildkite/cuda/test-ready.yml`) and **L3** (`.buildkite/cuda/test-merge.yml`), plus NPU **L2** (`.buildkite/npu/test-npu-ready.yml`). Bootstrap upload entry: `upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml` (or `npu/bootstrap-upload-steps.yml`).
 
-**When filtering applies:** **Ready-label** uploads and **post-merge release-line L3** (`main` or `release/vX.Y.Z`, `test-merge.yml`). Scheduled **release-line + env** uploads that pass `--all` (`NIGHTLY=1`, `WEEKLY=1` / `NON_CRITICAL=1`) or `--e2e` (`WEEKLY=1` on L2/L3) keep every selected job and still strip the key. If **no** job-key prefix matches the diff, a change to the pipeline YAML being uploaded, or any path under the `source_filter_fallback` key in `ci_source_file_dependencies.yml`, keeps every job in that upload. `source_filter_fallback` is not a job key — do not attach it to a step. When any job-key prefix already matches, normal filtering wins (the fallback does not expand the selection).
+Ready-label uploads and post-merge release-line L3 uploads filter jobs by changed paths.
+Scheduled uploads using `--all` keep full coverage. Weekly `--e2e` selects the entire E2E group.
+
+**CUDA Ready** matches every job against its source dependencies. A change under
+`tests/diffusion/cache/`, for example, selects the diffusion CPU tests and the CUDA
+cache tests. Changes spanning multiple directories select the union of their jobs.
+If no job matches, only the five CPU jobs in the **Simple Test** group run. Pipeline and
+shared helper edits follow the same matching rules as other changes.
+
+The Simple Test group partitions `core_model and cpu` by test directory.
+Diffusion and Model Executor use [automatic sharding](#automatic-shard-planning)
+within their directory jobs. Both run four pytest workers per shard. Diffusion
+sets `OMP_NUM_THREADS=2`. Model Executor sets `OMP_NUM_THREADS=1` to keep
+Chatterbox's exact audio comparisons stable.
+
+Include each top-level test directory in one CPU command. List a shared source
+in every preset whose tests exercise it. For example, changing
+`vllm_omni/quantization/fp8_config.py` selects the runtime CPU tests and the
+diffusion CPU tests that check MAGI-2 weight loading. Reserve `simple_common`
+for inputs shared by all five jobs. A full `--all` upload
+includes those same jobs once. The ROCm collection guard has its own dependencies.
+
+**CUDA Merge and NPU Ready** retain their fallback for changes to the uploaded
+pipeline YAML or paths in `source_filter_fallback`. These uploads keep all jobs
+unless a path outside the fallback set matches a job. Reserve
+`source_filter_fallback` for the uploader.
 
 **Uploader-only keys** — removed before Buildkite sees the YAML; never used at runtime on agents:
 
@@ -762,8 +790,8 @@ E2E model jobs stay one job. A hung command is bounded only by `timeout_in_minut
 
 ### Policy
 
-- **Always uploaded** (no key): L2 **Simple Test** except **Simple · ROCm R2-01 Collection Count**, plus L2/L3 groups outside **E2E Test** (Diffusion unit tests, Engine/Model Executor, Distributed, Custom Pipeline, Entrypoints on L2, LoRA / Entrypoints on L3).
-- **Diff-gated**: every **E2E Test** leaf job in L2/L3 and the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the AMD READY R2-01 job). CUDA/NPU nightly and weekly jobs no longer carry source-file gates. Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
+CUDA L2 gates all jobs. L3 filters jobs with source dependencies, including
+the E2E group, and keeps jobs without a key. CUDA/NPU nightly and weekly jobs no longer carry source-file gates. Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
 
 Nightly model evaluations combine the model's own files with shared execution,
 test infrastructure and platform dependencies. For example, a change to
@@ -926,7 +954,7 @@ List both `run_cov_split.sh` and `pyproject.toml` in every opted-in job's
 change there is filtered out of normal PR builds and only surfaces in a later
 nightly. `tests/buildkite/test_upload_pipeline.py` covers the filter behavior with
 a synthetic job (it does not pin real merge labels).
-If no job-key prefix matches, editing the pipeline YAML being uploaded, or any
+In CUDA Merge, if no job-key prefix matches, editing the pipeline YAML being uploaded, or any
 path under the `source_filter_fallback` registry key, keeps every job in that
 upload (including coverage jobs) so the wiring can be validated before merge.
 When a job-key prefix already matches, bypass does not expand the selection. A
