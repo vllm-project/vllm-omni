@@ -791,6 +791,7 @@ class DuplexSessionManager:
             if (
                 session_id in self.runners
                 or session_id in self._closing
+                or session_id in self._outputs
                 or session_id in self._admitting
                 or session_id in self._waiting_admissions
             ):
