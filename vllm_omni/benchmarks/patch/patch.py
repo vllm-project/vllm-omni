@@ -5337,7 +5337,16 @@ async def benchmark(
         }
     result["benchmark_end_time"] = benchmark_end_time
     result.update(profile_status)
-    result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
+    request_cached_tokens: list[int | None] = []
+    total_cached_tokens = reported_prompt_tokens = 0
+    for output in outputs:
+        cached = getattr(output, "cached_tokens", None)
+        request_cached_tokens.append(cached)
+        if cached is not None:
+            total_cached_tokens += cached
+            reported_prompt_tokens += output.prompt_len
+    result["request_cached_tokens"] = request_cached_tokens
+    result["prefix_cache_hit_rate"] = total_cached_tokens / reported_prompt_tokens if reported_prompt_tokens else None
     result["request_latencies_s"] = [output.latency for output in outputs]
     result["request_audio_ttfp_s"] = [measured_audio_ttfp(output) for output in outputs]
     result["timed_out_requests"] = sum(bool(getattr(output, "timed_out", False)) for output in outputs)

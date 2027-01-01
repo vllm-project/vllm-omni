@@ -285,17 +285,50 @@ def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
 
     monkeypatch.setattr(patch, "datetime", Clock)
     monkeypatch.setattr(patch, "_evaluate_omniinteract_batch", evaluate)
-    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-window", request_func)
+    saved = _run_text_benchmark(
+        monkeypatch, request_func, [SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1)]
+    )
+    assert saved["benchmark_end_time"] == measured_end.isoformat()
+    assert Clock.current > measured_end
+
+
+@pytest.mark.parametrize(
+    ("cached_tokens", "expected"),
+    [([0, None, 720], 0.72), ([0, None, 0], 0.0), ([None, None, None], None)],
+)
+def test_prefix_cache_hit_rate_in_benchmark_result(monkeypatch, cached_tokens, expected):
+    prompt_lens = [100, 1000, 900]
+
+    async def request_func(request_func_input, session, pbar=None):
+        i = int(request_func_input.request_id)
+        return patch.MixRequestFuncOutput(
+            success=True,
+            prompt_len=prompt_lens[i],
+            cached_tokens=cached_tokens[i],
+            output_tokens=1,
+            start_time=time.perf_counter(),
+            ttft=0.01,
+            latency=0.02,
+        )
+
+    requests = [SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1, request_id=str(i)) for i in range(3)]
+    saved = _run_text_benchmark(monkeypatch, request_func, requests)
+    assert saved["request_cached_tokens"] == cached_tokens
+    assert saved["prefix_cache_hit_rate"] == expected
+
+
+def _run_text_benchmark(monkeypatch, request_func, input_requests):
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-text", request_func)
     result = asyncio.run(
         patch.benchmark(
             task_type=TaskType.GENERATION,
-            endpoint_type="test-window",
+            endpoint_type="test-text",
             api_url="http://unused/v1/chat/completions",
             base_url="http://unused",
             model_id="test-model",
             model_name="test-model",
             tokenizer=None,
-            input_requests=[SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1)],
+            input_requests=input_requests,
             logprobs=None,
             request_rate=float("inf"),
             burstiness=1.0,
@@ -313,9 +346,7 @@ def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
             ready_check_timeout_sec=0,
         )
     )
-    saved = json.loads(json.dumps(result))
-    assert saved["benchmark_end_time"] == measured_end.isoformat()
-    assert Clock.current > measured_end
+    return json.loads(json.dumps(result, allow_nan=False))
 
 
 @pytest.mark.parametrize("selected_metrics", [["ttft", "tpot", "itl", "audio_icl"], []])
