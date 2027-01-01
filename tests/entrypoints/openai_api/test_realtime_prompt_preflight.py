@@ -784,6 +784,22 @@ async def test_generated_audio_is_resampled_to_realtime_rate() -> None:
     audio_deltas = [event for event in events if event["type"] == "response.output_audio.delta"]
     pcm = b"".join(base64.b64decode(event["delta"]) for event in audio_deltas)
     assert active.item_id is not None
+    added_indices = [
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event.get("item", {}).get("id") == active.item_id
+    ]
+    done_indices = [
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.done" and event.get("item", {}).get("id") == active.item_id
+    ]
+    first_delta_index = next(
+        index for index, event in enumerate(events) if event["type"] == "response.output_audio.delta"
+    )
+    assert len(added_indices) == 1
+    assert len(done_indices) == 1
+    assert added_indices[0] < first_delta_index < done_indices[0]
     assert len(pcm) == SAMPLE_RATE_HZ * 2
     assert connection.session.item_duration_ms[active.item_id] == pytest.approx(1000)
 
