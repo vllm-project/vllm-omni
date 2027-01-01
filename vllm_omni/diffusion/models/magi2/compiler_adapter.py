@@ -66,13 +66,11 @@ class EagerMagi2CompilerAdapter:
         )
 
     def setup(self) -> None:
-        from vllm_omni.diffusion.compile import parse_diffusion_compile_config, resolve_diffusion_additional_config
+        from .magi_compile_integration import resolve_magi2_compiler_settings
 
-        config = parse_diffusion_compile_config(resolve_diffusion_additional_config(self.od_config))
-        compilation = config.compilation
-        offload = config.offload
-        backend = "torch" if compilation is None or compilation.backend is None else compilation.backend
-        offload_enabled = bool(offload is not None and offload.enabled is True)
+        settings = resolve_magi2_compiler_settings(self.od_config)
+        backend = settings.backend
+        offload_enabled = settings.cpu_offload
         if backend not in {"torch", "none"} or offload_enabled:
             raise ValueError(
                 "Magi2VideoPipeline currently supports the shared eager compiler adapter only. "
@@ -192,6 +190,10 @@ class PreviewMagi2CompilerAdapter:
 def make_magi2_compiler_adapter(pipeline: Any, *, od_config: object | None = None) -> Magi2CompilerAdapter:
     """Create the pipeline-specific adapter without importing optional compiler code."""
 
-    if type(pipeline).__name__ == "Magi2Pipeline":
+    # Keep the import local because compiler_adapter is imported by both
+    # pipeline modules during their initialization.
+    from .pipeline_magi2 import Magi2Pipeline
+
+    if isinstance(pipeline, Magi2Pipeline):
         return PreviewMagi2CompilerAdapter(pipeline, od_config=od_config)
     return EagerMagi2CompilerAdapter(pipeline_name=type(pipeline).__name__, od_config=od_config)

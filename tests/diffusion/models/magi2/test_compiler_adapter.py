@@ -40,6 +40,15 @@ def test_released_pipeline_rejects_unsupported_compiler_config():
         adapter.setup()
 
 
+def test_released_pipeline_applies_legacy_environment_fallback(monkeypatch: pytest.MonkeyPatch):
+    pipeline = type("Magi2VideoPipeline", (), {})()
+    monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "magi")
+    adapter = make_magi2_compiler_adapter(pipeline)
+
+    with pytest.raises(ValueError, match="Resolved backend='magi'"):
+        adapter.setup()
+
+
 def test_released_pipeline_resolves_stage_engine_extras_config():
     pipeline = type("Magi2VideoPipeline", (), {})()
     config = SimpleNamespace(
@@ -117,9 +126,48 @@ def test_preview_adapter_preserves_torch_regional_path(monkeypatch):
     assert adapter.state.compiled is True
 
 
+def test_preview_adapter_compiles_transformer_once_on_first_use(monkeypatch):
+    transformer = object()
+    other_module = object()
+    pipeline = type("Magi2Pipeline", (), {"transformer": transformer})()
+    adapter = PreviewMagi2CompilerAdapter(pipeline)
+    calls = {"setup": 0}
+
+    def setup():
+        calls["setup"] += 1
+        adapter.state = Magi2PipelineCompilerState(
+            pipeline_name="Magi2Pipeline",
+            backend="magi",
+            offload_enabled=False,
+            compiled=True,
+            mode="magi",
+        )
+
+    monkeypatch.setattr(adapter, "setup", setup)
+
+    assert adapter.compile_module(other_module, name="other", config=None) is other_module
+    assert calls["setup"] == 0
+    assert adapter.compile_module(transformer, name="transformer", config=None) is transformer
+    assert calls["setup"] == 1
+    assert adapter.compile_module(transformer, name="transformer", config=None) is transformer
+    assert calls["setup"] == 1
+
+
 def test_unknown_pipeline_defaults_to_eager_adapter():
     pipeline = type("OtherDiffusionPipeline", (), {})()
     adapter = make_magi2_compiler_adapter(pipeline)
 
     assert isinstance(adapter, EagerMagi2CompilerAdapter)
     assert adapter.state.mode == "eager"
+
+
+def test_preview_pipeline_subclass_uses_preview_adapter():
+    from vllm_omni.diffusion.models.magi2.pipeline_magi2 import Magi2Pipeline
+
+    class PreviewSubclass(Magi2Pipeline):
+        pass
+
+    pipeline = object.__new__(PreviewSubclass)
+    adapter = make_magi2_compiler_adapter(pipeline)
+
+    assert isinstance(adapter, PreviewMagi2CompilerAdapter)
