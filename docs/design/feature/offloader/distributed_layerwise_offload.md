@@ -184,6 +184,12 @@ AlltoAll, fused attention, and output AlltoAll are scheduled by head bucket;
 the pipeline validates the actual real/padding sequence boundaries before
 launching collectives. FastH3 VSA, Ring/USP, and VDN attention are rejected.
 
+H3 checkpoints interleave Q, K, and V by head. With checkpoint mmap, DLO
+first converts each projection to contiguous Q, K, and V groups and then
+packs the head buckets while building a shard or staging a rank-local block.
+This keeps the mapped source intact. Disabling DLO restores the ordinary
+projection layout after reconstructing the CPU weights.
+
 Blocks share bounded receive workspaces on one compute stream. A failed lease
 poisons the cache. At request preparation, every rank synchronizes device work
 before clearing the shared caches, including ranks whose previous forward

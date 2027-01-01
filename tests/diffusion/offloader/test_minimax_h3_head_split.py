@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU checks for head packing and the H3 adapter's DLO lifecycle."""
 
+from functools import partial
+
 import pytest
 import torch
 from torch import nn
@@ -28,13 +30,13 @@ def test_qkv_packing_roundtrip(buckets, shape, query_heads, world):
 
 
 class TinyAttention(nn.Module):
-    def __init__(self):
+    def __init__(self, heads=16):
         super().__init__()
-        self.num_heads = self.num_kv_heads = 16
+        self.num_heads = self.num_kv_heads = heads
         self.head_dim = 2
-        self.qkv_proj = nn.Linear(7, 96)
-        self.qkv_proj.total_num_heads = 16
-        self.out_proj = nn.Linear(32, 7)
+        self.qkv_proj = nn.Linear(7, 3 * heads * self.head_dim)
+        self.qkv_proj.total_num_heads = heads
+        self.out_proj = nn.Linear(heads * self.head_dim, 7)
         method = type("UnquantizedLinearMethod", (), {})
         self.qkv_proj.quant_method = self.out_proj.quant_method = method()
         self.to_gate_compress = None
@@ -54,6 +56,52 @@ def adapter_class(monkeypatch, mocker):
     monkeypatch.setattr(torch.npu, "Stream", mocker.Mock)
     monkeypatch.setattr(torch.npu, "Event", mocker.Mock)
     return H3BucketAdapter
+
+
+@pytest.mark.parametrize("mode", ["chunk", "rank-local", "rollback"])
+def test_grouped_mmap_qkv_is_converted_before_bucketing(adapter_class, mode):
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
+    from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadHook
+    from vllm_omni.diffusion.offloader.submodule.head_adapter_factory import HeadAdapterFactory
+
+    module = TinyAttention(heads=56)
+    weight = module.qkv_proj.weight
+    raw = torch.arange(weight.numel(), dtype=weight.dtype).reshape_as(weight)
+    weight.data = raw.clone()
+    canonical = raw.view(56, 3, 2, 7).transpose(0, 1).reshape_as(weight)
+    transforms = {id(weight): partial(_reorder_grouped_qkv_to_qkv, num_query_groups=56, heads_per_group=1, head_dim=2)}
+    block = type("MiniMaxH3DiTBlock", (), {"attn": module})()
+    factory = HeadAdapterFactory(object(), 4, tensor_transforms=transforms)
+    (adapter,) = factory(block)
+    assert torch.equal(weight, raw)
+    if mode == "rollback":
+        adapter.close(restore_weights=False)
+        assert torch.equal(weight, raw)
+        assert "forward" not in module.__dict__
+        return
+
+    params = {"weight": weight}
+    if mode == "rank-local":
+        sources, metadata = DistributedLayerwiseOffloadHook._collect_mmap_sources(params, {}, transforms)
+        source = sources[weight.dtype][0]
+        assert source["tensor"].data_ptr() == weight.data_ptr()
+        packed = DistributedLayerwiseOffloadHook._resolve_mmap_source(source, metadata[weight.dtype][0], weight.dtype)
+    else:
+        hook = object.__new__(DistributedLayerwiseOffloadHook)
+        hook.next_block, hook.device, hook.dp_size = block, weight.device, 4
+        hook.chunk_size_bytes, hook.pin_memory, hook.tensor_transforms = 65536, False, transforms
+        shards = []
+        for rank in range(hook.dp_size):
+            hook.rank = rank
+            shard, _, _ = hook._pack_chunk_shards(params, {})
+            shards.append(shard[weight.dtype])
+        packed = torch.cat(shards)[: weight.numel()].view_as(weight)
+    for bucket, (start, end) in enumerate([(0, 4), (4, 8), (8, 11), (11, 14)]):
+        expected = canonical.view(3, 4, 14, 2, 7)[:, :, start:end].reshape(-1, 7)
+        assert torch.equal(adapter.plan.qkv_view(packed, bucket), expected)
+    weight.data = packed
+    adapter.close()
+    assert torch.equal(weight, canonical)
 
 
 def test_adapter_disable_restores_forward_and_weights_for_reenable(adapter_class):

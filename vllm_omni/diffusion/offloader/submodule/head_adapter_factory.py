@@ -11,7 +11,8 @@ def supports_block_group(blocks):
 
 
 class HeadAdapterFactory:
-    def __init__(self, group, buckets=2):
+    def __init__(self, group, buckets=2, *, tensor_transforms=None):
+        self.tensor_transforms = tensor_transforms
         self.group, self.buckets = group, buckets
         self.stream = torch.npu.Stream()
         self.workspaces = {}
@@ -23,4 +24,13 @@ class HeadAdapterFactory:
             raise ValueError(f"No verified head adapter for {type(block).__name__}")
         from .models.minimax_h3.h3_bucket_adapter import H3BucketAdapter
 
-        return [H3BucketAdapter(block.attn, self.group, self.buckets, stream=self.stream, workspaces=self.workspaces)]
+        return [
+            H3BucketAdapter(
+                block.attn,
+                self.group,
+                self.buckets,
+                stream=self.stream,
+                workspaces=self.workspaces,
+                tensor_transforms=self.tensor_transforms,
+            )
+        ]

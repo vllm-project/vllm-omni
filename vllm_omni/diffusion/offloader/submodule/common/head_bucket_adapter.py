@@ -6,6 +6,8 @@ Subclasses bind projections, Q/K preprocessing and packed sequence boundaries.
 Noncausal TND attention and collectives share one model-independent schedule.
 """
 
+from functools import partial
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -15,8 +17,14 @@ from .head_output_layout import assemble_output_bucket
 from .head_workspace_cache import HeadWorkspaceCache
 
 
+def _pack_checkpoint_qkv(plan, transform, tensor):
+    return plan.pack_qkv(transform(tensor))
+
+
 class HeadBucketAdapter:
-    def __init__(self, module, group, plan, qkv_proj, out_proj, *, stream=None, workspaces=None):
+    def __init__(
+        self, module, group, plan, qkv_proj, out_proj, *, stream=None, workspaces=None, tensor_transforms=None
+    ):
         if getattr(module, "_head_bucket_adapter", None) is not None:
             raise ValueError("Head-split adapter is already installed")
         if plan.query_heads != plan.kv_heads:
@@ -26,7 +34,15 @@ class HeadBucketAdapter:
                 raise ValueError("Install on unquantized CPU weights")
         self.module, self.group, self.plan = module, group, plan
         self.qkv_proj, self.out_proj = qkv_proj, out_proj
-        packed = [None if p is None else plan.pack_qkv(p.detach()) for p in (qkv_proj.weight, qkv_proj.bias)]
+        packed, deferred = [], {}
+        for param in (qkv_proj.weight, qkv_proj.bias):
+            if param is None:
+                continue
+            transform = (tensor_transforms or {}).get(id(param))
+            if transform is None:
+                packed.append((param, plan.pack_qkv(param.detach())))
+            else:
+                deferred[id(param)] = partial(_pack_checkpoint_qkv, plan, transform)
         self.stream = torch.npu.Stream() if stream is None else stream
         self.input_ready = [torch.npu.Event() for _ in range(plan.buckets)]
         self.output_ready = [torch.npu.Event() for _ in range(plan.buckets)]
@@ -37,9 +53,10 @@ class HeadBucketAdapter:
         self.workspace = workspaces[plan]
         self._instance_forward = module.__dict__.get("forward")
         self._closed = False
-        for parameter, value in zip((qkv_proj.weight, qkv_proj.bias), packed):
-            if parameter is not None:
-                parameter.data = value
+        for parameter, value in packed:
+            parameter.data = value
+        if tensor_transforms is not None:
+            tensor_transforms.update(deferred)
         module.forward = self.forward
         module._head_bucket_adapter = self
 

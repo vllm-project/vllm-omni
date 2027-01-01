@@ -2523,6 +2523,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self._head_adapter_factory = HeadAdapterFactory(
                         attention_group,
                         self.config.attention_head_buckets,
+                        tensor_transforms=self._mmap_transforms_by_tensor_id,
                     )
                 for block in streaming:
                     self._head_adapters.extend(self._head_adapter_factory(block))
@@ -2885,7 +2886,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             adapter_error = run_cleanup_steps(
                 (
                     "restoring a head-split adapter",
-                    partial(adapter.close, restore_weights=restore_host_weights and not skipped_allgather),
+                    partial(adapter.close, restore_weights=restore_host_weights and self._poisoned_reason is None),
                 )
                 for adapter in self._head_adapters
             )
