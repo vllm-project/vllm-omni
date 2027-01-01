@@ -47,6 +47,29 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 model_path = "hf-internal-testing/tiny-helios-modular-pipe"
 
 
+def test_component_reader_keeps_prefix_and_closes_on_error(tmp_path, monkeypatch):
+    loader, src_cls = object.__new__(DiffusersPipelineLoader), DiffusersPipelineLoader.ComponentSource
+    loader.counter_before_loading_weights = 0.0
+    monkeypatch.setattr(loader, "_prepare_weights", lambda *_: pytest.fail("custom reader must own file loading"))
+    weight, closed = torch.tensor([[1, -2]], dtype=torch.int8), [False]
+    src = src_cls("unused", None, None, "transformer.", weight_iterator_factory=lambda: iter([("proj.weight", weight)]))
+    assert list(loader._get_weights_iterator(src)) == [("transformer.proj.weight", weight)]
+    assert loader.counter_before_loading_weights > 0
+
+    def tracked():
+        try:
+            yield "bad.weight", weight
+        finally:
+            closed[0] = True
+
+    model = nn.Module()
+    model.weights_sources = [src_cls(str(tmp_path), None, None, "transformer.", weight_iterator_factory=tracked)]
+    model.load_weights = lambda w: (_ for _ in ()).throw(ValueError(f"reject {next(w)[0]}"))
+    with pytest.raises(ValueError, match=r"reject transformer\.bad\.weight"):
+        DiffusersPipelineLoader(LoadConfig(), OmniDiffusionConfig(model=str(tmp_path))).load_weights(model)
+    assert closed[0]
+
+
 @pytest.fixture(scope="module")
 def prefetch_helios_model():
     """Downloads the tiny helios model prior to running a test."""
@@ -1070,6 +1093,12 @@ class _ConfigAwareModel(nn.Module):
         self.od_config = od_config
 
 
+class _CheckpointLoaderAwareModel(_ConfigAwareModel):
+    def __init__(self, *, od_config, checkpoint_loader):
+        super().__init__(od_config=od_config)
+        self.checkpoint_loader = checkpoint_loader
+
+
 def test_initialize_model_sets_current_diffusion_config_during_model_construction(monkeypatch):
     import vllm_omni.diffusion.registry as registry_mod
 
@@ -1096,6 +1125,7 @@ def test_initialize_model_sets_current_diffusion_config_during_model_constructio
 
 def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+    import vllm_omni.diffusion.utils.pipeline_utils as pipeline_utils_mod
 
     class _DeviceContext:
         def __init__(self, device_type: str):
@@ -1121,7 +1151,7 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     loader.load_weights = lambda model: None  # type: ignore[assignment]
     loader._process_weights_after_loading = lambda model, target_device: None  # type: ignore[assignment]
 
-    monkeypatch.setattr(loader_mod, "resolve_obj_by_qualname", lambda _name: _ConfigAwareModel)
+    monkeypatch.setattr(pipeline_utils_mod, "resolve_obj_by_qualname", lambda _name: _CheckpointLoaderAwareModel)
     monkeypatch.setattr(loader_mod.torch, "device", lambda _name: _DeviceContext("cpu"))
 
     model = loader.load_model(
@@ -1132,6 +1162,7 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
 
     assert model.captured_config is od_config
     assert model.seen_config_during_init is od_config
+    assert model.checkpoint_loader is loader
     assert get_current_diffusion_config_or_none() is None
 
 
@@ -1323,6 +1354,23 @@ def test_video_vae_mxfp8_cpu_offload_load_device(
     else:
         load_weights.assert_called_once_with(model, stream_online_quant_to_cpu=True)
     assert loader.quant_config is quant_config
+
+
+def test_offline_component_reader_bypasses_dlo_direct_mmap(monkeypatch):
+    from vllm_omni.quantization.npu_mx import NativeMXLinearMethod
+
+    cfg = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "allgather"}})
+    loader, model = DiffusersPipelineLoader(LoadConfig(), cfg), _DummyPipelineModel(source_prefix="transformer.")
+    expected = torch.tensor([[1.25, -2.5], [3.75, 0.5]], dtype=torch.float32)
+    model.weights_sources[0].weight_iterator_factory = lambda: iter([("weight", expected.clone())])
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_a, **_kw: model)
+    monkeypatch.setattr(loader, "_process_weights_after_loading", lambda *_a: None)
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _m: None)
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", lambda *_a, **_kw: pytest.fail("must bypass mmap"))
+    assert loader.load_model(load_device="cpu") is model and loader.take_host_weight_plan() is None
+    torch.testing.assert_close(model.transformer.weight, expected, rtol=0, atol=0)
+    model.transformer.quant_method = NativeMXLinearMethod(8)
+    assert DiffusersPipelineLoader._unsupported_dlo_allgather_online_quant_methods(model) == ()
 
 
 def test_text_encoder_allgather_rejects_unsupported_online_quantization(monkeypatch):
@@ -1769,7 +1817,7 @@ def test_dlo_allgather_rejects_unvalidated_online_quant_method(monkeypatch):
         ),
     )
 
-    with pytest.raises(ValueError, match="per-tensor FP8, INT8, MXFP8, and MXFP4 linears"):
+    with pytest.raises(ValueError, match="per-tensor FP8, INT8, MXFP8"):
         loader.load_model(load_device="cpu")
 
 

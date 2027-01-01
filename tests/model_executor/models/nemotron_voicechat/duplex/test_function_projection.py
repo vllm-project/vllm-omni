@@ -13,8 +13,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.duplex.data_plane import
 from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_thinker import (
     NemotronVoiceChatThinkerForConditionalGeneration as Thinker,
 )
-from vllm_omni.utils.mm_outputs import build_mm_cpu
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, _client_multimodal_output_keys
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner, _client_multimodal_output_keys
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -131,7 +130,7 @@ def request_payload(envelope, request_ids, spans, index):
     """Request ``index``'s client payload, split the way the MRv2 async-chunk runner does."""
     total = spans[-1][1]
     _, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
-        build_mm_cpu(envelope.multimodal_outputs),
+        envelope.multimodal_outputs,
         np.array([start for start, _ in spans] + [total]),
         np.array([end - start for start, end in spans]),
         len(spans),

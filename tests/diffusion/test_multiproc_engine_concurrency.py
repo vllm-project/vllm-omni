@@ -104,6 +104,21 @@ def _make_engine(num_gpus: int = 1):
     return engine, executor, req_q, res_q
 
 
+def test_invalid_custom_pipeline_fails_before_multiproc_queue(mocker):
+    class _InvalidPipeline:
+        def __init__(self, required):
+            self.required = required
+
+    executor = object.__new__(MultiprocDiffusionExecutor)
+    executor.od_config = OmniDiffusionConfig(num_gpus=1, custom_pipeline_args={"pipeline_class": _InvalidPipeline})
+    init_broadcast_queue = mocker.patch.object(executor, "_init_broadcast_queue")
+
+    with pytest.raises(ValueError, match="constructor.od_config"):
+        executor._init_executor()
+
+    init_broadcast_queue.assert_not_called()
+
+
 def _start_worker(req_q, res_q, count=2):
     """Simulate workers: read *count* requests from *req_q* and put
     tagged ``DiffusionOutput``s on *res_q* (FIFO order).
@@ -894,6 +909,30 @@ class TestSerialEngineOperations:
         assert "rank 1" in error
         assert "rank1 boom" in error
         assert "rank1 traceback" in error
+
+    def test_startup_closes_engine_on_nonzero_rank_sync_failure(self, mocker) -> None:
+        engine, _, req_q, res_q = _make_engine(num_gpus=2)
+        engine._dummy_run = mocker.Mock(return_value=True)
+        engine.close = mocker.Mock()
+        res_q.put(
+            {
+                "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                "method": "synchronize_device",
+                "result": None,
+                "rank_statuses": [
+                    {"rank": 0, "ok": True},
+                    {"rank": 1, "ok": False, "error": "sync failed", "error_type": "RuntimeError"},
+                ],
+            }
+        )
+
+        with pytest.raises(RuntimeError, match="rank 1: RuntimeError: sync failed"):
+            engine.run_startup_warmup()
+
+        rpc = req_q.get_nowait()
+        assert rpc["method"] == "synchronize_device"
+        assert rpc["exec_all_ranks"] and rpc["collect_rank_status"]
+        engine.close.assert_called_once_with()
 
     def test_graph_warmup_fails_when_another_rank_has_no_graph(self, monkeypatch):
         import vllm_omni.diffusion.diffusion_engine as engine_module

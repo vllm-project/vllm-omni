@@ -39,7 +39,7 @@ from vllm_omni.engine.duplex.commands import (
     DeleteItem,
     TruncateItem,
 )
-from vllm_omni.engine.duplex.config import DuplexConfigError
+from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexConfigError
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
@@ -170,6 +170,7 @@ class RealtimeProjectionState:
     active_input_item_id: str | None = None
     input_audio_buffer_has_audio: bool = False
     input_audio_buffer_had_non_speech: bool = False
+    input_audio_buffer_has_independent_video: bool = False
     input_audio_buffer_transcript_parts: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1256,17 +1257,22 @@ def _function_call_done_events(state: RealtimeProjectionState, event: dict[str, 
         "arguments": arguments,
     }
     state.conversation_items[item_id] = item
+    open_response = _response_state(state, response_id)
+    output_index = 1 + len(open_response.function_call_items) if open_response is not None else 0
     item_events: list[DuplexEvent] = [
         *_conversation_item_added_events(state, item),
-        OutputItemAdded(response_id=response_id, item=_item_snapshot(item)),
-        FunctionCallArgumentsDelta(response_id=response_id, item_id=item_id, call_id=call_id, delta=arguments),
-        FunctionCallArgumentsDone(response_id=response_id, item_id=item_id, call_id=call_id, arguments=arguments),
-        OutputItemDone(response_id=response_id, item=_item_snapshot(item)),
+        OutputItemAdded(response_id=response_id, output_index=output_index, item=_item_snapshot(item)),
+        FunctionCallArgumentsDelta(
+            response_id=response_id, item_id=item_id, output_index=output_index, call_id=call_id, delta=arguments
+        ),
+        FunctionCallArgumentsDone(
+            response_id=response_id, item_id=item_id, output_index=output_index, call_id=call_id, arguments=arguments
+        ),
+        OutputItemDone(response_id=response_id, output_index=output_index, item=_item_snapshot(item)),
         _conversation_item_done_event(state, item),
     ]
     # A call published into a response that is still open belongs to it; that
     # response's own response.done then carries the call in its output.
-    open_response = _response_state(state, response_id)
     if open_response is not None:
         open_response.function_call_items.append(dict(item))
         return item_events
@@ -1371,7 +1377,7 @@ def note_input_append(
     payload: dict[str, object],
     *,
     vad_result: TurnDetectionResult | None = None,
-    allows_video_without_audio: bool = False,
+    capabilities: DuplexCapabilities,
 ) -> list[DuplexEvent]:
     """Update the input-buffer projection for one appended chunk; returns typed events.
 
@@ -1386,17 +1392,21 @@ def note_input_append(
     has_audio = isinstance(audio, str) and bool(audio)
     video_frames = payload.get("video_frames")
     has_video = isinstance(video_frames, list) and any(isinstance(frame, str) and frame for frame in video_frames)
-    # Vision-carrying silent appends are real turn content only when the model
-    # allows video without required audio. Without this gate, turn-mode
-    # camera sessions would treat silent+frames as buffer content and open a response.
+    independent_video = (
+        has_video
+        and (not has_audio or not looks_like_speech)
+        and capabilities.allows_video_observation(
+            has_audio=has_audio, vad_classified=vad_result is not None or isinstance(payload.get("vad"), dict)
+        )
+    )
     state.input_audio_buffer_has_audio = (
-        state.input_audio_buffer_has_audio
-        or (looks_like_speech and has_audio)
-        or (has_video and allows_video_without_audio)
+        state.input_audio_buffer_has_audio or (looks_like_speech and has_audio) or independent_video
     )
     state.input_audio_buffer_had_non_speech = state.input_audio_buffer_had_non_speech or (
-        not looks_like_speech and has_audio and not (has_video and allows_video_without_audio)
+        not looks_like_speech and has_audio and not (has_video and capabilities.allows_video_without_audio())
     )
+    if independent_video:
+        state.input_audio_buffer_has_independent_video = True
     events: list[DuplexEvent] = []
     stop_ms: object = payload.get("audio_end_ms", payload.get("audio_ms", 0))
     if vad_result is not None:
@@ -1439,6 +1449,7 @@ def discard_pending_input_audio(state: RealtimeProjectionState, audio_end_ms: in
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
+    state.input_audio_buffer_has_independent_video = False
     state.input_audio_buffer_transcript_parts.clear()
     return events
 
@@ -1449,6 +1460,7 @@ def clear_input_buffer(state: RealtimeProjectionState) -> None:
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
+    state.input_audio_buffer_has_independent_video = False
     state.input_audio_buffer_transcript_parts.clear()
 
 
@@ -1469,6 +1481,7 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
     if command.realtime_item_id is None and not state.input_audio_buffer_has_audio:
         if state.input_audio_buffer_had_non_speech:
             state.input_audio_buffer_had_non_speech = False
+            state.input_audio_buffer_has_independent_video = False
             state.active_input_item_id = None
             payload: dict[str, object] = {
                 "type": "input_audio_buffer.commit",
@@ -1489,6 +1502,27 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
                 )
             ],
         )
+    if command.is_speech is False and state.input_audio_buffer_has_independent_video:
+        # Independent observation: frames from an is_speech=false append, not a
+        # sticky JPEG on the mic chunk. Do not end an in-progress VAD utterance.
+        vision_item_id = command.realtime_item_id or f"item_{uuid4().hex}"
+        if vision_item_id == state.active_input_item_id:
+            vision_item_id = f"item_{uuid4().hex}"
+        state.pending_commit_item_ids.append(vision_item_id)
+        payload = {
+            "type": "input_audio_buffer.commit",
+            "final": command.final,
+            "realtime_item_id": vision_item_id,
+            "response_create": bool(command.create_response) if command.create_response is not None else False,
+            "is_speech": False,
+        }
+        if command.event_id is not None:
+            payload["realtime_event_id"] = command.event_id
+        state.input_audio_buffer_has_independent_video = False
+        if not state.input_speech_started and state.active_input_item_id is None:
+            state.input_audio_buffer_has_audio = False
+            state.input_audio_buffer_had_non_speech = False
+        return ResolvedCommit(payload=payload, events=[], reset_vad=False)
     item_id = command.realtime_item_id or state.active_input_item_id or f"item_{uuid4().hex}"
     state.pending_commit_item_ids.append(item_id)
     events = emit_input_speech_stopped(state, item_id=item_id, audio_end_ms=0)
@@ -1496,6 +1530,7 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
+    state.input_audio_buffer_has_independent_video = False
     payload = {
         "type": "input_audio_buffer.commit",
         "final": command.final,
@@ -1601,8 +1636,13 @@ def resolve_truncate_item(state: RealtimeProjectionState, command: TruncateItem,
     return ResolvedControl(payloads=[command.payload(), ack_payload], events=[])
 
 
-def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> ResolvedControl:
+def resolve_create_item(
+    state: RealtimeProjectionState, command: CreateItem, *, project: bool = True
+) -> ResolvedControl:
     """Expand ``conversation.item.create`` the way the old translator did.
+
+    With project=False, prepare the payloads for admission without acknowledging
+    the item or changing the projection. Keep decoded audio as bytes for replay.
 
     Assistant/system/function items and text-only user items become one
     ``turn.signal conversation.item.create`` payload. User items carrying audio
@@ -1651,7 +1691,7 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                     )
                 ],
             )
-    ack_events = register_user_item(state, item) if item_type == "message" and role == "user" else []
+    ack_events = register_user_item(state, item) if project and item_type == "message" and role == "user" else []
     signal_payload: dict[str, object] = {
         "type": "turn.signal",
         "event": "conversation.item.create",
@@ -1702,13 +1742,15 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                 speech_hints, audio=append.audio, fmt=append.format, overlap_silence_rms=state.overlap_silence_rms
             ):
                 continue
-            state.input_speech_started = True
-            payload = append.payload()
+            if project:
+                state.input_speech_started = True
+            payload = append.payload(encode_audio=project)
             copy_realtime_input_hints(part, payload)
             copy_realtime_input_hints(item, payload)
             audio_payloads.append(payload)
     if audio_payloads:
-        state.input_audio_buffer_has_audio = True
+        if project:
+            state.input_audio_buffer_has_audio = True
         transcript = input_transcript_from_item(item)
         commit_payload: dict[str, object] = {
             "type": "input_audio_buffer.commit",

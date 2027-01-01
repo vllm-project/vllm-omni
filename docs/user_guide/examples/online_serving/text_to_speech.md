@@ -18,7 +18,7 @@ For the full list of supported architectures across all modalities, see
 | --- | --- | --- | --- | --- | --- |
 | AuK / AuK-Flash | assembled local bundle | ✓ (`ref_audio`) | HTTP audio after full generation | — | — |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | — | — |
-| Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | ✓ (`ref_audio`, no transcript) | ✓ (PCM / WAV + WebSocket) | built-in `default` or uploaded audio | ✓ |
+| Chatterbox Original | `ResembleAI/chatterbox` | ✓ (`ref_audio`, no transcript) | ✓ (PCM / WAV + WebSocket) | built-in `default` or uploaded audio | ✓ |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | — | ✓ |
 | Gepard-1.0 | `nineninesix/gepard-1.0` | — (zero-shot default voice) | ✓ (PCM / WAV stream) | `default` only | — |
 | higgs-audio v2 | `bosonai/higgs-audio-v2-generation-3B-base` | ✓ (`ref_audio`+`ref_text`) | ✓ (codec_streaming) | — | — |
@@ -32,23 +32,21 @@ For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
 
 For offline inference of any of these models, see the [offline TTS hub](https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_inference/text_to_speech/README.md).
 
-## Chatterbox Turbo and Original
+## Chatterbox Original
 
 Two-stage English speech synthesis at 24 kHz, with a built-in voice or a single
 reference recording. No reference transcript is needed. Install the conditioning
 extra with `uv pip install -e '.[chatterbox]'`.
 
 ```bash
-vllm-omni serve ResembleAI/chatterbox-turbo --omni --port 8091
-# Use ResembleAI/chatterbox for Original.
+vllm-omni serve ResembleAI/chatterbox --omni --port 8091
 ```
 
 Use the common curl/SDK and PCM streaming clients above with `voice: default`,
-or supply `ref_audio` as a data URL. Both use the shared one-second minimum;
-Turbo repeats a clip of five seconds or less until it is longer, where
-upstream refuses it. Both expose WAV/PCM/MP3/FLAC
-non-streaming responses and PCM/WAV streaming. Original additionally accepts
-`extra_params: {exaggeration: 0.5, cfg_weight: 0.5}`; Turbo rejects those controls.
+or supply `ref_audio` as a data URL. Original uses the shared one-second
+minimum, exposes WAV/PCM/MP3/FLAC
+non-streaming responses and PCM/WAV streaming, and accepts
+`extra_params: {exaggeration: 0.5, cfg_weight: 0.5}`.
 
 For browser playback, install `vllm-omni[demo]` and run the shared
 [speech streaming player](https://github.com/vllm-project/vllm-omni/tree/main/apps/tts_streaming_player/README.md):
@@ -152,6 +150,8 @@ AuK accepts the complete instruction after you fill in the [local recipe templat
 For compatibility with clients that can only send `input`, AuK treats an input-only request as the complete instruction and logs a recommendation to move it to `instructions` with `input=""`.
 
 `extra_params` accepts `num_inference_steps`, `guidance_scale`, `sway`, `t_grid`, and `vae_sample`; `seed` is a top-level field.
+
+Invalid or non-finite numeric controls are rejected with HTTP 400 before engine submission. `num_inference_steps` must resolve to at least one step; an explicit `t_grid` must contain at least two finite, strictly increasing values. `vae_sample` must be a boolean when provided; omitting it defaults to `false`.
 
 ```bash
 python examples/online_serving/text_to_speech/auk/speech_client.py \
@@ -522,6 +522,38 @@ GPUS=6,7 PORT=8094 bash examples/online_serving/text_to_speech/higgs_audio_v2/ru
 ```
 
 Deploy config auto-loads from `vllm_omni/deploy/higgs_audio_v2.yaml`.
+
+The default talker uses eager execution. To opt into CUDA graph replay for
+single-GPU MRv2 audio decode, replace the corresponding **stage 0** fields
+in a copy of the deploy config. This example uses the default four requests:
+
+```yaml
+attention_backend: TRITON_ATTN
+enforce_eager: false
+async_scheduling: false
+compilation_config:
+  mode: 0
+  cudagraph_mode: FULL_DECODE_ONLY
+  cudagraph_capture_sizes: [1, 2, 3, 4]
+  cudagraph_num_of_warmups: 1
+```
+
+Save the edited copy as `higgs_audio_v2_graph.yaml`. The launch script above
+always uses the original YAML, so start the server directly with the copy.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VLLM_USE_DEEP_GEMM=0 VLLM_MOE_USE_DEEP_GEMM=0 \
+  vllm-omni serve bosonai/higgs-audio-v2-generation-3B-base \
+  --deploy-config ./higgs_audio_v2_graph.yaml \
+  --host 0.0.0.0 --port 8094 --trust-remote-code --omni
+```
+
+Use a backend that supports full decode
+graphs on your GPU. Capturing more batch sizes trades startup time and GPU
+memory for coverage. The talker stages the last codec frame for each request
+before replay. Prefill, mixed batches and requests without audio feedback
+keep the ordinary forward path. This opt-in path excludes LoRA, speculative
+decoding and async scheduling. Code2Wav and sampling run outside the graph.
 
 ### Sending requests
 

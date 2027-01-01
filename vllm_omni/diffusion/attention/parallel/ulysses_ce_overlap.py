@@ -87,51 +87,54 @@ class CEOverlapUlysses:
         # READY[N], OUT[N], IN[chunks][N] at the start of the workspace, so their addresses never hold data.
         return -(-4 * self.n * (chunks + 2) // _ALIGN) * _ALIGN
 
-    def _configure(self, seq_local: int, heads: int, head_dim: int, chunks: int, dtype: torch.dtype) -> None:
-        layout = (seq_local, heads, head_dim, chunks, dtype)
+    def _configure(
+        self, seq_local: int, heads: int, head_dim: int, chunks: int, dtype: torch.dtype, kv_heads: int | None = None
+    ) -> None:
+        kv_heads = heads if kv_heads is None else kv_heads
+        layout = (seq_local, heads, head_dim, chunks, dtype, kv_heads)
         if layout == self.layout:
             return
         n, rank = self.n, self.rank
-        if heads % (n * chunks):
+        if chunks < 1 or heads % (n * chunks):
             raise ValueError(f"heads {heads} not divisible by world size {n} x chunks {chunks}")
+        if kv_heads <= 0 or heads % kv_heads or kv_heads % n:
+            raise ValueError("Ulysses overlap needs complete GQA groups on each rank")
+        kv_chunks = min(chunks, kv_heads // n)
+        if kv_heads % (n * kv_chunks) or chunks % kv_chunks:
+            raise ValueError("Ulysses overlap chunks must align with KV head groups")
         es = torch.empty((), dtype=dtype).element_size()
         hc = heads // (n * chunks)
-        tensor_bytes = n * seq_local * hc * head_dim * es  # one of q/k/v for one chunk: [N*s, hc, D]
-        chunk_bytes = 3 * tensor_bytes
-        data_bytes = chunks * chunk_bytes + seq_local * heads * head_dim * es
+        data_bytes = 2 * seq_local * (heads + kv_heads) * head_dim * es
         max_chunks = max(chunks, self.max_chunks)
         required = self._flag_bytes(max_chunks) + data_bytes
         if self.alloc is None or required > self.capacity or max_chunks > self.max_chunks:
             self._grow(max(required, self.capacity), max_chunks)
         self.s, self.h, self.d, self.k, self.hc, self.es, self.dtype = seq_local, heads, head_dim, chunks, hc, es, dtype
-        self.tensor_bytes, self.chunk_bytes = tensor_bytes, chunk_bytes
         self.data_off = self._flag_bytes(self.max_chunks)
-        self.out_off = self.data_off + chunks * chunk_bytes
         alloc = self.alloc
         assert alloc is not None
+        offset = self.data_off
+        self.head_counts = (heads, kv_heads, kv_heads)
+        self.banks = []
+        self.self_inputs = []
+        views = []
+        for h, count in zip(self.head_counts, (chunks, kv_chunks, kv_chunks)):
+            width = h // (n * count)
+            bank_bytes = seq_local * h * head_dim * es
+            bank = alloc[offset : offset + bank_bytes].view(dtype).view(count, n, seq_local, width, head_dim)
+            self.banks.append((offset, width, chunks // count))
+            self.self_inputs.append(bank[:, rank])
+            views.append(bank.view(count, 1, n * seq_local, width, head_dim))
+            offset += bank_bytes
         self.inputs = [
-            alloc[self.data_off + c * chunk_bytes : self.data_off + (c + 1) * chunk_bytes]
-            .view(dtype)
-            .view(3, 1, n * seq_local, hc, head_dim)
-            .unbind(0)
-            for c in range(chunks)
+            (views[0][c], views[1][c * kv_chunks // chunks], views[2][c * kv_chunks // chunks]) for c in range(chunks)
         ]
+        self.out_off = offset
         self.output = (
             alloc[self.out_off : self.out_off + seq_local * heads * head_dim * es]
             .view(dtype)
             .view(1, seq_local, heads, head_dim)
         )
-        # This rank's own input rows of every chunk: [chunks, s, hc, D] strided workspace views, one per tensor.
-        # as_strided takes an absolute storage offset, so it includes the flag region in front of the data.
-        elems = alloc.view(dtype)
-        self.self_inputs = [
-            elems.as_strided(
-                (chunks, seq_local, hc, head_dim),
-                (chunk_bytes // es, hc * head_dim, head_dim, 1),
-                (self.data_off + t * tensor_bytes + rank * seq_local * hc * head_dim * es) // es,
-            )
-            for t in range(3)
-        ]
         while len(self.ev_attn) < chunks:
             self.ev_attn.append(torch.cuda.Event())
         self.layout = layout
@@ -188,8 +191,8 @@ class CEOverlapUlysses:
     ) -> torch.Tensor:
         """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace)."""
         n, rank, s, h, d, k, hc, es = self.n, self.rank, self.s, self.h, self.d, self.k, self.hc, self.es
-        expected = (1, s, h, d)
-        for x in (query, key, value):
+        for x, heads in zip((query, key, value), self.head_counts):
+            expected = (1, s, heads, d)
             if tuple(x.shape) != expected or x.dtype != self.dtype or x.stride(-1) != 1 or x.stride(-2) != d:
                 raise ValueError(
                     f"expected {expected} {self.dtype} with dense heads, got {tuple(x.shape)} {x.stride()}"
@@ -210,17 +213,22 @@ class CEOverlapUlysses:
             stream.wait_event(self.ev_inputs)
             self._wait(stream, p, "ready")
             for c in range(k):
-                head0 = p * hpr + c * hc
-                for t, (ptr, pitch) in enumerate(sources):
-                    offset = self.data_off + c * self.chunk_bytes + t * self.tensor_bytes + rank * s * width
-                    dst = self.peer_base[p] + offset
-                    self._copy(stream, dst, width, ptr + head0 * d * es, pitch, width, s)
+                for (ptr, pitch), heads, (offset, group_heads, reuse) in zip(sources, self.head_counts, self.banks):
+                    if c % reuse:
+                        continue
+                    part = c // reuse
+                    nbytes = group_heads * d * es
+                    head0 = p * (heads // n) + part * group_heads
+                    dst = self.peer_base[p] + offset + (part * n + rank) * s * nbytes
+                    self._copy(stream, dst, nbytes, ptr + head0 * d * es, pitch, nbytes, s)
                 self._signal(stream, p, "in", c)
             self.ev_in_done[p].record(stream)
 
         # Own input rows: one strided SM copy per tensor while the first peer chunk is in flight.
         for dst, x in zip(self.self_inputs, (query, key, value)):
-            dst.copy_(x[0, :, rank * hpr : (rank + 1) * hpr].view(s, k, hc, d).permute(1, 0, 2, 3))
+            owned = x.shape[2] // n
+            rows = x[0, :, rank * owned : (rank + 1) * owned]
+            dst.copy_(rows.view(s, dst.shape[0], dst.shape[2], d).permute(1, 0, 2, 3))
 
         for p in self.peers:
             self.t_out[p].wait_event(self.ev_inputs)
@@ -288,7 +296,7 @@ def run_ulysses_ce_overlap(
     runner = _RUNNERS.get(cache_key)
     if runner is None:
         runner = _RUNNERS[cache_key] = CEOverlapUlysses(pg, device=query.device)
-    runner._configure(s, h, d, chunks, query.dtype)
+    runner._configure(s, h, d, chunks, query.dtype, kv_heads=key.size(2))
     return runner.run(query, key, value, attn_fn)
 
 
