@@ -75,6 +75,7 @@ def silent_worker():
 
     worker = object.__new__(MiniCPMO55Stage0DuplexRuntime)
     worker._silent_prefix = SilentPrefix()
+    worker._cache_mixed_silent_prefix = True
     calls = []
 
     def encode(chunks):
@@ -181,6 +182,7 @@ def prefix_oracle():
         runtime = object.__new__(MiniCPMO55Stage0DuplexRuntime)
         runtime._batched_audio_encoder_fn = encode
         runtime._silent_prefix = prefix
+        runtime._cache_mixed_silent_prefix = True
         return runtime
 
     def step(runtime, states, values):
@@ -266,7 +268,8 @@ def test_staggered_reset_and_reorder_at_prefix_limit(prefix_oracle):
     assert [state.audio_encoder_chunk_idx for state in sessions.values()] == [30, 2, 3]
 
 
-def test_silent_prefix_enabled_without_early_cpu_preprocessing(monkeypatch):
+@pytest.mark.parametrize("mixed", [None, False, True])
+def test_silent_prefix_enabled_without_early_cpu_preprocessing(monkeypatch, silent_worker, mixed):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 
@@ -280,10 +283,27 @@ def test_silent_prefix_enabled_without_early_cpu_preprocessing(monkeypatch):
         vllm_config=SimpleNamespace(lora_config=None),
         config=SimpleNamespace(duplex_cache_silent_prefix=True, duplex_cache_ref_audio=True),
     )
+    if mixed is not None:
+        stage_model.config.duplex_cache_mixed_silent_prefix = mixed
     runtime = MiniCPMO55Stage0DuplexRuntime(stage_model, model_path="m", device="cpu", early_cpu_preprocessing=False)
     assert runtime._cache_markers is False
     assert runtime._cache_ref_audio is True
     assert runtime._silent_prefix is not None
+
+    worker, request, calls = silent_worker
+    runtime._batched_audio_encoder_fn = worker._batched_audio_encoder_fn
+    runtime._stage_audio_embeddings_batch([request()])
+    runtime._stage_audio_embeddings_batch([request()])
+    assert calls == [1]
+
+    speech = request()
+    speech.batch_feature["audio_features"].zero_()
+    silent = request()
+    runtime._stage_audio_embeddings_batch([silent, speech])
+    assert calls == [1, 1 if mixed else 2]
+    assert silent.state.audio_past_key_values.length == 50
+    runtime._stage_audio_embeddings_batch([request(), request()])
+    assert calls == ([1, 1] if mixed else [1, 2, 2])
 
     lora_model = SimpleNamespace(
         vllm_config=SimpleNamespace(lora_config=object()),

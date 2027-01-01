@@ -3139,8 +3139,12 @@ exactly matching silent log-mel frames, the worker can copy the stored
 embedding and new KV rows into the session's own buffers. Every unit
 still advances the streaming processor and the Thinker. After any
 non-silent input, cache discontinuity or different layout, the session
-uses the normal encoder. In a mixed batch, matching rows reuse the
-prefix and the remaining rows share one encoder call. Results retain
+uses the normal encoder. By default only single-request batches reuse
+the prefix. To enable reuse across multi-request batches, also set
+`duplex_cache_mixed_silent_prefix: true` in Stage 0 `hf_overrides`.
+Matching rows then reuse the prefix and the remaining rows share one
+encoder call. Changing the encoder batch size can shift BF16 results
+and change LISTEN/SPEAK decisions near a threshold. Results retain
 their original order. Each row consumes its cursor even on a miss,
 so it cannot keep a retired KV buffer alive.
 Conversation and synthesis state stay local to each session.
