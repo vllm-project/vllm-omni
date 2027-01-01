@@ -278,6 +278,7 @@ class OpenAIFullDuplexConnection:
         self._response_cancel_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._session_trace: SessionTrace | None = None
+        self._unannounced_item_ids: set[str] = set()
 
     # ------------------------------------------------------------------ #
     #  Lifecycle                                                          #
@@ -799,6 +800,7 @@ class OpenAIFullDuplexConnection:
                 await self._send_error(str(exc), "invalid_request_error", event_id=event_id)
                 return None
             s.input_audio_buffer.clear()
+            await self._flush_unannounced_conversation_items()
             idx = self.session.find_item_index(item.id)
             previous_item_id = self.session.items[idx - 1].id if idx else None
             await self._send_event(
@@ -1501,8 +1503,7 @@ class OpenAIFullDuplexConnection:
         active: ActiveResponse,
     ) -> None:
         if active.item_id is not None and s.item_in_progress.pop(active.item_id, False):
-            s.pending_truncations_ms.pop(active.item_id, None)
-            s.remove_item(active.item_id)
+            await self._retire_unfinished_item(s, active.item_id)
         if not self._mark_terminal_response(response_id):
             return
         await self._send_event(
@@ -1526,8 +1527,10 @@ class OpenAIFullDuplexConnection:
         item_id: str | None,
     ) -> None:
         if item_id is not None and s.item_in_progress.pop(item_id, False):
-            s.pending_truncations_ms.pop(item_id, None)
-            s.remove_item(item_id)
+            try:
+                await self._retire_unfinished_item(s, item_id)
+            except Exception:
+                logger.debug("Failed to announce retirement of item %s", item_id, exc_info=True)
         if not self._mark_terminal_response(response_id):
             return
         try:
@@ -1611,6 +1614,7 @@ class OpenAIFullDuplexConnection:
         previous_item_id = s.items[-1].id if s.items else None
         s.insert_item(item_obj)
         s.item_in_progress[item_id] = True
+        self._unannounced_item_ids.add(item_id)
 
         await self._send_event(
             types.ResponseOutputItemAddedEvent(
@@ -1657,6 +1661,7 @@ class OpenAIFullDuplexConnection:
             nonlocal full_text, full_transcript
             if not piece:
                 return
+            await self._flush_unannounced_conversation_items()
             full_transcript += piece
             if is_audio:
                 await self._send_event(
@@ -1688,6 +1693,7 @@ class OpenAIFullDuplexConnection:
             nonlocal total_audio_samples
             if not chunk.size:
                 return
+            await self._flush_unannounced_conversation_items()
             # Honor the requested modality and suppress audio after a tool call.
             if not is_audio or tool_call_seen:
                 return
@@ -2013,7 +2019,7 @@ class OpenAIFullDuplexConnection:
             # sent back to the client.
             pending_event = s.pending_truncations_ms.get(item_id)
             if drop_message_item:
-                s.remove_item(item_id)
+                await self._retire_unfinished_item(s, item_id)
                 if pending_event is not None:
                     await self._send_error(
                         f"Item '{item_id}' produced no message content to truncate",
@@ -2031,7 +2037,10 @@ class OpenAIFullDuplexConnection:
                     # than splice raw tool markup into it.
                     if not pending_tool_calls:
                         s.item_token_ids[item_obj.id] = full_token_ids
-                await self._send_conversation_item_added_and_done(history_item, chain_after)
+                if item_id in self._unannounced_item_ids:
+                    self._unannounced_item_ids.discard(item_id)
+                    await self._send_conversation_item_added(history_item, chain_after)
+                await self._send_conversation_item_done(history_item, chain_after)
                 chain_after = history_item.id
 
             # Only now -- after item_duration_ms/item_token_ids are finally
@@ -2045,6 +2054,7 @@ class OpenAIFullDuplexConnection:
             if not drop_message_item and pending_event is not None:
                 await self._do_item_truncate(pending_event)
         else:
+            self._unannounced_item_ids.discard(item_id)
             chain_after = previous_item_id
 
         function_call_items: list[types.RealtimeConversationItemFunctionCall] = []
@@ -2243,6 +2253,7 @@ class OpenAIFullDuplexConnection:
         try:
             self._validate_input_item(item)
             s = self.session
+            await self._flush_unannounced_conversation_items()
             pos = s.insert_item(item, event.previous_item_id)
         except ValueError as e:
             await self._send_error(str(e), "invalid_request_error", event_id=event.event_id)
@@ -2268,6 +2279,7 @@ class OpenAIFullDuplexConnection:
     # ------------------------------------------------------------------ #
 
     async def _handle_item_delete(self, event: types.ConversationItemDeleteEvent):
+        await self._flush_unannounced_conversation_items()
         item_id = event.item_id
 
         # Per spec: "Send this event when you want to remove any item from
@@ -2282,13 +2294,8 @@ class OpenAIFullDuplexConnection:
             )
             return
 
-        await self._send_event(
-            types.ConversationItemDeletedEvent(
-                event_id=_gen_id("evt"),
-                type="conversation.item.deleted",
-                item_id=item_id,
-            )
-        )
+        await self._send_conversation_item_deleted(item_id)
+        self._unannounced_item_ids.discard(item_id)
 
     # ------------------------------------------------------------------ #
     #  conversation.item.retrieve                                         #
@@ -2319,6 +2326,7 @@ class OpenAIFullDuplexConnection:
     # ------------------------------------------------------------------ #
 
     async def _handle_item_truncate(self, event: types.ConversationItemTruncateEvent):
+        await self._flush_unannounced_conversation_items()
         item_id = event.item_id
         s = self.session
 
@@ -2707,7 +2715,25 @@ class OpenAIFullDuplexConnection:
     #  Server event emission                                              #
     # ------------------------------------------------------------------ #
 
-    async def _send_conversation_item_added_and_done(self, item: Any, previous_item_id: str | None) -> None:
+    async def _retire_unfinished_item(self, s: AudioFullDuplexSessionState, item_id: str) -> None:
+        announced = item_id not in self._unannounced_item_ids
+        self._unannounced_item_ids.discard(item_id)
+        s.pending_truncations_ms.pop(item_id, None)
+        removed = s.remove_item(item_id) is not None
+        if announced and removed:
+            await self._send_conversation_item_deleted(item_id)
+
+    async def _flush_unannounced_conversation_items(self) -> None:
+        while self._unannounced_item_ids:
+            item_id = next(iter(self._unannounced_item_ids))
+            self._unannounced_item_ids.discard(item_id)
+            idx = self.session.find_item_index(item_id)
+            if idx is None:
+                continue
+            previous_item_id = self.session.items[idx - 1].id if idx > 0 else None
+            await self._send_conversation_item_added(self.session.items[idx], previous_item_id)
+
+    async def _send_conversation_item_event(self, event_type: str, item: Any, previous_item_id: str | None) -> None:
         try:
             item_data = self._dump_model(item)
         except Exception:
@@ -2715,15 +2741,33 @@ class OpenAIFullDuplexConnection:
             self._connected = False
             return
 
-        for event_type in ("conversation.item.added", "conversation.item.done"):
-            await self._send_json(
-                {
-                    "event_id": _gen_id("evt"),
-                    "type": event_type,
-                    "previous_item_id": previous_item_id,
-                    "item": item_data,
-                }
+        await self._send_json(
+            {
+                "event_id": _gen_id("evt"),
+                "type": event_type,
+                "previous_item_id": previous_item_id,
+                "item": item_data,
+            }
+        )
+
+    async def _send_conversation_item_added(self, item: Any, previous_item_id: str | None) -> None:
+        await self._send_conversation_item_event("conversation.item.added", item, previous_item_id)
+
+    async def _send_conversation_item_done(self, item: Any, previous_item_id: str | None) -> None:
+        await self._send_conversation_item_event("conversation.item.done", item, previous_item_id)
+
+    async def _send_conversation_item_deleted(self, item_id: str) -> None:
+        await self._send_event(
+            types.ConversationItemDeletedEvent(
+                event_id=_gen_id("evt"),
+                type="conversation.item.deleted",
+                item_id=item_id,
             )
+        )
+
+    async def _send_conversation_item_added_and_done(self, item: Any, previous_item_id: str | None) -> None:
+        await self._send_conversation_item_event("conversation.item.added", item, previous_item_id)
+        await self._send_conversation_item_event("conversation.item.done", item, previous_item_id)
 
     async def _send_event(self, event) -> None:
         if self._session_trace is not None and isinstance(event, types.ResponseDoneEvent):
