@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import fields
 from typing import TYPE_CHECKING, Any, cast
@@ -264,7 +265,7 @@ def coerce_positive_int_scalar(value: object) -> int | None:
 
     Returns ``None`` when the value is missing, unparsable, or not positive.
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (list, tuple)):
         for item in value:
@@ -278,9 +279,11 @@ def coerce_positive_int_scalar(value: object) -> int | None:
             value = item()
         except Exception:
             return None
+        if isinstance(value, bool):
+            return None
     try:
         converted = int(cast("str | bytes | bytearray | SupportsInt | SupportsIndex | SupportsTrunc", value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return converted if converted > 0 else None
 
@@ -292,7 +295,7 @@ def coerce_positive_float_scalar(value: object) -> float | None:
     ``.item()``, and list/tuple wrappers. Returns ``None`` when no positive
     float can be extracted.
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (list, tuple)):
         for item in value:
@@ -306,11 +309,13 @@ def coerce_positive_float_scalar(value: object) -> float | None:
             value = item()
         except Exception:
             return None
+        if isinstance(value, bool):
+            return None
     try:
         converted = float(cast("str | bytes | bytearray | SupportsFloat | SupportsIndex", value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return converted if converted > 0 else None
+    return converted if math.isfinite(converted) and converted > 0 else None
 
 
 def resolve_int_by_sequential_keys(
@@ -676,16 +681,27 @@ def _format_table(
         if column_key is None:
             raise ValueError("column_key is required for multi-column mode")
         col_headers = [f"{column_prefix}{row.get(column_key, '?')}" for row in data]
-        # PrettyTable requires unique field names.  When the same column key
-        # appears more than once (e.g. two events with the same stage_id),
-        # deduplicate by appending _2, _3, … to the later occurrences.
+        # PrettyTable requires unique field names. Reserve all original column
+        # headers so deduplicating a repeated key by appending _2, _3, ... never
+        # collides with another original or already-emitted column name.
         if len(col_headers) != len(set(col_headers)):
-            seen: dict[str, int] = {}
+            reserved = set(col_headers)
+            emitted: set[str] = set()
+            next_suffix: dict[str, int] = {}
             deduped: list[str] = []
             for h in col_headers:
-                n = seen.get(h, 0)
-                seen[h] = n + 1
-                deduped.append(h if n == 0 else f"{h}_{n + 1}")
+                if h not in emitted:
+                    emitted.add(h)
+                    deduped.append(h)
+                    continue
+                n = next_suffix.get(h, 1)
+                while f"{h}_{n + 1}" in reserved:
+                    n += 1
+                candidate = f"{h}_{n + 1}"
+                next_suffix[h] = n + 1
+                reserved.add(candidate)
+                emitted.add(candidate)
+                deduped.append(candidate)
             col_headers = deduped
         table.field_names = ["Field"] + col_headers
         table.align["Field"] = "l"
