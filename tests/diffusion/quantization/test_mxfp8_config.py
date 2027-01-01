@@ -718,3 +718,22 @@ class TestROCmMXFP8Dispatch:
         moe_layer.moe_config = object()
         mocker.patch.object(UnquantizedFusedMoEMethod, "__init__", return_value=None)
         assert isinstance(cfg.get_quant_method(moe_layer, "model.layers.0.mlp.experts"), UnquantizedFusedMoEMethod)
+
+    def test_rocm_mxfp8_guard_rejects_non_rocm_vllm_platform(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch="gfx950:sramecc+:xnack-", vllm_is_rocm=False)
+        cfg = DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False)
+
+        linear_layer = mocker.Mock(spec=LinearBase)
+        with pytest.raises(NotImplementedError, match="gfx950"):
+            cfg.get_quant_method(linear_layer, "blocks.0.attn1.to_q")
+
+        moe_layer = mocker.Mock(spec=RoutedExperts)
+        moe_layer.moe_config = object()
+        with pytest.raises(NotImplementedError, match="gfx950"):
+            cfg.get_quant_method(moe_layer, "model.layers.0.mlp.experts")
