@@ -76,7 +76,6 @@ from .magi_compile_integration import (
     install_magi2_preload_cpu_guard,
     invalidate_magi2_graphs,
     is_magi2_whole_block_enabled,
-    maybe_compile_magi2_transformer,
     resolve_magi2_compiler_settings,
 )
 from .parallel import Magi2ParallelGroup, get_magi2_replica_group
@@ -804,35 +803,21 @@ class Magi2Pipeline(
 
         return self.video_decoder.module
 
+    def _get_compiler_adapter(self):
+        if not hasattr(self, "_compiler_adapter"):
+            from .compiler_adapter import make_magi2_compiler_adapter
+
+            self._compiler_adapter = make_magi2_compiler_adapter(self, od_config=self.od_config)
+        return self._compiler_adapter
+
     def setup_compile(self) -> None:
-        """Compile the transformer regions; the attention and MoE kernels stay eager."""
+        """Compile the transformer through the shared MAGI-2 adapter."""
 
-        granularity = self.od_config.diffusion_compile_granularity
-        if granularity != "regional":
-            logger.warning(
-                "MAGI-2 compiles the transformer regions itself; diffusion_compile_granularity=%r is ignored.",
-                granularity,
-            )
-
-        # The mHC connections chain bf16 ops that eager rounds after every op.
-        # Emulating those casts keeps the compiled rounding boundaries equal.
-        compile_dynamic = self.od_config.diffusion_compile_dynamic
-        compile_options: dict[str, object] = {"emulate_precision_casts": True}
-        settings = resolve_magi2_compiler_settings(self.od_config)
-        self._magi_compiler_settings = settings
-        if maybe_compile_magi2_transformer(
-            self.transformer,
-            settings=settings,
-            od_config=self.od_config,
-            target_device=getattr(self, "device_str", None),
-            dynamic=compile_dynamic,
-            options=compile_options,
-        ):
-            return
-        self.transformer.compile_regions(
-            fullgraph=True,
-            dynamic=compile_dynamic,
-            options=compile_options,
+        self._get_compiler_adapter().setup()
+        self._magi_compiler_settings = getattr(
+            self._compiler_adapter,
+            "settings",
+            getattr(self, "_magi_compiler_settings", None),
         )
 
     def load_weights(
