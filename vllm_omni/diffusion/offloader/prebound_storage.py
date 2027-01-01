@@ -147,7 +147,7 @@ def adopt_prebound_storage(
     grouped = group_named_tensors_by_dtype(params, buffers)
     if set(grouped) != set(storage.flats):
         return None
-    metadata = {}
+    metadata: dict[torch.dtype, list[dict[str, object]]] = {}
     targets = []
     for dtype, named in grouped.items():
         flat = storage.flats[dtype]
