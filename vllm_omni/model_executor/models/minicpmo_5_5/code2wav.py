@@ -320,9 +320,9 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 first_flush_min=options.get("tts_first_flush_min", FIRST_FLUSH_MIN),
             )
             if is_npu and "tts_hift_block_frames" in options:
-                frames = int(options["tts_hift_block_frames"])
-                if frames <= 0:
-                    raise ValueError("tts_hift_block_frames must be positive")
+                frames = options["tts_hift_block_frames"]
+                if isinstance(frames, bool) or not isinstance(frames, int) or frames <= 0:
+                    raise ValueError("tts_hift_block_frames must be a positive integer")
                 self.backend.decoder.bounded_vocoder.block_frames = frames
             if max_graphs > 0:
                 from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs

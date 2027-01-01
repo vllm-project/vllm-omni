@@ -239,6 +239,28 @@ def test_shared_prompt_setup_is_private_and_evicted():
     assert backend._setup is None
 
 
+@pytest.mark.parametrize("frames", [True, 53.9, 0, -1, 54])
+def test_npu_hift_block_frames(monkeypatch, tmp_path, frames):
+    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav
+
+    monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    monkeypatch.setattr(code2wav, "CausalVocoder", lambda *args, **kwargs: SimpleNamespace(decoder=_Decoder()))
+    stage = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    stage.backend = stage._model_revision = stage._prompt_wav_override = None
+    stage.model_path = str(tmp_path)
+    stage.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config={"tts_hift_block_frames": frames},
+    )
+
+    if frames == 54:
+        stage._build_backend()
+        assert stage.backend.decoder.bounded_vocoder.block_frames == 54
+    else:
+        with pytest.raises(ValueError, match="tts_hift_block_frames must be a positive integer"):
+            stage._build_backend()
+
+
 def test_batched_turn_stage_uses_original_hift(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
     from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
