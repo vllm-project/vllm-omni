@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
+from threading import Event, Lock, current_thread
 
 import pytest
 from prometheus_client import REGISTRY, CollectorRegistry, Counter, Gauge, generate_latest, multiprocess, values
@@ -286,9 +289,9 @@ class TestRequestLifecycleGauges:
         from vllm_omni.metrics.prometheus import OmniPrometheusMetrics, OmniRequestCounter
 
         obj = object.__new__(OmniBase)
+        obj._initialize_output_state()
         obj.engine = SimpleNamespace(_running_counter=OmniRequestCounter())
         obj.prom_metrics = OmniPrometheusMetrics(model_name="lifecycle-test")
-        obj.request_states = {}
         obj.log_stats = False
 
         # Simulate request lifecycle: start (counter 0→1, dict {} → {req}),
@@ -314,9 +317,9 @@ class TestRequestLifecycleGauges:
         from vllm_omni.metrics.prometheus import OmniPrometheusMetrics, OmniRequestCounter
 
         obj = object.__new__(OmniBase)
+        obj._initialize_output_state()
         obj.engine = SimpleNamespace(_running_counter=OmniRequestCounter())
         obj.prom_metrics = OmniPrometheusMetrics(model_name="lifecycle-test-2")
-        obj.request_states = {}
         obj.log_stats = False
 
         # Two in flight, one finalizes — running should report 1, waiting 0.
@@ -339,12 +342,12 @@ class TestRequestLifecycleGauges:
         from vllm_omni.metrics.prometheus import OmniPrometheusMetrics, OmniRequestCounter
 
         obj = object.__new__(OmniBase)
+        obj._initialize_output_state()
         obj.engine = SimpleNamespace(
             _running_counter=OmniRequestCounter(),
             _engines_waiting_counter=OmniRequestCounter(),
         )
         obj.prom_metrics = OmniPrometheusMetrics(model_name="lifecycle-test-3")
-        obj.request_states = {}
         obj.log_stats = False
 
         # Three requests dispatched to a stage engine whose scheduler admits
@@ -361,9 +364,8 @@ class TestRequestLifecycleGauges:
         assert _sample_value(out, 'vllm_omni:num_requests_running{model_name="lifecycle-test-3"}') == 1.0
         assert _sample_value(out, 'vllm_omni:num_requests_waiting{model_name="lifecycle-test-3"}') == 2.0
 
-    def test_constructor_registers_waiting_counter_callback(
-        self, registry: CollectorRegistry, mocker: MockerFixture
-    ) -> None:
+    @pytest.fixture
+    def constructed_frontend(self, mocker: MockerFixture):
         from vllm_omni.entrypoints.omni_base import OmniBase
         from vllm_omni.metrics.prometheus import OmniRequestCounter
 
@@ -379,6 +381,13 @@ class TestRequestLifecycleGauges:
         mocker.patch.object(OmniBase, "_create_engine", return_value=engine)
         mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", return_value="lifecycle-test-4")
         obj = OmniBase(model="lifecycle-test-4", output_modalities=["image"], log_stats=True)
+        return obj
+
+    def test_constructor_registers_waiting_counter_callback(
+        self, registry: CollectorRegistry, constructed_frontend
+    ) -> None:
+        obj = constructed_frontend
+        waiting_counter = obj.engine._engines_waiting_counter
         obj.request_states = {f"req-{index}": object() for index in range(3)}
 
         for _ in range(3):
@@ -394,4 +403,104 @@ class TestRequestLifecycleGauges:
 
         out = generate_latest(registry).decode()
         assert _sample_value(out, 'vllm_omni:num_requests_running{model_name="lifecycle-test-4"}') == 3.0
+        assert _sample_value(out, 'vllm_omni:num_requests_waiting{model_name="lifecycle-test-4"}') == 0.0
+
+    def test_waiting_refresh_cannot_be_overwritten_by_older_publisher(
+        self, registry: CollectorRegistry, mocker: MockerFixture, constructed_frontend
+    ) -> None:
+        from vllm_omni.entrypoints.omni_base import OmniBase
+
+        obj = constructed_frontend
+        engine = obj.engine
+        waiting_counter = engine._engines_waiting_counter
+        model = "lifecycle-test-4"
+        obj.request_states = {f"req-{index}": object() for index in range(2)}
+        for _ in range(2):
+            engine._running_counter.increment()
+
+        older_snapshot_read = Event()
+        resume_older = Event()
+        refresh_attempted = Event()
+        publication_lock = Lock()
+
+        @contextmanager
+        def observed_lock():
+            if current_thread().name == "waiting-refresh":
+                refresh_attempted.set()
+            with publication_lock:
+                yield
+
+        mocker.patch.object(
+            OmniBase, "_request_gauges_lock", new_callable=mocker.PropertyMock, side_effect=observed_lock, create=True
+        )
+        set_running = obj.prom_metrics.set_running
+        set_waiting = obj.prom_metrics.set_waiting
+
+        def pause_older_snapshot(value: int) -> None:
+            if current_thread().name == "frontend-publisher":
+                older_snapshot_read.set()
+                assert resume_older.wait(5)
+            set_running(value)
+
+        def record_waiting(value: int) -> None:
+            set_waiting(value)
+            if current_thread().name == "waiting-refresh":
+                refresh_attempted.set()
+
+        def publish_older() -> None:
+            current_thread().name = "frontend-publisher"
+            obj._publish_request_gauges(2)
+
+        def refresh_waiting() -> None:
+            current_thread().name = "waiting-refresh"
+            waiting_counter.set(1)
+
+        mocker.patch.object(obj.prom_metrics, "set_running", side_effect=pause_older_snapshot)
+        mocker.patch.object(obj.prom_metrics, "set_waiting", side_effect=record_waiting)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            older = executor.submit(publish_older)
+            try:
+                assert older_snapshot_read.wait(5)
+                refresh = executor.submit(refresh_waiting)
+                assert refresh_attempted.wait(5)
+            finally:
+                resume_older.set()
+            older.result(timeout=5)
+            refresh.result(timeout=5)
+
+        assert len(obj.request_states) == 2
+        out = generate_latest(registry).decode()
+        assert _sample_value(out, f'vllm_omni:num_requests_running{{model_name="{model}"}}') == 1.0
+        assert _sample_value(out, f'vllm_omni:num_requests_waiting{{model_name="{model}"}}') == 1.0
+
+    def test_waiting_callback_reads_request_total_after_acquiring_lock(
+        self, registry: CollectorRegistry, mocker: MockerFixture, constructed_frontend
+    ) -> None:
+        from vllm_omni.entrypoints.omni_base import OmniBase
+
+        obj = constructed_frontend
+        obj.request_states = {"req-1": object()}
+        obj.engine._running_counter.increment()
+        publication_lock = obj._request_gauges_lock
+        refresh_attempted = Event()
+
+        @contextmanager
+        def observed_lock():
+            refresh_attempted.set()
+            with publication_lock:
+                yield
+
+        mocker.patch.object(
+            OmniBase, "_request_gauges_lock", new_callable=mocker.PropertyMock, side_effect=observed_lock, create=True
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with publication_lock:
+                refresh = executor.submit(obj.engine._engines_waiting_counter.set, 1)
+                assert refresh_attempted.wait(5)
+                obj.request_states.clear()
+                obj.engine._running_counter.decrement()
+            refresh.result(timeout=5)
+
+        out = generate_latest(registry).decode()
+        assert _sample_value(out, 'vllm_omni:num_requests_running{model_name="lifecycle-test-4"}') == 0.0
         assert _sample_value(out, 'vllm_omni:num_requests_waiting{model_name="lifecycle-test-4"}') == 0.0
