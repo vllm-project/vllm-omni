@@ -86,9 +86,9 @@ Run the model contract tests from the checkout with the test dependencies instal
 python -m pytest -q tests/model_executor/models/test_magenta_realtime_3.py
 ```
 
-With the server running, send the session above, followed by 26 appends at
-40 ms intervals. Expect 26 ordered acknowledgements, a final `audio_end_ms`
-of 1040, and 25 output frames (192,000 PCM16 bytes). End with `session.close`
+With the server running, send the session above, followed by 100 appends at
+40 ms intervals. Expect 100 ordered acknowledgements, a final `audio_end_ms`
+of 4000, and 99 output frames (760,320 PCM16 bytes). End with `session.close`
 and wait for `session.closed`. On the tested GPU, four synchronized streams
 kept p95 below the 40 ms frame period in two 30 s loopback runs. Eight
 exceeded that budget. These observations exclude client network latency.
