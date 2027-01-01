@@ -255,9 +255,10 @@ class OpenAIFullDuplexConnection:
         self._response_task: asyncio.Task | None = None
         self._active_resolved_response: _ResolvedResponse | None = None
         # A closing turn's events must finish before a replacement response
-        # starts (see _cancel_active_response); a send stuck on a client
-        # that stopped reading bounds how long the dispatcher waits for
-        # them, so the receive loop is never blocked indefinitely.
+        # starts (see _cancel_active_response), and a cancelled response waits
+        # for its in-flight item announcement to settle; a send stuck on a
+        # client that stopped reading is bounded by this timeout so neither
+        # path blocks the receive loop indefinitely.
         self._closing_drain_timeout: float = 60.0
         # #11074: transcription-mode sessions replace responses with
         # per-turn ASR; the committed audio is the only model input.
@@ -2726,6 +2727,57 @@ class OpenAIFullDuplexConnection:
             if announced and removed:
                 await self._send_conversation_item_deleted(item_id)
 
+    async def _send_unannounced_item_added(self, item_id: str, item: Any, previous_item_id: str | None) -> bool:
+        """Send one added event and keep its outcome across response cancellation."""
+        send_task = asyncio.create_task(self._send_conversation_item_added(item, previous_item_id))
+        try:
+            delivered = await asyncio.shield(send_task)
+        except asyncio.CancelledError:
+            if await self._settle_cancelled_announcement(send_task):
+                self._unannounced_item_ids.discard(item_id)
+            raise
+        if delivered:
+            self._unannounced_item_ids.discard(item_id)
+        return delivered
+
+    async def _settle_cancelled_announcement(self, send_task: asyncio.Task[bool]) -> bool:
+        """Wait for an in-flight announcement send after cancellation.
+
+        A cancelled WebSocket send may already have written its frame before
+        the transport's drain is interrupted. Let the send finish, bounded by
+        the closing drain timeout, so finalization does not announce the item
+        twice. If the send cannot settle, mark the connection dead and cancel
+        it; a dead connection is not retried.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._closing_drain_timeout
+        while not send_task.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(asyncio.shield(send_task), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                break
+        if not send_task.done():
+            self._connected = False
+            send_task.cancel()
+            try:
+                await asyncio.gather(send_task, return_exceptions=True)
+            except asyncio.CancelledError:
+                return False
+        if send_task.cancelled():
+            return False
+        try:
+            return bool(send_task.result())
+        except Exception:
+            logger.debug("[realtime] announcement send failed during cancel settle", exc_info=True)
+            return False
+
     async def _flush_unannounced_conversation_items(self) -> None:
         async with self._announcement_lock:
             while self._unannounced_item_ids:
@@ -2735,10 +2787,8 @@ class OpenAIFullDuplexConnection:
                     self._unannounced_item_ids.discard(item_id)
                     continue
                 previous_item_id = self.session.items[idx - 1].id if idx > 0 else None
-                delivered = await self._send_conversation_item_added(self.session.items[idx], previous_item_id)
-                if not delivered:
+                if not await self._send_unannounced_item_added(item_id, self.session.items[idx], previous_item_id):
                     return
-                self._unannounced_item_ids.discard(item_id)
 
     async def _send_conversation_item_event(self, event_type: str, item: Any, previous_item_id: str | None) -> bool:
         try:

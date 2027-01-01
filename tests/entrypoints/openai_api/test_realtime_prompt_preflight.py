@@ -1919,9 +1919,15 @@ async def test_failed_response_retires_announced_placeholder(monkeypatch) -> Non
     assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["failed"]
 
 
-@pytest.mark.asyncio
-async def test_cancelled_suspended_assistant_announcement_is_flushed_once(monkeypatch) -> None:
+async def _cancel_during_suspended_announcement(
+    monkeypatch,
+    *,
+    record_before_wait: bool,
+    release: bool = True,
+    drain_timeout: float | None = None,
+):
     announcement_started = asyncio.Event()
+    release_announcement = asyncio.Event()
     blocked_once = False
 
     class _SuspendedAnnouncementSocket(_FakeWebSocket):
@@ -1930,13 +1936,28 @@ async def test_cancelled_suspended_assistant_announcement_is_flushed_once(monkey
             event = json.loads(message)
             if event["type"] == "conversation.item.added" and not blocked_once:
                 blocked_once = True
+                if record_before_wait:
+                    await super().send_text(message)
                 announcement_started.set()
-                await asyncio.Event().wait()
+                await release_announcement.wait()
+                if record_before_wait:
+                    return
             await super().send_text(message)
 
     websocket = _SuspendedAnnouncementSocket()
     connection = _make_run_connection(websocket)
+    if drain_timeout is not None:
+        connection._closing_drain_timeout = drain_timeout
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    settle_started = asyncio.Event()
+    settle_cancelled_announcement = connection._settle_cancelled_announcement
+
+    async def observe_settle(send_task):
+        settle_started.set()
+        return await settle_cancelled_announcement(send_task)
+
+    monkeypatch.setattr(connection, "_settle_cancelled_announcement", observe_settle)
 
     async def generate(**kwargs):
         yield _text_output(
@@ -1966,20 +1987,65 @@ async def test_cancelled_suspended_assistant_announcement_is_flushed_once(monkey
     )
     await asyncio.wait_for(announcement_started.wait(), timeout=5.0)
 
-    await connection._handle_response_cancel(
-        types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+    cancel_task = asyncio.create_task(
+        connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+        )
     )
+    await asyncio.wait_for(settle_started.wait(), timeout=5.0)
+    assert not connection._response_task.done()
+    assert not cancel_task.done()
+    if release:
+        release_announcement.set()
+    await asyncio.wait_for(cancel_task, timeout=5.0)
     await asyncio.wait_for(connection._response_task, timeout=5.0)
+    return websocket, connection, active
+
+
+def _assistant_item_event_types(websocket: _FakeWebSocket, item_id: str | None) -> list[str]:
+    return [
+        event["type"]
+        for event in _websocket_events(websocket)
+        if event["type"] in ("conversation.item.added", "conversation.item.done", "conversation.item.deleted")
+        and (event.get("item", {}).get("id") == item_id or event.get("item_id") == item_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_suspended_assistant_announcement_is_flushed_once(monkeypatch) -> None:
+    websocket, connection, active = await _cancel_during_suspended_announcement(monkeypatch, record_before_wait=False)
 
     events = _websocket_events(websocket)
-    assistant_item_events = [
-        event["type"]
-        for event in events
-        if event["type"] in ("conversation.item.added", "conversation.item.done", "conversation.item.deleted")
-        and (event.get("item", {}).get("id") == active.item_id or event.get("item_id") == active.item_id)
+    assert _assistant_item_event_types(websocket, active.item_id) == [
+        "conversation.item.added",
+        "conversation.item.done",
     ]
-    assert assistant_item_events == ["conversation.item.added", "conversation.item.done"]
     assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["cancelled"]
+    assert connection._connected
+
+
+@pytest.mark.asyncio
+async def test_cancelled_in_flight_announcement_after_write_is_not_duplicated(monkeypatch) -> None:
+    websocket, connection, active = await _cancel_during_suspended_announcement(monkeypatch, record_before_wait=True)
+
+    events = _websocket_events(websocket)
+    assert _assistant_item_event_types(websocket, active.item_id) == [
+        "conversation.item.added",
+        "conversation.item.done",
+    ]
+    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["cancelled"]
+    assert connection._connected
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stalled_announcement_is_bounded_by_closing_drain_timeout(monkeypatch) -> None:
+    websocket, connection, active = await _cancel_during_suspended_announcement(
+        monkeypatch, record_before_wait=False, release=False, drain_timeout=0.1
+    )
+
+    assert not connection._connected
+    assert not _assistant_item_event_types(websocket, active.item_id)
+    assert not [event for event in _websocket_events(websocket) if event["type"] == "response.done"]
 
 
 @pytest.mark.asyncio
