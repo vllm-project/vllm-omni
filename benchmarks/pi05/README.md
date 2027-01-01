@@ -30,7 +30,9 @@ python benchmarks/pi05/bench_pi05.py --mode mp \
   --warmup 3 --iters 30 --out /tmp/pi05-mp.json --raw-out /tmp/pi05-mp.jsonl
 ```
 
-For the OpenPI E2E layer, start the server with the matching dtype config and run the command three times for three 30-request rounds. For the supplementary FP32 runs, use the checked-in default `vllm_omni/deploy/pi05.yaml` instead of `/tmp/pi05-bf16.yaml`.
+The engine harness records numeric fields already returned by the runtime after the timer stops. It does not add shared instrumentation or reproduce the historical segment breakdown.
+
+Install `openpi-client`, `numpy` and `websockets` (with the synchronous client) in the client environment. For the OpenPI E2E layer, start the server with the matching dtype config and run the command three times for three 30-request rounds. For the supplementary FP32 runs, use the checked-in default `vllm_omni/deploy/pi05.yaml` instead of `/tmp/pi05-bf16.yaml`.
 
 ```bash
 vllm serve lerobot/pi05_base --omni --host 0.0.0.0 --port 8100 \
@@ -127,5 +129,3 @@ The measurement and request-level attribution matrix is complete on both GPUs at
 ## Implementation and evidence
 
 The runnable benchmark harness is in [`benchmarks/pi05/`](.). Raw request records, the historical instrumentation patch, and the aggregate JSON remain in the local experiment bundle and are not part of this PR. The exact historical measurement source remains `1c11eef1a5a093f064562c47c9cae8b0b5dfbd49`; the current branch is rebased on a newer `main` commit, so these numbers are not presented as measurements of the branch head.
-
-The original full bundle is `Pi0.5-Pro6000-Full-20261022-bundle`. This PR includes the final measurement records and selected environment evidence needed to inspect/reaggregate the results; it excludes model weights, virtual environments, caches, and retry/debug logs.

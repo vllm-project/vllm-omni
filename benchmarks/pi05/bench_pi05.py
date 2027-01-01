@@ -9,11 +9,9 @@ import copy
 import json
 import time
 import uuid
+from collections.abc import Mapping
 
 import numpy as np
-import torch
-
-from vllm_omni.platforms import current_omni_platform
 
 CAMERAS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
 
@@ -25,6 +23,8 @@ def _robot_obs(views: int) -> dict:
 
 
 def _summary(samples: list[float]) -> dict:
+    import torch
+
     values = torch.tensor(samples, dtype=torch.float64)
     return {
         "n": len(samples),
@@ -36,6 +36,8 @@ def _summary(samples: list[float]) -> dict:
 
 
 def _time_cuda(fn, iters: int, warmup: int) -> list[float]:
+    from vllm_omni.platforms import current_omni_platform
+
     for _ in range(warmup):
         fn()
     current_omni_platform.synchronize()
@@ -48,9 +50,18 @@ def _time_cuda(fn, iters: int, warmup: int) -> list[float]:
     return samples
 
 
+def _numeric_metrics(metrics) -> dict:
+    if not isinstance(metrics, Mapping):
+        return {}
+    return {key: value for key, value in metrics.items() if isinstance(value, (int, float))}
+
+
 def _benchmark_engine(args: argparse.Namespace) -> None:
+    import torch
+
     from vllm_omni.entrypoints.omni import Omni
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.platforms import current_omni_platform
 
     kwargs = {
         "model": args.model,
@@ -115,24 +126,12 @@ def _benchmark_engine(args: argparse.Namespace) -> None:
                     extra_args={"robot_obs": robot_obs},
                 )
 
-            request_segments = []
-
             def engine_call():
-                outputs = omni.generate(
+                return omni.generate(
                     prompt,
                     sampling_params_list=[copy.deepcopy(params)],
                     use_tqdm=False,
                 )
-                if outputs:
-                    output = outputs[-1]
-                    request_segments.append(
-                        {
-                            "request_id": getattr(output, "request_id", None),
-                            "stage_durations": dict(getattr(output, "stage_durations", {}) or {}),
-                            "metrics": dict(getattr(output, "metrics", {}) or {}),
-                        }
-                    )
-                return outputs
 
             outputs = []
             for _ in range(args.warmup):
@@ -141,24 +140,29 @@ def _benchmark_engine(args: argparse.Namespace) -> None:
             engine_latencies = []
             segments = []
             for index in range(args.iters):
-                before = len(request_segments)
                 started = time.perf_counter()
                 outputs = engine_call()
                 current_omni_platform.synchronize()
                 latency = (time.perf_counter() - started) * 1e3
                 engine_latencies.append(latency)
-                if len(request_segments) > before:
-                    segment = request_segments[-1]
-                    segments.append(segment)
-                    raw_rows.append(
-                        {
-                            "views": views,
-                            "iteration": index,
-                            "layer": f"engine_{args.backend}_ms",
-                            "latency_ms": latency,
-                            **segment,
-                        }
-                    )
+                if not outputs:
+                    raise RuntimeError(f"No engine output for views={views}, iteration={index}")
+                output = outputs[-1]
+                segment = {
+                    "request_id": output.request_id,
+                    "stage_durations": _numeric_metrics(getattr(output, "stage_durations", None)),
+                    "metrics": _numeric_metrics(getattr(output, "metrics", None)),
+                }
+                segments.append(segment)
+                raw_rows.append(
+                    {
+                        "views": views,
+                        "iteration": index,
+                        "layer": f"engine_{args.backend}_ms",
+                        "latency_ms": latency,
+                        **segment,
+                    }
+                )
 
             layers = {f"engine_{args.backend}_ms": _summary(engine_latencies)}
             if args.backend == "uni":
@@ -171,7 +175,7 @@ def _benchmark_engine(args: argparse.Namespace) -> None:
                 "steps": args.steps,
                 "layers": layers,
                 "request_segments": segments,
-                "stage_durations": dict(getattr(final_output, "stage_durations", {}) or {}),
+                "stage_durations": segments[-1]["stage_durations"],
                 "peak_memory_mb": getattr(final_output, "peak_memory_mb", 0.0),
             }
             if pipeline is not None:
@@ -195,34 +199,31 @@ def _benchmark_e2e(args: argparse.Namespace) -> None:
     import websockets.sync.client as websockets_client
     from openpi_client import msgpack_numpy
 
-    from tests.helpers.runtime import (
-        PI0_CAMERA_KEYS,
-        PI0_OPENPI_PATH,
-        _pi0_decode_action_response,
-        pi0_make_dummy_obs,
-    )
-
-    uri = f"ws://{args.host}:{args.port}{PI0_OPENPI_PATH}"
+    uri = f"ws://{args.host}:{args.port}/v1/realtime/robot/openpi"
     packer = msgpack_numpy.Packer()
-    conn = websockets_client.connect(uri, compression=None, max_size=None, ping_interval=300, ping_timeout=3600)
-    try:
+    with websockets_client.connect(uri, compression=None, max_size=None, ping_interval=300, ping_timeout=3600) as conn:
         metadata = msgpack_numpy.unpackb(conn.recv())
         summary = {"metadata": metadata, "views": {}}
-        for views in (1, 2, 3):
+        for views in args.views:
             session_id = f"pi05-e2e-{views}view-{uuid.uuid4().hex[:8]}"
             latencies = []
             action_means = []
             for _ in range(args.requests):
-                observation = pi0_make_dummy_obs(prompt="pick up the red block", session_id=session_id)
-                for camera in PI0_CAMERA_KEYS[views:]:
-                    observation.pop(camera, None)
+                observation = _robot_obs(views)
+                observation.update(prompt="pick up the red block", session_id=session_id)
                 observation["seed"] = 42
                 observation["sampling_params"] = {"num_inference_steps": args.steps}
                 observation["endpoint"] = "infer"
 
                 started = time.perf_counter()
                 conn.send(packer.pack(observation))
-                actions = np.asarray(_pi0_decode_action_response(conn.recv()), dtype=np.float32)
+                response = conn.recv()
+                if isinstance(response, str):
+                    raise RuntimeError(f"Inference failed: {response}")
+                decoded = msgpack_numpy.unpackb(response)
+                if isinstance(decoded, dict) and decoded.get("type") == "error":
+                    raise RuntimeError(f"Inference failed: {decoded.get('message', decoded)}")
+                actions = np.asarray(decoded, dtype=np.float32)
                 latencies.append(time.perf_counter() - started)
                 if actions.shape != (50, 32):
                     raise AssertionError(f"views={views} shape={actions.shape}")
@@ -240,8 +241,6 @@ def _benchmark_e2e(args: argparse.Namespace) -> None:
             }
             print(json.dumps(summary["views"][str(views)]), flush=True)
         print(json.dumps(summary, indent=2))
-    finally:
-        conn.close()
 
 
 def main() -> None:
@@ -249,7 +248,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("uni", "mp", "e2e"), required=True)
     parser.add_argument("--model", default="lerobot/pi05_base")
     parser.add_argument("--deploy-config", default="vllm_omni/deploy/pi05.yaml")
-    parser.add_argument("--views", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--views", type=int, nargs="+", choices=(1, 2, 3), default=[1, 2, 3])
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=30)
