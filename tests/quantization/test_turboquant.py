@@ -111,6 +111,21 @@ def test_variance_split_beats_post_rotation_slicing(bits):
 
 
 @pytest.mark.cpu
+def test_inner_product_preserves_fp32_under_autocast():
+    rng = torch.Generator().manual_seed(42)
+    keys = torch.randn(8, 64, generator=rng)
+    query = torch.randn(2, 64, generator=rng)
+    packed = quantize(keys, TurboQuantConfig())
+
+    expected = packed.inner_product(query)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = packed.inner_product(query)
+
+    assert actual.dtype == expected.dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("bits", WIDTHS)
 def test_qjl_inner_product_bias(bits):
     # Nonzero aligned component exposes the shrinkage of MSE-only estimates.

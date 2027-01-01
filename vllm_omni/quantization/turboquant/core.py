@@ -150,7 +150,8 @@ class QuantizedTensor:
 
     def inner_product(self, query: Tensor) -> Tensor:
         """Return unscaled Q @ K.T in float32, unbiased over QJL sketches up to rounding."""
-        return query.float() @ self._decode_float().transpose(-1, -2)
+        with torch.autocast(device_type=query.device.type, enabled=False):
+            return query.float() @ self._decode_float().transpose(-1, -2)
 
 
 def _validate(x: Tensor) -> None:
