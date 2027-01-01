@@ -580,7 +580,9 @@ x-sparse-fa4: &sparse_fa4
   - tests/helpers/
   - tests/diffusion/attention/
   - vllm_omni/diffusion/
-  - vllm_omni/platforms/
+  - vllm_omni/platforms/__init__.py
+  - vllm_omni/platforms/interface.py
+  - vllm_omni/platforms/cuda/
   - pyproject.toml
   - docker/Dockerfile.ci
 
@@ -600,7 +602,9 @@ x-sparse-ulysses: &sparse_ulysses
   - vllm_omni/diffusion/model_metadata.py
   - vllm_omni/diffusion/offloader/
   - vllm_omni/diffusion/utils/
-  - vllm_omni/platforms/
+  - vllm_omni/platforms/__init__.py
+  - vllm_omni/platforms/interface.py
+  - vllm_omni/platforms/cuda/
   - pyproject.toml
   - docker/Dockerfile.ci
 
@@ -911,7 +915,9 @@ source_file_dependencies:
     - vllm_omni/diffusion/distributed/parallel_state.py
     - vllm_omni/diffusion/distributed/group_coordinator.py
     - vllm_omni/diffusion/distributed/comm.py
-    - vllm_omni/platforms/
+    - vllm_omni/platforms/__init__.py
+    - vllm_omni/platforms/interface.py
+    - vllm_omni/platforms/cuda/
 
   diffusion_distributed_attention:
     - tests/diffusion/distributed/
@@ -962,7 +968,9 @@ source_file_dependencies:
     - vllm_omni/diffusion/config.py
     - vllm_omni/diffusion/data.py
     - vllm_omni/diffusion/forward_context.py
-    - vllm_omni/platforms/
+    - vllm_omni/platforms/__init__.py
+    - vllm_omni/platforms/interface.py
+    - vllm_omni/platforms/cuda/
 
   custom_pipeline:
     - tests/e2e/features/custom_pipeline/
