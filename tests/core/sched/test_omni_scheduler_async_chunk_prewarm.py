@@ -88,7 +88,6 @@ def _make_scheduler(scheduler_cls):
     scheduler.waiting = []
     scheduler.kv_holding_waiting = []
     scheduler.deferred_waiting = set()
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = None
     scheduler._pending_request_prewarms = {}
     scheduler._outputs_awaiting_stage_payload = {}
@@ -162,9 +161,10 @@ def test_readd_of_live_id_takes_no_prewarm(scheduler_cls, base_scheduler, status
     scheduler.add_request(first)
     first_prewarm = scheduler._pending_request_prewarms["req-1"]
     first.status = status
-    adapter, finished_calls = object(), []
-    scheduler._adapter_owing_terminal = lambda request: adapter if owes_terminal else None
-    scheduler._finish_parked_streaming_session = lambda request, owner: finished_calls.append((request, owner))
+    finished_calls = []
+    scheduler._native_resumable = True
+    scheduler._pending_data_plane_terminal_req_ids = set()
+    scheduler.finish_requests = lambda rid, status: finished_calls.append((rid, status))
     update_info = _placeholder_info()
     update = _StubRequest("req-1", update_info)
     update.resumable = resumable
@@ -172,10 +172,80 @@ def test_readd_of_live_id_takes_no_prewarm(scheduler_cls, base_scheduler, status
     scheduler.add_request(update)
 
     assert base_scheduler == ([first] if owes_terminal else [first, update])
-    assert finished_calls == ([(first, adapter)] if owes_terminal else [])
+    assert finished_calls == ([(first.request_id, RequestStatus.FINISHED_STOPPED)] if owes_terminal else [])
+    assert scheduler._pending_data_plane_terminal_req_ids == ({first.request_id} if owes_terminal else set())
     assert update.additional_information is update_info
     assert set(scheduler._pending_request_prewarms) == {"req-1"}
     assert scheduler._pending_request_prewarms["req-1"] is first_prewarm
+
+
+@_SCHEDULERS
+def test_readd_finish_on_next_stop_stamps_the_parked_session(scheduler_cls, base_scheduler) -> None:
+    """Last JoyAI sentence is a resumable unpark; 2150 must be request-finished."""
+    scheduler = _make_scheduler(scheduler_cls)
+    first = _StubRequest("req-1", _placeholder_info())
+    scheduler.add_request(first)
+    first.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    first.resumable = True
+    update = _StubRequest(
+        "req-1",
+        serialize_additional_information(
+            {
+                "meta": {
+                    "replace_streaming_prompt": True,
+                    "joyai_finish_on_next_stop": True,
+                }
+            }
+        ),
+    )
+    update.resumable = True
+
+    scheduler.add_request(update)
+
+    assert getattr(first, "_joyai_finish_on_next_stop", False) is True
+    assert getattr(update, "_joyai_finish_on_next_stop", False) is True
+    assert base_scheduler == [first, update]
+
+
+@_SCHEDULERS
+def test_readd_top_level_finish_on_next_stop_stamps_the_parked_session(scheduler_cls, base_scheduler) -> None:
+    """Prompt-side stamp is top-level ``joyai_finish_on_next_stop``, not only ``meta.``."""
+    scheduler = _make_scheduler(scheduler_cls)
+    first = _StubRequest("req-1", _placeholder_info())
+    scheduler.add_request(first)
+    first.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    first.resumable = True
+    update = _StubRequest(
+        "req-1",
+        serialize_additional_information({"joyai_finish_on_next_stop": True}),
+    )
+    update.resumable = True
+
+    scheduler.add_request(update)
+
+    assert getattr(first, "_joyai_finish_on_next_stop", False) is True
+    assert getattr(update, "_joyai_finish_on_next_stop", False) is True
+
+
+@_SCHEDULERS
+def test_readd_without_finish_on_next_stop_does_not_stamp_the_parked_session(scheduler_cls, base_scheduler) -> None:
+    """Earlier sentences stay resumable parks so later sentences can still unpark."""
+    scheduler = _make_scheduler(scheduler_cls)
+    first = _StubRequest("req-1", _placeholder_info())
+    scheduler.add_request(first)
+    first.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    first.resumable = True
+    update = _StubRequest(
+        "req-1",
+        serialize_additional_information({"meta": {"replace_streaming_prompt": True}}),
+    )
+    update.resumable = True
+
+    scheduler.add_request(update)
+
+    assert getattr(first, "_joyai_finish_on_next_stop", False) is False
+    assert getattr(update, "_joyai_finish_on_next_stop", False) is False
+    assert base_scheduler == [first, update]
 
 
 def _bad_ref_audio(**entry_fields) -> dict:

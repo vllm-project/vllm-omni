@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright 2025 Xiaomi Corporation.
+from __future__ import annotations
+
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -40,8 +41,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.cache import LRUCache
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
 
 from vllm_omni.inputs.mm_processor import OmniDummyInputsBuilder, OmniMultiModalProcessor
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
@@ -677,12 +676,6 @@ class MiMoAudioForConditionalGeneration(
         if token2wav_device is not None and self.token2wav is not None:
             self.token2wav.to(token2wav_device)
 
-    @cached_property
-    def sampler(self):
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -749,7 +742,7 @@ class MiMoAudioForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         generate_audio: bool = True,
         codec: torch.Tensor | None = None,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         sampler=None,
         additional_information: dict[str, object] | None = None,
@@ -889,7 +882,7 @@ class MiMoAudioForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         # logits = self.logits_processor(self.lm_head, hidden_states,
         #                                sampling_metadata)

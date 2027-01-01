@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
 import math
@@ -24,15 +24,17 @@ def pad_prompt_waveform(
     *,
     patch_size: int = PATCH_SIZE,
     sample_rate: int = SAMPLE_RATE,
+    model_variant: str | None = None,
 ) -> torch.Tensor:
     tensor = coerce_prompt_waveform(waveform)
     pad_align = int((float(sample_rate) / 12.5) * int(patch_size))
     new_len = ((int(tensor.shape[-1]) + pad_align - 1) // pad_align) * pad_align
     if new_len == int(tensor.shape[-1]):
         return tensor
-    padded = torch.zeros((1, new_len), dtype=tensor.dtype, device=tensor.device)
-    padded[:, : tensor.shape[-1]] = tensor
-    return padded
+    pad_len = new_len - tensor.shape[-1]
+    if model_variant == "dense" and patch_size == 1:
+        return torch.nn.functional.pad(tensor, (pad_len, 0))
+    return torch.nn.functional.pad(tensor, (0, pad_len))
 
 
 def coerce_prompt_waveform(value: Any) -> torch.Tensor:

@@ -21,11 +21,33 @@ vllm serve Qwen/Qwen2.5-Omni-7B --omni --port 8091 --deploy-config /path/to/depl
 ```
 
 Omni keeps soundfile as the first automatic audio decoder to preserve input
-waveforms when upgrading to vLLM 0.33. Switching decoders can change BF16 audio
+waveforms with vLLM 0.34. Switching decoders can change BF16 audio
 features and mixed-media answers. Formats unsupported by soundfile continue
-through upstream's torchcodec/PyAV fallback. To explicitly select a decoder,
-use `--media-io-kwargs '{"audio":{"audio_backend":"torchcodec"}}'` (or
-`soundfile` / `pyav`); explicit selections retain upstream behavior.
+through upstream's torchcodec/PyAV fallback. To select a decoder, set
+`media_io_kwargs` on the Thinker (stage 0) with
+`--stage-overrides '{"0":{"media_io_kwargs":{"audio":{"audio_backend":"torchcodec"}}}}'`.
+The other decoder choices are `soundfile` and `pyav`.
+
+### Optional BF16 projections for Code2Wav
+
+On NVIDIA GPUs with compute capability 8.0 or later, you can enable BF16
+matrix multiplication in the DiT attention and feed-forward projections.
+In a copy of `vllm_omni/deploy/qwen2_5_omni.yaml`, merge the following
+settings into the existing Code2Wav stage and pass the file to
+`--deploy-config`.
+
+```yaml
+- stage_id: 2
+  engine_extras:
+    additional_config:
+      qwen25_dit_bf16: true
+```
+
+The option defaults to `false`. It keeps the original weights and caches
+BF16 copies (352 MiB extra on Qwen2.5-Omni-7B). The projections return FP32
+and add bias in FP32. Generated waveforms can change. The option leaves
+the attention score calculation, solver, vocoder and batching settings
+unchanged. Unsupported devices use the original projections.
 
 ### Send Multi-modal Request
 
@@ -166,7 +188,7 @@ python openai_chat_completion_client_for_multimodal_generation.py \
     pip install 'vllm-omni[demo]'
     ```
 
-    For this 0.33 source checkout, follow the
+    For this 0.34 source checkout, follow the
     [source demo dependency instructions](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/#source-development-and-demo-dependencies)
     from the repository root. Build the temporary Gradio wheel and include it
     with `.[demo]` in the same normal install command.

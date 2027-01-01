@@ -23,9 +23,11 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_judge import DuplexJudge
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 
 OVERFLOW = "The decoder prompt (length 93016) is longer than the maximum model length of 65536"
+CONFIG_ERROR = "Configured context length 131072 exceeds maximum supported model length 65536"
 CONTEXT_OVERFLOWS = [
     "This model's maximum context length is 65536 tokens. However, you requested 93016 tokens",
     "Context length 70000 exceeds maximum 65536",
+    "Context length 70000 tokens exceeds maximum 65536 tokens.",
 ]
 
 
@@ -36,14 +38,15 @@ def test_frame_extraction_preserves_pyav_error_handling(
     """A failed PyAV frame must not discard later decodable timestamps."""
     calls: list[float] = []
 
-    def extract(_path: str | Path, timestamp: float) -> bytes:
+    def extract(_path: str | Path, timestamp: float, *, max_side: int | None = None) -> bytes:
+        assert max_side == 640
         calls.append(timestamp)
         if timestamp == 0.0:
             raise error_type("invalid video frame")
         return b"\xff\xd8decoded-jpeg"
 
     monkeypatch.setattr(eval_mod, "extract_jpeg", extract)
-    assert eval_mod._extract_frames(Path("fixture.mp4"), [0.0, 1.0]) == [b"\xff\xd8decoded-jpeg"]
+    assert eval_mod._extract_frames(Path("fixture.mp4"), [0.0, 1.0], max_side=640) == [b"\xff\xd8decoded-jpeg"]
     assert calls == [0.0, 1.0]
 
 
@@ -90,6 +93,9 @@ def test_classifier_accepts_explicit_context_length_message(status: int, json_er
 @pytest.mark.parametrize(
     "message",
     [
+        CONFIG_ERROR,
+        "Configured context length 131072 exceeds maximum 65536",
+        "Context length configuration exceeds maximum supported model length 65536",
         "Invalid maximum context length configuration",
         "Requested maximum context length exceeds allowed configuration",
         "The maximum context length you requested is not supported",
@@ -98,6 +104,28 @@ def test_classifier_accepts_explicit_context_length_message(status: int, json_er
 )
 def test_classifier_does_not_reduce_unrelated_context_length_error(message: str) -> None:
     assert not eval_mod._is_prompt_too_long_error(_http_error(400, message))
+
+
+@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("envelope", ["plain", "nested", "top-level"])
+def test_configuration_error_propagates_without_frame_reduction(status: int, envelope: str) -> None:
+    if envelope == "plain":
+        body = CONFIG_ERROR
+    elif envelope == "nested":
+        body = json.dumps({"error": {"message": CONFIG_ERROR}})
+    else:
+        body = json.dumps({"object": "error", "message": CONFIG_ERROR, "code": status})
+    error = _http_error(status, body)
+    calls = []
+
+    def call(selected: list[bytes]) -> str:
+        calls.append(len(selected))
+        raise error
+
+    with pytest.raises(requests.HTTPError) as caught:
+        eval_mod._judge_frames_with_overflow_retry(call, [b"frame"] * 16, allow_reduction=True)
+    assert caught.value is error
+    assert calls == [16]
 
 
 def test_classifier_does_not_match_unrelated_json_fields() -> None:
@@ -197,7 +225,9 @@ def test_unrelated_http_errors_are_not_retried(status: int) -> None:
 
 
 @contextmanager
-def _http_judge(limit: int = 4, *, overflow_message: str = OVERFLOW) -> Iterator[tuple[DuplexJudge, list[int]]]:
+def _http_judge(
+    limit: int = 4, *, overflow_message: str = OVERFLOW, error_status: int = 500
+) -> Iterator[tuple[DuplexJudge, list[int]]]:
     """Real HTTP and production judge client; deterministic fixture, not a model."""
     counts: list[int] = []
 
@@ -214,11 +244,11 @@ def _http_judge(limit: int = 4, *, overflow_message: str = OVERFLOW) -> Iterator
             for part in images:
                 data = base64.b64decode(part["image_url"]["url"].split(",", 1)[1])
                 with Image.open(io.BytesIO(data)) as image:
-                    assert image.size == (3734, 2100)
+                    assert image.size == (1920, 1080)
             counts.append(len(images))
             response: dict[str, object]
             if len(images) > limit:
-                status = 500
+                status = error_status
                 response = {"error": {"message": overflow_message}}
             else:
                 status = 200
@@ -263,10 +293,15 @@ def _sample_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_sent
         answer1="A person moves.",
     )
     with io.BytesIO() as buffer:
-        Image.new("RGB", (3734, 2100), "white").save(buffer, format="JPEG")
+        Image.new("RGB", (1920, 1080), "white").save(buffer, format="JPEG")
         frame = buffer.getvalue()
     monkeypatch.setattr(eval_mod, "materialize_media", lambda *args, **kwargs: sample.video)
-    monkeypatch.setattr(eval_mod, "_extract_frames", lambda *args, **kwargs: [frame] * 16)
+
+    def extract_frames(*args, max_side, **kwargs):
+        assert max_side == 1920
+        return [frame] * 16
+
+    monkeypatch.setattr(eval_mod, "_extract_frames", extract_frames)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     return sample, response_path, score_path
 
@@ -285,7 +320,7 @@ def test_real_http_temporal_and_content_recovery(
     for row in [result["temporal"]["sentences"][0], result["content"]]:
         assert row["frame_count_initial"] == 16
         assert row["frame_count"] == 4
-        assert row["frame_budget_retries"] == 2
+        assert row["frame_reduction_retries"] == 2
     assert json.loads(score_path.read_text(encoding="utf-8")) == result
     summary = eval_mod.summarize_scores(tmp_path / "scores")
     assert summary["rtd"]["frame_reduction_samples"] == 1
@@ -317,6 +352,23 @@ def test_default_policy_fails_without_changing_frames(
     assert not score_path.exists()
 
 
+@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("mode, expected_counts", [("frame-sample", [16]), ("video_url", [0])])
+def test_real_http_configuration_error_does_not_reduce_or_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, expected_counts: list[int], status: int
+) -> None:
+    sample, response_path, score_path = _sample_inputs(tmp_path, monkeypatch, with_sentence=False)
+    with (
+        _http_judge(limit=-1, overflow_message=CONFIG_ERROR, error_status=status) as (judge, counts),
+        pytest.raises(requests.HTTPError),
+    ):
+        eval_mod.evaluate_sample(
+            sample, response_path, score_path, judge, judge_video_mode=mode, judge_frame_overflow="reduce"
+        )
+    assert counts == expected_counts
+    assert not score_path.exists()
+
+
 def test_video_url_content_is_not_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sample, response_path, score_path = _sample_inputs(tmp_path, monkeypatch, with_sentence=False)
     with _http_judge() as (judge, counts):
@@ -333,14 +385,15 @@ def test_success_keeps_frames_and_reports_zero_retries(tmp_path: Path, monkeypat
         )
     assert counts == [16, 16]
     assert result["content"]["frame_count"] == 16
-    assert result["content"]["frame_budget_retries"] == 0
+    assert result["content"]["frame_reduction_retries"] == 0
     assert eval_mod.summarize_scores(tmp_path / "scores")["rtd"]["frame_reduction_samples"] == 0
 
 
+@pytest.mark.parametrize("status", [400, 500])
 @pytest.mark.parametrize("policy", ["error", "reduce"])
 @pytest.mark.parametrize("message", [OVERFLOW, *CONTEXT_OVERFLOWS])
 def test_upstream_video_fallback_keeps_frame_reduction_opt_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, message: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, message: str, status: int
 ) -> None:
     sample, response_path, score_path = _sample_inputs(tmp_path, monkeypatch, with_sentence=False)
     calls: list[tuple[str, int]] = []
@@ -349,7 +402,7 @@ def test_upstream_video_fallback_keeps_frame_reduction_opt_in(
         def content(self, prompt, video_path, *, frames, mode):
             calls.append((mode, len(frames) if frames is not None else 0))
             if mode == "video_url":
-                raise _http_error(400, "Input length exceeds model's maximum context length")
+                raise _http_error(status, "Input length exceeds model's maximum context length")
             if len(frames) > 4:
                 raise _http_error(400, message)
             return '{"content_score": 1}'
@@ -365,7 +418,7 @@ def test_upstream_video_fallback_keeps_frame_reduction_opt_in(
         assert result["content"]["judge_input_fallback"] == "frame-sample"
         assert result["content"]["frame_count_initial"] == 16
         assert result["content"]["frame_count"] == 4
-        assert result["content"]["frame_budget_retries"] == 2
+        assert result["content"]["frame_reduction_retries"] == 2
         trace = [json.loads(line) for line in score_path.with_suffix(".judge.jsonl").read_text().splitlines()]
         assert trace == [{"raw_response": '{"content_score": 1}', "error": None}]
 
@@ -457,7 +510,7 @@ def test_frame_reduction_composes_with_format_correction(
     row = result["temporal"]["sentences"][0] if route == "temporal" else result["content"]
     assert row["frame_count_initial"] == original_count
     assert row["frame_count"] == expected_counts[-1]
-    assert row["frame_budget_retries"] == len(expected_counts) - 2
+    assert row["frame_reduction_retries"] == len(expected_counts) - 2
     if route == "video-fallback":
         assert row["judge_input_fallback"] == "frame-sample"
     trace = [json.loads(line) for line in score_path.with_suffix(".judge.jsonl").read_text().splitlines()]
@@ -500,3 +553,40 @@ def test_format_correction_overflow_still_requires_opt_in(tmp_path: Path, monkey
         eval_mod.evaluate_sample(sample, response_path, score_path, Judge(), judge_video_mode="frame-sample")
     assert counts == [16, 16]
     assert not score_path.exists()
+
+
+@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("message", [OVERFLOW, *CONTEXT_OVERFLOWS])
+def test_classifier_accepts_top_level_error(status: int, message: str) -> None:
+    body = json.dumps({"object": "error", "message": message, "code": status})
+    assert eval_mod._is_prompt_too_long_error(_http_error(status, body))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"object": "debug", "message": OVERFLOW},
+        {"error": "unstructured", "object": "error", "message": OVERFLOW},
+        {"object": "error", "message": "Model worker failed", "debug": OVERFLOW},
+    ],
+)
+def test_classifier_rejects_ambiguous_top_level(payload: dict[str, object]) -> None:
+    assert not eval_mod._is_prompt_too_long_error(_http_error(400, json.dumps(payload)))
+
+
+def test_summary_rejects_mixed_reduction_policies(tmp_path: Path) -> None:
+    score = {
+        "family": "rtd",
+        "temporal": {"summary": {}},
+        "content": {},
+        "judge_frame_max_side": 1920,
+    }
+    (tmp_path / "legacy.json").write_text(json.dumps(score))
+    (tmp_path / "reduce.json").write_text(json.dumps({**score, "judge_frame_overflow": "reduce"}))
+    with pytest.raises(ValueError, match="mixes judge_frame_overflow"):
+        eval_mod.summarize_scores(tmp_path)
+
+
+def test_classifier_rejects_malformed_json_envelope() -> None:
+    malformed = '{"object": "error", "message": "' + OVERFLOW
+    assert not eval_mod._is_prompt_too_long_error(_http_error(400, malformed))

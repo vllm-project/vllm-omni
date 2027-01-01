@@ -236,6 +236,7 @@ class MossTTSNanoForGeneration(nn.Module):
                 self.model_path,
                 trust_remote_code=True,
                 torch_dtype=tts_dtype,
+                use_kernels=False,
             )
         _configure_attention_implementation(lm, device)
         lm.to(device=device)
@@ -271,6 +272,7 @@ class MossTTSNanoForGeneration(nn.Module):
                 codec_path,
                 trust_remote_code=True,
                 torch_dtype=torch.float32,
+                use_kernels=False,
             )
         audio_tokenizer.to(device=device)
         audio_tokenizer.eval()
@@ -472,7 +474,7 @@ class MossTTSNanoForGeneration(nn.Module):
 
         infos = runtime_additional_information or [{}]
 
-        if not runtime_additional_information or all(info.get("_is_dummy") for info in infos):
+        if all(not info or info.get("_is_dummy") for info in infos):
             # Dummy/warmup path: finish immediately for every row.
             self._ar_last_chunk_flags = [True] * len(infos)
             return OmniOutput(
@@ -488,7 +490,9 @@ class MossTTSNanoForGeneration(nn.Module):
         last_chunk_flags: list[bool] = []
 
         for info in infos:
-            if info.get("_is_dummy"):
+            if not info or info.get("_is_dummy"):
+                if not info:
+                    logger.warning("MOSS-TTS-Nano: empty runtime_additional_information row in batch; skipping row")
                 outputs.append(empty)
                 srs.append(sr_tensor)
                 last_chunk_flags.append(True)

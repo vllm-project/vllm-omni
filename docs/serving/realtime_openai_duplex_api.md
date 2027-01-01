@@ -1,10 +1,10 @@
 # Realtime Audio WebSocket API
 
 This page documents the OpenAI-compatible, turn-based `/v1/realtime` handler.
-It is used on deployments without a native duplex runtime and is selected with
-`duplex=0` on a duplex server. It is distinct from the vLLM-Omni full-duplex
-protocol at `/v1/realtime?duplex=1` and `/v1/duplex`; see
-[Full-Duplex WebSocket API](full_duplex_api.md).
+Turn-based deployments use this handler by default. On a duplex deployment
+with chat enabled, connect to `/v1/realtime?duplex=0` to select it explicitly.
+Session-only deployments return `Realtime API is not available` for this request.
+To require native duplex, use [`/v1/realtime?duplex=1`](full_duplex_api.md).
 
 The handler supports a subset of the OpenAI Realtime GA API, including streamed
 audio input, manual or server VAD turns, text and audio output, and function
@@ -12,9 +12,7 @@ calling.
 
 ## Quick Start
 
-The endpoint is currently only supported for Qwen3-Omni. To start:
-
-Start vLLM-Omni with port `8000` bound to an address reachable from Docker:
+Start Qwen3-Omni with port `8000` bound to an address reachable from Docker:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8000 --host 0.0.0.0
@@ -49,6 +47,8 @@ is base64-encoded raw PCM16.
 | Server to client | `response.created` | Starts a response |
 | Server to client | `response.output_text.delta` / `.done` | Carries text output |
 | Server to client | `response.output_audio_transcript.delta` / `.done` | Carries the transcript of audio output |
+| Server to client | `conversation.item.input_audio_transcription.delta` / `.completed` | Streams and finalizes the transcript of committed input audio |
+| Server to client | `conversation.item.input_audio_transcription.failed` | Reports a failed input audio transcription |
 | Server to client | `response.output_audio.delta` | Carries incremental PCM16 response audio |
 | Server to client | `response.output_audio.done` | Marks the end of response audio |
 | Server to client | `response.done` | Completes the response and reports its status and usage |
@@ -150,6 +150,22 @@ Function tools require both `--enable-auto-tool-choice` and a matching
 from output. Audio output stops once a function call is detected, but audio
 deltas already sent to the client cannot be retracted.
 
+When replaying history, include the `function_call` before its
+`function_call_output` and give them the same `call_id`. The prompt includes
+only the first matching result for each pending ID. Imported history can reuse
+an ID after the preceding pair is complete. Matching uses the selected input window,
+including explicit `response.input`. If a call is deleted or truncated out
+of that window, its result stays in conversation history but is omitted
+from the prompt. If nothing remains to render after omitting unmatched
+results, `response.create` returns an `invalid_request_error`.
+
+A result can arrive after the server announces a call but before it finishes
+inserting the call. Always echo the ID from the event. The server assigns a
+fresh ID if the parser proposes one already announced or seen in an accepted
+call or result, including explicit `response.input`. This holds after
+completion, deletion, or truncation so late replies cannot answer a new call.
+This reservation applies only to server-generated calls.
+
 Remote MCP tools are not supported. An MCP entry in `tools` or an MCP
 `tool_choice` is rejected in both `session.update` and `response.create` with
 `code: "unsupported_feature"` and `param: "session.tools"`,
@@ -157,11 +173,15 @@ Remote MCP tools are not supported. An MCP entry in `tools` or an MCP
 
 ### Input processing and turn detection
 
-`audio.input.transcription` and `audio.input.noise_reduction` are accepted on
-`session.update` for client compatibility but are not implemented: the server
-clears them and does not transcribe input audio or reduce its noise. Non-null
-values on `response.create` are rejected. Preprocess audio in the client when
-these features are required.
+`audio.input.transcription` transcribes each committed input audio item with
+the loaded model. The server honors `language` and `prompt`, normalizes the
+transcription model to the served model name, and clears unsupported
+transcription options (`delay`, `keywords`, and `languages`) plus `include`
+logprob requests from `session.updated`. `audio.input.noise_reduction` is
+accepted for client compatibility but is not implemented: the server clears it
+and does not reduce input noise. Non-null noise reduction values on
+`response.create` are rejected. Preprocess audio in the client when noise
+reduction is required.
 
 `audio.input.turn_detection` supports `server_vad` and `semantic_vad`;
 `semantic_vad` requires `interrupt_response: true`. Set `turn_detection` to

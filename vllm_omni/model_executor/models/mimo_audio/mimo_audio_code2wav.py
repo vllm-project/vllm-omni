@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright 2025 Xiaomi Corporation.
+from __future__ import annotations
+
 import logging
 import os
 import time
@@ -17,9 +19,6 @@ from transformers import AutoTokenizer, Qwen2Config
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
 
 from vllm_omni.model_executor.models.mimo_audio.config_mimo_audio import TALKER_CODEC_PAD_TOKEN_ID, MiMoAudioConfig
 from vllm_omni.model_executor.models.mimo_audio.cuda_graph_decoder_wrapper import CUDAGraphMiMoDecoderWrapper
@@ -82,6 +81,7 @@ class MiMoAudioTokenizerWorker:
             audio_tokenizer_path,
             dtype=model_dtype,
             device_map={"": self.device},
+            use_kernels=False,
         )
         # Move to target device and only cast to bfloat16 on non-CPU devices.
         self.audio_tokenizer.to(self.device)
@@ -333,7 +333,7 @@ class MiMoAudioCodes:
     empty: int
 
     @classmethod
-    def from_tokenizer(cls, tokenizer: AutoTokenizer) -> "MiMoAudioCodes":
+    def from_tokenizer(cls, tokenizer: AutoTokenizer) -> MiMoAudioCodes:
         def idx(token: str) -> int:
             token_id = tokenizer.convert_tokens_to_ids(token)
             if not isinstance(token_id, int):
@@ -1014,22 +1014,3 @@ class MiMoAudioToken2WavForConditionalGenerationVLLM(nn.Module):
             device=self.device,
         )
         return dummy_logits
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput | None:
-        # code2wav stage does not need sampling, but needs to return a valid SamplerOutput to avoid CUDA errors
-        # Use Sampler to handle sampling, even though the result will not be used
-        if logits is None or logits.numel() == 0:
-            return None
-
-        # Use Sampler for sampling (although the result will not be used)
-        # This ensures the sampling process can complete normally and avoids CUDA errors
-        sampler = Sampler()
-        sampler_output = sampler(
-            logits=logits,
-            sampling_metadata=sampling_metadata,
-        )
-        return sampler_output

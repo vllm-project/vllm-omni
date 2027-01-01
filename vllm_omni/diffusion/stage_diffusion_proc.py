@@ -38,6 +38,7 @@ from vllm_omni.diffusion.data import (
     is_diffusion_request_started_output,
 )
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
@@ -53,7 +54,6 @@ from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
-    from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 
 logger = init_logger(__name__)
 
@@ -639,6 +639,34 @@ class StageDiffusionProc:
                                 )
                             )
 
+                elif msg_type == "get_load":
+                    try:
+                        sched = getattr(self._engine, "scheduler", None) if self._engine else None
+                        if sched is None:
+                            waiting, running = 0, 0
+                            waiting_ids: list[str] = []
+                            running_ids: list[str] = []
+                        else:
+                            waiting = len(getattr(sched, "_waiting", ()) or ())
+                            running = len(getattr(sched, "_running", ()) or ())
+                            waiting_ids = list(getattr(sched, "_waiting", ()) or [])
+                            running_ids = list(getattr(sched, "_running", ()) or [])
+                    except Exception:
+                        logger.debug("get_load: failed to read scheduler state", exc_info=True)
+                        waiting, running = 0, 0
+                        waiting_ids, running_ids = [], []
+                    await response_socket.send(
+                        encoder.encode(
+                            {
+                                "type": "load_result",
+                                "waiting": int(waiting),
+                                "running": int(running),
+                                "waiting_ids": waiting_ids,
+                                "running_ids": running_ids,
+                            }
+                        )
+                    )
+
                 elif msg_type == "shutdown":
                     break
 
@@ -848,6 +876,7 @@ class StageDiffusionProcManager:
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
     ) -> None:
+        self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
         handshake_address = handshake_address or get_open_zmq_ipc_path()
         addresses = addresses or EngineZmqAddresses(
             inputs=[get_open_zmq_ipc_path()],
@@ -909,6 +938,7 @@ class StageDiffusionProcManager:
     ) -> StageDiffusionProcManager:
         """Launch a headless diffusion backend that connects to head-owned sockets."""
         self = cls.__new__(cls)
+        self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
         ctx = get_mp_context()
         proc = ctx.Process(
             target=StageDiffusionProc.run_diffusion_proc,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU tests for PrefixCacheRunnerMixin: one-shot construction, policy
-snapshot identity/isolation, and the shared save/materialize gates.
+snapshot identity/isolation, and the shared save gates.
 No vLLM and no GPU required (same shim as test_prefix_cache.py)."""
 
 import sys
@@ -33,7 +33,7 @@ except ModuleNotFoundError:
 
 from tests.core.test_prefix_cache import FakeNewReq, FakeSchedOut, FakeView
 from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter, PrefixCacheStep, PrefixCacheWriteLayout
-from vllm_omni.core.prefix_cache.interface import ModelCachePolicy, PrefixCacheConfig, StageCacheOutputs
+from vllm_omni.core.prefix_cache.interface import ModelCachePolicy, PrefixCacheConfig
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 from vllm_omni.core.prefix_cache.runner_mixin import PrefixCacheRunnerMixin
 
@@ -51,46 +51,10 @@ def _patch_pp(monkeypatch, is_last: bool) -> None:
     monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", mod)
 
 
-def _full_attention_groups():
-    """A single-group config that passes check_prefix_cache_kv_groups.
-
-    Real FullAttentionSpec when vllm is installed; otherwise a stand-in
-    registered under the import path the check resolves at call time.
-    """
-    try:
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
-    except ModuleNotFoundError:
-        iface = sys.modules.get("vllm.v1.kv_cache_interface")
-        if iface is None:
-            iface = ModuleType("vllm.v1.kv_cache_interface")
-
-            class _FullAttentionSpecStub:
-                pass
-
-            setattr(iface, "FullAttentionSpec", _FullAttentionSpecStub)
-            sys.modules["vllm.v1"] = ModuleType("vllm.v1")
-            sys.modules["vllm.v1.kv_cache_interface"] = iface
-        FullAttentionSpec = getattr(iface, "FullAttentionSpec")
-    return [SimpleNamespace(kv_cache_spec=FullAttentionSpec.__new__(FullAttentionSpec))]
-
-
-class _FakeBlockTables:
-    """Group-0 table whose layout attrs pass check_prefix_cache_block_layout."""
-
-    def __init__(self):
-        self.block_tables = [object()]
-
-    def __getitem__(self, idx):
-        return SimpleNamespace()
-
-
 class _Runner(PrefixCacheRunnerMixin):
-    def __init__(self, cfg: PrefixCacheConfig | None = None):
+    def __init__(self):
         # Any: tests swap in _CacheStub for the manager.
         self.omni_prefix_cache: Any = None
-        self._omni_prefix_cache_cfg = cfg
-        self.input_batch = SimpleNamespace(block_table=_FakeBlockTables(), req_ids=[])
-        self.kv_cache_config = SimpleNamespace(kv_cache_groups=_full_attention_groups())
         self.is_pooling_model = False
 
 
@@ -105,30 +69,56 @@ def _sched():
 class _CacheStub:
     def __init__(self):
         self.save_calls = []
-        self.materialize_calls = []
-        self.outs = StageCacheOutputs(hidden_states=None, mm_outputs={})
 
     def save_outputs(self, hidden, mm, *, num_tokens_unpadded, num_tokens_padded, write_layout):
         self.save_calls.append((hidden, mm, num_tokens_unpadded, num_tokens_padded, write_layout))
         return 7
 
-    def materialize(self, step_id, req_ids):
-        self.materialize_calls.append((step_id, req_ids))
-        return self.outs
 
-
-def test_step_begin_builds_once_and_registers_snapshot_policy(monkeypatch):
+def test_cache_construction_registers_snapshot_policy_before_first_step(monkeypatch):
     _patch_pp(monkeypatch, is_last=True)
-    r = _Runner(_cfg())
+    r = _Runner()
     r._snapshot_prefix_cache_model_policy(
         SimpleNamespace(requires_full_prefix_cached_hidden_states=True, deferred_prefix_cache_mm_keys=("k",))
     )
-    r._prefix_cache_step_begin(_sched())
-    mgr = r.omni_prefix_cache
-    assert mgr is not None and r._omni_prefix_cache_cfg is None
-    assert mgr._policy is r._omni_cache_policy  # the load-time snapshot, same object
-    r._prefix_cache_step_begin(_sched())
-    assert r.omni_prefix_cache is mgr  # one-shot
+    r._build_omni_prefix_cache(_cfg())
+    try:
+        mgr = r.omni_prefix_cache
+        assert mgr is not None and mgr._policy is r._omni_cache_policy
+        r._prefix_cache_step_begin(_sched())
+        assert r.omni_prefix_cache is mgr
+    finally:
+        r._shutdown_omni_prefix_cache()
+
+
+def test_default_adapter_tracks_blocks_for_default_group_view(monkeypatch):
+    """The default adapter and MRv2FullAttentionGroupView must work together."""
+    import numpy as np
+
+    _patch_pp(monkeypatch, is_last=True)
+    r = _Runner()
+    r._build_omni_prefix_cache(_cfg())
+    try:
+        arrival = SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="r", num_computed_tokens=0, block_ids=[[3, 5]])],
+            finished_req_ids=set(),
+            num_scheduled_tokens={"r": 6},
+        )
+        r._prefix_cache_step_begin(arrival)
+        assert r._prefix_cache_adapter is not None and r._prefix_cache_adapter._track
+        assert r._prefix_cache_group_view is not None
+        r._prefix_cache_group_view.bind(
+            SimpleNamespace(
+                req_ids=["r"],
+                num_reqs=1,
+                num_scheduled_tokens=np.array([6]),
+                num_computed_tokens_np=np.array([0]),
+            )
+        )
+        slots = r._prefix_cache_group_view.step_slots_cpu(["r"], {"r": 6})
+        assert slots.tolist() == [12, 13, 14, 15, 20, 21]
+    finally:
+        r._shutdown_omni_prefix_cache()
 
 
 @pytest.mark.parametrize(
@@ -142,11 +132,11 @@ def test_step_begin_builds_once_and_registers_snapshot_policy(monkeypatch):
 )
 def test_decode_batching_requires_opt_in_and_plain_policy(monkeypatch, enabled, model_attrs, expected):
     _patch_pp(monkeypatch, is_last=True)
-    runner = _Runner(_cfg())
+    runner = _Runner()
     runner._prefix_cache_coalesce_decode = enabled
     runner._snapshot_prefix_cache_model_policy(SimpleNamespace(**model_attrs))
+    runner._build_omni_prefix_cache(_cfg())
     try:
-        runner._prefix_cache_step_begin(_sched())
         assert (runner._prefix_cache_decode_cfg is not None) == expected
     finally:
         runner._shutdown_omni_prefix_cache()
@@ -158,20 +148,21 @@ def test_default_policy_isolated_per_instance():
     a, b = _Runner(), _Runner()
     a._snapshot_prefix_cache_model_policy(SimpleNamespace(requires_full_prefix_cached_hidden_states=False))
     assert a._omni_cache_policy.needs_full_hidden_states is False
-    assert a._model_needs_full_prefix_hidden_states() is False
     assert b._omni_cache_policy.needs_full_hidden_states is True  # class default untouched
     assert PrefixCacheRunnerMixin._omni_cache_policy.needs_full_hidden_states is True
 
 
-def test_non_last_rank_consumes_cfg_without_building(monkeypatch):
+def test_non_last_rank_skips_cache_construction(monkeypatch):
     _patch_pp(monkeypatch, is_last=False)
-    r = _Runner(_cfg())
+    r = _Runner()
+    r._build_omni_prefix_cache(_cfg())
     r._prefix_cache_step_begin(_sched())
-    assert r.omni_prefix_cache is None and r._omni_prefix_cache_cfg is None
+    assert r.omni_prefix_cache is None
+    assert r._prefix_cache_adapter is None and r._prefix_cache_group_view is None
 
 
 def test_disabled_cache_step_begin_is_a_noop():
-    r = _Runner(cfg=None)  # enable_prefix_caching off: nothing staged
+    r = _Runner()
     r._prefix_cache_step_begin(_sched())
     assert r.omni_prefix_cache is None
 
@@ -200,18 +191,6 @@ def test_save_step_gates_and_passthrough(monkeypatch):
     _patch_pp(monkeypatch, is_last=True)
     assert save() == 7
     assert stub.save_calls == [(hidden, {}, 2, 2, PrefixCacheWriteLayout((), 0))]  # empty mm stays {}
-
-
-def test_materialize_requires_explicit_step_and_snapshot_req_ids():
-    r = _Runner()
-    stub = _CacheStub()
-    r.omni_prefix_cache = stub
-    assert r._prefix_cache_materialize(None, ["a"]) == (None, None)
-    assert stub.materialize_calls == []  # step_id None: nothing to consume
-    hidden = {"a": torch.zeros(1, 2)}
-    stub.outs = StageCacheOutputs(hidden_states=hidden, mm_outputs={})
-    assert r._prefix_cache_materialize(7, ["a"]) == (hidden, None)  # empty mm -> None
-    assert stub.materialize_calls == [(7, ["a"])]
 
 
 def test_step_begin_and_save_keep_the_translated_snapshot(monkeypatch):
@@ -270,7 +249,7 @@ def test_shutdown_clears_cache_unit_even_on_error(fail):
 
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
 
-    runner = _Runner(_cfg())
+    runner = _Runner()
     calls = []
 
     def shutdown():
@@ -297,7 +276,6 @@ def test_shutdown_clears_cache_unit_even_on_error(fail):
     assert runner._prefix_cache_adapter is None
     assert runner._prefix_cache_group_view is None
     assert runner._prefix_cache_step is None
-    assert runner._omni_prefix_cache_cfg is None
     assert ref() is None
     runner._shutdown_omni_prefix_cache()
     runner._prefix_cache_step_begin(_sched())
@@ -306,7 +284,8 @@ def test_shutdown_clears_cache_unit_even_on_error(fail):
 
 def test_negative_non_hit_step_is_a_noop_through_manager(monkeypatch):
     _patch_pp(monkeypatch, is_last=True)
-    runner = _Runner(_cfg())
+    runner = _Runner()
+    runner._build_omni_prefix_cache(_cfg())
     scheduler_output = SimpleNamespace(
         scheduled_new_reqs=[SimpleNamespace(req_id="r", num_computed_tokens=0)],
         finished_req_ids=set(),
@@ -320,49 +299,6 @@ def test_negative_non_hit_step_is_a_noop_through_manager(monkeypatch):
         assert not runner.omni_prefix_cache._prefetch_queue
     finally:
         runner._shutdown_omni_prefix_cache()
-
-
-def test_shared_runner_shutdown_releases_cache_before_upstream():
-    """Execute the production method without importing CUDA/NPU modules."""
-    import ast
-
-    root = Path(__file__).resolve().parents[2]
-    tree = ast.parse((root / "vllm_omni/worker/gpu_model_runner.py").read_text(encoding="utf-8"))
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "OmniGPUModelRunner")
-    method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "shutdown")
-    order = []
-
-    class Base:
-        omni_prefix_cache: Any
-        _prefix_cache_group_view: Any
-
-        def shutdown(self):
-            assert self.omni_prefix_cache is None
-            assert self._prefix_cache_group_view is None
-            order.append("upstream")
-
-    # Keep zero-argument super() semantics by compiling it inside a class.
-    cls.bases = [ast.Name(id="PrefixCacheRunnerMixin", ctx=ast.Load()), ast.Name(id="Base", ctx=ast.Load())]
-    cls.decorator_list = []
-    cls.body = [method]
-    module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
-    namespace = {"PrefixCacheRunnerMixin": PrefixCacheRunnerMixin, "Base": Base}
-    exec(compile(module, "<shared runner shutdown>", "exec"), namespace)
-    runner = namespace["OmniGPUModelRunner"]()
-    runner.omni_prefix_cache = SimpleNamespace(shutdown=lambda: order.append("cache"))
-    runner._prefix_cache_group_view = SimpleNamespace()
-    runner.shutdown()
-    assert order == ["cache", "upstream"]
-
-    ar_tree = ast.parse((root / "vllm_omni/worker/gpu_ar_model_runner.py").read_text(encoding="utf-8"))
-    ar_cls = next(node for node in ar_tree.body if isinstance(node, ast.ClassDef) and node.name == "GPUARModelRunner")
-    ar_shutdown = next(node for node in ar_cls.body if isinstance(node, ast.FunctionDef) and node.name == "shutdown")
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_shutdown_omni_prefix_cache"
-        for node in ast.walk(ar_shutdown)
-    )
 
 
 DECODE_WIDTH = 3
@@ -406,7 +342,11 @@ class _DecodeRunner(PrefixCacheRunnerMixin):
         hidden = self.output_buffer[:n]
         torch.stack([_decode_row(r, p) for r, (_, s, n) in reqs.items() for p in range(s, s + n)], out=hidden)
         step_id = self._prefix_cache_save_step(hidden, mm, num_tokens_unpadded=n, num_tokens_padded=n)
-        out = self._prefix_cache_materialize(step_id, list(reqs)) if step_id is not None else (None, None)
+        if step_id is None:
+            out = (None, None)
+        else:
+            outs = self.omni_prefix_cache.materialize(step_id, list(reqs))
+            out = (outs.hidden_states, outs.mm_outputs or None)
         return step_id, out
 
 
@@ -427,6 +367,38 @@ def decode_runners(monkeypatch):
 
 def _expect_decode_hit(req_id, positions, tail):
     return torch.stack([_decode_row(req_id, p) for p in positions] + [_decode_row(*tail)])
+
+
+def test_decode_batching_caches_capture_only_policy(decode_runners):
+    r = decode_runners()
+    r._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False)
+    r.omni_prefix_cache.register_policy(r._omni_cache_policy)
+    for pos in range(8):
+        r.step(
+            {"a": (A_BLOCKS, pos, 1)},
+            new=["a"] if pos == 0 else (),
+            mm={"hidden_states.layer_0": torch.full((1, DECODE_WIDTH), float(pos))},
+        )
+    _, (hidden, mm) = r.step(
+        {"b": (A_BLOCKS, 8, 1)},
+        new=["b"],
+        hits={"b": 8},
+        finished=["a"],
+        mm={"hidden_states.layer_0": torch.full((1, DECODE_WIDTH), 8.0)},
+    )
+    assert hidden is None
+    assert torch.equal(mm["hidden_states.layer_0"]["b"], torch.arange(9.0)[:, None].expand(9, DECODE_WIDTH))
+
+
+def test_decode_step_without_cache_rows_takes_the_ordinary_save(decode_runners):
+    r = decode_runners()
+    r._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False)
+    r.omni_prefix_cache.register_policy(r._omni_cache_policy)
+    r.step({"a": (A_BLOCKS, 0, 1)}, new=["a"])
+    for pos in range(1, 4):
+        r.step({"a": (A_BLOCKS, pos, 1)})
+        assert r._prefix_cache_decode_steps == []
+    assert r.save_sizes == [1, 1, 1, 1]
 
 
 @pytest.mark.parametrize(
@@ -544,102 +516,3 @@ def test_native_only_snapshot_is_explicit_and_immutable():
     assert a._omni_cache_policy.native_kv_cache_only is True
     assert b._omni_cache_policy.native_kv_cache_only is False
     assert a._omni_cache_policy.needs_full_hidden_states is False
-
-
-@pytest.mark.parametrize("mode", ["none", "all"])
-@pytest.mark.parametrize("native_only", [False, True])
-def test_mamba_prefix_cache_non_align_is_noop(mode, native_only):
-    from vllm_omni.worker.mamba_prefix_cache import prepare_mamba_prefix_cache
-
-    def callback():
-        pytest.fail("must remain deferred")
-
-    runner = SimpleNamespace(
-        cache_config=SimpleNamespace(mamba_cache_mode=mode),
-        _omni_cache_policy=ModelCachePolicy(needs_full_hidden_states=False, native_kv_cache_only=native_only),
-    )
-    assert prepare_mamba_prefix_cache(runner, object(), 2, callback) is callback
-
-
-@pytest.mark.parametrize("policy", [None, ModelCachePolicy()], ids=["absent", "default"])
-@pytest.mark.parametrize("deferred", [False, True])
-def test_mamba_prefix_cache_requires_explicit_native_only_model(policy, deferred):
-    from vllm_omni.worker.mamba_prefix_cache import prepare_mamba_prefix_cache
-
-    def callback():
-        pytest.fail("another model's correction must remain deferred")
-
-    runner = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="align"))
-    if policy is not None:
-        runner._omni_cache_policy = policy
-    # Unselected models do not need Ming's state buffers or migration hooks.
-    correction = callback if deferred else None
-    assert prepare_mamba_prefix_cache(runner, object(), 2, correction) is correction
-
-
-@pytest.mark.parametrize("postprocess", [False, True])
-@pytest.mark.parametrize("deferred", [False, True])
-def test_mamba_prefix_cache_align_order_and_native_arguments(monkeypatch, postprocess, deferred):
-    from vllm_omni.worker.mamba_prefix_cache import prepare_mamba_prefix_cache
-
-    events: list[Any] = []
-    scheduler = object()
-    pre, post, copies = object(), object() if postprocess else None, object()
-    cache = SimpleNamespace(mamba_cache_mode="align")
-    inputs = SimpleNamespace(num_accepted_tokens_cpu=torch.tensor([9, 8, 7]), req_ids=["a", "b"])
-    accepted = torch.tensor([0, 0, 99])
-    runner = SimpleNamespace(
-        _omni_cache_policy=ModelCachePolicy(needs_full_hidden_states=False, native_kv_cache_only=True),
-        cache_config=cache,
-        kv_cache_config=object(),
-        mamba_state_idx=object(),
-        input_batch=inputs,
-        requests=object(),
-        compilation_config=SimpleNamespace(static_forward_context=object()),
-        num_accepted_tokens=SimpleNamespace(
-            np=accepted, copy_to_gpu=lambda n: events.append(("sync", n, accepted.clone()))
-        ),
-    )
-
-    def get_bufs():
-        events.append("buffers")
-        return SimpleNamespace(preprocess=pre, postprocess_align=post)
-
-    runner._get_mamba_bufs = get_bufs
-    runner._get_mamba_state_copy_funcs = lambda: copies
-
-    def preprocess(*args, **kwargs):
-        assert args == (
-            scheduler,
-            runner.kv_cache_config,
-            cache,
-            runner.mamba_state_idx,
-            inputs,
-            runner.requests,
-            runner.compilation_config.static_forward_context,
-            copies,
-            pre,
-        )
-        assert kwargs == {"align_ctx": post}
-        assert events == (["deferred", "buffers"] if deferred else ["buffers"])
-        events.append("preprocess")
-        inputs.num_accepted_tokens_cpu[:2] = 1
-
-    def stage(*args):
-        assert args == (post, scheduler, inputs.req_ids, 2, runner.requests, runner.mamba_state_idx)
-        assert events[-1][0] == "sync"
-        events.append("stage")
-
-    native = ModuleType("vllm.v1.worker.mamba_utils")
-    setattr(native, "preprocess_mamba", preprocess)
-    setattr(native, "stage_postprocess_inputs_to_gpu", stage)
-    worker = ModuleType("vllm.v1.worker")
-    setattr(worker, "mamba_utils", native)
-    monkeypatch.setitem(sys.modules, "vllm.v1.worker", worker)
-    monkeypatch.setitem(sys.modules, "vllm.v1.worker.mamba_utils", native)
-    callback = (lambda: events.append("deferred")) if deferred else None
-    assert prepare_mamba_prefix_cache(runner, scheduler, 2, callback) is None
-    sync = events[-2] if postprocess else events[-1]
-    assert sync[:2] == ("sync", 2)
-    assert sync[2].tolist() == [1, 1, 99]
-    assert events[-1] == "stage" if postprocess else events[-2] == "preprocess"

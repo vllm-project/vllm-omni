@@ -14,6 +14,11 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreRequest,
 )
+from vllm.v1.outputs import LogprobsLists
+
+# Stable stop-reason prefix shared by the scheduler and duplex client errors.
+CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
+
 
 # Where a receiver gets a request's stage payload: the sender's connector address, or the
 # serialized payload itself for a run request.
@@ -78,6 +83,12 @@ class OmniEngineCoreRequest(EngineCoreRequest):
     Attributes:
         additional_information: Optional serialized additional information
             dictionary containing tensors or lists to pass along with the request
+        return_hidden_states: Per-request opt-in for returning the policy
+            stage's last-layer hidden states (the tensor its logits head
+            consumes) through ``CompletionOutput.multimodal_output`` under
+            the ``"teacher_hidden_states"`` key. RL teacher rollouts
+            (on-policy distillation) use this signal; ordinary requests
+            leave it off so no device-to-host copy is paid.
     """
 
     # Optional additional information dictionary (serialized)
@@ -87,6 +98,9 @@ class OmniEngineCoreRequest(EngineCoreRequest):
     # additional_information request transport.
     model_intermediate_buffer: dict[str, Any] | None = None
     payload_sender_info: PayloadSenderInfo | None = None
+    # Typed per-request opt-in; lifted from SamplingParams.extra_args by the
+    # ingress builder so the wire contract stays explicit.
+    return_hidden_states: bool = False
 
     @classmethod
     def from_request(
@@ -97,6 +111,7 @@ class OmniEngineCoreRequest(EngineCoreRequest):
         additional_information: AdditionalInformationPayload | None = None,
         model_intermediate_buffer: dict[str, Any] | None = None,
         payload_sender_info: PayloadSenderInfo | None = None,
+        return_hidden_states: bool | None = None,
     ) -> "OmniEngineCoreRequest":
         """Clone an EngineCoreRequest into an OmniEngineCoreRequest with optional payload overrides."""
 
@@ -108,6 +123,8 @@ class OmniEngineCoreRequest(EngineCoreRequest):
             model_intermediate_buffer = getattr(request, "model_intermediate_buffer", None)
         if payload_sender_info is None:
             payload_sender_info = getattr(request, "payload_sender_info", None)
+        if return_hidden_states is None:
+            return_hidden_states = getattr(request, "return_hidden_states", False)
 
         return cls(
             request_id=request.request_id,
@@ -135,6 +152,7 @@ class OmniEngineCoreRequest(EngineCoreRequest):
             additional_information=additional_information,
             model_intermediate_buffer=model_intermediate_buffer,
             payload_sender_info=payload_sender_info,
+            return_hidden_states=return_hidden_states,
         )
 
 
@@ -160,9 +178,28 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     is_coalesced: bool = False
     # A request's serialized stage payload; this is only used for run requests
     stage_payload: bytes | None = None
+    # Serialized per-step capture payload; ``stage_payload`` is owned by the
+    # run-request return path, so capture gets its own carrier.
+    action_capture_payload: bytes | None = None
+    # True when this delivery's step sampled a unit. False means the producer
+    # sampled nothing, so a missing payload is not a transit loss.
+    action_capture_expected: bool = False
     # Duplex session stats (RFC #8325): [epoch, seq, start_ns, duration_ns] step
     # spans of measured duplex chunks, the producing step's chunk last.
     stage_work: list[list[int]] | None = None
+    segment_generation: int | None = None
+    # An upstream stage explicitly completed this request without a model step.
+    skip_generation: bool = False
+    # Per-request sampled-token logprobs for this delivery. Upstream moved the
+    # carrier from ``EngineCoreOutput.new_logprobs`` to the batch-level
+    # ``EngineCoreOutputs.packed_logprobs``; the omni schedulers still fill this
+    # per-output field through ``_make_omni_engine_output``. Appended last so
+    # ``array_like`` positional serialization stays compatible.
+    #
+    # What travels is numpy-backed ``LogprobsLists``, sliced out of
+    # ``ModelRunnerOutput.logprobs``; a ``LogprobsTensors`` annotation would send
+    # the numpy dtype string into ``_decode_tensor``'s ``getattr(torch, dtype)``.
+    new_logprobs: LogprobsLists | None = None
 
 
 class OmniEngineCoreOutputs(EngineCoreOutputs):

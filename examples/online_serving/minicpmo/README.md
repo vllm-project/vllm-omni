@@ -12,36 +12,41 @@ capability boundary, and validation scope, see
 
 ## Installation
 
-Install vLLM-Omni with the MiniCPM-o talker dependencies:
+Install vLLM-Omni with the MiniCPM-o Code2Wav dependency:
 
 ```bash
-pip install stepaudio2-minicpmo
+pip install step-audio2==1.0.0
 ```
 
-The `minicpmo` extra installs `stepaudio2-minicpmo` and its audio dependencies,
-including `librosa`.
+`step-audio2` provides the top-level `cosyvoice2` package that the checkpoint's
+`flow.yaml` loads, and pulls in its audio dependencies (`librosa`,
+`hyperpyyaml`, `s3tokenizer`, `onnxruntime`). Do not co-install
+`stepaudio2-minicpmo`; its `stepaudio2` package conflicts with this one.
 
 ## Start the backend server
 
+Realtime output defaults follow the deployment's advertised
+`default_output_modalities`. `minicpmo_4_5_duplex_thinker_only.yaml` serves text
+only (see [Thinker-only full duplex](#thinker-only-full-duplex)); audio requests
+are rejected.
+
 The deploy config auto-loads via `--omni`.
-The default `vllm_omni/deploy/minicpmo_4_5.yaml` keeps all three stages on
-logical device 0 with memory budgets of 55%, 15%, and 18%, leaving headroom
-for runtime kernels such as the HiFi-GAN vocoder's cuDNN workspace. The
-profile admits at most four sequences per stage and bounds Talker context
-to 4096 tokens. For throughput,
-`minicpmo_4_5_2gpu.yaml` gives the Thinker
-GPU 0 (90%) and colocates the Talker (55%) and Code2Wav (35%) on GPU 1. That
-profile admits at most four concurrent sequences per stage.
+On CUDA, the default `vllm_omni/deploy/minicpmo_4_5.yaml` places all three
+stages on GPU 0. The two-device Duplex profile puts Thinker on GPU 0 and
+shares GPU 1 between Talker and Code2Wav. Its CUDA scheduling limits are
+64, 64 and 16 sequences per stage, respectively.
 
 | deploy config | GPUs | Notes |
 | --- | --- | --- |
 | `minicpmo_4_5.yaml` (default) | 1 | Memory-constrained compatibility layout. |
-| `minicpmo_4_5_2gpu.yaml` | 2 | Recommended continuous-batching layout; Talker and Code2Wav share GPU 1. |
+| `minicpmo_4_5_2device.yaml` | 2 | Recommended continuous-batching layout; Talker and Code2Wav share GPU 1. |
 | `minicpmo_4_5_3gpu.yaml` | 3 | One GPU per stage. |
 | `minicpmo_4_5_8x4090.yaml` | 8 | Full 8x4090 layout. |
 
-Every profile sets `session_mode: duplex`, so native full-duplex is served
-from the same process as `/v1/chat/completions`.
+The profiles above serve native Duplex and ordinary HTTP chat. For Turn-only
+HTTP serving, use `minicpmo_4_5_turn.yaml` on CUDA or
+`minicpmo_4_5_2device_turn.yaml` on two Ascend devices. Both enable Thinker
+Ngram and KV prefix caching on their respective platforms.
 
 The split pipeline preserves native-duplex epoch/turn identity, segment text,
 turn completion, reference voice, and terminal-audio metadata through
@@ -61,6 +66,26 @@ vllm serve openbmb/MiniCPM-o-4_5 \
 For local ModelScope checkpoints, replace `openbmb/MiniCPM-o-4_5` with the
 checkpoint path. For native full-duplex, connect `/v1/realtime?duplex=1` on
 this same server.
+
+### Thinker-only full duplex
+
+`minicpmo_4_5_duplex_thinker_only.yaml` starts only the Thinker on one GPU
+for native full duplex with text output. Audio and video input and the
+model's listen/speak decisions are the same as in the three-stage profiles;
+no Talker or Code2Wav starts.
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 \
+    --omni \
+    --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_thinker_only.yaml \
+    --trust-remote-code \
+    --host 0.0.0.0 --port 8099
+```
+
+The server advertises `supported_output_modalities: ["text"]` and
+`supports_playback_ack: false`. Requests for audio fail with
+`unsupported_output_modality`; `playback.ack` and audio truncation fail with
+`unsupported_operation`.
 
 ### Per-stage overrides
 
@@ -104,8 +129,9 @@ python openai_chat_completion_client_for_multimodal_generation.py \
     --stream
 ```
 
-The client prints text deltas as they arrive and saves streamed audio chunks
-to WAV files.
+The client prints text deltas as they arrive and appends streamed audio chunks
+to one WAV file per request and choice. Only the first non-empty audio chunk
+contains a WAV header; subsequent chunks contain PCM for the same file.
 
 Shared helpers also work if you pass MiniCPM defaults yourself:
 
@@ -315,6 +341,7 @@ vllm bench omni-duplex-eval --omni evaluate \
     --judge-base-url http://127.0.0.1:8000 \
     --judge-model Qwen/Qwen2.5-VL-7B-Instruct \
     --judge-video-mode video_url \
+    --judge-frame-max-side 1920 \
     --eval-workers 4
 
 vllm bench omni-duplex-eval --omni summarize \
@@ -328,49 +355,26 @@ generation records `clock=media`; artifacts generated with
 `--pace as-fast-as-possible` record `clock=invalid` and evaluation rejects
 them unless `--allow-invalid-clock` is explicit.
 
-### Judge context overflow with sampled frames
+`--judge-frame-max-side` defaults to 1920 pixels on the longer side of each
+extracted real-time description (RTD) judge frame. This reduces image token usage
+on high-resolution clips while preserving aspect ratio. The cap applies to
+temporal and sampled content frames, including the sampled-frame retry in
+`video_url` mode. Use `--judge-frame-max-side 0` to keep source resolution. When
+changing the cap, use a fresh `--score-root` or rescore all previously scored RTD
+samples with `--overwrite`. For scoring through `vllm bench serve`, pass
+`--duplex-eval-judge-frame-max-side` as described in the
+[serving benchmark guide](../../../docs/cli/bench/serve.md#omni-duplexeval-realtime-benchmark).
 
-`--judge-frame-overflow error` is the default for image-frame requests: a
-rejected request fails without reducing its frames. To opt into reduced-frame recovery, add
-`--judge-frame-overflow reduce` to `evaluate`, normally together with
-`--judge-video-mode frame-sample`.
-
-The policy applies to both temporal image-frame calls and frame-sample content
-calls. It retries recognized context-length errors returned as HTTP 400 or 500:
-the `context_length_exceeded` error code, or explicit messages such as
-"prompt ... longer than the maximum model length", "input length ... exceeds ...
-maximum context length", "maximum context length ... however, you requested ...", and
-"context length ... exceeds maximum ...". Each retry uses approximately half
-as many frames, sampled uniformly from
-the original timeline. Multiple retained frames preserve the endpoints; a
-single retained frame uses the original middle frame. Ordinary HTTP failures,
-rate limits, transport timeouts, and an overflow with only one frame remaining
-still propagate. The existing `video_url` context-overflow fallback to sampled
-frames is preserved. If that fallback's frame request also overflows, it only
-reduces frames with `--judge-frame-overflow reduce`; `error` propagates the
-frame-request failure. Temporal judging always uses image frames and follows
-the same explicit policy.
-
-This CLI option is available only in the standalone `evaluate` command.
-`vllm bench serve --duplex-eval-evaluate` keeps the default `error` policy for
-image-frame requests; use standalone evaluation for opt-in frame reduction.
-
-This is failure recovery, **not proactive token budgeting**. It does not resize
-images, estimate the judge's tokenizer, guarantee that one image fits, or recover
-an oversized request that only times out instead of returning a recognized
-context-length error.
-
-Each score records `judge_frame_overflow`. Content and temporal frame results
-record `frame_count_initial`, `frame_count`, and `frame_budget_retries` (the number
-of recovery retries, not a measured token budget). The RTD summary reports
-`judge_frame_overflow_policies` and `frame_reduction_samples`.
-
-Reduced frames can omit short events or useful OCR evidence and therefore change
-the evaluation workload. Use a separate `--score-root` for each policy/model
-configuration, or explicitly use `--overwrite`; otherwise existing score files
-are reused. Do not compare mixed-policy summaries as though they used identical
-inputs. No claim is made that reduced-frame scores equal the original protocol's
-scores.
+For standalone `evaluate`, `--judge-frame-overflow error` (default) propagates
+an explicit context overflow after any existing video-to-frame fallback.
+Opt-in `--judge-frame-overflow reduce` instead retries an overflowing image-frame
+request with roughly half the original timeline's selected frames, retaining
+the resolution cap and continuing until success or a single-frame failure.
+This does not estimate token usage, guarantee success, or preserve evaluation
+scores: omitted frames can remove decisive evidence. Non-overflow errors
+are not retried by this policy. Use a fresh score root or overwrite all RTD
+scores when changing the policy; old scores without policy metadata are
+treated as `error`. The serving benchmark keeps `error`.
 
 ## Related examples
 

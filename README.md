@@ -9,13 +9,17 @@ Easy, fast, and cheap omni-modality model serving for everyone
 </h3>
 
 <p align="center">
-| <a href="https://vllm-omni.readthedocs.io/en/latest/"><b>Documentation</b></a> | <a href="https://deepwiki.com/vllm-project/vllm-omni"><b>DeepWiki</b></a> | <a href="https://discuss.vllm.ai"><b>User Forum</b></a> | <a href="https://slack.vllm.ai"><b>Developer Slack</b></a> | <a href="docs/assets/WeChat.jpg"><b>WeChat</b></a> | <a href="https://arxiv.org/abs/2610.09307"><b>Technical Report</b></a> | <a href="https://arxiv.org/abs/2602.02204"><b>Paper</b></a> | <a href="https://docs.google.com/presentation/d/1SV7-4AoSrnK25syLG9XmnEgC0D4lcjP7/edit?usp=sharing"><b>Slides</b></a> |
+| <a href="https://vllm-omni.readthedocs.io/en/latest/"><b>Documentation</b></a> | <a href="https://deepwiki.com/vllm-project/vllm-omni"><b>DeepWiki</b></a> | <a href="https://discuss.vllm.ai"><b>User Forum</b></a> | <a href="https://slack.vllm.ai"><b>Developer Slack</b></a> | <a href="docs/assets/WeChat.jpg"><b>WeChat</b></a> | <a href="https://arxiv.org/abs/2610.09307"><b>Technical Report</b></a> | <a href="https://arxiv.org/abs/2602.02204"><b>Paper</b></a> | <a href="https://docs.google.com/presentation/d/1lhmoYPJUOu_Qrd2F27ghQ4LAw3gjrNOv/edit"><b>Slides</b></a> |
 </p>
 
 ---
 
 *Latest News* 🔥
 
+- [2026/12] We released [0.36.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.36.0), aligned with vLLM 0.36.0 and adding Python 3.14 support. This release introduces experimental [MiniCPM-o 5.5](recipes/OpenBMB/MiniCPM-o-5_5-H100.md) turn-based and full-duplex serving, interactive video generation and editing with Vidu S3 over `/v1/realtime/video`, unified asynchronous chunk transfer and scheduling on Model Runner V2, and Realtime API live transcription, simultaneous translation (Hy-SimulMT), and music accompaniment. See the release notes for upgrade and compatibility details.
+- [2026/12] We announced day-0 support for OpenBMB's [MiniCPM-o 5.5](recipes/OpenBMB/MiniCPM-o-5_5-H100.md), a 35B-A3B MoE native full-duplex omni-modal agent model that listens, watches, speaks, and calls tools in real time. Read the blog post: [Full-Duplex Tool Calling with MiniCPM-o 5.5 on vLLM-Omni](https://vllm.ai/blog/2026-12-29-minicpm-o-5-5).
+- [2026/12] We announced day-0 support for Sand.ai's [MAGI-2](recipes/SandAI/MAGI-2/README.md), the open-source 482B-parameter MoE diffusion transformer for joint video and stereo audio generation. Read the blog post: [MAGI-2 on vLLM-Omni: Day-0 Support for OpenSource Largest MoE Diffusion Model](https://vllm.ai/blog/2026-12-29-magi2-day0).
+- [2026/11] We released [0.34.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.34.0), aligned with vLLM 0.34.0 and requiring Model Runner V2. This release adds distributed duplex serving, realtime video streaming, and models including MiniMax-H3-Image, FLUX.3 (Klein), PAN2, Haru-4B, and Ming-3.0 speech models. See the release notes for upgrade and compatibility details.
 - [2026/10] We released [0.32.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.32.0), aligned with vLLM 0.32.0, featuring optional Ray-based multi-node inference, session-aware full-duplex serving, server VAD for turn-based realtime requests, and expanded image, music, and speech generation with YuE2-3B, Qwen-Image-2.1, Kandinsky6, MOSS-Image, and TaoMate-H3. See the release notes for compatibility changes and installation instructions.
 - [2026/10] We released the [vLLM-Omni Technical Report](https://arxiv.org/abs/2610.09307), describing a unified serving runtime for text, audio, image, video, and action generation.
 - [2026/09] We released [0.30.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.30.0), rebased onto vLLM 0.30.0, featuring a unified full-duplex serving framework around engine-owned sessions for [MiniCPM-o 4.5](recipes/OpenBMB/MiniCPM-o-4_5.md) and AURA, native cross-stage KV and multimodal payload transfer (Mooncake AR-to-DiT handoff and NIXL connectors), interactive world-model serving with [LingBot World](recipes/Robbyant/LingBot-World-2.0.md), and realtime [MiniMax H3](recipes/MiniMaxAI/MiniMax-H3.md) Turbo inference on NVIDIA Blackwell and Ascend 950.
@@ -47,7 +51,7 @@ vLLM-Omni is fast with:
 
 - State-of-the-art AR support by leveraging efficient KV cache management from vLLM
 - Pipelined stage execution overlapping for high throughput performance
-- Fully disaggregation based on OmniConnector and dynamic resource allocation across stages
+- Full disaggregation based on OmniConnector and dynamic resource allocation across stages
 
 vLLM-Omni is flexible and easy to use with:
 
@@ -60,8 +64,8 @@ vLLM-Omni is flexible and easy to use with:
 
 vLLM-Omni seamlessly supports most popular open-source models on HuggingFace, including:
 
-- **Omni-modality models** (e.g. Qwen3-Omni, MiniCPM-o 4.5, Cosmos3, HunyuanImage, BAGEL)
-- **TTS models** (e.g. Qwen3-TTS, Tencent AuK, Breeze-TTS-2, CosyVoice3)
+- **Omni-modality models** (e.g. Qwen3-Omni, MiniCPM-o 4.5/5.5, Cosmos3, HunyuanImage, BAGEL)
+- **TTS models** (e.g. Qwen3-TTS, Tencent AuK, Breeze-TTS-2, CosyVoice3, Chatterbox)
 - **Diffusion models** — image, video, and audio generation (e.g. MiniMax H3, LingBot World, MAGI-2, LTX-2.5, Wan2.2)
 - **Robot-policy and action models** (e.g. π0.5, GR00T-N1.7, DreamZero-DROID, InternVLA-A1)
 
@@ -74,6 +78,7 @@ Visit our [documentation](https://vllm-omni.readthedocs.io/en/latest/) to learn 
 - [Nightly CUDA Docker images](https://hub.docker.com/r/vllm/vllm-omni/tags?name=nightly) built from the latest `main`
 - [List of Supported Models](https://vllm-omni.readthedocs.io/en/latest/models/supported_models/)
 - [Deployment Recipes](https://recipes.vllm.ai) for vLLM-Omni model serving
+- [Matrix-Game 4.0: single-GPU setup and quality qualification](recipes/Skywork/Matrix-Game-4.0.md) (experimental)
 
 ## Contributing
 

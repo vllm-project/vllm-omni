@@ -55,7 +55,8 @@ vllm serve Qwen/Qwen-Image --omni \
   --request-batch-max-wait-ms 20
 ```
 
-`--request-batch-max-wait-ms 0` is the default. A nonzero value can improve
+`--request-batch-max-wait-ms 0` is the default, except with
+`--hsdp-data-parallel`, where it defaults to 500. A nonzero value can improve
 batch formation but adds up to that much latency before a new scheduler wave.
 It has no effect in step mode.
 
@@ -127,6 +128,12 @@ measured numbers in the
 [MiniMax-H3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md)
 — so keep `--max-num-seqs 1` unless you need step-level scheduling. Consult the
 selected pipeline's documentation and source for the latest support status.
+
+MAGI-2 supports `--step-execution --max-num-seqs 1` on the full
+pipeline. Set `--cache-backend cache_dit` to opt into residual reuse within
+each request. Keep the cache disabled for reference comparisons. Each tick
+updates video and audio together. The default schedule has 16 steps. The
+completed clip is returned once after the last step.
 
 ## Streaming Output
 
@@ -254,7 +261,7 @@ For step execution, set `step_execution: true` and remove
 | --- | ---: | --- |
 | `--step-execution` | disabled | Select step-wise scheduling |
 | `--max-num-seqs` | `1` for diffusion stages | Set request- or step-scheduler capacity |
-| `--request-batch-max-wait-ms` | `0` | Wait for burst coalescing in request mode |
+| `--request-batch-max-wait-ms` | `0` (`500` with `--hsdp-data-parallel`) | Wait for burst coalescing in request mode |
 | `--diffusion-streaming-output` | disabled | Expose supported intermediate diffusion outputs and require step execution |
 
 ## Limitations and Troubleshooting
@@ -263,9 +270,9 @@ For step execution, set `step_execution: true` and remove
 - Different LoRA adapters or scales run in separate batches.
 - FIFO scheduling can cause an incompatible request to block later compatible
   requests.
-- All diffusion cache backends are unsupported in step mode. KV transfer is
-  supported for newly admitted step requests; some other request-mode extras
-  remain unsupported.
+- Step execution supports Cache-DiT on MAGI-2 with one active request.
+  Keep other diffusion cache backends disabled in step mode.
+- Newly admitted step requests can receive KV transfers.
 - If request-mode startup reports that the pipeline does not support batching,
   use `--max-num-seqs 1`.
 - If step-mode startup mentions `prepare_encode()`, `denoise_step()`,

@@ -49,6 +49,7 @@ class _FakeKVTransferManager:
     _resolve_sender_info = OmniKVTransferManager._resolve_sender_info
 
     def __init__(self, connector, recv_stages=("0", "1"), send_stages=("0", "1")):
+        self.config = SimpleNamespace(connector_config=None)
         self.connector = connector
         self.recv_stages = recv_stages
         self.send_stages = send_stages
@@ -61,7 +62,12 @@ class _FakeKVTransferManager:
 def _make_runner(connector, *, payload_keys=("text_encoder_output",), optional_keys=(), recv_stages=("0", "1")):
     runner = object.__new__(DiffusionModelRunner)
     runner.od_config = SimpleNamespace(
-        stage_input_payload_keys=payload_keys, stage_input_optional_payload_keys=optional_keys, stage_id=1
+        kv_transfer_config=None,
+        cfg_kv_collect_func=None,
+        stage_input_payload_keys=payload_keys,
+        stage_input_optional_payload_keys=optional_keys,
+        stage_id=1,
+        diffusion_attention_schedule=None,
     )
     runner.device = torch.device("cpu")
     runner._local_rank = 0
@@ -73,7 +79,9 @@ def _make_runner(connector, *, payload_keys=("text_encoder_output",), optional_k
 
 def _make_sender(connector, *, payload_keys=("prompt_embeds",), send_stages=("0", "1")):
     runner = object.__new__(DiffusionModelRunner)
-    runner.od_config = SimpleNamespace(stage_output_payload_keys=payload_keys, stage_id=0)
+    runner.od_config = SimpleNamespace(
+        kv_transfer_config=None, cfg_kv_collect_func=None, stage_output_payload_keys=payload_keys, stage_id=0
+    )
     runner.device = torch.device("cpu")
     runner.pipeline = None
     runner.kv_transfer_manager = _FakeKVTransferManager(connector, send_stages=send_stages)
@@ -593,6 +601,7 @@ def test_native_kv_runner_keeps_synchronous_payload_transport(monkeypatch):
     connector = _FakeConnector(_conditioning())
     manager = _FakeKVTransferManager(connector)
     config = SimpleNamespace(
+        cfg_kv_collect_func=None,
         stage_input_payload_keys=("text_encoder_output",),
         stage_input_optional_payload_keys=(),
         stage_id=1,

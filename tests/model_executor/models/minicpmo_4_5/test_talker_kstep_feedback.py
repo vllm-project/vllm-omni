@@ -20,12 +20,9 @@ Layers pinned down here:
 - The draft rule: a stop-truncated row (a request that accepted fewer
   tokens than the step ran) folds the whole batch to a draft-free step,
   the same way an empty row already did.
-- The batched decode preprocess re-embeds every live row from its own state
-  record, once per step for the whole batch, and the owned snapshot the
-  codec payload is built from carries the real ids at the row each request
-  owns.
-- Model Runner V2 is refused up front instead of silently arming a loop
-  whose decode preprocess cannot re-embed the real previous frame.
+- The MRv2 batched decode preprocess re-embeds every live row from its own
+  state record, once per step for the whole batch.
+- Model Runner V2 arms the frame loop from the configured draft count.
 - A turn-end chunk masks, allows or forces codec EOS at the same frame as
   on the single-frame path, for every drain kind.
 """
@@ -37,7 +34,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import ConditionalChatTTSConfig
+from vllm_omni.model_executor.models.minicpmo_4_5.handoff import SPEECH_FLUSH_KEY, TEXT_WITHOUT_AUDIO_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
     _DRAIN_BOUNDARY_MASK,
     _DRAIN_NONE,
@@ -53,6 +50,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     codec_sample_result,
     make_device_state,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import STOP_TOKEN_ID
 from vllm_omni.worker import talker_multiframe
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -99,7 +97,7 @@ def _make_talker(*, k_step_frames: int, scripted_samples: list[int]):
         # bare-tensor fallback the old stub used to hit has been removed
         # (review follow-up).
         device_state = make_device_state(codes, step=step, max_tokens=max_tokens, finished=False)
-        return codec_sample_result(device_state, torch.tensor(next(queue), dtype=torch.long), eos_token_id=_EOS_ID)
+        return codec_sample_result(device_state, codes.new_tensor(next(queue), dtype=torch.long), eos_token_id=_EOS_ID)
 
     model._sample_audio_code_greedy = _greedy
     return model
@@ -273,7 +271,9 @@ def test_decode_batch_reembeds_live_rows_from_last_code():
     input_ids = torch.tensor([0, 0, 5], dtype=torch.long)
     req_infos = [{"request_id": request_id, "audio_state": states[request_id]} for request_id in ("r1", "r2", "r3")]
 
-    _, embeds, _ = model.preprocess_decode_batch(input_ids=input_ids, req_infos=req_infos)
+    _, embeds, _, _, updates = model.preprocess_decode_batch_mrv2(
+        input_ids=input_ids, input_embeds=torch.zeros(3, 4), req_infos=req_infos
+    )
 
     # The two recorded rows won and the placeholder-only row kept its id; a
     # fallback to the scheduled placeholder would be an all-zero row.
@@ -284,10 +284,7 @@ def test_decode_batch_reembeds_live_rows_from_last_code():
     ]
     # One host-to-device copy and one embedding launch for the whole step.
     assert emb.calls == 1
-    # The owned snapshot the codec payload is built from carries the real ids
-    # too, at the row each request owns.
-    assert model._decode_codec_ids["r1"][0].tolist() == [42, 43, 5]
-    assert [model._decode_codec_ids[request_id][1] for request_id in ("r1", "r2", "r3")] == [0, 1, 2]
+    assert all(update["codes"]["audio"].numel() == 0 for update in updates)
 
     # Parity with the scalar decode hook this batched path replaces.
     _, scalar_embeds, _ = model.preprocess(
@@ -300,16 +297,12 @@ def test_decode_batch_reembeds_live_rows_from_last_code():
     assert torch.equal(scalar_embeds[0], embeds[0])
 
 
-def test_multi_frame_decode_arms_under_both_model_runners():
-    def _config(*, use_v2_model_runner: bool):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(model_stage="tts", use_v2_model_runner=use_v2_model_runner),
-            speculative_config={"method": "ngram", "num_speculative_tokens": 7},
-        )
-
-    # Both runners arm K=8; MRv2 replays one forward per frame.
-    assert MiniCPMO45OmniTTSForConditionalGeneration._parse_k_step_frames(_config(use_v2_model_runner=False)) == 8
-    assert MiniCPMO45OmniTTSForConditionalGeneration._parse_k_step_frames(_config(use_v2_model_runner=True)) == 8
+def test_multi_frame_decode_arms_under_mrv2():
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(model_stage="tts"),
+        speculative_config={"method": "ngram", "num_speculative_tokens": 7},
+    )
+    assert MiniCPMO45OmniTTSForConditionalGeneration._parse_k_step_frames(config) == 8
 
 
 def _make_scheduler(*, num_spec: int, waiting=(), running=(), stage: str = "tts"):
@@ -341,6 +334,9 @@ def _req(*, computed: int, prompt: int, spec: list[int], total: int | None = Non
         # predict how many rows this request will schedule this step.
         num_tokens=prompt if total is None else total,
         spec_token_ids=list(spec),
+        # Real disabled default of upstream Request.has_encoder_inputs
+        # (num_encoder_inputs == 0); these requests carry no encoder inputs.
+        has_encoder_inputs=False,
     )
 
 
@@ -439,7 +435,7 @@ def test_enforce_drops_uneven_decode_spans_to_single_frame():
     has no graph for a narrower K-step (10-09: a uniform 3-frame rewrite
     stalled the runner silently; stage 2 then waited 600s for chunks that
     never came), so the batch drops to a single-frame step -- the shape the
-    backend ran at warmup -- and constant_drafts re-arms the K-step on the
+    backend ran at warmup -- and the runner re-arms the K-step on the
     next draftless step."""
     reqs = {
         f"r{i}": r
@@ -550,8 +546,6 @@ def test_guard_drops_drafts_when_padded_width_cannot_fit():
     sched._drop_talker_drafts_if_prefill_pending()
     assert not finished
     assert starved in sched.running and healthy in sched.running
-    # Uniform single-frame ride-along: every draft goes so the step books
-    # one row per request; constant_drafts re-arms the K-step afterwards.
     assert healthy.spec_token_ids == []
     assert starved.spec_token_ids == []
 
@@ -645,7 +639,7 @@ def test_talker_stop_token_ids_match_the_multi_frame_head():
     """
     from vllm_omni.model_executor.models.minicpmo_4_5 import pipeline as mcp_pipeline
 
-    assert talker_multiframe.STOP_TOKEN_ID == 1
+    assert STOP_TOKEN_ID == 1
     # The pipeline default cannot depend on the platform: the block that
     # collapses the head is a deploy-config decision, so the marker is added
     # there (test_minicpmo_talker_multi_frame_is_platform_scoped pins the merge).
@@ -666,8 +660,6 @@ def test_multiframe_gate_matrix():
     }
     assert talker_multiframe.applies(model, uniform) == 8
 
-    # Mixed decode spans (an 8-row drafted decode plus a 1-row decode):
-    # blocked, and flagged as a multi-token decode step.
     mixed_decode = {
         "request_token_spans": [(0, 8), (8, 9)],
         "model_intermediate_buffer": [
@@ -676,7 +668,6 @@ def test_multiframe_gate_matrix():
         ],
     }
     assert talker_multiframe.applies(model, mixed_decode) == 0
-    assert talker_multiframe.is_multi_token_decode(model, mixed_decode) is True
 
     # Prefill rows mixed with a drafted decode: blocked the same way.
     mixed_prefill = {
@@ -687,97 +678,6 @@ def test_multiframe_gate_matrix():
         ],
     }
     assert talker_multiframe.applies(model, mixed_prefill) == 0
-    assert talker_multiframe.is_multi_token_decode(model, mixed_prefill) is True
-
-
-def test_constant_drafts_fold_when_a_stop_truncates_a_row():
-    """A request whose codec stop row fired mid-step accepted fewer tokens
-    than the step ran; its next-step schedule is short the same way, so the
-    batch folds and the whole step takes the single-frame path instead of
-    scheduling a non-uniform span set that ``applies`` would refuse (and
-    ``_model_forward`` would turn into a fatal error).
-
-    The fold is decided by the caller: only a request that already ran the
-    multi-frame loop -- tracked per-request in the runner's
-    ``_kstep_drafted_reqs`` -- turns ``fold_short_rows`` on. With the flag
-    off (the default) the same shape keeps drafting, which is the caller's
-    way of saying the short row belongs to a request that has never
-    multi-framed and must re-arm the K-step.
-    """
-    # Five staggered codecs, K=6: one stopped at frame 3 (4 tokens), three
-    # at frame 4 (5 tokens), one ran the step out (6 tokens). Every request
-    # ran on a drafted step (5 drafts each), so the short rows are real
-    # truncations.
-    sampled = [
-        [1, 2, 3, 4],
-        [1, 2, 3, 4, 5],
-        [1, 2, 3, 4, 5],
-        [1, 2, 3, 4, 5],
-        [1, 2, 3, 4, 5, 6],
-    ]
-    scheduled = [5, 5, 5, 5, 5]
-    assert talker_multiframe.constant_drafts(
-        sampled, frames=6, num_reqs=5, scheduled_draft_counts=scheduled, fold_short_rows=True
-    ) == [[] for _ in range(5)]
-    # Default keeps the caller-decides contract: no fold without the flag.
-    assert talker_multiframe.constant_drafts(sampled, frames=6, num_reqs=5, scheduled_draft_counts=scheduled) == [
-        [talker_multiframe.CONTINUE_TOKEN_ID] * 5 for _ in range(5)
-    ]
-
-
-def test_constant_drafts_cold_start_short_row_still_drafts():
-    """A short row from a request that never multi-framed must draft even
-    with ``fold_short_rows`` on, or the K-step deadlocks on "no drafts
-    emitted": the step after a fold schedules one token per request again,
-    so every row looks short, and folding those too would starve the loop
-    forever (the three-tier bench stall, 31/32 requests)."""
-    # Both rows sat on a draftless step (scheduled=0): one produced one
-    # token, the other a full-width row. Neither is a stop truncation.
-    sampled = [[5], [1, 2, 3, 4, 5, 6]]
-    scheduled = [0, 0]
-    drafts = talker_multiframe.constant_drafts(
-        sampled, frames=6, num_reqs=2, scheduled_draft_counts=scheduled, fold_short_rows=True
-    )
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 5 for _ in range(2)]
-
-
-def test_constant_drafts_fold_when_a_row_samples_nothing():
-    sampled = [[1, 2, 3, 4, 5, 6], [], [1, 2, 3, 4, 5, 6]]
-    scheduled = [5, 5, 5]
-    assert talker_multiframe.constant_drafts(sampled, frames=6, num_reqs=3, scheduled_draft_counts=scheduled) == [
-        [] for _ in range(3)
-    ]
-
-
-def test_constant_drafts_keep_drafts_when_every_row_is_full():
-    """No stop anywhere: every request accepted the step's K tokens and the
-    drafts arm the next K-frame step exactly as before the fold rule."""
-    sampled = [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6]]
-    scheduled = [5, 5]
-    drafts = talker_multiframe.constant_drafts(sampled, frames=6, num_reqs=2, scheduled_draft_counts=scheduled)
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 5 for _ in range(2)]
-
-
-def test_constant_drafts_start_kstep_after_a_draftless_step():
-    """A one-token row on a step the scheduler ran without drafts is the
-    expected shape of a prefill result or of an ordinary single-frame step --
-    not a truncation. These are exactly where the K-step span starts or
-    resumes: the drafts must be emitted, or the loop never engages (the
-    next step schedules one token again, produces another one-token row,
-    and no drafts ever appear). Regression for the three-tier bench stall
-    where 31/32 requests hung on this exact shape.
-    """
-    # Prefill just completed for both requests: one token each, zero drafts.
-    sampled = [[42], [43]]
-    scheduled = [0, 0]
-    drafts = talker_multiframe.constant_drafts(sampled, frames=8, num_reqs=2, scheduled_draft_counts=scheduled)
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 7 for _ in range(2)]
-
-    # Same shape after an intentional single-frame fallback step: the span
-    # must resume on the next step.
-    sampled = [[7]]
-    drafts = talker_multiframe.constant_drafts(sampled, frames=8, num_reqs=1, scheduled_draft_counts=[0])
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 7]
 
 
 def _contract_stub(*, armed: bool):
@@ -793,81 +693,6 @@ def _contract_stub(*, armed: bool):
         set_batch_stop_logits=lambda logits: None,
         merge_frame_outputs=lambda frame_outputs, frame_stop_logits: frame_outputs,
     )
-
-
-def _vocab_runner(*, supports_multi_frame: bool, vocab_size: int):
-    return SimpleNamespace(
-        model=_contract_stub(armed=supports_multi_frame),
-        input_batch=SimpleNamespace(vocab_size=vocab_size),
-    )
-
-
-def test_stop_vocab_gate_reports_the_two_wide_stop_row_not_the_hidden_width():
-    """``input_batch.vocab_size`` must be the stop row's width (2), not hidden.
-
-    ``InputBatch.add_request`` keeps ``top_k = vocab_size`` as its "no top-k"
-    sentinel and ``RejectionSampler.parse_output`` filters accepted tokens
-    against it; both only hold at 0 or 2. The gate used to be handed
-    ``text_hidden_states``, so it wrote the hidden width (768): that passes the
-    ``parse_output`` filter by accident while taking ``top_k`` out of its
-    sentinel range, and the two-wide stop row then never reaches the request's
-    token list -- every request runs to ``max_tokens`` instead of stopping on
-    EOS (the 910C scene where stage 1 reported ``finished_reason=length`` for
-    all 34 requests).
-    """
-    assert talker_multiframe.STOP_ROW_WIDTH == 2
-
-    runner = _vocab_runner(supports_multi_frame=True, vocab_size=0)
-    # Hidden-width rows on purpose: the width of this tensor is not the answer.
-    talker_multiframe.ensure_stop_token_vocab(runner, torch.randn(4, 768))
-    assert runner.input_batch.vocab_size == 2
-
-    # Idempotent: arming again must not move it.
-    talker_multiframe.ensure_stop_token_vocab(runner, torch.randn(4, 768))
-    assert runner.input_batch.vocab_size == 2
-
-
-def test_stop_vocab_gate_stays_off_without_multi_frame_or_rows():
-    # Single-frame models (K=1, stage 0/2) never take the branch that reads
-    # vocab_size; the gate must leave them exactly as they were.
-    single = _vocab_runner(supports_multi_frame=False, vocab_size=0)
-    talker_multiframe.ensure_stop_token_vocab(single, torch.randn(4, 768))
-    assert single.input_batch.vocab_size == 0
-
-    # No rows at hand: None must not be read as "width unknown, arm anyway".
-    armed = _vocab_runner(supports_multi_frame=True, vocab_size=0)
-    talker_multiframe.ensure_stop_token_vocab(armed, None)
-    assert armed.input_batch.vocab_size == 0
-
-
-class _MinTokensLogitsProcessor:
-    """The name is the contract: the implementation matches on ``type(proc).__name__``."""
-
-    def __init__(self, min_toks):
-        self.min_toks = min_toks
-
-
-def test_kstep_min_tokens_neutralization_clears_the_censor_list():
-    """The vLLM-level ``min_tokens`` mask list must be cleared under multi-frame decode.
-
-    It masks the request's only stop signal (id 1 of the binary stop row) and
-    unmasks only once ``len(output_token_ids) >= min_tokens`` -- a counter owned
-    by vLLM's spec bookkeeping, so a request whose counter does not advance can
-    never stop (observed: stage 1 all ``length``, zero ``stop``). The model-side
-    guard already holds the codec EOS back with ``state.step < min_tokens``, so
-    this layer is redundant.
-    """
-    censor = _MinTokensLogitsProcessor({0: (50, [0, 0, 0], {1})})
-    untouched = _MinTokensLogitsProcessor({0: (50, [0], {1})})
-    untouched.__class__ = type("SomeOtherProcessor", (object,), {})  # not the target processor
-
-    talker_multiframe.neutralize_kstep_min_tokens(SimpleNamespace(non_argmax_invariant=[untouched, censor]))
-    assert censor.min_toks == {}
-    assert untouched.min_toks == {0: (50, [0], {1})}
-
-    # An empty list and odd inputs must not raise either.
-    talker_multiframe.neutralize_kstep_min_tokens(SimpleNamespace(non_argmax_invariant=[]))
-    talker_multiframe.neutralize_kstep_min_tokens(None)
 
 
 def test_incomplete_prefill_chunk_skips_sampling():
@@ -1409,6 +1234,287 @@ def test_cuda_kstep_feedback_updates_the_latest_committed_code():
     assert state == {"step": 3, "last_code": 22, "finished": True}
 
 
+@pytest.mark.parametrize("confirm_frames", [25, 103])
+def test_kstep_streaming_recompute_embeds_confirmed_frames(confirm_frames):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _apply_cuda_kstep_host_frames,
+    )
+
+    model = _make_talker(k_step_frames=8, scripted_samples=[])
+    model.emb_code = nn.ModuleList([nn.Embedding(_NUM_AUDIO_TOKENS, 4)])
+    with torch.no_grad():
+        model.emb_code[0].weight.copy_(
+            torch.arange(_NUM_AUDIO_TOKENS * 4, dtype=torch.float32).reshape(_NUM_AUDIO_TOKENS, 4)
+        )
+    previous_condition = torch.ones(2, 4)
+    current_condition = torch.full((2, 4), 2.0)
+    model._request_condition_states = {
+        "r1": {"condition_seq": 0, "condition": previous_condition, "base_recent_codes": ()}
+    }
+    state = {"step": 0, "codes": torch.empty(0, dtype=torch.long)}
+    model._request_audio_states["r1"] = state
+    confirmed = [500 + frame for frame in range(confirm_frames)]
+    _apply_cuda_kstep_host_frames(
+        model, [[[code, 1, 0]] for code in confirmed], confirm_frames, [state], ["r1"], [None], [None], [None]
+    )
+    assert model._request_codec_history["r1"] == confirmed
+    full_embeds = model._build_streaming_recompute_embeddings(
+        current_condition,
+        request_id="r1",
+        info_dict={"ids": {"streaming_prompt_previous_codes": [0] * confirm_frames}},
+        meta={"streaming_condition_seq": 1, "streaming_prompt_recompute": True},
+    )
+    assert torch.equal(
+        full_embeds,
+        torch.cat([previous_condition, model.emb_code[0](torch.tensor(confirmed)), current_condition], dim=0),
+    )
+
+
+@pytest.mark.parametrize("count, error", [(25, "missing confirmed codec frames"), (105, "too many codec ids")])
+def test_kstep_recompute_rejects_invalid_slice(count, error):
+    model = _make_talker(k_step_frames=8, scripted_samples=[])
+    model._request_condition_states = {"r1": {"condition_seq": 0, "condition": torch.ones(2, 4)}}
+    with pytest.raises(ValueError, match=error):
+        model._build_streaming_recompute_embeddings(
+            torch.ones(2, 4),
+            request_id="r1",
+            info_dict={"ids": {"streaming_prompt_previous_codes": [0] * count}},
+            meta={"streaming_condition_seq": 1, "streaming_prompt_recompute": True},
+        )
+
+
+@pytest.mark.parametrize("boundary", [None, "floor", "no_audio", "turn_end", "finished", "disabled"])
+def test_native_kstep_requires_guaranteed_frames_and_preserves_condition(boundary):
+    model, states, _ = _cuda_prepare_stub()
+    model.config = SimpleNamespace(duplex_talker_nonterminal_graph=boundary != "disabled")
+    state = states["a"]
+    state.update(min_tokens=3 if boundary == "floor" else 8, max_tokens=3 if boundary == "no_audio" else 9)
+    state["finished"] = boundary == "finished"
+    state["codes"] = torch.tensor([9, 10, 11])
+    info = {
+        "native_duplex": True,
+        "request_id": "a",
+        "duplex": {"epoch": 5, "turn_id": 3},
+        "meta": {
+            "streaming_condition_seq": 2,
+            "native_duplex_segment_text": "语音",
+            "turn_end": boundary == "turn_end",
+        },
+    }
+    hidden = torch.zeros(1, 8)
+    workspace = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, hidden, 2, model_intermediate_buffer=[info], request_token_spans=[(0, 1)]
+    )
+    if boundary:
+        assert workspace is None
+        return
+    # Confirmed request history contains only 11; retain the preceding condition as well.
+    assert workspace.history[0][workspace.history[0] >= 0].tolist() == [9, 10, 11]
+    for frame, code in enumerate((13, 14)):
+        workspace.advance(torch.tensor([code]), frame, _EOS_ID)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    data = output.multimodal_outputs
+    assert data["codes"]["audio"][0].flatten().tolist() == [13, 14]
+    meta = data["meta"]
+    assert meta["codec_frame_valid"][0].tolist() == [True, True]
+    assert [
+        meta[k][0].item() for k in ("native_duplex", "duplex_epoch", "duplex_turn_id", "streaming_condition_seq")
+    ] == [True, 5, 3, 2]
+    assert bytes(meta["llm_output_text_utf8"][0].tolist()).decode() == "语音"
+    assert not meta["turn_end"][0].item()
+    assert state["codes"].tolist() == [9, 10, 11, 13, 14]
+    assert model._request_codec_history["a"] == [11, 13, 14]
+
+
+@pytest.mark.parametrize("boundary", ["legacy", "disabled", "drain", SPEECH_FLUSH_KEY, TEXT_WITHOUT_AUDIO_KEY])
+def test_unit_graph_falls_back_for_unsupported_boundaries(boundary):
+    model, states, _ = _cuda_prepare_stub()
+    model.config = SimpleNamespace(
+        duplex_talker_nonterminal_graph=True, duplex_talker_unit_graph=boundary != "disabled"
+    )
+    states["a"].update(min_tokens=0, max_tokens=9, turn_end_drain=boundary == "drain")
+    meta = {"turn_end": True, "unit_aligned": boundary != "legacy"}
+    if boundary in (SPEECH_FLUSH_KEY, TEXT_WITHOUT_AUDIO_KEY):
+        meta[boundary] = True
+    info = {"native_duplex": True, "request_id": "a", "duplex": {"epoch": 0, "turn_id": 0}, "meta": meta}
+    workspace = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, torch.zeros(1, 8), 2, model_intermediate_buffer=[info], request_token_spans=[(0, 1)]
+    )
+    assert workspace is None
+
+
+@pytest.mark.parametrize("turn_end,first_eos", [(False, 0), (False, 2), (True, 1), (True, 4)])
+def test_unit_aligned_kstep_commits_only_emitted_frames(turn_end, first_eos):
+    model, states, _ = _cuda_prepare_stub()
+    model.config = SimpleNamespace(duplex_talker_nonterminal_graph=True, duplex_talker_unit_graph=True)
+    infos = []
+    for request_id, floor in [("a", 0), ("b", 9)]:
+        states[request_id].update(min_tokens=floor, max_tokens=9, codes=torch.tensor([10, 11]))
+        infos.append(
+            {
+                "native_duplex": True,
+                "request_id": request_id,
+                "duplex": {"epoch": 5, "turn_id": 3},
+                "meta": {"unit_aligned": True, "turn_end": turn_end and request_id == "a"},
+            }
+        )
+    hidden = torch.zeros(2, 8)
+    workspace = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, hidden, 4, model_intermediate_buffer=infos, request_token_spans=[(0, 1), (1, 2)]
+    )
+    assert workspace is not None
+    for frame in range(4):
+        workspace.advance(torch.tensor([_EOS_ID if frame == first_eos else 30 + frame, 40 + frame]), frame, _EOS_ID)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    meta = output.multimodal_outputs["meta"]
+    assert [row.tolist() for row in meta["codec_frame_valid"]] == [
+        [i < first_eos for i in range(4)],
+        [True] * 4,
+    ]
+    assert [row.item() for row in meta["finished"]] == [first_eos < 4, False]
+    assert [row.item() for row in meta["turn_end"]] == [turn_end, False]
+    emitted = list(range(30, 30 + first_eos))
+    audio_codes = infos[0]["audio_codes"]
+    assert isinstance(audio_codes, dict)
+    assert audio_codes["current"].tolist() == emitted
+    assert states["a"]["codes"].tolist() == [10, 11, *emitted]
+    assert states["a"]["step"] == 2 + min(first_eos + 1, 4)
+    assert model._request_codec_history["a"] == [11, *emitted]
+    assert states["b"]["codes"].tolist() == [10, 11, 40, 41, 42, 43]
+
+
+def test_native_kstep_condition_ceiling_crops_each_history_before_fallback():
+    model, states, _ = _cuda_prepare_stub()
+    model.config = SimpleNamespace(duplex_talker_nonterminal_graph=True)
+    infos = []
+    for request_id, ceiling, initial in [("a", 5, [9, 10, 11]), ("b", 10, [21, 22])]:
+        states[request_id].update(min_tokens=ceiling, max_tokens=ceiling, codes=torch.tensor(initial))
+        infos.append({"native_duplex": True, "request_id": request_id, "duplex": {"epoch": 0, "turn_id": 1}})
+    hidden = torch.zeros(2, 8)
+    workspace = MiniCPMO45OmniTTSForConditionalGeneration.prepare_cuda_kstep(
+        model, hidden, 4, model_intermediate_buffer=infos, request_token_spans=[(0, 1), (1, 2)]
+    )
+    for frame in range(4):
+        workspace.advance(torch.tensor([30 + frame, 40 + frame]), frame, _EOS_ID)
+    output = MiniCPMO45OmniTTSForConditionalGeneration.commit_cuda_kstep(model, hidden)
+    meta = output.multimodal_outputs["meta"]
+    assert [row.tolist() for row in meta["codec_frame_valid"]] == [[True, True, False, False], [True] * 4]
+    assert [row.item() for row in meta["finished"]] == [True, False]
+    audio_codes = infos[0]["audio_codes"]
+    assert isinstance(audio_codes, dict)
+    assert audio_codes["current"].tolist() == [30, 31]
+    assert states["a"]["codes"].tolist() == [9, 10, 11, 30, 31]
+    assert states["b"]["codes"].tolist() == [21, 22, 40, 41, 42, 43]
+    assert model._request_codec_history["a"] == [11, 30, 31]
+    assert states["a"]["step"] == 5 and states["b"]["step"] == 8
+
+
+def test_turn_drafting_accepts_pending_first_frame_only_for_the_live_request():
+    model, states, _ = _cuda_prepare_stub()
+    ready = MiniCPMO45OmniTTSForConditionalGeneration.kstep_rows_ready.__get__(model)
+    states["a"]["step"] = 0
+    assert not ready(["a", "b"])
+    # No event or host tensor is available to synchronize during drafting.
+    model._cuda_kstep_pending = (None, None, 1, [states["a"]], ["a"], (), (), (), 0)
+    assert ready(["a", "b"])
+    assert states["a"]["step"] == 0
+    assert not ready(["a", "missing"])
+    model._deferred_cleanup_ids = {"a"}
+    assert not ready(["a"])
+    model._deferred_cleanup_ids.clear()
+    states["a"] = dict(states["a"])
+    assert not ready(["a"])
+
+
+def test_turn_prefill_reuses_decode_prelude_and_pinned_storage(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import _cuda_kstep_pinned_buffer
+
+    model, _, prepare = _cuda_prepare_stub()
+    model._codec_fused_prelude = True
+    model._warmed_codec_prelude = (torch.device("cpu"), _EOS_ID)
+    assert prepare()._native_prelude_eos == _EOS_ID
+    assert prepare(("a",))._native_prelude_eos == _EOS_ID
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *shape, dtype, pin_memory: empty(*shape, dtype=dtype))
+    full = _cuda_kstep_pinned_buffer(model, 1, 4)
+    narrow = _cuda_kstep_pinned_buffer(model, 1, 2)
+    assert narrow.shape == (1, 2, 3)
+    assert narrow.data_ptr() == full.data_ptr()
+
+
+@pytest.mark.parametrize("history_source", ["state", "accumulated"])
+def test_turn_prefill_batch_commits_one_sample_per_request(history_source):
+    model, states, _ = _cuda_prepare_stub()
+    model._codec_repetition_penalty = 1.5
+    del model._request_codec_history["a"]
+    states["a"]["step"] = 1
+    row: dict = {"request_id": "a"}
+    if history_source == "state":
+        states["a"]["codes"] = torch.tensor([37])
+    else:
+        row["audio_codes"] = {"accumulated": torch.tensor([37])}
+    cls = MiniCPMO45OmniTTSForConditionalGeneration
+    model.prepare_cuda_kstep = cls.prepare_cuda_kstep.__get__(model)
+    model.commit_cuda_kstep = cls.commit_cuda_kstep.__get__(model)
+    hidden = torch.zeros(6, 8)
+    logits = torch.zeros(2, _NUM_AUDIO_TOKENS)
+    logits[:, 37] = 10
+    logits[:, 42] = 9
+    kwargs = {
+        "model_intermediate_buffer": [{"request_id": "b"}, row],
+        "request_token_spans": [(0, 5), (5, 6)],
+    }
+    output = cls._sample_turn_prefill_batch(model, hidden, logits, kwargs)
+    assert output.text_hidden_states is hidden
+    assert kwargs["request_token_spans"] == [(0, 5), (5, 6)]
+    assert [states[r]["last_code"] for r in ("b", "a")] == [37, 42]
+    assert row["audio_codes"]["accumulated"].tolist() == [37, 42]
+    assert [states[r]["step"] for r in ("b", "a")] == [5, 2]
+    assert model._request_codec_history == {"a": [42], "b": [22, 37]}
+    kwargs["request_sample_eligible"] = [False, True]
+    assert cls._sample_turn_prefill_batch(model, hidden, logits, kwargs) is None
+    assert [states[r]["step"] for r in ("b", "a")] == [5, 2]
+
+
+@pytest.mark.parametrize("history_source", ["state", "accumulated"])
+@pytest.mark.parametrize(("device", "fused"), [("cpu", False), ("cuda", False), ("cuda", True)])
+def test_turn_prefill_preserves_seed_across_per_row_step(history_source, device, fused):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    model = _make_talker(k_step_frames=8, scripted_samples=[43]).to(device)
+    model._codec_fused_prelude = fused
+    model._codec_repetition_penalty = 1.5
+    model._codec_top_k, model._codec_top_p = 0, 1.0
+    state: dict = {"step": 1}
+    model._request_audio_states["r1"] = state
+    row: dict = {"request_id": "r1"}
+    if history_source == "state":
+        state["codes"] = torch.tensor([37])
+    else:
+        row["audio_codes"] = {"accumulated": torch.tensor([37])}
+    logits = torch.zeros(2, _NUM_AUDIO_TOKENS, device=device)
+    logits[:, [37, 42, 43, 44]] = logits.new_tensor([10.0, 9.0, 8.0, 7.5])
+
+    def mixed(peer):
+        kwargs = {
+            "model_intermediate_buffer": [{"request_id": peer}, row],
+            "request_token_spans": [(0, 5), (5, 6)],
+        }
+        assert model._sample_turn_prefill_batch(torch.zeros(6, 8, device=device), logits, kwargs) is not None
+        if device == "cuda":
+            assert model._request_audio_states[peer].get("step", 0) == 0
+            assert model.kstep_rows_ready([peer, "r1"])
+            model.flush_cuda_kstep_feedback()
+
+    mixed("first")
+    assert state["codes"].tolist() == [37, 42]
+    _frame_call(model, torch.zeros(1, 8, device=device))
+    assert state["codes"].tolist() == [37, 42, 43]
+    mixed("second")
+    assert state["codes"].tolist() == [37, 42, 43, 44]
+    assert model._request_codec_history["r1"] == [42, 43, 44]
+
+
 def test_cuda_kstep_bank_migrates_rows_without_host_refresh(monkeypatch):
     model, states, prepare = _cuda_prepare_stub()
     workspace = prepare()
@@ -1440,15 +1546,26 @@ def test_cuda_kstep_bank_migrates_rows_without_host_refresh(monkeypatch):
     assert [row[0] for row in refreshes] == [bank.entries["b"].slot]
 
 
-def test_cuda_kstep_parameters_reuse_staging_and_refresh_changes(monkeypatch):
+def test_cuda_kstep_parameters_refresh_changed_columns_and_preserve_workspace():
     model, states, prepare = _cuda_prepare_stub()
     workspace = prepare()
-    pointers = {key: value.data_ptr() for key, value in model._cuda_kstep_host_staging.items()}
+    pointers = workspace.storage_key()
+    version = workspace.stop_mask._version
+    prepare()
+    assert workspace.stop_mask._version == version
     states["a"]["codec_temperature"] = 0.0
     states["a"]["codec_top_k"] = 7
     prepare()
     assert workspace.top_k.tolist() == [7, 0]
-    assert pointers == {key: value.data_ptr() for key, value in model._cuda_kstep_host_staging.items()}
+    states["a"]["codec_stop_token_ids"] = [3, 9]
+    prepare()
+    assert workspace.stop_mask[0].nonzero().flatten().tolist() == [3, 9]
+    assert not workspace.stop_mask[1].any()
+    states["a"]["codec_stop_token_ids"] = [7]
+    prepare(("b", "a"))
+    assert not workspace.stop_mask[0].any()
+    assert workspace.stop_mask[1].nonzero().flatten().tolist() == [7]
+    assert pointers == workspace.storage_key()
 
 
 def test_cuda_kstep_cleanup_drops_request_bank_and_rng_binding():
@@ -1561,6 +1678,28 @@ def test_mid_block_stop_keeps_late_frames_as_stop_rows():
     assert state["finished"] is True
 
 
+def test_terminal_kstep_tail_preserves_stop_rows_without_emitting_audio():
+    model = _make_talker(k_step_frames=8, scripted_samples=[])
+    model._host_sample_empty_delta = torch.empty((0, 1), dtype=torch.long)
+    model._request_audio_states["finished"] = {"finished": True}
+    model._request_audio_states["running"] = {"finished": False}
+    hidden = torch.zeros((16, 8))
+    finished = {"req_id": "finished"}
+    running = {"req_id": "running"}
+
+    assert model.terminal_kstep_tail(hidden, [finished, running]) is None
+    assert model.terminal_kstep_tail(hidden, [{**finished, "native_duplex": True}]) is None
+
+    tail = model.terminal_kstep_tail(hidden, [finished])
+    assert tail is not None
+    out, stops = tail
+    assert out.text_hidden_states is hidden
+    assert out.multimodal_outputs["codes"]["audio"][0].shape == (0, 1)
+    assert out.multimodal_outputs["meta"]["codec_frame_valid"][0].numel() == 0
+    assert bool(out.multimodal_outputs["meta"]["finished"][0])
+    assert stops.argmax(dim=1).tolist() == [1]
+
+
 def test_stop_id_finishes_request_through_device_state_greedy():
     """A codec stop id finishes the request via the device state alone.
 
@@ -1664,46 +1803,45 @@ _QUIET = next(code for code in _QUIET_CODEC_IDS if code not in _SILENT_CODEC_IDS
 
 
 def _single_frame_eos(drain: int, previous: list[int], current: list[int]) -> tuple[bool, bool]:
-    """(forced, masked) codec EOS on the single-frame path after ``current`` codes of this condition.
+    """Replay MRv2 single-frame output and return its (forced, masked) EOS flags.
 
-    ``previous`` holds codes retained from the previous condition, which the
-    penalty window still carries.
+    Retained codes belong to the prompt's conditioning prefix; only this
+    condition's decode frames advance the silent and quiet run counters.
     """
-    talker = MiniCPMO45OmniTTSForConditionalGeneration.__new__(MiniCPMO45OmniTTSForConditionalGeneration)
-    nn.Module.__init__(talker)
-    talker._num_audio_tokens = _NUM_AUDIO_TOKENS
-    talker._codec_eos_id = _EOS_ID
-    talker._force_eos_rows = None
-    talker._mask_eos_rows = None
-    talker._pending_force_eos_rows = None
-    talker._penalty_histories = None
-    talker._request_condition_states = {}
-    talker._deferred_cleanup_ids = set()
-    talker._tts_config = ConditionalChatTTSConfig()
-    talker._codec_temperature = 0.0
-    talker._codec_min_tokens = 0
-    talker._codec_max_tokens = 4032
-    talker._k_step_frames = 0
-    talker.supports_multi_frame_decode = False
-    talker.head_code = nn.ModuleList([nn.Linear(2, _NUM_AUDIO_TOKENS, bias=False)])
-    talker._request_audio_states = {
-        "r1": {
-            "finished": False,
-            "step": len(current),
-            "max_tokens": 104,
-            "min_tokens": 0,
-            "turn_end_drain": drain,
-            "recent_codes": (previous + current)[-16:],
-        }
-    }
-    output = talker.make_omni_output(
-        torch.ones(1, 2),
-        model_intermediate_buffer=[{"request_id": "r1", "codes": {"audio": torch.empty(0)}}],
-        request_token_spans=[(0, 1)],
-    )
-    logits = talker.compute_logits(output.text_hidden_states)
-    forced = bool(output.multimodal_outputs["meta"]["finished"][0])
-    return forced, not forced and logits[0, _EOS_ID].item() == float("-inf")
+    from tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output import _batch, _req_states, _talker
+
+    talker = _talker()
+    prefix = [0] * 4 + previous
+    prompt_len = len(prefix)
+    states = _req_states({0: prompt_len}, token_ids={0: prefix + current})
+    info: dict[str, object] = {"audio_state": {"finished": False, "recent_codes": previous}}
+    if drain != _DRAIN_NONE:
+        info.update(
+            native_duplex=True,
+            duplex={"epoch": 0, "turn_id": 0},
+            meta={"turn_end": True, "turn_text_ends_sentence": drain == _DRAIN_UNTIL_SILENT},
+        )
+    for step in range(len(current) + 1):
+        batch, _ = _batch(
+            [
+                dict(
+                    slot=0,
+                    prompt_len=prompt_len,
+                    computed=prompt_len + step - 1 if step else 0,
+                    span=[current[step - 1]] if step else prefix,
+                    prefill=step == 0,
+                )
+            ]
+        )
+        talker.make_omni_output_mrv2(
+            torch.ones(batch.input_ids.numel(), 2),
+            input_batch=batch,
+            req_states=states,
+            model_intermediate_buffer=[info],
+        )
+    forced = talker.take_mrv2_forced_eos(batch, states, 1).item()
+    masked = talker._mrv2_masked_eos
+    return forced, masked is not None and masked[0].item()
 
 
 def _kstep_eos(drain: int, previous: list[int], current: list[int], temperature: float) -> tuple[bool, bool]:
@@ -1942,34 +2080,22 @@ _TALKER_LOGGER = talker_multiframe.__name__
 def test_kstep_log_reasons_are_deduped_by_reason_set(caplog, monkeypatch):
     """Each distinct log reason is emitted once; a repeat is suppressed.
 
-    The dedupe has to be by *reason set*, not by "whatever the last reason
-    was": the fold reasons alternate at concurrency, and one decline reason
-    carries the step's own row count, so a single-slot guard either logs on
-    every alternation or never suppresses at all. Both shapes regressed once,
-    so this pins the behaviour. The module-level sets are reset so test order
-    cannot change the outcome.
+    Reset the module-level sets so test order cannot change the outcome.
     """
     monkeypatch.setattr(talker_multiframe, "_LOGGED_BLOCKS", set())
-    monkeypatch.setattr(talker_multiframe, "_LOGGED_FOLDS", set())
     from vllm_omni.platforms.npu.worker import talker_narrow_replay
 
     monkeypatch.setattr(talker_narrow_replay, "_LOGGED_NARROW_BLOCKS", set())
 
-    stopped_mid_step = "a request stopped mid-step, short of its drafts; no drafts this step"
-    mixed_batch = "a batch mixed drafted and undrafted requests; no drafts this step"
     never_engaged = "request token spans are not uniform"
+    prefill_present = "batch contains prefill requests"
 
     with (
         caplog.at_level(logging.INFO, logger=_TALKER_LOGGER),
         caplog.at_level(logging.INFO, logger=talker_narrow_replay.__name__),
     ):
-        talker_multiframe._log_fold_once(stopped_mid_step)
-        talker_multiframe._log_fold_once(mixed_batch)
-        talker_multiframe._log_fold_once(stopped_mid_step)
-        folds = [r.getMessage() for r in caplog.records if "folded this step" in r.getMessage()]
-
-        caplog.clear()
         talker_multiframe._log_block_once(never_engaged)
+        talker_multiframe._log_block_once(prefill_present)
         talker_multiframe._log_block_once(never_engaged)
         blocks = [r.getMessage() for r in caplog.records if "not engaged" in r.getMessage()]
 
@@ -1979,11 +2105,10 @@ def test_kstep_log_reasons_are_deduped_by_reason_set(caplog, monkeypatch):
         talker_narrow_replay._decline("no one-query graph captured for 3 rows")
         declines = [r.getMessage() for r in caplog.records if "one-query Talker replay" in r.getMessage()]
 
-    assert folds == [
-        "[minicpmo] multi-frame Talker decode folded this step: " + stopped_mid_step,
-        "[minicpmo] multi-frame Talker decode folded this step: " + mixed_batch,
+    assert blocks == [
+        "[minicpmo] multi-frame Talker decode not engaged: " + never_engaged,
+        "[minicpmo] multi-frame Talker decode not engaged: " + prefill_present,
     ]
-    assert blocks == ["[minicpmo] multi-frame Talker decode not engaged: " + never_engaged]
     assert declines == [
         "[minicpmo] one-query Talker replay not engaged: no one-query graph captured for 3 rows",
         "[minicpmo] one-query Talker replay not engaged: no one-query graph captured for 5 rows",

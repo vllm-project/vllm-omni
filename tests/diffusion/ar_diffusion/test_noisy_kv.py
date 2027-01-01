@@ -167,6 +167,35 @@ def test_finish_request_preserves_only_retained_history():
     state.begin_request("A", plan, chunk_tokens=4)
 
 
+def test_expired_kv_is_released_once_per_request(monkeypatch):
+    cache = _cache(max_batch_size=2)
+    state = NoisyKVState(cache)
+    plan = _history_plan()
+    version, last_use = min(plan.last_use(0).items(), key=lambda item: item[1])
+    state.begin_request("A", plan, chunk_tokens=4)
+    state.begin_request("B", plan, chunk_tokens=4, t0=3)
+    first, second = ("A", *version), ("B", *version)
+    cache.pool.alloc(first)
+    cache.pool.alloc(second)
+    release = cache.pool.release
+    released = []
+
+    def record_release(key):
+        released.append(key)
+        release(key)
+
+    monkeypatch.setattr(cache.pool, "release", record_release)
+
+    # The first request skips its exact expiry tick. The second is still live.
+    state.evict(last_use + 1)
+    assert not cache.pool.has(first)
+    assert cache.pool.has(second)
+    state.evict(last_use + 3)
+    state.evict(last_use + 4)
+    assert not cache.pool.has(second)
+    assert [key for key in released if key in (first, second)] == [first, second]
+
+
 def test_retained_history_survives_last_use_eviction():
     cache = _cache()
     state = NoisyKVState(cache)

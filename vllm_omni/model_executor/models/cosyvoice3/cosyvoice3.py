@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from __future__ import annotations
+
 import hashlib
 import os
 from collections import OrderedDict
@@ -37,9 +39,6 @@ from vllm.multimodal.processing import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_omni.data_entry_keys import EmbeddingsStruct, OmniPayloadStruct, to_dict, to_struct
@@ -84,8 +83,8 @@ _QWEN2_STACKED_SHARDS = {
 
 
 class _CosyVoice3RejectionSampler(RejectionSampler):
-    def __call__(self, logits, input_batch, draft_logits=None, invalid_drafts=None):
-        output = super().__call__(logits, input_batch, draft_logits, invalid_drafts)
+    def __call__(self, logits, input_batch, draft_logits=None):
+        output = super().__call__(logits, input_batch, draft_logits)
         if input_batch.num_draft_tokens > 0:
             # Startup warmup also verifies drafts; keep request-time evidence visible.
             logger.debug("CosyVoice3 Talker is verifying draft codes")
@@ -119,6 +118,10 @@ _REFERENCE_CONDITIONING_INFLIGHT: dict[
 ] = {}
 _REFERENCE_CONDITIONING_LOCK = Lock()
 
+# Bound the TensorRT profile's activation memory independently of scheduler
+# capacity. CFM executes larger groups as serial CFG2 pairs.
+_MAX_TRT_FLOW_BATCH_REQUESTS = 8
+
 
 def _normalize_request_conditioning(payload: dict) -> dict:
     """Unwrap singleton conditioning containers at the per-request boundary.
@@ -128,6 +131,12 @@ def _normalize_request_conditioning(payload: dict) -> dict:
     batch dimension. A multi-item list here is an unsplit batch and must
     fail instead of silently choosing another request's voice.
     """
+    # MRv2 stores runner-owned request state beside the model conditioning.
+    # Keep it in the source buffer (including the sampler's SamplingParams),
+    # but validate only conditioning against the strict model payload schema.
+    payload = payload.copy()
+    for key in ("sampling_params", "req_id", "global_request_id", "mm_features", "prompt_embeds_cpu"):
+        payload.pop(key, None)
     embed = payload.get("embed")
     if not isinstance(embed, Mapping):
         return payload
@@ -369,10 +378,9 @@ def _ras_mrv2_sample(
     row_temperature = temperature[rows]
     scores = torch.log_softmax(logits / row_temperature.clamp_min(eps).unsqueeze(1), dim=1)
     num_rows, vocab = scores.shape
-    top_k, top_p, _ = states.get_top_k_top_p(
+    top_k, top_p = states.get_top_k_top_p(
         expanded_idx_mapping,
         idx_mapping_np,
-        scores.shape[-1],
     )
     if top_p is None:
         top_p = scores.new_full((num_rows,), default_top_p)
@@ -451,7 +459,7 @@ class _SpeechTokenBatcher:
                         future.set_exception(exc)
 
 
-_REFERENCE_CONDITIONERS: dict[str, "CosyVoice3MultiModalProcessor"] = {}
+_REFERENCE_CONDITIONERS: dict[str, CosyVoice3MultiModalProcessor] = {}
 _REFERENCE_CACHE_DEBUG = {True: 0, False: 0}
 _REFERENCE_CONDITIONERS_LOCK = Lock()
 
@@ -647,10 +655,10 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
         model = model.to(device).eval()
         return (model, _s3, device)
 
-    _s3_batcher: "_SpeechTokenBatcher | None" = None
+    _s3_batcher: _SpeechTokenBatcher | None = None
 
     @classmethod
-    def _ensure_s3_batcher(cls) -> "_SpeechTokenBatcher":
+    def _ensure_s3_batcher(cls) -> _SpeechTokenBatcher:
         if cls._s3_batcher is None:
             model, s3, device = cls._ensure_s3_model()
             with _REFERENCE_CONDITIONERS_LOCK:
@@ -755,7 +763,7 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
 
     def _get_mm_fields_config(
         self,
-        hf_inputs: "BatchFeature",
+        hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
         return {
@@ -836,11 +844,18 @@ class CosyVoice3Model(
     requires_raw_input_tokens = True
     supports_embed_input_ids_query_start_loc = True
     supports_prefill_token_mask = True
-    prefer_model_sampler = True
-    model_sampler_wants_sampling_params = True
-    model_sampler_can_defer_rng = True
-    supports_sampled_token_ids_cpu_override = True
     _sampling_eps = 1e-5
+
+    @property
+    def mrv2_forward_returns_tensor(self) -> bool:
+        """Declare the Talker's base MRv2 output contract.
+
+        The Talker returns hidden states directly. When DSpark requests target
+        layers, upstream MRv2 owns the resulting ``(hidden, aux)`` tuple via
+        ``use_aux_hidden_state_outputs``. Code2Wav returns ``OmniOutput`` and
+        still needs the structured-output capture path.
+        """
+        return self.model_stage == "cosyvoice3_talker"
 
     @property
     def owns_generation_output_storage(self) -> bool:
@@ -867,14 +882,14 @@ class CosyVoice3Model(
         self._pending_rejection_rng: DeferredRejection | None = None
         self._sampled_token_feedback: tuple[torch.Tensor, list[list[int]]] | None = None
         self.config = vllm_config.model_config.hf_config
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        self._max_num_seqs = max(1, int(getattr(scheduler_config, "max_num_seqs", 1)))
         self._dspark_config = vllm_config.speculative_config
         if self._dspark_config is not None and not self._dspark_config.use_dspark():
             self._dspark_config = None
         if self._dspark_config is not None:
             if vllm_config.model_config.model_stage != "cosyvoice3_talker":
                 raise ValueError("CosyVoice3 DSpark must be configured on the Talker stage only")
-            if not vllm_config.use_v2_model_runner:
-                raise ValueError("CosyVoice3 DSpark requires model_runner: v2")
             if vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("CosyVoice3 DSpark currently supports one GPU (TP=1)")
             draft_config = self._dspark_config.draft_model_config.hf_config
@@ -935,7 +950,7 @@ class CosyVoice3Model(
         else:
             raise ValueError(f"Model stage not supported {self.model_stage}")
 
-    def get_language_model(self) -> "nn.Module":
+    def get_language_model(self) -> nn.Module:
         """Expose the decoder for upstream MoE detection and draft-layer setup."""
         if getattr(self, "_dspark_config", None) is not None:
             # This Qwen decoder's text embedding is not a speech embedding.
@@ -1015,7 +1030,7 @@ class CosyVoice3Model(
 
     def _cosyvoice3_ras_enabled(
         self,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: object,
         per_req_sampling_params: Sequence[SamplingParams] | None = None,
     ) -> bool:
         if self.model_stage != "cosyvoice3_talker":
@@ -1042,7 +1057,7 @@ class CosyVoice3Model(
     def _ras_sample_batch(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: object,
         *,
         default_top_p: float,
         default_top_k: int,
@@ -1132,109 +1147,6 @@ class CosyVoice3Model(
             return mixed_output
         return sampled
 
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-        *,
-        per_req_sampling_params: list[SamplingParams | None] | None = None,
-        defer_rng: bool = False,
-    ) -> SamplerOutput | None:
-        if logits is None or logits.numel() == 0:
-            return None
-        if self.model_stage != "cosyvoice3_talker":
-            return None
-
-        if cosyvoice3_standard_sampling(self.config):
-            sampler = getattr(self, "_talker_sampler", None)
-            if sampler is None:
-                sampler = Sampler()
-                self._talker_sampler = sampler
-            # Penalize generated tokens only, never text or reference
-            # speech in the multimodal prompt. Padding is ignored by vLLM.
-            if sampling_metadata.prompt_token_ids is not None:
-                sampling_metadata = replace(
-                    sampling_metadata,
-                    prompt_token_ids=torch.full_like(sampling_metadata.prompt_token_ids, logits.shape[-1]),
-                )
-            return sampler(logits=logits, sampling_metadata=sampling_metadata)
-
-        # The runner supplies live parameters in batch-row order, including
-        # None for missing request state. Use tensor routing for incomplete input.
-        host_params = None
-        if (
-            per_req_sampling_params is not None
-            and len(per_req_sampling_params) == logits.shape[0]
-            and all(params is not None for params in per_req_sampling_params)
-        ):
-            host_params = cast(list[SamplingParams], per_req_sampling_params)
-
-        if not self._cosyvoice3_ras_enabled(sampling_metadata, host_params):
-            sampler = getattr(self, "_talker_sampler", None)
-            if sampler is None:
-                sampler = Sampler()
-                self._talker_sampler = sampler
-            return sampler(logits=self._full_vocab_logits(logits), sampling_metadata=sampling_metadata)
-
-        logits = logits.to(torch.float32)
-        mask = sampling_metadata.allowed_token_ids_mask
-        if mask is not None and mask.shape[-1] != logits.shape[-1]:
-            sampling_metadata = replace(sampling_metadata, allowed_token_ids_mask=mask[..., : logits.shape[-1]])
-        # Apply logits processors directly — RAS handles its own repetition
-        # logic.  We avoid instantiating Sampler() here because its import
-        # chain pulls in flashinfer / GPU deps that fail in CPU-only tests.
-        if sampling_metadata.allowed_token_ids_mask is not None:
-            logits.masked_fill_(sampling_metadata.allowed_token_ids_mask, float("-inf"))
-        for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
-            logits = processor.apply(logits)
-        # The text tokenizer vocabulary is much larger than the speech head.
-        # compute_logits pads its output for the generic sampler/processors;
-        # RAS only needs speech codes and the merged stop token. Keep the
-        # original token indices, and trim only after full-vocabulary masks
-        # and processors have run. The generic sampler fallback above retains
-        # its full-vocabulary contract (including logprobs and bad words).
-        speech_head_size = int(self.config.llm["speech_token_size"]) + 200
-        logits = logits[..., :speech_head_size]
-        finite_logits = torch.isfinite(logits)
-        valid_rows = finite_logits.any(dim=-1)
-        error_msg = "CosyVoice3 sampling received a row with no finite logits"
-        if not (defer_rng and logits.is_cuda) and not valid_rows.all():
-            raise ValueError(error_msg)
-        logits.masked_fill_(~finite_logits, float("-inf"))
-        if defer_rng and logits.is_cuda:
-            # Invalid rows produce a safe placeholder until request-local error
-            # handling at token consumption. Never publish it as a sampled token.
-            logits[:, 0] = torch.where(valid_rows, logits[:, 0], 0.0)
-
-        sampling_cfg = dict(self.config.llm.get("sampling", {}))
-        default_top_p = float(sampling_cfg.get("top_p", 0.8))
-        default_top_k = int(sampling_cfg.get("top_k", 25))
-        win_size = int(sampling_cfg.get("win_size", 10))
-        tau_r = float(sampling_cfg.get("tau_r", 0.1))
-        greedy_mask = None
-        if host_params is not None and not sampling_metadata.all_random:
-            # Compare float32 values as Python floats, like the legacy scalar
-            # read. numpy's float32 scalar comparison would round eps as well.
-            greedy_mask = [float(np.float32(params.temperature)) < self._sampling_eps for params in host_params]
-
-        sampled = self._ras_sample_batch(
-            logits,
-            sampling_metadata,
-            default_top_p=default_top_p,
-            default_top_k=default_top_k,
-            win_size=win_size,
-            tau_r=tau_r,
-            greedy_mask=greedy_mask,
-            defer_rng=defer_rng,
-        )
-        if defer_rng and logits.is_cuda:
-            pending = self._pending_rejection_rng
-            if pending is None:
-                pending = DeferredRejection(torch.empty(0, dtype=torch.bool, device=logits.device), {}, logits.shape[1])
-                self._pending_rejection_rng = pending
-            pending.invalid_logits = ~valid_rows
-        return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
-
     def finalize_deferred_sampling(self, sampled_token_ids: torch.Tensor) -> DeferredRejection | None:
         """Commit synchronous feedback and cache host tokens at token completion."""
         pending = self._pending_rejection_rng
@@ -1307,9 +1219,6 @@ class CosyVoice3Model(
         state = getattr(sampler, "penalties_state", None)
         if state is not None:
             state.apply_staged_writes = MethodType(_generated_only_penalty_writes, state)
-        # MRv2 captures tensor outputs and constructs OmniOutput afterwards.
-        # This contract also applies when only the codec stage enables packed Flow.
-        self._mrv2_tensor_output = True
         # MRv2 hands make_omni_output no multimodal kwargs; carry each prompt's
         # conditioning from the encoder call to its batch row instead.
         self._mrv2_encoded_conditioning = OrderedDict()
@@ -1641,14 +1550,25 @@ class CosyVoice3Model(
                 build_flow_estimator_trt,
             )
 
-            wrapper = build_flow_estimator_trt(onnx_path, device="cuda")
-            # ``estimator`` is a registered nn.Module submodule; delete it first
-            # (frees the torch estimator weights) so the TRT wrapper can be set
-            # as a plain attribute — nn.Module.__setattr__ rejects non-Modules.
             decoder = self.code2wav.flow_model.decoder
+            batch_flow = cosyvoice3_batch_flow_enabled()
+            max_cfg_batch = 2 * min(self._max_num_seqs, _MAX_TRT_FLOW_BATCH_REQUESTS) if batch_flow else None
+            wrapper = build_flow_estimator_trt(
+                onnx_path,
+                device="cuda",
+                max_cfg_batch=max_cfg_batch,
+                bf16_attention=getattr(self.config, "cosyvoice3_trt_bf16_attention", False) is True,
+            )
+            # ``estimator`` is a registered nn.Module submodule; delete it only
+            # after the requested TRT engine is ready. If the dual-profile build
+            # fails, the outer exception path keeps the original Torch estimator
+            # so cross-request 2N CFG semantics remain correct.
             del decoder.estimator
             decoder.estimator = wrapper
-            logger.info("CosyVoice3: using TensorRT flow-decoder estimator (code2wav)")
+            logger.info(
+                "CosyVoice3: using TensorRT flow-decoder estimator (code2wav)%s",
+                f" with dynamic CFG batch <= {max_cfg_batch}" if max_cfg_batch and max_cfg_batch > 2 else "",
+            )
         except Exception as exc:  # pragma: no cover - defensive fallback
             logger.warning(
                 "CosyVoice3 code2wav: TensorRT estimator build failed (%s); keeping torch estimator",

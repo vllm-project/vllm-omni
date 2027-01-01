@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Stage input processor for Step-Audio2: Thinker → Token2Wav transition."""
 
 from typing import Any
@@ -61,7 +62,7 @@ def thinker2token2wav_async_chunk(
     - ``finished``            → marks request as finished in adapter
 
     Args:
-        transfer_manager: OmniChunkTransferAdapter instance (has
+        transfer_manager: OmniRunnerDataPlane instance (has
             ``code_prompt_token_ids`` defaultdict for state tracking).
         multimodal_output: Multimodal output dict (unused — audio tokens are in
             the token ID stream, not in hidden states).
@@ -131,6 +132,10 @@ def thinker2token2wav_async_chunk(
                 finished=torch.tensor(False, dtype=torch.bool),
             ),
         )
+
+
+# Chunk boundaries and lookahead use the complete generated audio prefix.
+setattr(thinker2token2wav_async_chunk, "_requires_full_token_history", True)
 
 
 def thinker2token2wav(

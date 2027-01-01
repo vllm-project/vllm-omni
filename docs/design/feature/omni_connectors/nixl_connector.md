@@ -31,6 +31,11 @@ uint8 tensor. Mapping and sequence structure is preserved. `msgspec.Struct` valu
 including `OmniPayloadStruct`, are normalised to mappings so their tensor leaves use
 the direct NIXL path rather than CPU object serialisation.
 
+Before registration, the connector copies each tensor into its own contiguous
+buffer. This keeps aliased leaves and concurrent payloads from sharing a memory
+registration that one transfer could retire while another still needs it. The
+connector retains these buffers until the consumer acknowledges completion.
+
 Each NIXL agent uses strict thread synchronization. A consumer performs one short
 metadata query per scheduler poll (10ms by default), which prevents an unavailable
 producer from blocking unrelated requests. The regular transfer-completion handshake
@@ -158,6 +163,11 @@ Terminal errors also release claims; timeout, unknown status, and active sibling
 transfers retain the complete destination bundle and source claim until terminal.
 Zero-element tensors retain their shape/dtype/skeleton positions but never create
 DMA descriptors or registrations.
+
+Once every stage has finished with a request, the data-plane release path calls
+`cleanup_prefix()` with `{request_id}_{stage_id}_`. It releases only unclaimed
+pending payloads whose key ends in a numeric chunk id through the same release
+path, while claimed payloads stay owned until their completion ACK.
 
 After a lost metadata response, retries on the same consumer thread reuse the
 claim ID for that endpoint, key and requested generation until a reply arrives.

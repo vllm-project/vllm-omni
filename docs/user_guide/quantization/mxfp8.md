@@ -20,7 +20,8 @@ This method supports three modes:
 
 | Device | Online | Offline (Native) | Offline (AutoRound) |
 | -------- | -------- | ------------------ | --------------------- |
-| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107) | ✅ | ❌ | ⭕ |
+| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107, 120) | ✅ | ❌ | ⭕ |
+| NVIDIA Blackwell GPU (SM 121) | ⭕ | ❌ | ⭕ |
 | NVIDIA Ada/Hopper GPU (SM 89/90) | ❌ | ❌ | ⭕ |
 | NVIDIA Ampere GPU (SM 80/86) | ❌ | ❌ | ⭕ |
 | AMD ROCm | ⭕ | ⭕ | ⭕ |
@@ -31,9 +32,13 @@ Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this guide.
 
 **Note**: Intel XPU only supports AutoRound MXFP8 for offline mode. Use AutoRound quantized checkpoints or online mode for XPU.
 
+On Intel XPU, MAGI-2 loads the BF16 weights from [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2)
+and applies online MXFP8 to the routed experts only. See the
+[Intel® GPU D-series recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md).
+
 CUDA online mode reuses vLLM's MXFP8 online linear method and kernel selection.
-It requires a vLLM build with CUDA MXFP8 support and its FlashInfer CuTe-DSL
-dependencies. Other CUDA compute capabilities are rejected explicitly. This
+It requires a vLLM build with CUDA MXFP8 support and the relevant FlashInfer
+dependencies. SM12x uses the FlashInfer CUTLASS kernel. Other CUDA compute capabilities are rejected explicitly. This
 path handles diffusion linear layers; it does not add CUDA MXFP8 MoE support.
 Native serialized MXFP8 checkpoints are not supported on CUDA.
 
@@ -41,6 +46,19 @@ CUDA validation covers SM107 on Vera Rubin: BF16/FP16 input, 2D/3D and strided
 activations, bias, fused QKV/MLP loading, row-parallel weight loading, and an
 H3-Image SP4 serving run. SM100/SM103 are enabled through the upstream kernel
 path but were not included in that MXFP8 hardware validation.
+
+On an RTX 5090 (SM120), online MXFP8 was exercised with FLUX.3 Image Klein
+text-to-image generation at 512×512 and 16 steps. This is a functional
+validation, not a quality guarantee; validate output quality for your workload.
+Other diffusion models and SM121 have not been validated on SM12x.
+
+Online MXFP8 is not always faster. In the same FLUX.3 Image Klein eager
+workload, MXFP8 had lower latency than BF16 on RTX 5090 and RTX 6000D but
+higher latency on B100, B300A and GB200. In a separate matched B100 test,
+MXFP8 with CUDA graph replay was faster than BF16 for the tested workload
+(see [graph replay PR](https://github.com/vllm-project/vllm-omni/pull/12209)).
+Graph results for B300A and GB200 have not been established. Measure latency
+on your GPU before enabling it.
 
 ## Model Type Support
 
@@ -109,6 +127,36 @@ python text_to_video.py --model <your-model> --quantization mxfp8
 # Online serving
 vllm serve <your-model> --omni --quantization mxfp8
 ```
+
+### MiniMax H3 video VAE on Ascend A5
+
+On Ascend A5, select the native MiniMax H3 video decoder explicitly to enable
+online MXFP8 with a floating-point checkpoint:
+
+```bash
+vllm serve /path/to/MiniMax-H3 --omni --trust-remote-code --task-type fl2va \
+  --diffusion-quantization-config '{"video_vae":{"method":"mxfp8"}}'
+```
+
+The component setting enables MXFP8 for the decoder Transformer block
+projections (`attn.to_qkv`, `attn.to_out`, `ff.w1`, and `ff.w2`) and for
+eligible dense, unmasked attention calls through MindIE-SD MXFP8 FIA.
+Initialization checks that the installed MindIE-SD build provides
+`mindiesd.quant_attention`. To disable Video VAE MXFP8, omit `video_vae` or
+set it to `null`. Masked or packed attention uses the checkpoint's
+implementation.
+The video encoder, audio VAE, and decoder boundary projections retain their
+original precision. Global MXFP8 and the component map's default do not
+select the Video VAE. An explicit `video_vae` method other than `mxfp8` is
+rejected. Non-null `video_vae.*` child entries raise a configuration error.
+With Video VAE MXFP8 enabled, `null` child entries are also rejected.
+Serialized VAE weights, layer exclusions, and replacement decoders are
+unsupported for this path. Explicit Video VAE MXFP8 selection on other
+devices fails during construction.
+
+The legacy layer-wise offload path stages quantized decoder weights from CPU
+in ND format. NPU-resident decoder weights can use FRACTAL_NZ when enabled by
+the Ascend runtime.
 
 ### Offline Mode (Native)
 
@@ -245,3 +293,22 @@ omni = Omni(model="<autoround-mxfp8-model>")
    `--output-dir`), regenerate it with the current script. The old script
    wrote a separate `quantization_config.json` that is not read by vLLM-Omni;
    the current script injects the config directly into `transformer/config.json`.
+
+## MiniMax H3 offline MX checkpoints
+
+On Ascend A5 (`Ascend950*`), MiniMax H3 can override `transformer`, `video_vae`, and `audio_vae` weights with ModelSlim `W8A8_MXFP8` and `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` deliveries while keeping `model` at the original partition:
+
+```python
+omni = Omni(
+    model="/path/to/original/FL2VA", trust_remote_code=True, quantization_config=None,
+    additional_config={"offline_quantization": {"components": {"transformer": "/path/to/mx/transformer", "video_vae": "/path/to/mx/video_vae", "audio_vae": "/path/to/mx/audio_vae"}, "execution_mode": "native_mx"}},
+)
+```
+
+- Pass `path` (transformer only) or `components` for any subset of `transformer`, `video_vae`, `audio_vae`. Overriding `transformer` requires transformer `quantization_config=None`; offline `video_vae` excludes online `video_vae` MXFP8 and replacement decoders. `execution_mode` defaults to `native_auto` (`native_mx` on A5 via `vllm_omni/quantization/npu_mx.py`, `native_int` on A3; MX deliveries on A3 require explicit `execution_mode="dequantize"` because `native_auto` never converts MX weights to INT); set `execution_mode="dequantize"` explicitly on CPU without `torch_npu`.
+- Per-layer precision follows `quant_model_description.json`; fused QKV projections must share one scheme in `native_mx`. Identical `*.safetensors.index.json` aliases coexist; conflicting maps fail.
+- Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale); unlike preprocessed FP8 checkpoints above, `native_mx` stages in BF16 and encodes once into MX groups of 32 at load time.
+- Offline VAEs build from original modeling code on CPU before native replacement and resident transfer/staging, require both encoder and decoder enabled, and are rejected by split `vae_decode`.
+- Validation scope on Ascend A5: E2E runs cover mixed `W4A4_MXFP4` + `W8A8_MXFP8` `transformer` and `video_vae` deliveries plus `W4A4_MXFP4` `audio_vae` deliveries; `audio_vae` `W8A8_MXFP8` and `W4A4_MXFP4_DUALSCALE` are covered by unit/kernel tests and not yet E2E validated on an A5 delivery.
+- Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA.
+- Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`. Ascend A5 evidence is validated on `quay.io/ascend/vllm-omni:v0.35.0rc1-a5` (vLLM `0.35.0`, `torch_npu 2.13.0.post1`) and `quay.io/ascend/vllm-omni:v0.34.0-a5` (vLLM `0.34.0`, `torch_npu 2.10.0.post7`).

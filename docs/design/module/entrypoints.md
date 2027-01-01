@@ -7,6 +7,7 @@ owners:
   - "@alex-jw-brooks"
   - "@linyueqian"
   - "@NickCao"
+  - "@wuli666"
 document_stewards:
   - "@hsliuustc0106"
   - "@Gaohan123"
@@ -88,6 +89,12 @@ vLLM `EngineClient` versions (`checkpoint_prepare`, `checkpoint_restore`, and
 checkpoint support. All three raise `NotImplementedError` before accessing or
 changing stage state; sleep and weight-transfer APIs retain their own contracts.
 
+Duplex models use the shared Realtime transport in `entrypoints/duplex` and
+the session runtime in `engine/duplex`. Model-specific decisions, prompts and
+output parsing belong to the model plugin, as in
+`model_executor/models/joyai_vl_interaction/duplex`. See the
+[full-duplex design](../fullduplex.md) for the plugin contract.
+
 ## Contract status
 
 This document describes current entrypoint responsibilities plus the boundary
@@ -98,14 +105,62 @@ helper locations are not treated as current paths.
 
 ## Ownership boundary
 
+Hy-SimulMT Realtime serving uses a negotiated replacement-hypothesis extension
+on `/v1/realtime`, selected only for `HYV3SpeechForCausalLM`. The transport owns
+PCM validation, acknowledgements and serialized WebSocket delivery; the
+streaming controller owns admission and lifecycle. The model-serving adapter
+uses the existing speech prompt interface, renderer and engine abort API.
+See [the wire guide](../../serving/hy_simulmt_realtime.md) for configuration,
+revision events and a client example.
+
 This document owns offline API semantics, CLI and serve composition,
 supported OpenAI-compatible routes, request validation and normalization,
 response conversion, streaming/session behavior, and engine handoff.
+
+An explicit model revision applies to startup prefetch and pipeline discovery.
+In Hugging Face offline mode, these steps use the cached snapshot for that
+revision.
+
+`AsyncOmni.generate(priority=...)` forwards the value when creating a
+stage-0 AR request, including the first ADD for streaming input and the
+terminal ADD for an empty stream. The stage's scheduling policy determines
+how that value is used; cross-stage priority propagation is outside this
+entrypoint guarantee.
+
+The Audio Generate request model rejects non-finite values in the top-level
+`audio_length`, `audio_start`, and `frame_rate` fields, including a non-finite
+end time derived from finite start and length values, before engine submission.
+Duration limits specific to a model remain the pipeline's responsibility.
 
 The serving composition removes inherited `/tokenize`, `/detokenize`, and
 optional `/tokenizer_info` routes when no tokenization handler is configured
 (including pure diffusion mode). These endpoints return HTTP 404 and are absent
 from OpenAPI in that mode; configured handlers retain upstream vLLM routing.
+
+The server uses the deployed model's generation tasks to initialize its speech,
+audio generation, and video handlers. Unsupported speech and audio generation
+requests return HTTP 404, and unsupported image and video generation requests
+return HTTP 503 before reaching the engine. Diffusion image models also support
+image generation through Chat Completions. Segmentation and depth routes check
+their own model capabilities.
+
+When a Chat Completions audio stage finishes without a waveform, a parsed
+tool call on the same choice can still be returned without audio. This
+applies whether the audio or text stage finishes first. A call on another
+choice cannot excuse missing audio. A non-streaming reply without a call
+still reports missing audio unless the stage explicitly skipped generation.
+Streaming can receive empty chunks before the first audio samples arrive.
+
+Image and video generation expose asynchronous jobs at `/v1/images` and `/v1/videos`. The synchronous endpoints remain `/v1/images/generations` and `/v1/videos/sync`. Both job APIs require a single API worker because `stores.JOB_STORE` and `stores.JOB_TASKS` are process-local. Each route checks the job type before accessing a record. Lists filter by type before pagination. Video continuation rejects image jobs and unfinished video jobs. With a configured latent cache directory, a persisted clip and its completion marker can supply a continuation source after a restart.
+
+`generation_jobs.py` handles registration and rollback, status updates, errors, pagination, downloads, and deletion. Diffusion scheduler admission marks a job `in_progress`. Image pipelines without admission events mark it when generation starts. `images/jobs.py` handles image lifecycle events and saves the synchronous response as JSON, an image file, or a ZIP archive. Video generation handles encoding, upload cleanup, metrics, and optional LiDAR output. Jobs reach `completed` and 100% progress after all output writes finish.
+
+Cancellation waits for pending writes before removing partial files. Deletion rechecks the job after the engine abort in case generation finished meanwhile. If the engine cannot confirm cancellation, active image jobs remain available for a DELETE retry (HTTP 409). Video jobs retain best-effort cancellation. The storage expiration callback removes records for expired files. If cleanup of a video's persisted latents fails, it retains the failed record for a deletion retry. Restarting the server clears all in-memory job records.
+
+Diffusion pipelines can declare additional output modalities alongside their
+default output. LingBot Video serves both images and videos; its image requests
+must set `num_frames=1` to override shared video defaults. LingBot World retains
+video-only serving capabilities because it requires causal multi-frame blocks.
 
 An optional `--video-output-warmup` request runs through the streaming video
 handler before HTTP serving starts. The frontend owns request validation,
@@ -121,6 +176,17 @@ launches the shared local stage engines. Each frontend receives only its own
 stage-client channel configuration and does not launch or retire backend
 processes. CLI validation rejects unsupported distributed, diffusion,
 fault-tolerant, elastic-EP, Ray, and runtime-LoRA combinations before startup.
+
+`DuplexOmni` supports an optional session-only process runtime. See
+[process runtime usage, ownership, and limits](../../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
+
+Ming3's default single-stage speech pipeline carries its model decode-limit
+decision with the final audio chunk. The speech adapter rejects capped output
+through the existing JSON or SSE error envelope, naming `max_new_tokens` and
+the split-input alternative. Without that marker, Ming3 leaves the cutoff reason
+unknown and omits the truncation flag. These deterministic failures do not trigger seed retries;
+natural stop-head endings remain successful. Raw audio streams cannot add a
+terminal JSON message after audio bytes have begun.
 
 It does not own configuration precedence, cross-stage routing, stage
 placement, payload implementation, or semantic error classification.
@@ -205,11 +271,23 @@ Test request validation, protocol conversion, model-adapter routing,
 streaming, session identity, disconnect/cancellation, and error mapping for
 each affected offline or serving entrypoint. Sleep must wait for in-flight
 `generate()` admission before EngineCore offload; `wake_up` does not resume
-admission — callers must `resume_generation()`. Sleeping tags are tracked per
+admission — callers must `resume_generation()`. A wake that started before a
+later sleep or pause must not reopen admission after that later transition
+has taken the gate. Sleeping tags are tracked per
 stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`.
 Streaming input pumps take an admission slot immediately before each EngineCore
 ADD or update, not while waiting for the next client chunk. Frontend abort
 keeps `request_states` until `generate()` consumes the terminal output.
+Shutdown closes request registration and sends a fatal error to every live
+request queue before cancelling the output pump, in one callback on the
+serving event loop. It wakes generators parked on paused or sleeping admission
+and releases first-input waiters before cancelling the input pump. Engine
+teardown runs in the shutdown caller after the live serving loop has queued
+the fatal errors and cancelled the output pump. Downstream stage submissions
+await request-queue capacity so this callback can run under backpressure.
+Shutdown, abort, and generator cleanup cancel each input pump only once so
+its iterator can finish asynchronous cleanup. Duplex closes registered session
+handles on the serving loop after closing admission.
 Video output sessions shield final task cleanup and unfinished-request abort
 from ASGI cancellation, including disconnects immediately after `session.done`.
 Video encoding and encoder close run on one worker per stream so encoding does
@@ -234,3 +312,18 @@ stage lifecycle ownership in the parent composition root.
   import boundaries enforce it.
 - Obtain approval from a technical owner and an independent validation
   reviewer.
+
+## Robot transport boundary
+
+Robot transports share `ServingRealtimeRobotOpenPI`: `build_request` creates
+an engine request, `generate_result` returns the final structured policy output,
+and `close_sessions` releases worker state. `get_policy_model_config` resolves
+the model-owned configuration; adapters must not reach into engine internals to
+resolve it again. `await_policy` handles disconnects while policy work runs.
+OpenPI `infer` additionally extracts and validates actions against the declared
+shape contract. Control requests such as reservation and cleanup may have no
+actions, so `generate_result` does not apply OpenPI action extraction.
+
+Praxis deployments advertise a maximum/default horizon rather than an exact
+horizon because the first chunk is shorter. The shared action validator retains
+its exact-horizon semantics for policies that declare `action_horizon`.

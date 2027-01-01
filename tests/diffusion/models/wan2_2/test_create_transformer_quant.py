@@ -593,3 +593,26 @@ def test_enriched_auto_quantization_preserves_each_expert_policy(
             "require_smooth_scale",
         ):
             assert getattr(config, policy) == expected[policy], policy
+
+
+@pytest.mark.parametrize("component", ["transformer", "transformer_2"])
+@pytest.mark.parametrize("serialized", [False, True])
+def test_wan_preserves_c7_recipe_and_rejects_serialized_conflicts(monkeypatch, component, serialized):
+    from vllm_omni.quantization import build_quant_config
+
+    FakeTransformer, captured = _make_fake_transformer()
+    monkeypatch.setattr(wan22_module, "WanTransformer3DModel", FakeTransformer)
+    active = build_quant_config({component: {"method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"}, "default": None})
+    disk: dict[str, object] = {"quant_method": "mxfp4", "ignored_layers": ["proj_out"]}
+    if serialized:
+        disk["is_checkpoint_mxfp4_serialized"] = True
+        with pytest.raises(ValueError, match="native C7 requires floating weights"):
+            create_transformer_from_config({**_MIN_CFG, "quantization_config": disk}, active, component=component)
+        assert not captured
+    else:
+        create_transformer_from_config({**_MIN_CFG, "quantization_config": disk}, active, component=component)
+        resolved = captured[0]["quant_config"]
+        assert resolved.mxfp4_recipe == "mxfp4_c7"
+        assert resolved.ignored_layers == ["proj_out"]
+    assert active.component_configs[component].mxfp4_recipe == "mxfp4_c7"
+    assert active.component_configs[component].ignored_layers == []
