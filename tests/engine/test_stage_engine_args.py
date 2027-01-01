@@ -637,6 +637,27 @@ def test_thinker_routed_experts_reach_vllm_config(monkeypatch, tmp_path, overrid
     assert vllm_config.aux_output_config.max_bytes == max_bytes
 
 
+@pytest.mark.parametrize(
+    "aux_output_config",
+    [
+        {"enable_return_routed_experts": True, "object_key_prefix": "rollout"},
+        AuxOutputConfig(object_key_prefix="rollout"),
+    ],
+    ids=["mapping", "upstream-config"],
+)
+def test_thinker_rejects_routed_experts_object_storage(aux_output_config):
+    deploy = load_deploy_config(get_deploy_config_path("qwen3_omni_moe_thinking.yaml"))
+    with pytest.raises(ValueError, match=r"aux_output_config\.object_key_prefix"):
+        VllmOmniConfig.from_pipeline_config(
+            OMNI_PIPELINES["qwen3_omni_moe_thinker_only"],
+            user_deploy_config=deploy,
+            cli_overrides={
+                "stage_0_enable_return_routed_experts": True,
+                "stage_0_aux_output_config": aux_output_config,
+            },
+        )
+
+
 def test_stage_scoped_routed_experts_only_enable_the_selected_thinker():
     deploy = load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml"))
     pipeline = resolve_pipeline_config("qwen3_omni_moe", Qwen3OmniMoeConfig(enable_audio_output=True))

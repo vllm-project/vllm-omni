@@ -2182,6 +2182,14 @@ class VllmOmniARStageConfig(BaseVllmOmniStageConfig):
     aux_output_config: AuxOutputConfig | None = None
     enable_return_routed_experts: bool | None = None
 
+    @model_validator(mode="after")
+    def _validate_aux_output_delivery(self) -> Self:
+        if self.aux_output_config is not None and self.aux_output_config.object_key_prefix is not None:
+            raise ValueError(
+                "aux_output_config.object_key_prefix is unsupported for Omni AR stages. Use inline output."
+            )
+        return self
+
 
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmOmniGenerationStageConfig(BaseVllmOmniStageConfig):

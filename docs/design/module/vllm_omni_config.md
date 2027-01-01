@@ -97,7 +97,9 @@ Prebuilt upstream objects retain their type across the structured projection
 boundary.
 
 AR stages also forward `aux_output_config` and `enable_return_routed_experts`
-to vLLM. A single-stage MoE rollout can enable capture at engine creation.
+to vLLM for inline delivery. AR stage validation rejects
+`aux_output_config.object_key_prefix`, which selects shared-object delivery.
+A single-stage MoE rollout can enable capture at engine creation.
 In a multi-stage deployment, set the option on the AR stage that produces the
 tokens for replay. vLLM validates the model, prefix cache and parallel settings
 when it builds the stage engine.
