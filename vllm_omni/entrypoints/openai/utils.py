@@ -122,6 +122,8 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
         lora_int_id = stable_lora_int_id(str(lora_path))
 
     if lora_scale is not None:
+        if isinstance(lora_scale, bool):
+            raise ValueError(f"Invalid lora scale: expected a finite number, got {lora_scale!r}.")
         try:
             scale = float(lora_scale)
         except (TypeError, ValueError, OverflowError) as exc:
