@@ -831,7 +831,10 @@ class OrchestratorBase:
 
     async def _request_handler(self) -> None:
         """Read messages from the main thread via request_async_queue."""
+        burst = 0
         while True:
+            if burst and self.request_async_queue.empty():
+                burst = 0
             msg = await self.request_async_queue.get()
             msg_type = msg.type
 
@@ -845,6 +848,12 @@ class OrchestratorBase:
                         await self._dispatch_message(msg)
                 continue
             if await self._dispatch_message(msg):
+                if self._event_driven_orch and msg_type in ("add_request", "streaming_update"):
+                    burst += 1
+                    if burst == 2:
+                        burst = 0
+                        if not self.request_async_queue.empty():
+                            await asyncio.sleep(0)
                 continue
             if msg_type == "abort":
                 await self._handle_abort(msg)
@@ -1829,22 +1838,32 @@ class OrchestratorBase:
                 len(pollers),
             )
 
+            drained = 0
             while not self._shutdown_event.is_set():
-                if pending_get is None:
-                    pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
-                done, _ = await asyncio.wait(
-                    {pending_get, shutdown_task, reconcile_task},
-                    timeout=max(0.0, next_reconcile - _time.monotonic()),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if shutdown_task in done:
+                if pending_get is None and not ready_q.empty():
+                    drained += 1
+                    if ready_q.qsize() == 1 or drained >= 8:
+                        drained = 0
+                        await asyncio.sleep(0)
+                else:
+                    drained = 0
+                    if pending_get is None:
+                        pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
+                    done, _ = await asyncio.wait(
+                        {pending_get, shutdown_task, reconcile_task},
+                        timeout=max(0.0, next_reconcile - _time.monotonic()),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        self._orch_monitor.note_loop(idle=True)
+                if self._shutdown_event.is_set():
                     return
                 # Reconcile on a wall-clock schedule, not only when the queue
                 # goes idle: under continuous traffic `asyncio.wait` returns on
                 # every output and a timeout-only reconcile would never fire,
                 # so a replica that registers at runtime would never get a
                 # reader and its outputs would never drain.
-                if reconcile_task in done:
+                if reconcile_task.done():
                     reconcile_event.clear()
                     reconcile_task = asyncio.create_task(reconcile_event.wait(), name="orch-reconcile-wait")
                     next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
@@ -1852,12 +1871,13 @@ class OrchestratorBase:
                 elif _time.monotonic() >= next_reconcile:
                     next_reconcile = _time.monotonic() + _ORCH_READER_RECONCILE_INTERVAL_S
                     _reconcile_readers()
-                if pending_get not in done:
-                    if not done:
-                        self._orch_monitor.note_loop(idle=True)
+                if pending_get is None:
+                    enqueued_at, kind, stage_id, replica_id, source, payload = ready_q.get_nowait()
+                elif pending_get.done():
+                    enqueued_at, kind, stage_id, replica_id, source, payload = pending_get.result()
+                    pending_get = None
+                else:
                     continue
-                enqueued_at, kind, stage_id, replica_id, source, payload = pending_get.result()
-                pending_get = None
                 dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
                 # Record the queue after dequeue so the gauge reflects work
                 # still waiting for dispatch rather than producer-side depth.

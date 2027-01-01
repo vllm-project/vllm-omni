@@ -1820,7 +1820,7 @@ class TestDeployConfigLoading:
         assert not extra.get("code2wav_bfloat16_attention_cache", False)
         assert config.stage_by_id(2).runtime_config.num_replicas == replicas
         assert [stage.session_mode for stage in stages] == [mode] * 3
-        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
+        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [32 if mode == "turn" else 64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["renderer_num_workers"] == 1
@@ -1832,6 +1832,7 @@ class TestDeployConfigLoading:
             "ar_prefill_admission_max_wait_ms": 100,
         }
         if mode == "turn":
+            assert stages[0].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
             assert stages[0].yaml_engine_args["kernel_config"] == {}
             assert stages[2].yaml_runtime["env"]["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "50"
             admission["ar_prefill_admission_high_load"] = {"min_running": 32, "min_batch": 12, "max_wait_ms": 150}

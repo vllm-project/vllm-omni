@@ -8,6 +8,7 @@ must never be combined by a second weight exchange over that group.
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -243,6 +244,10 @@ def validate_flashinfer_moe(od_config: OmniDiffusionConfig, precision: str = "bf
     sm = (capability.major, capability.minor) if capability else None
     if precision == "nvfp4" and sm not in ((10, 0), (10, 3), (12, 0)):
         raise ValueError("FlashInfer MAGI-2 nvfp4 requires SM100, SM103 or SM120")
+    if precision == "nvfp4" and os.getenv("MAGI2_NVFP4_PROTECT_NONVIDEO") == "1" and sm not in ((10, 0), (10, 3)):
+        raise ValueError(
+            "MAGI-2 W4A16 requires SM100 or SM103. Unset MAGI2_NVFP4_PROTECT_NONVIDEO for all-token NVFP4."
+        )
     if precision in ("fp8", "mxfp8") and sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
         raise ValueError(f"FlashInfer MAGI-2 {precision} requires SM90, SM100, SM103 or SM120")
     require_flashinfer()
