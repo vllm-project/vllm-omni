@@ -26,7 +26,7 @@ def _step(prefix, state, *, speech=False, expect_hit=False):
         features[0, 0, -1] += 0.001
     chunk = StreamingAudioChunk(features, state.audio_past_key_values, 2 if index else 0, 2)
 
-    def encode():
+    def encode(requests):
         assert not expect_hit
         kv = chunk.cache or StreamingAudioKVCache(2, 4, 2, 1500, 50)
         kv.reserve(kv.length + 50, dtype=torch.float32, device=torch.device("cpu"))
@@ -35,7 +35,7 @@ def _step(prefix, state, *, speech=False, expect_hit=False):
         state.audio_past_key_values = kv
         return [torch.full((12, 4), float(index))]
 
-    result = prefix.encode(SimpleNamespace(state=state), chunk, encode)
+    result = prefix.encode_batch([SimpleNamespace(state=state)], lambda _: chunk, encode)
     state.audio_encoder_chunk_idx += 1
     return result[0]
 
@@ -69,7 +69,7 @@ def test_speech_or_untracked_history_stops_reuse():
     assert len(prefix.units) == 3
 
 
-def test_worker_only_reuses_matching_singleton_features():
+def test_worker_only_reuses_matching_features():
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 
     worker = object.__new__(MiniCPMO55Stage0DuplexRuntime)
@@ -105,6 +105,73 @@ def test_worker_only_reuses_matching_singleton_features():
     worker._stage_audio_embeddings_batch(batch)
     assert all(buffer() is None for buffer in previous)
     assert calls == [1, 1, 2]
+
+
+def test_mixed_prefix_preserves_order_and_private_history_across_speech_and_reset():
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+
+    calls = []
+
+    def encode(chunks):
+        calls.append(len(chunks))
+        outputs, caches = [], []
+        for chunk in chunks:
+            kv = chunk.cache or StreamingAudioKVCache(2, 4, 2, 1500)
+            kv.reserve(kv.length + 50, dtype=torch.float32, device=torch.device("cpu"))
+            kv.commit(kv.length, chunk.features.mean().expand(2, 2, 50, 4))
+            kv.length += 50
+            outputs.append(kv.history(kv.length).sum(dim=(0, 1, 2)))
+            caches.append(kv)
+        return outputs, caches
+
+    def worker(prefix):
+        runtime = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+        runtime._batched_audio_encoder_fn = encode
+        runtime._silent_prefix = prefix
+        return runtime
+
+    def step(runtime, states, values):
+        requests = []
+        for state, value in zip(states, values, strict=True):
+            frames = 104 if state.audio_encoder_chunk_idx else 102
+            features = torch.full((1, 80, frames), value)
+            data = {"audio_features": features, "audio_feature_lens": [torch.tensor([frames])]}
+            requests.append(SimpleNamespace(state=state, batch_feature=data))
+        outputs = runtime._stage_audio_embeddings_batch(requests)
+        for state in states:
+            state.audio_encoder_chunk_idx += 1
+        return outputs
+
+    cached, reference = worker(SilentPrefix()), worker(None)
+    silent = -1.5
+    warm = [_state(), _state()]
+    for _ in range(3):
+        step(cached, warm, [silent, 1.0])
+    assert calls == [2, 2, 2]
+    states, baseline = [_state() for _ in range(4)], [_state() for _ in range(4)]
+    for values, expected in [
+        ([silent, 1.0, silent, 2.0], [2]),
+        ([3.0, silent, silent, 4.0], [3]),
+        ([silent] * 4, [3]),
+        ([1.0, 2.0, 3.0, 4.0], [4]),
+        ([silent] * 4, [4]),
+        ([silent] * 4, []),
+    ]:
+        if not expected:
+            for state in states + baseline:
+                state.audio_past_key_values = None
+                state.audio_encoder_chunk_idx = 0
+        oracle = step(reference, baseline, values)
+        calls.clear()
+        actual = step(cached, states, values)
+        assert calls == expected
+        for row, state in enumerate(states):
+            assert torch.equal(actual[row], oracle[row])
+            kv = state.audio_past_key_values
+            ref = baseline[row].audio_past_key_values
+            assert kv.length == ref.length
+            assert torch.equal(kv.history(kv.length), ref.history(ref.length))
+        assert len({s.audio_past_key_values.history(1).data_ptr() for s in states}) == len(states)
 
 
 def test_silent_prefix_enabled_without_early_cpu_preprocessing(monkeypatch):
