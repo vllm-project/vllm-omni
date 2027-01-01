@@ -117,6 +117,12 @@ def test_modelslim_prepack_and_rebind(tmp_path, monkeypatch, bits):
         pipeline.load_weights(iter(()))
 
     layer = model.layers[1].mlp
+    banks = {name + suffix for name in ("gate", "up", "down", "fc1", "fc2") for suffix in ("", "_scale")}
+    assert banks <= dict(layer.named_buffers(recurse=False)).keys()
+    assert banks.isdisjoint(layer.state_dict())
+    assert not hasattr(layer.moe_mlp, "W_gate_up") and not hasattr(layer.moe_mlp, "W_down")
+    for kind in ("shared", "modality"):
+        assert not hasattr(layer, f"{kind}_gate_up_proj") and not hasattr(layer, f"{kind}_down_proj")
     for part in ("gate", "up", "down"):
         for i, expert in enumerate((2, 3)):
             key = f"{_MOE}.{expert}.{part}_proj"
@@ -126,8 +132,12 @@ def test_modelslim_prepack_and_rebind(tmp_path, monkeypatch, bits):
     assert torch.equal(fc1[0, 0], data["block.layers.1.mlp.shared_gate_proj.weight"].view(torch.uint8))
     assert torch.equal(fc1[1:, 1].flatten(0, 1), data["block.layers.1.mlp.modality_up_proj.weight"].view(torch.uint8))
 
-    qkv = model.layers[0].attention.linear_qkv
-    assert isinstance(qkv.quant_method, serialized_mx.GroupedMXFP8Method)
+    attention = model.layers[0].attention
+    for proj in (attention.linear_qkv, attention.linear_proj):
+        assert isinstance(proj.quant_method, serialized_mx.GroupedMXFP8Method)
+        assert set(dict(proj.named_buffers())) == {"weight", "weight_scale"}
+        assert not proj.state_dict()
+    qkv = attention.linear_qkv
     for suffix in ("weight", "weight_scale"):
         parts = [
             data[f"{_ATTN}.{part}_proj.{suffix}"].view(torch.uint8).view(3, rows, -1)
@@ -153,9 +163,10 @@ def _check_dlo_prefetch(model, device):
     block = model.layers[1]
 
     def operands():
-        qkv = block.attention.linear_qkv
-        gate, scale = mh_moe_quant.get_mx_operands(block.mlp)["gate_weight"]
-        return gate, scale, block.mlp.fc1_scale, qkv.weight, qkv.weight_scale
+        experts = mh_moe_quant.get_mx_operands(block.mlp)
+        qkv, proj = block.attention.linear_qkv, block.attention.linear_proj
+        tensors = [t for group in experts.values() for t in group]
+        return (*tensors, qkv.weight, qkv.weight_scale, proj.weight, proj.weight_scale)
 
     assert all(not t.is_inference() for t in operands())
     expected = [t.view(torch.uint8).clone() for t in operands()]

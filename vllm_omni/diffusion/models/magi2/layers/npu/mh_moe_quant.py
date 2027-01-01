@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import torch
@@ -80,6 +81,10 @@ def _pack_experts(layer: Magi2MoELayer, name: str, *sources: torch.Tensor, fp4: 
             span = slice(offset, offset + len(tile))
             _quantize_mx(tile, weight[span], scale[span], fp4=fp4)
             offset += len(tile)
+    register_expert_buffers(layer, name, weight, scale)
+
+
+def register_expert_buffers(layer: Magi2MoELayer, name: str, weight: torch.Tensor, scale: torch.Tensor) -> None:
     layer.register_buffer(name, weight, persistent=False)
     layer.register_buffer(name + "_scale", scale, persistent=False)
 
@@ -110,20 +115,33 @@ def finalize_mhmoe_weights(transformer: Magi2Transformer) -> None:
         layer = block.mlp
         if not isinstance(layer, Magi2MoELayer) or layer.moe_mlp.npu_precision_mode is None:
             continue
-        moe = layer.moe_mlp
         if not layer.use_mhmoe or not all(hasattr(layer, name) for name in ("gate", "up", "down")):
             raise RuntimeError("MAGI-2 MX routed experts were not loaded")
-        modalities = layer.modality_gate_up_proj.num_modality
-        if modalities < 1 or modalities != layer.modality_down_proj.num_modality:
-            raise ValueError("MAGI-2 MX requires matching modality counts")
-        for role, shared, modality in (
-            ("fc1", layer.shared_gate_up_proj, layer.modality_gate_up_proj),
-            ("fc2", layer.shared_down_proj, layer.modality_down_proj),
-        ):
-            _pack_experts(layer, role, shared.weight.unsqueeze(0), modality.weight.unflatten(0, (modalities, -1)))
-        del moe.W_gate_up, moe.W_down
-        del layer.shared_gate_up_proj, layer.shared_down_proj
-        del layer.modality_gate_up_proj, layer.modality_down_proj
+        for role, shared, modality in shared_expert_weights(layer):
+            _pack_experts(layer, role, shared, modality)
+        release_expert_weights(layer)
+
+
+def shared_expert_weights(layer: Magi2MoELayer) -> Iterator[tuple[str, torch.Tensor, torch.Tensor]]:
+    """Expose each D512 stack in shared-first order without copying the source weights."""
+    groups = layer.modality_gate_up_proj.num_modality
+    if groups < 1 or groups != layer.modality_down_proj.num_modality:
+        raise ValueError("MAGI-2 MX requires matching modality counts")
+    for role, shared, modality in (
+        ("fc1", layer.shared_gate_up_proj, layer.modality_gate_up_proj),
+        ("fc2", layer.shared_down_proj, layer.modality_down_proj),
+    ):
+        outputs, width = shared.weight.shape
+        if modality.weight.shape != (groups * outputs, width):
+            raise ValueError("MAGI-2 MX requires equal shared and modality expert shapes")
+        yield role, shared.weight.unsqueeze(0), modality.weight.unflatten(0, (groups, outputs))
+
+
+def release_expert_weights(layer: Magi2MoELayer) -> None:
+    """Drop the original projections once all five MX banks are registered."""
+    del layer.moe_mlp.W_gate_up, layer.moe_mlp.W_down
+    del layer.shared_gate_up_proj, layer.shared_down_proj
+    del layer.modality_gate_up_proj, layer.modality_down_proj
 
 
 def get_mx_operands(layer: Magi2MoELayer) -> dict[str, tuple[torch.Tensor, ...]]:

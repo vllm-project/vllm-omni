@@ -13,7 +13,7 @@ import torch
 
 from ...weight_loading import _MX_TYPES, MX_DESCRIPTION, iter_mx_tensors
 from .linear_quant import GroupedMXFP8Method
-from .mh_moe_quant import allocate_experts
+from .mh_moe_quant import allocate_experts, register_expert_buffers, release_expert_weights, shared_expert_weights
 
 if TYPE_CHECKING:
     from ...modeling import Magi2GroupedLinear, Magi2MoELayer, Magi2Transformer
@@ -29,26 +29,17 @@ def _experts(layer: Magi2MoELayer, prefix: str, bits: int) -> Iterator[tuple[str
     for part in ("gate", "up", "down"):
         n, k = (width, twice_hidden // 2) if part == "down" else (twice_hidden // 2, width)
         weight, scale = allocate_experts(count, n, k, fp4=bits == 4)
-        layer.register_buffer(part, weight, persistent=False)
-        layer.register_buffer(part + "_scale", scale, persistent=False)
+        register_expert_buffers(layer, part, weight, scale)
         source = weight if bits == 4 else weight.view(torch.float8_e4m3fn)
         for i, expert in enumerate(range(first, last)):
             key = f"{prefix}.moe_mlp.{expert}.{part}_proj"
             yield key + ".weight", source[i]
             yield key + ".weight_scale", scale[i]
-    del moe.W_gate_up, moe.W_down
 
-    for role, shared, modality in (
-        ("fc1", layer.shared_gate_up_proj, layer.modality_gate_up_proj),
-        ("fc2", layer.shared_down_proj, layer.modality_down_proj),
-    ):
-        outputs, width = shared.weight.shape
-        groups = modality.num_modality
-        if modality.weight.shape != (groups * outputs, width):
-            raise ValueError("MAGI-2 offline MX requires equal shared and modality expert shapes")
-        weight, scale = allocate_experts(1 + groups, outputs, width, fp4=False)
-        layer.register_buffer(role, weight, persistent=False)
-        layer.register_buffer(role + "_scale", scale, persistent=False)
+    for role, shared, modality in shared_expert_weights(layer):
+        _, outputs, width = shared.shape
+        weight, scale = allocate_experts(1 + len(modality), outputs, width, fp4=False)
+        register_expert_buffers(layer, role, weight, scale)
         for suffix, bank in (("weight", weight.view(torch.float8_e4m3fn)), ("weight_scale", scale)):
             for kind, rows in (("shared", bank[:1]), ("modality", bank[1:])):
                 if role == "fc2":
@@ -57,8 +48,7 @@ def _experts(layer: Magi2MoELayer, prefix: str, bits: int) -> Iterator[tuple[str
                     gate, up = rows.chunk(2, dim=1)
                     yield f"{prefix}.{kind}_gate_proj.{suffix}", gate
                     yield f"{prefix}.{kind}_up_proj.{suffix}", up
-    del layer.shared_gate_up_proj, layer.shared_down_proj
-    del layer.modality_gate_up_proj, layer.modality_down_proj
+    release_expert_weights(layer)
 
 
 def _projection(layer: Magi2GroupedLinear, prefix: str) -> Iterator[tuple[str, torch.Tensor]]:
@@ -69,10 +59,7 @@ def _projection(layer: Magi2GroupedLinear, prefix: str) -> Iterator[tuple[str, t
     batch = () if m == 1 else (m,)
     weight = torch.empty((*batch, k, n), dtype=torch.float8_e4m3fn, device="cpu")
     scale = torch.empty((*batch, k // 64, n, 2), dtype=torch.uint8, device="cpu")
-    del layer.weight
-    layer.register_buffer("weight", weight, persistent=False)
-    layer.register_buffer("weight_scale", scale, persistent=False)
-    layer.quant_method = GroupedMXFP8Method()
+    GroupedMXFP8Method().register_projection(layer, weight, scale)
 
     for suffix, tensor in (("weight", weight), ("weight_scale", scale)):
         view = (tensor if m > 1 else tensor.unsqueeze(0)).transpose(1, 2)
