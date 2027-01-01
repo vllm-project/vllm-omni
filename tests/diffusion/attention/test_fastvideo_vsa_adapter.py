@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends.fastvideo_vsa import (
     FastVideoVSABackend,
     FastVideoVSASparseAdapter,
@@ -147,7 +150,7 @@ def test_execute_exercises_real_triton_op_validation_tile_split_and_empty_row_ma
     expected_kernel_sizes,
 ):
     """Wrap only the Triton kernel loader so the real triton_block_sparse_attention op runs."""
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def _fake_kernel(query, key, value, indices, counts, block_sizes):
         captured["q_shape"] = tuple(query.shape)
@@ -201,7 +204,7 @@ def test_execute_exercises_real_triton_op_validation_tile_split_and_empty_row_ma
         adapter.execute(q, k, v, selection, scale=0.5, block_size=block_size)
 
 
-@pytest.mark.cuda
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.nvidia_only
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
