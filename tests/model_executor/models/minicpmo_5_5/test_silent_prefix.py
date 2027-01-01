@@ -69,7 +69,8 @@ def test_speech_or_untracked_history_stops_reuse():
     assert len(prefix.units) == 3
 
 
-def test_worker_only_reuses_matching_features():
+@pytest.fixture
+def silent_worker():
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 
     worker = object.__new__(MiniCPMO55Stage0DuplexRuntime)
@@ -93,6 +94,11 @@ def test_worker_only_reuses_matching_features():
         features = {"audio_features": torch.full((1, 80, 102), -1.5), "audio_feature_lens": [torch.tensor([length])]}
         return SimpleNamespace(state=_state(), batch_feature=features)
 
+    return worker, request, calls
+
+
+def test_worker_only_reuses_matching_features(silent_worker):
+    worker, request, calls = silent_worker
     first, hit = request(), request()
     worker._stage_audio_embeddings_batch([first])
     worker._stage_audio_embeddings_batch([hit])
@@ -105,6 +111,27 @@ def test_worker_only_reuses_matching_features():
     worker._stage_audio_embeddings_batch(batch)
     assert all(buffer() is None for buffer in previous)
     assert calls == [1, 1, 2]
+
+
+def test_native_audio_cache_bypasses_silent_prefix_and_clears_cursors(silent_worker):
+    worker, request, calls = silent_worker
+    worker._stage_audio_embeddings_batch([request()])
+    worker._stage_audio_embeddings_batch([request(), request()])
+    assert calls == [1]
+
+    batch = [request(), request()]
+    for row in batch:
+        row.state._silent_prefix_cursor = object()
+    worker._use_native_audio_cache = True
+    actual = worker._stage_audio_embeddings_batch(batch)
+    assert calls == [1, 2]
+    assert all(row.state._silent_prefix_cursor is None for row in batch)
+
+    worker._silent_prefix = None
+    reference = worker._stage_audio_embeddings_batch([request(), request()])
+    assert calls == [1, 2, 2]
+    for output, expected in zip(actual, reference, strict=True):
+        assert torch.equal(output, expected)
 
 
 def test_mixed_prefix_preserves_order_and_private_history_across_speech_and_reset():
