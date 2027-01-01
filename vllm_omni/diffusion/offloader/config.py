@@ -111,7 +111,7 @@ def _validate_legacy_layer_options(config: Any, public: ParsedDiffusionOffloadCo
         raise ValueError(f"dlo_resident_layers must be a non-negative integer, got {resident_layers!r}")
 
     if public is not None:
-        if getattr(config, "host_weight_runtime_mode", "disabled") != "disabled":
+        if host_weight_runtime_enabled(config):
             raise ValueError("diffusion_offload_config cannot be combined with Host Weight Runtime")
         conflicting_fields = []
         if getattr(config, "dlo_use_allgather", True) is not True:
@@ -231,6 +231,11 @@ def resolve_offload_strategy(config: Any) -> OffloadStrategy:
 def offload_enabled(config: Any) -> bool:
     """Return whether any CPU-offload policy is active."""
     return resolve_offload(config).strategy is not OffloadStrategy.NONE
+
+
+def host_weight_runtime_enabled(config: object) -> bool:
+    """Return whether Host Weight Runtime is requested, even in preferred mode."""
+    return getattr(config, "host_weight_runtime_mode", "disabled") != "disabled"
 
 
 def offload_streams_blocks(config: Any) -> bool:

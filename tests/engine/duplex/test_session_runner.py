@@ -92,6 +92,7 @@ class RecordingStagePort(DuplexStagePort):
         self._stage_count = stage_count
         self.ensured: list[DuplexStageRequestContext] = []
         self.submissions: list[DuplexStageSubmission] = []
+        self.first_submission = asyncio.Event()
         self.cleanups: list[tuple[list[str], bool]] = []
         self.aborts: list[list[str]] = []
         self.abort_started = asyncio.Event()
@@ -119,6 +120,7 @@ class RecordingStagePort(DuplexStagePort):
             self.submit_started.set()
             await self.submit_gate.wait()
         self.submissions.append(submission)
+        self.first_submission.set()
         return DuplexStageSubmissionResult(
             request_id=submission.context.request_id,
             stage_id=submission.context.stage_id,
@@ -4642,6 +4644,37 @@ async def test_first_audio_delta_carries_server_request_start_metrics() -> None:
         later_vllm_omni = later_metadata.get("vllm_omni") if isinstance(later_metadata, dict) else None
         later_metrics = later_vllm_omni.get("response_request_metrics") if isinstance(later_vllm_omni, dict) else None
         assert later_metrics is None
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_pre_protocol_first_text_stamps_ttft_without_stage_handoff() -> None:
+    clock = {"now": 1000.0}
+    h = await open_harness(clock=lambda: clock["now"])
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        clock["now"] = 1000.2
+        await _send_model_result_and_settle(
+            h,
+            {
+                "data_plane_request_id": request_id,
+                "text": "hi",
+                "observes_first_text": True,
+                "ttft_origin": "plugin-pre-protocol-origin",
+                "model_turn_id": 0,
+            },
+        )
+        clock["now"] = 1001.3
+        events = await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"))
+        metrics = _response_request_metrics_of(find(events, "response.output_audio.delta"))
+        assert metrics["ttft_ms"] == pytest.approx(200.0)
+        assert metrics["ttfp_ms"] == pytest.approx(1300.0)
+        origin = metrics["measurement_origin"]
+        assert isinstance(origin, dict)
+        assert origin["ttft"] == "plugin-pre-protocol-origin"
+        assert origin["ttft"] != RESPONSE_REQUEST_MEASUREMENT_ORIGIN["ttft"]
     finally:
         await close_harness(h)
 
