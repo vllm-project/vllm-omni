@@ -2718,8 +2718,8 @@ def _projected_stage_result(request_id: str) -> tuple[SimpleNamespace, StageRequ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("barge_in", [False, True])
-async def test_a_projected_stage_counts_its_tokens_once(barge_in: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("scenario", ["active", "cancelled", "barged_in", "no_response"])
+async def test_a_projected_stage_counts_its_tokens_once(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     projected = []
     build_stage_output = ModelChannel._build_stage_output
 
@@ -2753,21 +2753,32 @@ async def test_a_projected_stage_counts_its_tokens_once(barge_in: bool, monkeypa
     runner = orchestrator.session_manager.runners[SESSION_ID]
     await _submit(orchestrator, _append_audio())
     request_id = _stage0_request_id()
-    session.bind_response_turn(session.turn_id)
-    response_id = session.begin_response(turn_id=session.turn_id)
+    response_id = None
+    if scenario != "no_response":
+        session.bind_response_turn(session.turn_id)
+        response_id = session.begin_response(turn_id=session.turn_id)
     while output_buffer.pending_events:
         await output_buffer.get()
-    if barge_in:
+    if scenario == "cancelled":
         runner.submit(commands.CancelResponse())
 
     output, stats = _projected_stage_result(request_id)
     await orchestrator._intercept_stage_output(0, 0, output, orchestrator.request_states[request_id], stats, None)
+    if scenario == "barged_in":
+        session.barge_in()
     await _settle(orchestrator)
+    if scenario == "no_response":
+        if session.active_response_id is None:
+            session.bind_response_turn(session.turn_id)
+            session.begin_response(turn_id=session.turn_id)
+        response_id = session.active_response_id
     if session.active_response_id is not None:
         session.end_response(commit_text=False)
 
-    if not barge_in:
+    if scenario == "active":
         assert "0" in projected[0].metrics["stage_metrics"]
+    if scenario == "barged_in":
+        assert not projected
     assert recorded == [0]
     assert tables == {response_id: [7]}
     await orchestrator.session_manager.shutdown()
