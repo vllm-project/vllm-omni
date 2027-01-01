@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import functools
-import importlib
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from transformers import LlamaConfig
@@ -49,7 +50,7 @@ def _ming3_audio_config() -> BailingMoeV3AudioConfig:
     )
 
 
-_mtp_override = functools.partial(mtp.apply_in_mtp_scope, SpeculativeConfig.hf_config_override)
+_mtp_override = functools.partial(mtp.override_as_bailing_v3_vl, SpeculativeConfig.hf_config_override)
 
 
 @pytest.fixture(scope="module")
@@ -84,13 +85,14 @@ def test_override_keeps_text_backbone_quantization():
     assert draft.quantization_config == {"quant_method": "awq"}
 
 
-def test_override_passes_transformers_mtp_overrides_to_upstream():
+def test_transformers_backend_draft_keeps_composite_config(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        MTPSpeculatorConfig, "transformers_backend_hf_overrides", classmethod(lambda cls, spec: {"n_predict": 1})
+    )
+    spec = SimpleNamespace(target_model_config=SimpleNamespace(hf_overrides={}))
     config = _ming3_audio_config()
 
-    draft = mtp.apply_in_mtp_scope(
-        functools.partial(SpeculativeConfig.hf_config_override, transformers_mtp_overrides={"n_predict": 1}),
-        config,
-    )
+    draft = MTPSpeculatorConfig.draft_hf_overrides(spec)(config)
 
     assert draft is config
     assert draft.architectures == [_ARCH]
@@ -155,12 +157,12 @@ def test_mtp_speculative_config_resolves_drafter(ming3_audio_path: Path, target_
         assert draft.hf_config.rope_parameters["rope_theta"] == _ROPE["rope_theta"]
     if callable(target_hf_overrides):
         assert draft.hf_config.ming3_test_seen_architectures == ["BailingMoeV3MTPModel"]
-    assert draft.hf_overrides.func is mtp.apply_in_mtp_scope
-    if target_hf_overrides is None:
-        override = draft.hf_overrides.args[0].func
-        assert override is mtp.hf_config_override
-        for func in (mtp.apply_in_mtp_scope, override):
-            assert getattr(importlib.import_module(func.__module__), func.__qualname__) is func
+
+    restored = ForkingPickler.loads(ForkingPickler.dumps(draft.hf_overrides))
+    config = _ming3_audio_config()
+    assert restored(config).to_dict() == draft.hf_overrides(_ming3_audio_config()).to_dict()
+    assert restored(config).architectures == ["BailingMoeV3MTPModel"]
+    assert config.architectures == [_ARCH]
 
 
 def test_draft_model_speculative_config_keeps_composite_architecture(ming3_audio_path: Path):
@@ -175,5 +177,4 @@ def test_draft_model_speculative_config_keeps_composite_architecture(ming3_audio
 
 
 def test_patch_is_installed():
-    assert SpeculativeConfig.hf_config_override is mtp.hf_config_override
     assert MTPSpeculatorConfig.draft_hf_overrides.__func__ is mtp.mtp_draft_hf_overrides

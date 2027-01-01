@@ -280,8 +280,9 @@ vllm serve inclusionAI/Ming-3.0-audio-tiny --omni \
 
 The drafter loads the MTP weights from the same checkpoint and needs no extra
 download. It is validated on the Tiny thinker-only profile with one draft token.
-Greedy replies can differ from the run without MTP where two tokens are nearly
-tied in bf16. Do not enable MTP on the ASR profiles: their no-repeat n-gram
+Greedy output matched the run without MTP on H100 at concurrency 1. On A40,
+audio QA and chat replies differed, and their quality parity has not been
+established. Do not enable MTP on the ASR profiles: their no-repeat n-gram
 blocking requires non-speculative decoding. Use MTP with the thinker-only
 profile.
 
