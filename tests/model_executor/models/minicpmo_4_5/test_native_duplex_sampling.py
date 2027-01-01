@@ -8,11 +8,24 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+_DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")),
+    pytest.param(
+        "npu",
+        marks=[
+            *hardware_marks(res={"npu": "A2"}),
+            pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="NPU required"),
+        ],
+    ),
+]
 
 Model = minicpmo_4_5_omni.MiniCPMO45OmniForConditionalGeneration
 CHUNK_EOS, LISTEN, TTS_PAD, VOCAB = 5, 6, 10, 40
@@ -85,13 +98,21 @@ def _reference(logits, md, states, row_params, payloads=None) -> list[int]:
     Rows with a ``listen_prob_scale`` / ``listen_top_k`` payload get the released
     ``StreamDecoder.decode`` listen treatment: the listen logit scales after the
     repetition penalty, and a listen ranking within ``listen_top_k`` is returned
-    outright. The batched sampler draws every stage-2 row and overrides the
-    early return, so this oracle consumes the same uniform either way.
+    outright. Both passes use argmax for greedy rows and torch.multinomial
+    for sampled rows, following StreamDecoder.decode.
     """
     out = []
     for row, (temperature, top_k, top_p) in enumerate(row_params):
         generator, recent = md.generators[row], md.output_token_ids[row]
-        if len(recent) >= 4 or torch.rand((), generator=generator) < torch.softmax(logits[row], -1)[CHUNK_EOS]:
+        if len(recent) >= 4:
+            out.append(CHUNK_EOS)
+            continue
+        boundary = (
+            logits[row].argmax()
+            if temperature <= 0
+            else torch.multinomial(logits[row].softmax(-1), 1, generator=generator)
+        )
+        if boundary.item() == CHUNK_EOS:
             out.append(CHUNK_EOS)
             continue
         row_logits = logits[row : row + 1].clone()
@@ -113,22 +134,20 @@ def _reference(logits, md, states, row_params, payloads=None) -> list[int]:
             out.append(LISTEN)
             continue
         scaled = row_logits / temperature
-        candidates = Model._duplex_top_k_top_p_candidates(scaled, top_k=top_k, top_p=top_p)
-        # The candidate-space distribution is the dense top-k / top-p filter's.
-        dense = torch.softmax(Model._top_k_top_p_filter(scaled, top_k=int(top_k), top_p=top_p), -1)
-        torch.testing.assert_close(_expand(scaled, candidates), dense)
-        uniform = torch.rand((), generator=generator)
-        out.append(int(Model._duplex_draw_candidates(scaled, candidates, uniform.view(1))))
+        dense = _reference_probs(scaled, int(top_k), top_p)
+        out.append(int(torch.multinomial(dense, 1, generator=generator).item()))
     return out
 
 
-def _expand(logits, candidates) -> torch.Tensor:
-    """The candidates as a dense distribution: the tie slot spread over its lowest-index tied tokens."""
-    probs, ids, kth, ties = candidates
-    dense = torch.zeros(logits.shape, dtype=probs.dtype).scatter_(1, ids[:, :-1], probs[:, :-1])
-    tied = logits == kth
-    kept = tied & (tied.cumsum(dim=-1) <= ties)
-    return dense + kept * (probs[:, -1:] / ties.clamp(min=1))
+def _reference_probs(logits, top_k, top_p):
+    """Sort first, mask the tail, and restore vocabulary order before the final softmax."""
+    values, ids = logits.sort(descending=True, stable=True)
+    if 0 < top_k < logits.shape[-1]:
+        values = values.masked_fill(values < values[:, top_k - 1 : top_k], -torch.inf)
+    if 0 < top_p < 1:
+        remove = values.softmax(-1).cumsum(-1) > top_p
+        values[:, 1:].masked_fill_(remove[:, :-1], -torch.inf)
+    return torch.empty_like(logits).scatter_(1, ids, values).softmax(-1)
 
 
 def _run(model, md, steps) -> tuple[list[list[int]], list[bool]]:
@@ -144,15 +163,83 @@ def _run(model, md, steps) -> tuple[list[list[int]], list[bool]]:
     return tokens, deferred
 
 
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("seed", range(4))
-def test_batched_rows_match_the_row_by_row_reference(seed):
+def test_batched_rows_match_the_row_by_row_reference(seed, device):
     model, states, md, steps = _setup(seed, max_chars=10**6, turns_open=False)
     _, ref_states, ref_md, _ = _setup(seed)
+    for metadata in (md, ref_md):
+        metadata.generators = {r: torch.Generator(device=device).manual_seed(100 + r) for r in range(6)}
+    logits = steps[0].to(device)
     params = model._minicpmo45_duplex_row_params(md, 6)
     kwargs = dict(row_idxs=list(range(6)), token_ids=TOKEN_IDS, row_params=params)
-    rows = model._sample_minicpmo45_native_duplex_rows(steps[0], md, **kwargs)
-    assert rows == _reference(steps[0], ref_md, ref_states, params)
+    rows = model._sample_minicpmo45_native_duplex_rows(logits, md, **kwargs)
+    assert rows == _reference(logits, ref_md, ref_states, params)
     assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    "seed,at_boundary,sequence",
+    [
+        pytest.param(42, False, ((15.0, 7.125), (15.25, 4.1875), (16.875, 16.125)), id="after-two-listens"),
+        pytest.param(42, False, ((14.125, 15.125),), id="temperature-rounding"),
+        pytest.param(42, False, ((0.0, 0.97265625),), id="nucleus-rounding"),
+        pytest.param(1, True, ((14.125, 15.125),), id="boundary-draw"),
+        pytest.param(4, False, ((14.125, 14.5),), id="content-draw"),
+    ],
+)
+def test_seeded_listen_speak_transition_matches_stream_decoder(device, seed, at_boundary, sequence):
+    """Match close BF16 decisions with the checkpoint's vocabulary layout and seed."""
+    model, _, md, _ = _setup(0, turns_open=False)
+    listen, speak, boundary = 151705, 151706, 151718
+    ids = dict(TOKEN_IDS, listen_token_id=listen, speak_token_id=speak, chunk_eos_token_id=boundary)
+    md.output_token_ids = [[]]
+    md.generators = {0: torch.Generator(device=device).manual_seed(seed)}
+    reference = torch.Generator(device=device).manual_seed(seed)
+    for step, scores in enumerate(sequence):
+        logits = torch.full((1, 151748), -torch.inf, device=device, dtype=torch.bfloat16)
+        logits[0, listen], logits[0, boundary if at_boundary else speak] = scores
+        actual = model._sample_minicpmo45_native_duplex_rows(
+            logits, md, row_idxs=[0], token_ids=ids, row_params=[(0.7, 100, 0.8)]
+        )
+        expected = torch.multinomial(logits[0].softmax(-1), 1, generator=reference).item()
+        if expected != boundary:
+            logits[0, boundary] = -torch.inf
+            if step:
+                logits[0, listen] /= 1.05
+            probs = _reference_probs(logits / 0.7, top_k=100, top_p=0.8)
+            expected = torch.multinomial(probs, 1, generator=reference).item()
+        assert actual == [expected]
+        assert torch.equal(md.generators[0].get_state(), reference.get_state())
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("winner", [CHUNK_EOS, LISTEN])
+def test_mixed_batch_greedy_boundary_uses_argmax_without_rng(monkeypatch, deferred, winner, device):
+    model, _, md, steps = _setup(0, turns_open=False)
+    md.generators = {row: torch.Generator(device=device).manual_seed(100 + row) for row in range(6)}
+    if not deferred:
+        monkeypatch.setattr(model, "_sample_minicpmo45_native_duplex_rows_deferred", lambda *a, **k: None)
+    logits = steps[0]
+    logits[4].fill_(-torch.inf)
+    logits[4, [CHUNK_EOS, LISTEN]] = 0.0
+    logits[4, winner] = 0.01
+    before = md.generators[4].get_state()
+    tokens, pending = _run(model, md, [logits.to(device)])
+    assert pending == [deferred]
+    assert tokens[0][4] == winner
+    assert torch.equal(md.generators[4].get_state(), before)
+
+
+def test_mixed_batch_greedy_boundary_without_generator_leaves_global_rng_unchanged():
+    model, _, md, steps = _setup(0, turns_open=False)
+    del md.generators[4]
+    before = torch.get_rng_state()
+    _, pending = _run(model, md, steps)
+    assert pending == [True, True]
+    assert torch.equal(torch.get_rng_state(), before)
 
 
 @pytest.mark.parametrize("all_greedy", [False, True])
@@ -180,19 +267,17 @@ def _tied_logits(device: str) -> torch.Tensor:
 @pytest.mark.parametrize("top_p", [1.0, 0.9, 0.5, 0.2])
 @pytest.mark.parametrize("top_k", [2, 3, 4, 0])
 def test_candidate_draws_follow_the_dense_distribution(top_k, top_p):
-    # A midpoint grid of uniforms integrates the inverse CDF exactly: each token
-    # is drawn in proportion to its dense probability, ties included.
-    logits, n = _tied_logits("cpu"), 4096
-    expected = torch.softmax(Model._top_k_top_p_filter(logits, top_k=top_k, top_p=top_p), dim=-1)
-    rows = logits.repeat(n, 1)
-    grid = ((torch.arange(n, dtype=torch.float32) + 0.5) / n).repeat_interleave(logits.shape[0])
-    draws = Model._duplex_draw_candidates(
-        rows, Model._duplex_top_k_top_p_candidates(rows, top_k=top_k, top_p=top_p), grid
-    )
-    counts = torch.zeros_like(expected).index_put_(
-        (torch.arange(rows.shape[0]) % logits.shape[0], draws), torch.ones(rows.shape[0]), accumulate=True
-    )
-    torch.testing.assert_close(counts / n, expected, atol=2.0 / n, rtol=0)
+    logits = _tied_logits("cpu")
+    model, _, md, _ = _setup(0)
+    rows = list(range(len(logits)))
+    expected = _reference_probs(logits, top_k, top_p)
+    reference = [torch.Generator().manual_seed(100 + row) for row in rows]
+    for _ in range(4):
+        draws, _ = model._minicpmo45_duplex_stage2_draws(
+            logits, rows, {row: [] for row in rows}, {}, [(1.0, top_k, top_p)] * len(rows), md
+        )
+        oracle = [torch.multinomial(expected[row], 1, generator=reference[row]) for row in rows]
+        assert torch.equal(draws, torch.cat(oracle))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -203,9 +288,8 @@ def test_tied_nucleus_boundaries_match_the_dense_filter(n, top_p, dtype):
     logits = torch.full((3, n + 8), -30.0)
     logits[0, :n], logits[1, 3 : 3 + n], logits[2, :2], logits[2, 4 : 4 + n] = 20.0, 0.5, 2.0, 1.0
     logits = logits.to(dtype)
-    # The candidates compute in float32; bf16 widens exactly, so ties survive.
-    expected = torch.softmax(Model._top_k_top_p_filter(logits.float(), top_k=3, top_p=top_p), dim=-1)
-    actual = _expand(logits, Model._duplex_top_k_top_p_candidates(logits, top_k=3, top_p=top_p))
+    expected = _reference_probs(logits, 3, top_p)
+    actual = Model._top_k_top_p_filter(logits, top_k=3, top_p=top_p).softmax(-1)
     assert torch.equal(actual > 0, expected > 0)
     torch.testing.assert_close(actual, expected)
 
@@ -217,16 +301,15 @@ class _NoHostReads(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-@pytest.mark.parametrize(
-    "device",
-    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))],
-)
+@pytest.mark.parametrize("device", _DEVICES)
 def test_candidate_sampling_reads_nothing_back_to_the_host(device):
     logits = _tied_logits(device)
+    model, _, md, _ = _setup(0)
+    rows = list(range(len(logits)))
+    md.generators = {row: torch.Generator(device=device).manual_seed(100 + row) for row in rows}
+    params = [(0.7, 2, 0.5), (0.9, 4, 1.0), (0.7, 0, 0.8), (0.7, 2, 0.5)]
     with _NoHostReads():
-        for top_k, top_p in [(2, 0.5), (4, 1.0), (0, 0.8)]:
-            candidates = Model._duplex_top_k_top_p_candidates(logits, top_k=top_k, top_p=top_p)
-            Model._duplex_draw_candidates(logits, candidates, torch.rand(logits.shape[0], device=device))
+        model._minicpmo45_duplex_stage2_draws(logits, rows, {row: [] for row in rows}, {}, params, md)
 
 
 def _character_cap_case(monkeypatch, *, deferred, all_greedy=True):

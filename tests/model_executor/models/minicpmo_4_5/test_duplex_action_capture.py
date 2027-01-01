@@ -156,6 +156,7 @@ def test_capture_logprobs_ignore_truncation_and_repetition_penalty() -> None:
     ):
         model, states, md, steps = _setup(0)
         _enable_capture(model)
+        steps[0][0, 23] = 6.0
         if top_k is not None:
             md.top_k, md.top_p = torch.full((6,), top_k), torch.full((6,), top_p)
         for row, tokens in history.items():
@@ -225,9 +226,7 @@ def test_capture_off_publishes_nothing_and_computes_no_probabilities(monkeypatch
         model._commit_minicpmo45_duplex_pending_samples()
         counts[all_greedy] = (len(hits), len(softmaxes))
     assert all("probs_out" not in kwargs for kwargs in hits), "the capture side channel was requested with capture off"
-    # Every boundary decision went through the capture-off entry: the sampled
-    # path's Bernoulli computes its one parameter, the greedy decision none.
-    assert counts[False][0] >= 1 and counts[False][1] == counts[False][0]
+    assert counts[False][0] >= 1 and counts[False][1] == 0
     assert counts[True] == (counts[False][0] + 1, counts[False][1])
 
 
@@ -409,9 +408,8 @@ def test_capture_records_force_listen_as_forced_without_logprob(source: str) -> 
     pinned distribution yields ``sampled`` with logprob exactly 0 (log 1):
     indistinguishable from the policy choosing to listen. The record is
     ``forced``/``force_listen`` with the protocol's no-draw logprob slot. Only
-    the record changes: the draws still run, so the generator advances as
-    before (the trainer's replay mirrors that sequence) and the other rows'
-    records are those of the same step without the mask.
+    the record changes. The sampled row still consumes its draws and the
+    greedy row consumes none. Other rows keep their unmasked records.
     """
     forced = {0, 4}  # a sampled row and a greedy one: the mask, not the argmax, decides
     records: dict[bool, tuple[list[int], dict[str, dict[str, Any]]]] = {}
@@ -426,7 +424,7 @@ def test_capture_records_force_listen_as_forced_without_logprob(source: str) -> 
             payload: dict[str, object] | None = {"is_speech": False}
         else:
             payload = {"force_listen": pinned}
-        rows = tuple(_capture_row(row, payload=payload if row in forced else None) for row in range(6))
+        rows = tuple(_capture_row(row, epoch=row, payload=payload if row in forced else None) for row in range(6))
         model._minicpmo45_duplex_payload_for_row = lambda row, rows=rows: rows[row].payload
         logits = steps[0].clone()
         model.prepare_duplex_sampling(logits, md, rows)
@@ -439,11 +437,8 @@ def test_capture_records_force_listen_as_forced_without_logprob(source: str) -> 
             {k: decode_unit_payload(v) for k, v in _published(model).items()},
         )
         if pinned:
-            assert all(
-                not torch.equal(step.generators[row].get_state(), before[row])
-                for row in forced
-                if row in step.generators
-            )
+            assert not torch.equal(step.generators[0].get_state(), before[0])
+            assert torch.equal(step.generators[4].get_state(), before[4])
 
     tokens, entries = records[True]
     baseline_tokens, baseline = records[False]
@@ -509,7 +504,7 @@ def test_capture_records_interrupt_reply_frame_as_forced_without_logprob() -> No
 
 
 def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> None:
-    """The listen early return replaces the policy's draw with listen and rewinds its uniform.
+    """The listen early return replaces the policy's draw with listen and rewinds its generator.
 
     The record is ``forced``/``listen_top_k_early``: the action's ``model_actions`` entry carries
     the replaced draw as ``sampled_token`` with the rewind marker ``listen_top_k_early``, and
@@ -549,7 +544,7 @@ def test_capture_records_listen_top_k_early_as_forced_with_the_raw_draw() -> Non
 
 def test_capture_early_listen_rewritten_to_tts_bos_records_the_rewrite() -> None:
     """Stacked overrides: the mid-turn rewrite owns the reason; the action's entry keeps the draw and the early return."""
-    knobs = {"listen_top_k": 1}
+    knobs: dict[str, object] = {"listen_top_k": 1}
     model, states, md, steps = _setup(0, max_chars=10**6, payloads={1: knobs})  # row 1's turn is open
     _enable_capture(model, payloads={1: knobs})
     logits = steps[0].clone()  # listen dominates row 1: rank 0, within 1
@@ -574,7 +569,7 @@ def test_two_early_listens_in_one_scope_keep_their_own_sampled_token() -> None:
     listening scope, each an early listen forced over a different draw (row 0 samples 18, greedy row 4
     takes 17; listen ranks second in both), drain with their own entry.
     """
-    knobs = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
+    knobs: dict[int, dict[str, object]] = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
     model, states, md, steps = _setup(0, max_chars=10**6, turns_open=False, payloads=knobs)
     _enable_capture(model, payloads=knobs)
     states[4].audio_chunk_idx = 1
@@ -611,7 +606,7 @@ def test_early_return_marker_stays_on_its_action_beside_every_listen_rewrite() -
     closed turn as ``listen_top_k_early``. The scope extension carries the knobs and no marker; only the early rows'
     entries carry ``listen_top_k_early``.
     """
-    knobs = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
+    knobs: dict[int, dict[str, object]] = {0: {"listen_top_k": 2}, 4: {"listen_top_k": 2}}
     model, states, md, steps = _setup(0, max_chars=10**6, payloads=knobs)
     states[0].current_turn_ended = False
     _enable_capture(model, payloads=knobs)
@@ -646,7 +641,7 @@ def test_early_return_marker_stays_on_its_action_beside_every_listen_rewrite() -
 def test_capture_boundary_logprob_is_fp32_on_bf16_logits_and_the_draw_is_unchanged() -> None:
     """BF16 logits with ``chunk_eos`` seven nats above the only other finite logit round ``p0`` to 1.0.
 
-    The draw keeps that probability, so the hit is certain either way; the record carries the fp32
+    The seeded draw hits the boundary. The record carries the fp32
     ``log p0``, neither ``0.0`` nor outside the parity tolerance. With one generator seeded as the
     capture path derives it, capture off samples the same tokens.
     """

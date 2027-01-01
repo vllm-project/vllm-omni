@@ -190,6 +190,36 @@ def _generator_rewind(generator: torch.Generator) -> Callable[[], None]:
         return lambda: generator.set_state(state)
 
 
+def _duplex_draw_tokens(
+    logits: torch.Tensor,
+    rows: list[int],
+    drawn: list[int],
+    generators: dict[int, torch.Generator],
+    rewinds: dict[int, Callable[[], None]] | None = None,
+) -> torch.Tensor:
+    """Draw in request order. Ascend's multinomial and explicit exponential noise use different seeded draws."""
+    if not drawn:
+        return logits.argmax(-1)
+    indices = index_to_device(drawn, logits.device) if len(drawn) != len(rows) else None
+    probs = (logits if indices is None else logits[indices]).softmax(-1)
+    noise = None if logits.device.type == "npu" else torch.empty_like(probs)
+    tokens = []
+    for pos, local_idx in enumerate(drawn):
+        generator = generators.get(rows[local_idx])
+        if rewinds is not None:
+            rewinds[local_idx] = _generator_rewind(generator) if generator is not None else (lambda: None)
+        if noise is None:
+            tokens.append(torch.multinomial(probs[pos], 1, generator=generator))
+        else:
+            noise[pos].exponential_(generator=generator)
+    sampled = torch.cat(tokens) if noise is None else probs.div_(noise).argmax(-1)
+    if indices is None:
+        return sampled
+    result = logits.argmax(-1)
+    result[indices] = sampled
+    return result
+
+
 def _side_channel_column(chunks: dict[int, torch.Tensor], count: int) -> list[Any]:
     """The per-position slices a draw filled its side channel with, as one host read."""
     return torch.stack([chunks[position] for position in range(count)]).reshape(-1).tolist()
@@ -1535,7 +1565,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         """Every row's (temperature, top_k, top_p): host copies when present, else one device read per parameter."""
         host = getattr(self, "_minicpmo45_duplex_row_sampling_host", None) or {}
         columns = []
-        for column, (name, default) in enumerate((("temperature", 0.7), ("top_k", 100), ("top_p", 0.8))):
+        for column, (name, default) in enumerate(
+            (("temperature", 0.7), ("top_k", MiniCPMO45DuplexPolicy.DEFAULT_TOP_K), ("top_p", 0.8))
+        ):
             value = getattr(sampling_metadata, name, None)
             if not isinstance(value, torch.Tensor):
                 columns.append([self._sampling_metadata_value(sampling_metadata, name, 0, default)] * num_rows)
@@ -1651,17 +1683,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         rows: list[int],
         chunk_eos_id: int,
         sampling_metadata: SimpleNamespace,
+        row_params: list[tuple[float, float, float]],
         *,
         probs_out: dict[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Whether each row's boundary draw (the released StreamDecoder's first pass) picks chunk_eos.
 
-        The drawn token only matters when it is chunk_eos, so a Bernoulli at
-        ``P(sample == chunk_eos)`` drawn with the row's generator is the same
-        decision, using a batched softmax without a multinomial per row.
+        StreamDecoder samples over the whole vocabulary before testing for
+        chunk_eos. A scalar Bernoulli has the same marginal probability but
+        changes seeded listen/speak decisions. Use each row's own generator.
 
-        ``probs_out`` (capture only) receives, per row position, that Bernoulli
-        parameter recomputed in fp32; the draw keeps the logits' dtype, so a
+        ``probs_out`` (capture only) receives, per row position, the fp32
+        probability of chunk_eos. The draw keeps the logits' dtype, so a
         BF16 row whose probability rounds to 1.0 still records ``log p0 < 0``.
         ``None`` computes no probability a greedy decision does not need.
         """
@@ -1671,12 +1704,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             capture_probs = self._duplex_boundary_chunk_eos_probs(rows_logits.float(), chunk_eos_id)
             for local_idx in range(len(rows)):
                 probs_out[local_idx] = capture_probs[local_idx : local_idx + 1]
-        if all_greedy:
-            return torch.argmax(rows_logits, dim=-1) == chunk_eos_id
-        probs = self._duplex_boundary_chunk_eos_probs(rows_logits, chunk_eos_id)
+        drawn = [] if all_greedy else [i for i, row in enumerate(rows) if row_params[row][0] > 0]
         generators = self._minicpmo45_duplex_effective_generators(sampling_metadata)
-        draws = [torch.rand((), generator=generators.get(row_idx), device=logits.device) for row_idx in rows]
-        return torch.stack(draws) < probs
+        return _duplex_draw_tokens(rows_logits, rows, drawn, generators) == chunk_eos_id
 
     def _minicpmo45_duplex_stage2_draws(
         self,
@@ -1693,6 +1723,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Each row's stage-2 token: forbidden ids masked, repetition penalty, then greedy or a candidate draw.
 
+        Filter in parameter groups, then draw in the original row order so
+        grouping never changes the order of draws from a shared generator.
         ``rewinds`` receives, per row position, a call undoing that row's draw.
 
         A row whose payload carries ``listen_prob_scale`` / ``listen_top_k``
@@ -1777,46 +1809,27 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 ranks = (stage2_logits > stage2_logits[:, listen_id].unsqueeze(1)).sum(dim=-1)
                 early_mask = ranks < thresholds
 
-        samples: list[torch.Tensor | None] = [None] * len(rows)
-        greedy = [local for local, row_idx in enumerate(rows) if all_greedy or float(row_params[row_idx][0]) <= 0]
-        if greedy:
-            greedy_sample = torch.argmax(stage2_logits[index_to_device(greedy, device)], dim=-1)
-            for pos, local_idx in enumerate(greedy):
-                samples[local_idx] = greedy_sample[pos : pos + 1]
-        drawn = [local_idx for local_idx in range(len(rows)) if samples[local_idx] is None]
-        # One uniform per row from its generator, in row order, then a batched draw per (top_k, top_p) group.
-        uniforms: dict[int, torch.Tensor] = {}
-        groups: dict[tuple[int, float], list[int]] = {}
+        drawn = [] if all_greedy else [i for i, row in enumerate(rows) if row_params[row][0] > 0]
+        groups: dict[tuple[float, int, float], list[int]] = {}
         for local_idx in drawn:
-            generator = generators.get(rows[local_idx])
-            if rewinds is not None:
-                # The synchronous path may draw without a per-row generator
-                # (the process-wide RNG), which cannot be rewound.
-                rewinds[local_idx] = _generator_rewind(generator) if generator is not None else (lambda: None)
-            uniforms[local_idx] = torch.rand((), generator=generator, device=device)
-            _temperature, top_k, top_p = row_params[rows[local_idx]]
-            groups.setdefault((int(top_k), float(top_p)), []).append(local_idx)
-        if drawn:
-            temps = torch.tensor([float(row_params[row_idx][0]) for row_idx in rows], dtype=stage2_logits.dtype)
-            temps = to_device_nonblocking(temps, device).view(-1, 1)
-            for (top_k, top_p), members in groups.items():
-                # Device-side row gathers: a python-list index would stage a
-                # pageable host copy and block the host on queued GPU work.
-                members_t = index_to_device(members, device)
-                group_logits = stage2_logits[members_t] / temps[members_t]
-                candidates = self._duplex_top_k_top_p_candidates(group_logits, top_k=top_k, top_p=top_p)
-                group_uniforms = torch.stack([uniforms[local_idx] for local_idx in members])
-                draws = self._duplex_draw_candidates(group_logits, candidates, group_uniforms)
-                for i, local_idx in enumerate(members):
-                    samples[local_idx] = draws[i : i + 1]
-        tokens = torch.cat(samples)  # type: ignore[arg-type]
+            temperature, top_k, top_p = row_params[rows[local_idx]]
+            groups.setdefault((temperature, int(top_k), top_p), []).append(local_idx)
+        for (temperature, top_k, top_p), members in groups.items():
+            indices = index_to_device(members, device) if len(members) != len(rows) else None
+            group_logits = stage2_logits if indices is None else stage2_logits[indices]
+            filtered = self._top_k_top_p_filter(group_logits / temperature, top_k=top_k, top_p=top_p)
+            if indices is None:
+                stage2_logits = filtered
+            else:
+                stage2_logits[indices] = filtered
+        tokens = _duplex_draw_tokens(stage2_logits, rows, drawn, generators, rewinds)
         if raw_out is not None:
             for local_idx in range(len(rows)):
                 raw_out[local_idx] = tokens[local_idx : local_idx + 1]
         if logprobs_out is not None:
-            greedy_rows = set(greedy)
+            sampled_rows = set(drawn)
             temperatures = [
-                1.0 if local_idx in greedy_rows else float(row_params[row_idx][0])
+                float(row_params[row_idx][0]) if local_idx in sampled_rows else 1.0
                 for local_idx, row_idx in enumerate(rows)
             ]
             logprobs = (
@@ -1829,9 +1842,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             for local_idx in range(len(rows)):
                 logprobs_out[local_idx] = logprobs[local_idx : local_idx + 1]
         if early_mask is not None:
-            # The early return is an override: the draw above consumed its
-            # uniform, so both sampling paths rewind the row's generator
-            # to match the reference's zero net RNG consumption.
             tokens = torch.where(early_mask, torch.full_like(tokens, listen_id), tokens)
         return tokens, early_mask
 
@@ -1868,7 +1878,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if boundary:
                 probs_out: dict[int, torch.Tensor] | None = {} if capture_rows else None
                 hits = self._minicpmo45_duplex_boundary_hits(
-                    logits, boundary, chunk_eos_id, sampling_metadata, probs_out=probs_out
+                    logits, boundary, chunk_eos_id, sampling_metadata, row_params, probs_out=probs_out
                 )
                 if probs_out is not None:
                     boundary_probs = dict(zip(boundary, _side_channel_column(probs_out, len(boundary)), strict=True))
@@ -1970,7 +1980,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if stage2_rows:
             positions_t = index_to_device([position[row_idx] for row_idx in stage2_rows], device)
             hit = (
-                self._minicpmo45_duplex_boundary_hits(logits, stage2_rows, chunk_eos_id, sampling_metadata)
+                self._minicpmo45_duplex_boundary_hits(logits, stage2_rows, chunk_eos_id, sampling_metadata, row_params)
                 if has_chunk_eos
                 else torch.zeros(len(stage2_rows), dtype=torch.bool, device=device)
             )
@@ -2166,7 +2176,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 draw; ``None`` when the boundary hit or the row was capped.
             raw_sampled: That draw, before the listen early return replaced it;
                 ``None`` when the boundary hit or the row was capped.
-            early: The listen early return replaced the draw (its uniform was rewound).
+            early: The listen early return replaced the draw (its RNG was rewound).
             rewritten: The listen -> tts_bos rewrite replaced the token.
         """
         producer = self._action_capture()
@@ -2183,7 +2193,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if reason is not None:
             kind, action_reason = ACTION_FORCED, reason
         elif raw_sampled is None:
-            # Boundary hit: the raw-softmax Bernoulli parameter the draw was compared against.
             logprob = capture_log(boundary_prob) if boundary_prob is not None else None
         else:
             # The policy's own draw, kept or replaced: the two-stage joint.
@@ -2484,75 +2493,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             remove.scatter_(dim=-1, index=sorted_indices, src=sorted_remove)
             logits = logits.masked_fill(remove, float("-inf"))
         return logits
-
-    @staticmethod
-    def _duplex_top_k_top_p_candidates(
-        logits: torch.Tensor, *, top_k: int, top_p: float
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``softmax(_top_k_top_p_filter(logits))`` on its support as ``(probs, indices, kth, ties)``, no host read.
-
-        Nucleus order (value descending, index ascending), O(V + k log k). All logits tied at the k-th value
-        stay; their count is data-dependent, so they share the last slot (index -1): the ``ties`` lowest-index
-        ones the nucleus keeps, at one probability each.
-        """
-        vocab = logits.shape[-1]
-        k = int(top_k) if top_k else 0
-        if 0 < k < vocab:
-            values, indices = torch.topk(logits, k, dim=-1)
-            kth = values[..., -1:]
-            values = values.masked_fill(values <= kth, float("-inf"))
-            perm = torch.argsort(indices, dim=-1)
-            values, order = torch.sort(values.gather(-1, perm), descending=True, dim=-1, stable=True)
-            indices = indices.gather(-1, perm).gather(-1, order)
-            tied = (logits == kth).sum(dim=-1, keepdim=True)
-        else:
-            values, indices = torch.sort(logits, descending=True, dim=-1, stable=True)
-            kth = torch.full_like(values[..., :1], float("-inf"))
-            tied = torch.zeros_like(indices[..., :1])
-        # In float32, as softmax does: exponentials past the largest logit, then one division by their sum.
-        values, kth_value = values.float(), kth.float()
-        top = torch.maximum(values[..., :1], kth_value)
-        weights, tie_weight = (values - top).exp(), torch.where(tied > 0, (kth_value - top).exp(), 0.0)
-        total = weights.sum(dim=-1, keepdim=True) + tied * tie_weight
-        probs, tie_prob = weights / total, tie_weight / total
-        ties = tied
-        if 0.0 < float(top_p) < 1.0:
-            cumulative = probs.cumsum(dim=-1)
-            remove = cumulative > float(top_p)
-            remove[..., 1:] = remove[..., :-1].clone()
-            remove[..., 0] = False
-            probs = probs.masked_fill(remove, 0.0)
-            # Tied token j stays while the mass before it, ``before + j * tie_prob``, is at most top_p (the
-            # first candidate always does); the floor's estimate of the last j is corrected on that mass.
-            before = cumulative[..., -1:]
-            last = ((float(top_p) - before) / tie_prob.clamp(min=torch.finfo(torch.float32).tiny)).floor()
-            last = torch.where(before + (last + 1) * tie_prob <= float(top_p), last + 1, last)
-            last = torch.where(before + last * tie_prob > float(top_p), last - 1, last)
-            kept = torch.where(tie_prob > 0, last + 1, torch.zeros_like(last))
-            ties = torch.minimum(kept.clamp(min=0), tied.float()).long()
-        probs = torch.cat([probs, ties * tie_prob], dim=-1)
-        probs = probs / probs.sum(dim=-1, keepdim=True)
-        return probs, torch.cat([indices, torch.full_like(indices[..., :1], -1)], dim=-1), kth, ties
-
-    @staticmethod
-    def _duplex_draw_candidates(
-        logits: torch.Tensor,
-        candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-        uniforms: torch.Tensor,
-    ) -> torch.Tensor:
-        """Per row, the inverse-CDF draw of ``_duplex_top_k_top_p_candidates(logits)`` at a uniform in [0, 1)."""
-        probs, indices, kth, ties = candidates
-        cdf = probs.cumsum(dim=-1)
-        target = uniforms.view(-1, 1).to(cdf.dtype) * cdf[..., -1:]
-        slot = torch.searchsorted(cdf, target, right=True).clamp(max=probs.shape[-1] - 1)
-        token = indices.gather(-1, slot)
-        # In the tie slot, the j-th lowest-index tied token, j uniform over the kept ties.
-        block = probs[..., -1:]
-        share = (target - (cdf[..., -1:] - block)) / block.clamp(min=torch.finfo(cdf.dtype).tiny) * ties
-        j = torch.minimum(share.floor().clamp(min=0), (ties - 1).clamp(min=0).to(share.dtype)).long()
-        tied = logits == kth
-        tie_token = (tied & (tied.cumsum(dim=-1) == j + 1)).int().argmax(dim=-1, keepdim=True)
-        return torch.where(slot == probs.shape[-1] - 1, tie_token, token).squeeze(-1)
 
     @staticmethod
     def _duplex_boundary_chunk_eos_probs(logits: torch.Tensor, chunk_eos_id: int) -> torch.Tensor:

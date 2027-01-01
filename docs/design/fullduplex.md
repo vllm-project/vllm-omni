@@ -2343,6 +2343,25 @@ cap is set. That cap keeps the token that crosses the target, then closes
 the chunk before another draw. Hard token and request caps retain priority;
 explicit `force_listen` bypasses only the soft character target.
 
+MiniCPM-o 4.5 defaults to `temperature=0.7`, `top_k=100` and `top_p=0.8` for
+the Thinker. The 20-token chunk budget is independent of `top_k`. As in
+`StreamDecoder.decode`, the sampler draws over the full vocabulary to check
+for `<|chunk_eos|>`. On a miss it draws again from the filtered distribution.
+The second draw divides by the scalar temperature before rounding the
+scaled logits to their original dtype. The top-p probabilities and cumulative
+mass use that dtype. The filter preserves vocabulary order among tied
+logits. The reference calls `torch.sort` without requesting a stable sort,
+so tied candidates at the top-p cutoff can differ across backends.
+
+Both draws use each request's generator in the original batch order.
+On Ascend, the sampler calls `torch.multinomial` directly because explicitly
+drawing exponential noise can select a different token with the same seed.
+Greedy requests use argmax in both passes and consume no random
+numbers, including in a batch with sampled requests. A fixed seed can
+produce different output from earlier vLLM-Omni versions. End-to-end
+transcripts can also differ from the reference when logits differ or speech
+synthesis consumes random numbers in the same stream as text generation.
+
 The listen decision takes the released `streaming_generate` knobs. A session
 created with `extra_body={"listen_prob_scale": s}` multiplies the listen logit
 by `s` after the repetition penalty, and `extra_body={"listen_top_k": k}`
