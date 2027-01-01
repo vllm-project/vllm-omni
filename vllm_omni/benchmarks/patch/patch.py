@@ -5342,7 +5342,7 @@ async def benchmark(
     for output in outputs:
         cached = getattr(output, "cached_tokens", None)
         request_cached_tokens.append(cached)
-        if cached is not None:
+        if output.success and cached is not None and output.prompt_len > 0:
             total_cached_tokens += cached
             reported_prompt_tokens += output.prompt_len
     result["request_cached_tokens"] = request_cached_tokens

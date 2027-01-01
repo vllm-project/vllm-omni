@@ -293,27 +293,34 @@ def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("cached_tokens", "expected"),
-    [([0, None, 720], 0.72), ([0, None, 0], 0.0), ([None, None, None], None)],
+    ("outputs", "expected"),
+    [
+        ([(True, 100, 0), (True, 1000, None), (True, 900, 720)], 0.72),
+        ([(True, 100, 0)], 0.0),
+        ([(True, 100, None)], None),
+        ([(True, 100, 0), (False, 1000, 1000), (True, 900, 720)], 0.72),
+        ([(True, 100, 50), (True, 0, 7)], 0.5),
+        ([(False, 100, 80), (True, -1, 7)], None),
+    ],
 )
-def test_prefix_cache_hit_rate_in_benchmark_result(monkeypatch, cached_tokens, expected):
-    prompt_lens = [100, 1000, 900]
-
+def test_prefix_cache_hit_rate_in_benchmark_result(monkeypatch, outputs, expected):
     async def request_func(request_func_input, session, pbar=None):
-        i = int(request_func_input.request_id)
+        success, prompt_len, cached_tokens = outputs[int(request_func_input.request_id)]
         return patch.MixRequestFuncOutput(
-            success=True,
-            prompt_len=prompt_lens[i],
-            cached_tokens=cached_tokens[i],
+            success=success,
+            prompt_len=prompt_len,
+            cached_tokens=cached_tokens,
             output_tokens=1,
             start_time=time.perf_counter(),
             ttft=0.01,
             latency=0.02,
         )
 
-    requests = [SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1, request_id=str(i)) for i in range(3)]
+    requests = [
+        SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1, request_id=str(i)) for i in range(len(outputs))
+    ]
     saved = _run_text_benchmark(monkeypatch, request_func, requests)
-    assert saved["request_cached_tokens"] == cached_tokens
+    assert saved["request_cached_tokens"] == [cached for _, _, cached in outputs]
     assert saved["prefix_cache_hit_rate"] == expected
 
 
