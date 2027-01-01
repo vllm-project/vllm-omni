@@ -49,13 +49,17 @@ def _heads(tokens: int, seed: int = 1) -> torch.Tensor:
 
 
 def _exact(moe: Magi2MultiHeadMoE, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-    """The routed experts of the BF16 weights and inputs, in FP64."""
+    """The routed experts of the BF16 or FP8 weights and inputs, in FP64."""
 
     f = moe.d_expert
     out = torch.zeros(x.shape, dtype=torch.float64, device=x.device)
+    has_fp8_scales = moe.W_gate_up.dtype == torch.float8_e4m3fn and hasattr(moe, "W_gate_up_scale")
     for head in range(moe.local_heads):
         bank = slice(head * moe.num_experts, (head + 1) * moe.num_experts)
         gate_up, down = moe.W_gate_up[bank].double(), moe.W_down[bank].double()
+        if has_fp8_scales:
+            gate_up = gate_up * moe.W_gate_up_scale[bank].double()[..., None]
+            down = down * moe.W_down_scale[bank].double()[..., None]
         inputs = x[:, head].double()
         for route in range(moe.top_k):
             expert = ids[head, :, route]
@@ -103,7 +107,6 @@ def test_routed_kernels_are_at_least_as_accurate_as_the_expert_loop(tokens):
 @hardware_test(res=_CUDA, num_cards=1)
 def test_native_fp8_experts_use_dequantized_weights(monkeypatch):
     moe, x = _moe(), _heads(137)
-    monkeypatch.setattr(modeling_module, "_ROUTED_KERNEL_MIN_TOKENS", 1)
     config = Magi2MoEConfig(
         num_heads=_HEADS, num_experts=_EXPERTS, top_k=_TOP_K, expert_intermediate_size=_D_EXPERT, online_fp8=True
     )
@@ -116,9 +119,67 @@ def test_native_fp8_experts_use_dequantized_weights(monkeypatch):
             scale = getattr(quantized, f"{name}_scale")
             load_fp8_bank(packed, scale, weight)
             weight.copy_(packed.float() * scale[..., None])
-        assert not quantized._use_routed_kernels(x)
-        actual = quantized._experts(x, probs, ids)
-        assert _relative_error(actual, _exact(moe, x, probs, ids)) < 0.01
+        monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+        has_fp8 = kernels._device_supports_fp8_e4m3(x.device)
+        default_min_tokens = modeling_module._ROUTED_KERNEL_MIN_TOKENS
+        expected_fp8_min = max(1, default_min_tokens // (8 * _HEADS))
+        if has_fp8:
+            assert not quantized._use_routed_kernels(_heads(expected_fp8_min - 1))
+            assert quantized._use_routed_kernels(_heads(expected_fp8_min))
+            assert not moe._use_routed_kernels(_heads(expected_fp8_min))
+        else:
+            assert not quantized._use_routed_kernels(_heads(expected_fp8_min))
+
+        monkeypatch.setattr(modeling_module, "_ROUTED_KERNEL_MIN_TOKENS", 1)
+        exact_bf16_w = _exact(moe, x, probs, ids)
+        exact_fp8 = _exact(quantized, x, probs, ids)
+        loop = quantized._experts_reference(x, probs, ids)
+        if not has_fp8:
+            assert not quantized._use_routed_kernels(x)
+            fallback = quantized._experts(x, probs, ids)
+            assert _relative_error(fallback, exact_bf16_w) < 0.01
+            return
+
+        assert quantized._use_routed_kernels(x)
+        fused = quantized._experts(x, probs, ids)
+        assert fused.dtype == x.dtype and fused.shape == x.shape
+        assert _relative_error(fused, exact_bf16_w) < 0.01
+        fused_error, loop_error = _relative_error(fused, exact_fp8), _relative_error(loop, exact_fp8)
+        assert fused_error < 3e-3
+        assert fused_error <= loop_error * 1.02
+        with monkeypatch.context() as patch:
+            patch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+            assert not quantized._use_routed_kernels(x)
+            called = []
+            orig_ref = quantized._experts_reference
+
+            def _spy_ref(*a, **kw):
+                called.append(True)
+                return orig_ref(*a, **kw)
+
+            patch.setattr(quantized, "_experts_reference", _spy_ref)
+            det_out = quantized._experts(x, probs, ids)
+            assert called == [True]
+            assert _relative_error(det_out, exact_bf16_w) < 0.01
+        assert not kernels.routed_experts_supported(x, quantized.W_gate_up, quantized.W_down)
+        assert not kernels.routed_experts_supported(
+            x, quantized.W_gate_up, quantized.W_down, quantized.W_gate_up_scale.bfloat16(), quantized.W_down_scale
+        )
+        assert not kernels.routed_experts_supported(
+            x, quantized.W_gate_up, quantized.W_down, quantized.W_gate_up_scale[:, :-1], quantized.W_down_scale
+        )
+        bytes_per_token = _HEADS * _TOP_K * _D_EXPERT * 2
+        chunked = kernels.routed_experts(
+            x,
+            probs,
+            ids,
+            quantized.W_gate_up,
+            quantized.W_down,
+            w_gate_up_scale=quantized.W_gate_up_scale,
+            w_down_scale=quantized.W_down_scale,
+            max_intermediate_bytes=37 * bytes_per_token,
+        )
+        assert torch.equal(fused, chunked)
 
 
 @hardware_test(res=_CUDA, num_cards=1)
@@ -136,10 +197,13 @@ def test_routed_kernels_chunk_tokens_without_changing_the_result():
 
 @hardware_test(res=_CUDA, num_cards=1)
 def test_paired_gate_up_matches_separate_dots(monkeypatch):
+    from vllm.platforms.interface import DeviceCapability
+
     x = _bf16(129, 1, 512)
     gate_up = _bf16(8, 4096, 512, seed=1, scale=512**-0.5)
     down = _bf16(8, 512, 2048, seed=2, scale=2048**-0.5)
     probs, ids = _fp32(1, 129, 8).softmax(-1).topk(8)
+    supports_fp8 = kernels._device_supports_fp8_e4m3(x.device)
     monkeypatch.setattr(kernels, "_RESOLVED_TILES", {})
     run, launches = kernels._routed_gate_up_kernel.run, []
 
@@ -148,16 +212,27 @@ def test_paired_gate_up_matches_separate_dots(monkeypatch):
         return run(*args, **kwargs)
 
     monkeypatch.setattr(kernels._routed_gate_up_kernel, "run", record_launch)
-    monkeypatch.setattr(kernels.current_omni_platform, "get_device_capability", lambda device_id: (9, 0))
-    expected = kernels.routed_experts_bf16(x, probs, ids, gate_up, down)
-    monkeypatch.setattr(kernels.current_omni_platform, "get_device_capability", lambda device_id: (12, 0))
-    actual = kernels.routed_experts_bf16(x, probs, ids, gate_up, down)
+    monkeypatch.setattr(
+        kernels.current_omni_platform, "get_device_capability", lambda device_id: DeviceCapability(9, 0)
+    )
+    expected = kernels.routed_experts(x, probs, ids, gate_up, down)
+    monkeypatch.setattr(
+        kernels.current_omni_platform, "get_device_capability", lambda device_id: DeviceCapability(12, 0)
+    )
+    actual = kernels.routed_experts(x, probs, ids, gate_up, down)
     assert torch.equal(actual, expected)
 
-    kernels._RESOLVED_TILES[x.device, 512, 2048] = kernels._TILE_CANDIDATES[1]
-    fallback = kernels.routed_experts_bf16(x, probs, ids, gate_up, down)
+    kernels._RESOLVED_TILES[x.device, torch.bfloat16, 512, 2048] = kernels._TILE_CANDIDATES[1]
+    fallback = kernels.routed_experts(x, probs, ids, gate_up, down)
     assert launches == [False, True, False]
     torch.testing.assert_close(fallback.float(), expected.float(), atol=2e-2, rtol=2e-2)
+
+    if supports_fp8:
+        weights = [w.to(torch.float8_e4m3fn) for w in (gate_up, down)]
+        scales = [torch.ones(w.shape[:-1], device=x.device, dtype=torch.float32) for w in weights]
+        fp8 = kernels.routed_experts(x, probs, ids, *weights, w_gate_up_scale=scales[0], w_down_scale=scales[1])
+        assert launches == [False, True, False, False]
+        assert torch.isfinite(fp8).all()
 
 
 @hardware_test(res=_CUDA, num_cards=1)
@@ -447,3 +522,226 @@ def test_pinned_video_to_host_matches_synchronous_transfer():
     actual = _video_to_host(x, pin_memory=True)
     assert actual.flags.c_contiguous
     assert (actual == expected).all()
+
+
+_CUDA_FP8 = {"cuda": ["L4", "B200"]}
+
+
+@hardware_test(res=_CUDA_FP8, num_cards=1)
+def test_fp8_routed_kernels_architecture_guard_strided_scales_and_validation(monkeypatch):
+    """Verify SM89+ architecture guard, strided scales, route validation, and BF16/FP8 tile cache separation."""
+    from vllm.platforms.interface import DeviceCapability
+
+    moe, x = _moe(), _heads(97)
+    config = Magi2MoEConfig(
+        num_heads=_HEADS, num_experts=_EXPERTS, top_k=_TOP_K, expert_intermediate_size=_D_EXPERT, online_fp8=True
+    )
+    quantized = Magi2MultiHeadMoE(_HEADS * _D_HEAD, config, ep_group=moe.ep_group).cuda().eval()
+    with torch.inference_mode():
+        probs, ids = moe._route(x)
+        for name in ("W_gate_up", "W_down"):
+            load_fp8_bank(getattr(quantized, name), getattr(quantized, f"{name}_scale"), getattr(moe, name))
+
+        monkeypatch.setattr(
+            kernels.current_omni_platform, "get_device_capability", lambda _dev=0: DeviceCapability(major=8, minor=0)
+        )
+        assert not kernels.routed_experts_supported(
+            x, quantized.W_gate_up, quantized.W_down, quantized.W_gate_up_scale, quantized.W_down_scale
+        )
+        for cap in ((8, 9), (9, 0)):
+            monkeypatch.setattr(
+                kernels.current_omni_platform,
+                "get_device_capability",
+                lambda _dev=0, c=cap: DeviceCapability(major=c[0], minor=c[1]),
+            )
+            assert kernels.routed_experts_supported(
+                x, quantized.W_gate_up, quantized.W_down, quantized.W_gate_up_scale, quantized.W_down_scale
+            )
+        monkeypatch.setattr(kernels.current_omni_platform, "is_cuda", lambda: False)
+        assert not kernels.routed_experts_supported(
+            x, quantized.W_gate_up, quantized.W_down, quantized.W_gate_up_scale, quantized.W_down_scale
+        )
+    monkeypatch.undo()
+
+    if not kernels._device_supports_fp8_e4m3(x.device):
+        pytest.skip("FP8 Triton routed kernels require CUDA SM89+")
+
+    with torch.inference_mode():
+        probs, ids = moe._route(x)
+        baseline = kernels.routed_experts(
+            x,
+            probs,
+            ids,
+            quantized.W_gate_up,
+            quantized.W_down,
+            w_gate_up_scale=quantized.W_gate_up_scale,
+            w_down_scale=quantized.W_down_scale,
+        )
+        gu_scale_padded = torch.zeros(
+            quantized.W_gate_up_scale.shape[0] * 2,
+            quantized.W_gate_up_scale.shape[1] * 2,
+            device=x.device,
+            dtype=torch.float32,
+        )
+        gu_scale_padded[::2, ::2].copy_(quantized.W_gate_up_scale)
+        dn_scale_padded = torch.zeros(
+            quantized.W_down_scale.shape[0] * 2,
+            quantized.W_down_scale.shape[1] * 2,
+            device=x.device,
+            dtype=torch.float32,
+        )
+        dn_scale_padded[::2, ::2].copy_(quantized.W_down_scale)
+        strided_out = kernels.routed_experts(
+            x,
+            probs,
+            ids,
+            quantized.W_gate_up,
+            quantized.W_down,
+            w_gate_up_scale=gu_scale_padded[::2, ::2],
+            w_down_scale=dn_scale_padded[::2, ::2],
+        )
+        assert torch.equal(baseline, strided_out)
+
+        with pytest.raises(ValueError, match="top_k"):
+            kernels.routed_experts(x, probs[:, :, :0], ids[:, :, :0], moe.W_gate_up, moe.W_down)
+        with pytest.raises(ValueError, match="shape"):
+            kernels.routed_experts(x, probs[:1], ids, moe.W_gate_up, moe.W_down)
+        with pytest.raises(ValueError, match="device"):
+            kernels.routed_experts(x, probs.cpu(), ids, moe.W_gate_up, moe.W_down)
+        with pytest.raises(ValueError, match="integer"):
+            kernels.routed_experts(x, probs, ids.float(), moe.W_gate_up, moe.W_down)
+        assert not kernels.routed_experts_supported(
+            torch.empty(4, 0, _D_HEAD, device=x.device, dtype=torch.bfloat16), moe.W_gate_up, moe.W_down
+        )
+
+        orig_launch = kernels._launch
+        fp8_attempts = []
+
+        def _reject_fp8_first(*args):
+            if args[1].dtype == torch.float8_e4m3fn:
+                fp8_attempts.append(args[-1])
+                if args[-1] == kernels._TILE_CANDIDATES[0]:
+                    raise kernels.triton.runtime.errors.OutOfResources(528, 512, "shared memory")
+            return orig_launch(*args)
+
+        monkeypatch.setattr(kernels, "_RESOLVED_TILES", {})
+        monkeypatch.setattr(kernels, "_launch", _reject_fp8_first)
+        bf16_out = kernels.routed_experts(x, probs, ids, moe.W_gate_up, moe.W_down)
+        fp8_first = kernels.routed_experts(
+            x,
+            probs,
+            ids,
+            quantized.W_gate_up,
+            quantized.W_down,
+            w_gate_up_scale=quantized.W_gate_up_scale,
+            w_down_scale=quantized.W_down_scale,
+        )
+        fp8_second = kernels.routed_experts(
+            x,
+            probs,
+            ids,
+            quantized.W_gate_up,
+            quantized.W_down,
+            w_gate_up_scale=quantized.W_gate_up_scale,
+            w_down_scale=quantized.W_down_scale,
+        )
+        assert fp8_attempts == [kernels._TILE_CANDIDATES[0], kernels._TILE_CANDIDATES[1], kernels._TILE_CANDIDATES[1]]
+        assert kernels._RESOLVED_TILES[(x.device, torch.bfloat16, _D_HEAD, _D_EXPERT)] == kernels._TILE_CANDIDATES[0]
+        assert (
+            kernels._RESOLVED_TILES[(x.device, torch.float8_e4m3fn, _D_HEAD, _D_EXPERT)] == kernels._TILE_CANDIDATES[1]
+        )
+        assert torch.equal(fp8_first, fp8_second)
+        assert bf16_out.shape == x.shape
+
+
+@hardware_test(res=_CUDA_FP8, num_cards=1)
+def test_fp8_routed_kernels_offset_transposed_scales_and_route_validation():
+    """Verify nonzero-offset transposed scales, large-stride weights, and host-side route validation."""
+    from vllm_omni.diffusion.models.magi2.layers.cuda.moe_kernels import routed_experts
+
+    device = torch.device("cuda:0")
+    if not kernels._device_supports_fp8_e4m3(device):
+        pytest.skip("FP8 Triton routed kernels require CUDA SM89+")
+    torch.manual_seed(7)
+    num_tokens, num_heads, experts_per_head, top_k = 32, 2, 4, 2
+    d_head, d_expert = 128, 128
+    total_experts = num_heads * experts_per_head
+
+    x = torch.randn((num_tokens, num_heads, d_head), dtype=torch.bfloat16, device=device)
+    probs = torch.softmax(torch.randn((num_heads, num_tokens, top_k), device=device), dim=-1)
+    indices = torch.randint(0, experts_per_head, (num_heads, num_tokens, top_k), dtype=torch.int64, device=device)
+
+    gu_base = torch.randn((total_experts, 2 * d_expert, d_head), dtype=torch.bfloat16, device=device) * 0.05
+    dn_base = torch.randn((total_experts, d_head, d_expert), dtype=torch.bfloat16, device=device) * 0.05
+    max_fp8 = torch.finfo(torch.float8_e4m3fn).max
+    gu_s_contig = (gu_base.float().abs().amax(dim=-1).clamp(min=1e-6) / max_fp8).float()
+    dn_s_contig = (dn_base.float().abs().amax(dim=-1).clamp(min=1e-6) / max_fp8).float()
+    w_gu = (gu_base.float() / gu_s_contig.unsqueeze(-1)).clamp(-max_fp8, max_fp8).to(torch.float8_e4m3fn)
+    w_dn = (dn_base.float() / dn_s_contig.unsqueeze(-1)).clamp(-max_fp8, max_fp8).to(torch.float8_e4m3fn)
+
+    gu_backing = torch.zeros((2 * d_expert * 2 + 5, total_experts * 2 + 3), dtype=torch.float32, device=device)
+    gu_scale_view = gu_backing[3 : 3 + 2 * d_expert * 2 : 2, 1 : 1 + total_experts * 2 : 2].t()
+    gu_scale_view.copy_(gu_s_contig)
+    assert gu_scale_view.storage_offset() > 0
+    assert not gu_scale_view.is_contiguous()
+
+    dn_backing = torch.zeros((d_head * 2 + 7, total_experts * 2 + 5), dtype=torch.float32, device=device)
+    dn_scale_view = dn_backing[5 : 5 + d_head * 2 : 2, 2 : 2 + total_experts * 2 : 2].t()
+    dn_scale_view.copy_(dn_s_contig)
+    assert dn_scale_view.storage_offset() > 0
+    assert not dn_scale_view.is_contiguous()
+
+    w_gu_pad = torch.empty((total_experts * 2 + 1, 2 * d_expert, d_head), dtype=torch.float8_e4m3fn, device=device)
+    w_gu_view = w_gu_pad[1::2]
+    w_gu_view.copy_(w_gu)
+    assert w_gu_view.storage_offset() > 0 and not w_gu_view.is_contiguous()
+
+    y_contig = routed_experts(x, probs, indices, w_gu, w_dn, w_gate_up_scale=gu_s_contig, w_down_scale=dn_s_contig)
+    y_strided = routed_experts(
+        x, probs, indices, w_gu_view, w_dn, w_gate_up_scale=gu_scale_view, w_down_scale=dn_scale_view
+    )
+    torch.testing.assert_close(y_strided, y_contig, atol=0, rtol=0)
+
+    complex_idx = indices.to(torch.complex64)
+    with pytest.raises(ValueError, match="integer tensor"):
+        routed_experts(x, probs, complex_idx, w_gu, w_dn, w_gate_up_scale=gu_s_contig, w_down_scale=dn_s_contig)
+
+    bad_probs = torch.ones((num_heads, num_tokens, experts_per_head + 1), device=device)
+    bad_idx = torch.zeros((num_heads, num_tokens, experts_per_head + 1), dtype=torch.int64, device=device)
+    with pytest.raises(ValueError, match="cannot exceed experts per head"):
+        routed_experts(x, bad_probs, bad_idx, w_gu, w_dn, w_gate_up_scale=gu_s_contig, w_down_scale=dn_s_contig)
+
+
+@hardware_test(res=_CUDA_FP8, num_cards=1)
+def test_fp8_routed_kernels_accept_narrow_uint8_and_int8_ids():
+    """Verify uint8 [0..255] with 256 experts and int8 [0..127] with 128 experts match int64."""
+    from vllm_omni.diffusion.models.magi2.layers.cuda.moe_kernels import routed_experts
+
+    device = torch.device("cuda:0")
+    if not kernels._device_supports_fp8_e4m3(device):
+        pytest.skip("FP8 Triton routed kernels require CUDA SM89+")
+    torch.manual_seed(19)
+    num_tokens, num_heads, top_k, d_head, d_expert = 16, 1, 2, 128, 128
+    x = torch.randn((num_tokens, num_heads, d_head), dtype=torch.bfloat16, device=device)
+    probs = torch.full((num_heads, num_tokens, top_k), 0.5, dtype=torch.float32, device=device)
+
+    for experts_per_head, idx_dtype, valid_vals in (
+        (256, torch.uint8, [0, 1, 127, 255]),
+        (128, torch.int8, [0, 1, 63, 127]),
+    ):
+        w_gu = torch.ones((experts_per_head, 2 * d_expert, d_head), dtype=torch.bfloat16, device=device).to(
+            torch.float8_e4m3fn
+        )
+        w_dn = torch.ones((experts_per_head, d_head, d_expert), dtype=torch.bfloat16, device=device).to(
+            torch.float8_e4m3fn
+        )
+        gu_s = torch.full((experts_per_head, 2 * d_expert), 0.01, dtype=torch.float32, device=device)
+        dn_s = torch.full((experts_per_head, d_head), 0.01, dtype=torch.float32, device=device)
+        idx = (
+            torch.tensor(valid_vals, dtype=idx_dtype, device=device)
+            .repeat((num_tokens * top_k + len(valid_vals) - 1) // len(valid_vals))[: num_tokens * top_k]
+            .view(num_heads, num_tokens, top_k)
+        )
+        out = routed_experts(x, probs, idx, w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
+        ref = routed_experts(x, probs, idx.to(torch.int64), w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
+        torch.testing.assert_close(out, ref, atol=0, rtol=0)
