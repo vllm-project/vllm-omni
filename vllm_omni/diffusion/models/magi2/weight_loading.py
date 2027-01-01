@@ -182,6 +182,11 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
             raise ValueError("MAGI-2 offline MX text encoder requires text encoder TP1")
         if getattr(od_config, "enable_broadcast_weight_load", False):
             raise ValueError("MAGI-2 offline MX requires rank-local loading without weight broadcast")
+    if mx_text and not mx_dit:
+        from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+        if isinstance(od_config.quantization_config, ComponentQuantizationConfig):
+            _validate_mx_components(od_config.quantization_config, mx_text=True)
     online, offline = (None, "mx") if mx_dit else _quantization_mode(od_config.quantization_config)
     quantized = online or offline or mx_text
     use_npu_mx = mx_dit or (online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu())
@@ -359,8 +364,6 @@ class Magi2WeightsMixin:
 
     @staticmethod
     def supports_cpu_load_with_online_quantization(quant_config: object, device: torch.device) -> bool:
-        # The framework asks before the pipeline can inspect the checkpoint.
-        # Only the NPU loader reconciles MX options against the serialized metadata.
         if current_omni_platform.is_npu():
             from vllm_omni.quantization import resolve_component_quant_config
 
@@ -478,7 +481,12 @@ def load_mxfp8_bank(target: torch.Tensor, scales: torch.Tensor, source: torch.Te
 def resolve_mxfp_config(requested: QuantizationConfig | None, bits: int) -> QuantizationConfig:
     """Reconcile the requested precision with the serialized ModelSlim format."""
     from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
 
+    if isinstance(requested, DiffusionMXFP4Config) and (
+        requested.mxfp4_scale_alg != 0 or requested.mxfp4_recipe != "default"
+    ):
+        raise ValueError("MAGI-2 offline MX requires mxfp4_scale_alg=0 and mxfp4_recipe='default'")
     if any(
         getattr(requested, key, None)
         for key in ("ignored_layers", "require_smooth_scale", "w4a8_fallback_steps", "w4a8_fallback_layers")
@@ -491,6 +499,18 @@ def resolve_mxfp_config(requested: QuantizationConfig | None, bits: int) -> Quan
     if config is None or not getattr(config, f"is_checkpoint_{method}_serialized", False):
         raise ValueError(f"Expected serialized MAGI-2 {method} weights")
     return config
+
+
+def _validate_mx_components(requested: ComponentQuantizationConfig, *, mx_text: bool) -> None:
+    unsupported = requested.component_configs.keys() - {"transformer", "transformer.shared_experts", "text_encoder"}
+    if unsupported:
+        raise ValueError(f"Unsupported MAGI-2 offline MX component prefixes: {sorted(unsupported)}")
+    if "text_encoder" in requested.component_configs:
+        text = requested.component_configs["text_encoder"]
+        if mx_text != (text is not None):
+            raise ValueError("MAGI-2 text_encoder quantization must match the checkpoint")
+        if text is not None:
+            resolve_mxfp_config(text, 8)
 
 
 def resolve_mxfp_bits(root: Path, requested: QuantizationConfig | None) -> int:
@@ -506,15 +526,7 @@ def resolve_mxfp_bits(root: Path, requested: QuantizationConfig | None) -> int:
     if isinstance(requested, ComponentQuantizationConfig):
         if component is None:
             raise ValueError("MAGI-2 serialized checkpoint requires transformer quantization")
-        known = {"transformer", "transformer.shared_experts", "text_encoder"}
-        if any(value is not None and name not in known for name, value in requested.component_configs.items()):
-            raise ValueError("Unsupported component in MAGI-2 offline MX configuration")
-        if "text_encoder" in requested.component_configs:
-            text = requested.component_configs["text_encoder"]
-            if (root.parent / "text_encoder" / MX_DESCRIPTION).is_file() != (text is not None):
-                raise ValueError("MAGI-2 text_encoder quantization must match the checkpoint")
-            if text is not None:
-                resolve_mxfp_config(text, 8)
+        _validate_mx_components(requested, mx_text=(root.parent / "text_encoder" / MX_DESCRIPTION).is_file())
         if "transformer.shared_experts" in requested.component_configs:
             shared = requested.component_configs["transformer.shared_experts"]
             if shared is None:
@@ -532,8 +544,6 @@ def mxfp8_linear(
 
     if x.numel() == 0:
         return x.new_empty((*x.shape[:-1], weight.shape[0]))
-    # The NPU consumes E8M0 scales in pairs. Keep the checkpoint layout
-    # until execution so DLO can swap weights and scales together.
     if weight_scale.shape[1] % 2:
         weight_scale = nn.functional.pad(weight_scale, (0, 1))
         weight = nn.functional.pad(weight.view(torch.uint8), (0, 32))

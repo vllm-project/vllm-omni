@@ -49,6 +49,23 @@ def _mx_device():
         pytest.skip("MX requires Ascend A5")
 
 
+@pytest.mark.parametrize("bits", [4, 8])
+@torch.no_grad()
+def test_offline_mx_dlo_prefetch(_mx_device, tmp_path, monkeypatch, bits):
+    from tests.diffusion.models.magi2.test_magi2_offline_mx import (
+        _check_dlo_prefetch,
+        _export,
+        _model,
+        _write_checkpoint,
+    )
+    from vllm_omni.diffusion.models.magi2.layers.npu.serialized_mx import load_mxfp_weights
+
+    transformer = _model(monkeypatch, bits)
+    _write_checkpoint(tmp_path, bits, _export(transformer, bits))
+    load_mxfp_weights(transformer, tmp_path, bits)
+    _check_dlo_prefetch(transformer, torch.device("npu", torch.npu.current_device()))
+
+
 @pytest.mark.parametrize("fp4", [False, True])
 @torch.inference_mode()
 def test_mx_expert_weight_bytes(_mx_device, fp4):

@@ -682,8 +682,6 @@ class Magi2VideoPipeline(
                 if (text_path / MX_DESCRIPTION).is_file():
                     from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
-                    # A global MXFP4 selection describes the routed experts. Both
-                    # exports contain a separately calibrated MXFP8 text encoder.
                     requested = od_config.quantization_config
                     text_config = (
                         requested.resolve("text_encoder")
@@ -793,7 +791,6 @@ class Magi2VideoPipeline(
         if self._offline_mx_bits is not None:
             from .layers.npu.serialized_mx import load_mxfp_weights
 
-            # DLO inventories the final rank-local buffers after this call.
             loaded = load_mxfp_weights(self.transformer, base, self._offline_mx_bits)
             self._npu_mx_packed = True
         else:

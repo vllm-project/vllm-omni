@@ -11,9 +11,10 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from tests.diffusion.models.magi2.test_magi2_npu_mx import _config
+from tests.diffusion.models.magi2.test_magi2_npu_mx import mx_modules as mx_modules
 from tests.diffusion.models.magi2.test_magi2_w8a8 import _sharded_config
 from vllm_omni.diffusion.models.magi2 import modeling, weight_loading
-from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe_quant, serialized_mx
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 from vllm_omni.diffusion.models.magi2.pipeline import Magi2VideoPipeline
 from vllm_omni.diffusion.offloader import distributed_layerwise_backend as dlo
@@ -90,7 +91,10 @@ def _write_checkpoint(root, bits, tensors):
 
 
 @pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.usefixtures("mx_modules")
 def test_modelslim_prepack_and_rebind(tmp_path, monkeypatch, bits):
+    from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe_quant, serialized_mx
+
     model = _model(monkeypatch, bits)
     expected = set(model.state_dict())
     base = tmp_path / "base"
@@ -133,35 +137,51 @@ def test_modelslim_prepack_and_rebind(tmp_path, monkeypatch, bits):
         assert packed.is_contiguous() and not packed.is_inference()
         assert torch.equal(packed.view(torch.uint8).transpose(1, 2).flatten(2), torch.cat(parts, 1))
 
-    # CPU-only test. Record the real DLO allocation request and emulate the pinned allocator.
     def allocate(count, dtype, *, pin_memory):
         assert pin_memory
         return torch.zeros(count, dtype=dtype)
 
     monkeypatch.setattr(dlo, "zeros_for_storage", allocate)
+    monkeypatch.setattr(dlo, "current_omni_platform", torch.cpu)
+    _check_dlo_prefetch(model, torch.device("cpu"))
+
+
+@torch.no_grad()
+def _check_dlo_prefetch(model, device):
+    from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe_quant
+
     block = model.layers[1]
-    buffers = dict(block.named_buffers())
-    shards, metadata = dlo.DistributedLayerwiseOffloadHook._shard_and_pin(
-        dict(block.named_parameters()), buffers, 1, 0, pin_memory=True
-    )
-    names = {item["name"] for items in metadata.values() for item in items}
-    for key in ("mlp.gate", "mlp.gate_scale", "mlp.fc1_scale", "attention.linear_qkv.weight_scale"):
-        assert key in names
-        buf = buffers[key]
-        assert not buf.is_inference()
-        info = next(item for item in metadata[buf.dtype] if item["name"] == key)
-        start = info["offset"]
-        assert torch.equal(shards[buf.dtype][start : start + buf.numel()], buf.flatten())
-    old = mh_moe_quant.get_mx_operands(layer)["gate_weight"]
-    layer.gate = torch.zeros_like(layer.gate)
-    layer.gate_scale = torch.zeros_like(layer.gate_scale)
-    new = mh_moe_quant.get_mx_operands(layer)["gate_weight"]
-    assert new[0] is layer.gate and new[1] is layer.gate_scale
-    assert new[0] is not old[0] and new[1] is not old[1]
+
+    def operands():
+        qkv = block.attention.linear_qkv
+        gate, scale = mh_moe_quant.get_mx_operands(block.mlp)["gate_weight"]
+        return gate, scale, block.mlp.fc1_scale, qkv.weight, qkv.weight_scale
+
+    assert all(not t.is_inference() for t in operands())
+    expected = [t.view(torch.uint8).clone() for t in operands()]
+    hook = dlo.DistributedLayerwiseOffloadHook(block, device, dp_group=None, dp_size=1, rank=0, pin_memory=True)
+    hook.initialize_hook(model.layers[0])
+    assert all(t.numel() == 0 for t in operands())
+    if device.type == "npu":
+        assert all(shard.is_pinned() for shard in hook.cpu_shards.values())
+
+    addresses = []
+    for slot in (0, 1, 0):
+        hook.prefetch_layer(slot)
+        hook._wait_for_weights(slot)
+        addresses.append(tuple(t.data_ptr() for t in operands()))
+        for tensor, reference in zip(operands(), expected, strict=True):
+            assert tensor.device == device
+            assert torch.equal(tensor.cpu().view(torch.uint8), reference)
+    assert addresses[0] == addresses[2]
+    assert all(a != b for a, b in zip(addresses[0], addresses[1], strict=True))
 
 
 @pytest.mark.parametrize("bad", ["shape", "dtype", "scale", "scheme", "shard"])
+@pytest.mark.usefixtures("mx_modules")
 def test_invalid_export(tmp_path, monkeypatch, bad):
+    from vllm_omni.diffusion.models.magi2.layers.npu import serialized_mx
+
     model = _model(monkeypatch, 4)
     tensors = _export(model, 4)
     key = f"{_MOE}.3.gate_proj.weight_scale"
@@ -198,8 +218,6 @@ def test_invalid_export(tmp_path, monkeypatch, bad):
     ],
 )
 def test_offline_dlo_placement(tmp_path, monkeypatch, override, error):
-    from tests.diffusion.models.magi2.test_magi2_npu_mx import _config
-
     base = tmp_path / "base"
     base.mkdir()
     (base / weight_loading.MX_DESCRIPTION).touch()
@@ -209,7 +227,20 @@ def test_offline_dlo_placement(tmp_path, monkeypatch, override, error):
         weight_loading.validate_base_weights(_config(monkeypatch, "npu", None, model=str(tmp_path), **override))
 
 
+@pytest.mark.parametrize("prefix", ["text_encoder", "text_encoder.model.layers.0"])
+def test_online_dit_rejects_serialized_text_opt_out(tmp_path, monkeypatch, prefix):
+    text = tmp_path / "text_encoder"
+    text.mkdir()
+    (text / weight_loading.MX_DESCRIPTION).touch()
+    spec = {"transformer": {"method": "mxfp8"}}
+    weight_loading.validate_base_weights(_config(monkeypatch, "npu", spec, model=str(tmp_path)))
+    config = _config(monkeypatch, "npu", {**spec, prefix: None}, model=str(tmp_path))
+    with pytest.raises(ValueError, match="text_encoder"):
+        weight_loading.validate_base_weights(config)
+
+
 @pytest.mark.parametrize("local_mx", [True, False])
+@pytest.mark.usefixtures("mx_modules")
 def test_mixed_checkpoint_ranks_cannot_fall_back_independently(monkeypatch, local_mx):
     from vllm_omni.diffusion.models.magi2 import attention_parallel
     from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe

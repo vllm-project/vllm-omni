@@ -58,7 +58,6 @@ def allocate_experts(count: int, outputs: int, width: int, *, fp4: bool) -> tupl
     """Allocate the final D512 operand and E8M0 scale for either checkpoint format."""
     if width % _MX_GROUP_SIZE:
         raise ValueError(f"MAGI-2 MX requires K divisible by {_MX_GROUP_SIZE}")
-    # DLO rebinds the buffers outside inference mode. Keep normal tensor version counters.
     with torch.inference_mode(False):
         weight = torch.empty(count, outputs, width // (2 if fp4 else 1), dtype=torch.uint8, device="cpu")
         scale = torch.empty(count, outputs, width // _MX_GROUP_SIZE, dtype=torch.uint8, device="cpu")

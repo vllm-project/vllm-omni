@@ -123,7 +123,8 @@ def test_offline_fp8_dequantize_block128_matches_block_math():
 
 def test_offline_fp8_config_and_tp_policy_are_musa_only(monkeypatch):
     config = SimpleNamespace(is_checkpoint_fp8_serialized=True, weight_block_size=(128, 128))
-    monkeypatch.setattr(weight_loading, "current_omni_platform", SimpleNamespace(is_musa=lambda: True))
+    musa = SimpleNamespace(is_musa=lambda: True, is_npu=lambda: False)
+    monkeypatch.setattr(weight_loading, "current_omni_platform", musa)
     assert weight_loading.offline_fp8_block128_enabled(config)
     assert weight_loading._quantization_mode(config) == (None, "fp8")
     assert not weight_loading.offline_fp8_block128_enabled(
@@ -135,7 +136,7 @@ def test_offline_fp8_config_and_tp_policy_are_musa_only(monkeypatch):
     monkeypatch.setattr(weight_loading, "current_omni_platform", SimpleNamespace(is_musa=lambda: False))
     assert not weight_loading.offline_fp8_block128_enabled(config)
 
-    monkeypatch.setattr(weight_loading, "current_omni_platform", SimpleNamespace(is_musa=lambda: True))
+    monkeypatch.setattr(weight_loading, "current_omni_platform", musa)
     assert not weight_loading.Magi2WeightsMixin.supports_cpu_load_with_online_quantization(config, torch.device("cpu"))
     od_config = SimpleNamespace(
         parallel_config=DiffusionParallelConfig(tensor_parallel_size=2, data_parallel_size=1),

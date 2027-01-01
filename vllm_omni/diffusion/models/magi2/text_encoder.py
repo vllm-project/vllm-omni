@@ -168,8 +168,6 @@ def _load_mxfp8_projections(model: nn.Module, root: Path, description: dict) -> 
     if not converted:
         raise ValueError("MAGI-2 text encoder has no MXFP8 projections in its retained layers")
 
-    # Only load retained decoder layers and the vision tower. The export also
-    # contains the language-model head, which Qwen3_5Model does not use.
     state = model.state_dict()
     for key, tensor in iter_mx_tensors(root, (f"model.{name}" for name in state)):
         name = key.removeprefix("model.")
@@ -189,8 +187,6 @@ def _load_mxfp8_text_model(root: Path, dtype: torch.dtype, requested: Quantizati
         raise ValueError("MAGI-2 text encoder requires W8A8_MXFP8 with group_size=32")
     resolve_mxfp_config(requested, 8)
     config = Qwen3_5Config.from_pretrained(root, local_files_only=True)
-    # Keep non-persistent buffers (including RoPE) on CPU. Only parameters
-    # start on meta, so the BF16 version of this 27B model is never allocated.
     with init_empty_weights(include_buffers=False):
         model = AutoModel.from_config(config, dtype=dtype, attn_implementation="sdpa")
     del model.language_model.layers[FEATURE_LAYER + 1 :]

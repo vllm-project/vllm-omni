@@ -38,7 +38,6 @@ def _experts(layer: Magi2MoELayer, prefix: str, bits: int) -> Iterator[tuple[str
             yield key + ".weight_scale", scale[i]
     del moe.W_gate_up, moe.W_down
 
-    # D512 reads the global expert first, then one expert per modality.
     for role, shared, modality in (
         ("fc1", layer.shared_gate_up_proj, layer.modality_gate_up_proj),
         ("fc2", layer.shared_down_proj, layer.modality_down_proj),
@@ -95,7 +94,6 @@ def _destinations(model: Magi2Transformer, bits: int) -> Iterator[tuple[str, tor
         if isinstance(block.mlp, Magi2MoELayer):
             yield from _experts(block.mlp, prefix + ".mlp", bits)
 
-    # The new buffers are non-persistent. Only unquantized components remain here.
     for key, target in model.state_dict().items():
         if key.endswith(".gate_up_proj.weight"):
             layer = model.get_submodule(key.removesuffix(".weight"))

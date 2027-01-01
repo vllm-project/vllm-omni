@@ -989,3 +989,39 @@ def test_quantized_checkpoint_root_and_component_policy(tmp_path, bits, monkeypa
     (base / "quant_model_description.json").write_text(json.dumps(description))
     with pytest.raises(ValueError, match="group_size"):
         resolve_mxfp_bits(base, None)
+
+
+def test_offline_mx_rejects_nested_opt_out(tmp_path):
+    from vllm_omni.diffusion.models.magi2 import weight_loading
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    description = {"group_size": 32, "model_quant_type": "W8A8_MXFP8"}
+    (tmp_path / weight_loading.MX_DESCRIPTION).write_text(json.dumps(description))
+    prefix = "transformer.block.layers.0.attention.linear_qkv"
+    config = ComponentQuantizationConfig({"transformer": DiffusionMXFP8Config(), prefix: None})
+    assert config.resolve(prefix) is None
+    with pytest.raises(ValueError, match="linear_qkv"):
+        weight_loading.resolve_mxfp_bits(tmp_path, config)
+
+
+def test_offline_mx_requires_default_mxfp4_policy(tmp_path):
+    from vllm_omni.diffusion.models.magi2 import weight_loading
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    description = {"group_size": 32, "model_quant_type": "W4A4_MXFP4"}
+    (tmp_path / weight_loading.MX_DESCRIPTION).write_text(json.dumps(description))
+
+    def mixed(alg):
+        routed = DiffusionMXFP4Config(is_checkpoint_mxfp4_serialized=True, mxfp4_scale_alg=alg)
+        return ComponentQuantizationConfig(
+            {"transformer": routed, "transformer.shared_experts": DiffusionMXFP8Config()}
+        )
+
+    assert weight_loading.resolve_mxfp_bits(tmp_path, mixed(0)) == 4
+    with pytest.raises(ValueError, match="mxfp4_scale_alg"):
+        weight_loading.resolve_mxfp_bits(tmp_path, mixed(2))
+    with pytest.raises(ValueError, match="mxfp4_recipe"):
+        weight_loading.resolve_mxfp_bits(tmp_path, DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7"))

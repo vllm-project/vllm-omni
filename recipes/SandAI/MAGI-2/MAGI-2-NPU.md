@@ -21,8 +21,11 @@ These combinations still need end-to-end validation. Start with the
 
 ## ModelSlim checkpoints
 
-For pre-quantized weights on Ascend 950, use a build with
-`Magi2VideoPipeline` and MindIE-SD support for D512 MX MHMoE and RainFusion.
+On Ascend 950, use this checkout with `Magi2VideoPipeline`, vLLM 0.36.0
+as pinned in the [NPU Dockerfile](../../../docker/Dockerfile.npu), and a
+MindIE-SD build with D512 MX MHMoE and RainFusion support. The older vLLM
+0.35.0 package lacks the KV cache planning API this checkout imports.
+
 [Mount the export](#mount-the-checkpoint) at `/models/MAGI-2` in place of the
 BF16 checkpoint. Both `base/` and `text_encoder/` should contain
 `quant_model_description.json`, `quant_model_weights.safetensors.index.json`
@@ -32,12 +35,14 @@ and the indexed shards. Keep the tokenizer, processor, codecs and
 Omit `--diffusion-quantization-config` for automatic detection. The export
 must use groups of 32. Routed experts can use W8A8 MXFP8 or W4A4 MXFP4.
 Attention, shared and modality experts and the quantized text projections
-use MXFP8 in both cases. The flags below can also check the export against
-an explicit configuration.
+use MXFP8 in both cases. An explicit configuration can validate the export
+using only `transformer`, `transformer.shared_experts` and `text_encoder`.
+The loader rejects other prefixes, including per-layer opt-outs set to
+`null`. For MXFP4, keep `mxfp4_scale_alg=0` and `mxfp4_recipe="default"`.
 
 Each worker assembles its local expert banks, attention projections and
-E8M0 scales once on CPU during initialization. Rank-local DLO then packs
-the buffers in pinned host memory for asynchronous layerwise prefetch.
+E8M0 scales once on CPU during initialization. Rank-local distributed layerwise
+offload (DLO) then packs the buffers in pinned host memory for asynchronous layerwise prefetch.
 Budget pinned memory for the full local shard. Keep `pin_cpu_memory=true`
 and `--dlo-no-use-allgather`. Omit `magi2_dlo_cache_gib` and
 `magi2_dlo_retain_resident`. Disable HSDP, weight broadcast and LoRA.
