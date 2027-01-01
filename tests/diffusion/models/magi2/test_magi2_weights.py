@@ -33,6 +33,7 @@ from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup, get_ma
 from vllm_omni.diffusion.models.magi2.pipeline import Magi2VideoPipeline, _Magi2StagedComponent
 from vllm_omni.diffusion.models.magi2.weight_loading import build_base_transformer, validate_base_weights
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.lora.capability import resolve_merged_lora_spec
 from vllm_omni.lora.request import TensorLoRARequest
 from vllm_omni.lora.weight_transfer import MergedLoRAIPCUpdateInfo, MergedLoRAIPCWeightTransferEngine
@@ -609,8 +610,51 @@ def test_load_weights_on_stubs_without_initial_weights_flag_reaches_dlo_guard(st
         Magi2VideoPipeline.load_weights(stub, ())
 
 
-@pytest.mark.parametrize("level", [0, 1, 2, 3])
-def test_magi2_sleep_only_allows_level1_and_xpu_encoder_swap_guard(monkeypatch, level):
+@pytest.mark.parametrize("level", [0, 1, 2, 3, True])
+def test_magi2_sleep_only_allows_level1_and_xpu_encoder_swap_guard(tmp_path, monkeypatch, level):
+    (tmp_path / "base").mkdir()
+    (tmp_path / "base" / "model.safetensors.index.json").write_text("{}")
+    (tmp_path / "turbo_vae").mkdir()
+    (tmp_path / "turbo_vae" / "model.safetensors").write_bytes(b"")
+    stage_cfgs = [
+        SimpleNamespace(
+            diffusion_config=SimpleNamespace(
+                model_class_name="Magi2VideoPipeline",
+                additional_config={},
+                custom_pipeline_args={},
+            )
+        ),
+        SimpleNamespace(
+            model_config=SimpleNamespace(model_arch="Magi2VideoPipeline", model=None),
+            diffusion_config=SimpleNamespace(
+                model_class_name=None,
+                additional_config={},
+                custom_pipeline_args={},
+            ),
+        ),
+        SimpleNamespace(
+            model_config=SimpleNamespace(model_arch=None, model=str(tmp_path)),
+            diffusion_config=SimpleNamespace(
+                model_class_name=None,
+                additional_config={},
+                custom_pipeline_args={},
+            ),
+        ),
+        SimpleNamespace(
+            diffusion_config=SimpleNamespace(
+                model_class_name="FluxPipeline",
+                additional_config={},
+                custom_pipeline_args={"pipeline_class": "vllm_omni.diffusion.models.magi2.pipeline.Magi2VideoPipeline"},
+            )
+        ),
+    ]
+    for stage_cfg in stage_cfgs:
+        if not isinstance(level, bool) and level == 1:
+            validate_diffusion_stage_sleep(stage_cfg, level=level)
+        else:
+            with pytest.raises(ValueError, match="sleep\\(level="):
+                validate_diffusion_stage_sleep(stage_cfg, level=level)
+
     monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
     od_config = _reload_od_config(enable_sleep_mode=True)
     model = build_base_transformer(_tiny_config(), od_config).eval()
@@ -649,7 +693,7 @@ def test_magi2_sleep_only_allows_level1_and_xpu_encoder_swap_guard(monkeypatch, 
         _kv_receive_progress=None,
         release_captured_graphs=lambda: None,
     )
-    if level == 1:
+    if not isinstance(level, bool) and level == 1:
         ack = worker.handle_sleep_task(OmniSleepTask(task_id="sleep-1", level=1))
         assert ack is not None
         assert ack.status == "SUCCESS"
@@ -667,21 +711,29 @@ def test_magi2_sleep_only_allows_level1_and_xpu_encoder_swap_guard(monkeypatch, 
         assert worker._sleep_discarded_weights is False
 
 
+@pytest.mark.parametrize(
+    ("lora_application", "with_wte"),
+    [("merged", True), ("merged", False), ("runtime", False)],
+)
 @torch.no_grad()
-def test_post_init_dense_weight_reload_fails_closed(tmp_path, monkeypatch):
+def test_post_init_dense_weight_reload_fails_closed(tmp_path, monkeypatch, lora_application, with_wte):
     monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
     oracle = _oracle()
     base_dir = tmp_path / "base"
     base_dir.mkdir()
     _checkpoint_dir(oracle, str(base_dir))
-    od_config = _reload_od_config()
+    od_config = _reload_od_config(
+        lora_application=lora_application,
+        weight_transfer_config={"backend": "omni_lora_ipc"} if with_wte else None,
+    )
     validate_base_weights(od_config)
     model = build_base_transformer(_tiny_config(), od_config).eval()
     pipeline = _pipeline(model)
     pipeline.od_config = od_config
     pipeline.checkpoint_root = str(tmp_path)
     pipeline._parallel_group = Magi2ParallelGroup(None, 1, 0)
-    prepare_model_for_weight_reload(pipeline, od_config, torch.device("cpu"))
+    if with_wte:
+        prepare_model_for_weight_reload(pipeline, od_config, torch.device("cpu"))
 
     state = oracle.state_dict()
     dense = [(f"transformer.{key}", value) for key, value in state.items() if not _is_expert_bank(key)]

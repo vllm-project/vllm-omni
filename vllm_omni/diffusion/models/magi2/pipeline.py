@@ -742,8 +742,7 @@ class Magi2VideoPipeline(
         """Load the dense tensors from ``weights`` and this rank's expert rows from the checkpoint directory."""
 
         if getattr(self, "_initial_weights_loaded", False) and (
-            getattr(self, "_omni_weight_reload_prepared", False)
-            or getattr(getattr(self, "od_config", None), "weight_transfer_config", None) is not None
+            getattr(self, "_omni_weight_reload_prepared", False) or getattr(self, "od_config", None) is not None
         ):
             raise NotImplementedError(
                 "MAGI-2 does not support post-init dense weight reload; "

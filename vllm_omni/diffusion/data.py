@@ -266,6 +266,8 @@ def validate_diffusion_sleep(
     model_class_name: str | None,
     additional_config: Mapping[str, Any],
     custom_pipeline_args: Mapping[str, Any] | None = None,
+    *,
+    level: int | None = None,
 ) -> None:
     """Reject sleep when retained DiT weights live outside the sleep allocator."""
     # Some stage configs leave pipeline selection to the worker at load time.
@@ -280,6 +282,15 @@ def validate_diffusion_sleep(
         and (custom_pipeline_args or {}).get(key, additional_config.get(key)) is True
     ):
         raise ValueError("magi2_dlo_retain_resident is incompatible with sleep mode")
+    pipeline_class = (custom_pipeline_args or {}).get("pipeline_class")
+    effective_class = (
+        pipeline_class.rsplit(".", 1)[-1] if isinstance(pipeline_class, str) and pipeline_class else model_class_name
+    )
+    if level is not None and (isinstance(level, bool) or level != 1) and effective_class == "Magi2VideoPipeline":
+        raise ValueError(
+            f"Magi2VideoPipeline does not support sleep(level={level}) because its base weights "
+            "cannot be dense-reloaded; use sleep(level=1)."
+        )
 
 
 def validate_dlo_host_registration_options(

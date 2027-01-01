@@ -2185,15 +2185,29 @@ def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, 
     return {}
 
 
-def validate_diffusion_stage_sleep(stage_cfg: Any) -> None:
+def validate_diffusion_stage_sleep(stage_cfg: Any, *, level: int | None = None) -> None:
     """Check the target stage's resolved options before pausing frontend admission."""
     config = getattr(stage_cfg, "diffusion_config", None)
     if config is None:
         config = _get_attr_or_item(stage_cfg, "engine_args")
+    model_config = getattr(stage_cfg, "model_config", None)
+    model_class_name = (
+        _get_attr_or_item(config, "model_class_name")
+        or _get_attr_or_item(model_config, "model_arch")
+        or _get_attr_or_item(config, "model_arch")
+    )
+    if model_class_name is None:
+        model_path = _get_attr_or_item(model_config, "model") or _get_attr_or_item(config, "model")
+        if isinstance(model_path, str) and model_path:
+            from vllm_omni.diffusion.utils.hf_utils import _looks_like_magi2_video
+
+            if _looks_like_magi2_video(model_path):
+                model_class_name = "Magi2VideoPipeline"
     validate_diffusion_sleep(
-        _get_attr_or_item(config, "model_class_name"),
+        model_class_name,
         _get_attr_or_item(config, "additional_config") or {},
         _get_attr_or_item(config, "custom_pipeline_args"),
+        level=level,
     )
 
 
