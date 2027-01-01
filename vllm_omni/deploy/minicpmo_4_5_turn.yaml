@@ -15,6 +15,10 @@ platforms:
     stages:
       - stage_id: 0
         enable_prefix_caching: true
+        max_num_seqs: 32
+        attention_backend: FLASH_ATTN
+        additional_config:
+          inline_tts_template: true
         hf_overrides_defaults: {}
         # Keep the turn engine's upstream kernel and compilation defaults.
         kernel_config: {}

@@ -41,7 +41,7 @@ import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from functools import cache, cached_property, partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 import torch.distributed as dist
@@ -163,6 +163,7 @@ class _ModalitySizes(list[int]):
 
     def __init__(self, counts: torch.Tensor) -> None:
         super().__init__(counts.tolist())
+        self.npu_group_counts = counts
         self.group_size = counts.to(torch.int32)
 
 
@@ -245,6 +246,12 @@ class Magi2RMSNorm(nn.Module):
         return rms_norm(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
 
 
+class _GroupedLinearMethod(Protocol):
+    def apply(
+        self, layer: Magi2GroupedLinear, x: torch.Tensor, sizes: ModalityDispatcher | list[int] | None
+    ) -> torch.Tensor: ...
+
+
 class Magi2GroupedLinear(Magi2GroupedLinear):
     """A bias-free linear with one weight per modality (``[E * out, in]``) over modality-sorted rows."""
 
@@ -269,6 +276,7 @@ class Magi2GroupedLinear(Magi2GroupedLinear):
             tp_group=tp_group or Magi2ParallelGroup(None, 1, 0),
         )
         self.num_modality = num_modality
+        self.quant_method: _GroupedLinearMethod | None = None
 
     def shard_checkpoint_weight(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
         expected = (self.num_experts * self.out_features, self.in_features)
@@ -281,6 +289,8 @@ class Magi2GroupedLinear(Magi2GroupedLinear):
     def forward(
         self, tensor: torch.Tensor, modality_dispatcher: ModalityDispatcher | list[int] | None = None
     ) -> torch.Tensor:
+        if self.quant_method is not None:
+            return self.quant_method.apply(self, tensor, modality_dispatcher)
         return grouped_projection(
             tensor, self.weight, self.num_modality, modality_dispatcher, self.parallel_mode, self.tp_group
         )
@@ -898,12 +908,15 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router.weight = nn.Parameter(torch.empty(self.router_rows, self.d_head, dtype=torch.float32))
         self.router.register_buffer("expert_bias", torch.zeros(self.router_rows, dtype=torch.float32))
         self.online_fp8 = config.online_fp8
+        self.npu_precision_mode = config.npu_precision_mode
         dtype = (
             torch.float8_e4m3fn
             if (self.online_fp8 or config.online_mxfp8 or config.offline_fp8_block128)
             else torch.bfloat16
         )
         device = "cpu" if config.stage_experts_on_cpu else None
+        if self.npu_precision_mode:
+            device = "meta"
         self.W_gate_up = nn.Parameter(
             torch.empty(local_experts, 2 * self.d_expert, self.d_head, dtype=dtype, device=device)
         )
@@ -979,10 +992,12 @@ class Magi2MultiHeadMoE(nn.Module):
             gate_up, down = dequantize_expert_banks(self, index, gate_up, down)
         return gate_up[:f].t(), gate_up[f:].t(), down.t()
 
-    def _local_experts(self, x: torch.Tensor) -> torch.Tensor:
+    def _local_experts(self, x: torch.Tensor, video_rows: int | None = None) -> torch.Tensor:
         if self.flashinfer is not None:
             if not _optimized_kernels_enabled(x):
                 raise RuntimeError("FlashInfer MAGI-2 experts require non-deterministic eager CUDA execution")
+            if self.flashinfer.protected is not None:
+                return self.flashinfer(x, video_rows=video_rows, route=self._route)
             return self.flashinfer(x)
         return self._experts(x, *self._route(x))
 
@@ -1033,9 +1048,17 @@ class Magi2MultiHeadMoE(nn.Module):
         """Weighted sum of every token's routed experts."""
 
         if self._use_routed_kernels(x):
-            from .layers.cuda.moe_kernels import routed_experts_bf16
+            from .layers.cuda.moe_kernels import routed_experts
 
-            return routed_experts_bf16(x, probs, ids, self.W_gate_up, self.W_down)
+            return routed_experts(
+                x,
+                probs,
+                ids,
+                self.W_gate_up,
+                self.W_down,
+                w_gate_up_scale=getattr(self, "W_gate_up_scale", None),
+                w_down_scale=getattr(self, "W_down_scale", None),
+            )
         if _use_musa_kernels(x) and self.head_start + self.local_heads <= self.head_stop:
             from .layers.musa.moe_ops import routed_experts
 
@@ -1058,18 +1081,29 @@ class Magi2MultiHeadMoE(nn.Module):
 
         They reorder the FP32 sums (and round fewer intermediates), so the
         result is not bit-identical to the loop. Deterministic mode
-        keeps the loop, whose arithmetic is the reference's.
+        keeps the loop, whose arithmetic is the reference's. Online FP8 scales
+        the minimum token threshold down by ``8 * local_heads`` because the
+        reference loop dequantizes each active expert individually in Python.
         """
 
+        min_tokens = _ROUTED_KERNEL_MIN_TOKENS
+        if self.online_fp8:
+            min_tokens = max(1, min_tokens // (8 * max(1, self.local_heads)))
         if (
             not _optimized_kernels_enabled(x)
-            or x.shape[0] < _ROUTED_KERNEL_MIN_TOKENS
+            or x.shape[0] < min_tokens
             or self.head_start + self.local_heads > self.head_stop
         ):
             return False
         from .layers.cuda.moe_kernels import routed_experts_supported
 
-        return routed_experts_supported(x, self.W_gate_up, self.W_down)
+        return routed_experts_supported(
+            x,
+            self.W_gate_up,
+            self.W_down,
+            getattr(self, "W_gate_up_scale", None),
+            getattr(self, "W_down_scale", None),
+        )
 
     def _experts_reference(self, x: torch.Tensor, probs: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         """The reference arithmetic: one GEMM chain per expert, routes summed in sorted order."""
@@ -1128,7 +1162,9 @@ class Magi2MultiHeadMoE(nn.Module):
         # Online FP8 needs the per-row scales applied by _expert_weights.
         return not (self.online_fp8 or self.online_mxfp8) and _use_npu_kernels(x) and self.supports_npu_experts()
 
-    def forward(self, x: torch.Tensor, split_sizes: list[int] | None = None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, split_sizes: list[int] | None = None, *, video_rows: int | None = None
+    ) -> torch.Tensor:
         rows = x.shape[0]
         heads = x.view(rows, self.tp_heads, self.d_head)
         if self.padded_heads > self.tp_heads:
@@ -1143,7 +1179,7 @@ class Magi2MultiHeadMoE(nn.Module):
             width = 128 if self.d_head % 128 == 0 else self.d_head
             exchanged = ulysses_qkv_fwd(heads.reshape(1, rows, -1, width), name, group.world_size)
             heads = exchanged.reshape(rows * group.world_size, self.local_heads, self.d_head)
-            out = self._local_experts(heads)
+            out = self._local_experts(heads, video_rows)
             return ulysses_o_rev(out.reshape(1, rows * group.world_size, -1, width), name, group.world_size).reshape(
                 rows, -1
             )
@@ -1156,7 +1192,7 @@ class Magi2MultiHeadMoE(nn.Module):
         elif heads.device.type == "xpu" and (self.online_mxfp8 or self.W_gate_up.dtype == torch.bfloat16):
             out = self._xpu_experts(heads)
         else:
-            out = self._local_experts(heads)
+            out = self._local_experts(heads, video_rows)
         if group.world_size > 1:
             out = ep_undispatch(out, group, split_sizes)
         return out[:, : self.tp_heads].reshape(rows, -1)
@@ -1200,7 +1236,14 @@ class Magi2MoELayer(nn.Module):
             from .layers.npu.mh_moe import fused_mhmoe
 
             return fused_mhmoe(self, x, ctx)
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes))
+        if self.moe_mlp.npu_precision_mode:
+            raise RuntimeError("MAGI-2 packed MX experts require the fused NPU MHMoE path")
+        if self.moe_mlp.flashinfer is not None and self.moe_mlp.flashinfer.protected is not None:
+            if not 0 <= ctx.video_rows <= ctx.valid:
+                raise ValueError("MAGI-2 video prefix extends beyond valid tokens")
+            routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes, video_rows=ctx.video_rows))
+        else:
+            routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes))
         shared = self.shared_down_proj(swiglu7_cast(self.shared_gate_up_proj(x)))
         specific = swiglu7_cast(self.modality_gate_up_proj(x, ctx.sizes))
         return routed + (shared + self.modality_down_proj(specific, ctx.sizes))

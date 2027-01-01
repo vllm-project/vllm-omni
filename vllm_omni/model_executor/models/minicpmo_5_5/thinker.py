@@ -4,6 +4,7 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import astuple, replace
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -36,11 +37,16 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
 )
 
 from .duplex.canvas import Canvas, apply_canvas_positions
-from .duplex.sampling import UnitSampler, must_end_spoken
+from .duplex.sampling import SpokenHistory, UnitSampler, must_end_spoken
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings, encode_uniform_frames
 from .graphs import UnitGraphs
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+    from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
 logger = init_logger(__name__)
 
@@ -169,6 +175,18 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     get_mamba_state_shape_from_config = MiniCPMO5_5.get_mamba_state_shape_from_config
     get_mamba_state_copy_func = MiniCPMO5_5.get_mamba_state_copy_func
     _mrope_stage_full_context = True
+
+    def create_omni_model_state(
+        self, vllm_config: VllmConfig, encoder_cache: "EncoderCache | None", device: torch.device
+    ) -> "OmniMambaHybridModelState":
+        if device.type == "npu":
+            from vllm_omni.platforms.npu.models.minicpmo_5_5_model_state import NPUMiniCPMO55ModelState
+
+            return NPUMiniCPMO55ModelState(vllm_config, self, encoder_cache, device)
+
+        from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+
+        return OmniMambaHybridModelState(vllm_config, self, encoder_cache, device)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
@@ -422,18 +440,26 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
-        history = state.generated_tokens
         if state.tools_enabled:
             decoder = self.slot_decoder
+            history = None
+            if (
+                decoder.spoken_end not in generated
+                and generated[-1] not in (sampler.listen, sampler.chunk_eos)
+                and not must_end_spoken(generated, sampler.turn_eos, options)
+            ):
+                history = SpokenHistory.for_session(state, logits)
             token = decoder.sample(logits, generated, sampler, options, generator, history)
-            if token == decoder.spoken_end or decoder.spoken_end in generated:
+            if history is None or token == decoder.spoken_end:
                 return token
         else:
             if must_end_spoken(generated, sampler.turn_eos, options):
                 return sampler.chunk_eos
+            history = SpokenHistory.for_session(state, logits)
             slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
             token = sampler.text(logits, options, history, slots, generator, self._sampling_graphs)
         if token not in sampler.controls and options.repetition_window_size:
             history.append(token)
-            del history[: -options.repetition_window_size]
+            if isinstance(history, list):
+                del history[: -options.repetition_window_size]
         return token

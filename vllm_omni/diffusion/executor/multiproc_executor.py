@@ -12,7 +12,8 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
@@ -42,14 +43,37 @@ from vllm_omni.diffusion.sched.request_scheduler import (
     uses_text_encoder_allgather,
 )
 from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
+from vllm_omni.diffusion.utils.pipeline_utils import validate_custom_pipeline_config
 from vllm_omni.diffusion.worker import WorkerProc
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms import OMNI_PLATFORM_ENV, current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _worker_platform_env(od_config: Any) -> Iterator[None]:
+    """Make spawned workers of a CPU stage resolve the host-CPU OmniPlatform.
+
+    The environment is only changed around ``Process.start()`` so other
+    stages launched from this process keep their accelerator platform.
+    """
+    if getattr(od_config, "execution_device", None) != "cpu":
+        yield
+        return
+    previous = os.environ.get(OMNI_PLATFORM_ENV)
+    os.environ[OMNI_PLATFORM_ENV] = "cpu"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(OMNI_PLATFORM_ENV, None)
+        else:
+            os.environ[OMNI_PLATFORM_ENV] = previous
+
 
 _DEQUEUE_TIMEOUT_S = 5.0
 _DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
@@ -156,6 +180,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._rpc_wave_id: int = 0
 
         num_workers = cast(int, self.od_config.num_gpus)
+        validate_custom_pipeline_config(
+            getattr(self.od_config, "custom_pipeline_args", None),
+            getattr(self.od_config, "worker_extension_cls", None),
+        )
         self.wake_events = [self._mp_context.Event() for _ in range(num_workers)]
 
         self._broadcast_mq = self._init_broadcast_queue(num_workers)
@@ -391,7 +419,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 daemon=True,
             )
             scheduler_pipe_readers.append(reader)
-            process.start()
+            if getattr(od_config, "execution_device", None) == "cpu":
+                with _worker_platform_env(od_config):
+                    process.start()
+            else:
+                process.start()
             processes.append(process)
 
         # Wait for all workers to be ready

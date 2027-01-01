@@ -240,7 +240,11 @@ two-stage group on each GPU. Pass `--api-server-count 4` to give each frontend
 two groups and a session budget of 16. Model memory settings still need to fit
 the target GPU; frontend sharding does not change them.
 
-Connections are distributed by the operating system, not by available session
+Set `--duplex-capacity-routing` to enable capacity-aware admission on Unix with
+multiple API workers and the in-process duplex backend. Existing per-owner
+budgets still apply.
+
+By default, connections are distributed by the operating system without considering session
 capacity. A frontend can reject a new session while another has free slots;
 capacity errors include `retryable: true`, so clients should back off and open
 a new connection. `/health` returning 200 does not guarantee admission capacity

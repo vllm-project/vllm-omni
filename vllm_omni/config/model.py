@@ -224,6 +224,7 @@ class OmniModelConfig(ModelConfig):
     #: Dotted class path for this stage's optional scheduler window policy.
     scheduler_window_policy: str | None = None
     supports_local_pd_rotation: bool | None = None
+    supports_parallel_graph_warmup: bool = False
 
     def compile_factors(self) -> CompileFactors:
         """Compile factors for the Omni Model config, used for the compile cache.
@@ -251,6 +252,7 @@ class OmniModelConfig(ModelConfig):
         # Window policies run in the scheduler and do not change the model graph.
         factors.pop("scheduler_window_policy", None)
         factors.pop("supports_local_pd_rotation", None)
+        factors.pop("supports_parallel_graph_warmup", None)
         return factors
 
     @property
