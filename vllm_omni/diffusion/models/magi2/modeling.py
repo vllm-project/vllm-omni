@@ -986,10 +986,12 @@ class Magi2MultiHeadMoE(nn.Module):
             gate_up, down = dequantize_expert_banks(self, index, gate_up, down)
         return gate_up[:f].t(), gate_up[f:].t(), down.t()
 
-    def _local_experts(self, x: torch.Tensor) -> torch.Tensor:
+    def _local_experts(self, x: torch.Tensor, video_rows: int | None = None) -> torch.Tensor:
         if self.flashinfer is not None:
             if not _optimized_kernels_enabled(x):
                 raise RuntimeError("FlashInfer MAGI-2 experts require non-deterministic eager CUDA execution")
+            if self.flashinfer.protected is not None:
+                return self.flashinfer(x, video_rows=video_rows, route=self._route)
             return self.flashinfer(x)
         return self._experts(x, *self._route(x))
 
@@ -1154,7 +1156,9 @@ class Magi2MultiHeadMoE(nn.Module):
         # Online FP8 needs the per-row scales applied by _expert_weights.
         return not (self.online_fp8 or self.online_mxfp8) and _use_npu_kernels(x) and self.supports_npu_experts()
 
-    def forward(self, x: torch.Tensor, split_sizes: list[int] | None = None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, split_sizes: list[int] | None = None, *, video_rows: int | None = None
+    ) -> torch.Tensor:
         rows = x.shape[0]
         heads = x.view(rows, self.tp_heads, self.d_head)
         if self.padded_heads > self.tp_heads:
@@ -1169,7 +1173,7 @@ class Magi2MultiHeadMoE(nn.Module):
             width = 128 if self.d_head % 128 == 0 else self.d_head
             exchanged = ulysses_qkv_fwd(heads.reshape(1, rows, -1, width), name, group.world_size)
             heads = exchanged.reshape(rows * group.world_size, self.local_heads, self.d_head)
-            out = self._local_experts(heads)
+            out = self._local_experts(heads, video_rows)
             return ulysses_o_rev(out.reshape(1, rows * group.world_size, -1, width), name, group.world_size).reshape(
                 rows, -1
             )
@@ -1182,7 +1186,7 @@ class Magi2MultiHeadMoE(nn.Module):
         elif heads.device.type == "xpu" and (self.online_mxfp8 or self.W_gate_up.dtype == torch.bfloat16):
             out = self._xpu_experts(heads)
         else:
-            out = self._local_experts(heads)
+            out = self._local_experts(heads, video_rows)
         if group.world_size > 1:
             out = ep_undispatch(out, group, split_sizes)
         return out[:, : self.tp_heads].reshape(rows, -1)
@@ -1228,7 +1232,12 @@ class Magi2MoELayer(nn.Module):
             return fused_mhmoe(self, x, ctx)
         if self.moe_mlp.npu_precision_mode:
             raise RuntimeError("MAGI-2 packed MX experts require the fused NPU MHMoE path")
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes))
+        if self.moe_mlp.flashinfer is not None and self.moe_mlp.flashinfer.protected is not None:
+            if not 0 <= ctx.video_rows <= ctx.valid:
+                raise ValueError("MAGI-2 video prefix extends beyond valid tokens")
+            routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes, video_rows=ctx.video_rows))
+        else:
+            routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes))
         shared = self.shared_down_proj(swiglu7_cast(self.shared_gate_up_proj(x)))
         specific = swiglu7_cast(self.modality_gate_up_proj(x, ctx.sizes))
         return routed + (shared + self.modality_down_proj(specific, ctx.sizes))
