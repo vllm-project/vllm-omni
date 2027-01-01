@@ -167,6 +167,7 @@ the local URL printed in the terminal.
 | [`Runway/Praxis-1.md`](./Runway/Praxis-1.md) | Closed-loop video/action robot policy (DROID single arm, YAM two arms): offline, OpenPI and Positronic serving | 1x NVIDIA H100 80GB |
 | [`SandAI/MAGI-2/MAGI-2-CUDA.md`](./SandAI/MAGI-2/MAGI-2-CUDA.md) | MAGI-2 serving configurations and latency by request type | 8x H100, H200, RTX PRO 6000 Blackwell Server Edition, B200 or B300 |
 | [`SandAI/MAGI-2/MAGI-2-B300.md`](./SandAI/MAGI-2/MAGI-2-B300.md) | MAGI-2 online serving and offline generation | 8x NVIDIA B300, native BF16 and Ulysses 8 |
+| [`SandAI/MAGI-2/MAGI-2-ROCm.md`](./SandAI/MAGI-2/MAGI-2-ROCm.md) | MAGI-2 online serving with AITER attention and Triton kernels | 8x AMD Instinct MI325X, native BF16 and Ulysses 8 |
 | [`SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md`](./SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | MAGI-2 BF16, W8A8-FP8 (Block-128) and W4A16 checkpoints on Moore Threads MUSA | MTT S5000 |
 | [`SandAI/MAGI-2/MAGI-2-NPU.md`](./SandAI/MAGI-2/MAGI-2-NPU.md) | MAGI-2 online serving for builds with `Magi2BasePipeline` | 8x Ascend 950DT |
 | [`SandAI/MAGI-2/MAGI-2-XPU.md`](./SandAI/MAGI-2/MAGI-2-XPU.md) | MAGI-2 T2VA with BF16 offload or online MXFP8 experts | 8x Intel® GPU D-series, 160 GB each |
