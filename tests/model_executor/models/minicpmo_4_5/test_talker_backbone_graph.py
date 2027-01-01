@@ -78,6 +78,7 @@ def test_decoder_graph_snapshot_oom_disables_only_the_bound_view(monkeypatch, mo
 def test_decoder_graph_failure_restores_written_kv_and_preserves_other_views(monkeypatch, mocker, fail_call):
     owner = talker_backbone.NativeTalkerGraphs()
     inputs, positions = torch.ones(1, 3), torch.zeros(1)
+    original_inputs = inputs.clone()
     cache = torch.arange(8, dtype=torch.float32).reshape(1, 1, 2, 4)
     original = cache.clone()
     context = SimpleNamespace(attn_metadata={})
@@ -100,6 +101,8 @@ def test_decoder_graph_failure_restores_written_kv_and_preserves_other_views(mon
         nonlocal calls
         calls += 1
         torch.testing.assert_close(cache, original)
+        torch.testing.assert_close(kwargs["inputs_embeds"], original_inputs)
+        kwargs["inputs_embeds"].add_(1)
         cache[:, :, 0].fill_(42)
         if calls == fail_call:
             raise RuntimeError("injected forward failure")
@@ -108,6 +111,7 @@ def test_decoder_graph_failure_restores_written_kv_and_preserves_other_views(mon
     assert owner.forward(failing_forward, positions, inputs) is None
     assert bucket.failed and calls == fail_call
     torch.testing.assert_close(cache, original)
+    torch.testing.assert_close(inputs, original_inputs)
     assert owner.forward(failing_forward, positions, inputs) is None
     assert calls == fail_call
 
