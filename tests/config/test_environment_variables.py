@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Drift checks for the reviewed environment-variable inventory."""
 
-import ast
 import builtins
 from pathlib import Path
 
 import pytest
 
+from tools.pre_commit.check_environment_variables import (
+    LEGACY_PUBLIC_OMNI_NAMES,
+    _environment_accesses,
+)
 from vllm_omni.config.environment_variable_inventory import (
     ENVIRONMENT_VARIABLE_INVENTORY,
     EnvironmentVariableCategory,
@@ -21,166 +24,15 @@ _INVENTORY_MODULE = _PACKAGE_ROOT / "config" / "environment_variable_inventory.p
 _REFERENCE_PAGE = _REPO_ROOT / "docs" / "configuration" / "environment_variables.md"
 
 
-def _module_string_constants(tree: ast.Module) -> dict[str, str]:
-    constants: dict[str, str] = {}
-    for statement in tree.body:
-        targets: list[ast.expr] = []
-        value: ast.expr | None = None
-        if isinstance(statement, ast.Assign):
-            targets = statement.targets
-            value = statement.value
-        elif isinstance(statement, ast.AnnAssign):
-            targets = [statement.target]
-            value = statement.value
-        if isinstance(value, ast.Constant) and isinstance(value.value, str):
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    constants[target.id] = value.value
-    return constants
-
-
-def _os_import_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
-    os_names: set[str] = set()
-    getenv_names: set[str] = set()
-    environ_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for imported in node.names:
-                if imported.name == "os":
-                    os_names.add(imported.asname or "os")
-        elif isinstance(node, ast.ImportFrom) and node.module == "os":
-            for imported in node.names:
-                if imported.name == "getenv":
-                    getenv_names.add(imported.asname or imported.name)
-                elif imported.name == "environ":
-                    environ_names.add(imported.asname or imported.name)
-    return os_names, getenv_names, environ_names
-
-
-def _is_environ(node: ast.expr, os_names: set[str], environ_names: set[str]) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id in os_names
-        and node.attr == "environ"
-    ) or (isinstance(node, ast.Name) and node.id in environ_names)
-
-
-def _environment_key_expressions(
-    node: ast.AST,
-    os_names: set[str],
-    getenv_names: set[str],
-    environ_names: set[str],
-) -> list[ast.expr]:
-    """Return key expressions used by one direct environment access."""
-    if isinstance(node, ast.Call) and node.args:
-        func = node.func
-        if (
-            isinstance(func, ast.Attribute)
-            and isinstance(func.value, ast.Name)
-            and func.value.id in os_names
-            and func.attr == "getenv"
-        ) or (isinstance(func, ast.Name) and func.id in getenv_names):
-            return [node.args[0]]
-        if (
-            isinstance(func, ast.Attribute)
-            and _is_environ(func.value, os_names, environ_names)
-            and func.attr in {"get", "pop", "setdefault"}
-        ):
-            return [node.args[0]]
-    elif isinstance(node, ast.Subscript) and _is_environ(node.value, os_names, environ_names):
-        return [node.slice]
-    elif isinstance(node, ast.Compare):
-        expressions: list[ast.expr] = []
-        left_values = [node.left, *node.comparators[:-1]]
-        for left, operator, right in zip(left_values, node.ops, node.comparators):
-            if isinstance(operator, (ast.In, ast.NotIn)) and _is_environ(right, os_names, environ_names):
-                expressions.append(left)
-        return expressions
-    return []
-
-
-def _resolve_environment_name(expression: ast.expr, constants: dict[str, str]) -> str | None:
-    value: str | None = None
-    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
-        value = expression.value
-    elif isinstance(expression, ast.Name):
-        value = constants.get(expression.id)
-    return value or None
-
-
-def _environment_wrapper_parameters(
-    tree: ast.Module,
-    os_names: set[str],
-    getenv_names: set[str],
-    environ_names: set[str],
-) -> dict[str, set[tuple[str, int | None]]]:
-    """Find local helpers that forward one parameter as an environment key."""
-    wrappers: dict[str, set[tuple[str, int | None]]] = {}
-    for function in (node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))):
-        positional = [*function.args.posonlyargs, *function.args.args]
-        parameter_indexes: dict[str, int | None] = {parameter.arg: index for index, parameter in enumerate(positional)}
-        parameter_indexes.update({parameter.arg: None for parameter in function.args.kwonlyargs})
-        forwarded: set[tuple[str, int | None]] = set()
-        for node in ast.walk(function):
-            for expression in _environment_key_expressions(node, os_names, getenv_names, environ_names):
-                if isinstance(expression, ast.Name) and expression.id in parameter_indexes:
-                    forwarded.add((expression.id, parameter_indexes[expression.id]))
-        if forwarded:
-            wrappers[function.name] = forwarded
-    return wrappers
-
-
-def _environment_accesses(path: Path) -> set[str]:
-    """Return statically resolvable names accessed through ``os``."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    constants = _module_string_constants(tree)
-    os_names, getenv_names, environ_names = _os_import_aliases(tree)
-    wrappers = _environment_wrapper_parameters(tree, os_names, getenv_names, environ_names)
-    names: set[str] = set()
-
-    for node in ast.walk(tree):
-        for expression in _environment_key_expressions(node, os_names, getenv_names, environ_names):
-            if name := _resolve_environment_name(expression, constants):
-                names.add(name)
-
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            for parameter_name, position in wrappers.get(node.func.id, set()):
-                argument = node.args[position] if position is not None and position < len(node.args) else None
-                if argument is None:
-                    argument = next(
-                        (keyword.value for keyword in node.keywords if keyword.arg == parameter_name),
-                        None,
-                    )
-                if argument is not None and (name := _resolve_environment_name(argument, constants)):
-                    names.add(name)
-
-    return names
-
-
 def test_new_public_omni_names_use_project_prefix():
     """Grandfather legacy names without allowing more prefix exceptions."""
-    legacy_public_names = {
-        "DIFFUSION_ATTENTION_BACKEND",
-        "DIFFUSION_ATTENTION_QUANT",
-        "DIFFUSION_CACHE_ADAPTER",
-        "DIFFUSION_CACHE_BACKEND",
-        "OMNI_DIFFUSION_PROMPT_EMBED_CACHE",
-        "OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE",
-        "OMNI_DIFFUSION_SESSION_STATE_MANAGER",
-        "OMNI_DIFFUSION_SESSION_STATE_MANAGER_MAX_SESSIONS",
-        "SPEAKER_MAX_UPLOADED",
-        "SPEAKER_SAMPLES_DIR",
-        "VLLM_VIDEO_ASYNC_CHUNK",
-        "VLLM_VIDEO_AUDIO_DELTA_MODE",
-    }
     public_names = {
         name
         for name, item in ENVIRONMENT_VARIABLE_INVENTORY.items()
         if item.category is EnvironmentVariableCategory.PUBLIC_OMNI
     }
 
-    assert {name for name in public_names if not name.startswith("VLLM_OMNI_")} == legacy_public_names
+    assert {name for name in public_names if not name.startswith("VLLM_OMNI_")} == LEGACY_PUBLIC_OMNI_NAMES
 
 
 def test_statically_resolvable_environment_accesses_are_classified():
