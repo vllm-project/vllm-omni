@@ -416,9 +416,11 @@ def test_stereo_channel_normalization_and_1d_splitter_validation():
     )
 
     rng = np.random.default_rng(99)
-    mono = rng.standard_normal(64000).astype(np.float32)
-    stereo_cf = np.stack([mono, mono], axis=0)  # (2, 64000) channels-first
-    stereo_cl = np.stack([mono, mono], axis=-1)  # (64000, 2) channels-last
+    ch0 = rng.standard_normal(64000).astype(np.float32)
+    ch1 = rng.standard_normal(64000).astype(np.float32) * 0.5 + 0.25
+    expected_mono = 0.5 * (ch0 + ch1)
+    stereo_cf = np.stack([ch0, ch1], axis=0)  # (2, 64000) channels-first
+    stereo_cl = np.stack([ch0, ch1], axis=-1)  # (64000, 2) channels-last
 
     # Direct splitter must reject non-1D waveforms rather than flattening channels into time.
     with pytest.raises(ValueError, match="1-D mono waveform"):
@@ -447,15 +449,18 @@ def test_stereo_channel_normalization_and_1d_splitter_validation():
     proc = object.__new__(HiggsSTT3MultiModalProcessor)
     proc.info = info
 
-    mono_out = proc._call_hf_processor("<|AUDIO|>", {"audios": [mono]}, {}, {})
+    mono_out = proc._call_hf_processor("<|AUDIO|>", {"audios": [expected_mono]}, {}, {})
+    ch0_out = proc._call_hf_processor("<|AUDIO|>", {"audios": [ch0]}, {}, {})
     assert mono_out["audio_num_chunks"].tolist() == [1]
     assert mono_out["audio_num_tokens"].tolist() == [50]
+    assert not torch.allclose(mono_out["input_features"], ch0_out["input_features"], atol=1e-3)
 
     for stereo in (stereo_cf, stereo_cl):
         parsed_items = parser.parse_mm_data({"audio": (stereo, 16000)})
         parsed_audio = parsed_items["audio"].get(0)
         parsed_arr = np.asarray(parsed_audio[0] if isinstance(parsed_audio, tuple) else parsed_audio, dtype=np.float32)
         assert parsed_arr.ndim == 1 and len(parsed_arr) == 64000
+        assert np.allclose(parsed_arr, expected_mono, atol=1e-6)
         stereo_out = proc._call_hf_processor("<|AUDIO|>", {"audios": [parsed_arr]}, {}, {})
         assert stereo_out["audio_num_chunks"].tolist() == [1]
         assert stereo_out["audio_num_tokens"].tolist() == [50]

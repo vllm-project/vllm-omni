@@ -61,6 +61,8 @@ __all__ = [
     "Audio8TTSFastARConfig",
     "Audio8TTSSlowARConfig",
     "HiggsAudioV3Config",
+    "HiggsAudio3Config",
+    "HiggsAudioEncoderConfig",
     "Mammothmoda2Config",
     "Mammothmoda2Qwen2_5_VLConfig",
     "Mammothmoda2Qwen2_5_VLTextConfig",

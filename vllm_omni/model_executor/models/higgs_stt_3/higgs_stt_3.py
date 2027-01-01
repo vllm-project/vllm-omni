@@ -703,21 +703,6 @@ class HiggsAudio3Model(nn.Module, SupportsMultiModal, SupportsPP):
             audio_num_chunks=audio_num_chunks,
         )
 
-    def embed_input_ids(
-        self,
-        input_ids: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings | None = None,
-        *,
-        is_multimodal: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        # Defer to the SupportsMultiModal default, which scatters the audio
-        # embeddings into the <|AUDIO|> positions marked by ``is_multimodal``.
-        return super().embed_input_ids(
-            input_ids,
-            multimodal_embeddings=multimodal_embeddings,
-            is_multimodal=is_multimodal,
-        )
-
     def get_language_model(self) -> nn.Module:
         return self.language_model
 
