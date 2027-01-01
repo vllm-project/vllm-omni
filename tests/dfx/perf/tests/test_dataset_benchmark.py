@@ -93,6 +93,8 @@ def _result(params):
             result.update(daily_omni_evaluated_ok=count, daily_omni_accuracy=0.8)
         else:
             result.update(
+                seed_tts_session_count=count,
+                seed_tts_request_failed=0,
                 seed_tts_content_evaluated=count,
                 seed_tts_content_error_mean=0.0,
                 seed_tts_sim_evaluated=count,
@@ -222,6 +224,30 @@ def test_incomplete_scores_fail_even_with_good_means(scenario, dataset):
 def test_metric_validity_is_required_without_performance_baselines(bad):
     result = {"mean_audio_rtf": bad, "num_audio_rtf_samples": 5}
     assert metric_coverage_errors(result, 5, {"mean_audio_rtf": "num_audio_rtf_samples"})
+
+
+def test_audio_coverage_checks_each_sweep_even_without_a_baseline(monkeypatch, pytestconfig):
+    from types import SimpleNamespace
+
+    def benchmark(*, args, num_prompt, **kwargs):
+        assert "--require-audio-coverage" not in args
+        return {"completed": num_prompt, "request_count": num_prompt, "successful_audio_requests": 1}
+
+    monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: "test-hardware")
+    params = {
+        "dataset_name": "seed-tts",
+        "num_prompts": [1, 2],
+        "max_concurrency": [1, 2],
+        "require_audio_coverage": True,
+        "baseline": {},
+    }
+    with pytest.raises(AssertionError, match="successful_audio_requests=1, expected 2"):
+        runner.test_performance_benchmark(
+            SimpleNamespace(host="localhost", port=8000, model="tts"),
+            {"test_name": "audio_sweep", "params": params},
+            pytestconfig,
+        )
 
 
 def test_finite_mean_does_not_hide_missing_measurements():

@@ -113,6 +113,10 @@ class _PinnedSlabPlan:
         return sum(self.allocations)
 
 
+class _PinnedMasterAllocationError(RuntimeError):
+    """An optional CPU master could not be pinned."""
+
+
 class _PinnedSlabAllocationError(RuntimeError):
     """A packed pinned allocation failed before any module storage changed."""
 
@@ -261,6 +265,7 @@ def _copy_groups_to_cpu(
     pin_memory: bool,
     pack_pinned: bool,
     non_blocking: bool,
+    optional_pinning: bool = False,
 ) -> list[_StorageGroup]:
     if pack_pinned and any(group.source.device.type not in {"cpu", "cuda"} for group in source_groups):
         pack_pinned = False
@@ -270,7 +275,16 @@ def _copy_groups_to_cpu(
             storage_view = _physical_storage_view(group.source)
             master = storage_view.detach() if storage_view.device.type == "cpu" else storage_view.to("cpu")
             if pin_memory and not master.is_pinned():
-                master = master.pin_memory()
+                try:
+                    master = master.pin_memory()
+                except (RuntimeError, MemoryError) as exc:
+                    if not optional_pinning or not (
+                        isinstance(exc, (MemoryError, torch.OutOfMemoryError))
+                        or "out of memory" in str(exc).lower()
+                        or "MallocHost" in str(exc)
+                    ):
+                        raise
+                    raise _PinnedMasterAllocationError from exc
             groups.append(_StorageGroup(master=master, bindings=group.bindings))
         return groups
 
@@ -463,6 +477,8 @@ class PinnedModuleStager:
         retain_device_storage: bool = False,
         include_buffers: bool = True,
         resident_weight_bytes: int = 0,
+        fallback_to_pageable: bool = False,
+        _prepared_groups: list[_StorageGroup] | None = None,
     ) -> None:
         modules = (module,) if isinstance(module, nn.Module) else tuple(module)
         if not modules or not all(isinstance(item, nn.Module) for item in modules):
@@ -477,12 +493,16 @@ class PinnedModuleStager:
         self.retain_device_storage = retain_device_storage
         self.include_buffers = include_buffers
         self.loaded = False
-        self._groups = self._snapshot_groups(
-            modules,
-            pin_memory=pin_memory,
-            pack_pinned=pin_memory and current_omni_platform.is_rocm(),
-            include_buffers=include_buffers,
-        )
+        self._offload_pending = False
+        if _prepared_groups is None:
+            _prepared_groups = self._snapshot_groups(
+                modules,
+                pin_memory=pin_memory,
+                pack_pinned=pin_memory and current_omni_platform.is_rocm(),
+                include_buffers=include_buffers,
+                fallback_to_pageable=fallback_to_pageable,
+            )
+        self._groups = _prepared_groups
         self._device_storages: list[torch.Tensor] = []
         self._resident_indices: list[int] = []
         self._resident_storages: dict[int, torch.Tensor] = {}
@@ -501,6 +521,45 @@ class PinnedModuleStager:
             )
         self._restore_masters()
 
+    @classmethod
+    def try_stage_modules(
+        cls,
+        modules: Iterable[nn.Module],
+        device: torch.device,
+        *,
+        resident_weight_bytes: int = 0,
+        mutable_buffer_modules: Iterable[nn.Module] = (),
+    ) -> dict[int, PinnedModuleStager] | None:
+        """Prepare every optional CPU master before rebinding any module."""
+        mutable_ids = {id(module) for module in mutable_buffer_modules}
+        prepared = []
+        for module in modules:
+            try:
+                groups = _copy_groups_to_cpu(
+                    _collect_source_groups((module,), include_buffers=id(module) not in mutable_ids),
+                    pin_memory=True,
+                    pack_pinned=False,
+                    non_blocking=False,
+                    optional_pinning=True,
+                )
+            except _PinnedMasterAllocationError:
+                logger.warning(
+                    "Cannot pin CPU weights for %s; using pageable model offload for this pipeline.",
+                    type(module).__name__,
+                )
+                return None
+            prepared.append((module, groups))
+        return {
+            id(module): cls(
+                module,
+                device,
+                _prepared_groups=groups,
+                include_buffers=id(module) not in mutable_ids,
+                resident_weight_bytes=resident_weight_bytes,
+            )
+            for module, groups in prepared
+        }
+
     @staticmethod
     def _snapshot_groups(
         modules: tuple[nn.Module, ...],
@@ -508,6 +567,7 @@ class PinnedModuleStager:
         pin_memory: bool,
         include_buffers: bool,
         pack_pinned: bool = False,
+        fallback_to_pageable: bool = False,
     ) -> list[_StorageGroup]:
         source_groups = _collect_source_groups(modules, include_buffers=include_buffers)
         try:
@@ -516,15 +576,14 @@ class PinnedModuleStager:
                 pin_memory=pin_memory,
                 pack_pinned=pack_pinned,
                 non_blocking=pack_pinned,
+                optional_pinning=fallback_to_pageable,
             )
+        except _PinnedMasterAllocationError:
+            logger.warning("Cannot pin CPU weights; using pageable masters for this stager.")
+            pin_memory = False
         except _PinnedSlabAllocationError:
             logger.debug("Packed pinned-host allocation failed; using separate pinned masters", exc_info=True)
-            return _copy_groups_to_cpu(
-                source_groups,
-                pin_memory=pin_memory,
-                pack_pinned=False,
-                non_blocking=False,
-            )
+        return _copy_groups_to_cpu(source_groups, pin_memory=pin_memory, pack_pinned=False, non_blocking=False)
 
     @staticmethod
     def _view(backing: torch.Tensor, binding: _TensorBinding) -> torch.Tensor:
@@ -586,6 +645,8 @@ class PinnedModuleStager:
         self._release_cache(force=True)
 
     def load(self) -> None:
+        if self._offload_pending:
+            self.offload(force_cache_release=True)
         if self.loaded:
             return
         if self._device_storages:
@@ -600,7 +661,11 @@ class PinnedModuleStager:
             # A retained cache is normally reusable by this process, but an
             # explicit flush gives external memory pressure one bounded retry.
             self._cleanup_failed_load()
-            self._resident_indices.clear()
+            if self._resident_indices:
+                logger.warning(
+                    "Disabling weight residency for this stager after a load OOM; retrying without retention."
+                )
+                self._resident_indices.clear()
             try:
                 self._load_once()
             except BaseException:
@@ -610,26 +675,19 @@ class PinnedModuleStager:
             self._cleanup_failed_load()
             raise
 
-    def offload(self) -> None:
+    def offload(self, *, force_cache_release: bool = False) -> None:
         if not self.loaded:
             return
 
-        # The module has completed on the compute stream. Synchronize once at
-        # the stage boundary, then discard device storage without any D2H copy.
-        try:
-            current_omni_platform.synchronize()
-            self._restore_masters()
-        except BaseException:
-            self._device_storages.clear()
-            self._resident_storages.clear()
-            self.loaded = False
-            self._release_cache(force=True)
-            raise
+        self._offload_pending = True
+        current_omni_platform.synchronize()
+        self._restore_masters()
+        self._offload_pending = False
         if not self.retain_device_storage:
             self._resident_storages = {index: self._device_storages[index] for index in self._resident_indices}
             self._device_storages.clear()
         self.loaded = False
-        self._release_cache()
+        self._release_cache(force=force_cache_release)
 
 
 __all__ = ["BoundedAllocatorCache", "PinnedModuleStager"]

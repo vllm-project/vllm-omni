@@ -147,7 +147,7 @@ def test_offload_plan_declared():
     assert "mllm" not in plan.on_demand_component_paths
     assert "vae" not in plan.on_demand_component_paths
     assert "transformer" in plan.resident_dit_paths
-    assert plan.block_attrs == {"transformer": ("single_stream_layers", "double_stream_layers")}
+    assert plan.block_attrs == {"transformer": ("double_stream_layers", "single_stream_layers")}
 
 
 def test_dlo_resident_layers_attach_a_residency_controller(monkeypatch):
@@ -191,7 +191,7 @@ def test_dlo_resident_layers_attach_a_residency_controller(monkeypatch):
 
     backend.enable(pipeline)
 
-    assert len(backend._resident_blocks) == 1
+    assert backend._resident_blocks == [pipeline.transformer.double_stream_layers[0]]
     assert pipeline._dlo_residency_controller is backend
 
     backend.disable()
@@ -1096,7 +1096,7 @@ def test_base_denoise_loop_brackets_the_residency_window():
     # VAE decode so the decode stage can reuse the HBM.
     assert events[0] == "load"
     assert events[-2:] == ["offload", "decode"]
-    assert set(events[1:-2]) == {"step"}
+    assert events[1:-2] == ["step"] * 4
 
 
 def test_turbo_dmd_loop_brackets_the_residency_window():

@@ -3,6 +3,11 @@
 
 """MAGI-2-specific Ascend RMSNorm and RoPE layout adapters."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -63,8 +68,10 @@ def test_npu_rmsnorm_cpu_inputs_match_native():
         pytest.param((2, 0, 3), 2, None, id="multimodal-empty-group"),
     ],
 )
-def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads, out_dtype):
+@pytest.mark.parametrize("use_bf16", [False, True])
+def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads, out_dtype, use_bf16):
     reference, adapter = _norm_pair(num_modality=len(group_sizes), out_dtype=out_dtype)
+    adapter.use_bf16_input = use_bf16
     shape = (sum(group_sizes), 64) if heads is None else (sum(group_sizes), heads, 64)
     x = torch.randn(shape, generator=torch.Generator().manual_seed(11)).to(torch.bfloat16)
     modalities = torch.cat([torch.full((size,), index, dtype=torch.int64) for index, size in enumerate(group_sizes)])
@@ -81,7 +88,8 @@ def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads
     weights = reference.weight.view(len(group_sizes), 64) + 1.0
     nonempty = [index for index, size in enumerate(group_sizes) if size]
     for call, index in zip(provider.call_args_list, nonempty, strict=True):
-        assert call.args[0].dtype == torch.float32
+        expected_dtype = torch.bfloat16 if use_bf16 and out_dtype != torch.float32 else torch.float32
+        assert call.args[0].dtype == expected_dtype
         assert call.args[0].shape[0] == group_sizes[index]
         assert call.kwargs["epsilon"] == 1e-5
         assert call.kwargs["gamma"].dtype == torch.float32
@@ -91,6 +99,30 @@ def test_real_npu_rmsnorm_matches_native(mocker, npu_runtime, group_sizes, heads
     tolerance = dict(rtol=2e-5, atol=3e-6) if out_dtype == torch.float32 else dict(rtol=1e-2, atol=2e-3)
     torch.testing.assert_close(actual.cpu(), expected, **tolerance)
     torch.testing.assert_close(adapter.weight.cpu(), reference.weight, rtol=0, atol=0)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+def test_real_npu_rmsnorm_bf16_input_flag_parity(mocker, npu_runtime):
+    """Compare BF16 and FP32 inputs on the tested NPU runtime."""
+    reference, adapter = _norm_pair(dim=64)
+    x = torch.randn(17, 64, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
+    adapter = adapter.to("npu")
+    provider = mocker.spy(npu_runtime, "npu_rms_norm")
+
+    with torch.no_grad():
+        expected = reference(x)
+
+        assert not adapter.use_bf16_input
+        flag_off = adapter(x.to("npu"))
+
+        adapter.use_bf16_input = True
+        flag_on = adapter(x.to("npu"))
+
+    assert provider.call_args_list[0].args[0].dtype == torch.float32
+    assert provider.call_args_list[-1].args[0].dtype == torch.bfloat16
+    assert torch.equal(flag_on, flag_off)
+    torch.testing.assert_close(flag_off.cpu(), expected, rtol=1e-2, atol=2e-3)
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
@@ -192,3 +224,113 @@ def test_npu_rope_cpu_inputs_use_native(mocker, interleaved):
     provider.assert_not_called()
     fallback.assert_called_once()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("enabled", [False, True], ids=["unset", "enabled"])
+def test_npu_fused_qkv_startup(npu_runtime, enabled):
+    """Import the model in a fresh interpreter because the fusion switch is read at import time."""
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        pytest.skip("requires Ascend 950")
+
+    env = os.environ.copy()
+    env.pop("PYTHONOPTIMIZE", None)
+    code = "from vllm_omni.diffusion.models.magi2 import modeling_magi2\n"
+    if enabled:
+        env["MAGI2_NORM_ROPE"] = "1"
+        code += "from vllm_omni.diffusion.models.magi2.layers.npu.norm_rope import try_fused_qkv\n"
+        code += "assert modeling_magi2.try_fused_qkv is try_fused_qkv"
+    else:
+        env.pop("MAGI2_NORM_ROPE", None)
+        code += "assert modeling_magi2.try_fused_qkv is None"
+    subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[4],
+        env=env,
+        check=True,
+        timeout=300,
+    )
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("num_modality", [1, 3])
+@torch.inference_mode()
+def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
+    """Compare the same projections against the reference with non-identity token order.
+
+    With a grid of two, output row 0 reads grouped row 3 and the last launch has one row.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.magi2 import modeling_magi2
+    from vllm_omni.diffusion.models.magi2.layers.npu import norm_rope
+
+    if not norm_rope.is_a5():
+        pytest.skip("requires Ascend 950")
+
+    gen = torch.Generator().manual_seed(42)
+    dispatcher = ModalityDispatcher(torch.tensor([2, 0, 1, 0, 2], device="npu"), 3)
+    packed = torch.randn(5, 9216, generator=gen).to(device="npu", dtype=torch.bfloat16)
+    gates = torch.randn(5, 24, generator=gen).to(packed)
+    angles = torch.randn(5, 48, generator=gen)
+    rope = torch.cat((angles.sin(), angles.cos()), dim=-1).to("npu")
+    norms = [_norm_pair(128, num_modality=num_modality, out_dtype=torch.float32)[1].to("npu") for _ in range(2)]
+    norms[1].weight.neg_()
+    attention = SimpleNamespace(
+        tp_group=SimpleNamespace(world_size=1),
+        num_heads_q=24,
+        num_heads_kv=24,
+        head_dim=128,
+        q_size=3072,
+        kv_size=3072,
+        config=SimpleNamespace(params_dtype=torch.bfloat16),
+        pre_norm=lambda x, d: x,
+        linear_g=lambda x, d: gates,
+        linear_qkv=lambda x, d: packed,
+        q_norm=norms[0],
+        k_norm=norms[1],
+    )
+
+    def project():
+        return modeling_magi2.Magi2Attention.project(attention, packed, rope, dispatcher)
+
+    monkeypatch.setattr(modeling_magi2, "try_fused_qkv", None)
+    expected = project()
+
+    def unexpected_fusion(*args, **kwargs):
+        pytest.fail("The projection must bypass the fused adapter under TP or compilation")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(modeling_magi2, "try_fused_qkv", unexpected_fusion)
+        mp.setattr(attention.tp_group, "world_size", 2)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+    with monkeypatch.context() as mp:
+        mp.setattr(modeling_magi2, "try_fused_qkv", unexpected_fusion)
+        mp.setattr(torch.compiler, "is_compiling", lambda: True)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
+    monkeypatch.setattr(modeling_magi2, "try_fused_qkv", norm_rope.try_fused_qkv)
+    with monkeypatch.context() as mp:
+        mp.setattr(norm_rope, "extract_slice", None)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+    assert norm_rope.try_fused_qkv(packed, rope[:, :48], dispatcher, *norms, packed.dtype) is None
+    assert norm_rope.try_fused_qkv(packed, rope, dispatcher, *norms, torch.float32) is None
+    strided = packed.t().contiguous().t()
+    assert norm_rope.try_fused_qkv(strided, rope, dispatcher, *norms, packed.dtype) is None
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        assert norm_rope.try_fused_qkv(packed, rope, dispatcher, *norms, packed.dtype) is None
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
+    if not norm_rope._has_ascend_triton():
+        pytest.skip("requires Triton Ascend with CANN slice intrinsics")
+    monkeypatch.setattr(dispatcher, "inverse_permute", lambda x: pytest.fail("unexpected native fallback"))
+    for limit in (norm_rope._MAX_GRID, 2):
+        monkeypatch.setattr(norm_rope, "_MAX_GRID", limit)
+        actual = project()
+        assert actual[3].shape == (5, 24, 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

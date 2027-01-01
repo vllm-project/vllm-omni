@@ -242,10 +242,10 @@ class BooguImagePipeline(CFGParallelMixin, nn.Module, ProgressBarMixin, Supports
     _vae_modules: ClassVar[list[str]] = ["vae"]
 
     _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(
-        cpu_master_dit_paths=frozenset({"transformer"}),
+        immutable_component_paths=frozenset({"transformer"}),
         encoder_component_types={"mllm": TEXT_ENCODER_COMPONENT},
         resident_dit_paths=frozenset({"transformer"}),
-        block_attrs={"transformer": ("single_stream_layers", "double_stream_layers")},
+        block_attrs={"transformer": ("double_stream_layers", "single_stream_layers")},
     )
 
     def __init__(
@@ -275,10 +275,7 @@ class BooguImagePipeline(CFGParallelMixin, nn.Module, ProgressBarMixin, Supports
         # When an offload strategy owns component placement, ``__init__`` must
         # not eagerly stage mllm/vae onto the device; the backend decides when
         # each component is resident.
-        self._managed_component_placement = resolve_offload_strategy(od_config) in (
-            OffloadStrategy.MODEL_LEVEL,
-            OffloadStrategy.LAYER_WISE,
-        )
+        self._managed_component_placement = resolve_offload_strategy(od_config) is not OffloadStrategy.NONE
 
         # See ``hub_prefetch.py`` for the transformers v5 multi-worker subfolder
         # race; prefetch the whole component set before any from_pretrained.
@@ -307,7 +304,9 @@ class BooguImagePipeline(CFGParallelMixin, nn.Module, ProgressBarMixin, Supports
             )
             rope = getattr(config.text_config, "rope_parameters", None) or {}
             if method == "fp8" and rope.get("rope_type", "default") == "default":
-                self._offload_plan = replace(self._offload_plan, cpu_master_encoder_paths=frozenset({"mllm"}))
+                self._offload_plan = replace(
+                    self._offload_plan, immutable_component_paths=frozenset({"transformer", "mllm"})
+                )
 
         self.processor = Qwen3VLProcessor.from_pretrained(
             model,

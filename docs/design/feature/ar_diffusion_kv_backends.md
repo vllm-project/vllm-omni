@@ -63,9 +63,10 @@ reset/close flags and generation position to Runner and Pipeline.
 
 `ComputePlan` provides bounded rank-local task lookup for both `CellPlan` and
 `ChunkStepPlan`. Backend-specific dependency generation and communication stay
-with the corresponding plan/executor. The chunk executor advances through the
-penultimate denoise step and yields before the interaction boundary. The runner
-keeps request preparation and Session binding rather than that advancement loop.
+with the corresponding plan/executor. The main diffusion runner owns the chunk
+executor, which advances through the penultimate denoise step and yields before
+the interaction boundary. The AR runner opts in to that grouping and keeps
+request preparation and Session binding around the whole call.
 
 `ExecutionBatch` owns ordered `BatchMember` values: request identity, computation
 position, inputs, KV view and result-row count. It checks unique members and

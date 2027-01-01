@@ -7,6 +7,15 @@ saves more device memory but adds more transfer and setup overhead.
 For the shared factory, discovery, and lifecycle contract, see the
 [CPU Offloading design](../../design/feature/offloader/README.md).
 
+## Weight backend during rollout
+
+The default diffusion weight backend is `legacy`. The CLI accepts
+`--weight-backend legacy` and its alias `--weight_backend legacy`. Python
+and stage YAML also accept `weight_backend: unified` for integration work.
+The selector alone does not install the unified loader. Keep `legacy` for
+serving until your build provides the unified implementations. Workers in
+the same process must select the same backend.
+
 ## Choose a strategy
 
 | Strategy | Device residency | Parallel scope | Guide |
@@ -40,6 +49,7 @@ higher-priority strategy is selected.
 
 | Architecture | Example models | DiT class | Model-level | Layerwise | Distributed layerwise | Layerwise block attributes |
 | --- | --- | --- | :---: | :---: | :---: | --- |
+| BooguImagePipeline | `Boogu/Boogu-Image-0.1-Base` | `BooguImageTransformer2DModel` | yes | yes | rank-local | `double_stream_layers`, `single_stream_layers` |
 | Flux2Pipeline | `black-forest-labs/FLUX.2-dev` | `Flux2Transformer2DModel` | yes | yes | — | `transformer_blocks`, `single_transformer_blocks` |
 | LongCatImagePipeline | `meituan-longcat/LongCat-Image` | `LongCatImageTransformer2DModel` | — | yes | — | `transformer_blocks`, `single_transformer_blocks` |
 | NextStep11Pipeline | `stepfun-ai/NextStep-1.1` | `NextStepModel` | — | yes | — | `layers` |

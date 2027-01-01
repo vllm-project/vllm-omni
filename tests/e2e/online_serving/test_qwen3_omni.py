@@ -7,6 +7,7 @@ E2E Online tests for Qwen3-Omni model with video input and audio output.
 
 import os
 
+import httpx
 import pytest
 
 from tests.helpers.mark import hardware_test
@@ -432,3 +433,15 @@ def test_thinker_prefix_caching_async_chunk_shared_image_prefix(omni_server, onl
     assert num_cached > 0
     assert num_cached % BLOCK_SIZE == 0
     assert num_cached < num_prompt
+
+
+@pytest.mark.core_model
+@pytest.mark.omni
+@pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="Default two-GPU CUDA deployment")
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.parametrize("omni_server", [OmniServerParams(model=_MODEL)], indirect=True, ids=["production"])
+def test_default_cuda_serves_full_thinker_context(omni_server):
+    response = httpx.get(f"http://{omni_server.host}:{omni_server.port}/v1/models", timeout=30)
+    response.raise_for_status()
+    models = {card["id"]: card for card in response.json()["data"]}
+    assert models[omni_server.model]["max_model_len"] >= 65_536

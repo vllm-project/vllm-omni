@@ -61,3 +61,42 @@ def test_rocm_ir_op_priority(
     assert priority.rms_norm == expected
     assert priority.fused_add_rms_norm == expected
     assert priority.gelu_and_mul_sparse == ["native"]
+
+
+def test_rocm_ir_op_priority_rotary_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rotary priorities ported from upstream #58838 (CUDA + ROCm/AITER).
+
+    The aiter prepend must nest inside the `uses_rope_kernel()` gate: with rope
+    off, an enabled aiter triton rotary must not leak into the priority list.
+    """
+    import vllm._aiter_ops as aiter_ops
+
+    with patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(gcnArchName="gfx942")):
+        from vllm_omni.platforms.rocm.platform import RocmOmniPlatform
+
+    def _config(custom_ops: list[str]) -> VllmConfig:
+        return VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            compilation_config=CompilationConfig(
+                backend="inductor",
+                mode=CompilationMode.NONE,
+                custom_ops=custom_ops,
+                cudagraph_mode=CUDAGraphMode.NONE,
+            ),
+        )
+
+    rope_on = _config(["+rotary_embedding"])
+    rope_off = _config(["none"])
+
+    for aiter in (False, True):
+        monkeypatch.setattr(
+            aiter_ops.rocm_aiter_ops,
+            "is_triton_rotary_embed_enabled",
+            classmethod(lambda cls, _a=aiter: _a),
+        )
+        on = RocmOmniPlatform.get_default_ir_op_priority(rope_on)
+        assert on.rotary_embedding_query_only == ["vllm_c", "native"]
+        assert on.rotary_embedding == (["aiter", "vllm_c", "native"] if aiter else ["vllm_c", "native"])
+        off = RocmOmniPlatform.get_default_ir_op_priority(rope_off)
+        assert off.rotary_embedding == ["vllm_c", "native"]
+        assert off.rotary_embedding_query_only == ["vllm_c", "native"]

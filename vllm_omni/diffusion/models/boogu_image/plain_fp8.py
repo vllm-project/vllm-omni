@@ -70,8 +70,8 @@ class PlainFloat8LinearMethod:
     """Weight-only FP8 matmul over plain ``(qdata, scale)`` parameters.
 
     Consumes ``layer.weight`` (fp8_e4m3fn) and ``layer.weight_scale``
-    (fp32, per-row) plus the layer attributes recorded by
-    :func:`unpack_float8_linear` (``weight_dtype`` / ``weight_scale_shape``)
+    (fp32, per-row) plus the layer dtype recorded by
+    :func:`unpack_float8_linear` (``weight_dtype``)
     and dequantizes with the same arithmetic torchao's ``Float8Tensor``
     runtime path uses (qdata -> fp32, broadcast-multiply by scale, cast to
     the original high-precision dtype), then runs ``F.linear``.
@@ -164,9 +164,6 @@ def unpack_float8_linear(layer: nn.Module) -> bool:
     scale_param = nn.Parameter(scale, requires_grad=False)
     for name, value in carried_attrs.items():
         setattr(weight_param, name, value)
-    # Record the scale layout shape ([out, 1]) so a future kernel-based
-    # matmul path can interpret weight_scale without touching the subclass.
-    setattr(weight_param, "weight_scale_shape", tuple(scale.shape))
     setattr(weight_param, "weight_dtype", original_dtype)
 
     layer.register_parameter("weight", weight_param)

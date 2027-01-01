@@ -174,7 +174,16 @@ def _qk_norm_rope(
     return query.to(dtype), key.to(dtype)
 
 
+def _use_native_bf16_silu(device_type: str, x_dtype: torch.dtype, y_dtype: torch.dtype) -> bool:
+    """Whether SiLU can run on `x` natively, without an FP32 round trip."""
+    return device_type == "npu" and x_dtype == y_dtype == torch.bfloat16
+
+
 def swiglu(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    if _use_native_bf16_silu(x.device.type, x.dtype, y.dtype):
+        # Native SiLU already returns BF16, so its rounding happens before the
+        # multiplication exactly as on the FP32 round-trip path.
+        return F.silu(x) * y
     return F.silu(x.float(), inplace=False).to(x.dtype) * y
 
 
@@ -1190,7 +1199,7 @@ class BooguImageTransformer2DModel(nn.Module):
         "BooguImageContextRefinerTransformerBlock",
         "BooguImageSingleStreamTransformerBlock",
     ]
-    _layerwise_offload_blocks_attrs = ["single_stream_layers", "double_stream_layers"]
+    _layerwise_offload_blocks_attrs = ["double_stream_layers", "single_stream_layers"]
     # Boundary outputs are hidden states, masks, and RoPE; each triplet is in
     # image/reference/context order so tensors sharing a sequence reuse metadata.
     # Twelve entries: 3 hidden states (dim=3), 3 masks (dim=2), then the

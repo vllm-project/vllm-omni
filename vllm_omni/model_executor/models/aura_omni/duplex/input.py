@@ -64,7 +64,8 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
     def __init__(self) -> None:
         self._buffer = bytearray()
         self._sample_rate_hz: int | None = None
-        self._frame_queue: list[str] = []
+        self._speech_frames: list[str] = []
+        self._observation_frames: list[str] = []
         self._reservations: list[AuraPcmAppendReservation] = []
         self._had_speech = False
 
@@ -72,11 +73,12 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
     def pending_byte_count(self) -> int:
         # Include retained video frame wire sizes so admission/release accounting
         # stays balanced after the mailbox releases the full append reservation.
-        return len(self._buffer) + sum(len(frame) for frame in self._frame_queue)
+        return len(self._buffer) + sum(map(len, self._speech_frames)) + sum(map(len, self._observation_frames))
 
     def clear(self) -> None:
         self._buffer.clear()
-        self._frame_queue.clear()
+        self._speech_frames.clear()
+        self._observation_frames.clear()
         self._reservations.clear()
         self._had_speech = False
 
@@ -84,7 +86,7 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         return
 
     def has_pending(self) -> bool:
-        return bool(self._buffer) or bool(self._frame_queue)
+        return bool(self._buffer or self._speech_frames or self._observation_frames)
 
     def has_reserved(self) -> bool:
         return any(reservation.active for reservation in self._reservations)
@@ -101,14 +103,19 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         fmt = payload.get("format")
         sample_rate_hz = payload.get("sample_rate_hz")
         audio = payload.get("audio")
-        frames_in = payload.get("video_frames")
-        if isinstance(frames_in, list):
-            latest = [frame for frame in frames_in if isinstance(frame, str) and frame]
+        frames = payload.get("video_frames")
+        latest = [f for f in frames if isinstance(f, str) and f][-2:] if isinstance(frames, list) else []
+        if not audio and payload.get("speech_active"):
+            return None
+        if not audio and payload.get("independent_video", payload.get("is_speech") is False):
             if latest:
-                self._frame_queue = latest[-2:]
-
+                self._observation_frames = latest
+            return None
+        if latest:
+            self._speech_frames = latest
+        if payload.get("speech_active"):
+            self._observation_frames.clear()
         if fmt != "pcm_f32le" or not isinstance(sample_rate_hz, int) or not isinstance(audio, str):
-            self._had_speech = self._had_speech or bool(payload.get("is_speech", False))
             return None
 
         try:
@@ -125,51 +132,45 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         self._had_speech = self._had_speech or bool(payload.get("is_speech", True))
         return None
 
-    def prepare_commit(
-        self,
-        *,
-        operation_id: str,
-        chunk_period_ms: int,
-    ) -> AuraPcmAppendReservation:
-        del chunk_period_ms
-        if not self._buffer and not self._frame_queue:
-            reservation = AuraPcmAppendReservation(
-                owner=self,
-                operation_id=operation_id,
-                payload=None,
-                raw=b"",
-                reserved_bytes=0,
-            )
-            self._reservations.append(reservation)
-            return reservation
+    def can_commit_observation(self) -> bool:
+        """Accept independent frames or a legacy camera turn with silent PCM."""
+        return bool(self._observation_frames or (self._buffer and self._speech_frames and not self._had_speech))
 
-        sample_rate_hz = self._sample_rate_hz or _DEFAULT_SAMPLE_RATE_HZ
+    def prepare_observation(self, *, operation_id: str, chunk_period_ms: int) -> AuraPcmAppendReservation:
+        if not self._observation_frames and self.can_commit_observation():
+            return self.prepare_commit(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+        frames, self._observation_frames = self._observation_frames, []
+        return self._reserve(operation_id, b"", frames, is_speech=False, reserved_bytes=sum(map(len, frames)))
+
+    def prepare_commit(self, *, operation_id: str, chunk_period_ms: int) -> AuraPcmAppendReservation:
+        reserved_bytes = self.pending_byte_count
         raw = bytes(self._buffer)
+        frames = self._speech_frames if raw or self._speech_frames else self._observation_frames
+        is_speech = self._had_speech
         self._buffer.clear()
-        payload: dict[str, object] = {
-            "type": "audio",
-            "audio": base64.b64encode(raw).decode("ascii") if raw else "",
-            "format": "pcm_f32le",
-            "sample_rate_hz": sample_rate_hz,
-            "final": True,
-            # Do not infer speech from non-empty PCM: vision-follow often sends
-            # 10ms zeros with is_speech=False so Stage0/1 treat it as vision-only
-            # rather than a new spoken utterance.
-            "is_speech": self._had_speech,
-            "aura_turn_commit": True,
-        }
-        video_bytes = 0
-        if self._frame_queue:
-            payload["video_frames"] = list(self._frame_queue)
-            video_bytes = sum(len(frame) for frame in self._frame_queue)
-            self._frame_queue.clear()
+        self._speech_frames = []
+        self._observation_frames = []
         self._had_speech = False
+        return self._reserve(operation_id, raw, frames, is_speech=is_speech, reserved_bytes=reserved_bytes)
+
+    def _reserve(
+        self, operation_id: str, raw: bytes, frames: list[str], *, is_speech: bool, reserved_bytes: int
+    ) -> AuraPcmAppendReservation:
+        payload: dict[str, object] | None = None
+        if raw or frames:
+            payload = {
+                "type": "audio",
+                "audio": base64.b64encode(raw).decode("ascii"),
+                "format": "pcm_f32le",
+                "sample_rate_hz": self._sample_rate_hz or _DEFAULT_SAMPLE_RATE_HZ,
+                "final": True,
+                "is_speech": is_speech,
+                "aura_turn_commit": True,
+            }
+            if frames:
+                payload["video_frames"] = frames
         reservation = AuraPcmAppendReservation(
-            owner=self,
-            operation_id=operation_id,
-            payload=payload,
-            raw=raw,
-            reserved_bytes=len(raw) + video_bytes,
+            owner=self, operation_id=operation_id, payload=payload, raw=raw, reserved_bytes=reserved_bytes
         )
         self._reservations.append(reservation)
         return reservation

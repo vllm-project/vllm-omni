@@ -97,6 +97,40 @@ def _reference(tokenizer, mels, lengths):
     return tokenizer.quantizer.encode(hidden), lengths
 
 
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+@torch.inference_mode()
+def test_joint_reference_graph_replays_owned_tokens_speaker_and_prompt():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_audio_graph import NormalizedReferenceCudaGraph
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import reference_dsp_waveforms
+
+    device = torch.device("cuda:0")
+    cfg = _config()
+    speaker = SpeakerCudaGraph(CampplusTorch(_Speaker(), device), cfg)
+    tokenizer = S3CudaGraph(_tokenizer(device), cfg)
+    combined = NormalizedReferenceCudaGraph(tokenizer, speaker, 24000, 2)
+    assert combined.accepts(2, 24000)
+    assert not combined.accepts(2, 12000) and not combined.accepts(3, 24000)
+    wave = torch.randn(2, 24000, device=device)
+    saved = []
+    for offset in (0, 70, 130):
+        samples = wave.roll(offset, dims=1)
+        mel, lengths, fbank, prompt = reference_dsp_waveforms(samples)
+        codes, _ = tokenizer(mel, lengths)
+        embedding = speaker.encode_batch(fbank)
+        other = torch.cuda.Stream(device=device)
+        other.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(other):
+            got = combined(samples)
+        torch.cuda.current_stream(device).wait_stream(other)
+        saved.append((got, (codes.clone(), embedding.clone(), prompt.clone())))
+    assert combined.graph.get_cumulative_stats()["graph_hits"] >= 1
+    assert combined.graph.get_cumulative_stats()["num_graphs"] == 1
+    for got, expected in saved:
+        for actual, reference in zip(got, expected, strict=True):
+            torch.testing.assert_close(actual, reference)
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize("core_device", ["cpu", "cuda"])
 def test_facade_preserves_cpu_tokenizer(core_device, mocker):
@@ -136,7 +170,7 @@ def test_rejects_unknown_encoder():
         S3CudaGraph(tokenizer, _config())
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
 def test_replay_keeps_reference_tokens_owned_and_respects_shape_cap():
@@ -169,3 +203,247 @@ def test_replay_keeps_reference_tokens_owned_and_respects_shape_cap():
         assert wrapper.graph.get_cumulative_stats()["graph_hits"] == hits
     finally:
         torch.backends.cudnn.allow_tf32 = original
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA reference DSP")
+def test_normalized_cuda_reference_frontend_matches_cpu_for_each_utterance(tmp_path):
+    import soundfile as sf
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import (
+        read_normalized_references,
+        reference_dsp_24k,
+    )
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import StepAudio2Token2WavCore
+
+    keys = []
+    signal = torch.randn(24011, generator=torch.Generator().manual_seed(193)) * 0.15
+    for i, wave in enumerate((signal, signal * 0.001, torch.zeros_like(signal))):
+        path = str(tmp_path / f"voice-{i}.wav")
+        sf.write(path, wave.numpy(), 24000, subtype="PCM_16")
+        keys.append((f"runtime-ref-{i:024x}-24000", path))
+    assert read_normalized_references([("external", keys[0][1])]) is None
+    with torch.inference_mode():
+        mel, lengths, speaker, prompt = reference_dsp_24k(read_normalized_references(keys), torch.device("cuda"))
+    for row, (_, path) in enumerate(keys):
+        cpu_mel, cpu_lengths, cpu_speaker, cpu_prompt = StepAudio2Token2WavCore._prepare_prompt_cpu(path)
+        torch.testing.assert_close(lengths[row].cpu(), cpu_lengths[0])
+        torch.testing.assert_close(mel[row].cpu(), cpu_mel[0], rtol=1e-4, atol=2e-4)
+        torch.testing.assert_close(speaker[row].cpu(), cpu_speaker, rtol=1e-4, atol=0.002)
+        torch.testing.assert_close(prompt[row].cpu(), cpu_prompt, rtol=2e-4, atol=0.002)
+
+
+def test_runtime_pcm_wave_matches_libsndfile_and_cpu_reference(tmp_path):
+    from collections import OrderedDict
+    from hashlib import sha256
+    from unittest.mock import Mock
+
+    import numpy as np
+    import soundfile as sf
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import read_normalized_references
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
+
+    backend = Mock(spec=BatchedToken2Wav)
+    backend.speech_window = SimpleNamespace(is_cuda=True)
+    holder = SimpleNamespace(
+        backend=backend,
+        _ref_max_seconds=1.0,
+        _runtime_prompts=OrderedDict(),
+        _runtime_prompt_dir=SimpleNamespace(name=str(tmp_path)),
+    )
+    values = torch.linspace(-1.1, 1.1, 24000, dtype=torch.float32)
+    values[:8] = torch.tensor([0, 1, -1, 0.5, -0.5, 1 / 32768, -1 / 32768, 0.5 / 32768])
+    digest, entry = MiniCPMO45Code2Wav._materialize_runtime_prompt(holder, values, 24000)
+    assert digest == sha256(values.numpy().tobytes() + b"24000").hexdigest()
+    expected = tmp_path / "expected.wav"
+    sf.write(expected, values.numpy(), 24000, format="WAV")
+    with open(entry.path, "rb") as actual:
+        assert actual.read() == expected.read_bytes()
+    samples, _ = sf.read(expected, dtype="float32")
+    (result,) = read_normalized_references([(entry.cache_id, entry.path)])
+    np.testing.assert_array_equal(result.numpy(), samples)
+    sf.write(expected, samples, 16000, format="WAV")
+    assert read_normalized_references([(entry.cache_id, str(expected))]) is None
+
+
+@pytest.mark.cpu
+def test_code2wav_close_shuts_down_reference_pools(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
+
+    frontend_pool = mocker.Mock()
+    cpu_pool = mocker.Mock()
+    backend = SimpleNamespace(_reference_frontend_workers=frontend_pool, _cpu_prompt_pool=cpu_pool)
+    backend.close = lambda: BatchedToken2Wav.close(backend)
+    MiniCPMO45Code2Wav.close(SimpleNamespace(backend=backend))
+    frontend_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+    cpu_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+    assert backend._reference_frontend_workers is None
+    assert backend._cpu_prompt_pool is None
+
+
+@pytest.mark.cpu
+def test_batch_retries_an_unavailable_prefetched_reference(mocker):
+    from concurrent.futures import Future
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    backend = object.__new__(BatchedToken2Wav)
+    keys = [("a", "first.wav"), ("b", "second.wav")]
+    small = (torch.zeros(1, 8),) * 4
+    large = (torch.zeros(1, 16),) * 4
+    backend.speech_window = SimpleNamespace(device=torch.device("cuda"))
+    backend._prompt_features = {}
+    backend._cpu_prompt_futures = {key: Future() for key in keys}
+    backend._cpu_prompt_futures[keys[0]].set_result(None)
+    backend._cpu_prompt_futures[keys[1]].set_result(large)
+    core = mocker.Mock(_s3_cuda_graph=object(), _spk_model=mocker.Mock(spec=SpeakerCudaGraph))
+    core._prepare_prompt_cpu.return_value = small
+    core._prepare_prompt.return_value = (small[0], None, small[0], small[0])
+    backend._token2wav = SimpleNamespace(_core=core)
+    mocker.patch.object(BatchedToken2Wav, "_prepare_normalized_cuda_references", return_value=False)
+    backend.prepare_prompt_batch(keys, 2)
+    core._prepare_prompt_cpu.assert_called_once_with("first.wav")
+    assert set(backend._prompt_features) == set(keys)
+    assert core._prepare_prompt.call_args_list[1].kwargs["cpu_features"] is large
+    backend._reference_frontend_workers.shutdown()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("eligible", [True, False])
+def test_single_runtime_reference_uses_warmed_frontend_or_original_extractor(mocker, eligible):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    backend = object.__new__(BatchedToken2Wav)
+    backend.speech_window = torch.zeros(1)
+    backend._normalized_reference_graph = object()
+    backend._prompt_features = {}
+    backend._token2wav = mocker.Mock()
+    value = torch.tensor([1])
+    backend._token2wav._prepare_prompt.return_value = (value, None, value, value)
+    key = ("runtime-ref-example", "file.wav")
+
+    def fetch(keys):
+        assert keys == [key] and torch.get_default_dtype() == torch.float32
+        if eligible:
+            backend._store_reference(key, value, value, value)
+        return eligible
+
+    staged = mocker.patch.object(BatchedToken2Wav, "_prepare_normalized_cuda_references", side_effect=fetch)
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        output = backend.prepare_prompt(*key)
+        assert backend.prepare_prompt(*key) is output
+        assert torch.get_default_dtype() == torch.bfloat16
+    finally:
+        torch.set_default_dtype(previous)
+    staged.assert_called_once()
+    assert backend._token2wav._prepare_prompt.call_count == int(not eligible)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("hip", "max_rows", "expected"), [(None, 1, [1]), (None, 4, [1, 4]), ("test-rocm", 4, [])])
+def test_warm_reference_tokenizer_submits_distinct_shapes_on_feature_stream(mocker, hip, max_rows, expected):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import reference_dsp
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    mocker.patch.object(torch.version, "hip", hip)
+    device = torch.device("cuda")
+    feature_stream = object()
+    tokenizer = mocker.Mock()
+    tokenizer.graph.min_capture_calls = 2
+    tokenizer.submit.return_value = (None, None, feature_stream)
+    core = SimpleNamespace(_s3_cuda_graph=tokenizer, _spk_model=mocker.Mock(spec=SpeakerCudaGraph))
+    backend = SimpleNamespace(speech_window=SimpleNamespace(device=device), _token2wav=SimpleNamespace(_core=core))
+    caller = mocker.patch.object(torch.cuda, "current_stream").return_value
+    shapes = []
+
+    def extract(waves, target):
+        assert target == device and all(wave.shape == (144000,) and wave.device.type == "cpu" for wave in waves)
+        shapes.append(len(waves))
+        return len(waves), len(waves), None, None
+
+    mocker.patch.object(reference_dsp, "reference_dsp_24k", side_effect=extract)
+    BatchedToken2Wav.warm_reference_tokenizer(backend, samples=144000, max_rows=max_rows)
+    assert shapes == expected
+    assert tokenizer.submit.call_args_list == [mocker.call(n, n) for n in expected for _ in range(2)]
+    assert caller.wait_stream.call_args_list == [mocker.call(feature_stream)] * (len(expected) * 2)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA")
+@torch.inference_mode()
+def test_fp16_reference_encoders_keep_quantizer_and_shared_speaker_in_float32():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_audio_graph import NormalizedReferenceCudaGraph
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import reference_dsp_waveforms
+
+    config = _config()
+    config.model_config.stage_connector_config = {"extra": {"token2wav_cuda_fp16_reference_encoders": True}}
+    speaker = CampplusTorch(torch.nn.Sequential(torch.nn.Linear(80, 16), _Speaker()), "cuda")
+    speaker_graph = SpeakerCudaGraph(speaker, config)
+    features = torch.randn(2, 20, 80, device="cuda")
+    encoded = speaker_graph.encode_batch(features)
+    assert next(speaker.model.parameters()).dtype == torch.float32
+    assert encoded.dtype == torch.float32
+    torch.testing.assert_close(encoded, speaker_graph.fp16_encoder(features.half()).float())
+
+    tokenizer = _tokenizer("cuda")
+    s3 = S3CudaGraph(tokenizer, config)
+    mels = torch.randn(2, 128, 60, device="cuda")
+    lengths = torch.tensor([60, 52], dtype=torch.int32, device="cuda")
+    hidden, expected_lengths = s3.fp16_encoder(mels.half(), lengths)
+    codes, actual_lengths = s3(mels, lengths)
+    assert next(tokenizer.encoder.parameters()).dtype == next(tokenizer.quantizer.parameters()).dtype == torch.float32
+    torch.testing.assert_close(codes, tokenizer.quantizer.encode(hidden.float()), atol=0, rtol=0)
+    torch.testing.assert_close(actual_lengths, expected_lengths, atol=0, rtol=0)
+
+    joint = NormalizedReferenceCudaGraph(s3, speaker_graph, 24000, 2)
+    waves = torch.randn(2, 24000, device="cuda")
+    mel, length, fbank, prompt = reference_dsp_waveforms(waves)
+    expected_codes, _ = s3(mel, length)
+    expected_voice = speaker_graph.encode_batch(fbank)
+    for _ in range(joint.graph.min_capture_calls + 1):
+        actual_codes, actual_voice, actual_prompt = joint(waves)
+    assert joint.graph.get_cumulative_stats()["graph_hits"]
+    torch.testing.assert_close(actual_codes, expected_codes, rtol=0, atol=0)
+    torch.testing.assert_close(actual_voice, expected_voice)
+    torch.testing.assert_close(actual_prompt, prompt)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA reference DSP")
+@torch.inference_mode()
+def test_cold_bfloat16_startup_replays_first_singleton_reference(tmp_path):
+    import soundfile as sf
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import _reference_constants
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    device = torch.device("cuda:0")
+    cfg = _config()
+    core = SimpleNamespace(
+        _s3_cuda_graph=S3CudaGraph(_tokenizer(device), cfg),
+        _spk_model=SpeakerCudaGraph(CampplusTorch(_Speaker(), device), cfg),
+        flow=SimpleNamespace(up_rate=2),
+    )
+    backend = object.__new__(BatchedToken2Wav)
+    backend.speech_window = torch.zeros(1, device=device)
+    backend._token2wav = SimpleNamespace(_core=core)
+    backend._prompt_features = {}
+    backend._capture_reference_frontend = True
+    path = tmp_path / "reference.wav"
+    sf.write(path, torch.linspace(-0.5, 0.5, 24000).numpy(), 24000, subtype="PCM_16")
+    _reference_constants.cache_clear()
+    with set_default_torch_dtype(torch.bfloat16):
+        backend.warm_reference_tokenizer(samples=24000, max_rows=1)
+        graph = backend._normalized_reference_graph.graph
+        before = graph.get_cumulative_stats()
+        assert before["num_graphs"] == 1
+        prompt = backend.prepare_prompt("runtime-ref-singleton", str(path))
+        assert graph.get_cumulative_stats()["graph_hits"] == before["graph_hits"] + 1
+        assert prompt.mels.dtype == prompt.speaker_embedding.dtype == torch.float32
+        assert prompt.speech_tokens.numel() > 0
+        assert torch.get_default_dtype() == torch.bfloat16

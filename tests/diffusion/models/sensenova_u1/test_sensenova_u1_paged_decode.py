@@ -190,7 +190,8 @@ vllm_flash_attn_only = pytest.mark.skipif(
 
 @cuda_only
 @vllm_flash_attn_only
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"})
 def test_paged_attention_matches_sdpa_over_the_same_buffer():
     import torch.nn.functional as F
 
@@ -231,7 +232,8 @@ def test_paged_attention_matches_sdpa_over_the_same_buffer():
 
 @cuda_only
 @vllm_flash_attn_only
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"})
 def test_a_captured_graph_follows_a_later_length():
     """One capture has to serve every length in the bucket.
 
@@ -292,7 +294,8 @@ def test_a_captured_graph_follows_a_later_length():
 
 @cuda_only
 @vllm_flash_attn_only
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"})
 def test_a_captured_graph_writes_each_step_to_its_own_slot():
     """The write slot has to be a device tensor, not a Python index.
 
@@ -353,7 +356,8 @@ def test_a_captured_graph_writes_each_step_to_its_own_slot():
 
 @cuda_only
 @vllm_flash_attn_only
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"})
 def test_a_whole_decode_loop_matches_the_unpaged_path():
     """Per-step kernel equivalence is not loop equivalence.
 

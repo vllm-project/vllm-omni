@@ -47,6 +47,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniTextPrompt
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import Siglip2VisionTransformer
+from vllm_omni.platforms import current_omni_platform
 
 from . import request_layout as request_layout_utils
 from .hunyuan_image3_tokenizer import TokenizerEncodeOutput, TokenizerWrapper
@@ -396,6 +397,7 @@ class HunyuanImage3Pipeline(
     _dit_modules: ClassVar[list[str]] = ["model"]
     _encoder_modules: ClassVar[list[str]] = ["vision_model"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    vae_autocast_dtype: ClassVar[torch.dtype] = torch.float16
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -418,6 +420,9 @@ class HunyuanImage3Pipeline(
     ]
 
     def __init__(self, od_config: OmniDiffusionConfig, backbone_meta: bool = False) -> None:
+        vae_cudnn_benchmark = od_config.additional_config.get("vae_cudnn_benchmark", False)
+        if not isinstance(vae_cudnn_benchmark, bool):
+            raise ValueError("vae_cudnn_benchmark must be a boolean")
         self.hf_config = get_config(od_config.model, trust_remote_code=True, revision=od_config.revision)
         self.hf_config.cfg_distilled = _config_flag(self.hf_config, "cfg_distilled")
         self.hf_config.use_meanflow = _config_flag(self.hf_config, "use_meanflow")
@@ -436,9 +441,11 @@ class HunyuanImage3Pipeline(
             )
         ]
         quant_config = od_config.quantization_config
-        shared_group = getattr(od_config, "weight_sharing", None)
-        # The AR adapter's router contract is FP32; ordinary DiT stays unchanged.
-        shared_router_dtype = torch.float32 if shared_group is not None and shared_group.role == "consumer" else None
+        # MoE routers run in FP32 on both AR and DiT stages, matching the
+        # official Hunyuan code (``HunyuanTopKGate.wg`` uses
+        # ``dtype=torch.float32``). This also keeps the router representation
+        # identical when the backbone is shared across stages.
+        shared_router_dtype = torch.float32
         if backbone_meta:
             from vllm_omni.distributed.weight_sharing.adapters.hunyuan_image3 import validate_supported_layout
 
@@ -468,6 +475,12 @@ class HunyuanImage3Pipeline(
 
         self.vae = DistributedAutoencoderKLHunyuan.from_config(self.hf_config.vae)
         self.vae.use_spatial_tiling = self.od_config.vae_use_tiling
+        if current_omni_platform.is_cuda():
+            from .layers.nvidia.autoencoder_blocks import ResnetBlock
+
+            for block in self.vae.modules():
+                if isinstance(block, ResnetBlock):
+                    block.cudnn_benchmark = vae_cudnn_benchmark
         self._pipeline = None
         self._tkwrapper = TokenizerWrapper(od_config.model, revision=od_config.revision)
         self.image_processor = HunyuanImage3ImageProcessor(self.hf_config)
@@ -520,6 +533,21 @@ class HunyuanImage3Pipeline(
         if full_module_name.startswith("transformer."):
             return [f"model.{full_module_name[len('transformer.') :]}"]
         return []
+
+    def merged_lora_spec(self):
+        """Return the validated merged-LoRA capability contract for HunyuanImage-3."""
+        from vllm_omni.lora.capability import MergedLoRASpec
+
+        return MergedLoRASpec(
+            components=("transformer",),
+            packed_modules_mapping={
+                "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+                "gate_up_proj": ("gate_proj", "up_proj"),
+            },
+            name_aliases=self._get_diffusion_lora_name_aliases,
+            deinterleave_fused_qkv_lora_b=self._deinterleave_fused_qkv_lora_b,
+            unquantized_linear_only=True,
+        )
 
     def _deinterleave_fused_qkv_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor | None:
         """Re-order a fused ``qkv_proj`` LoRA-B from the checkpoint's
@@ -1161,7 +1189,7 @@ class HunyuanImage3Pipeline(
         if image.ndim != 5:
             raise ValueError(f"Expected image tensor with 3/4/5 dims, got shape {tuple(image.shape)}.")
 
-        with torch.autocast(device_type=self.model.device.type, dtype=torch.float16, enabled=True):
+        with torch.autocast(device_type=self.model.device.type, dtype=self.vae_autocast_dtype, enabled=True):
             vae_encode_result = self.vae.encode(image)
             if isinstance(vae_encode_result, torch.Tensor):
                 latents = vae_encode_result
@@ -2498,7 +2526,13 @@ class HunyuanImage3Pipeline(
         sigma = None
         if get_forward_context().attention_sigma_schedule:
             sigma = denoise_sigma(state.step_index, scheduler.sigmas)
-        return request_denoise_progress(state.step_index, state.total_steps, timestep, sigma=sigma)
+        return request_denoise_progress(
+            state.step_index,
+            state.total_steps,
+            timestep,
+            sigma=sigma,
+            attention_schedule_trace=state.attention_schedule_trace,
+        )
 
     def step_scheduler(
         self,
@@ -2542,7 +2576,7 @@ class HunyuanImage3Pipeline(
         if hasattr(self.vae, "ffactor_temporal"):
             latents = latents.unsqueeze(2)
 
-        with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=True):
+        with torch.autocast(device_type=self.device.type, dtype=self.vae_autocast_dtype, enabled=True):
             image = self.vae.decode(latents, return_dict=False, generator=generator)[0]
         if hasattr(self.vae, "ffactor_temporal"):
             assert image.shape[2] == 1, "image should have shape [B, C, T, H, W] and T should be 1"

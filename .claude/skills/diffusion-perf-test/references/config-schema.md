@@ -4,41 +4,32 @@ Keep the model case near its existing perf JSON rather than introducing a new
 configuration system. A benchmark row is only collected if its JSON object
 matches the runner that the CI step invokes.
 
-## Two runners, one directory
+## One runner
 
-`tests/dfx/perf/tests/*.json` mixes two schemas. The split is by `benchmark_params`
-keys, not by marks, `server_type`, or endpoint:
+Performance cases use `run_benchmark.py`. Each `benchmark_params` row sets
+`dataset_name` (omni, TTS, and OpenAI image/video generation via
+`vllm bench serve --omni`). Do not use the removed diffusion-client shape
+(`dataset` without `dataset_name`). Selection is not based on marks,
+`server_type`, or endpoint.
 
-- `benchmark_params[].dataset_name` → `run_benchmark.py` (omni / TTS / OpenAI
-  image+video generation via `vllm bench serve --omni`).
-- `benchmark_params[].dataset` **without** `dataset_name` → the legacy
-  `run_diffusion_benchmark.py` (diffusion client, usually `/v1/chat/completions`
-  or custom jsonl).
-
-`is_diffusion_perf_config()` in [tests/dfx/conftest.py](../../../../tests/dfx/conftest.py)
-implements this split. `run_benchmark.py` loads every `*.json` under the tests
-directory and then filters out diffusion-schema configs, so a legacy case is
-neither collected nor run by the new runner. When `--test-config-file` contains
-at least one filtered case, it prints what it kept:
-
-```
---test-config-file: loaded N omni/tts/generation case(s); skipped M remaining diffusion case(s) (chat completions / custom jsonl)
-```
+`run_benchmark.py` loads the committed JSON directly. Without
+`--test-config-file` it loads every `*.json` under `tests/dfx/perf/tests/`
+and prints the case count. With `--test-config-file` it loads that file and
+prints nothing.
 
 For a Qwen-Image-2.1-style image or video generation case, use
 `run_benchmark.py`. Do not set `server_type` or `task` on those cases.
 
-| | Legacy diffusion runner | Unified runner |
-|---|---|---|
-| Script | `tests/dfx/perf/scripts/run_diffusion_benchmark.py` | `tests/dfx/perf/scripts/run_benchmark.py` |
-| Result dir env | `DIFFUSION_BENCHMARK_DIR` (default `tests/dfx/perf/results`) | **`BENCHMARK_DIR`** (unset → `tests`) |
-| Underlying client | `benchmarks/diffusion/diffusion_benchmark_serving.py` subprocess | `vllm bench serve --omni` |
-| Parameter key case | kebab-case (`num-prompts`) | **snake_case** (`num_prompts`) |
-| Endpoint | implied by `task` | explicit `endpoint` |
-| Result file | `diffusion_result_{stem}_{hw}_{ts}.json` | `result_{test_name}_{hw}_{name}_{dataset}_{flow}_{n}_in{}_out{}_{ts}.json` (`{flow}` is the request rate or concurrency, `{n}` the prompt count, and `{hw}` is omitted for `H100`) |
+| | Unified runner |
+|---|---|
+| Script | `tests/dfx/perf/scripts/run_benchmark.py` |
+| Result dir env | **`BENCHMARK_DIR`** (unset → `tests`) |
+| Underlying client | `vllm bench serve --omni` |
+| Parameter key case | **snake_case** (`num_prompts`) |
+| Endpoint | explicit `endpoint` |
+| Result file | `result_{test_name}_{hw}_{name}_{dataset}_{flow}_{n}_in{}_out{}_{ts}.json` (`{flow}` is the request rate or concurrency, `{n}` the prompt count, and `{hw}` is omitted for `H100`) |
 
-The two directory env vars must not be mixed: a `DIFFUSION_BENCHMARK_DIR` step
-run through `run_benchmark.py` writes results to the wrong place, and vice versa.
+Set `BENCHMARK_DIR` for CI perf steps. `DIFFUSION_BENCHMARK_DIR` is not read by `run_benchmark.py`.
 
 ## Choose the closest existing case
 
@@ -47,7 +38,6 @@ run through `run_benchmark.py` writes results to the wrong place, and vice versa
 | Single-GPU image baseline | [test_qwen_image_21_vllm_omni.json](../../../../tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json) | `run_benchmark.py`, `/v1/images/generations`, `extra_body` size/steps; the same file's `step-execution` case adds `max-num-seqs` for a concurrency sweep |
 | Multi-GPU image (Ulysses) | same file, `ulysses-degree: 4` case | `serve_args` parallelism; `cards_4` mark |
 | Video I2V | [test_wan22_i2v_vllm_omni.json](../../../../tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json) | `dataset_name: random-mm`, `/v1/videos`, `extra_body` frames/fps/seed |
-| Legacy diffusion | [test_bagel_vllm_omni.json](../../../../tests/dfx/perf/tests/test_bagel_vllm_omni.json) | `server_type`/`task`/`dataset` kebab-case schema |
 
 Reuse these for lifecycle and interface patterns. Their resolution, steps,
 guidance, parallelism, and hardware rows are model-specific.
@@ -145,9 +135,9 @@ Keys that are excluded from the generic forwarding (`exclude_keys` in
 keys (`_OMNIINTERACT_AGGREGATE_MIN_IA_QTF1`, `_OMNIINTERACT_AGGREGATE_SUBSETS`,
 `_OMNIINTERACT_AGGREGATE_GROUP`).
 
-Some excluded keys belong to other runners. `enable_negative_prompt` is consumed
-by the legacy diffusion benchmark client, not by the unified runner; copying it
-from a legacy row has no effect here. `trust_remote_code` is excluded from the
+`enable_negative_prompt` is an unused leftover from the removed diffusion
+benchmark client; copying it from an old row has no effect here.
+`trust_remote_code` is excluded from the
 generic forwarding but is appended explicitly as `--trust-remote-code`.
 
 ## Sweep semantics
@@ -201,9 +191,11 @@ therefore does **not** by itself prove the benchmark ran; check its contents.
 1. **Wrong key case.** snake_case is required. `num-prompts`/`max-concurrency`
    produce empty sweep lists → `zip` yields nothing → **zero benchmark iterations
    run and the test still passes**.
-2. **Wrong runner/schema.** A legacy-schema config run through `run_benchmark.py`
-   (or the reverse) is skipped, pytest selects 0 tests, and the step exits 5.
-   The matching-runner regression test catches this; see
+2. **Retired schema.** `benchmark_params` must use `dataset_name`. A `dataset`
+   key without `dataset_name` is the removed diffusion-client shape.
+   `test_buildkite_perf_steps_use_matching_runner_schema` rejects that shape
+   on pipeline configs and rejects leftover `run_diffusion_benchmark.py`
+   pointers. See
    [ci-wiring.md](ci-wiring.md#validate-collection-routing-and-execution).
 3. **Missing `tokenizer`** for `dataset_name: random` → `assert tokenizer is
    not None`. A `processor/`-style tokenizer additionally logs a harmless

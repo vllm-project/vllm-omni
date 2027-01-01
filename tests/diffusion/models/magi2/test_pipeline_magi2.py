@@ -381,6 +381,10 @@ def test_native_topology_accepts_qualified_tensor_parallelism():
     _validate_native_topology(_topology_config(tensor_parallel_size=4))
 
 
+def test_native_topology_accepts_text_encoder_tensor_parallelism():
+    _validate_native_topology(_topology_config(text_encoder_tp_size=8))
+
+
 def test_native_topology_rejects_nondivisible_tensor_parallelism():
     config = _topology_config(tensor_parallel_size=3)
     with pytest.raises(ValueError, match="does not divide"):
@@ -406,6 +410,72 @@ def test_native_topology_accepts_single_device_layerwise_with_cpu_staging():
         _validate_native_topology(
             _topology_config(
                 enable_cpu_offload=True,
+                additional_config={},
+            )
+        )
+
+
+def test_native_topology_rejects_multi_worker_layerwise_without_cross_card(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_npu",
+        lambda: True,
+    )
+    with pytest.raises(ValueError, match="single-worker path unless cross-card"):
+        _validate_native_topology(
+            _topology_config(
+                enable_layerwise_offload=True,
+                sequence_parallel_size=8,
+                ulysses_degree=8,
+                additional_config={},
+            )
+        )
+
+
+def test_native_topology_accepts_multi_worker_layerwise_with_cross_card(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_npu",
+        lambda: True,
+    )
+    _validate_native_topology(
+        _topology_config(
+            enable_layerwise_offload=True,
+            mh_moe_num_head_groups=4,
+            sequence_parallel_size=8,
+            ulysses_degree=8,
+            additional_config={},
+        )
+    )
+
+
+def test_native_topology_rejects_multi_worker_layerwise_when_cross_card_degenerates(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_npu",
+        lambda: True,
+    )
+    with pytest.raises(ValueError, match="single-worker path unless cross-card"):
+        _validate_native_topology(
+            _topology_config(
+                enable_layerwise_offload=True,
+                mh_moe_num_head_groups=4,
+                sequence_parallel_size=4,
+                ulysses_degree=4,
+                additional_config={},
+            )
+        )
+
+
+def test_native_topology_rejects_multi_worker_layerwise_with_cross_card_on_cuda(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_npu",
+        lambda: False,
+    )
+    with pytest.raises(ValueError, match="single-worker path unless cross-card"):
+        _validate_native_topology(
+            _topology_config(
+                enable_layerwise_offload=True,
+                mh_moe_num_head_groups=4,
+                sequence_parallel_size=8,
+                ulysses_degree=8,
                 additional_config={},
             )
         )
@@ -592,6 +662,7 @@ class _FakeLayerwiseHook:
         self.current_slot = 0
         self.dp_size = 1
         self.rank_local_mmap = False
+        self.cpu_shards: dict[torch.dtype, torch.Tensor] = {}
         self.prefetch_layer = Mock()
         self.get_weights = Mock()
 

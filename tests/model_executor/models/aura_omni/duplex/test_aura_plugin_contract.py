@@ -44,6 +44,20 @@ def _encode_audio(audio: object, sample_rate: int, fmt: str, speed: float | None
     return "ZmFrZQ=="
 
 
+def test_aura_warmup_turn_is_spoken_pcm16() -> None:
+    plugin = load_duplex_plugin(
+        "vllm_omni.model_executor.models.aura_omni.duplex.plugin.AuraDuplexPlugin",
+        _encode_audio,
+    )
+    turn = plugin.startup_warmup_turn()
+    assert turn is not None
+    assert turn["format"] == "pcm16"
+    assert turn["sample_rate_hz"] == 16000
+    pcm = base64.b64decode(str(turn["audio"]))
+    assert len(pcm) > 16000 and len(pcm) % 2 == 0
+    assert any(pcm)
+
+
 def test_load_aura_duplex_plugin_and_sampling_arity() -> None:
     plugin = load_duplex_plugin(
         "vllm_omni.model_executor.models.aura_omni.duplex.plugin.AuraDuplexPlugin",
@@ -70,6 +84,7 @@ def test_load_aura_duplex_plugin_and_sampling_arity() -> None:
     assert caps.supports_concurrent_turn_requests is True
     assert caps.required_input_modalities == frozenset({"video"})
     assert caps.optional_input_modalities == frozenset({"audio"})
+    assert caps.drops_vad_silence_with_video is True
     assert caps.allows_video_without_audio() is True
     assert caps.validate_append_modalities(has_audio=True, has_video=False) == (
         "This duplex model requires video_frames on input_audio_buffer.append"
@@ -134,6 +149,98 @@ def test_commit_reservation_includes_video_bytes() -> None:
     commit.commit()
     assert buf.pending_byte_count == 0
     assert not buf.has_reserved()
+
+
+@pytest.mark.parametrize("observation_first", [False, True])
+def test_vision_only_commit_keeps_in_progress_speech_pcm(observation_first: bool) -> None:
+    buf = AuraPcmAppendBuffer()
+    pcm = np.zeros(1600, dtype="<f4").tobytes()
+    speech = {
+        "type": "audio",
+        "format": "pcm_f32le",
+        "sample_rate_hz": 16000,
+        "audio": base64.b64encode(pcm).decode("ascii"),
+        "is_speech": True,
+        "video_frames": ["c3BlZWNo"],
+    }
+    vision = {
+        "type": "audio",
+        "format": "pcm16",
+        "sample_rate_hz": 16000,
+        "is_speech": False,
+        "video_frames": ["dmlzaW9u"],
+    }
+    for index, payload in enumerate((vision, speech) if observation_first else (speech, vision)):
+        assert buf.prepare_append(payload, operation_id=str(index), chunk_period_ms=1000, allow_emit=False) is None
+    pending = buf.pending_byte_count
+    follow = buf.prepare_observation(operation_id="c1", chunk_period_ms=1000)
+    assert follow.byte_count == len("dmlzaW9u")
+    assert pending == buf.pending_byte_count + follow.byte_count
+    assert follow.payload is not None
+    assert follow.payload.get("is_speech") is False
+    assert follow.payload.get("video_frames") == ["dmlzaW9u"]
+    assert follow.payload.get("audio") == ""
+    assert buf.has_pending()
+    follow.commit()
+    spoken = buf.prepare_commit(operation_id="c2", chunk_period_ms=1000)
+    assert spoken.payload is not None
+    assert spoken.payload.get("is_speech") is True
+    assert spoken.payload["video_frames"] == speech["video_frames"]
+    assert base64.b64decode(str(spoken.payload["audio"])) == pcm
+    spoken.commit()
+    assert not buf.has_pending()
+
+
+@pytest.mark.parametrize("speech", [True, False])
+def test_empty_observation_only_consumes_legacy_silent_camera_input(speech: bool) -> None:
+    buf = AuraPcmAppendBuffer()
+    payload = {
+        "audio": "AAAAAA==",
+        "format": "pcm_f32le",
+        "sample_rate_hz": 16000,
+        "is_speech": speech,
+        "video_frames": ["frame"],
+    }
+    buf.prepare_append(payload, operation_id="append", chunk_period_ms=200, allow_emit=False)
+    pending = buf.pending_byte_count
+    observation = buf.prepare_observation(operation_id="camera", chunk_period_ms=200)
+    observation.commit()
+    if speech:
+        assert observation.payload is None and observation.byte_count == 0
+        assert buf.pending_byte_count == pending
+        result = buf.flush(chunk_period_ms=200)
+    else:
+        assert observation.byte_count == pending
+        result = observation.payload
+    assert result and result["is_speech"] is speech
+    assert result["audio"] == payload["audio"] and result["video_frames"] == payload["video_frames"]
+    assert not buf.has_pending()
+
+
+def test_unmarked_video_can_precede_its_pcm() -> None:
+    buf = AuraPcmAppendBuffer()
+    buf.prepare_append({"video_frames": ["A"]}, operation_id="frame", chunk_period_ms=200, allow_emit=False)
+    pcm = {"audio": "AAAAAA==", "sample_rate_hz": 16000, "format": "pcm_f32le"}
+    buf.prepare_append(pcm, operation_id="mic", chunk_period_ms=200, allow_emit=False)
+    speech = buf.flush(chunk_period_ms=200)
+    assert speech and speech["video_frames"] == ["A"] and speech["audio"] == pcm["audio"]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_speech_commit_never_takes_an_observation_frame(active: bool) -> None:
+    buf = AuraPcmAppendBuffer()
+    pcm = {"audio": "AAAAAA==", "sample_rate_hz": 16000, "format": "pcm_f32le", "is_speech": True}
+    buf.prepare_append(pcm, operation_id="mic", chunk_period_ms=200, allow_emit=False)
+    buf.prepare_append(
+        {"video_frames": ["B"], "is_speech": False, "speech_active": active},
+        operation_id="camera",
+        chunk_period_ms=200,
+        allow_emit=False,
+    )
+    speech = buf.flush(chunk_period_ms=200)
+    assert speech and speech["audio"] == pcm["audio"]
+    assert not speech.get("video_frames")
+    assert not buf.has_pending()
 
 
 def test_plan_append_commit_builds_stage0_prompt() -> None:
@@ -294,7 +401,7 @@ def test_configure_sampling_keeps_explicit_talker_limits() -> None:
             SamplingParams(max_tokens=16),
         ),
     )
-    assert unset[2].max_tokens == 240
+    assert unset[2].max_tokens == 1024
     assert unset[2].stop_token_ids == [2150]
 
 
@@ -423,8 +530,59 @@ def test_session_history_strips_oldest_silent_videos() -> None:
         history.commit_turn(SILENT_TEXT)
     kept = [message["video"] for message in history.messages if message.get("video") is not None]
     assert kept == [("clip-1",), ("clip-2",)]
-    assert not any(message.get("video") == ("clip-0",) for message in history.messages)
-    drop_session_history("hist-ut")
+
+
+def test_session_history_caps_text_rounds_without_video_overflow() -> None:
+    drop_session_history("hist-text-cap")
+    history = get_or_create_session_history("hist-text-cap")
+    history.max_conversation_rounds = 2
+    for index in range(4):
+        history.begin_user_turn(f"q{index}")
+        history.commit_turn(f"a{index}")
+    assert [message["content"] for message in history.messages] == ["q2", "a2", "q3", "a3"]
+    drop_session_history("hist-text-cap")
+
+
+@pytest.mark.parametrize(
+    ("video_limit", "cap", "remove"),
+    [(None, 32, 16), (1, 1, 1), (8, 8, 4), (45, 45, 30), (999, 45, 30), (0, 0, 0)],
+)
+def test_stage1_dispatch_respects_video_history_budget(video_limit: int | None, cap: int, remove: int) -> None:
+    from vllm.config.multimodal import MultiModalConfig
+    from vllm.exceptions import VLLMValidationError
+
+    from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
+    from vllm_omni.model_executor.models.aura_omni.qwen3_vl import AuraQwen3VLProcessingInfo
+    from vllm_omni.model_executor.stage_input_processors.aura_omni import asr2aura
+
+    mm = MultiModalConfig(limit_per_prompt={} if video_limit is None else {"video": video_limit})
+    processor = AuraQwen3VLProcessingInfo(SimpleNamespace(get_mm_config=lambda: mm))
+    config = SimpleNamespace(model_config=SimpleNamespace(multimodal_config=mm))
+    metadata = SimpleNamespace(custom_process_input_func=asr2aura, requires_multimodal_data=True)
+    source = SimpleNamespace(request_id="r0", outputs=[SimpleNamespace(text="", token_ids=[1])])
+    session_id = f"hist-limit-{video_limit}"
+    history = get_or_create_session_history(session_id)
+    try:
+        for index in range(cap + 1):
+            prompt = {
+                "additional_information": {"aura_duplex": True, "session_id": session_id, "is_speech": False},
+                "multi_modal_data": {"video": [(f"clip-{index}",)]},
+            }
+            (output,) = StageEngineCoreClientBase._call_custom_process_input(metadata, config, [source], [prompt], None)
+            videos = output["multi_modal_data"]["video"]
+            if cap == 0:
+                assert history.max_video_rounds == 0
+                with pytest.raises(VLLMValidationError, match="video"):
+                    processor.validate_num_items("video", len(videos))
+                return
+            first = remove if index == cap else 0
+            assert videos == [(f"clip-{i}",) for i in range(first, index + 1)]
+            assert output["prompt"].count("<|video_pad|>") == len(videos)
+            processor.validate_num_items("video", len(videos))
+            history.commit_turn(SILENT_TEXT)
+            assert history.retained_videos() == videos
+    finally:
+        drop_session_history(session_id)
 
 
 def test_pipeline_declares_aura_duplex_plugin() -> None:
@@ -513,12 +671,14 @@ def test_plan_partial_stage_output_hands_a_sentence_to_talker() -> None:
         request_id="req-1",
         outputs=[SimpleNamespace(cumulative_text=sentence)],
     )
+    assert AuraDuplexPlugin(_encode_audio).plan_partial_stage_output(orchestrator, 1, 0, output, req_state) is None
 
+    output.finished = True
     plan = AuraDuplexPlugin(_encode_audio).plan_partial_stage_output(orchestrator, 1, 0, output, req_state)
 
     assert plan is not None
     assert plan.close_only is False
-    assert plan.is_final_update is False
+    assert plan.is_final_update is True
     assert plan.output.text == sentence.strip()
     assert req_state.prompt["additional_information"]["aura_tts_partial"] is True
     assert AuraDuplexPlugin(_encode_audio).plan_partial_stage_output(orchestrator, 0, 0, output, req_state) is None
@@ -553,38 +713,27 @@ def _stage1_output(text: str, *, finished: bool) -> SimpleNamespace:
     )
 
 
-def test_finished_remainder_stays_resumable_until_close_sentinel() -> None:
-    """A second sentence at Stage1 finish must not be the Talker end sentinel.
+def test_multi_sentence_utterance_is_one_submit_when_stage1_finishes() -> None:
+    """CustomVoice bakes the first prefill's text and then ends.
 
-    The first sentence is already a resumable Talker request. Marking the
-    remainder ``is_final_update`` makes ``StreamingUpdate.from_request``
-    return None, which aborts that in-flight sentence before Code2Wav has a
-    full codec group.
+    Handing the first clause off early left the rest out of that prefill, so
+    playback stopped at the first comma. Wait for the whole utterance and
+    submit it once, the same way a single finished sentence already works.
     """
     orchestrator, req_state = _sentence_plan_fixture()
     plugin = AuraDuplexPlugin(_encode_audio)
     first = "我看到你身后是一个很明亮的办公室环境，天花板上能看到白色的管道和通风口，"
     full = first + "远处还有办公桌和绿植。"
     opened = plugin.plan_partial_stage_output(orchestrator, 1, 0, _stage1_output(first, finished=False), req_state)
-    assert opened is not None
-    assert opened.is_final_update is False
-    assert opened.queue_close_after is False
-    assert req_state.prompt["additional_information"]["aura_tts_close_only"] is False
+    assert opened is None
 
     tail = plugin.plan_partial_stage_output(orchestrator, 1, 0, _stage1_output(full, finished=True), req_state)
     assert tail is not None
     assert tail.close_only is False
-    assert tail.queue_close_after is True
-    assert tail.is_final_update is False
-    assert tail.output.text == "远处还有办公桌和绿植。"
-    assert req_state.prompt["additional_information"]["aura_tts_close_only"] is False
-
-    followup = plugin.partial_stage_followup(tail, req_state)
-    assert followup is not None
-    assert followup.is_final_update is True
-    assert followup.close_only is True
-    assert followup.output.text == ""
-    assert req_state.prompt["additional_information"]["aura_tts_close_only"] is True
+    assert tail.queue_close_after is False
+    assert tail.is_final_update is True
+    assert tail.output.text == full
+    assert plugin.partial_stage_followup(tail, req_state) is None
 
 
 def test_single_finished_sentence_is_one_non_resumable_submit() -> None:
@@ -599,25 +748,19 @@ def test_single_finished_sentence_is_one_non_resumable_submit() -> None:
     assert plugin.partial_stage_followup(plan, req_state) is None
 
 
-def test_empty_remainder_after_mid_gen_emit_is_one_end_sentinel() -> None:
-    """16:35/17:30: full sentence emitted mid-gen, then finish with no remainder.
-
-    The sentence is already on Talker. The finish is one close sentinel.
-    Queueing another close_only submits twice and never reaches stage 2/3.
-    """
+def test_one_sentence_still_submits_once_at_stage1_finish() -> None:
     orchestrator, req_state = _sentence_plan_fixture()
     plugin = AuraDuplexPlugin(_encode_audio)
     sentence = "我看到外面的天空呈现出灰蒙蒙的色调，光线比较昏暗，没有阳光直射，看起来像是阴天或者有雾霾。"
     opened = plugin.plan_partial_stage_output(orchestrator, 1, 0, _stage1_output(sentence, finished=False), req_state)
-    assert opened is not None
-    assert opened.close_only is False
-    assert opened.is_final_update is False
+    assert opened is None
 
     finished = plugin.plan_partial_stage_output(orchestrator, 1, 0, _stage1_output(sentence, finished=True), req_state)
     assert finished is not None
-    assert finished.close_only is True
+    assert finished.close_only is False
     assert finished.queue_close_after is False
     assert finished.is_final_update is True
+    assert finished.output.text == sentence
     assert plugin.partial_stage_followup(finished, req_state) is None
 
 
