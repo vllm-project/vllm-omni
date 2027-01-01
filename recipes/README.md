@@ -225,6 +225,7 @@ the local URL printed in the terminal.
 | [`Tencent/Hy-Nomas.md`](./Tencent/Hy-Nomas.md) | Diffusers-format text-to-video, realtime interaction, and multi-turn continuation | 1x or 2x H200 141GB |
 | [`Tencent/Hy-SimulMT.md`](./Tencent/Hy-SimulMT.md) | Batch Chinese and English speech translation and BF16 validation | H200-class GPU |
 | [`Tencent/HunyuanImage-3.0-Instruct.md`](./Tencent/HunyuanImage-3.0-Instruct.md) | DiT-only text-to-image serving and benchmark, including ModelOpt mixed FP8/NVFP4 | 4x H100/H800 80GB / 2x B200 |
+| [`Tencent/HunyuanImage-3.0-Instruct-NPU.md`](./Tencent/HunyuanImage-3.0-Instruct-NPU.md) | BF16 DiT-only text-to-image (default and Ascend FIA paged KV) and AR-only understanding with full ACL graph | 4x Ascend 910B2 64GB |
 | [`Tencent/HunyuanVideo-1.5.md`](./Tencent/HunyuanVideo-1.5.md) | Offline text-to-video (HunyuanVideo-1.5 Diffusers) | 1x Intel Arc Pro B70 32GB |
 | [`Tongyi-MAI/Z-Image-Turbo.md`](./Tongyi-MAI/Z-Image-Turbo.md) | Offline few-step text-to-image; online text-to-image and image-editing serving | 1x Intel Arc Pro B70 32GB / 1x RTX 5880 48GB |
 | [`Wan-AI/Wan2.2-T2V.md`](./Wan-AI/Wan2.2-T2V.md) | Text-to-video serving (Wan2.2 14B) with Skip-Softmax sparse attention | 8x H20/H100/A100 / 1x datacenter Blackwell (B200/B300) / 1x Intel Arc Pro B70 32GB |
