@@ -43,14 +43,20 @@ class LLaDA3LiveTalkerStage(nn.Module):
         self._slots = vllm_config.additional_config.get("llada_talker_slots", False)
         self._fused_mtp = vllm_config.additional_config.get("llada_fused_mtp", False)
         self._streaming_wave = vllm_config.additional_config.get("llada_streaming_wave", False)
+        self._codec_config = vllm_config if vllm_config.additional_config.get("llada_paged_codec", False) else None
         self._limit = vllm_config.scheduler_config.max_num_seqs
+        if self._codec_config is not None:
+            if not self._slots or not 1 <= self._limit <= 4:
+                raise ValueError("Paged codec requires fixed slots and 1 to 4 active streams")
+            if torch.device(self.device).type != "cuda" or vllm_config.parallel_config.world_size != 1:
+                raise ValueError("Paged codec requires a single CUDA worker")
         self.requests: dict[str, _Request] = {}
 
     def load_weights(self, weights):
         # The primary iterator belongs to thinker/. Read the sibling checkpoint
         # once and register all submodules on the worker for device lifecycle.
         with set_default_torch_dtype(torch.float32):
-            self.model = SpeechDecoder(self.path, self.device)
+            self.model = SpeechDecoder(self.path, self.device, codec_config=self._codec_config)
         return set(self.state_dict())
 
     @torch.inference_mode()
@@ -71,7 +77,11 @@ class LLaDA3LiveTalkerStage(nn.Module):
                 if cuda and self._streaming_wave:
                     wave = Checkpoint(self.path).streaming_wave(self.device, count)
                 self.model.slots = SpeechSlots(
-                    self.model.freq, count, fused_mtp=cuda and self._fused_mtp, streaming_wave=wave
+                    self.model.freq,
+                    count,
+                    fused_mtp=cuda and self._fused_mtp,
+                    streaming_wave=wave,
+                    paged=self.model.backbone if self._codec_config is not None else None,
                 )
                 if self.model.capture_graphs:
                     self.model.slots.capture(self.model)
@@ -84,6 +94,8 @@ class LLaDA3LiveTalkerStage(nn.Module):
 
     def release_auxiliary_graphs(self):
         self.model.capture_graphs = False
+        if self._codec_config is not None:
+            self.model.backbone.unbind()
         self.model.slots = None
         self.model._graphs.clear()
         self.model._prefixes.clear()

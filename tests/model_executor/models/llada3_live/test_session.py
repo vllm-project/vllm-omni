@@ -700,15 +700,17 @@ def test_duplex_mel_wire_roundtrip(config):
             apply_audio(Encoder(), torch.nn.Identity(), embeds, dict(payload, mel=broken), 0)
 
 
-@pytest.mark.parametrize("sessions,slots", [(1, False), (4, False), (4, True)])
-def test_native_speech_deploy(sessions, slots):
+@pytest.mark.parametrize(
+    "sessions,slots,paged", [(1, False, False), (4, False, False), (4, True, False), (4, True, True)]
+)
+def test_native_speech_deploy(sessions, slots, paged):
     from tests.helpers.stage_config import get_deploy_config_path
     from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
     from vllm_omni.model_executor.models.llada3_live.pipeline import LLADA3_LIVE_SPEECH_PIPELINE
 
     name = "llada3_live_speech_batch.yaml" if sessions > 1 else "llada3_live_speech.yaml"
     if slots:
-        name = "llada3_live_speech_slots.yaml"
+        name = "llada3_live_speech_paged.yaml" if paged else "llada3_live_speech_slots.yaml"
     deploy = load_deploy_config(get_deploy_config_path(name))
     stages = merge_pipeline_deploy(LLADA3_LIVE_SPEECH_PIPELINE, deploy)
     assert deploy.duplex_session.max_sessions == sessions
@@ -725,6 +727,7 @@ def test_native_speech_deploy(sessions, slots):
     assert not thinker["async_scheduling"]
     assert thinker["additional_config"]["llada_cuda_graphs"]
     assert talker["additional_config"]["llada_cuda_graphs"]
+    assert talker["additional_config"].get("llada_paged_codec", False) is paged
     for option in ("llada_talker_slots", "llada_fused_mtp", "llada_streaming_wave"):
         assert talker["additional_config"].get(option, False) is slots
 

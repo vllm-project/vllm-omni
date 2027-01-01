@@ -176,6 +176,29 @@ On CUDA this profile enables two independent Stage 1 options in
 Long sampled utterances can diverge from the segmented graph profile.
 Keep the original speech profiles for exact regression comparisons.
 
+### Experimental BF16 codec backbone
+
+Select `llada3_live_speech_paged.yaml` on a single CUDA worker with vLLM
+0.36 FlashAttention support. This enables `llada_paged_codec` alongside
+the existing MTP and waveform optimizations. Use
+`llada3_live_speech_slots.yaml` for the FP32 baseline.
+
+The 28-layer codec backbone runs vLLM's `Qwen3Model` and codec head in
+BF16. The acoustic predictor and waveform decoder stay in FP32. A separate
+forward context keeps these layers out of the Thinker's cache registry.
+Stage 1 reserves eight 64-token pages per active slot, one guard page
+per slot for the masked sentinel and a scratch slot for speaker prefill.
+The worker supplies block tables and write positions to vLLM. It manages
+page lifetime locally because only generated frames advance the codec.
+The outer scheduler cannot evict or share those pages. Compaction rotates
+retained keys before the next decode, as in the FP32 path.
+
+Changing precision can change sampled codes and subsequent waveform
+feedback even with the same seed. Compare fixed input histories when
+checking numerical drift. For a local checkpoint, set
+`LLADA_LIVE_SPEECH_ROOT` and run `test_paged_codec_ragged_decode` in
+`tests/model_executor/models/llada3_live/test_speech_slots.py`.
+
 ### Reference checks
 
 For test-only comparisons, add the [official HF checkout](https://github.com/inclusionAI/LLaDA3.0-Live/tree/978590d/hf)

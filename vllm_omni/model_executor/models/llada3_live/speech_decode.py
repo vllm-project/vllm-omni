@@ -135,12 +135,21 @@ def _trim(cache, fixed, recent, layout):
 class SpeechDecoder(nn.Module):
     """Read-only weights. Each stream owns its sampling, KV, convolution and overlap state."""
 
-    def __init__(self, path, device):
+    def __init__(self, path, device, *, codec_config=None):
         super().__init__()
         checkpoint = Checkpoint(path)
         self.tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(checkpoint.tokenizer / "tokenizer.json"))
+        self.paged = codec_config is not None
         with torch.device("cpu"):
-            self.embedding, self.backbone, self.acoustic, conditioning = checkpoint.load()
+            self.embedding, backbone, self.acoustic, conditioning = checkpoint.load(paged=self.paged)
+        if self.paged:
+            from .codec_backbone import PagedCodec
+
+            self.backbone = PagedCodec(
+                codec_config, checkpoint.talker, backbone, self.acoustic["model.codec_embedding.weight"], device
+            )
+        else:
+            self.backbone = backbone
         for key, tensor in conditioning.items():
             self.register_buffer(key, tensor, persistent=False)
         self.register_buffer(
@@ -206,8 +215,11 @@ class SpeechDecoder(nn.Module):
             header = torch.cat((self.embedding(ids.to(header.device)), header), 1)
         if header.size(1) > 128:
             raise ValueError("Talker prefix exceeds 128 tokens")
-        empty = [header.new_zeros((1, 8, 1, 128))] * 56
-        hidden, _, cache = self._backbone(header, empty)
+        if self.paged:
+            hidden, cache = self.backbone.prefill(header)
+        else:
+            empty = [header.new_zeros((1, 8, 1, 128))] * 56
+            hidden, _, cache = self._backbone(header, empty)
         pos = torch.arange(header.size(1), device=header.device)[None]
         angle = pos.float()[..., None] * self.freq
         return cache, self.acoustic.prefill(hidden, pos, angle.cos(), angle.sin())

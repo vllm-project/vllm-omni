@@ -142,7 +142,7 @@ class Checkpoint:
                 result[f"header_{speaker.lower()}_{lang}"] = header
         return {k: v.clone().contiguous() for k, v in result.items()}, codec[2158].clone()
 
-    def load(self):
+    def load(self, *, paged=False):
         # Read each tensor once. Prefix prefill and the acoustic step share
         # the same 19 MTP layers, including their projection weights.
         text, backbone, acoustic, decoder = {}, {}, {}, {}
@@ -160,13 +160,14 @@ class Checkpoint:
                     target = acoustic
                 else:
                     continue
-                target[name] = weights.get_tensor(key).float()
+                tensor = weights.get_tensor(key)
+                target[name] = tensor.bfloat16() if paged and target is backbone else tensor.float()
         embedding = TextEmbedding(text)
         conditioning, segment = self.conditioning(embedding, acoustic["model.codec_embedding.weight"])
         conditioning["segment"] = segment.view(1, 1, -1)
         return (
             embedding,
-            CodecBackbone(backbone),
+            backbone if paged else CodecBackbone(backbone),
             AcousticDecoder(acoustic, WaveDecoder(decoder), self.feedback),
             conditioning,
         )

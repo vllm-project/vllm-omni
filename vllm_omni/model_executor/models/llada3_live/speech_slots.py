@@ -51,12 +51,13 @@ class SlotBatch:
 class SpeechSlots:
     """Time-major KV per layer, ping-pong convolution and overlap per request."""
 
-    def __init__(self, like, count, *, fused_mtp=False, streaming_wave=None):
+    def __init__(self, like, count, *, fused_mtp=False, streaming_wave=None, paged=None):
+        self.paged = paged is not None
         self.fused_mtp = fused_mtp
         self.streaming_wave = streaming_wave
         self.count = count
         self.owners = WeakValueDictionary()
-        self.codec = like.new_empty((56, count, CAPACITY, 8, 128))
+        self.codec = paged.bind(count) if self.paged else like.new_empty((56, count, CAPACITY, 8, 128))
         self.mtp = like.new_empty((38, count, CAPACITY, 8, 128))
         self.wave = like.new_empty((16, count, 72, 16, 64)) if streaming_wave is None else None
         self.history = (
@@ -69,6 +70,8 @@ class SpeechSlots:
     def acquire(self, stream):
         slot = next((i for i in range(self.count) if i not in self.owners), None)
         if slot is None:
+            if self.paged:
+                raise RuntimeError("No free paged codec slots")
             return None
         self.owners[slot] = stream
         for x in self.history:
@@ -78,13 +81,20 @@ class SpeechSlots:
 
     def install(self, slot, codec, mtp):
         for storage, cache in ((self.codec, codec), (self.mtp, mtp)):
-            storage[:, slot, : cache[0].size(2)].copy_(torch.stack(cache).squeeze(1).transpose(1, 2))
+            packed = torch.stack(cache).squeeze(1).transpose(1, 2)
+            if self.paged and storage is self.codec:
+                packed = torch.cat((packed[::2], packed[1::2]), -1)
+            storage[:, slot, : cache[0].size(2)].copy_(packed)
 
-    @staticmethod
-    def view(storage, slot, length):
-        return storage[:, slot : slot + 1, :length].transpose(2, 3).unbind()
+    def view(self, storage, slot, length):
+        rows = storage[:, slot : slot + 1, :length].transpose(2, 3)
+        if self.paged and storage is self.codec:
+            return tuple(x for layer in rows for x in layer.chunk(2, -1))
+        return rows.unbind()
 
     def backbone(self, module, inputs, slots, past, freq):
+        if self.paged:
+            return module(inputs, slots, past)
         positions = (past - 1).float()
         angles = positions[:, None, None, None] * freq
         angles = torch.cat((angles, angles), -1)

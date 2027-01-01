@@ -184,3 +184,86 @@ def test_temporal_qkv_gate_ragged():
         scores = rotate(query, qw)[row] @ k.transpose(-1, -2) * 128**-0.5
         expected = (scores.softmax(-1) @ v).flatten() * gate[row].sigmoid()
         torch.testing.assert_close(actual[row], expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.cpu
+def test_paged_codec_compaction_and_slot_isolation():
+    from vllm_omni.model_executor.models.llada3_live.speech_decode import _trim
+    from vllm_omni.model_executor.models.llada3_live.speech_slots import SpeechSlots
+
+    pool = object.__new__(SpeechSlots)
+    pool.paged = True
+    pool.codec = torch.full((2, 3, 130, 2, 256), torch.nan, dtype=torch.bfloat16)
+    pool.mtp = torch.zeros((4, 3, 8, 2, 128))
+    prefix = [torch.randn(1, 2, 129, 128, dtype=torch.bfloat16) for _ in range(4)]
+    mtp = [torch.randn(1, 2, 4, 128) for _ in range(4)]
+    pool.install(2, prefix, mtp)
+    views = pool.view(pool.codec, 2, 129)
+    for actual, expected in zip(views, prefix, strict=True):
+        assert torch.equal(actual, expected)
+    trimmed = _trim(views, 17, 64, "half")
+    pool.install(2, trimmed, mtp)
+    for actual, expected in zip(pool.view(pool.codec, 2, 81), trimmed, strict=True):
+        assert torch.equal(actual, expected)
+    assert pool.codec[:, :2].isnan().all()
+    assert pool.codec[:, 2, 129:].isnan().all()
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not os.getenv("LLADA_LIVE_SPEECH_ROOT"), reason="Requires local Talker checkpoint")
+@torch.inference_mode()
+def test_paged_codec_ragged_decode(tmp_path):
+    from transformers import Qwen3Config
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.models.qwen3 import Qwen3Model
+
+    from vllm_omni.model_executor.models.llada3_live.speech_decode import SpeechDecoder
+    from vllm_omni.model_executor.models.llada3_live.speech_slots import SpeechSlots
+    from vllm_omni.model_executor.models.llada3_live.speech_weights import Checkpoint
+
+    path = Path(os.environ["LLADA_LIVE_SPEECH_ROOT"]) / "talker"
+    Qwen3Config(**Checkpoint(path).talker, architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
+    cfg = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        max_model_len=4096,
+        max_num_seqs=2,
+        dtype="bfloat16",
+    ).create_engine_config()
+    with set_current_vllm_config(cfg):
+        owned = not parallel_state.model_parallel_is_initialized()
+        if owned:
+            parallel_state.init_distributed_environment(1, 0, (tmp_path / "init").as_uri(), 0)
+            parallel_state.initialize_model_parallel(1, 1)
+        try:
+            model = SpeechDecoder(path, "cuda", codec_config=cfg)
+            codec = model.backbone
+            assert isinstance(codec.model, Qwen3Model)
+            assert codec.names and set(codec.names).isdisjoint(cfg.compilation_config.static_forward_context)
+            pool = SpeechSlots(model.freq, 2, paged=codec)
+            assert pool.codec.dtype == torch.bfloat16
+            pool.codec.fill_(torch.nan)
+            x = model.header_llada_female_english.repeat(1, 10, 1)
+            expected = []
+            for slot, n in [(1, 64), (0, 7)]:
+                _, cache = codec.prefill(x[:, :n])
+                # A second prefill must not modify this cached header.
+                ref, _ = codec.prefill(x[:, : n + 1])
+                pool.install(slot, cache, [model.freq.new_zeros((1, 8, 1, 128))] * 38)
+                expected.append(ref[0, -1])
+            rows = torch.tensor([1, 0], device=x.device)
+            lengths = torch.tensor([65, 8], device=x.device)
+            hidden, _ = codec(x[0, [64, 7]][:, None], rows, lengths)
+            similarity = torch.nn.functional.cosine_similarity(hidden[:, 0], torch.stack(expected))
+            assert (similarity > 0.999).all()
+            assert pool.codec[:, 0, 9:].isnan().all()
+            assert pool.codec[:, 1, 66:].isnan().all()
+            codec.unbind()
+            assert all(layer.self_attn.attn.kv_cache.numel() == 0 for layer in codec.model.layers)
+        finally:
+            if owned:
+                parallel_state.destroy_model_parallel()
+                parallel_state.destroy_distributed_environment()

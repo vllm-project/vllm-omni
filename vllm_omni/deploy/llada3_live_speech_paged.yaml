@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+base_config: llada3_live_speech_batch.yaml
+stages:
+  - stage_id: 1
+    additional_config:
+      llada_cuda_graphs: true
+      llada_talker_slots: true
+      llada_fused_mtp: true
+      llada_streaming_wave: true
+      llada_paged_codec: true
