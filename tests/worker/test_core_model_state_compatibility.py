@@ -547,6 +547,22 @@ def test_finish_requests_cleans_each_id_once(monkeypatch, mocker, state_cls, fin
             assert runner.model_state.live == {"B": 1, "C": 0}
 
 
+def test_duplex_park_and_preempt_notify_live_slots_before_core_cleanup(monkeypatch):
+    runner, model = loaded_runner(monkeypatch)
+    configure_step(monkeypatch, runner, model)
+    events = model.events
+    runner.model_state.on_request_parked = lambda req_id, idx: events.append(("park", req_id, idx))
+    runner.model_state.on_request_preempted = lambda req_id, idx: events.append(("preempt", req_id, idx))
+    output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids={"A", "B"}, parked_duplex_req_ids={"A"})
+
+    runner.finish_requests(output)
+
+    callbacks = [event for event in events if event[0] in {"park", "preempt", "state_remove"}]
+    assert sorted(callbacks[:2]) == [("park", "A", 0), ("preempt", "B", 1)]
+    assert callbacks[2:] == [("state_remove", "A"), ("state_remove", "B")]
+    assert runner.req_states.req_id_to_index == {}
+
+
 @pytest.mark.parametrize("preempt_peer", [False, True])
 def test_finish_requests_combines_model_lifecycle_with_core_cleanup(monkeypatch, mocker, preempt_peer):
     class LifecycleState(CoreState):

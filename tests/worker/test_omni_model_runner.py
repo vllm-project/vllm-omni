@@ -931,6 +931,26 @@ def test_finish_requests_notifies_before_delegating_cleanup(monkeypatch):
     runner.model_state.remove_request.assert_not_called()
 
 
+@pytest.mark.parametrize("inherits_omni_state", [False, True])
+def test_duplex_park_preserves_default_preemption_callback(mocker, inherits_omni_state):
+    runner = _make_runner()
+    state = object.__new__(OmniModelState) if inherits_omni_state else SimpleNamespace()
+    state.on_request_preempted = mocker.Mock()
+    state.remove_request = mocker.Mock()
+    runner.model_state = state
+    runner.pooling_runner = runner.speculator = runner.pp_handler = None
+    runner.encoder_cache = runner.prompt_logprobs_worker = None
+    runner.draft_tokens_handler = mocker.Mock()
+    runner.lora_state = mocker.Mock()
+    runner.req_states.remove_request = runner.req_states.req_id_to_index.pop
+    runner.finish_requests(
+        SimpleNamespace(finished_req_ids=set(), preempted_req_ids={"r1"}, parked_duplex_req_ids={"r1"})
+    )
+    state.on_request_preempted.assert_called_once_with("r1", 0)
+    state.remove_request.assert_called_once_with("r1")
+    assert runner.req_states.req_id_to_index == {"r2": 1}
+
+
 def test_finish_requests_passes_scheduler_decisions_before_freeing_finished_requests(monkeypatch):
     """The model reads the step's scheduler decisions while finished requests' state still exists."""
     from vllm_omni.core.sched.window_policy import WindowOperation
@@ -1376,7 +1396,7 @@ def test_real_step_activates_loras_per_token_and_logits_row(num_drafts, expected
     adapter = LoRARequest("adapter", 7, "/unused")
     runner.lora_state.add_request("with-adapter", 0, adapter)
     runner.lora_state.add_request("base", 1, None)
-    runner.gather_batch_req_state = MagicMock(return_value=(object(), None))
+    runner.gather_batch_req_state = MagicMock(return_value=(SimpleNamespace(has_prefill=True), None))
     runner._adjust_dispatch_token_count = lambda _state, num_toks, max_query_len: (num_toks, max_query_len)
     batch_desc = BatchExecutionDescriptor(
         CUDAGraphMode.NONE, num_tokens=4, num_reqs=2, max_query_len=3, num_active_loras=1

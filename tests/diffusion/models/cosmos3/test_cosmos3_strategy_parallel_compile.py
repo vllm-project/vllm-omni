@@ -173,12 +173,12 @@ def _worker(rank, mode, granularity, init_method):
 
 @pytest.mark.parametrize("mode", ["tp", "ring"])
 @pytest.mark.parametrize("granularity", ["regional", "full"])
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "L4"}, num_cards=2)
 def test_compiled_parallel_strategy(tmp_path, mode, granularity):
     torch.multiprocessing.spawn(_worker, args=(mode, granularity, f"file://{tmp_path / 'init'}"), nprocs=2)
 
 
 @pytest.mark.parametrize("granularity", ["eager", "regional", "full"])
-@hardware_test(res={"cuda": "H100"}, num_cards=4)
+@hardware_test(res={"cuda": "L4"}, num_cards=4)
 def test_cfg_ring_strategy(tmp_path, granularity):
     torch.multiprocessing.spawn(_worker, args=("cfg_ring", granularity, f"file://{tmp_path / 'init'}"), nprocs=4)

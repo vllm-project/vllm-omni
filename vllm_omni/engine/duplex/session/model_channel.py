@@ -73,6 +73,7 @@ from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, 
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.perf_ledger import with_perf_chunk
 from vllm_omni.engine.duplex.session.tool_calls import (
+    ToolCall,
     ToolCallAbandonment,
     ToolCallOrigin,
     ToolCallRegistrationError,
@@ -604,11 +605,11 @@ class ModelChannel:
                 stage_id=stage_id, runtime_config=self._ctx.manager.runtime_config
             )
             if view_policy is None and not self._ctx.plugin.uses_history_context:
-                history, item_ids = session.history_for_prompt()
+                history, item_ids, source_ids = session.history_for_prompt()
                 snapshot = None
             else:
                 snapshot = session.history_snapshot()
-                history, item_ids = session.history, snapshot.item_ids
+                history, item_ids, source_ids = session.history, snapshot.item_ids, snapshot.source_ids
             user_item_ids = tuple(
                 item_id
                 for item_id, message in zip(item_ids, history)
@@ -623,6 +624,7 @@ class ModelChannel:
                 # as read-only; only the session writes authoritative history.
                 "conversation": list(history),
                 "conversation_item_ids": item_ids,
+                "conversation_source_ids": source_ids,
                 # Public IDs can be reused; source IDs survive transcript
                 # updates but change when an item is deleted and recreated.
                 "conversation_user_source_ids": dict(
@@ -793,10 +795,10 @@ class ModelChannel:
                 update = session.commit_append(reservation)
                 self._reported_compacted_seq = compacted_seq
                 session.bind_stage_request(stage_id, request_id, fence=fence)
-                if snapshot is not None and not resumable:
+                if not resumable:
                     session.request_resources[(stage_id, request_id)].tool_history_anchor = (
-                        len(snapshot.source_ids),
-                        snapshot.source_ids[-1] if snapshot.source_ids else None,
+                        len(source_ids),
+                        source_ids[-1] if source_ids else None,
                     )
                 self._ctx.plugin.commit_append_plan(request_id)
                 if interruption:
@@ -1608,7 +1610,10 @@ class ModelChannel:
             if self._ctx.run.closing:
                 return close_reason, emitted_response
         if response_id is not None and session.active_response_id == response_id:
-            if not auto_response and self.response_continuations_remaining(response_id):
+            can_continue = (
+                session.active_request_id is not None or not session.capabilities.supports_core_resumable_request
+            )
+            if not auto_response and can_continue and self.response_continuations_remaining(response_id):
                 self._ctx.services.spawn(
                     self.maybe_continue_response(expected_epoch=expected_epoch), name="duplex-continue"
                 )
@@ -1722,8 +1727,24 @@ class ModelChannel:
             self._out.emit_error("invalid_function_call", _ARGUMENTS_MUST_BE_JSON)
             return
         blocked_by = self._ctx.tool_calls.blocked_by(name, arguments)
+        blocker = None
         if blocked_by is not None:
-            await self._suppress_function_call(call_id, name, arguments, blocked_by)
+            blocker = self._emit_suppression(name, arguments, blocked_by)
+            if blocker is not None and blocker.is_pending:
+                return
+        validate_overlap = getattr(self._ctx.plugin, "validate_tool_call_overlap", None)
+        if validate_overlap is not None:
+            pending = self._ctx.tool_calls.first_pending_origin()
+            if pending is not None:
+                try:
+                    validate_overlap(session.runtime_config, pending.arguments, arguments)
+                except DuplexRuntimeConfigError as exc:
+                    if blocked_by is None:
+                        self._out.emit_error(exc.code, str(exc))
+                    await self._close_from_runtime("tool_call_lifecycle")
+                    return
+        if blocked_by is not None:
+            await self._notify_suppressed_call(call_id, name, arguments, blocker)
             return
         item_id = f"item_{uuid.uuid4().hex}"
         response_id = response_id or f"resp_{uuid.uuid4().hex}"
@@ -1741,7 +1762,9 @@ class ModelChannel:
             )
         except ToolCallRegistrationError as exc:
             self._out.emit_error(exc.code, str(exc))
-            if exc.code != "resource_exhausted":
+            if exc.code == "resource_exhausted":
+                self._ctx.tool_calls.mark_pending_overlap()
+            else:
                 await self._close_from_runtime("tool_call_lifecycle")
             return
         try:
@@ -1778,12 +1801,8 @@ class ModelChannel:
             event["model_turn_id"] = model_turn_id
         self._out.emit(event)
 
-    async def _suppress_function_call(self, call_id: str, name: str, arguments: str, blocked_by: str) -> None:
-        """Refuse a repeat without exposing or recording it.
-
-        Only an abandoned call gets a notice: a pending call's result may still
-        arrive, so telling the model it failed would be false.
-        """
+    def _emit_suppression(self, name: str, arguments: str, blocked_by: str) -> ToolCall | None:
+        """Report a repeat to the client even when its model notice cannot fit."""
         session = self._ctx.session
         blocker = self._ctx.tool_calls.record(blocked_by)
         self._out.emit(
@@ -1797,8 +1816,11 @@ class ModelChannel:
                 "blocked_by_state": blocker.state.value if blocker is not None else None,
             }
         )
-        if blocker is not None and blocker.is_pending:
-            return
+        return blocker
+
+    async def _notify_suppressed_call(self, call_id: str, name: str, arguments: str, blocker: ToolCall | None) -> None:
+        """Only abandoned calls get a notice. A pending call's result may still arrive."""
+        session = self._ctx.session
         origin = ToolCallOrigin(
             call_id=call_id,
             epoch=session.epoch,
@@ -1808,11 +1830,16 @@ class ModelChannel:
             name=name,
             arguments=arguments,
         )
+        overlaps_pending = self._ctx.tool_calls.mark_pending_overlap()
         try:
             updated_runtime = self._ctx.plugin.runtime_config_for_abandoned_tool_call(
                 session.config,
                 copy.deepcopy(dict(session.runtime_config)),
-                ToolCallAbandonment(origin, ToolCallAbandonReason.SUPPRESSED),
+                ToolCallAbandonment(
+                    origin,
+                    ToolCallAbandonReason.SUPPRESSED,
+                    overlapped=overlaps_pending or (blocker is not None and blocker.overlapped),
+                ),
                 history_len=len(session.history),
             )
         except Exception:

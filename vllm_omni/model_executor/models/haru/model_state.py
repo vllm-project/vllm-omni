@@ -144,14 +144,13 @@ class HaruModelState(OmniMambaHybridModelState):
     def custom_sampler(self, sampler: Sampler) -> tuple[HaruSampler, None]:
         return HaruSampler(sampler, self.model.runtime), None
 
+    def on_request_parked(self, req_id: str, req_index: int) -> None:
+        """Keep the conversation for the next frame, even on immediate readmission."""
+        super().on_request_preempted(req_id, req_index)
+
     def on_request_preempted(self, req_id: str, req_index: int) -> None:
         super().on_request_preempted(req_id, req_index)
         self.model.runtime.release({req_id})
-
-    # Note: do NOT release HaruRuntime conversations in remove_request().
-    # Resumable duplex requests release their MRv2 runner slot between frames
-    # (lifecycle.release_req_ids) while keeping KV/Mamba cache and conversation
-    # state alive; true teardown arrives via on_requests_finished / on_request_preempted.
 
     def prepare_streaming_audio_output(
         self,

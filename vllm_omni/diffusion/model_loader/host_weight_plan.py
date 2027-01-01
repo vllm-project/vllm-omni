@@ -7,7 +7,7 @@ from __future__ import annotations
 import glob
 import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -480,8 +480,13 @@ def build_checkpoint_binding_plan(
     use_pipeline_key_remap: bool = True,
     has_distilled_lora: bool = False,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+    selected_sources: Mapping[str, tuple[str, str]] | None = None,
 ) -> HostWeightPlanResult:
-    """Build a complete binding plan for the pre-sharded HSDP consumer."""
+    """Build validated HSDP bindings, optionally from Reader-selected canonical metadata.
+
+    Selected metadata maps runtime names to raw keys/files. It retains Reader
+    filtering and source winners without rescanning their entire directories.
+    """
     if tensor_parallel_size != 1:
         return HostWeightPlanResult(None, f"TP={tensor_parallel_size} requires the ordinary loader")
     if online_quantization:
@@ -498,20 +503,35 @@ def build_checkpoint_binding_plan(
     component_modules = tuple(dit_modules) + tuple(encoder_modules)
 
     try:
-        planned_source_prefixes, source_maps = build_checkpoint_source_plan(
-            pipeline,
-            dit_modules=dit_modules,
-            sources=sources,
-            model_path=model_path,
-            use_pipeline_key_remap=use_pipeline_key_remap,
-            encoder_modules=encoder_modules,
-        )
-        model_to_ckpt: _SourceBindings = {}
-        for _, bindings_for_source in source_maps:
-            for model_name, checkpoint_entries in bindings_for_source.items():
-                for checkpoint_key, file_path in checkpoint_entries:
-                    _record_binding(model_to_ckpt, model_name, checkpoint_key, file_path)
+        if selected_sources is None:
+            planned_source_prefixes, source_maps = build_checkpoint_source_plan(
+                pipeline,
+                dit_modules=dit_modules,
+                sources=sources,
+                model_path=model_path,
+                use_pipeline_key_remap=use_pipeline_key_remap,
+                encoder_modules=encoder_modules,
+            )
+            model_to_ckpt: _SourceBindings = {}
+            for _, bindings_for_source in source_maps:
+                for model_name, checkpoint_entries in bindings_for_source.items():
+                    for checkpoint_key, file_path in checkpoint_entries:
+                        _record_binding(model_to_ckpt, model_name, checkpoint_key, file_path)
+        else:
+            planned_source_prefixes = frozenset(f"{name}." for name, _ in component_modules)
+            model_to_ckpt = {name: [source] for name, source in selected_sources.items()}
         required = _collect_required_component_tensors(component_modules)
+        if selected_sources is not None:
+            for dit_name, dit in component_modules:
+                for name, buffer in dit.named_buffers():
+                    full_name = f"{dit_name}.{name}"
+                    if full_name in model_to_ckpt:
+                        required.setdefault(full_name, buffer)
+            required = {
+                name: tensor
+                for name, tensor in required.items()
+                if name in model_to_ckpt or isinstance(tensor, nn.Parameter) or tensor.is_meta
+            }
         if not required:
             raise _PlanIncompatibleError("no component parameters or persistent buffers were discovered")
 
@@ -576,6 +596,7 @@ def build_checkpoint_binding_plan(
             online_quantization=online_quantization,
             use_pipeline_key_remap=use_pipeline_key_remap,
             has_distilled_lora=has_distilled_lora,
+            selected_sources=selected_sources,
         )
         if dit_only.plan is None:
             return dit_only
