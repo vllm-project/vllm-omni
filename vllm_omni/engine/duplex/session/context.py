@@ -264,3 +264,4 @@ class StageOutput:
     input_item_id: str | None = None
     project_output: bool = True
     capture_only: bool = False
+    stats_recorded: bool = False

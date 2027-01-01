@@ -639,6 +639,7 @@ class DuplexSessionRunner:
                 input_transcript=input_transcript,
                 input_item_id=input_item_id,
                 project_output=project_output,
+                stats_recorded=project and not consume,
             )
         )
         if progress is not None:

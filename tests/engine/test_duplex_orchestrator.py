@@ -50,6 +50,8 @@ from vllm_omni.engine.duplex.messages import (
     OpenDuplexSessionMessage,
 )
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+from vllm_omni.engine.duplex.session.model_channel import ModelChannel
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, DuplexOrchestratorRequestState
 from vllm_omni.engine.membership_controller import MembershipController
 from vllm_omni.engine.messages import (
@@ -61,6 +63,7 @@ from vllm_omni.engine.messages import (
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState, build_engine_core_request_from_tokens
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
+from vllm_omni.metrics.stats import OrchestratorAggregator, StageRequestStats
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
@@ -2690,3 +2693,129 @@ async def test_resumable_capacity_counts_prompt_embeddings(input_tokens):
     else:
         await orchestrator.submit(submission)
         assert clients[0].add_request_calls[0][0].prompt_embeds is embeddings
+
+
+def _projected_stage_result(request_id: str) -> tuple[SimpleNamespace, StageRequestStats]:
+    stats = StageRequestStats(
+        batch_id=0,
+        batch_size=1,
+        num_tokens_in=7,
+        num_tokens_out=3,
+        stage_gen_time_ms=1.0,
+        rx_transfer_bytes=0,
+        rx_decode_time_ms=0.0,
+        rx_in_flight_time_ms=0.0,
+        stage_stats=None,
+        stage_id=0,
+    )
+    output = SimpleNamespace(
+        request_id=request_id,
+        finished=True,
+        multimodal_output={"duplex_text_input": 1},
+        outputs=[SimpleNamespace(text="hello", token_ids=[11], multimodal_output={"duplex_text_input": 1})],
+    )
+    return output, stats
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("barge_in", [False, True])
+async def test_a_projected_stage_counts_its_tokens_once(barge_in: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    projected = []
+    build_stage_output = ModelChannel._build_stage_output
+
+    def capture(channel: ModelChannel, item: object) -> object:
+        projected.append(build_stage_output(channel, item))
+        return projected[-1]
+
+    monkeypatch.setattr(ModelChannel, "_build_stage_output", capture)
+    recorded = []
+    observe = DuplexEngineSession.observe_stage_request_stats
+
+    def spy(session: DuplexEngineSession, stage_id: int, event: object) -> None:
+        recorded.append(stage_id)
+        observe(session, stage_id, event)
+
+    monkeypatch.setattr(DuplexEngineSession, "observe_stage_request_stats", spy)
+    tables: dict[str, list[int]] = {}
+
+    def capture_tables(aggregator: OrchestratorAggregator) -> dict[str, object]:
+        for table_id, events in aggregator.stage_events.items():
+            tables[table_id] = [event.num_tokens_in for event in events]
+        return {}
+
+    monkeypatch.setattr(OrchestratorAggregator, "build_and_log_summary", capture_tables)
+    orchestrator, _, rpc_q, _ = _build(stages=2)
+    output_buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    await _open(orchestrator, rpc_q, output_buffer=output_buffer)
+    session = orchestrator.session_manager.get(SESSION_ID)
+    assert session is not None
+    session.log_stats = True
+    runner = orchestrator.session_manager.runners[SESSION_ID]
+    await _submit(orchestrator, _append_audio())
+    request_id = _stage0_request_id()
+    session.bind_response_turn(session.turn_id)
+    response_id = session.begin_response(turn_id=session.turn_id)
+    while output_buffer.pending_events:
+        await output_buffer.get()
+    if barge_in:
+        runner.submit(commands.CancelResponse())
+
+    output, stats = _projected_stage_result(request_id)
+    await orchestrator._intercept_stage_output(0, 0, output, orchestrator.request_states[request_id], stats, None)
+    await _settle(orchestrator)
+    if session.active_response_id is not None:
+        session.end_response(commit_text=False)
+
+    if not barge_in:
+        assert "0" in projected[0].metrics["stage_metrics"]
+    assert recorded == [0]
+    assert tables == {response_id: [7]}
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_consumed_output_the_plugin_would_project_is_still_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded = []
+    monkeypatch.setattr(
+        DuplexEngineSession,
+        "observe_stage_request_stats",
+        lambda session, stage_id, event: recorded.append(stage_id),
+    )
+    orchestrator, _, rpc_q, _ = _build(stages=1)
+    await _open(orchestrator, rpc_q)
+    runner = orchestrator.session_manager.runners[SESSION_ID]
+    monkeypatch.setattr(runner.plugin, "project_intermediate_output", lambda **kwargs: True)
+    await _submit(orchestrator, _append_audio())
+    request_id = _stage0_request_id()
+
+    output, stats = _projected_stage_result(request_id)
+    runner.run.pending_interruptions = 1
+    await orchestrator._intercept_stage_output(0, 0, output, orchestrator.request_states[request_id], stats, None)
+    await _settle(orchestrator)
+
+    assert recorded == [0]
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_projected_stage_is_still_counted_while_the_session_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded = []
+    monkeypatch.setattr(
+        DuplexEngineSession,
+        "observe_stage_request_stats",
+        lambda session, stage_id, event: recorded.append(stage_id),
+    )
+    orchestrator, _, rpc_q, _ = _build(stages=2)
+    await _open(orchestrator, rpc_q)
+    runner = orchestrator.session_manager.runners[SESSION_ID]
+    await _submit(orchestrator, _append_audio())
+    request_id = _stage0_request_id()
+
+    output, stats = _projected_stage_result(request_id)
+    runner.run.closing = True
+    await orchestrator._intercept_stage_output(0, 0, output, orchestrator.request_states[request_id], stats, None)
+    runner.run.closing = False
+    await _settle(orchestrator)
+
+    assert recorded == [0]
+    await orchestrator.session_manager.shutdown()
