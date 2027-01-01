@@ -11,9 +11,12 @@ Ported from the TRT-LLM integration (tekit branch user/shreyasm/cosmos3).
 
 from __future__ import annotations
 
+import inspect
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
+from functools import wraps
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -25,22 +28,44 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
 )
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+)
+from vllm.sequence import IntermediateTensors
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.contracts import DEFAULT_ATTENTION_EXECUTION, StrategyModelSupport
 from vllm_omni.diffusion.attention.layer import Attention as FrameworkAttention
+from vllm_omni.diffusion.attention.layer import build_attention
+from vllm_omni.diffusion.attention.strategy import AttentionOperation, finalize_attention_strategy
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import BlockSparseAttentionSpec, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.parallel_state import (
+    get_pipeline_parallel_world_size,
+    is_pipeline_first_stage,
+    is_pipeline_last_stage,
+)
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.layers.activation import SiluAndMul
+from vllm_omni.diffusion.models.cosmos3.rope import Cosmos3RotaryEmbedding
 from vllm_omni.diffusion.models.utils import release_module_parameters_to_meta
 from vllm_omni.diffusion.offloader.config import (
+    DIT_COMPONENT,
     OffloadStrategy,
+    host_weight_runtime_enabled,
+    offload_streams_blocks,
+    resolve_offload,
     resolve_offload_strategy,
 )
 from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
@@ -55,12 +80,15 @@ from .mixed_precision import (
     Cosmos3MixedPrecisionRuntime,
     resolve_mixed_precision_config,
 )
-from .norm import RMSNorm
+from .norm import QKRMSNorm, RMSNorm
+from .qkv_fusion import Cosmos3QKVLayoutResolver, NPUPackedQKV, QKVSpec, parse_qkv_fusion_policy
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
 
 logger = init_logger(__name__)
+
+COSMOS3_MULTIVIEW_BACKBONE_TYPE = "cosmos3_multiview"
 
 
 def _pathway_quant_config(
@@ -110,6 +138,23 @@ def _resolve_cosmos3_quant_configs(
     )
 
 
+class _PreparedText(NamedTuple):
+    """One CFG branch's invariant text metadata, owned by a single diffuse call."""
+
+    length: int
+    freqs_und: tuple[torch.Tensor, torch.Tensor]
+    freqs_gen: tuple[torch.Tensor, torch.Tensor]
+
+
+class _GenRequest(NamedTuple):
+    cached_kv: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    freqs_gen: tuple[torch.Tensor, torch.Tensor]
+    control_weights: tuple[float, ...]
+    action_tokens: torch.Tensor | None
+    sound_tokens: torch.Tensor | None
+    ulysses_size: int
+
+
 def _get_ulysses_state() -> tuple[int, int, dist.ProcessGroup | None]:
     """Return (ulysses_size, ulysses_rank, ulysses_pg) from vllm-omni parallel state.
 
@@ -137,6 +182,26 @@ def _is_sp_active() -> bool:
     if not is_forward_context_available():
         return False
     return get_forward_context().sp_active
+
+
+def _pp_parallel_active() -> bool:
+    """Whether pipeline parallelism is initialized with world_size > 1.
+
+    Serving initializes the PP group (possibly with world_size 1) before the
+    transformer is built. CPU tests never initialize it and must keep the
+    plain single-rank behavior instead of tripping ``parallel_state`` asserts.
+    """
+    try:
+        return get_pipeline_parallel_world_size() > 1
+    except AssertionError:
+        return False
+
+
+def _pp_stage_flags() -> tuple[bool, bool]:
+    """``(is_first_stage, is_last_stage)`` with uninitialized PP as single-stage."""
+    if not _pp_parallel_active():
+        return True, True
+    return is_pipeline_first_stage(), is_pipeline_last_stage()
 
 
 def _tf_config_get(config: Any, key: str, default: Any) -> Any:
@@ -193,8 +258,9 @@ def _validate_mixed_precision_runtime(
 ) -> None:
     if config is None:
         return
-    if get_tensor_model_parallel_world_size() != 1:
-        raise ValueError("Cosmos3 mixed precision currently supports tensor parallel size 1 only")
+    # The policy resolver validates serialized ModelOpt FP8/NVFP4 configs,
+    # including hybrid modelopt_mixed configs. A16 uses each linear's
+    # local weight partition; Column/RowParallelLinear owns TP communication.
     if int(getattr(od_config, "max_num_seqs", 1)) != 1:
         raise ValueError("Cosmos3 mixed precision currently supports one active request per worker")
     if resolve_offload_strategy(od_config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE:
@@ -204,7 +270,24 @@ def _validate_mixed_precision_runtime(
         )
     parallel_config = getattr(od_config, "parallel_config", None)
     if bool(getattr(parallel_config, "use_hsdp", False)):
-        raise ValueError("Cosmos3 mixed precision has not validated live backend weights under HSDP")
+        if resolve_offload_strategy(od_config) is not OffloadStrategy.NONE:
+            raise ValueError("Cosmos3 mixed precision with HSDP does not support CPU offload")
+
+
+def _validate_moe_mixed_precision_runtime(od_config: OmniDiffusionConfig) -> None:
+    # Routed experts switch precision through a per-object quant_method.apply
+    # override, which these features bypass or replace without notice.
+    if getattr(od_config, "lora_path", None):
+        raise ValueError(
+            "Cosmos3 mixed precision on routed experts does not support LoRA "
+            "because the LoRA MoE wrapper replaces the expert quant method"
+        )
+    cache_backend = getattr(od_config, "cache_backend", None)
+    if cache_backend not in (None, "none"):
+        raise ValueError(
+            "Cosmos3 mixed precision on routed experts does not support Cache-DiT "
+            f"or other step caches (cache_backend={cache_backend!r})"
+        )
 
 
 def _as_bool(value: Any) -> bool:
@@ -248,17 +331,31 @@ class DomainAwareLinear(nn.Module):
         nn.init.xavier_uniform_(self.fc.weight)
         nn.init.zeros_(self.bias.weight)
 
-    def forward(self, x: torch.Tensor, domain_id: torch.Tensor) -> torch.Tensor:
+    def validate_domain_ids(self, domain_id: torch.Tensor, batch_size: int) -> None:
+        """Reject bad request indices on the host before any embedding lookup."""
+        ids = domain_id.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+        if batch_size != ids.shape[0]:
+            raise ValueError(
+                "Cosmos3 action domain_id batch size must match action tokens: "
+                f"tokens={batch_size}, domain_id={ids.shape[0]}."
+            )
+        if torch.any((ids < 0) | (ids >= self.num_domains)):
+            raise ValueError(f"Cosmos3 action domain_id must be in [0, {self.num_domains}), got {ids.tolist()}.")
+
+    def forward(self, x: torch.Tensor, domain_id: torch.Tensor, *, domain_ids_validated: bool = False) -> torch.Tensor:
         if domain_id.ndim == 0:
             domain_id = domain_id.unsqueeze(0)
         domain_id = domain_id.to(device=x.device, dtype=torch.long).reshape(-1)
-        if x.shape[0] != domain_id.shape[0]:
-            raise ValueError(
-                "Cosmos3 action domain_id batch size must match action tokens: "
-                f"tokens={x.shape[0]}, domain_id={domain_id.shape[0]}."
-            )
-        if torch.any((domain_id < 0) | (domain_id >= self.num_domains)):
-            raise ValueError(f"Cosmos3 action domain_id must be in [0, {self.num_domains}), got {domain_id.tolist()}.")
+        if not domain_ids_validated:
+            if x.shape[0] != domain_id.shape[0]:
+                raise ValueError(
+                    "Cosmos3 action domain_id batch size must match action tokens: "
+                    f"tokens={x.shape[0]}, domain_id={domain_id.shape[0]}."
+                )
+            if torch.any((domain_id < 0) | (domain_id >= self.num_domains)):
+                raise ValueError(
+                    f"Cosmos3 action domain_id must be in [0, {self.num_domains}), got {domain_id.tolist()}."
+                )
 
         weight = self.fc(domain_id).view(domain_id.shape[0], self.input_size, self.output_size)
         bias = self.bias(domain_id).view(domain_id.shape[0], self.output_size)
@@ -297,12 +394,19 @@ def compute_mrope_position_ids_vision(
     base_temporal_compression_factor: int | None = None,
     enable_fps_modulation: bool = True,
     start_frame_offset: int = 0,
+    temporal_position_period: int | None = None,
 ) -> tuple[torch.Tensor, int | float]:
     """Generate 3D mRoPE position IDs for vision tokens.
 
     Creates a (t, h, w) position grid with spatial indices reset per segment
-    (Qwen3VL-style). Flattened in t-major order.
+    (Qwen3VL-style). Flattened in t-major order. When
+    ``temporal_position_period`` is set, camera-major frame indexes wrap at
+    that period before optional FPS scaling so corresponding views align.
     """
+    if temporal_position_period is not None and temporal_position_period <= 0:
+        raise ValueError(f"Cosmos3 temporal_position_period must be positive, got {temporal_position_period}.")
+    if fps is not None and (not math.isfinite(fps) or fps <= 0):
+        raise ValueError(f"Cosmos3 vision FPS must be finite and positive, got {fps!r}.")
     fps_modulation = enable_fps_modulation and fps is not None
 
     if fps_modulation:
@@ -314,6 +418,8 @@ def compute_mrope_position_ids_vision(
         )
         base_tps = base_fps / effective_base_tcf
         frame_indices = torch.arange(grid_t, dtype=torch.float32)
+        if temporal_position_period is not None:
+            frame_indices = frame_indices.remainder(temporal_position_period)
         t_index = (
             ((frame_indices + start_frame_offset) / tps * base_tps + temporal_offset)
             .view(-1, 1)
@@ -321,10 +427,11 @@ def compute_mrope_position_ids_vision(
             .flatten()
         )
     else:
+        frame_indices = torch.arange(grid_t, dtype=torch.long)
+        if temporal_position_period is not None:
+            frame_indices = frame_indices.remainder(temporal_position_period)
         t_index = (
-            torch.arange(grid_t, dtype=torch.long).view(-1, 1).expand(-1, grid_h * grid_w).flatten()
-            + int(temporal_offset)
-            + start_frame_offset
+            frame_indices.view(-1, 1).expand(-1, grid_h * grid_w).flatten() + int(temporal_offset) + start_frame_offset
         )
 
     h_index = torch.arange(grid_h, dtype=torch.long).view(1, -1, 1).expand(grid_t, -1, grid_w).flatten()
@@ -431,9 +538,6 @@ class Qwen3VLTextRotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-# ---------------------------------------------------------------------------
-# RoPE application (Qwen3/Llama style)
-# ---------------------------------------------------------------------------
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
@@ -448,6 +552,8 @@ def _apply_rotary_pos_emb(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Qwen3-style RoPE: (x * cos) + (rotate_half(x) * sin).
 
+    Sim-Bimanual imports this helper directly to retain its native RoPE path.
+
     Args:
         q: [B, S, h, D]
         k: [B, S, H_kv, D]
@@ -457,6 +563,22 @@ def _apply_rotary_pos_emb(
     q_embed = (q * cos) + (_rotate_half(q) * sin)
     k_embed = (k * cos) + (_rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+def _broadcast_und_kv(
+    cached_kv: list[tuple[torch.Tensor, torch.Tensor]],
+    batch_size: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Expand batch-1 UND K/V to the GEN batch as views; return other caches unchanged.
+
+    T2I ``num_outputs_per_prompt > 1`` encodes the shared prompt once, so
+    the cache stays batch 1 while the GEN pathway runs ``batch_size`` latents.
+    """
+    if batch_size == 1 or not cached_kv or cached_kv[0][0].shape[0] != 1:
+        return cached_kv
+    return [
+        (key.expand(batch_size, *key.shape[1:]), value.expand(batch_size, *value.shape[1:])) for key, value in cached_kv
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -533,10 +655,163 @@ class Cosmos3GatedMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class Cosmos3NPUFusedGatedMLP(nn.Module):
+    stacked_params_mapping = (("gate_up_proj", "gate_proj", 0), ("gate_up_proj", "up_proj", 1))
+
+    def __init__(self, hidden_size: int, intermediate_size: int, prefix: str) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size,
+            [intermediate_size, intermediate_size],
+            bias=False,
+            gather_output=False,
+            return_bias=False,
+            prefix=f"{prefix}.gate_up_proj",
+        )
+        self.act = SiluAndMul()
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            input_is_parallel=True,
+            return_bias=False,
+            prefix=f"{prefix}.down_proj",
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.act(self.gate_up_proj(x)))
+
+
+def _make_mlp(mlp_cls, *, hidden_size, intermediate_size, prefix, quant_config, allow_packed_ffn: bool = True):
+    if (
+        allow_packed_ffn
+        and mlp_cls is Cosmos3GatedMLP
+        and quant_config is None
+        and current_omni_platform.is_npu()
+        and get_tensor_model_parallel_world_size() == 1
+    ):
+        return Cosmos3NPUFusedGatedMLP(hidden_size, intermediate_size, prefix)
+    return mlp_cls(
+        hidden_size=hidden_size, intermediate_size=intermediate_size, prefix=prefix, quant_config=quant_config
+    )
+
+
 # ---------------------------------------------------------------------------
 # Attention Modules
 # ---------------------------------------------------------------------------
-class Cosmos3CausalAttention(nn.Module):
+class _Cosmos3AttentionProjections(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+        qkv_layout: QKVSpec,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_heads = num_attention_heads
+        self.num_kv_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.rotary_embedding = Cosmos3RotaryEmbedding()
+
+        tp_size = get_tensor_model_parallel_world_size()
+        self.num_heads_local = self.num_heads // tp_size
+        self.num_kv_heads_local = self.num_kv_heads // tp_size
+
+        plan = qkv_layout if isinstance(qkv_layout, NPUPackedQKV) else None
+        self.eagle_op = plan.eagle if plan is not None else None
+        self.qkv_layout = "packed" if plan is not None else qkv_layout
+        if self.qkv_layout == "packed":
+            self.stacked_params_mapping = [(".to_qkv", f".to_{shard}", shard) for shard in ("q", "k", "v")]
+            self.to_qkv = QKVParallelLinear(
+                hidden_size,
+                head_dim,
+                num_attention_heads,
+                total_num_kv_heads=num_key_value_heads,
+                bias=False,
+                return_bias=False,
+                quant_config=plan.config if plan is not None else quant_config,
+                prefix=f"{prefix}.to_qkv",
+            )
+            self.num_kv_heads_local = self.to_qkv.num_kv_heads
+            return
+
+        self.to_q = ColumnParallelLinear(
+            hidden_size,
+            self.num_heads * self.head_dim,
+            bias=False,
+            gather_output=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.to_q",
+        )
+        self.to_k = ColumnParallelLinear(
+            hidden_size,
+            self.num_kv_heads * self.head_dim,
+            bias=False,
+            gather_output=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.to_k",
+        )
+        self.to_v = ColumnParallelLinear(
+            hidden_size,
+            self.num_kv_heads * self.head_dim,
+            bias=False,
+            gather_output=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.to_v",
+        )
+
+    def project_qkv(
+        self, hidden_states: torch.Tensor, *, packed: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.qkv_layout == "split":
+            q, k, v = self.to_q(hidden_states), self.to_k(hidden_states), self.to_v(hidden_states)
+        else:
+            kv_width = self.num_kv_heads_local * self.head_dim
+            if packed is None:
+                packed = self.to_qkv(hidden_states)
+            q, k, v = packed.split((self.num_heads_local * self.head_dim, kv_width, kv_width), dim=-1)
+        return (
+            q.unflatten(-1, (self.num_heads_local, self.head_dim)),
+            k.unflatten(-1, (self.num_kv_heads_local, self.head_dim)),
+            v.unflatten(-1, (self.num_kv_heads_local, self.head_dim)),
+        )
+
+    def _project_with_rope(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        qk_norm: bool,
+        cache_v: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.eagle_op is not None and qk_norm and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon:
+            packed = self.to_qkv(hidden_states)
+            result = self.eagle_op(
+                packed, self.norm_q.weight, self.norm_k.weight, cos, sin, self.norm_q.variance_epsilon
+            )
+            if result is not None:
+                return result
+            q, k, v = self.project_qkv(hidden_states, packed=packed)
+        else:
+            q, k, v = self.project_qkv(hidden_states)
+
+        if cache_v and self.qkv_layout == "packed":
+            v = v.clone(memory_format=torch.contiguous_format)
+        if qk_norm:
+            q, k = self.norm_q(q), self.norm_k(k)
+        q, k = self.rotary_embedding(q, k, cos, sin)
+        return q, k, v
+
+
+class Cosmos3CausalAttention(_Cosmos3AttentionProjections):
     """Understanding pathway: causal self-attention on text tokens.
 
     Returns (output, K, V) where K/V are post-norm, post-RoPE for the
@@ -551,45 +826,14 @@ class Cosmos3CausalAttention(nn.Module):
         num_key_value_heads: int,
         head_dim: int,
         rms_norm_eps: float,
+        use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
+        operation: AttentionOperation | None = None,
     ) -> None:
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.num_heads = num_attention_heads
-        self.num_kv_heads = num_key_value_heads
-        self.head_dim = head_dim
-
-        tp_size = get_tensor_model_parallel_world_size()
-        self.num_heads_local = self.num_heads // tp_size
-        self.num_kv_heads_local = self.num_kv_heads // tp_size
-
-        self.to_q = ColumnParallelLinear(
-            hidden_size,
-            self.num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_q",
-        )
-        self.to_k = ColumnParallelLinear(
-            hidden_size,
-            self.num_kv_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_k",
-        )
-        self.to_v = ColumnParallelLinear(
-            hidden_size,
-            self.num_kv_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_v",
+        super().__init__(
+            hidden_size, num_attention_heads, num_key_value_heads, head_dim, quant_config, prefix, qkv_layout
         )
         self.to_out = RowParallelLinear(
             self.num_heads * self.head_dim,
@@ -601,18 +845,22 @@ class Cosmos3CausalAttention(nn.Module):
             prefix=f"{prefix}.to_out",
         )
 
-        self.norm_q = RMSNorm(self.head_dim, eps=rms_norm_eps)
-        self.norm_k = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.norm_q = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.norm_k = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.k_norm_und_for_gen = RMSNorm(self.head_dim, eps=rms_norm_eps) if use_und_k_norm_for_gen else None
 
         # skip_sequence_parallel=True because the UND pathway is
         # computed once and replicated across SP ranks.
         # Only the GEN pathway is sequence-sharded.
-        self.attn = FrameworkAttention(
-            num_heads=self.num_heads,
+        self.attn = build_attention(
+            num_heads=self.num_heads_local,
             head_size=self.head_dim,
             causal=True,
+            role="cosmos3.und",
+            operation=operation,
+            role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
-            num_kv_heads=self.num_kv_heads,
+            num_kv_heads=self.num_kv_heads_local,
             skip_sequence_parallel=True,
         )
 
@@ -624,22 +872,20 @@ class Cosmos3CausalAttention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S, _ = hidden_states.shape
 
-        q = self.to_q(hidden_states).view(B, S, self.num_heads_local, self.head_dim)
-        k = self.to_k(hidden_states).view(B, S, self.num_kv_heads_local, self.head_dim)
-        v = self.to_v(hidden_states).view(B, S, self.num_kv_heads_local, self.head_dim)
-
-        # Per-head QK norm
-        q = F.rms_norm(q, (self.head_dim,), self.norm_q.weight, eps=self.norm_q.variance_epsilon)
-        k = F.rms_norm(k, (self.head_dim,), self.norm_k.weight, eps=self.norm_k.variance_epsilon)
-
-        # Qwen3-style RoPE
-        q, k = _apply_rotary_pos_emb(q, k, freqs_cos, freqs_sin)
+        q, k, v = self._project_with_rope(hidden_states, freqs_cos, freqs_sin, qk_norm=True, cache_v=True)
+        if self.k_norm_und_for_gen is not None:
+            k = F.rms_norm(
+                k,
+                (self.head_dim,),
+                self.k_norm_und_for_gen.weight,
+                eps=self.k_norm_und_for_gen.variance_epsilon,
+            )
 
         out = self.attn(q, k, v).reshape(B, S, -1)
         return self.to_out(out), k, v
 
 
-class Cosmos3CrossAttention(nn.Module):
+class Cosmos3CrossAttention(_Cosmos3AttentionProjections):
     """Generation pathway: full attention where visual Q attends to all K/V.
 
     * **Non-SP path**: explicit ``cat([k_und, k_gen])``.  Text conditioning is
@@ -651,6 +897,8 @@ class Cosmos3CrossAttention(nn.Module):
       sharded GEN Q/K/V so every query sees the full context.
     """
 
+    attention_execution = DEFAULT_ATTENTION_EXECUTION
+
     def __init__(
         self,
         *,
@@ -661,44 +909,12 @@ class Cosmos3CrossAttention(nn.Module):
         rms_norm_eps: float,
         quant_config: QuantizationConfig | None = None,
         qk_norm: bool = True,
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
+        operation: AttentionOperation | None = None,
     ) -> None:
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.num_heads = num_attention_heads
-        self.num_kv_heads = num_key_value_heads
-        self.head_dim = head_dim
-
-        tp_size = get_tensor_model_parallel_world_size()
-        self.num_heads_local = self.num_heads // tp_size
-        self.num_kv_heads_local = self.num_kv_heads // tp_size
-
-        self.to_q = ColumnParallelLinear(
-            hidden_size,
-            self.num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_q",
-        )
-        self.to_k = ColumnParallelLinear(
-            hidden_size,
-            self.num_kv_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_k",
-        )
-        self.to_v = ColumnParallelLinear(
-            hidden_size,
-            self.num_kv_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            return_bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_v",
+        super().__init__(
+            hidden_size, num_attention_heads, num_key_value_heads, head_dim, quant_config, prefix, qkv_layout
         )
         self.to_out = RowParallelLinear(
             self.num_heads * self.head_dim,
@@ -712,28 +928,44 @@ class Cosmos3CrossAttention(nn.Module):
 
         self.qk_norm = qk_norm
         if self.qk_norm:
-            self.norm_q = RMSNorm(self.head_dim, eps=rms_norm_eps)
-            self.norm_k = RMSNorm(self.head_dim, eps=rms_norm_eps)
+            self.norm_q = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
+            self.norm_k = QKRMSNorm(self.head_dim, eps=rms_norm_eps)
 
-        self.attn = FrameworkAttention(
-            num_heads=self.num_heads,
+        # GEN already supplies BSND tensors; keep that layout in Ascend flash attention.
+        attention_layout = "BSND" if current_omni_platform.is_npu() else None
+        # Attention consumes the rank-local heads produced by the TP projections.
+        self.attn = build_attention(
+            num_heads=self.num_heads_local,
             head_size=self.head_dim,
             causal=False,
+            # Keep legacy per_role.self routing; exact roles opt into overrides.
+            role="cosmos3.gen",
+            operation=operation,
+            role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
-            num_kv_heads=self.num_kv_heads,
+            num_kv_heads=self.num_kv_heads_local,
+            qkv_layout=attention_layout,
         )
         # Multi-control attention operates on one full [control_i, target]
         # sequence at a time. Keep those sequences replicated when Ulysses is
         # active; sharding the concatenated [control_1, ..., control_N, target]
         # layout would split the per-control ranges across ranks.
-        self.multi_control_attn = FrameworkAttention(
-            num_heads=self.num_heads,
+        self.multi_control_attn = build_attention(
+            num_heads=self.num_heads_local,
             head_size=self.head_dim,
             causal=False,
+            role="cosmos3.gen_multi_control",
+            operation=replace(
+                operation, identity=operation.identity + ".multi_control", role="cosmos3.gen_multi_control"
+            )
+            if operation is not None
+            else None,
+            role_category="self",
             softmax_scale=1.0 / (self.head_dim**0.5),
-            num_kv_heads=self.num_kv_heads,
+            num_kv_heads=self.num_kv_heads_local,
             prefix=f"{prefix}.multi_control_attn",
             skip_sequence_parallel=True,
+            qkv_layout=attention_layout,
         )
 
     # TODO(follow-up): collapse _forward_local and _forward_sp into a single
@@ -750,12 +982,19 @@ class Cosmos3CrossAttention(nn.Module):
         v: torch.Tensor,
         k_und: torch.Tensor,
         v_und: torch.Tensor,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
         B, S_gen = q.shape[:2]
         k_all = torch.cat([k_und, k], dim=1)
         v_all = torch.cat([v_und, v], dim=1)
 
-        out = self.attn(q, k_all, v_all)
+        metadata = AttentionMetadata(extra={"protected_kv_prefix": k_und.shape[1]})
+        out = self.attn.for_layout(attention_layout)(
+            q,
+            k_all,
+            v_all,
+            metadata,
+        )
         return out.reshape(B, S_gen, -1)
 
     # -- SP path: framework Attention with joint_key/value -------------------
@@ -767,6 +1006,7 @@ class Cosmos3CrossAttention(nn.Module):
         v: torch.Tensor,
         k_und: torch.Tensor,
         v_und: torch.Tensor,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
         B, S_gen = q.shape[:2]
 
@@ -776,17 +1016,32 @@ class Cosmos3CrossAttention(nn.Module):
         # standard reverse-all-to-all path (no joint-output splitting).
         joint_q = q.new_empty(B, 0, self.num_heads_local, self.head_dim)
 
+        suffix_padding = 0
         gen_mask = None
         joint_mask = None
+        sparse_sp_padding = 0
         if is_forward_context_available():
             ctx = get_forward_context()
-            if ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
-                padded_seq_len = ctx.sp_original_seq_len + ctx.sp_padding_size
-                gen_mask = torch.ones(B, padded_seq_len, dtype=torch.bool, device=q.device)
-                gen_mask[:, ctx.sp_original_seq_len :] = False
-                # UND K/V are trimmed to the common real text length before GEN
-                # attention, so every remaining joint key is valid.
-                joint_mask = torch.ones(B, k_und.shape[1], dtype=torch.bool, device=q.device)
+            if attention_layout is not None or isinstance(
+                getattr(self.attn, "attn_spec", None), BlockSparseAttentionSpec
+            ):
+                sparse_sp_padding = ctx.sp_padding_size
+            elif ctx.sp_original_seq_len is not None and ctx.sp_padding_size > 0:
+                parallel = ctx.omni_diffusion_config.parallel_config if ctx.omni_diffusion_config else None
+                if (
+                    parallel is not None
+                    and parallel.ulysses_degree > 1
+                    and parallel.ring_degree == parallel.allgather_degree == 1
+                    and parallel.ulysses_mode == "strict"
+                ):
+                    suffix_padding = ctx.sp_padding_size
+                else:
+                    padded_seq_len = ctx.sp_original_seq_len + ctx.sp_padding_size
+                    gen_mask = torch.ones(B, padded_seq_len, dtype=torch.bool, device=q.device)
+                    gen_mask[:, ctx.sp_original_seq_len :] = False
+                    # UND K/V are trimmed to the common real text length before GEN
+                    # attention, so every remaining joint key is valid.
+                    joint_mask = torch.ones(B, k_und.shape[1], dtype=torch.bool, device=q.device)
 
         attn_metadata = AttentionMetadata(
             attn_mask=gen_mask,
@@ -795,9 +1050,24 @@ class Cosmos3CrossAttention(nn.Module):
             joint_key=k_und,
             joint_value=v_und,
             joint_strategy="front",
+            ulysses_suffix_padding=suffix_padding,
+            extra={"protected_kv_prefix": k_und.shape[1], "ulysses_sp_padding": sparse_sp_padding},
         )
-        out = self.attn(q, k, v, attn_metadata)
+        attention = self.attn.for_layout(attention_layout)
+        out = attention(q, k, v, attn_metadata)
         return out.reshape(B, S_gen, -1)
+
+    def _forward_multiview(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_und: torch.Tensor,
+        v_und: torch.Tensor,
+        multiview_layout: Any,
+    ) -> torch.Tensor:
+        del q, k, v, k_und, v_und, multiview_layout
+        raise TypeError("The base Cosmos3 transformer does not support multiview attention layouts.")
 
     def _forward_multi_control(
         self,
@@ -808,6 +1078,7 @@ class Cosmos3CrossAttention(nn.Module):
         v_und: torch.Tensor,
         control_token_sizes: tuple[int, ...],
         control_weights: tuple[float, ...],
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
         """Run independent attention per control and weight target outputs.
 
@@ -832,6 +1103,7 @@ class Cosmos3CrossAttention(nn.Module):
         v_target = v[:, control_tokens:]
         control_outputs: list[torch.Tensor] = []
         target_output: torch.Tensor | None = None
+        metadata = AttentionMetadata(extra={"protected_kv_prefix": k_und.shape[1]})
         start = 0
         for size, weight in zip(control_token_sizes, control_weights, strict=True):
             if size <= 0:
@@ -843,7 +1115,12 @@ class Cosmos3CrossAttention(nn.Module):
             q_pair = torch.cat([q_control, q_target], dim=1)
             k_pair = torch.cat([k_und, k_control, k_target], dim=1)
             v_pair = torch.cat([v_und, v_control, v_target], dim=1)
-            pair_output = self.multi_control_attn(q_pair, k_pair, v_pair)
+            pair_output = self.multi_control_attn.for_layout(attention_layout)(
+                q_pair,
+                k_pair,
+                v_pair,
+                metadata,
+            )
             control_outputs.append(pair_output[:, :size])
             weighted_target = pair_output[:, size:] * weight
             target_output = weighted_target if target_output is None else target_output + weighted_target
@@ -865,30 +1142,27 @@ class Cosmos3CrossAttention(nn.Module):
         freqs_sin: torch.Tensor,
         control_token_sizes: tuple[int, ...] | None = None,
         control_weights: tuple[float, ...] | None = None,
+        multiview_layout: Any | None = None,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
         """
         Args:
             hidden_states: [B, S_gen_local, hidden_size] (may be sequence-sharded)
-            k_und: [B, S_und, H_kv_local, D] pre-computed UND keys (TP-sharded, post-norm/RoPE)
-            v_und: [B, S_und, H_kv_local, D] pre-computed UND values (TP-sharded)
+            k_und: [B, S_und, H_kv_local, D] pre-computed UND keys (TP-sharded, post-norm/RoPE);
+                may be a batch-1 cache expanded to B as a view
+            v_und: [B, S_und, H_kv_local, D] pre-computed UND values (TP-sharded); same as k_und
             freqs_cos: [B, S_gen_local, 1, D]
             freqs_sin: [B, S_gen_local, 1, D]
         """
         B, S_gen, _ = hidden_states.shape
 
-        q = self.to_q(hidden_states).view(B, S_gen, self.num_heads_local, self.head_dim)
-        k = self.to_k(hidden_states).view(B, S_gen, self.num_kv_heads_local, self.head_dim)
-        v = self.to_v(hidden_states).view(B, S_gen, self.num_kv_heads_local, self.head_dim)
+        q, k, v = self._project_with_rope(hidden_states, freqs_cos, freqs_sin, qk_norm=self.qk_norm)
 
-        # Per-head QK norm
-        if self.qk_norm:
-            q = F.rms_norm(q, (self.head_dim,), self.norm_q.weight, eps=self.norm_q.variance_epsilon)
-            k = F.rms_norm(k, (self.head_dim,), self.norm_k.weight, eps=self.norm_k.variance_epsilon)
-
-        # Qwen3-style RoPE
-        q, k = _apply_rotary_pos_emb(q, k, freqs_cos, freqs_sin)
-
-        if control_token_sizes is not None or control_weights is not None:
+        if multiview_layout is not None:
+            if control_token_sizes is not None or control_weights is not None:
+                raise ValueError("Cosmos3 multiview attention cannot use the multi-control attention path.")
+            out = self._forward_multiview(q, k, v, k_und, v_und, multiview_layout)
+        elif control_token_sizes is not None or control_weights is not None:
             if control_token_sizes is None or control_weights is None:
                 raise ValueError("Cosmos3 multi-control attention requires both control token sizes and weights.")
             out = self._forward_multi_control(
@@ -899,11 +1173,12 @@ class Cosmos3CrossAttention(nn.Module):
                 v_und,
                 control_token_sizes,
                 control_weights,
+                attention_layout,
             )
-        elif _is_sp_active():
-            out = self._forward_sp(q, k, v, k_und, v_und)
+        elif not self.attention_execution.single_device_strategy and _is_sp_active():
+            out = self._forward_sp(q, k, v, k_und, v_und, attention_layout)
         else:
-            out = self._forward_local(q, k, v, k_und, v_und)
+            out = self._forward_local(q, k, v, k_und, v_und, attention_layout)
 
         return self.to_out(out)
 
@@ -923,8 +1198,12 @@ class Cosmos3UndDecoderLayer(nn.Module):
         num_key_value_heads: int,
         head_dim: int,
         rms_norm_eps: float,
+        allow_packed_ffn: bool = True,
+        use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
+        operation: AttentionOperation | None = None,
     ) -> None:
         super().__init__()
         self.self_attn = Cosmos3CausalAttention(
@@ -933,12 +1212,17 @@ class Cosmos3UndDecoderLayer(nn.Module):
             num_key_value_heads=num_key_value_heads,
             head_dim=head_dim,
             rms_norm_eps=rms_norm_eps,
+            use_und_k_norm_for_gen=use_und_k_norm_for_gen,
             quant_config=quant_config,
+            qkv_layout=qkv_layout,
             prefix=f"{prefix}.self_attn",
+            operation=operation,
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
-        self.mlp = Cosmos3GatedMLP(
+        self.mlp = _make_mlp(
+            Cosmos3GatedMLP,
+            allow_packed_ffn=allow_packed_ffn,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             quant_config=quant_config,
@@ -956,10 +1240,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
 
         cos, sin = freqs
         attn_out, k, v = self.self_attn(hidden_states, cos, sin)
-        hidden_states = residual + attn_out
-
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
         hidden_states = residual + self.mlp(hidden_states)
 
         return hidden_states, k, v
@@ -980,9 +1261,12 @@ class Cosmos3GenDecoderLayer(nn.Module):
         rms_norm_eps: float,
         quant_config: QuantizationConfig | None = None,
         mlp_cls: type[nn.Module] = Cosmos3GatedMLP,
+        allow_packed_ffn: bool = True,
         cross_attention_cls: type[nn.Module] = Cosmos3CrossAttention,
         qk_norm: bool = True,
+        qkv_layout: QKVSpec = "split",
         prefix: str = "",
+        operation: AttentionOperation | None = None,
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
@@ -994,22 +1278,20 @@ class Cosmos3GenDecoderLayer(nn.Module):
             rms_norm_eps=rms_norm_eps,
             quant_config=quant_config,
             qk_norm=qk_norm,
+            qkv_layout=qkv_layout,
             prefix=f"{prefix}.cross_attention",
+            operation=operation,
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
-        self.mlp = mlp_cls(
+        self.mlp = _make_mlp(
+            mlp_cls,
+            allow_packed_ffn=allow_packed_ffn,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
         )
-
-    def _forward_mlp(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.mlp(self.post_attention_layernorm(hidden_states))
-
-    def _add_residual(self, output: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        return residual + output
 
     def forward(
         self,
@@ -1023,6 +1305,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
         freqs_gen: tuple[torch.Tensor, torch.Tensor] | None = None,
         control_token_sizes: tuple[int, ...] | None = None,
         control_weights: tuple[float, ...] | None = None,
+        multiview_layout: Any | None = None,
+        attention_layout: int | None = None,
     ) -> torch.Tensor:
         if cached_kv is not None:
             if self.layer_idx is None:
@@ -1044,11 +1328,14 @@ class Cosmos3GenDecoderLayer(nn.Module):
             freqs_sin=freqs_sin,
             control_token_sizes=control_token_sizes,
             control_weights=control_weights,
+            multiview_layout=multiview_layout,
+            attention_layout=attention_layout,
         )
-        hidden_states = self._add_residual(hidden_states, residual)
+        return self._forward_post_attention(hidden_states, residual)
 
-        residual = hidden_states
-        hidden_states = self._add_residual(self._forward_mlp(hidden_states), residual)
+    def _forward_post_attention(self, attn_out: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+        hidden_states = residual + self.mlp(hidden_states)
 
         return hidden_states
 
@@ -1107,9 +1394,14 @@ class Cosmos3LanguageModel(nn.Module):
         rms_norm_eps: float,
         rope_theta: float,
         mrope_section: list[int],
+        use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
         release_completed_blocks_to_meta: bool = False,
+        allow_packed_ffn: bool = True,
+        resolve_qkv: Cosmos3QKVLayoutResolver | None = None,
         prefix: str = "",
+        attention_component: str = "transformer",
+        attention_strategy_enabled: bool = False,
     ) -> None:
         super().__init__()
         self.embed_tokens = _Cosmos3StagedEmbedding(vocab_size, hidden_size)
@@ -1121,14 +1413,22 @@ class Cosmos3LanguageModel(nn.Module):
         self.layers = nn.ModuleList()
         for i in range(num_hidden_layers):
             layer = Cosmos3UndDecoderLayer(
+                allow_packed_ffn=allow_packed_ffn,
                 hidden_size=hidden_size,
                 intermediate_size=intermediate_size,
                 num_attention_heads=num_attention_heads,
                 num_key_value_heads=num_key_value_heads,
                 head_dim=head_dim,
                 rms_norm_eps=rms_norm_eps,
+                use_und_k_norm_for_gen=use_und_k_norm_for_gen,
                 quant_config=quant_config,
+                qkv_layout=resolve_qkv(f"{prefix}.layers.{i}.self_attn", quant_config) if resolve_qkv else "split",
                 prefix=f"{prefix}.layers.{i}",
+                operation=AttentionOperation(
+                    f"und.{i}", i, "cosmos3.und", "self", invariant=True, component=attention_component
+                )
+                if attention_strategy_enabled
+                else None,
             )
             if release_completed_blocks_to_meta:
                 release_module_parameters_to_meta(layer)
@@ -1231,6 +1531,11 @@ class Cosmos3VFMTransformer(nn.Module):
     ``Attention`` layer (with Ulysses all-to-all) or plain SDPA accordingly.
     """
 
+    attention_strategy_support = StrategyModelSupport(
+        prepares_inputs=True, ulysses=True, ring=True, tensor_parallel=True
+    )
+    attention_execution = DEFAULT_ATTENTION_EXECUTION
+
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
         # Cosmos3 GEN blocks return only hidden_states.  Per-layer UND K/V
         # conditioning uses the transformer's cache-dit fallback path.
@@ -1248,8 +1553,9 @@ class Cosmos3VFMTransformer(nn.Module):
     packed_modules_mapping = {}
 
     _language_model_cls = Cosmos3LanguageModel
-    _gen_mlp_cls = Cosmos3GatedMLP
     _gen_layer_cls = Cosmos3GenDecoderLayer
+    _gen_mlp_cls = Cosmos3GatedMLP
+    _supports_packed_ffn = True
     _cross_attention_cls = Cosmos3CrossAttention
 
     @staticmethod
@@ -1258,9 +1564,11 @@ class Cosmos3VFMTransformer(nn.Module):
 
     _hsdp_shard_conditions = [_is_transformer_block]
 
-    # Standard unquantized vLLM linears need no value-dependent post-load
-    # processing on accelerators. Edge inherits the same loading contract.
-    _hsdp_pre_sharded_meta_post_load = True
+    # Block weights load correctly through each block's own loader: the
+    # pipeline's checkpoint key remap is applied per group and no tensor
+    # conversion happens only in the root's load_weights. Required by
+    # hsdp_weight_load_strategy="pre_sharded".
+    _hsdp_pre_sharded_block_load = True
 
     # Modules whose parameters must NOT be FSDP-sharded at the root level.
     # time_embedder is cast to fp32 by post_load_weights for precision; if it
@@ -1321,12 +1629,19 @@ class Cosmos3VFMTransformer(nn.Module):
         self,
         od_config: OmniDiffusionConfig,
         *,
+        read_qkv_scales: Callable[[], dict[str, float]] = dict,
+        attention_component: str = "transformer",
         temporal_compression_factor: int | None = None,
         sound_gen: bool = False,
         sound_dim: int | None = None,
         sound_latent_fps: float | None = None,
     ) -> None:
         super().__init__()
+        attention_strategy_enabled = (
+            getattr(getattr(od_config, "diffusion_attention_config", None), "strategy", None) is not None
+        )
+        if attention_strategy_enabled and type(self) is not Cosmos3VFMTransformer:
+            raise ValueError(f"{type(self).__name__} does not support attention strategies")
         model_config = od_config.tf_model_config
         self._validate_supported_config(model_config)
 
@@ -1386,10 +1701,18 @@ class Cosmos3VFMTransformer(nn.Module):
         language_model_quant_config, gen_layers_quant_config = _resolve_cosmos3_quant_configs(
             getattr(od_config, "quantization_config", None)
         )
-        release_completed_blocks_to_meta = bool(
-            getattr(getattr(od_config, "parallel_config", None), "use_hsdp", False)
-            and getattr(od_config, "hsdp_weight_load_strategy", "full") == "pre_sharded"
+        use_hsdp = bool(getattr(getattr(od_config, "parallel_config", None), "use_hsdp", False))
+        release_completed_blocks_to_meta = (
+            use_hsdp and getattr(od_config, "hsdp_weight_load_strategy", "full") == "pre_sharded"
         )
+        allow_packed_ffn = not release_completed_blocks_to_meta
+        if current_omni_platform.is_npu() and not use_hsdp:
+            offload = resolve_offload(od_config)
+            allow_packed_ffn = not (
+                offload.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
+                and offload.offloads(DIT_COMPONENT)
+            )
+        allow_packed_ffn = allow_packed_ffn and self._supports_packed_ffn
         mixed_precision_config, mixed_precision_source = resolve_mixed_precision_config(od_config)
         if mixed_precision_config is None:
             if mixed_precision_source == "additional_config_disabled":
@@ -1404,50 +1727,117 @@ class Cosmos3VFMTransformer(nn.Module):
             )
         _validate_mixed_precision_runtime(mixed_precision_config, od_config)
 
-        self.language_model = self._language_model_cls(
-            hidden_size=self.hidden_size,
-            intermediate_size=self.intermediate_size,
-            num_hidden_layers=self.num_hidden_layers,
-            num_attention_heads=self.num_attention_heads,
-            num_key_value_heads=self.num_key_value_heads,
-            head_dim=self.head_dim,
-            vocab_size=self.vocab_size,
-            rms_norm_eps=self.rms_norm_eps,
-            rope_theta=self.rope_theta,
-            mrope_section=self.mrope_section,
-            quant_config=language_model_quant_config,
-            release_completed_blocks_to_meta=release_completed_blocks_to_meta,
-            prefix="language_model",
-            **self._language_model_kwargs(),
-        )
+        # Subclasses and streaming loaders have their own checkpoint contracts.
+        policy = parse_qkv_fusion_policy(od_config)
+        resolve_qkv = None
+        if (
+            policy != "off"
+            and type(self) is Cosmos3VFMTransformer
+            and not release_completed_blocks_to_meta
+            and not offload_streams_blocks(od_config)
+        ):
+            npu_device = eagle = None
+            if (
+                current_omni_platform.is_npu()
+                and dtype == torch.bfloat16
+                and self.qk_norm_for_diffusion
+                and (self.hidden_size, self.num_attention_heads, self.num_key_value_heads, self.head_dim)
+                == (4096, 32, 8, 128)
+                and get_tensor_model_parallel_world_size() == 1
+                and not _pp_parallel_active()
+                and not getattr(od_config, "lora_path", None)
+                and not host_weight_runtime_enabled(od_config)
+                and mixed_precision_config is None
+            ):
+                try:
+                    from vllm_ascend.utils import get_ascend_device_type
+                except ImportError:
+                    pass
+                else:
+                    npu_device = get_ascend_device_type().name
+                if npu_device in ("A2", "A3", "A5"):
+                    from vllm_omni.diffusion.layers.fused_qk_norm_rope import resolve_full_width_eagle
 
-        # Video projection layers are small; not worth quantizing.
-        self.proj_in = nn.Linear(self.patch_latent_dim, self.hidden_size)
-        self.proj_out = nn.Linear(self.hidden_size, self.patch_latent_dim)
-        self.time_embedder = TimestepEmbedder(self.hidden_size)
-        if self.action_gen:
-            self.action_proj_in = DomainAwareLinear(
-                self.action_dim,
-                self.hidden_size,
-                self.num_embodiment_domains,
-                dtype=dtype,
+                    eagle = resolve_full_width_eagle()
+                    logger.info("Cosmos3 %s: full-width Eagle available=%s", npu_device, eagle is not None)
+            resolve_qkv = Cosmos3QKVLayoutResolver(policy, dtype, read_qkv_scales, npu_device=npu_device, eagle=eagle)
+
+        is_pp_first_rank, is_pp_last_rank = _pp_stage_flags()
+
+        if is_pp_first_rank:
+            language_kwargs = self._language_model_kwargs()
+            if issubclass(self._language_model_cls, Cosmos3LanguageModel):
+                language_kwargs["allow_packed_ffn"] = allow_packed_ffn
+            self.language_model = self._language_model_cls(
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size,
+                num_hidden_layers=self.num_hidden_layers,
+                num_attention_heads=self.num_attention_heads,
+                num_key_value_heads=self.num_key_value_heads,
+                head_dim=self.head_dim,
+                vocab_size=self.vocab_size,
+                rms_norm_eps=self.rms_norm_eps,
+                rope_theta=self.rope_theta,
+                mrope_section=self.mrope_section,
+                quant_config=language_model_quant_config,
+                release_completed_blocks_to_meta=release_completed_blocks_to_meta,
+                prefix="language_model",
+                **({"resolve_qkv": resolve_qkv} if resolve_qkv else {}),
+                **(
+                    {"attention_component": attention_component, "attention_strategy_enabled": True}
+                    if attention_strategy_enabled
+                    else {}
+                ),
+                **language_kwargs,
             )
-            self.action_proj_out = DomainAwareLinear(
-                self.hidden_size,
-                self.action_dim,
-                self.num_embodiment_domains,
-                dtype=dtype,
+
+            # Video projection layers are small; not worth quantizing.
+            self.proj_in = nn.Linear(self.patch_latent_dim, self.hidden_size)
+            self.time_embedder = TimestepEmbedder(self.hidden_size)
+        else:
+            self.language_model = PPMissingLayer()
+            self.proj_in = PPMissingLayer()
+            self.time_embedder = PPMissingLayer()
+        if is_pp_last_rank:
+            self.proj_out = nn.Linear(self.hidden_size, self.patch_latent_dim)
+        else:
+            self.proj_out = PPMissingLayer()
+
+        if self.action_gen:
+            self.action_proj_in = (
+                DomainAwareLinear(
+                    self.action_dim,
+                    self.hidden_size,
+                    self.num_embodiment_domains,
+                    dtype=dtype,
+                )
+                if is_pp_first_rank
+                else PPMissingLayer()
+            )
+            self.action_proj_out = (
+                DomainAwareLinear(
+                    self.hidden_size,
+                    self.action_dim,
+                    self.num_embodiment_domains,
+                    dtype=dtype,
+                )
+                if is_pp_last_rank
+                else PPMissingLayer()
             )
             self.action_modality_embed = nn.Parameter(torch.zeros(self.hidden_size, dtype=dtype))
         if self.sound_gen:
-            self.audio_proj_in = nn.Linear(self.sound_dim, self.hidden_size)
-            self.audio_proj_out = nn.Linear(self.hidden_size, self.sound_dim)
+            self.audio_proj_in = nn.Linear(self.sound_dim, self.hidden_size) if is_pp_first_rank else PPMissingLayer()
+            self.audio_proj_out = nn.Linear(self.hidden_size, self.sound_dim) if is_pp_last_rank else PPMissingLayer()
             self.audio_modality_embed = nn.Parameter(torch.zeros(self.hidden_size))
 
-        self.gen_layers = nn.ModuleList()
-        for i in range(self.num_hidden_layers):
-            layer = self._gen_layer_cls(
-                layer_idx=i,
+        def build_gen_layer(layer_idx: int, prefix: str) -> Cosmos3GenDecoderLayer:
+            return self._gen_layer_cls(
+                layer_idx=layer_idx,
+                operation=AttentionOperation(
+                    f"gen.{layer_idx}", layer_idx, "cosmos3.gen", "self", component=attention_component
+                )
+                if attention_strategy_enabled
+                else None,
                 hidden_size=self.hidden_size,
                 intermediate_size=self.intermediate_size,
                 num_attention_heads=self.num_attention_heads,
@@ -1456,20 +1846,63 @@ class Cosmos3VFMTransformer(nn.Module):
                 rms_norm_eps=self.rms_norm_eps,
                 quant_config=gen_layers_quant_config,
                 mlp_cls=self._gen_mlp_cls,
+                allow_packed_ffn=allow_packed_ffn,
                 cross_attention_cls=self._cross_attention_cls,
+                qkv_layout=resolve_qkv(f"{prefix}.cross_attention", gen_layers_quant_config)
+                if resolve_qkv
+                else "split",
                 qk_norm=self.qk_norm_for_diffusion,
-                prefix=f"gen_layers.{i}",
+                prefix=prefix,
             )
-            if release_completed_blocks_to_meta:
+
+        if _pp_parallel_active():
+            self.start_layer, self.end_layer, self.gen_layers = make_layers(
+                self.num_hidden_layers,
+                lambda prefix: build_gen_layer(int(prefix.split(".")[-1]), prefix),
+                prefix="gen_layers",
+            )
+        else:
+            # Distributed groups are not initialized (CPU tests) or PP is a
+            # single stage: build the full replica, exactly like world_size=1.
+            self.start_layer, self.end_layer = 0, self.num_hidden_layers
+            self.gen_layers = nn.ModuleList(
+                build_gen_layer(i, f"gen_layers.{i}") for i in range(self.num_hidden_layers)
+            )
+        if release_completed_blocks_to_meta:
+            for layer in self.gen_layers[self.start_layer : self.end_layer]:
                 release_module_parameters_to_meta(layer)
-            self.gen_layers.append(layer)
+
+        if attention_strategy_enabled:
+            self._strategy_forward_signature = inspect.signature(type(self).forward)
+            finalize_attention_strategy(self)
+
+        gen_attentions = [
+            module
+            for module in self.gen_layers.modules()
+            if isinstance(module, FrameworkAttention) and getattr(module, "role", None) == "cosmos3.gen"
+        ]
+        if (attention_strategy_enabled and self.attention_execution.ulysses_degree > 1) or (
+            gen_attentions and all(isinstance(attn.attn_spec, BlockSparseAttentionSpec) for attn in gen_attentions)
+        ):
+            # Static sparse and strategy attention remove synthetic padding after all-to-all.
+            self._sp_plan = {
+                **self._sp_plan,
+                "gen_sp_prepare": {
+                    index: replace(spec, mask_free_padding=True)
+                    for index, spec in self._sp_plan["gen_sp_prepare"].items()
+                },
+            }
+        if resolve_qkv is not None:
+            resolve_qkv.report()
 
         self.mixed_precision_runtime: Cosmos3MixedPrecisionRuntime | None = None
         if mixed_precision_config is not None:
             self.mixed_precision_runtime = Cosmos3MixedPrecisionRuntime(mixed_precision_config)
             self.mixed_precision_runtime.install(self)
+            if self.mixed_precision_runtime.has_routed_experts:
+                _validate_moe_mixed_precision_runtime(od_config)
 
-        self.norm_moe_gen = RMSNorm(self.hidden_size, eps=self.rms_norm_eps)
+        self.norm_moe_gen = RMSNorm(self.hidden_size, eps=self.rms_norm_eps) if is_pp_last_rank else PPMissingLayer()
         self.gen_sp_prepare = Cosmos3GenSPPrepare()
         self.gen_sp_gather = nn.Identity()
 
@@ -1481,6 +1914,11 @@ class Cosmos3VFMTransformer(nn.Module):
         self._model_cpu_offload_device: torch.device | None = None
         self._model_cpu_offload_mover: SequentialOffloadHook | None = None
         self._active_model_cpu_offload_component: str | None = None
+
+        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+            ["hidden_gen"],
+            self.hidden_size,
+        )
 
     @property
     def device(self) -> torch.device:
@@ -1542,6 +1980,13 @@ class Cosmos3VFMTransformer(nn.Module):
         """Enable Cosmos3 reasoner/generator CPU swapping inside ``forward``."""
         if getattr(self, "_model_cpu_offload_enabled", False):
             return
+        if _pp_parallel_active():
+            # Non-first stages have no reasoner and never enter the generator
+            # offload context, so their GEN layers would stay on CPU.
+            raise NotImplementedError(
+                "Cosmos3 model-level CPU offload is not supported together with pipeline parallelism; "
+                "disable one of them."
+            )
 
         from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
 
@@ -1611,7 +2056,6 @@ class Cosmos3VFMTransformer(nn.Module):
         p = self.latent_patch_size
         C = self.latent_channel_size
         hp, wp, H_padded, W_padded = self._pad_to_patch_size(h, w)
-
         if H_padded != h or W_padded != w:
             latents = F.pad(latents, (0, W_padded - w, 0, H_padded - h))
 
@@ -1666,6 +2110,81 @@ class Cosmos3VFMTransformer(nn.Module):
 
     # -- RoPE computation ----------------------------------------------------
 
+    def encode_und_kv(
+        self,
+        text_ids: torch.Tensor,
+        text_mask: torch.Tensor,
+        *,
+        dtype: torch.dtype | None = None,
+        freqs_und: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prepared_length: int | None = None,
+    ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], int]:
+        """Encode UND text tokens and return K/V trimmed to real prompt length.
+
+        ``freqs_und`` lets the regular Cosmos3 forward reuse the text mRoPE
+        frequencies it computes alongside GEN frequencies. Specialized
+        pipelines can omit it and reuse the complete UND encoding path.
+        """
+        if text_ids.ndim != 2 or text_ids.shape != text_mask.shape:
+            raise ValueError(
+                "Cosmos3 text IDs/mask must have matching rank-two shapes, "
+                f"got {tuple(text_ids.shape)} and {tuple(text_mask.shape)}."
+            )
+        if prepared_length is not None and text_mask.shape[0] == 1:
+            min_real_len = max_real_len = prepared_length
+        else:
+            text_lengths = text_mask.sum(dim=1).long()
+            min_real_len = int(text_lengths.min().item())
+            max_real_len = int(text_lengths.max().item())
+        if min_real_len <= 0:
+            raise ValueError("Cosmos3 prompts must contain at least one real text token.")
+        if min_real_len != max_real_len:
+            raise ValueError(
+                "Cosmos3 requires identical real text lengths within a batch "
+                f"(got min={min_real_len}, max={max_real_len})."
+            )
+
+        if freqs_und is None:
+            text_positions = []
+            padded_length = text_ids.shape[1]
+            for _ in range(text_mask.shape[0]):
+                real_len = max_real_len
+                position_ids, _ = compute_mrope_position_ids_text(real_len, temporal_offset=0)
+                if real_len < padded_length:
+                    position_ids = torch.cat(
+                        [position_ids, torch.zeros(3, padded_length - real_len, dtype=position_ids.dtype)],
+                        dim=1,
+                    )
+                text_positions.append(position_ids)
+            position_ids = torch.stack(text_positions, dim=1).to(text_ids.device)
+            rotary_dtype = dtype if dtype is not None else self.proj_in.weight.dtype
+            dummy = torch.empty(0, device=text_ids.device, dtype=rotary_dtype)
+            cos_und, sin_und = self.language_model.rotary_emb(dummy, position_ids=position_ids)
+            freqs_und = cos_und.unsqueeze(2), sin_und.unsqueeze(2)
+
+        with self._offload_context("reasoner"):
+            full_kv = self.language_model(text_ids, freqs_und)
+        # K/V stay replicated; framework Attention head-slices them through
+        # joint_key/value when tensor parallelism is active.
+        trimmed_kv = [(key[:, :max_real_len], value[:, :max_real_len]) for key, value in full_kv]
+        return trimmed_kv, max_real_len
+
+    def prepare_cfg_text(
+        self,
+        mask: torch.Tensor,
+        length: int,
+        video_shape: tuple[int, int, int],
+        fps: float | None,
+        dtype: torch.dtype,
+    ) -> _PreparedText:
+        """Prepare one single-row CFG branch before its first denoising step."""
+        if not 0 < length <= mask.shape[1]:
+            raise ValueError("Cosmos3 prompts must contain a valid number of real text tokens.")
+        t, h, w = video_shape
+        hp, wp, _, _ = self._pad_to_patch_size(h, w)
+        und, gen = self._compute_rope_freqs(mask, t, hp, wp, fps, mask.device, dtype, prepared_length=length)
+        return _PreparedText(length, und, gen)
+
     def _compute_rope_freqs(
         self,
         text_mask: torch.Tensor,
@@ -1681,13 +2200,14 @@ class Cosmos3VFMTransformer(nn.Module):
         t_sound: int | None = None,
         num_vision_items: int = 1,
         share_vision_temporal_positions: bool = False,
+        prepared_length: int | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
         """Compute mRoPE cos/sin for UND text and GEN media pathways."""
         if num_vision_items <= 0:
             raise ValueError(f"Cosmos3 num_vision_items must be positive, got {num_vision_items}.")
         B = text_mask.shape[0]
         S_text = text_mask.shape[1]
-        text_lengths = text_mask.sum(dim=1).long()
+        text_lengths = text_mask.sum(dim=1).long() if prepared_length is None else None
         effective_fps = fps if fps is not None and t > 1 else None
         action_frames = int(t_action or 0)
         sound_frames = int(t_sound or 0)
@@ -1695,7 +2215,8 @@ class Cosmos3VFMTransformer(nn.Module):
         text_pos_list = []
         gen_pos_list = []
         for b in range(B):
-            real_len = int(text_lengths[b].item())
+            real_len = int(text_lengths[b].item()) if text_lengths is not None else prepared_length
+            assert real_len is not None
             t_pos, t_offset = compute_mrope_position_ids_text(real_len, temporal_offset=0)
             media_temporal_offset = t_offset + self.temporal_modality_margin
             gen_positions = []
@@ -1800,6 +2321,52 @@ class Cosmos3VFMTransformer(nn.Module):
         pad = (-(base + sound_frames)) % ulysses_size
         return sound_frames + pad
 
+    def reset_pp_step(self) -> None:
+        # PP-aware flag to track if cache is shared across denoising steps
+        self._is_first_denoise_step = True
+
+    def _maybe_load_und_cache_from_intermediate_tensors(
+        self,
+        intermediate_tensors: IntermediateTensors,
+    ) -> None:
+        """Load UND K/V and GEN RoPE freqs forwarded from an upstream PP stage."""
+        if "freqs_cos" not in intermediate_tensors.tensors:
+            return
+        cos = intermediate_tensors["freqs_cos"]
+        sin = intermediate_tensors["freqs_sin"]
+        self.cached_freqs_gen = (cos, sin)
+        cached_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for i in range(self.num_hidden_layers):
+            k_key = f"cached_k_{i}"
+            v_key = f"cached_v_{i}"
+            if k_key not in intermediate_tensors.tensors:
+                break
+            cached_kv.append((intermediate_tensors[k_key], intermediate_tensors[v_key]))
+        if len(cached_kv) != self.num_hidden_layers:
+            raise RuntimeError(
+                "Cosmos3 PP intermediate tensors are missing UND cache entries "
+                f"(expected {self.num_hidden_layers}, got {len(cached_kv)})."
+            )
+        self.cached_kv = cached_kv
+
+    def _build_pp_intermediate_tensors(self, hidden_gen: torch.Tensor) -> IntermediateTensors:
+        """Pack GEN hidden states and UND cache for the next PP stage."""
+        tensors: dict[str, torch.Tensor] = {"hidden_gen": hidden_gen}
+
+        # send cache to next stage when first denoising step; callers only
+        # invoke this on non-last PP stages.
+        include_cache = self._is_first_denoise_step
+        if self.cached_kv is not None and include_cache:
+            cos, sin = self.cached_freqs_gen
+            tensors["freqs_cos"] = cos
+            tensors["freqs_sin"] = sin
+            for i, (k, v) in enumerate(self.cached_kv):
+                tensors[f"cached_k_{i}"] = k
+                tensors[f"cached_v_{i}"] = v
+
+        self._is_first_denoise_step = False
+        return IntermediateTensors(tensors)
+
     # -- Forward -------------------------------------------------------------
 
     def _embed_timestep(self, timestep: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -1816,6 +2383,10 @@ class Cosmos3VFMTransformer(nn.Module):
         gather_output: bool = True,
         control_token_sizes: tuple[int, ...] | None = None,
         control_weights: tuple[float, ...] | None = None,
+        multiview_layout: Any | None = None,
+        final_multiview_layout: Any | None = None,
+        attention_layout: int | None = None,
+        attention_context: _GenRequest | None = None,
     ) -> torch.Tensor:
         """Run the shared GEN stack, including sequence parallelism and cache-dit wrappers.
 
@@ -1826,17 +2397,38 @@ class Cosmos3VFMTransformer(nn.Module):
         """
         # UND K/V stay replicated; Cosmos3CrossAttention supplies them as
         # joint_key/value for Ulysses head-slicing in the attention backend.
-        if self.cached_kv is None:
+        cached_kv = self.cached_kv if attention_context is None else attention_context.cached_kv
+        if cached_kv is None:
             raise RuntimeError("Cosmos3 GEN cache was not initialized before running GEN layers.")
+        # A local view: the stored cache (CFG branches, session state, PP
+        # transport) stays batch 1.
+        und_kv = _broadcast_und_kv(cached_kv, hidden_gen.shape[0])
         if freqs_gen is None:
             hidden_gen, freqs_gen = self._shard_gen_inputs(hidden_gen)
         freqs_cos, freqs_sin = freqs_gen
         layer_kwargs = {
             "control_token_sizes": control_token_sizes,
             "control_weights": control_weights,
+            "multiview_layout": multiview_layout,
         }
-        if len(self.gen_layers) == len(self.cached_kv):
-            for layer, (k_und, v_und) in zip(self.gen_layers, self.cached_kv, strict=True):
+        if attention_layout is not None:
+            layer_kwargs["attention_layout"] = attention_layout
+        if len(self.gen_layers) == len(cached_kv):
+            # Under PP, gen_layers carries make_layers' PPMissingLayer padding so
+            # indices stay global and each rank runs only [start_layer, end_layer).
+            # Without PP, zip the full lists (they may even be replaced at runtime,
+            # e.g. by tests or cache wrappers).
+            if not self.attention_execution.strategy_enabled and _pp_parallel_active():
+                own_layers = self.gen_layers[self.start_layer : self.end_layer]
+                own_kv = und_kv[self.start_layer : self.end_layer]
+                first_index = self.start_layer
+            else:
+                own_layers = self.gen_layers
+                own_kv = und_kv
+                first_index = 0
+            for index, (layer, (k_und, v_und)) in enumerate(zip(own_layers, own_kv, strict=True), start=first_index):
+                if final_multiview_layout is not None and index == len(self.gen_layers) - 1:
+                    layer_kwargs["multiview_layout"] = final_multiview_layout
                 hidden_gen = layer(
                     hidden_gen,
                     k_und=k_und,
@@ -1849,11 +2441,18 @@ class Cosmos3VFMTransformer(nn.Module):
                 if isinstance(hidden_gen, tuple):
                     hidden_gen = hidden_gen[0]
         else:
-            # Cache-dit patches gen_layers to a grouped wrapper.
-            for layer in self.gen_layers:
-                hidden_gen = layer(
-                    hidden_gen, cached_kv=self.cached_kv, freqs_gen=(freqs_cos, freqs_sin), **layer_kwargs
+            # Cache-dit patches gen_layers to a grouped wrapper holding every
+            # layer, so a PP rank would run foreign stages' layers.
+            if (
+                not self.attention_execution.strategy_enabled
+                and _pp_parallel_active()
+                and (self.start_layer, self.end_layer) != (0, len(und_kv))
+            ):
+                raise NotImplementedError(
+                    "Cosmos3 Cache-Dit is not supported together with pipeline parallelism; disable one of them."
                 )
+            for layer in self.gen_layers:
+                hidden_gen = layer(hidden_gen, cached_kv=und_kv, freqs_gen=(freqs_cos, freqs_sin), **layer_kwargs)
                 if isinstance(hidden_gen, tuple):
                     hidden_gen = hidden_gen[0]
         return self.gen_sp_gather(hidden_gen) if gather_output else hidden_gen
@@ -1865,7 +2464,26 @@ class Cosmos3VFMTransformer(nn.Module):
         hidden_gen, freqs_cos, freqs_sin = self.gen_sp_prepare(hidden_gen, *self.cached_freqs_gen)
         return hidden_gen, (freqs_cos, freqs_sin)
 
-    def forward(
+    def prepare_attention_strategy_inputs(self, args, kwargs):
+        """Normalize request metadata before entering a complete denoising graph."""
+        if "attention_context" in kwargs:
+            raise ValueError("Cosmos3 attention_context is owned by request preparation")
+        bound = self._strategy_forward_signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        values = dict(bound.arguments)
+        values.pop("self")
+        if values.pop("attention_layout") is not None or values.pop("attention_context") is not None:
+            raise ValueError("Attention layout and context are owned by the strategy runner")
+        extra = values.pop("kwargs")
+        if extra:
+            raise TypeError(f"Unexpected Cosmos3 transformer kwargs: {sorted(extra)}")
+        request_values = {key: value for key, value in values.items() if key != "intermediate_tensors"}
+        context = self._prepare_gen_request(**request_values)
+        return (), {**values, "attention_context": context}
+
+    # -- Forward -------------------------------------------------------------
+
+    def forward_with_attention_layout(
         self,
         hidden_states: torch.Tensor,
         timestep: torch.Tensor,
@@ -1879,37 +2497,76 @@ class Cosmos3VFMTransformer(nn.Module):
         action_start_frame_offset: int = 1,
         action_fps: float | None = None,
         sound_latents: torch.Tensor | None = None,
+        intermediate_tensors: IntermediateTensors | None = None,
         noisy_frame_mask: torch.Tensor | None = None,
         control_latents: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor | None = None,
         control_weights: list[float] | tuple[float, ...] | torch.Tensor | None = None,
         transfer_share_vision_temporal_positions: bool = True,
+        attention_layout: int | None = None,
+        attention_context: _GenRequest | None = None,
+        prepared_text: _PreparedText | None = None,
         **kwargs,
-    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...] | IntermediateTensors:
         """Run the shared Cosmos3 GEN preprocess, stack, and postprocess path."""
+        if (
+            attention_layout is not None or attention_context is not None
+        ) and not self.attention_execution.strategy_enabled:
+            raise ValueError("Attention layout and context require a startup strategy")
         if kwargs:
             raise TypeError(f"Unexpected Cosmos3 transformer kwargs: {sorted(kwargs)}")
-        prep = self._gen_preprocess(
-            hidden_states,
-            timestep,
-            text_ids,
-            text_mask,
-            video_shape,
-            fps=fps,
-            action_latents=action_latents,
-            action_domain_ids=action_domain_ids,
-            action_noisy_mask=action_noisy_mask,
-            action_start_frame_offset=action_start_frame_offset,
-            action_fps=action_fps,
-            sound_latents=sound_latents,
-            noisy_frame_mask=noisy_frame_mask,
-            control_latents=control_latents,
-            control_weights=control_weights,
-            transfer_share_vision_temporal_positions=transfer_share_vision_temporal_positions,
-        )
-        prep = self._shard_gen_prep(prep)
-        return self._gen_postprocess(self._run_gen_stack(prep), prep)
 
-    def _shard_gen_prep(self, prep: _GenPrepared, *, defer_gather: bool = False) -> _GenPrepared:
+        is_pp_first, is_pp_last = (True, True) if self.attention_execution.strategy_enabled else _pp_stage_flags()
+        if is_pp_first:
+            prep = self._gen_preprocess(
+                hidden_states,
+                timestep,
+                text_ids,
+                text_mask,
+                video_shape,
+                fps=fps,
+                action_latents=action_latents,
+                action_domain_ids=action_domain_ids,
+                action_noisy_mask=action_noisy_mask,
+                action_start_frame_offset=action_start_frame_offset,
+                action_fps=action_fps,
+                sound_latents=sound_latents,
+                noisy_frame_mask=noisy_frame_mask,
+                control_latents=control_latents,
+                control_weights=control_weights,
+                transfer_share_vision_temporal_positions=transfer_share_vision_temporal_positions,
+                attention_context=attention_context,
+                prepared_text=prepared_text,
+            )
+            prep = self._shard_gen_prep(prep, attention_context=attention_context)
+        else:
+            if intermediate_tensors is None:
+                raise RuntimeError("Cosmos3 GEN PP non-first stages require intermediate_tensors from the prior stage.")
+            prep = self._prep_from_pp_intermediate_tensors(
+                intermediate_tensors,
+                video_shape,
+                action_latents=action_latents,
+                action_domain_ids=action_domain_ids,
+                sound_latents=sound_latents,
+                control_latents=control_latents,
+                control_weights=control_weights,
+            )
+            prep = self._shard_gen_prep(prep, attention_context=attention_context)
+
+        hidden_gen = self._run_gen_layers_from_prep(prep, attention_layout, attention_context)
+        if not is_pp_last:
+            # First / middle PP ranks stop before the final norm and head, and
+            # forward the hidden states (plus the UND cache on the first
+            # denoising step) to the next stage.
+            return self._build_pp_intermediate_tensors(hidden_gen)
+        return self._gen_postprocess(self.norm_moe_gen(hidden_gen), prep)
+
+    def _shard_gen_prep(
+        self,
+        prep: _GenPrepared,
+        *,
+        defer_gather: bool = False,
+        attention_context: _GenRequest | None = None,
+    ) -> _GenPrepared:
         """Move prepared GEN inputs into the execution layout.
 
         Callers must rebind their ``prep`` to the result before running the
@@ -1921,15 +2578,92 @@ class Cosmos3VFMTransformer(nn.Module):
         """
         if prep.freqs_gen is not None or prep.defer_gen_gather:
             raise RuntimeError("Cosmos3 GEN inputs are already in the execution layout.")
-        if self.cached_freqs_gen is None:
+        freqs = self.cached_freqs_gen if attention_context is None else attention_context.freqs_gen
+        if freqs is None:
             raise RuntimeError("Cosmos3 GEN cache was not initialized before running GEN layers.")
-        if prep.use_multi_control_attention:
-            # Multi-control attention runs unsharded, so there is nothing to gather.
-            return prep._replace(freqs_gen=self.cached_freqs_gen)
-        hidden_gen, freqs_gen = self._shard_gen_inputs(prep.hidden_gen)
-        return prep._replace(hidden_gen=hidden_gen, freqs_gen=freqs_gen, defer_gen_gather=defer_gather)
+        if prep.use_multi_control_attention or self.attention_execution.single_device_strategy:
+            # Multi-control and single-device strategy execution need no SP hooks.
+            return prep._replace(freqs_gen=freqs)
+        hidden_gen, freqs_cos, freqs_sin = self.gen_sp_prepare(prep.hidden_gen, *freqs)
+        return prep._replace(
+            hidden_gen=hidden_gen,
+            freqs_gen=(freqs_cos, freqs_sin),
+            defer_gen_gather=defer_gather,
+        )
 
-    def _gen_preprocess(
+    def _prep_from_pp_intermediate_tensors(
+        self,
+        intermediate_tensors: IntermediateTensors,
+        video_shape: tuple[int, int, int],
+        *,
+        action_latents: torch.Tensor | None = None,
+        action_domain_ids: torch.Tensor | None = None,
+        sound_latents: torch.Tensor | None = None,
+        control_latents: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor | None = None,
+        control_weights: list[float] | tuple[float, ...] | torch.Tensor | None = None,
+    ) -> _GenPrepared:
+        """Rebuild ``_GenPrepared`` on non-first PP stages.
+
+        The packed hidden states and the UND K/V cache arrive through
+        ``intermediate_tensors``; the size metadata is recomputed from the raw
+        latents exactly like ``_gen_preprocess`` (pack_action/pack_sound are
+        pure reshapes, so the counts match without touching module weights).
+        """
+        self._maybe_load_und_cache_from_intermediate_tensors(intermediate_tensors)
+        t, h, w = video_shape
+        hp, wp, _, _ = self._pad_to_patch_size(h, w)
+        if control_latents is None:
+            control_latent_list: list[torch.Tensor] = []
+        elif isinstance(control_latents, torch.Tensor):
+            control_latent_list = [control_latents]
+        else:
+            control_latent_list = list(control_latents)
+        has_control = len(control_latent_list) > 0
+        use_multi_control_attention = len(control_latent_list) > 1
+        if use_multi_control_attention:
+            control_token_sizes = tuple(t * hp * wp for _ in control_latent_list)
+            if control_weights is None:
+                multi_control_weights = tuple(1.0 / len(control_latent_list) for _ in control_latent_list)
+            else:
+                raw_weights = (
+                    control_weights.detach().cpu().flatten().tolist()
+                    if isinstance(control_weights, torch.Tensor)
+                    else list(control_weights)
+                )
+                weight_sum = sum(float(weight) for weight in raw_weights)
+                multi_control_weights = tuple(float(weight) / weight_sum for weight in raw_weights)
+        else:
+            control_token_sizes = ()
+            multi_control_weights = None
+        return _GenPrepared(
+            hidden_gen=intermediate_tensors["hidden_gen"],
+            time_embed=None,
+            t=t,
+            h=h,
+            w=w,
+            s_video=t * hp * wp,
+            s_control=t * hp * wp * len(control_latent_list),
+            s_action=action_latents.shape[1] if action_latents is not None else 0,
+            s_sound=sound_latents.shape[2] if sound_latents is not None else 0,
+            has_control=has_control,
+            has_action=action_latents is not None,
+            has_sound=sound_latents is not None,
+            action_domain_ids=action_domain_ids,
+            ulysses_size=_get_ulysses_state()[0],
+            use_multi_control_attention=use_multi_control_attention,
+            multi_control_token_sizes=control_token_sizes if use_multi_control_attention else None,
+            multi_control_weights=multi_control_weights,
+            freqs_gen=None,
+        )
+
+    @wraps(forward_with_attention_layout)
+    def forward(self, *args, **kwargs):
+        runner = getattr(self, "_attention_strategy_runner", None)
+        if runner is not None:
+            return runner(*args, **kwargs)
+        return self.forward_with_attention_layout(*args, **kwargs)
+
+    def _prepare_gen_request(
         self,
         hidden_states: torch.Tensor,
         timestep: torch.Tensor,
@@ -1947,45 +2681,26 @@ class Cosmos3VFMTransformer(nn.Module):
         control_latents: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor | None = None,
         control_weights: list[float] | tuple[float, ...] | torch.Tensor | None = None,
         transfer_share_vision_temporal_positions: bool = True,
-    ) -> _GenPrepared:
-        """
-        Prepare the packed GEN sequence before its cacheable execution region.
-
-        Args:
-            hidden_states: [B, C, t, h, w] noisy latents
-            timestep: [B] diffusion timestep
-            text_ids: [B, S_text] tokenized text
-            text_mask: [B, S_text] attention mask (1=real, 0=pad)
-            video_shape: (t, h, w) in latent space
-            fps: video frame rate for temporal mRoPE modulation
-            action_latents: Optional [B, T_action, D_action] noisy action latents.
-            action_domain_ids: Optional [B] embodiment domain IDs for action projections.
-            action_noisy_mask: Optional [B, T_action, 1] mask where 1=noisy
-                action token and 0=clean conditioned token.
-            sound_latents: Optional [B, C_sound, T_sound] noisy sound latents.
-            noisy_frame_mask: Optional [B, 1, t, 1, 1] mask where 1=noisy (add
-                timestep embedding, predict velocity) and 0=conditioned (clean
-                context, skip timestep embedding). None means all target vision
-                frames are noisy, as in T2I/T2V.
-            control_latents: Optional transfer-control latents. Controls are
-                clean vision context and are packed before the noisy target.
-            control_weights: Optional non-negative relative weights for
-                transfer controls. Values are normalized to sum to one.
-
-        Returns:
-            Packed GEN inputs and metadata consumed by the shared execution and
-            postprocessing helpers.
-        """
+        prepared_text: _PreparedText | None = None,
+    ) -> _GenRequest:
+        """Prepare validation, positional metadata and cached conditioning before GEN."""
         t, h, w = video_shape
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
-        text_lengths = text_mask.sum(dim=1)
-        min_real_len = int(text_lengths.min().item())
-        max_real_len = int(text_lengths.max().item())
-        if min_real_len != max_real_len:
-            raise ValueError(
-                f"Cosmos3 requires identical real text lengths within a batch "
-                f"(got min={min_real_len}, max={max_real_len})."
-            )
+        if prepared_text is not None:
+            max_real_len = prepared_text.length
+        elif self.cached_kv is None or text_mask.shape[0] != 1 or not self.attention_execution.host_prepared:
+            text_lengths = text_mask.sum(dim=1)
+            min_real_len = int(text_lengths.min().item())
+            max_real_len = int(text_lengths.max().item())
+            if min_real_len != max_real_len:
+                raise ValueError(
+                    f"Cosmos3 requires identical real text lengths within a batch "
+                    f"(got min={min_real_len}, max={max_real_len})."
+                )
+        else:
+            # A single-row batch always has uniform lengths. Reuse its cached
+            # length without synchronizing the device on each denoising step.
+            max_real_len = self.cached_kv[0][0].shape[1]
         has_action = action_latents is not None
         has_sound = sound_latents is not None
         if control_latents is None:
@@ -2061,6 +2776,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 )
             if action_domain_ids is None:
                 action_domain_ids = torch.zeros(action_latents.shape[0], dtype=torch.long, device=action_latents.device)
+            self.action_proj_in.validate_domain_ids(action_domain_ids, action_latents.shape[0])
             action_tokens = self.pack_action(action_latents)
             s_action = action_tokens.shape[1]
         if sound_latents is not None:
@@ -2077,30 +2793,137 @@ class Cosmos3VFMTransformer(nn.Module):
         # cached alongside UND K/V by both the bespoke and session-state paths.
         need_kv = self.cached_kv is None
         if need_kv or self.cached_freqs_gen is None:
-            freqs_und, freqs_gen = self._compute_rope_freqs(
-                text_mask,
-                t,
-                hp,
-                wp,
-                fps,
-                hidden_states.device,
-                hidden_states.dtype,
-                t_action=s_action,
-                action_start_frame_offset=action_start_frame_offset,
-                action_fps=action_fps,
-                t_sound=s_sound,
-                num_vision_items=len(control_latent_list) + 1,
-                share_vision_temporal_positions=transfer_share_vision_temporal_positions,
-            )
+            if prepared_text is not None:
+                freqs_und, freqs_gen = prepared_text.freqs_und, prepared_text.freqs_gen
+            else:
+                freqs_und, freqs_gen = self._compute_rope_freqs(
+                    text_mask,
+                    t,
+                    hp,
+                    wp,
+                    fps,
+                    hidden_states.device,
+                    hidden_states.dtype,
+                    t_action=s_action,
+                    action_start_frame_offset=action_start_frame_offset,
+                    action_fps=action_fps,
+                    t_sound=s_sound,
+                    num_vision_items=len(control_latent_list) + 1,
+                    share_vision_temporal_positions=transfer_share_vision_temporal_positions,
+                )
             self.cached_freqs_gen = freqs_gen
 
             if need_kv:
-                with self._offload_context("reasoner"):
-                    cached_kv_full = self.language_model(text_ids, freqs_und)
-                # Trim to real text length (remove padding).  K/V stay replicated;
-                # the framework Attention layer head-slices them via joint_key/value.
-                self.cached_kv = [(k[:, :max_real_len], v[:, :max_real_len]) for k, v in cached_kv_full]
+                self.cached_kv, encoded_text_len = self.encode_und_kv(
+                    text_ids,
+                    text_mask,
+                    dtype=hidden_states.dtype,
+                    freqs_und=freqs_und,
+                    prepared_length=prepared_text.length if prepared_text is not None else None,
+                )
+                if encoded_text_len != max_real_len:
+                    raise RuntimeError(
+                        "Cosmos3 UND encoder returned an inconsistent real text length: "
+                        f"{encoded_text_len} != {max_real_len}."
+                    )
 
+        return _GenRequest(
+            tuple(self.cached_kv),
+            self.cached_freqs_gen,
+            tuple(normalized_control_weights),
+            action_tokens,
+            sound_tokens,
+            ulysses_size,
+        )
+
+    def _gen_preprocess(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.Tensor,
+        text_ids: torch.Tensor,
+        text_mask: torch.Tensor,
+        video_shape: tuple[int, int, int],
+        fps: float | None = None,
+        action_latents: torch.Tensor | None = None,
+        action_domain_ids: torch.Tensor | None = None,
+        action_noisy_mask: torch.Tensor | None = None,
+        action_start_frame_offset: int = 1,
+        action_fps: float | None = None,
+        sound_latents: torch.Tensor | None = None,
+        noisy_frame_mask: torch.Tensor | None = None,
+        control_latents: list[torch.Tensor] | tuple[torch.Tensor, ...] | torch.Tensor | None = None,
+        control_weights: list[float] | tuple[float, ...] | torch.Tensor | None = None,
+        transfer_share_vision_temporal_positions: bool = True,
+        attention_context: _GenRequest | None = None,
+        prepared_text: _PreparedText | None = None,
+    ) -> _GenPrepared:
+        """
+        Prepare the packed GEN sequence before its cacheable execution region.
+
+        Args:
+            hidden_states: [B, C, t, h, w] noisy latents
+            timestep: [B] diffusion timestep
+            text_ids: [B, S_text] tokenized text
+            text_mask: [B, S_text] attention mask (1=real, 0=pad)
+            video_shape: (t, h, w) in latent space
+            fps: video frame rate for temporal mRoPE modulation
+            action_latents: Optional [B, T_action, D_action] noisy action latents.
+            action_domain_ids: Optional [B] embodiment domain IDs for action projections.
+            action_noisy_mask: Optional [B, T_action, 1] mask where 1=noisy
+                action token and 0=clean conditioned token.
+            sound_latents: Optional [B, C_sound, T_sound] noisy sound latents.
+            noisy_frame_mask: Optional [B, 1, t, 1, 1] mask where 1=noisy (add
+                timestep embedding, predict velocity) and 0=conditioned (clean
+                context, skip timestep embedding). None means all target vision
+                frames are noisy, as in T2I/T2V.
+            control_latents: Optional transfer-control latents. Controls are
+                clean vision context and are packed before the noisy target.
+            control_weights: Optional non-negative relative weights for
+                transfer controls. Values are normalized to sum to one.
+
+        Returns:
+            Packed GEN inputs and metadata consumed by the shared execution and
+            postprocessing helpers.
+        """
+        if attention_context is None:
+            attention_context = self._prepare_gen_request(
+                hidden_states=hidden_states,
+                timestep=timestep,
+                text_ids=text_ids,
+                text_mask=text_mask,
+                video_shape=video_shape,
+                fps=fps,
+                action_latents=action_latents,
+                action_domain_ids=action_domain_ids,
+                action_noisy_mask=action_noisy_mask,
+                action_start_frame_offset=action_start_frame_offset,
+                action_fps=action_fps,
+                sound_latents=sound_latents,
+                noisy_frame_mask=noisy_frame_mask,
+                control_latents=control_latents,
+                control_weights=control_weights,
+                transfer_share_vision_temporal_positions=transfer_share_vision_temporal_positions,
+                prepared_text=prepared_text,
+            )
+        t, h, w = video_shape
+        hp, wp, _, _ = self._pad_to_patch_size(h, w)
+        has_action = action_latents is not None
+        has_sound = sound_latents is not None
+        if control_latents is None:
+            control_latent_list = []
+        elif isinstance(control_latents, torch.Tensor):
+            control_latent_list = [control_latents]
+        else:
+            control_latent_list = list(control_latents)
+        has_control = bool(control_latent_list)
+        use_multi_control_attention = len(control_latent_list) > 1
+        normalized_control_weights = attention_context.control_weights
+        action_tokens = attention_context.action_tokens
+        sound_tokens = attention_context.sound_tokens
+        s_action = action_tokens.shape[1] if has_action else 0
+        s_sound = sound_tokens.shape[1] if has_sound else 0
+        if has_action and action_domain_ids is None:
+            action_domain_ids = torch.zeros(action_latents.shape[0], dtype=torch.long, device=action_latents.device)
         with self._offload_context("generator"):
             # Patchify latents and project to hidden space after UND cache
             # construction, so model-level offload does not stage GEN weights
@@ -2127,7 +2950,7 @@ class Cosmos3VFMTransformer(nn.Module):
             hidden_sound = None
             if action_tokens is not None:
                 assert action_domain_ids is not None
-                hidden_action = self.action_proj_in(action_tokens, action_domain_ids)
+                hidden_action = self.action_proj_in(action_tokens, action_domain_ids, domain_ids_validated=True)
                 hidden_action = hidden_action + self.action_modality_embed.to(hidden_action.dtype)
             if sound_tokens is not None:
                 hidden_sound = self.audio_proj_in(sound_tokens)
@@ -2192,25 +3015,42 @@ class Cosmos3VFMTransformer(nn.Module):
                 has_action=has_action,
                 has_sound=has_sound,
                 action_domain_ids=action_domain_ids,
-                ulysses_size=ulysses_size,
+                ulysses_size=attention_context.ulysses_size,
                 use_multi_control_attention=use_multi_control_attention,
                 multi_control_token_sizes=multi_control_token_sizes,
                 multi_control_weights=multi_control_weights,
             )
 
-    def _run_gen_stack(self, prep: _GenPrepared) -> torch.Tensor:
-        """Execute the cacheable GEN stack, including final norm."""
+    def _run_gen_layers_from_prep(
+        self, prep: _GenPrepared, attention_layout: int | None = None, attention_context: _GenRequest | None = None
+    ) -> torch.Tensor:
+        """Run the GEN layers for a prepared state, without the final norm.
+
+        PP first/middle ranks return at this point so the un-normalized hidden
+        states can be forwarded to the next stage.
+        """
         if prep.freqs_gen is None:
             raise RuntimeError("Cosmos3 GEN inputs must go through _shard_gen_prep before the stack.")
-        hidden_gen = self._run_gen_layers(
+        return self._run_gen_layers(
             prep.hidden_gen,
             freqs_gen=prep.freqs_gen,
-            # Multi-control attention runs unsharded, so there is nothing to gather.
-            gather_output=not prep.use_multi_control_attention and not prep.defer_gen_gather,
+            gather_output=not prep.use_multi_control_attention
+            and not prep.defer_gen_gather
+            and (not self.attention_execution.single_device_strategy),
             control_token_sizes=prep.multi_control_token_sizes,
             control_weights=prep.multi_control_weights,
+            attention_layout=attention_layout,
+            attention_context=attention_context,
         )
-        return self.norm_moe_gen(hidden_gen)
+
+    def _run_gen_stack(
+        self, prep: _GenPrepared, attention_layout: int | None = None, attention_context: _GenRequest | None = None
+    ) -> torch.Tensor:
+        """Execute the cacheable GEN stack, including final norm."""
+        runner = getattr(self, "_attention_strategy_runner", None)
+        if runner is not None and attention_layout is None:
+            return runner.run_cached_stack(self._run_gen_stack, prep, attention_context=attention_context)
+        return self.norm_moe_gen(self._run_gen_layers_from_prep(prep, attention_layout, attention_context))
 
     def _gen_postprocess(
         self,
@@ -2246,7 +3086,14 @@ class Cosmos3VFMTransformer(nn.Module):
             hidden_action = split_hidden[split_idx]
             split_idx += 1
             assert prep.action_domain_ids is not None
-            outputs.append(self.unpack_action(self.action_proj_out(hidden_action, prep.action_domain_ids)))
+            if self.attention_execution.strategy_enabled:
+                outputs.append(
+                    self.unpack_action(
+                        self.action_proj_out(hidden_action, prep.action_domain_ids, domain_ids_validated=True)
+                    )
+                )
+            else:
+                outputs.append(self.unpack_action(self.action_proj_out(hidden_action, prep.action_domain_ids)))
         if prep.has_sound:
             hidden_sound = split_hidden[split_idx]
             outputs.append(self.unpack_sound(self.audio_proj_out(hidden_sound)))

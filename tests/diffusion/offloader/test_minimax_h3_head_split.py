@@ -12,14 +12,19 @@ from vllm_omni.diffusion.offloader.submodule.common.head_workspace_cache import 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("buckets", [1, 2, 3, 4])
 @pytest.mark.parametrize("query_heads", [32, 64])
 @pytest.mark.parametrize("shape", [(192,), (192, 7)])
-def test_qkv_packing_roundtrip(buckets, shape, query_heads):
+def test_qkv_packing_roundtrip(buckets, shape, query_heads, world):
     shape = ((query_heads + 64) * 2, *shape[1:])
-    layout = HeadBucketPlan(query_heads, 32, 2, 4, buckets)
+    layout = HeadBucketPlan(query_heads, 32, 2, world, buckets)
     value = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32).reshape(shape)
-    torch.testing.assert_close(layout.pack_qkv(layout.pack_qkv(value), restore=True), value, rtol=0, atol=0)
+    packed = layout.pack_qkv(value)
+    torch.testing.assert_close(layout.pack_qkv(packed, restore=True), value, rtol=0, atol=0)
+    for bucket in range(buckets):
+        expected = value[list(layout.qkv_indices(bucket))]
+        torch.testing.assert_close(layout.qkv_view(packed, bucket), expected, rtol=0, atol=0)
 
 
 class TinyAttention(nn.Module):
@@ -90,7 +95,32 @@ def test_new_dense_call_contract_accepts_vsa_metadata(adapter_class):
             packed_total=8,
             num_requests=2,
             vsa_prefix_segments=(1,),
+            reference_kv_state=None,
+            reference_kv_layer_index=None,
+            reference_kv_compact=False,
+            reference_isolation=None,
             vdn_window=None,
+        )
+    adapter.close()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"reference_kv_state": object()},
+        {"reference_kv_layer_index": 0},
+        {"reference_kv_compact": True},
+        {"reference_isolation": object()},
+        {"attention_layout": 0},
+        {"input_exchange": object()},
+    ],
+)
+def test_unsupported_attention_modes_fail_before_collectives(adapter_class, kwargs):
+    module = TinyAttention()
+    adapter = adapter_class(module, object(), buckets=4)
+    with pytest.raises(ValueError, match="reference KV|attention schedules"):
+        module(
+            torch.zeros(2, 7), rope_table=None, cu_seqlens=torch.tensor([0, 8]), max_seqlen=8, packed_total=8, **kwargs
         )
     adapter.close()
 

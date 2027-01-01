@@ -134,6 +134,15 @@ elif current_omni_platform.is_musa():
         flash_attn_varlen_func = _fa_varlen
     except (ImportError, ModuleNotFoundError):
         pass
+elif current_omni_platform.is_ppu():
+    try:
+        from flash_attn_interface import flash_attn_func as _fa_func
+        from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
+
+        flash_attn_func = _fa_func
+        flash_attn_varlen_func = _fa_varlen
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning("SAIL FA3 is unavailable. Check the SDK's flash-attn-3 package: %s", exc)
 else:
     # CUDA implementation candidates, ordered by preference.
     # Candidate 1: CuTe-based FA4. This matters on Blackwell, where an
@@ -275,6 +284,8 @@ def _choose_vllm_flash_attn_version(
 def resolve_vllm_flash_attn_version(requested: str | int | None = None) -> int:
     """Resolve an available vLLM-bundled FA2/FA3/FA4 implementation."""
 
+    if current_omni_platform.is_ppu():
+        raise RuntimeError("SAIL PPU uses the SDK's FlashAttention 3 interface")
     if not current_omni_platform.is_cuda():
         raise RuntimeError("vLLM-bundled versioned FlashAttention requires CUDA")
 
@@ -287,16 +298,28 @@ def resolve_vllm_flash_attn_version(requested: str | int | None = None) -> int:
     return _choose_vllm_flash_attn_version(capability.major, requested, supported_versions)
 
 
+@cache
+def _vllm_flash_attn_varlen() -> FlashAttnFn | None:
+    """vLLM's versioned varlen dispatcher, or None where vLLM does not bundle it.
+
+    Cached because this runs on every attention call: Python does not cache a
+    failed import, so without it each call off CUDA (e.g. XPU) repeats the full
+    module search on the filesystem.
+    """
+    try:
+        from vllm.vllm_flash_attn import flash_attn_varlen_func as vllm_func
+    except ImportError:
+        return None
+    return vllm_func
+
+
 def _is_vllm_flash_attn_varlen(attn_func: FlashAttnFn) -> bool:
     """Return whether ``attn_func`` is vLLM's versioned varlen dispatcher.
 
     Identity by design; compiled-specs variants intentionally fall through.
     """
-    try:
-        from vllm.vllm_flash_attn import flash_attn_varlen_func as vllm_func
-    except ImportError:
-        return False
-    return attn_func is vllm_func
+    vllm_func = _vllm_flash_attn_varlen()
+    return vllm_func is not None and attn_func is vllm_func
 
 
 def vllm_varlen_version_kwargs(attn_func: FlashAttnFn | None) -> dict[str, int]:
@@ -306,6 +329,8 @@ def vllm_varlen_version_kwargs(attn_func: FlashAttnFn | None) -> dict[str, int]:
     the version from :func:`resolve_vllm_flash_attn_version`, or dense diffusion
     attention stays on FA2. Other backends do not accept the argument.
     """
+    if current_omni_platform.is_ppu():
+        return {}
     if attn_func is None or not _is_vllm_flash_attn_varlen(attn_func):
         return {}
     return {"fa_version": resolve_vllm_flash_attn_version()}
@@ -418,6 +443,7 @@ def vllm_flash_attn_varlen_with_lse(
     causal: bool = False,
     deterministic: bool = False,
     fa_version: int | None = None,
+    num_splits: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run packed vLLM FlashAttention and retain LSE for post-processing."""
 
@@ -440,6 +466,7 @@ def vllm_flash_attn_varlen_with_lse(
         deterministic=deterministic,
         return_softmax_lse=True,
         fa_version=version,
+        num_splits=num_splits,
     )
     return out, lse
 
@@ -501,6 +528,9 @@ def is_flash_attn_installed() -> bool:
 
     Shared by CUDA/ROCm/MUSA platforms.
     """
+    if current_omni_platform.is_ppu():
+        return HAS_FLASH_ATTN
+
     try:
         # Check for optional standalone FA4 first on Blackwell.
         if _is_blackwell() and is_flash_attn_4_available():
@@ -715,6 +745,32 @@ def _upad_input(
         (cu_seqlens_q, cu_seqlens_k),
         (max_seqlen_in_batch_q, max_seqlen_in_batch_k),
     )
+
+
+def _unpad_qkv_input(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor,
+    *,
+    is_cross_attn: bool = False,
+):
+    """Apply the key mask to queries only for equal-length self-attention.
+
+    Compare lengths after excluding unused static-cache slots. AllGather's
+    rank-local queries need not be a suffix of the gathered keys.
+    """
+    batch_size, q_len = query.shape[:2]
+    if key.size(1) > (mask_len := attention_mask.shape[-1]):
+        key, value = key[:, :mask_len], value[:, :mask_len]
+    if not is_cross_attn and q_len == key.size(1):
+        return _upad_input(query, key, value, attention_mask, q_len, _unpad_input)
+
+    k, indices_k, cu_k, max_k, _ = _unpad_input(key, attention_mask)
+    v = _index_first_axis(value, indices_k)
+    q = query.flatten(0, 1)
+    cu_q = torch.arange(0, (batch_size + 1) * q_len, q_len, dtype=torch.int32, device=query.device)
+    return q, k, v, None, (cu_q, cu_k), (q_len, max_k)
 
 
 def _is_packed_sequence(position_ids, batch_size):

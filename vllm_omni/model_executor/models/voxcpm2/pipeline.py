@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """VoxCPM2 pipeline topology (frozen).
 
 Single-stage AR TTS: text → speech waveform in one pass.
@@ -27,11 +27,18 @@ VOXCPM2_PIPELINE = PipelineConfig(
             final_output_type="audio",
             owns_tokenizer=True,
             engine_output_type="audio",
-            scheduler_cls="vllm_omni.model_executor.models.voxcpm2.scheduler.VoxCPM2OmniARAsyncScheduler",
+            scheduler_cls="vllm_omni.core.sched.omni_ar_scheduler.OmniARAsyncScheduler",
             sampling_constraints={
                 "detokenize": False,
                 "stop_token_ids": [1],
             },
+            # ``curr_embed_for_next`` / ``prev_feat_embed`` / CFM-VAE progress
+            # are per-request side state; replaying the prompt embeds audio ids
+            # through the text embedding table and faults (#6179).
+            # Decode feeds PagedAttention embeddings this stage cannot rebuild
+            # from ``output_token_ids``; a recompute preemption would splice or
+            # corrupt the audio (vllm-project/vllm-omni#6179).
+            recompute_preemption="fail",
         ),
     ),
 )

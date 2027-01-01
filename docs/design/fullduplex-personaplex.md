@@ -2,10 +2,14 @@
 
 ## Status and target
 
-PersonaPlex (`nvidia/personaplex-7b-v1`, a Moshi finetune) is served by the
+On vLLM 0.34, the [default PersonaPlex profile](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/personaplex.yaml)
+uses MRv2 on CUDA. Stage 0 requires duplex mode with `async_chunk` enabled.
+The published duplex results use CUDA.
+
+PersonaPlex (`nvidia/personaplex-7b-v1`, a Moshi finetune) was served by the
 [Unified Full-Duplex Framework](fullduplex.md) through one model plugin,
 `PersonaPlexDuplexPlugin` (`vllm_omni/model_executor/models/personaplex/duplex/plugin.py`),
-selected by `PipelineConfig.duplex_plugin`. The serving path is:
+selected by `PipelineConfig.duplex_plugin`. The historical serving path was:
 
 ```text
 /v1/realtime?duplex=1
@@ -15,9 +19,21 @@ selected by `PipelineConfig.duplex_plugin`. The serving path is:
        plugin.plan_append: one 80 ms frame -> one resumable Stage 0 append
   -> PersonaPlex Talker (Stage 0, lockstep temporal transformer + depformer)
   -> streaming PersonaPlex Code2Wav (Stage 1, Mimi)
-  -> plugin.data_plane: cumulative audio/text -> deltas
+  -> plugin.data_plane: DELTA audio passed through, cumulative text sliced -> deltas
   -> response.output_audio.delta + response.output_audio_transcript.delta
 ```
+
+The data plane also projects Stage 0 cumulative text tokens into assistant
+transcript deltas while leaving the same output available for Stage 1 audio
+generation. SentencePiece word boundaries are preserved and EPAD/PAD frames
+are omitted. The projector skips invalid IDs and non-renderable control,
+unknown and byte pieces. It clears request offsets on stream or session close.
+
+Realtime concatenates the raw transcript deltas without further normalization.
+The `personaplex-native` WebUI records each caption's start in that same
+string so the final transcript updates only the last row. It trims whitespace
+only for display. A two-second gap on the output audio timeline starts a new
+row while playback continues under the same response ID.
 
 The pre-framework pair (engine runtime extension plus serving adapter) and
 the standalone `/api/chat` / `/v1/audio/duplex` server are gone; the plugin is
@@ -71,7 +87,11 @@ capability payload derives `supports_multi_session` /
 Engine policy:
 
 - `configure_sampling_params`: Stage 0 greedy (`temperature=0`, `top_k=1`,
-  `max_tokens=1`), other stages untouched.
+  `max_tokens=1`); the final stage (Code2Wav) gets
+  `output_kind=RequestOutputKind.DELTA` on a clone of its defaults. Any stage
+  in between is untouched. The Code2Wav request lives for the whole session,
+  and CUMULATIVE output would make the output processor re-concatenate every
+  earlier waveform on each 80 ms frame.
 - `plan_append`: validates exactly one 1920-sample 24 kHz `pcm_f32le` frame
   (through `model_executor/common/duplex/payload.py`) and reserves one
   scheduler slot per frame plus, on the first append of an epoch (`seq == 1`),
@@ -180,16 +200,24 @@ final raw code frame needed to de-delay the next chunk.
 ### Data-plane projector
 
 `PersonaPlexDataPlaneSession` is the `CumulativeAudioTextDataPlane` of
-`model_executor/common/duplex/data_plane.py` with a 24 kHz default rate. It
-keeps one audio/text cursor per request so cumulative Stage 1 output cannot
-replay old audio, and yields one internal result per new suffix:
+`model_executor/common/duplex/data_plane.py` with a 24 kHz default rate and
+`audio_output_is_delta = True`. Because Code2Wav runs with DELTA output, each
+Stage 1 output already carries only the new audio, so the projector passes it
+through instead of slicing it against a sample cursor. In DELTA mode the
+output processor does not consolidate, so audio from several engine steps can
+arrive together as a list of chunks; the projector joins them into one
+waveform before it counts and encodes the samples.
+
+Stage 0 supplies captions. The projector tracks a token offset per request
+and emits only the new text. Stage 1 runs with `skip_tokenizer_init` and
+supplies audio independently. Each new audio chunk yields a result like this:
 
 ```python
 {
     "stage_role": "tts",
     "is_listen": False,
     "data_plane_request_id": request_id,
-    "text": text_delta,
+    "text": "",
     "audio_data": encoded_audio_delta,
     "audio_format": response_format,
     "sample_rate_hz": 24000,
@@ -200,9 +228,9 @@ replay old audio, and yields one internal result per new suffix:
 }
 ```
 
-The runner turns each result into the Realtime
-`response.output_audio.delta` / `response.output_audio_transcript.delta` pair
-under one `response_id`. PersonaPlex keeps one visible response open while
+The runner emits `response.output_audio_transcript.delta` for text and
+`response.output_audio.delta` for audio under one `response_id`.
+PersonaPlex keeps one visible response open while
 continuous output arrives; session close or cancellation terminates it through
 the generic Realtime lifecycle. A codec segment finishing is not a
 conversational turn boundary.
@@ -239,19 +267,20 @@ conversational turn boundary.
   restart and late finish of a superseded request.
 - `tests/engine/duplex/test_session_runner_personaplex.py`: the session
   runner with the real plugin -- one submission per frame, prefill on the
-  first append only, half frames buffered, wrong rate refused, cumulative
-  Code2Wav output projected as 24 kHz deltas, cancel restarting the epoch,
+  first append only, half frames buffered, wrong rate refused, DELTA
+  Code2Wav output passed through as 24 kHz deltas, cancel restarting the epoch,
   close aborting the request.
 - `tests/model_executor/executor_common/`: the shared toolbox (PCM helpers, payload
   validation, fixed-frame buffer, cumulative data plane, request-output
   readers).
 
-### GPU validation
+### Historical GPU validation
 
 `tests/e2e/online_serving/personaplex_realtime_duplex.py` (wrapped by
 `tests/e2e/online_serving/test_personaplex_duplex.py` when
-`PERSONAPLEX_MODEL_PATH` is set) drives the default `personaplex.yaml`
-deployment and requires:
+`PERSONAPLEX_MODEL_PATH` is set) defined the earlier default `personaplex.yaml`
+validation contract below. It does not establish readiness with vLLM 0.34;
+use the MRv2 duplex profile for current deployments.
 
 1. the server reaches ready without a local eager override; `/health` is 200;
 2. `/v1/realtime?duplex=1` reports `model_native_duplex`, `chunk_period_ms=80`

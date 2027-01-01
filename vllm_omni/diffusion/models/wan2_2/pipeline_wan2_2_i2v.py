@@ -22,8 +22,13 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, PipelineParallelMixin
-from vllm_omni.diffusion.distributed.utils import get_local_device
-from vllm_omni.diffusion.forward_context import DenoiseProgressMixin
+from vllm_omni.diffusion.distributed.utils import empty_cache_between_requests, get_local_device
+from vllm_omni.diffusion.forward_context import (
+    DenoiseProgressMixin,
+    begin_scheduled_denoise,
+    check_scheduler_sigmas,
+    clear_scheduled_denoise_step_on_exit,
+)
 from vllm_omni.diffusion.lora.loader import WanLoraLoaderMixin
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
@@ -45,6 +50,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     load_transformer_config,
     load_wan_weights_with_optional_gate,
     refresh_cache_for_denoise_schedule,
+    resolve_wan_boundary_ratio,
     resolve_wan_flow_shift,
     resolve_wan_guidance_scales,
     resolve_wan_sample_solver,
@@ -201,6 +207,9 @@ class Wan22I2VPipeline(
     Wan2.2-style I2V (with expand_timesteps for TI2V-5B).
     """
 
+    # Both CFG branches share latents, timestep and the active expert; UMT5
+    # prompts are zero-padded back to max_sequence_length.
+    supports_cfg_batching = True
     supports_request_batch = True
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder", "image_encoder"]
@@ -381,7 +390,10 @@ class Wan22I2VPipeline(
     ) -> torch.Tensor | AsyncLatents:
         if attention_kwargs is None:
             attention_kwargs = {}
-        with self.progress_bar(total=len(timesteps)) as pbar:
+        # Checks a bound attention schedule against the actual sequence and returns its length; None
+        # without a schedule, so unscheduled runs publish no total.
+        total_steps = begin_scheduled_denoise(len(timesteps))
+        with self.progress_bar(total=len(timesteps)) as pbar, clear_scheduled_denoise_step_on_exit(total_steps):
             for step_idx, t in enumerate(timesteps):
                 self._current_timestep = t
 
@@ -392,7 +404,7 @@ class Wan22I2VPipeline(
                     current_model = self.transformer_2
                     current_guidance_scale = guidance_high
 
-                self.record_denoise_step(step_idx, t)
+                self.record_denoise_step(step_idx, t, total_steps=total_steps)
 
                 # Prepare latent input
                 if self.expand_timesteps:
@@ -534,10 +546,7 @@ class Wan22I2VPipeline(
         self._guidance_scale = guidance_low
         self._guidance_scale_2 = guidance_high
 
-        boundary_ratio = self.boundary_ratio if self.boundary_ratio is not None else common.boundary_ratio
-        if boundary_ratio is None:
-            boundary_ratio = 0.875
-            logger.warning("boundary_ratio is required for I2V generation. using default value 0.875")
+        boundary_ratio = resolve_wan_boundary_ratio(self.boundary_ratio, common, warn_context="I2V")
 
         # Validate inputs
         self.check_inputs(
@@ -640,8 +649,11 @@ class Wan22I2VPipeline(
             self.scheduler.set_timesteps(num_steps, device=device, shift=flow_shift)
         else:
             self.scheduler.set_timesteps(num_steps, device=device)
+            flow_shift = self._flow_shift
         timesteps = self.scheduler.timesteps
         self._num_timesteps = len(timesteps)
+        # Bound sigma windows read these sigmas at every step; reject unusable ones before the first forward.
+        check_scheduler_sigmas(self.scheduler.sigmas)
 
         boundary_timestep = None
         if boundary_ratio is not None:
@@ -728,8 +740,10 @@ class Wan22I2VPipeline(
 
         # Wan2.2 is prone to out of memory errors when predicting large videos
         # so we empty the cache here to avoid OOM before vae decoding.
+        # Skipped on multi-rank XPU: oneCCL keeps peer IPC handles of freed
+        # collective buffers, so emptying the cache there pins memory instead.
         if current_omni_platform.is_available():
-            current_omni_platform.empty_cache()
+            empty_cache_between_requests()
         self._current_timestep = None
 
         if DEBUG_PERF:
@@ -795,6 +809,7 @@ class Wan22I2VPipeline(
             DiffusionOutput(
                 output=output,
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+                execution_facts={"flow_shift": flow_shift},
             ),
             req,
             num_outputs_per_prompt=num_outputs_per_prompt,

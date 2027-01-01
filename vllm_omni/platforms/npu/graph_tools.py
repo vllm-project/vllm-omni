@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Reusable exact-signature NPUGraph capture and replay helpers."""
 
 from __future__ import annotations
@@ -12,6 +12,10 @@ import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+class NPUGraphCaptureError(RuntimeError):
+    """The stage must restart before executing more device work."""
 
 
 class _ReplayGraph(Protocol):
@@ -47,11 +51,14 @@ class NPUExactGraphRunner:
         max_graphs: int = 32,
         component_name: str = "device graph",
         disable_config_hint: str = "disable graph capture",
+        use_shared_pool: bool = True,
     ) -> None:
         self.max_graphs = max(0, int(max_graphs))
         self.component_name = component_name
         self.disable_config_hint = disable_config_hint
+        self._use_shared_pool = use_shared_pool
         self._enabled = self.max_graphs > 0
+        self._frozen = False
         self._graphs: dict[tuple[object, ...], CapturedDeviceGraph] = {}
         self._failed_keys: set[tuple[object, ...]] = set()
         self._hits = 0
@@ -98,6 +105,10 @@ class NPUExactGraphRunner:
             "hits": self._hits,
         }
 
+    def freeze(self) -> None:
+        """Stop capturing: unseen signatures run eagerly, captured ones replay."""
+        self._frozen = True
+
     def capture(
         self,
         inputs: tuple[torch.Tensor, ...],
@@ -108,9 +119,22 @@ class NPUExactGraphRunner:
         npu.synchronize()
         graph = npu.NPUGraph()
         if self._graph_pool is None:
-            from vllm.platforms import current_platform
+            if self._use_shared_pool:
+                from vllm.platforms import current_platform
 
-            self._graph_pool = current_platform.get_global_graph_pool()
+                self._graph_pool = current_platform.get_global_graph_pool()
+            else:
+                # run() keeps this runner eager when torch.npu cannot provide
+                # a dedicated pool handle, so reaching this line without one
+                # means capture() was called directly past that guard; fail
+                # loudly instead of silently sharing the global pool (the
+                # configuration this dedicated-pool mode exists to avoid).
+                if not hasattr(npu, "graph_pool_handle"):
+                    raise RuntimeError(
+                        f"{self.component_name}: torch.npu.graph_pool_handle is "
+                        "unavailable; refusing to share the global graph pool"
+                    )
+                self._graph_pool = torch.npu.graph_pool_handle()
         with torch.inference_mode(), npu.graph(graph, pool=self._graph_pool):
             static_outputs = compute(*static_inputs)
         npu.synchronize()
@@ -128,7 +152,7 @@ class NPUExactGraphRunner:
         compute: Callable[..., tuple[torch.Tensor, ...]],
     ) -> tuple[torch.Tensor, ...]:
         if self._failed_keys:
-            raise RuntimeError(
+            raise NPUGraphCaptureError(
                 f"{self.component_name} cannot continue after a failed NPUGraph capture; "
                 f"restart the stage process and {self.disable_config_hint} before retrying."
             )
@@ -146,10 +170,21 @@ class NPUExactGraphRunner:
             if self._hits == 1:
                 logger.info("%s started NPUGraph replay", self.component_name)
             return graph.replay(inputs)
+        if self._frozen:
+            return compute(*inputs)
 
         # Prime lazy kernels and allocator state before capture. The next call
         # with the same exact tensor signature replays this graph.
         eager_outputs = compute(*inputs)
+        if not self._use_shared_pool and not hasattr(torch.npu, "graph_pool_handle"):
+            # This torch_npu cannot provide a dedicated graph pool. Sharing
+            # the global pool here is exactly the configuration the dedicated
+            # pool exists to avoid, so keep the runner eager and say so.
+            logger.warning_once(
+                "%s: torch.npu.graph_pool_handle unavailable; running eager instead of sharing the global graph pool",
+                self.component_name,
+            )
+            return eager_outputs
         if len(self._graphs) >= self.max_graphs:
             logger.warning_once(
                 "%s reached the %d-entry NPUGraph limit; new tensor shapes will use eager execution.",
@@ -169,7 +204,7 @@ class NPUExactGraphRunner:
                 self.component_name,
                 operation,
             )
-            raise RuntimeError(
+            raise NPUGraphCaptureError(
                 f"{self.component_name} NPUGraph capture failed for {operation}; "
                 f"restart the stage process. To run eagerly, {self.disable_config_hint}."
             ) from exc

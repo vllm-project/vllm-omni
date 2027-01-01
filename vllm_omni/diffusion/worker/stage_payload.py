@@ -34,8 +34,8 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
 
     @property
     def _target_device(self) -> torch.device | None:
-        """Resolve the loaded pipeline device without writable mirror state."""
-        raise NotImplementedError
+        """Device for received stage payloads; the host runner overrides this."""
+        return None
 
     _STAGE_PAYLOAD_HANDLE_KEY = "_stage_payload_transfer"
 

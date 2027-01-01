@@ -33,14 +33,29 @@ class H3BucketAdapter(HeadBucketAdapter):
         sp_seq_lens=None,
         video_layout=None,
         vsa_prefix_segments=(),
+        reference_kv_state=None,
+        reference_kv_layer_index=None,
+        reference_kv_compact=False,
+        reference_isolation=None,
         vdn_window=None,
+        attention_layout=None,
+        input_exchange=None,
     ):
         m = self.module
         if getattr(m, "to_gate_compress", None) is not None:
             raise ValueError("H3 head-split supports dense attention, not FastH3 VSA")
         if getattr(getattr(m, "attention", None), "use_ring", False):
             raise ValueError("H3 head-split does not support Ring/USP attention")
-        if vdn_window is not None:
+        if (
+            reference_kv_state is not None
+            or reference_kv_layer_index is not None
+            or reference_kv_compact
+            or reference_isolation is not None
+        ):
+            raise ValueError("H3 head-split does not support reference KV caching or isolation")
+        if attention_layout is not None or input_exchange is not None:
+            raise ValueError("H3 head-split does not support attention schedules or input exchange")
+        if vdn_window is not None or getattr(m, "vdn", None) is not None:
             raise ValueError("H3 head-split does not support VDN attention")
         if num_requests != 1 or packed_total != self.plan.world_size * x.shape[0]:
             raise ValueError("Only equal SP shards of one packed request are supported")

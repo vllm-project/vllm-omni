@@ -7,8 +7,8 @@ auto-configured when no explicit connector is specified for an edge.
 
 ## How It Works
 
-All payloads are serialized and stored in shared memory (`/dev/shm`); the SHM
-segment name is returned in metadata.
+All payloads are serialized and stored in shared memory; the SHM segment name
+is returned in metadata. The default Linux implementation uses `/dev/shm`.
 
 ## Configuration
 
@@ -18,9 +18,31 @@ connectors:
     name: SharedMemoryConnector
 ```
 
+The optional `extra.atomic_chunk_shm` setting uses a private, deployment-scoped
+directory under `/dev/shm` on Linux. Both ends must use the same option and
+scope. The sender writes an anonymous tmpfs file with `O_TMPFILE`, then
+uses `/proc/self/fd` to link it at the hashed chunk key. If the sender
+dies before publication, the kernel reclaims the file when the last
+descriptor closes. After publication the key is the only name. The
+reader that unlinks the key consumes the open
+file. Use this mode only for unique, single-consumer chunk keys. Cleanup
+remains keyed by the original request and chunk IDs. Cancellation and reads
+compete to unlink the same key. A failed decode is logged and returns
+`None` without counting a successful read. The claimed chunk cannot be retried.
+
+Each connector holds a shared lock on its chunk directory for its lifetime.
+Closing the last peer or starting a different deployment can retire that
+directory only after acquiring an exclusive lock. This also reclaims
+published but unread chunks left by a killed sender. The cleanup scans
+only this user's locked scopes and leaves live peers and older unguarded
+directories alone.
+
 ## Notes
 
 - Auto-mode uses SharedMemoryConnector if no connector is declared for an edge.
+- An explicit SHM connector `stage_id` takes precedence. The transfer manager uses `omni_kv_config.stage_id` when present and falls back to the outer model or diffusion config's `stage_id` before computing the receive route.
+- For synchronous diffusion payloads, only the rank selected by `is_data_transfer_rank()` initializes the configured SHM connector at runner startup. This publishes the receiving stage ID before the first `put()`. Other ranks keep lazy access to the connector.
+- If connector creation or publication of the stage marker fails, the synchronous diffusion runner stops at startup with a stage-specific error. Check the preceding connector logs and the permissions on `/dev/shm`. Normal shutdown removes the receiver's marker.
 
 ---
 
@@ -28,7 +50,7 @@ connectors:
 
 ### 1. Overview
 
-`SharedMemoryConnector` is the default same-node connector in `vllm_omni/distributed/omni_connectors`. It is designed for stage-to-stage transfer when producer and consumer processes run on the same host and can share `/dev/shm`.
+`SharedMemoryConnector` is the default same-node connector in `vllm_omni/distributed/omni_connectors`. It is designed for stage-to-stage transfer when producer and consumer processes run on the same host and can access the same shared-memory segments.
 
 The connector provides a unified `put()` / `get()` API for arbitrary Python objects while keeping the control plane lightweight:
 
@@ -102,7 +124,7 @@ This metadata is passed over the control plane and allows the downstream stage t
 
 #### 4.3 Locking Model
 
-To avoid races between the producer and consumer, the connector uses a lock file per request:
+To avoid races between the producer and consumer, the connector uses a lock file per request. The default Linux path is:
 
 ```text
 /dev/shm/shm_{put_key}_lockfile.lock
@@ -147,17 +169,16 @@ The primary consumer path is metadata-driven:
 
 This is the path used by the current stage-to-stage connector flow.
 
-#### 5.3 Compatibility Flow: `get(metadata=None)`
+#### 5.3 Key-Based Reads: `get(metadata=None)`
 
-The connector also keeps a compatibility path for callers that only know the key:
+Streaming receivers can address a chunk by key without its storage metadata:
 
-1. Attempt to open the shared-memory segment by name via `SharedMemory(name=get_key)`.
-2. If the segment exists and has non-zero size, acquire the exclusive lock and read the bytes.
+1. Acquire the segment's nonblocking exclusive lock.
+2. Open and read the segment after the writer has sized and populated it.
 3. Deserialize the bytes and return the object.
 
-If the segment does not exist or any exception occurs, the call returns `None` immediately. There is no retry loop in this path -- it is a single-attempt open.
-
-This path is mainly for older code paths and is not the preferred mode for the current connector pipeline.
+If the writer holds the lock or the segment is absent, the call returns `None`
+so the receiver can retry later.
 
 ### 6. Key Implementation Characteristics
 
@@ -166,18 +187,17 @@ This path is mainly for older code paths and is not the preferred mode for the c
 `put()` writes every serialized payload to shared memory. The connector has no
 inline-payload path or size threshold.
 
-#### 6.2 Cleanup Is Currently Passive
+#### 6.2 Per-Key Cleanup
 
-`cleanup()` is currently a no-op. The intended assumption is:
+A successful read normally unlinks the segment. If the receiver never reads
+it, `cleanup(key)` attempts to unlink the unconsumed segment for the exact
+key passed to `put()`.
 
-- the consumer reads the segment
-- the underlying shared-memory helpers unlink it
+#### 6.3 Normal Shutdown
 
-If the consumer never executes `get()`, the shared-memory segment may remain allocated. This means the connector relies on the normal success path for resource reclamation.
-
-#### 6.3 Close Is Currently Minimal
-
-`close()` is also a no-op. There is no connector-owned background thread, socket, or memory pool to tear down, so the lifecycle is simple. The trade-off is that `close()` does not scan or recover leaked shared-memory resources.
+`close()` cleans up pending keys, removes this connector's visibility marker,
+and releases its wakeup resources. A sender can still see the stage while
+another connector for that stage has a marker in the same scope.
 
 ### 7. Data Flow in the Pipeline
 
@@ -192,12 +212,12 @@ sequenceDiagram
 
     SenderStage->>SharedMemoryConnector: put(from_stage, to_stage, put_key, data)
     SharedMemoryConnector->>SharedMemoryConnector: serialize object
-    SharedMemoryConnector->>SharedMemoryConnector: write bytes to /dev/shm
+    SharedMemoryConnector->>SharedMemoryConnector: write bytes to shared memory
     SharedMemoryConnector-->>SenderStage: metadata {shm, size}
     SenderStage->>QueueOrControlPlane: forward connector metadata
     QueueOrControlPlane->>ReceiverStage: task + connector metadata
     ReceiverStage->>SharedMemoryConnector: get(from_stage, to_stage, get_key, metadata)
-    SharedMemoryConnector->>SharedMemoryConnector: read bytes from /dev/shm
+    SharedMemoryConnector->>SharedMemoryConnector: read bytes from shared memory
     SharedMemoryConnector->>SharedMemoryConnector: deserialize object
     SharedMemoryConnector-->>ReceiverStage: (data, size)
 ```

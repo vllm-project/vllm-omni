@@ -11,8 +11,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dcp_group
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec
-from vllm.v1.worker import block_table as native_block_table
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, get_block_table_width
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend, init_kv_cache
 from vllm.v1.worker.gpu.block_table import BlockTables
 
@@ -237,16 +236,16 @@ class DiffusionKVModelRunnerBackend:
         kv_cache_groups = kv_cache_config.kv_cache_groups
         if not kv_cache_groups:
             raise ValueError("paged_scheduler requires at least one native KV cache group")
-        block_sizes = [group.kv_cache_spec.block_size for group in kv_cache_groups]
+        block_sizes = [group.block_size for group in kv_cache_groups]
         if any(type(block_size) is not int or block_size <= 0 for block_size in block_sizes):
             raise ValueError("native diffusion KV cache groups must have positive integer block sizes")
         unaligned_max_num_blocks_per_group = [
-            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_len) for group in kv_cache_groups
+            group.max_num_blocks_per_req(self.vllm_config, max_len) for group in kv_cache_groups
         ]
         if any(type(capacity) is not int or capacity <= 0 for capacity in unaligned_max_num_blocks_per_group):
             raise ValueError("native diffusion KV cache groups must have positive row capacities")
         max_num_blocks_per_group = [
-            native_block_table.get_block_table_width(capacity, block_size)
+            get_block_table_width(capacity, block_size)
             for capacity, block_size in zip(unaligned_max_num_blocks_per_group, block_sizes, strict=True)
         ]
 
@@ -345,14 +344,13 @@ class DiffusionKVModelRunnerBackend:
         for group_index, (group_block_ids, kv_cache_group) in enumerate(zip(block_ids, groups, strict=True)):
             if not isinstance(group_block_ids, list):
                 raise ValueError(f"Diffusion KV row {identity!r} group {group_index} block IDs must be a list")
-            spec = kv_cache_group.kv_cache_spec
-            expected_count = spec.max_num_blocks_per_req(self.vllm_config, token_len)
+            expected_count = kv_cache_group.max_num_blocks_per_req(self.vllm_config, token_len)
             if len(group_block_ids) != expected_count:
                 raise ValueError(
                     f"Diffusion KV row {identity!r} group {group_index} has {len(group_block_ids)} blocks; "
                     f"expected {expected_count} for {token_len} tokens"
                 )
-            row_capacity = spec.max_num_blocks_per_req(self.vllm_config, max_len)
+            row_capacity = kv_cache_group.max_num_blocks_per_req(self.vllm_config, max_len)
             if len(group_block_ids) > row_capacity:
                 raise ValueError(
                     f"Diffusion KV row {identity!r} group {group_index} exceeds row capacity {row_capacity}"

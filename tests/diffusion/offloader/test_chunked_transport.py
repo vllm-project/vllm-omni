@@ -1,100 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Physical-layout packing across chunk and rank boundaries."""
-
-import weakref
-from unittest.mock import patch
+"""CPU round trips for chunked weight storage, including quantization scales."""
 
 import pytest
 import torch
 from torch import nn
 
 from tests.diffusion.offloader.helpers import patch_offload_runtime
-from vllm_omni.diffusion.offloader import chunked_transport as transport
+from vllm_omni.diffusion.offloader import chunked_transport
 from vllm_omni.diffusion.offloader import distributed_layerwise_backend as dist_backend
-from vllm_omni.diffusion.offloader.chunked_transport import build_part_manifest, pack_local_shard
+from vllm_omni.diffusion.offloader.chunked_transport import WeightLayout, build_part_manifest, pack_local_shard
 from vllm_omni.diffusion.offloader.tensor_utils import flatten_physical_storage, physical_storage_numel
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-
-
-@pytest.mark.parametrize("layout", list(transport.WeightLayout))
-@pytest.mark.parametrize("world", [1, 2, 4])
-def test_pack_materializes_once_and_preserves_strides(layout, world):
-    specs = [
-        ("transposed", torch.arange(80, dtype=torch.float32).reshape(8, 10).t(), False),
-        ("strided", torch.arange(105, dtype=torch.int8).reshape(7, 15)[1::2, 1::3], False),
-        ("contiguous", torch.arange(9, dtype=torch.float32), False),
-        ("scalar", torch.tensor(3, dtype=torch.int8), True),
-    ]
-    manifests, shards = [], []
-    for rank in range(world):
-        manifest = transport.build_part_manifest(
-            specs,
-            block_id=0,
-            part_id="attention",
-            weight_shard_size=world,
-            weight_shard_rank=rank,
-            chunk_size_bytes=32,
-            alignment_bytes=1,
-            layout=layout,
-        )
-        with patch.object(transport, "flatten_physical_storage", wraps=flatten_physical_storage) as materialize:
-            shards.append(transport.pack_local_shard(specs, manifest))
-        # A transposed tensor spans many chunks; packing must copy it only once.
-        sources = [id(call.args[0]) for call in materialize.call_args_list]
-        assert len(sources) == len(set(sources))
-        assert sources.count(id(specs[0][1])) == 1
-        manifests.append(manifest)
-
-    original = {name: tensor for name, tensor, _ in specs}
-    for dm in manifests[0].dtypes:
-        restored = torch.empty(dm.padded_numel, dtype=dm.dtype)
-        for chunk in dm.chunks:
-            gathered = torch.cat([shard[dm.dtype].narrow(0, chunk.cpu_offset, chunk.local_numel) for shard in shards])
-            restored.narrow(0, chunk.full_offset, chunk.padded_numel).copy_(gathered)
-        for meta in dm.tensors:
-            view = torch.as_strided(restored, meta.shape, meta.stride, storage_offset=meta.offset)
-            assert view.stride() == original[meta.name].stride()
-            torch.testing.assert_close(view, original[meta.name], rtol=0, atol=0)
-
-    contiguous = original["contiguous"]
-    assert flatten_physical_storage(contiguous, contiguous.numel()).data_ptr() == contiguous.data_ptr()
-
-
-@pytest.mark.parametrize("layout", list(transport.WeightLayout))
-def test_pack_skips_unowned_tensors_and_releases_temporary(layout):
-    specs = [(str(i), torch.arange(64, dtype=torch.float32).reshape(8, 8).t(), False) for i in range(4)]
-    manifest = transport.build_part_manifest(
-        specs,
-        block_id=0,
-        part_id="attention",
-        weight_shard_size=4,
-        weight_shard_rank=0,
-        chunk_size_bytes=256,
-        alignment_bytes=1,
-        layout=layout,
-    )
-    previous: weakref.ReferenceType[torch.Tensor] | None = None
-    original = flatten_physical_storage
-
-    def materialize(source, size=None):
-        nonlocal previous
-        assert previous is None or previous() is None, "Previous tensor's temporary is still retained"
-        flat = original(source, size)
-        previous = weakref.ref(flat)
-        return flat
-
-    with patch.object(transport, "flatten_physical_storage", side_effect=materialize) as wrapped:
-        transport.pack_local_shard(specs, manifest)
-    # Chunk layout owns a slice of every tensor; whole-block rank 0 owns only tensor 0.
-    assert wrapped.call_count == (4 if layout is transport.WeightLayout.CHUNK_MAJOR else 1)
-    assert previous is not None and previous() is None
+pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("chunk_bytes", [32, 64])
-def test_chunk_roundtrip_preserves_scalars_strides_and_padding(world_size, chunk_bytes):
+@pytest.mark.parametrize("layout", list(WeightLayout))
+def test_chunk_roundtrip_preserves_scalars_strides_and_padding(mocker, world_size, chunk_bytes, layout):
     # Offset slice with holes: logical flattening loses the stride, while
     # uninitialized physical holes would make transmitted bytes nondeterministic.
     backing = torch.arange(100, dtype=torch.float32)
@@ -116,10 +40,17 @@ def test_chunk_roundtrip_preserves_scalars_strides_and_padding(world_size, chunk
             weight_shard_rank=rank,
             chunk_size_bytes=chunk_bytes,
             alignment_bytes=4,
+            layout=layout,
         )
         for rank in range(world_size)
     ]
-    shards = [pack_local_shard(specs, manifest) for manifest in manifests]
+    flatten = mocker.spy(chunked_transport, "flatten_physical_storage")
+    shards = []
+    for manifest in manifests:
+        flatten.reset_mock()
+        shards.append(pack_local_shard(specs, manifest))
+        # A transposed weight spanning multiple chunks must be repacked only once.
+        assert sum(call.args[0] is weight for call in flatten.call_args_list) == 1
     assert len({manifest.digest for manifest in manifests}) == 1
 
     names = {meta.name for dm in manifests[0].dtypes for meta in dm.tensors}

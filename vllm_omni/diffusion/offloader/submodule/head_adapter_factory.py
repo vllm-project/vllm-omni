@@ -6,8 +6,9 @@ import torch
 
 
 def supports_block_group(blocks):
-    # Auxiliary stacks keep their existing block transport.
-    return bool(blocks) and all(type(b).__name__ in {"MiniMaxH3DiTBlock", "MiniMaxH3TokenRefinerBlock"} for b in blocks)
+    # A refiner can share a stack with DiT blocks but has no adapter of its own.
+    names = {type(block).__name__ for block in blocks}
+    return "MiniMaxH3DiTBlock" in names and names <= {"MiniMaxH3DiTBlock", "MiniMaxH3TokenRefinerBlock"}
 
 
 class HeadAdapterFactory:

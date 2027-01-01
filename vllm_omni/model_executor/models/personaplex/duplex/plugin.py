@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import TYPE_CHECKING
 
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import (
@@ -115,6 +115,15 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
         if not defaults:
             return defaults
         configured = list(defaults)
+        # The final (Code2Wav) request lives for the whole session. CUMULATIVE
+        # output makes the output processor re-concatenate every earlier
+        # waveform on each frame, so per-frame cost grows with session length.
+        # PersonaPlexDataPlaneSession.audio_output_is_delta relies on this.
+        final = configured[-1]
+        if len(configured) > 1 and isinstance(final, SamplingParams):
+            final = final.clone()
+            final.output_kind = RequestOutputKind.DELTA
+            configured[-1] = final
         stage0 = defaults[0]
         if isinstance(stage0, SamplingParams):
             # Greedy, one temporal token per frame: the native stepper takes
@@ -179,6 +188,7 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
         segment_token_ids: tuple[int, ...],
         segment_output_metadata: dict[str, object],
         output: object,
+        streaming_context: object | None = None,
     ) -> DuplexOutputDecision | None:
         # Always-clocked model: what the client hears comes from the final
         # stage data plane, never from a Stage 0 listen/speak decision.
@@ -189,6 +199,9 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
 
     def create_session_state(self) -> PersonaPlexSessionState:
         return PersonaPlexSessionState()
+
+    def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
+        return stage_id == 0
 
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return personaplex_capabilities(max_sessions=max_sessions)
@@ -213,16 +226,23 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
     async def _prefill_slots_for(self, model_path: str, voice: str, persona: str) -> int:
         key = (model_path, voice, persona)
         cached = self._prefill_slots.get(key)
-        if cached is not None:
+        if cached is not None and self.data_plane.tokenizer_loaded:
             return cached
         from vllm_omni.model_executor.models.personaplex.duplex.stage0 import personaplex_prefill_slots
 
         async with self._prefill_lock:
+            if not self.data_plane.tokenizer_loaded:
+                try:
+                    await asyncio.to_thread(self.data_plane.load_tokenizer, model_path)
+                except Exception as exc:
+                    raise DuplexRuntimeConfigError(
+                        f"PersonaPlex caption tokenizer could not be loaded: {exc}",
+                        code="caption_tokenizer_unavailable",
+                    ) from exc
             cached = self._prefill_slots.get(key)
             if cached is not None:
                 return cached
             try:
-                # Reads the voice bundle and the tokenizer: off the orchestrator loop.
                 slots = await asyncio.to_thread(personaplex_prefill_slots, model_path, voice, persona)
             except Exception as exc:
                 raise DuplexRuntimeConfigError(

@@ -1,0 +1,77 @@
+# CUDA: Thinker on GPU 0; Talker and Code2Wav share GPU 1.
+# Ascend: Thinker on NPU 1; one Talker and Code2Wav replica per NPU.
+base_config: minicpmo_4_5.yaml
+
+stages:
+  - stage_id: 1
+    devices: "1"
+  - stage_id: 2
+    devices: "1"
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        gpu_memory_utilization: 0.9
+        # Let the Thinker size KV on its dedicated GPU.
+        kv_cache_memory_bytes: null
+      - stage_id: 1
+        gpu_memory_utilization: 0.55
+      - stage_id: 2
+        devices: "1"
+        num_replicas: 1
+        max_num_seqs: 16
+        gpu_memory_utilization: 0.35
+  npu:
+    stages:
+      - stage_id: 0
+        devices: "1"
+        max_num_seqs: 16
+        max_model_len: 40960
+        kv_cache_memory_bytes: 17179869184  # 16 GiB
+        hf_overrides:
+          rope_parameters:
+            rope_type: yarn
+            rope_theta: 1000000.0
+            factor: 4.0
+            original_max_position_embeddings: 10240
+      - stage_id: 1
+        devices: "1,0"
+        num_replicas: 2
+        max_num_seqs: 16
+        engine_extras:
+          additional_config:
+            coalesce_kstep_refill: true
+            wide_decode_graph_max_context: 256
+      - stage_id: 2
+        devices: "0,1"
+        num_replicas: 2
+        max_num_seqs: 32
+        async_scheduling: null
+        additional_config:
+          code2wav_enable_npu_graph: true
+          cfm_graph_batch_buckets: [1, 2, 4, 8]
+          code2wav_max_npu_graphs: 96
+          replica_routing_policy: adaptive_secondary
+          # Scope generation coalescing to Code2Wav so Talker can use refill coalescing.
+          generation_max_regular_batch: 16
+          generation_min_batch_size: 4
+          generation_max_wait_ms: 25
+          generation_first_chunk_express: true
+          generation_first_chunk_express_min_slack_s: 0.30
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          cfm_max_graphs: 96
+          cfm_graph_capture_frames: [16, 32, 48, 64, 80]
+          micro_batch_size: 8
+          secondary_vocoder_micro_batch_size: 4
+          secondary_vocoder_tight_memory: true
+          whole_euler_pad_max_rows: 2
+          token2wav_runtime_prompt_cache_size: 512
+          token2wav_setup_cache_size: 64
+          token2wav_setup_host_cache_size: 512
+          token2wav_ref_cpu_prefetch_workers: 4
+          cfm_drop_upstream_att_buffer: true
+          code2wav_encoder_padded_flow_continuations: true
+          code2wav_primary_sync_scheduling: true

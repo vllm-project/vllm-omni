@@ -7,6 +7,7 @@ import torch
 from vllm_omni.outputs.mm_outputs import MultimodalPayload
 from vllm_omni.outputs.multimodal_accumulation import (
     drain_delta_payload,
+    drain_segment_latent_ledger,
     is_non_final_delta_audio_chunk,
     replace_nemotron_snapshot_keys,
     replace_snapshot_keys,
@@ -101,8 +102,20 @@ def test_replace_nemotron_snapshot_keys_detects_nested_meta_marker():
     assert "codes.audio" not in accumulated
 
 
-def test_meta_finished_is_replaced_per_chunk_not_appended():
-    """The per-step end-of-stream flag is a snapshot, like segment_end.
+@pytest.mark.parametrize(
+    "key",
+    [
+        "finished",
+        "duplex_audio_cache_epoch",
+        "duplex_audio_chunk_seq",
+        "duplex_speech_yield",
+        "speech_flush",
+        "text_without_audio",
+        "streaming_condition_seq",
+    ],
+)
+def test_chunk_metadata_is_replaced_per_chunk_not_appended(key):
+    """Per-step flags and chunk identities are snapshots, like segment_end.
 
     Accumulating the 0-d per-step tensors into a list makes the final
     torch.cat raise ("zero-dimensional tensor cannot be concatenated"),
@@ -112,13 +125,13 @@ def test_meta_finished_is_replaced_per_chunk_not_appended():
     accumulated = MultimodalPayload.from_dict(
         {
             "audio": torch.zeros(4),
-            "meta.finished": torch.tensor(False),
+            f"meta.{key}": torch.tensor(0),
         }
     )
     incoming = MultimodalPayload.from_dict(
         {
             "audio": torch.ones(2),
-            "meta.finished": torch.tensor(True),
+            f"meta.{key}": torch.tensor(1),
         }
     )
     assert accumulated is not None
@@ -127,9 +140,11 @@ def test_meta_finished_is_replaced_per_chunk_not_appended():
     replace_snapshot_keys(accumulated, incoming)
     merged = accumulated.merged_with(incoming)
 
-    flag = merged["meta.finished"]
+    flag = merged[f"meta.{key}"]
     assert not isinstance(flag, list)
     assert bool(flag.reshape(())) is True
+    drain_delta_payload(merged)
+    assert f"meta.{key}" not in merged
 
 
 def test_meta_finished_consolidates_to_latest_flag_without_cat():
@@ -140,3 +155,51 @@ def test_meta_finished_consolidates_to_latest_flag_without_cat():
     payload.consolidate_tensors(OutputModality.TEXT)
 
     assert bool(payload["meta.finished"].reshape(())) is True
+
+
+def test_drain_segment_latent_ledger_drops_ledger_tensors_and_keeps_metadata():
+    payload = MultimodalPayload.from_dict(
+        {
+            "latent": torch.ones(4, 8),
+            "latent_input_ids": torch.arange(4).reshape(-1, 1),
+            "latent_positions": torch.arange(4).reshape(-1, 1),
+            "duplex_prompt_token_ids": [10, 11, 12],
+            "duplex_text_input": False,
+            "meta.listen_token_id": torch.tensor([151705]),
+        }
+    )
+    assert payload is not None
+
+    drain_segment_latent_ledger(payload)
+
+    assert "latent" not in payload
+    assert "latent_input_ids" not in payload
+    assert "latent_positions" not in payload
+    assert payload["duplex_prompt_token_ids"] == [10, 11, 12]
+    assert payload["duplex_text_input"] is False
+    assert payload["meta.listen_token_id"].tolist() == [151705]
+
+
+def test_drain_segment_latent_ledger_preserves_non_ledger_latents():
+    payload = MultimodalPayload.from_dict({"latent": torch.ones(3, 8)})
+    assert payload is not None
+
+    drain_segment_latent_ledger(payload)
+
+    assert "latent" in payload
+    assert payload["latent"].shape == (3, 8)
+
+
+def test_replace_snapshot_keys_replaces_meta_token_ids_without_draining():
+    accumulated = MultimodalPayload.from_dict({"meta.listen_token_id": torch.tensor([151705])})
+    incoming = MultimodalPayload.from_dict({"meta.listen_token_id": torch.tensor([151705])})
+    assert accumulated is not None
+    assert incoming is not None
+
+    replace_snapshot_keys(accumulated, incoming)
+    merged = accumulated.merged_with(incoming)
+
+    assert isinstance(merged["meta.listen_token_id"], torch.Tensor)
+    assert merged["meta.listen_token_id"].tolist() == [151705]
+    drain_delta_payload(merged)
+    assert merged["meta.listen_token_id"].tolist() == [151705]

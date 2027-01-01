@@ -4,13 +4,14 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_dlo_host_registration_options
+from vllm_omni.diffusion.hooks.base import HookRegistry
 
 from .component_utils import encoder_component_type
 from .config import (
@@ -58,6 +59,34 @@ class SupportsModelCpuOffload(Protocol):
     ) -> None: ...
 
     def disable_omni_model_cpu_offload(self) -> None: ...
+
+
+@runtime_checkable
+class BlockWeightPrefetchHook(Protocol):
+    """Block hook that prefetches the weights of ``next_block`` onto the device."""
+
+    next_block: nn.Module
+
+    def prefetch_ready_event(self) -> Any | None:
+        """Event signalling that the latest prefetch of ``next_block`` is on device.
+
+        ``None`` before the first prefetch.
+        """
+        ...
+
+
+def prefetch_ready_event(block: nn.Module, next_block: nn.Module) -> Any | None:
+    """Completion event of the latest prefetch of ``next_block``'s weights started by a hook on ``block``.
+
+    ``None`` when no hook on ``block`` prefetches ``next_block``.
+    """
+    registry: HookRegistry | None = getattr(block, "_hook_registry", None)
+    if registry is None:
+        return None
+    for hook in registry._hooks.values():
+        if isinstance(hook, BlockWeightPrefetchHook) and hook.next_block is next_block:
+            return hook.prefetch_ready_event()
+    return None
 
 
 @dataclass
@@ -142,7 +171,10 @@ class OffloadConfig:
         resolved = resolve_offload(od_config)
         strategy = resolved.strategy
         public_config = resolved.public
-        enable_distributed_layerwise_offload = strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        enable_distributed_layerwise_offload = strategy in (
+            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            OffloadStrategy.SUBMODULE,
+        )
         pin_cpu_memory = resolved.pin_memory
 
         parallel_config = getattr(od_config, "parallel_config", None)
@@ -208,8 +240,14 @@ class OffloadConfig:
         if type(chunk_size_mb) is not int or chunk_size_mb <= 0:
             raise ValueError(f"dlo_chunk_size_mb must be a positive integer, got {chunk_size_mb!r}")
         chunk_size_bytes = chunk_size_mb * 1024 * 1024
-        head_buckets = int(getattr(od_config, "dlo_attention_head_buckets", 0))
-        if head_buckets < 0 or (head_buckets and not enable_distributed_layerwise_offload):
+        head_buckets = getattr(od_config, "dlo_attention_head_buckets", 0)
+        if head_buckets and getattr(parallel_config, "ulysses_overlap_chunks", 0):
+            raise ValueError("dlo_attention_head_buckets and ulysses_overlap_chunks cannot be enabled together")
+        if (
+            type(head_buckets) is not int
+            or head_buckets < 0
+            or (head_buckets and strategy != OffloadStrategy.DISTRIBUTED_LAYER_WISE)
+        ):
             raise ValueError(
                 "dlo_attention_head_buckets must be nonnegative and requires distributed layerwise offload"
             )

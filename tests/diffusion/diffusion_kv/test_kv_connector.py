@@ -159,7 +159,9 @@ def test_commit_aligns_cfg_transport_pages_without_extending_computed_prefix() -
     )
     manager = SimpleNamespace(
         get_blocks=lambda _request_id: KVCacheBlocks(([0, 1, 2, 3],)),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4))]),
+        # The pin's KVCacheGroup (eff4de9be3) carries block_size directly;
+        # the previous pin nested it under kv_cache_spec.
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=4)]),
     )
     connector = mock.Mock()
 
@@ -216,7 +218,9 @@ def cfg_registration():
     )
     manager = SimpleNamespace(
         get_blocks=lambda _: KVCacheBlocks(([0, 1],)),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4))]),
+        # The pin's KVCacheGroup (eff4de9be3) carries block_size directly;
+        # the previous pin nested it under kv_cache_spec.
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=4)]),
     )
     return requests, manager
 
@@ -272,6 +276,8 @@ def test_partial_mooncake_registration_is_replaced_by_empty_notifications(cfg_re
     scheduler.is_kv_producer = False
     scheduler.is_kv_consumer = True
     scheduler._reqs_need_recv = {}
+    # vLLM 0.34 request_finished pops the lease registry before bailing out.
+    scheduler._lease_reqs = {}
     connector = object.__new__(MooncakeConnector)
     connector.connector_scheduler = scheduler
     requests, manager = cfg_registration
@@ -279,7 +285,9 @@ def test_partial_mooncake_registration_is_replaced_by_empty_notifications(cfg_re
         request.kv_transfer_params.update(remote_engine_id="ar", remote_bootstrap_addr="http://localhost:8998")
 
     def register(request, blocks, count):
-        scheduler._reqs_need_recv[request.request_id] = (request, blocks)
+        # The pin's pending-receive entry carries the connector's assigned
+        # token count alongside the request and its destination blocks.
+        scheduler._reqs_need_recv[request.request_id] = (request, blocks, count)
         request.kv_transfer_params["do_remote_prefill"] = False
         if request.request_id == "cfg1":
             raise RuntimeError("partial registration")
@@ -288,7 +296,7 @@ def test_partial_mooncake_registration_is_replaced_by_empty_notifications(cfg_re
     with pytest.raises(KVTransferRegistrationError, match="partial registration"):
         commit_kv_load(connector, manager, requests, [4, 4])
     assert set(scheduler._reqs_need_recv) == {"cfg0", "cfg1"}
-    assert all(blocks == [] for _, blocks in scheduler._reqs_need_recv.values())
+    assert all(blocks == [] for _, blocks, _ in scheduler._reqs_need_recv.values())
     metadata = scheduler.build_connector_meta(None)
     # Even partial registration failure sends every row in one per-rank batch,
     # preserving the producer's complete fan-out count for the shared ticket.

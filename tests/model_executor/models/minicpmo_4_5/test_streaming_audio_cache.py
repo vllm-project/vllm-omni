@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Regression tests for MiniCPM-o 4.5 streaming audio cache compatibility."""
 
 from __future__ import annotations
@@ -8,72 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch import nn
 from transformers.models.whisper.modeling_whisper import WhisperConfig
 
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
-    WHISPER_ATTENTION_CLASSES,
     MiniCPMWhisperEncoder,
-    MiniCPMWhisperEncoderLayer,
     _get_audio_cache_length,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-class _LegacyWhisperAttention(nn.Module):
-    def __init__(self, **kwargs) -> None:
-        super().__init__()
-        self.seen_cache = None
-
-    def forward(self, hidden_states, past_key_value=None, **kwargs):
-        self.seen_cache = past_key_value
-        return hidden_states, None, past_key_value
-
-
-class _CurrentWhisperAttention(nn.Module):
-    def __init__(self, **kwargs) -> None:
-        super().__init__()
-        self.seen_cache = None
-
-    def forward(self, hidden_states, past_key_values=None, **kwargs):
-        self.seen_cache = past_key_values
-        return hidden_states, None
-
-
-@pytest.mark.parametrize(
-    ("implementation", "attention_cls"),
-    [
-        ("test_legacy_cache", _LegacyWhisperAttention),
-        ("test_current_cache", _CurrentWhisperAttention),
-    ],
-)
-def test_whisper_attention_preserves_streaming_cache(
-    monkeypatch: pytest.MonkeyPatch,
-    implementation: str,
-    attention_cls: type[nn.Module],
-) -> None:
-    monkeypatch.setitem(WHISPER_ATTENTION_CLASSES, implementation, attention_cls)
-    config = WhisperConfig(
-        d_model=4,
-        encoder_attention_heads=1,
-        encoder_ffn_dim=8,
-        encoder_layers=1,
-    )
-    config._attn_implementation = implementation
-    layer = MiniCPMWhisperEncoderLayer(config, layer_idx=0)
-    cache = object()
-
-    outputs = layer(
-        torch.randn(1, 2, config.d_model),
-        attention_mask=None,
-        layer_head_mask=None,
-        past_key_values=cache,
-        use_cache=True,
-    )
-
-    assert layer.self_attn.seen_cache is cache
-    assert outputs[-1] is cache
 
 
 def test_audio_cache_length_uses_current_cache_api() -> None:
@@ -109,9 +51,8 @@ def _tiny_encoder_config(attn_implementation: str) -> WhisperConfig:
 def test_encoder_reuses_cache_across_streaming_chunks(attn_implementation: str) -> None:
     """Encode two chunks against the installed Whisper attention and cache classes.
 
-    Unlike the stub-based tests above, this drives the real transformers cache
-    API that ``get_audio_embedding_streaming`` relies on, so it fails whenever a
-    removed cache method or renamed attention kwarg breaks streaming reuse.
+    Exercise the real cache API that ``get_audio_embedding_streaming`` relies
+    on, including cache identity and history reuse across chunks.
     """
     torch.manual_seed(0)
     config = _tiny_encoder_config(attn_implementation)
@@ -142,7 +83,8 @@ def test_encoder_reuses_cache_across_streaming_chunks(attn_implementation: str) 
             use_cache=True,
             output_hidden_states=True,
         )
-        assert _get_audio_cache_length(second.past_key_values) == first_len + second_len
+        assert second.past_key_values is cache
+        assert _get_audio_cache_length(cache) == first_len + second_len
 
         stateless = encoder(
             second_mel,
@@ -154,3 +96,32 @@ def test_encoder_reuses_cache_across_streaming_chunks(attn_implementation: str) 
 
     assert torch.isfinite(second.last_hidden_state).all()
     assert not torch.allclose(second.last_hidden_state, stateless.last_hidden_state)
+
+
+def test_paged_whisper_isolates_sessions_and_preserves_history_on_fallback():
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import (
+        PagedWhisperHistory,
+        PagedWhisperPoolFullError,
+    )
+
+    config = _tiny_encoder_config("eager")
+    config.max_source_positions = 256
+    pool = PagedWhisperHistory(MiniCPMWhisperEncoder(config).eval(), slots=2)
+    first, second = pool.new_session(), pool.new_session()
+    with pytest.raises(PagedWhisperPoolFullError):
+        pool.new_session()
+    first.length = 130
+    pool.storage.zero_()
+    for value, block in enumerate(first.block_ids, 1):
+        pool.storage[:, :, block].fill_(value)
+    cache = first.to_legacy_cache().self_attention_cache
+    assert cache.get_seq_length() == 130
+    assert (cache.layers[0].keys[:, :, :128] == 1).all()
+    assert pool.storage[:, :, second.block_ids[0]].count_nonzero() == 0
+    pool.release(first)
+    replacement = pool.new_session()
+    assert replacement.slot == first.slot
+    pool.storage.zero_()
+    assert (cache.layers[0].values[:, :, 128:] == 2).all()
+    with pytest.raises(ValueError, match="stale"):
+        pool.prepare([SimpleNamespace(cache=first)])

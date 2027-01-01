@@ -85,6 +85,12 @@ class FluxKontextPipeline(
     _encoder_modules: ClassVar[list[str]] = ["text_encoder", "text_encoder_2"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
 
+    # Both CFG branches share latents and timestep; T5 prompts are padded to a
+    # fixed length. Text and image position ids are unbatched [L, 3] tensors,
+    # so they are shared rather than concatenated (their length can coincide
+    # with the branch batch size, e.g. one image token at batch 1).
+    supports_cfg_batching = True
+    cfg_batching_shared_kwargs = frozenset({"txt_ids", "img_ids"})
     support_image_input = True
 
     def __init__(
@@ -119,12 +125,14 @@ class FluxKontextPipeline(
             model,
             subfolder="text_encoder",
             local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self._execution_device)
 
         self.text_encoder_2 = T5EncoderModel.from_pretrained(
             model,
             subfolder="text_encoder_2",
             local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self._execution_device)
 
         self.tokenizer = CLIPTokenizer.from_pretrained(
@@ -150,7 +158,7 @@ class FluxKontextPipeline(
         self.transformer = FluxKontextTransformer2DModel(**transformer_kwargs)
 
         self.vae_scale_factor = 2 ** (len(self.vae.config.block_out_channels) - 1) if getattr(self, "vae", None) else 8
-        self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor * 2)
+        self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor * 2, do_convert_rgb=True)
         self.tokenizer_max_length = (
             self.tokenizer.model_max_length if hasattr(self, "tokenizer") and self.tokenizer is not None else 77
         )

@@ -5,7 +5,7 @@
 
 import functools
 from contextlib import ExitStack
-from typing import Any
+from typing import Any, cast
 
 import cache_dit
 import torch
@@ -20,7 +20,7 @@ from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
 from cache_dit.caching.cache_blocks.pattern_0_1_2 import CachedBlocks_Pattern_0_1_2
 from cache_dit.caching.cache_blocks.pattern_3_4_5 import CachedBlocks_Pattern_3_4_5
 from cache_dit.caching.cache_contexts import BasicCacheConfig
-from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager
+from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager, ContextNotExistError
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cache.cachedit.backend import (
@@ -29,10 +29,15 @@ from vllm_omni.diffusion.cache.cachedit.backend import (
     RefreshCacheContextFunc,
     _build_cache_context_refresh,
     _default_get_pipeline_transformer,
+    _make_pipeline_transformer_getter,
     _maybe_build_block_adapter,
+    _maybe_get_cached_adapter_cls,
     enable_cache_for_dit,
+    resolve_has_separate_cfg,
 )
 from vllm_omni.diffusion.cache.cachedit.config import CacheDiTConfig
+from vllm_omni.diffusion.data import DiffusionCacheConfig
+from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 
 logger = init_logger(__name__)
 
@@ -90,27 +95,45 @@ def enable_cache_for_wan22(pipeline: Any, cache_config: Any) -> RefreshCacheCont
     db_cache_config = projected_config.to_db_cache_config()
     calibrator_config = projected_config.to_calibrator_config()
 
-    if getattr(pipeline, "transformer_2", None) is None:
-        logger.info("transformer_2 not found, enabling cache-dit for single transformer mode")
+    transformer = getattr(pipeline, "transformer", None)
+    transformer_2 = getattr(pipeline, "transformer_2", None)
+
+    if transformer is None and transformer_2 is None:
+        raise ValueError(f"{type(pipeline).__name__} has no loaded transformer to enable cache-dit on")
+
+    if transformer is None or transformer_2 is None:
+        # Only one expert is resident.  Either the checkpoint is single-expert
+        # (Wan2.1-style), or it is a Wan2.2 MoE checkpoint run with
+        # boundary_ratio pinned to 1.0 / 0.0, which makes Wan22Pipeline load
+        # only the low-noise / high-noise expert respectively.  Both cases must
+        # key off whichever attribute actually holds a module: assuming the
+        # survivor is always ``transformer`` crashes the low-noise-only run.
+        active_name = "transformer" if transformer is not None else "transformer_2"
+        active_transformer = transformer if transformer is not None else transformer_2
+        assert active_transformer is not None
+        logger.info("Enabling cache-dit for single transformer mode on %s", active_name)
         cache_dit.enable_cache(
             BlockAdapter(
-                transformer=pipeline.transformer,
+                transformer=active_transformer,
                 # For VACE, cache only the main denoising blocks. The
                 # conditioning branch (vace_blocks) has a different forward
                 # contract and produces per-step hints from the current latent
                 # plus vace_context; keeping it outside CacheDiT preserves the
                 # control signal while still accelerating the repeated backbone.
-                blocks=[pipeline.transformer.blocks],
+                blocks=[active_transformer.blocks],
                 forward_pattern=[ForwardPattern.Pattern_2],
                 params_modifiers=[
                     ParamsModifier(cache_config=db_cache_config, calibrator_config=calibrator_config),
                 ],
-                has_separate_cfg=True,
+                has_separate_cfg=resolve_has_separate_cfg(True),
             ),
             cache_config=db_cache_config,
             calibrator_config=calibrator_config,
         )
-        refresh_single = _build_cache_context_refresh(cache_config)
+        # The refresh callback must read the same attribute we cached; the
+        # default getter hardcodes ``pipeline.transformer``, which is None here
+        # when only the low-noise expert was loaded.
+        refresh_single = _build_cache_context_refresh(cache_config, _make_pipeline_transformer_getter(active_name))
 
         def refresh_single_for_schedule(
             pipeline: Any, timesteps: torch.Tensor, boundary_timestep: float | None, verbose: bool = True
@@ -155,14 +178,16 @@ def enable_cache_for_wan22(pipeline: Any, cache_config: Any) -> RefreshCacheCont
                     calibrator_config=calibrator_config,
                 ),
             ],
-            has_separate_cfg=True,
+            has_separate_cfg=resolve_has_separate_cfg(True),
         ),
         cache_config=db_cache_config,
         calibrator_config=calibrator_config,
     )
 
     refresh_trans_one = _build_cache_context_refresh(cache_config)
-    refresh_trans_two = _build_cache_context_refresh(cache_config, lambda pipeline: pipeline.transformer_2)
+    refresh_trans_two = _build_cache_context_refresh(
+        cache_config, lambda pipeline: cast(torch.nn.Module, getattr(pipeline, "transformer_2"))
+    )
 
     def refresh_cache_context(pipeline: Any, num_inference_steps: int, verbose: bool = True) -> None:
         """Refresh cache context for both transformers with new num_inference_steps.
@@ -234,7 +259,7 @@ def enable_cache_for_wan22_s2v(pipeline: Any, cache_config: Any) -> RefreshCache
             params_modifiers=[
                 ParamsModifier(cache_config=db_cache_config, calibrator_config=calibrator_config),
             ],
-            has_separate_cfg=True,
+            has_separate_cfg=resolve_has_separate_cfg(True),
         ),
         cache_config=db_cache_config,
         calibrator_config=calibrator_config,
@@ -248,29 +273,7 @@ def enable_cache_for_wan22_s2v(pipeline: Any, cache_config: Any) -> RefreshCache
 
     transformer.after_transformer_block = _noop_after_transformer_block
 
-    def refresh_cache_context(pipeline: Any, num_inference_steps: int, verbose: bool = True) -> None:
-        """Refresh cache context for the S2V transformer."""
-        if projected_config.scm_steps_mask_policy is None:
-            cache_dit.refresh_context(
-                pipeline.transformer,
-                num_inference_steps=num_inference_steps,
-                verbose=verbose,
-            )
-        else:
-            cache_dit.refresh_context(
-                pipeline.transformer,
-                cache_config=DBCacheConfig().reset(
-                    num_inference_steps=num_inference_steps,
-                    steps_computation_mask=cache_dit.steps_mask(
-                        mask_policy=projected_config.scm_steps_mask_policy,
-                        total_steps=num_inference_steps,
-                    ),
-                    steps_computation_policy=projected_config.scm_steps_policy,
-                ),
-                verbose=verbose,
-            )
-
-    return refresh_cache_context
+    return _build_cache_context_refresh(cache_config)
 
 
 class BagelCachedContextManager(CachedContextManager):
@@ -283,7 +286,7 @@ class BagelCachedContextManager(CachedContextManager):
     def apply_cache(
         self,
         hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor = None,
+        encoder_hidden_states: torch.Tensor | None = None,
         prefix: str = "Bn",
         encoder_prefix: str = "Bn_encoder",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -729,6 +732,87 @@ class BagelCachedAdapter(CachedAdapter):
         return total_cached_blocks
 
 
+class QwenImage21CachedBlocks(CachedBlocks_Pattern_3_4_5):
+    """Cache-DiT wrapper that skips cache state on Qwen-Image-2.1 prefill.
+
+    Qwen prefill runs on text/condition-image plus target tokens, while decode
+    runs on target tokens only. Cache-DiT's Fn/Bn buffers assume one sequence
+    layout per request, so updating them from the larger prefill call makes
+    the first decode step fail a shape check (or evict the useful buffers).
+    ``cache_write_len`` is non-None only on prefill, where the transformer
+    writes its own prefix KV cache.
+    """
+
+    @staticmethod
+    def _is_prefill_call(kwargs: dict[str, Any]) -> bool:
+        return kwargs.get("cache_write_len") is not None
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs):
+        if self._is_prefill_call(kwargs):
+            # The prefill is the first scheduled denoising step, so it must advance
+            # Cache-DiT's step counters even though it must not populate the Fn/Bn
+            # buffers (those hold target-token residuals for decode). Without the
+            # mark, ``is_pre_refreshed()`` and an SCM mask stay one step out of phase
+            # with the actual denoise loop.
+            try:
+                self.context_manager.set_context(self.cache_context)
+                self._check_cache_params()
+            except ContextNotExistError as exc:
+                logger.warning("context not exist: %s, skip cache.", exc)
+            else:
+                self.context_manager.mark_step_begin()
+
+            hidden_states, new_encoder_hidden_states = self.call_blocks(
+                hidden_states,
+                *args,
+                **kwargs,
+            )
+            return self._process_forward_outputs(hidden_states, new_encoder_hidden_states)
+
+        return super().forward(hidden_states, *args, **kwargs)
+
+
+class QwenImage21CachedAdapter(CachedAdapter):
+    """Custom CachedAdapter for Qwen-Image-2.1 that uses QwenImage21CachedBlocks."""
+
+    @classmethod
+    def collect_unified_blocks(
+        cls,
+        block_adapter: BlockAdapter,
+        contexts_kwargs: list[dict],
+    ) -> list[dict[str, torch.nn.ModuleList]]:
+        BlockAdapter.assert_normalized(block_adapter)
+
+        total_cached_blocks: list[dict[str, torch.nn.ModuleList]] = []
+        assert hasattr(block_adapter.pipe, "_context_manager")
+
+        for i in range(len(block_adapter.transformer)):
+            unified_blocks_bind_context = {}
+            for j in range(len(block_adapter.blocks[i])):
+                cache_config: BasicCacheConfig = contexts_kwargs[i * len(block_adapter.blocks[i]) + j]["cache_config"]
+                unified_blocks_bind_context[block_adapter.unique_blocks_name[i][j]] = torch.nn.ModuleList(
+                    [
+                        QwenImage21CachedBlocks(
+                            # 0. Transformer blocks configuration
+                            block_adapter.blocks[i][j],
+                            transformer=block_adapter.transformer[i],
+                            forward_pattern=block_adapter.forward_pattern[i][j],
+                            check_forward_pattern=block_adapter.check_forward_pattern,
+                            check_num_outputs=block_adapter.check_num_outputs,
+                            # 1. Cache/Prune context configuration
+                            cache_prefix=block_adapter.blocks_name[i][j],
+                            cache_context=block_adapter.unique_blocks_name[i][j],
+                            context_manager=block_adapter.pipe._context_manager,
+                            cache_type=cache_config.cache_type,
+                        )
+                    ]
+                )
+
+            total_cached_blocks.append(unified_blocks_bind_context)
+
+        return total_cached_blocks
+
+
 class SensenovaCachedBlocks(CachedBlocks_Pattern_3_4_5):
     """
     Custom CachedBlocks for SenseNova-U1 that only caches image-token hidden
@@ -814,6 +898,27 @@ class SensenovaCachedAdapter(CachedAdapter):
             total_cached_blocks.append(unified_blocks_bind_context)
 
         return total_cached_blocks
+
+
+def enable_cache_for_sensenova_u1(
+    pipeline: SupportsComponentDiscovery, cache_config: DiffusionCacheConfig
+) -> CacheDiTEnableResult:
+    """Enable Cache-DiT on SenseNova-U1's nested decoder model.
+
+    Component discovery intentionally exposes ``language_model`` for CPU
+    offload, while Cache-DiT must wrap its ``pipeline.transformer`` decoder
+    alias (``language_model.model``).
+    """
+    block_adapter = _maybe_build_block_adapter(pipeline)
+    adapter_cls = _maybe_get_cached_adapter_cls(pipeline)
+    refresh = enable_cache_for_dit(
+        pipeline,
+        cache_config,
+        block_adapter=block_adapter,
+        adapter_cls=adapter_cls,
+    )
+    target = _default_get_pipeline_transformer(pipeline) if block_adapter is None else block_adapter
+    return CacheDiTEnableResult(refresh=refresh, targets=(target,))
 
 
 def enable_cache_for_cosmos3(pipeline: Any, cache_config: Any) -> RefreshCacheContextFunc:
@@ -993,12 +1098,15 @@ def register_custom_dit_enablers() -> None:
             "Krea2Pipeline": enable_cache_for_krea2,
             "Kandinsky6TI2VAPipeline": enable_cache_for_kandinsky6,
             "Magi2Pipeline": enable_cache_for_magi2,
+            "Magi2VideoPipeline": enable_cache_for_magi2,
             "MammothModa2DiTPipeline": enable_cache_for_mammothmoda2,
+            "SenseNovaU1Pipeline": enable_cache_for_sensenova_u1,
         }
     )
 
 
 __all__ = [
     "BagelCachedAdapter",
+    "QwenImage21CachedAdapter",
     "SensenovaCachedAdapter",
 ]

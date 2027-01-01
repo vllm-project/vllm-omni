@@ -8,7 +8,13 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.host_weight_plan import HostWeightPlan
 from vllm_omni.platforms import current_omni_platform
 
-from .base import OffloadBackend, OffloadConfig, SupportsModelCpuOffload
+from .base import (
+    BlockWeightPrefetchHook,
+    OffloadBackend,
+    OffloadConfig,
+    SupportsModelCpuOffload,
+    prefetch_ready_event,
+)
 from .block_discovery import get_blocks_attr_names, get_blocks_from_dit, set_blocks_attr_names
 from .config import OffloadStrategy
 from .distributed_layerwise_backend import (
@@ -29,10 +35,12 @@ from .plan_resolver import (
 from .sequential_backend import (
     ModelLevelOffloadBackend,
     apply_sequential_offload,
+    has_sequential_offload_hook,
     remove_sequential_offload,
     sequential_offload_component,
 )
 from .startup import OffloadStartupState, take_offload_startup_state
+from .submodule_offload_backend import SubmoduleOffloadBackend, SubmoduleOffloadHook
 from .tensor_utils import (
     dtype_size,
     is_dtensor,
@@ -52,14 +60,19 @@ __all__ = [
     "ResolvedComponent",
     "ResolvedOffloadPlan",
     "resolve_offload_plan",
+    "BlockWeightPrefetchHook",
+    "prefetch_ready_event",
     "SupportsModelCpuOffload",
     "LayerWiseOffloadBackend",
     "DistributedLayerwiseOffloadBackend",
     "DistributedLayerwiseOffloadHook",
+    "SubmoduleOffloadBackend",
+    "SubmoduleOffloadHook",
     "ModelLevelOffloadBackend",
     "BoundedAllocatorCache",
     "PinnedModuleStager",
     "apply_sequential_offload",
+    "has_sequential_offload_hook",
     "remove_sequential_offload",
     "sequential_offload_component",
     "apply_distributed_block_hook",
@@ -104,7 +117,10 @@ def get_offload_backend(
     # Extract and validate configuration
     config = OffloadConfig.from_od_config(od_config)
 
-    if host_weight_plan is not None and config.strategy != OffloadStrategy.DISTRIBUTED_LAYER_WISE:
+    if host_weight_plan is not None and config.strategy not in (
+        OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        OffloadStrategy.SUBMODULE,
+    ):
         raise RuntimeError(
             "A loader-owned DLO host-weight plan was produced, but distributed layerwise offload is not selected"
         )
@@ -150,6 +166,8 @@ def get_offload_backend(
             device,
             host_weight_plan=host_weight_plan,
         )
+    elif config.strategy == OffloadStrategy.SUBMODULE:
+        return SubmoduleOffloadBackend(config, device, host_weight_plan=host_weight_plan)
     else:
         logger.error("Unknown offload strategy: %s", config.strategy)
         return None

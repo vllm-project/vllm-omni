@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping
-from functools import cached_property
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -29,7 +29,6 @@ from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_p
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
-from vllm.v1.sample.sampler import Sampler
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import Qwen2_5OmniForConditionalGeneration
@@ -40,6 +39,9 @@ from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
     Qwen2_5OmniThinkerProcessingInfo,
 )
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
+
+if TYPE_CHECKING:
+    pass
 
 logger = init_logger(__name__)
 
@@ -133,12 +135,6 @@ class AuKForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP, Sup
 
     def get_language_model(self) -> nn.Module:
         return self.thinker.get_language_model()
-
-    @cached_property
-    def sampler(self):
-        if hasattr(self.thinker, "sampler"):
-            return self.thinker.sampler
-        return Sampler()
 
     def embed_input_ids(
         self,

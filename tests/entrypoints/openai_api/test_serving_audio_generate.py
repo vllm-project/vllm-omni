@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import asyncio
 import logging
+from argparse import Namespace
 from inspect import Signature, signature
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,7 +11,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import torch
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
+from vllm.entrypoints.serve.exception_handling.handlers.validation import validation_exception_handler
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
@@ -84,7 +90,12 @@ def _make_server(engine_client=None):
 
 
 @pytest.fixture
-def test_app():
+def test_app(monkeypatch):
+    # Exercise seeded request wiring with a CPU generator in this CPU API test.
+    monkeypatch.setattr(
+        "vllm_omni.platforms.current_omni_platform",
+        SimpleNamespace(device_type="cpu"),
+    )
     server = _make_server()
 
     original_fn = server.create_audio_generate
@@ -95,7 +106,7 @@ def test_app():
     async def patched_create_audio_generate(*args, **kwargs):
         return await original_fn(*args, **kwargs)
 
-    patched_create_audio_generate.__signature__ = new_sig
+    setattr(patched_create_audio_generate, "__signature__", new_sig)
     server.create_audio_generate = patched_create_audio_generate
 
     app = FastAPI()
@@ -205,6 +216,18 @@ class TestRequestValidation:
         assert req.num_frames == 121
         assert req.frame_rate == 24.0
 
+    @pytest.mark.parametrize("field", ["audio_length", "audio_start", "frame_rate"])
+    @pytest.mark.parametrize(
+        "value", [float("nan"), float("inf"), -float("inf"), "NaN", "Infinity", "-Infinity", "1e400"]
+    )
+    def test_duration_fields_reject_nonfinite(self, field, value):
+        with pytest.raises(ValidationError):
+            OpenAICreateAudioGenerateRequest(input="test", **{field: value})
+
+    def test_audio_end_must_be_finite(self):
+        with pytest.raises(ValidationError, match="audio_start.*audio_length.*finite"):
+            OpenAICreateAudioGenerateRequest(input="test", audio_start=1e308, audio_length=1e308)
+
     def test_model_specific_audio_parameters_are_accepted(self):
         sigmas = [1.0, 0.5, 0.0]
         req = OpenAICreateAudioGenerateRequest(
@@ -225,6 +248,94 @@ class TestRequestValidation:
             "audio_stg_blocks": [28],
             "sigmas": sigmas,
         }
+
+
+class TestAudioGenerateValidationAPI:
+    """Exercise validation through the production route without model weights."""
+
+    @pytest.fixture
+    async def validation_client_and_engine(self):
+        engine = _make_engine_client()
+        app = _make_api_server_test_app(_make_server(engine))
+        app.state.args = Namespace(log_error_stack=False)
+        app.add_exception_handler(RequestValidationError, validation_exception_handler)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            yield client, engine
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["audio_length", "audio_start", "frame_rate"])
+    @pytest.mark.parametrize("json_value", ['"NaN"', '"Infinity"', '"-Infinity"', '"1e400"', "1e400"])
+    async def test_nonfinite_rejected_before_engine(self, validation_client_and_engine, field, json_value):
+        client, engine = validation_client_and_engine
+        response = await client.post(
+            "/v1/audio/generate",
+            content=f'{{"input": "rain", "{field}": {json_value}}}',
+            headers={"Content-Type": "application/json"},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == f"body.{field}"
+        engine.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_audio_end_overflow_rejected_before_engine(self, validation_client_and_engine):
+        client, engine = validation_client_and_engine
+        response = await client.post(
+            "/v1/audio/generate", json={"input": "rain", "audio_start": 1e308, "audio_length": 1e308}
+        )
+
+        assert response.status_code == 400
+        assert "audio_start + audio_length must be finite" in response.json()["error"]["message"]
+        engine.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "fields, expected_extra_args, expected_frame_rate",
+        [
+            ({}, {}, None),
+            ({"audio_start": None, "audio_length": None, "frame_rate": None}, {}, None),
+            (
+                {"audio_start": None, "audio_length": 1.0},
+                {"audio_start_in_s": 0.0, "audio_end_in_s": 1.0, "audio_length": 1.0},
+                None,
+            ),
+            (
+                {"audio_start": 2.0, "audio_length": 3.0},
+                {"audio_start_in_s": 2.0, "audio_end_in_s": 5.0, "audio_length": 3.0},
+                None,
+            ),
+            (
+                {"audio_start": 0.0, "audio_length": 48.0},
+                {"audio_start_in_s": 0.0, "audio_end_in_s": 48.0, "audio_length": 48.0},
+                None,
+            ),
+            ({"num_frames": 121, "frame_rate": 24.0}, {"num_frames": 121}, 24.0),
+            # Preserve existing standalone-start behavior; changing it is a separate fix.
+            ({"audio_start": 2.0}, {}, None),
+        ],
+        ids=[
+            "defaults",
+            "nulls",
+            "null-start",
+            "start-and-length",
+            "model-specific-limit",
+            "frame-duration",
+            "standalone-start",
+        ],
+    )
+    async def test_valid_duration_reaches_engine(
+        self, validation_client_and_engine, fields, expected_extra_args, expected_frame_rate
+    ):
+        client, engine = validation_client_and_engine
+        response = await client.post("/v1/audio/generate", json={"input": "rain", **fields})
+
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "audio/wav"
+        assert response.content.startswith(b"RIFF")
+        engine.generate.assert_called_once()
+        sampling = engine.generate.call_args.kwargs["sampling_params_list"][0]
+        assert sampling.extra_args == expected_extra_args
+        assert sampling.frame_rate == expected_frame_rate
 
 
 # Constructor & Class Methods
@@ -276,6 +387,13 @@ class TestParameterWiring:
         call_kwargs = engine.generate.call_args[1]
         assert call_kwargs["prompt"]["prompt"] == "birds chirping"
         assert call_kwargs["output_modalities"] == ["audio"]
+
+    @pytest.mark.asyncio
+    async def test_watermarking_opt_out_wiring(self, server_and_engine):
+        server, engine = server_and_engine
+        await server.create_audio_generate(OpenAICreateAudioGenerateRequest(input="rain", watermarking=False))
+
+        assert engine.generate.call_args[1]["watermarking"] is False
 
     @pytest.mark.asyncio
     async def test_negative_prompt_wiring(self, server_and_engine):
@@ -634,7 +752,11 @@ class TestErrorHandling:
     @pytest.mark.parametrize(
         ("exc", "expected_message", "expected_stage_id"),
         [
-            (OmniEngineDeadError("engine dead", error_stage_id=2), "engine dead", 2),
+            (
+                OmniEngineDeadError("engine dead", error_stage_id=2),
+                OmniEngineDeadError.CLIENT_MESSAGE,
+                2,
+            ),
             (EngineGenerateError("engine generate failed"), "engine generate failed", None),
         ],
     )
@@ -686,7 +808,7 @@ class TestAudioGenerateAPI:
         assert response.headers["content-type"] == "audio/wav"
 
     def test_missing_input_rejected(self, client):
-        payload = {}
+        payload: dict[str, object] = {}
         response = client.post("/v1/audio/generate", json=payload)
         assert response.status_code == 422
 
@@ -695,3 +817,26 @@ class TestAudioGenerateAPI:
         response = client.post("/v1/audio/generate", json=payload)
         # Pydantic v2 ignores extra fields by default
         assert response.status_code == 200
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["inherit", "override-zero"])
+def test_audio_generation_inherits_engine_defaults(explicit: bool) -> None:
+    engine = _make_engine_client()
+    defaults = OmniDiffusionSamplingParams(
+        num_inference_steps=50,
+        guidance_scale=3.0,
+        seed=42,
+        extra_args={"stage_default": "keep"},
+    )
+    engine.default_sampling_params_list = [defaults]
+    server = _make_server(engine)
+    for override in (explicit, False):
+        request = OpenAICreateAudioGenerateRequest(input="rain", **({"guidance_scale": 0.0} if override else {}))
+        asyncio.run(server.create_audio_generate(request))
+        params = engine.generate.call_args.kwargs["sampling_params_list"][0]
+        assert params.guidance_scale == (0.0 if override else 3.0)
+        assert params.num_inference_steps == 50
+        assert params.seed == 42
+        assert params.extra_args["stage_default"] == "keep"
+        params.extra_args["stage_default"] = "mutated"
+    assert defaults.extra_args == {"stage_default": "keep"}

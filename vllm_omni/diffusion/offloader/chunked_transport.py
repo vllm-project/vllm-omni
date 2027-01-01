@@ -13,7 +13,7 @@ from enum import Enum
 
 import torch
 
-from .tensor_utils import flatten_physical_storage, physical_storage_numel
+from .tensor_utils import flatten_physical_storage, physical_storage_numel, zero_tensor_storage
 
 
 def dtype_element_size(dtype: torch.dtype) -> int:
@@ -69,10 +69,6 @@ class PartManifest:
     dtypes: tuple[DTypeManifest, ...]
     digest: str
 
-    @property
-    def chunk_count(self) -> int:
-        return sum(len(item.chunks) for item in self.dtypes)
-
 
 TensorSpec = tuple[str, torch.Tensor, bool]
 PinnedAllocator = Callable[[int, torch.dtype], torch.Tensor]
@@ -123,28 +119,26 @@ def pack_local_shard(
         local = allocator(dm.local_numel, dm.dtype)
         if local.device.type != "cpu":
             raise ValueError(f"shard allocator returned non-CPU tensor: {local.device}")
-        local.zero_()
-        # Finish one physical tensor before moving on: materialize at most once,
-        # skip tensors absent from this rank, and keep only one temporary alive.
-        for meta in dm.tensors:
-            flat = None
+        zero_tensor_storage(local)
+        for tensor_meta in dm.tensors:
+            tensor_begin = tensor_meta.offset
+            tensor_end = tensor_begin + tensor_meta.numel
+            source = None
             for chunk in dm.chunks:
                 begin = chunk.full_offset + rank * chunk.local_numel
-                overlap_begin = max(begin, meta.offset)
-                overlap_end = min(
-                    begin + chunk.local_numel,
-                    chunk.full_offset + chunk.valid_numel,
-                    meta.offset + meta.numel,
-                )
+                end = min(begin + chunk.local_numel, chunk.full_offset + chunk.valid_numel)
+                overlap_begin, overlap_end = max(begin, tensor_begin), min(end, tensor_end)
                 if overlap_begin >= overlap_end:
                     continue
-                if flat is None:
-                    flat = flatten_physical_storage(sources[meta.name], meta.numel)
+                # Materialize only once per tensor, and only when this rank needs it.
+                if source is None:
+                    source = flatten_physical_storage(sources[tensor_meta.name], tensor_meta.numel)
+                count = overlap_end - overlap_begin
                 dst = chunk.cpu_offset + overlap_begin - begin
-                local[dst : dst + overlap_end - overlap_begin].copy_(
-                    flat[overlap_begin - meta.offset : overlap_end - meta.offset]
+                local[dst : dst + count].copy_(
+                    source[overlap_begin - tensor_begin : overlap_begin - tensor_begin + count]
                 )
-            del flat
+            del source
         packed[dm.dtype] = local
     return packed
 

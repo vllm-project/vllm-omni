@@ -14,6 +14,7 @@ This module tests the WorkerWrapperBase implementation:
 
 import gc
 import weakref
+from functools import partial, partialmethod
 from types import SimpleNamespace
 from typing import Any
 
@@ -21,6 +22,7 @@ import pytest
 import torch
 from pytest_mock import MockerFixture
 
+from vllm_omni.diffusion.utils.pipeline_utils import CustomPipelineConfigError, validate_custom_pipeline_config
 from vllm_omni.diffusion.worker.diffusion_worker import (
     CustomPipelineWorkerExtension,
     DiffusionWorker,
@@ -71,6 +73,159 @@ class MockCustomPipeline:
         return "pipeline_output"
 
 
+class MissingOdConfigPipeline:
+    """Pipeline whose constructor cannot accept the loader's keyword."""
+
+    def __init__(self):
+        pass
+
+
+class VariadicOdConfigPipeline:
+    """Pipeline that accepts positional arguments but not loader keywords."""
+
+    def __init__(self, *od_config):
+        self.od_config = od_config
+
+
+class ExtraRequiredPipeline:
+    """Pipeline with an additional required constructor field."""
+
+    def __init__(self, *, od_config, required):
+        self.od_config = od_config
+        self.required = required
+
+
+class CheckpointLoaderPipeline:
+    """Pipeline requiring the loader's conditional checkpoint-loader keyword."""
+
+    def __init__(self, *, od_config, checkpoint_loader):
+        self.od_config = od_config
+        self.checkpoint_loader = checkpoint_loader
+
+
+class ExtensionWithoutPipelineHook:
+    """Worker extension that cannot initialize a custom pipeline."""
+
+    pass
+
+
+class ExtensionWithKeywordOnlyPipelineHook:
+    def re_init_pipeline(self, *, custom_pipeline_args):
+        pass
+
+
+class ExtensionWithAsyncPipelineHook:
+    async def re_init_pipeline(self, custom_pipeline_args):
+        pass
+
+
+class ExtensionWithAsyncGeneratorPipelineHook:
+    async def re_init_pipeline(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
+class ExtensionWithGeneratorPipelineHook:
+    def re_init_pipeline(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
+class _AsyncCallablePipelineHook:
+    async def __call__(self, custom_pipeline_args):
+        return custom_pipeline_args
+
+
+class ExtensionWithAsyncCallablePipelineHook:
+    re_init_pipeline = _AsyncCallablePipelineHook()
+
+
+class _GeneratorCallablePipelineHook:
+    def __call__(self, custom_pipeline_args):
+        yield custom_pipeline_args
+
+
+class ExtensionWithGeneratorCallablePipelineHook:
+    re_init_pipeline = _GeneratorCallablePipelineHook()
+
+
+class ExtensionWithStaticPipelineHook:
+    @staticmethod
+    def re_init_pipeline(custom_pipeline_args):
+        return custom_pipeline_args
+
+
+class ExtensionWithClassPipelineHook:
+    @classmethod
+    def re_init_pipeline(cls, custom_pipeline_args):
+        return custom_pipeline_args
+
+
+class ExtensionWithPartialMethodPipelineHook:
+    def install(self, mode, custom_pipeline_args):
+        self.mode = mode
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithStaticPartialMethod:
+    @staticmethod
+    def install(mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithClassPartialMethod:
+    @classmethod
+    def install(cls, mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithAsyncPartialMethod:
+    async def install(self, mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithGeneratorPartialMethod:
+    def install(self, mode, custom_pipeline_args):
+        yield custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class ExtensionWithAsyncGeneratorPartialMethod:
+    async def install(self, mode, custom_pipeline_args):
+        yield custom_pipeline_args
+
+    re_init_pipeline = partialmethod(install, "worker")
+
+
+class _AsyncInstaller:
+    async def __call__(self, worker, mode, custom_pipeline_args):
+        return custom_pipeline_args
+
+
+class ExtensionWithAsyncCallablePartialMethod:
+    re_init_pipeline = partialmethod(_AsyncInstaller(), "worker")
+
+
+class ExtensionWithAsyncCallablePartial:
+    re_init_pipeline = partial(_AsyncInstaller(), object(), "worker")
+
+
+class ModuleWithGenericConstructor(torch.nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.od_config = kwargs["od_config"]
+
+    def forward(self):
+        return self.od_config
+
+
 # -------------------------------------------------------------------------
 # Tests: Initialization
 # -------------------------------------------------------------------------
@@ -93,7 +248,7 @@ class TestWorkerWrapperBaseInitialization:
         )
         init_device = mocker.patch.object(DiffusionWorker, "init_device")
         mocker.patch(
-            "vllm_omni.diffusion.worker.diffusion_worker.resolve_obj_by_qualname",
+            "vllm_omni.diffusion.diffusion_engine.resolve_obj_by_qualname",
             return_value=FakeRunner,
         )
         mocker.patch.object(DiffusionWorker, "_create_profiler", return_value=None)
@@ -189,16 +344,228 @@ class TestWorkerWrapperBaseInitialization:
 
         mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class", return_value=FailingWorker)
 
-        with pytest.raises(RuntimeError, match="failed to load test.Pipeline"):
+        with pytest.raises(
+            RuntimeError,
+            match="failed to load tests.diffusion.test_worker_wrapper_base.MockCustomPipeline",
+        ):
             WorkerWrapperBase(
                 gpu_id=0,
                 od_config=mock_od_config,
                 base_worker_class=DiffusionWorker,
-                custom_pipeline_args={"pipeline_class": "test.Pipeline"},
+                custom_pipeline_args={"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"},
             )
 
         assert len(instances) == 1
         assert instances[0].shutdown_calls == 1
+
+    @pytest.mark.parametrize(
+        ("pipeline_cls", "missing_field"),
+        [
+            (MissingOdConfigPipeline, "constructor.od_config"),
+            (ExtraRequiredPipeline, "constructor.required"),
+            (dict, "constructor.signature"),
+        ],
+    )
+    def test_custom_pipeline_validation_reports_constructor_contract(self, pipeline_cls, missing_field):
+        with pytest.raises(CustomPipelineConfigError, match=missing_field):
+            validate_custom_pipeline_config({"pipeline_class": pipeline_cls})
+
+    def test_custom_pipeline_validation_rejects_variadic_positional_od_config(self):
+        with pytest.raises(CustomPipelineConfigError, match="constructor.od_config"):
+            validate_custom_pipeline_config({"pipeline_class": VariadicOdConfigPipeline})
+
+    def test_custom_pipeline_validation_accepts_checkpoint_loader_keyword(self):
+        validate_custom_pipeline_config({"pipeline_class": CheckpointLoaderPipeline})
+
+    def test_custom_pipeline_validation_accepts_inherited_torch_kwargs_override(self):
+        validate_custom_pipeline_config({"pipeline_class": ModuleWithGenericConstructor})
+
+    def test_custom_pipeline_validation_reports_missing_extension_hook(self):
+        with pytest.raises(CustomPipelineConfigError, match="worker_extension.re_init_pipeline"):
+            validate_custom_pipeline_config(
+                {"pipeline_class": MockCustomPipeline},
+                ExtensionWithoutPipelineHook,
+            )
+
+    @pytest.mark.parametrize(
+        "extension_cls",
+        [CustomPipelineWorkerExtension, ExtensionWithStaticPipelineHook, ExtensionWithClassPipelineHook],
+    )
+    def test_custom_pipeline_validation_accepts_invocable_extension_hooks(self, extension_cls):
+        validate_custom_pipeline_config({"pipeline_class": MockCustomPipeline}, extension_cls)
+
+    @pytest.mark.parametrize(
+        "extension_cls",
+        [
+            ExtensionWithStaticPipelineHook,
+            ExtensionWithClassPipelineHook,
+            ExtensionWithPartialMethodPipelineHook,
+            ExtensionWithStaticPartialMethod,
+            ExtensionWithClassPartialMethod,
+        ],
+        ids=["static-method", "class-method", "partialmethod", "static-partialmethod", "class-partialmethod"],
+    )
+    def test_valid_extension_descriptor_accepts_bound_worker_call(self, extension_cls):
+        custom_args = {"pipeline_class": MockCustomPipeline}
+        extension = extension_cls()
+
+        assert extension.re_init_pipeline(custom_args) is custom_args
+        validate_custom_pipeline_config(custom_args, extension_cls)
+
+    def test_custom_pipeline_validation_rejects_non_class_import(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
+            return_value=lambda: None,
+        )
+
+        with pytest.raises(CustomPipelineConfigError, match=r"pipeline_class \(class\)"):
+            validate_custom_pipeline_config({"pipeline_class": "private.module.factory"})
+
+    def test_custom_pipeline_validation_reports_extension_import_failure(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
+            side_effect=AssertionError("private extension config must not escape"),
+        )
+
+        with pytest.raises(CustomPipelineConfigError) as exc_info:
+            validate_custom_pipeline_config(
+                {"pipeline_class": MockCustomPipeline},
+                "private.module.Extension",
+            )
+
+        message = str(exc_info.value)
+        assert "worker_extension_class='Extension'" in message
+        assert "worker_extension_module='private.module'" in message
+        assert "error_type='AssertionError'" in message
+        assert "private extension config" not in message
+        assert "pipeline_class=" not in message
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__suppress_context__ is True
+
+    def test_custom_pipeline_validation_rejects_non_class_extension_import(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
+            return_value=lambda: None,
+        )
+
+        with pytest.raises(CustomPipelineConfigError) as exc_info:
+            validate_custom_pipeline_config(
+                {"pipeline_class": MockCustomPipeline},
+                "private.module.factory",
+            )
+
+        message = str(exc_info.value)
+        assert "worker_extension_class (class)" in message
+        assert "worker_extension_class='factory'" in message
+        assert "pipeline_class=" not in message
+
+    def test_custom_pipeline_validation_sanitizes_import_failure(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.diffusion.utils.pipeline_utils.resolve_obj_by_qualname",
+            side_effect=KeyError("private pipeline setting must not escape"),
+        )
+
+        with pytest.raises(CustomPipelineConfigError) as exc_info:
+            validate_custom_pipeline_config({"pipeline_class": "private.module.CustomPipeline"})
+
+        message = str(exc_info.value)
+        assert "CustomPipeline" in message
+        assert "private.module" in message
+        assert "error_type='KeyError'" in message
+        assert "private pipeline setting" not in message
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__suppress_context__ is True
+
+    def test_custom_pipeline_validation_happens_before_worker_class_preparation(
+        self, mocker: MockerFixture, mock_od_config
+    ):
+        prepare_worker_class = mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class")
+
+        with pytest.raises(CustomPipelineConfigError, match="constructor.od_config"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                base_worker_class=DiffusionWorker,
+                custom_pipeline_args={"pipeline_class": MissingOdConfigPipeline},
+            )
+
+        prepare_worker_class.assert_not_called()
+
+    def test_variadic_od_config_pipeline_fails_before_worker_preparation(
+        self, mocker: MockerFixture, mock_od_config
+    ) -> None:
+        prepare_worker_class = mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class")
+
+        with pytest.raises(CustomPipelineConfigError, match="constructor.od_config"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                base_worker_class=DiffusionWorker,
+                custom_pipeline_args={"pipeline_class": VariadicOdConfigPipeline},
+            )
+
+        prepare_worker_class.assert_not_called()
+
+    def test_wrapper_rejects_extension_without_hook_before_worker_class_preparation(
+        self, mocker: MockerFixture, mock_od_config
+    ):
+        prepare_worker_class = mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class")
+
+        with pytest.raises(CustomPipelineConfigError, match="worker_extension.re_init_pipeline"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                base_worker_class=DiffusionWorker,
+                worker_extension_cls=ExtensionWithoutPipelineHook,
+                custom_pipeline_args={"pipeline_class": MockCustomPipeline},
+            )
+
+        prepare_worker_class.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "extension_cls",
+        [
+            ExtensionWithKeywordOnlyPipelineHook,
+            ExtensionWithAsyncPipelineHook,
+            ExtensionWithAsyncGeneratorPipelineHook,
+            ExtensionWithAsyncCallablePipelineHook,
+            ExtensionWithGeneratorPipelineHook,
+            ExtensionWithGeneratorCallablePipelineHook,
+            ExtensionWithAsyncPartialMethod,
+            ExtensionWithGeneratorPartialMethod,
+            ExtensionWithAsyncGeneratorPartialMethod,
+            ExtensionWithAsyncCallablePartialMethod,
+            ExtensionWithAsyncCallablePartial,
+        ],
+        ids=[
+            "keyword-only-hook",
+            "async-hook",
+            "async-generator-hook",
+            "async-callable-hook",
+            "generator-hook",
+            "generator-callable-hook",
+            "async-partialmethod",
+            "generator-partialmethod",
+            "async-generator-partialmethod",
+            "async-callable-partialmethod",
+            "async-callable-partial",
+        ],
+    )
+    def test_wrapper_rejects_unusable_extension_before_worker_preparation(
+        self, mocker: MockerFixture, mock_od_config, extension_cls
+    ):
+        prepare_worker_class = mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class")
+
+        with pytest.raises(CustomPipelineConfigError, match="worker_extension.re_init_pipeline"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                base_worker_class=DiffusionWorker,
+                worker_extension_cls=extension_cls,
+                custom_pipeline_args={"pipeline_class": MockCustomPipeline},
+            )
+
+        prepare_worker_class.assert_not_called()
 
 
 # -------------------------------------------------------------------------
@@ -353,8 +720,8 @@ class TestWorkerWrapperBaseDelegation:
 
         allocator = FakeAllocator()
         mocker.patch(
-            "vllm_omni.diffusion.worker.diffusion_worker._get_cumem_allocator_class",
-            return_value=SimpleNamespace(get_instance=lambda: allocator),
+            "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
+            return_value=allocator,
         )
         mocker.patch(
             "vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector",
@@ -440,8 +807,8 @@ class TestWorkerWrapperBaseDelegation:
             release_pools=release_pools,
         )
         mocker.patch(
-            "vllm_omni.diffusion.worker.diffusion_worker._get_cumem_allocator_class",
-            return_value=SimpleNamespace(get_instance=lambda: allocator),
+            "vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance",
+            return_value=allocator,
         )
         workers = []
         for _ in range(2):
@@ -516,11 +883,23 @@ class TestWorkerWrapperBaseDelegation:
 
     @pytest.mark.parametrize("owns_pool", [False, True])
     @pytest.mark.parametrize("cleanup_fails", [False, True])
-    def test_worker_shutdown_releases_only_owned_sleep_pool(self, mocker: MockerFixture, owns_pool, cleanup_fails):
+    @pytest.mark.parametrize("platform", ["cuda", "rocm", "xpu"])
+    def test_worker_shutdown_releases_only_owned_sleep_pool(
+        self, mocker: MockerFixture, owns_pool, cleanup_fails, platform
+    ):
         destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
         shutdown_connector = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.shutdown_kv_connector")
-        allocator_class = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker._get_cumem_allocator_class")
-        release = allocator_class.return_value.get_instance.return_value.release_pools
+        allocator = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance").return_value
+        release = allocator.release_pools
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_cuda",
+            return_value=platform == "cuda",
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_rocm",
+            return_value=platform == "rocm",
+        )
+        retire = mocker.patch("vllm_omni.patch.release_cumem_allocations_for_shutdown", return_value=0)
         if cleanup_fails:
             release.side_effect = RuntimeError("pool release failed")
         worker = DiffusionWorker.__new__(DiffusionWorker)
@@ -530,6 +909,7 @@ class TestWorkerWrapperBaseDelegation:
         worker.shutdown()
 
         assert release.call_count == int(owns_pool)
+        assert retire.call_count == int(owns_pool and platform in ("cuda", "rocm"))
         shutdown_connector.assert_called_once_with()
         destroy.assert_called_once_with()
         if not cleanup_fails:
@@ -674,108 +1054,61 @@ class TestWorkerWrapperBaseEdgeCases:
 class TestCustomPipelineWorkerExtension:
     """Test CustomPipelineWorkerExtension functionality."""
 
-    def test_re_init_pipeline_basic(self, mocker: MockerFixture, mock_od_config):
-        """Test basic re_init_pipeline functionality."""
-        mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch("gc.collect")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
+    @pytest.fixture
+    def pipeline_cleanup(self, mocker: MockerFixture):
+        return mocker.patch("gc.collect"), mocker.patch("torch.accelerator.empty_cache")
 
+    @pytest.fixture
+    def pipeline_worker(self, mocker: MockerFixture, mock_od_config, pipeline_cleanup):
+        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
+        mock_od_config.weight_backend = "legacy"
         wrapper = WorkerWrapperBase(
             gpu_id=0,
             od_config=mock_od_config,
             base_worker_class=DiffusionWorker,
             worker_extension_cls=CustomPipelineWorkerExtension,
         )
+        worker = wrapper.worker
+        worker.od_config = mock_od_config
+        worker.model_runner = mocker.Mock(pipeline=mocker.Mock())
+        worker._weight_update_active = False
+        worker.weight_transfer_engine = None
+        worker.vllm_config = None
+        worker.init_lora_manager = mocker.Mock()
+        worker.load_model = mocker.Mock()
+        return worker
 
-        # Setup mock model_runner and pipeline
-        mock_model_runner = mocker.Mock()
-        mock_pipeline = mocker.Mock()
-        mock_model_runner.pipeline = mock_pipeline
-        wrapper.worker.model_runner = mock_model_runner
-        # __init__ is mocked; reproduce its disabled-WTE lifecycle state.
-        wrapper.worker._weight_update_active = False
-        wrapper.worker.weight_transfer_engine = None
-        wrapper.worker.vllm_config = None
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
+    def test_re_init_pipeline_basic(self, pipeline_worker):
+        pipeline = "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"
+        pipeline_worker.re_init_pipeline({"pipeline_class": pipeline})
+        pipeline_worker.load_model.assert_called_once_with(load_format="custom_pipeline", custom_pipeline_name=pipeline)
+        pipeline_worker.init_lora_manager.assert_called_once()
 
-        custom_args = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-
-        # Call re_init_pipeline
-        wrapper.worker.re_init_pipeline(custom_args)
-
-        # Verify load_model was called with correct arguments
-        wrapper.worker.load_model.assert_called_once_with(
-            load_format="custom_pipeline",
-            custom_pipeline_name="tests.diffusion.test_worker_wrapper_base.MockCustomPipeline",
+    def test_re_init_pipeline_cleanup(self, pipeline_worker, pipeline_cleanup):
+        collect, empty_cache = pipeline_cleanup
+        pipeline_worker.re_init_pipeline(
+            {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
         )
-        wrapper.worker.init_lora_manager.assert_called_once()
+        collect.assert_called_once()
+        empty_cache.assert_called_once()
 
-    def test_re_init_pipeline_cleanup(self, mocker: MockerFixture, mock_od_config):
-        """Test that re_init_pipeline properly cleans up old pipeline."""
-        mock_gc_collect = mocker.patch("gc.collect")
-        mock_empty_cache = mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
-
-        wrapper = WorkerWrapperBase(
-            gpu_id=0,
-            od_config=mock_od_config,
-            base_worker_class=DiffusionWorker,
-            worker_extension_cls=CustomPipelineWorkerExtension,
+    def test_re_init_pipeline_none_pipeline(self, pipeline_worker, pipeline_cleanup):
+        collect, empty_cache = pipeline_cleanup
+        pipeline_worker.model_runner.pipeline = None
+        pipeline_worker.re_init_pipeline(
+            {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
         )
+        pipeline_worker.load_model.assert_called_once()
+        collect.assert_not_called()
+        empty_cache.assert_not_called()
 
-        # Setup mock model_runner with pipeline
-        mock_model_runner = mocker.Mock()
-        mock_pipeline = mocker.Mock()
-        mock_model_runner.pipeline = mock_pipeline
-        wrapper.worker.model_runner = mock_model_runner
-        # __init__ is mocked; reproduce its disabled-WTE lifecycle state.
-        wrapper.worker._weight_update_active = False
-        wrapper.worker.weight_transfer_engine = None
-        wrapper.worker.vllm_config = None
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
-
+    def test_re_init_pipeline_multiple_calls(self, mocker: MockerFixture, pipeline_worker):
         custom_args = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-
-        # Call re_init_pipeline
-        wrapper.worker.re_init_pipeline(custom_args)
-
-        # Verify cleanup was performed
-        mock_gc_collect.assert_called_once()
-        mock_empty_cache.assert_called_once()
-
-    def test_re_init_pipeline_none_pipeline(self, mocker: MockerFixture, mock_od_config):
-        """Test re_init_pipeline when pipeline is None."""
-        mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch("gc.collect")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
-
-        wrapper = WorkerWrapperBase(
-            gpu_id=0,
-            od_config=mock_od_config,
-            base_worker_class=DiffusionWorker,
-            worker_extension_cls=CustomPipelineWorkerExtension,
-        )
-
-        # Setup mock model_runner with None pipeline
-        mock_model_runner = mocker.Mock()
-        mock_model_runner.pipeline = None
-        wrapper.worker.model_runner = mock_model_runner
-        # __init__ is mocked; reproduce its disabled-WTE lifecycle state.
-        wrapper.worker._weight_update_active = False
-        wrapper.worker.weight_transfer_engine = None
-        wrapper.worker.vllm_config = None
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
-
-        custom_args = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-
-        # Should not raise an error
-        wrapper.worker.re_init_pipeline(custom_args)
-
-        # Verify load_model was still called
-        wrapper.worker.load_model.assert_called_once()
+        pipeline_worker.re_init_pipeline(custom_args)
+        pipeline_worker.model_runner.pipeline = mocker.Mock()
+        pipeline_worker.re_init_pipeline(custom_args)
+        assert pipeline_worker.load_model.call_count == 2
+        assert pipeline_worker.init_lora_manager.call_count == 2
 
     def test_custom_pipeline_args_initialization(self, mocker: MockerFixture, mock_od_config):
         """Test initialization with custom_pipeline_args calls re_init_pipeline."""
@@ -821,7 +1154,7 @@ class TestCustomPipelineWorkerExtension:
             WorkerWrapperBase(
                 gpu_id=0,
                 od_config=mock_od_config,
-                custom_pipeline_args={"pipeline_class": "unused"},
+                custom_pipeline_args={"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"},
             )
 
         worker.shutdown.assert_called_once_with()
@@ -851,46 +1184,39 @@ class TestCustomPipelineWorkerExtension:
         assert CustomExtension in wrapper.worker.__class__.__bases__
         assert hasattr(wrapper.worker, "custom_extension_method")
 
-    def test_re_init_pipeline_multiple_calls(self, mocker: MockerFixture, mock_od_config):
-        """Test calling re_init_pipeline multiple times."""
-        mocker.patch("torch.accelerator.empty_cache")
-        mocker.patch("gc.collect")
-        mocker.patch.object(DiffusionWorker, "__init__", return_value=None)
 
-        wrapper = WorkerWrapperBase(
-            gpu_id=0,
-            od_config=mock_od_config,
-            base_worker_class=DiffusionWorker,
-            worker_extension_cls=CustomPipelineWorkerExtension,
-        )
+@pytest.mark.parametrize("supports_dynamic_lora", [None, True, False])
+def test_init_lora_manager_respects_pipeline_opt_out(mocker: MockerFixture, supports_dynamic_lora: bool | None) -> None:
+    from vllm_omni.diffusion.worker import diffusion_worker as worker_module
 
-        # Setup mock model_runner
-        mock_model_runner = mocker.Mock()
-        mock_pipeline1 = mocker.Mock()
-        mock_pipeline2 = mocker.Mock()
-        mock_model_runner.pipeline = mock_pipeline1
-        wrapper.worker.model_runner = mock_model_runner
-        # __init__ is mocked; reproduce its disabled-WTE lifecycle state.
-        wrapper.worker._weight_update_active = False
-        wrapper.worker.weight_transfer_engine = None
-        wrapper.worker.vllm_config = None
-        wrapper.worker.init_lora_manager = mocker.Mock()
-        wrapper.worker.load_model = mocker.Mock()
+    pipeline = SimpleNamespace()
+    if supports_dynamic_lora is not None:
+        pipeline.supports_dynamic_lora = supports_dynamic_lora
+    previous = mocker.Mock(pipeline=pipeline if supports_dynamic_lora is False else object())
+    manager = mocker.patch.object(worker_module, "DiffusionLoRAManager")
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.lora_manager = previous
+    worker.device = torch.device("cpu")
+    worker.od_config = SimpleNamespace(
+        lora_backend=worker_module.LoRABackend.PEFT,
+        lora_path=None,
+        lora_scale=1.0,
+        max_cpu_loras=1,
+        dtype=torch.float32,
+        lora_application=None,
+    )
 
-        # First call
-        custom_args1 = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-        wrapper.worker.re_init_pipeline(custom_args1)
+    worker.init_lora_manager()
 
-        # Update pipeline for second call
-        mock_model_runner.pipeline = mock_pipeline2
-
-        # Second call
-        custom_args2 = {"pipeline_class": "tests.diffusion.test_worker_wrapper_base.MockCustomPipeline"}
-        wrapper.worker.re_init_pipeline(custom_args2)
-
-        # Verify load_model was called twice with different pipelines
-        assert wrapper.worker.load_model.call_count == 2
-        assert wrapper.worker.init_lora_manager.call_count == 2
+    previous.close.assert_called_once_with()
+    if supports_dynamic_lora is False:
+        manager.assert_not_called()
+        assert worker.lora_manager is None
+    else:
+        manager.assert_called_once()
+        assert manager.call_args.kwargs["pipeline"] is pipeline
+        assert worker.lora_manager is manager.return_value
 
 
 @pytest.mark.parametrize(
