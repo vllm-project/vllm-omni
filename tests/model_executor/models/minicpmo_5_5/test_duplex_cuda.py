@@ -15,6 +15,73 @@ pytestmark = [pytest.mark.core_model, pytest.mark.nvidia_only]
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_camera_replay_uploads_pinned_pixels_directly(monkeypatch):
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import prepare_frame
+
+    worker = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+    worker.device = torch.device("cuda")
+    graphs = UnitGraphs("camera upload", 2)
+    worker._camera_graphs = graphs
+
+    def prepare(size, left, right, *, grid=True):
+        image = Image.new("RGB", size, left)
+        image.paste(right, (size[0] // 2, 0, *size))
+        frame = prepare_frame(image, pinned_bytes=True)
+        assert ("camera_grid" in frame) == grid
+        assert frame["pixel_values"][0][0].is_pinned()
+        return frame, prepare_frame(image)["pixel_values"][0][0]
+
+    def upload(pair):
+        frame, expected = pair
+        result = worker._upload_camera_frame(frame)["pixel_values"][0][0]
+        assert torch.equal(result.cpu(), expected)
+        return result
+
+    a = prepare((640, 480), "red", "blue")
+    b = prepare((640, 480), "blue", "red")
+    c = prepare((448, 448), "green", "yellow")
+    d = prepare((448, 448), "yellow", "green")
+    for pair in (a, b, a):
+        upload(pair)
+    (entry,) = graphs._graphs.values()
+    replay = entry.run
+    sources = []
+
+    def record(args):
+        sources.append(args[0])
+        return replay(args)
+
+    monkeypatch.setattr(entry, "run", record)
+    first = upload(a)
+    for pair in (b, a, b, c, d, c, d, a, b):
+        result = upload(pair)
+        assert first.data_ptr() != result.data_ptr()
+        assert torch.equal(first.cpu(), a[1])
+    assert len(graphs._graphs) == 2
+    for source, (frame, _) in zip(sources, (a, b, a, b, a, b), strict=True):
+        assert source is frame["pixel_values"][0][0]
+
+    non_grid = prepare((1280, 960), "red", "blue", grid=False)
+    lut = worker._camera_lut
+
+    class CheckedLUT:
+        device = lut.device
+
+        def __getitem__(self, indices):
+            assert indices.device == lut.device
+            return lut[indices]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_camera_lut", CheckedLUT())
+        fallback = upload(non_grid)
+    worker._camera_graphs = None
+    assert torch.equal(fallback, upload(non_grid))
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_sampling_graph_preserves_draws_on_device():
     graphs = UnitGraphs("sampling test", 1)
     sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
