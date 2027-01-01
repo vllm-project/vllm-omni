@@ -5,7 +5,6 @@ status: draft
 architecture_state: current-plus-in-flight
 owners:
   - "@tzhouam"
-  - "@fake0fan"
 document_stewards:
   - "@hsliuustc0106"
   - "@Gaohan123"

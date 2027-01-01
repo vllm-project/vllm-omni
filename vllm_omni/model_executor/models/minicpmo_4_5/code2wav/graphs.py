@@ -2742,6 +2742,7 @@ class WholeEulerCFMGraphWrapper:
         setup_batch_limit: int = 1,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
+        startup_batch_limit: int = 0,
     ) -> int:
         """Capture Whole-Euler graphs for one prompt before serving. Returns the capture count."""
         if not self.enabled:
@@ -2787,6 +2788,7 @@ class WholeEulerCFMGraphWrapper:
         x = torch.empty((1, int(channels), 1), device=self.device, dtype=self._euler_dtype)
         ensure = functools.partial(self._ensure_graph, x=x, spk_dim=int(spk_dim), fill=self._precapture_fill)
         before = self._stats["captures"]
+        retained_companions = 0
         for graph_batch, query_cap, offset in keys:
             memory_before, arena_before = _memory_snapshot(self.device), self.arena.att_bytes()
             if ensure(graph_batch=graph_batch, query_cap=query_cap, offset=offset) is None:
@@ -2803,7 +2805,53 @@ class WholeEulerCFMGraphWrapper:
                         held / 2**30,
                     )
                     break
-        return self._stats["captures"] - before
+        else:
+            if (
+                startup_batch_limit
+                and grid
+                and len(widths) == 1
+                and self.device.type == "cuda"
+                and self._max_companions
+                and min(startup_batch_limit, self.max_graph_batch) >= 2 * self.micro_batch_size
+            ):
+                batch = self.micro_batch_size
+                targets = ((widths[0], steady), (widths[0], min(grid)), (self._tail_query_width, steady))
+                for width, offset in dict.fromkeys(targets):
+                    if (batch, width, offset) not in keys:
+                        continue
+                    if (
+                        len(self._companions) >= self._max_companions
+                        or self.stats_snapshot()["cache_size"] >= self.max_graphs
+                    ):
+                        break
+                    memory_before = _memory_snapshot(self.device)
+                    if memory_before is None:
+                        break
+                    prior = len(self._companions)
+                    self._parallel_entry(
+                        [(batch, batch)] * 2,
+                        [self._precapture_fill] * 2,
+                        x=x,
+                        query_cap=width,
+                        offset=offset,
+                        spk_dim=spk_dim,
+                    )
+                    if len(self._companions) == prior:
+                        continue
+                    # Each secondary graph owns its arena. Include it even when the allocator reuses reserved blocks.
+                    memory_after = _memory_snapshot(self.device)
+                    if (
+                        memory_after is None
+                        or max(memory_after[0] - memory_before[0], memory_after[1] - memory_before[1]) > max_graph_bytes
+                    ):
+                        self._companions.pop()._flush()
+                        logger.warning(
+                            "Stopped CFM companion precapture at %s: memory budget unavailable or exceeded",
+                            (batch, width, offset),
+                        )
+                        break
+                    retained_companions += 1
+        return self._stats["captures"] - before + retained_companions
 
     def replay(
         self,

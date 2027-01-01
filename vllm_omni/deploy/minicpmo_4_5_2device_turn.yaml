@@ -7,6 +7,8 @@ platforms:
     stages:
       - stage_id: 0
         enable_prefix_caching: true
+        compilation_config:
+          cudagraph_mode: FULL
         speculative_config:
           method: ngram
           num_speculative_tokens: 15
