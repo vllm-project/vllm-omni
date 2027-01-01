@@ -105,7 +105,11 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         if prefix is None:
             return encode(requests, streams=streams)
         if not self._use_native_audio_cache and self._batched_audio_encoder() is not None:
-            return prefix.encode_batch(requests, self._batched_audio_chunk, lambda rows: encode(rows, streams=streams))
+            return prefix.encode_batch(
+                requests,
+                self._batched_audio_chunk,
+                lambda rows, chunks: encode(rows, streams=streams, prepared_chunks=chunks),
+            )
         for request in requests:
             prefix.take_cursor(request.state)
         return encode(requests, streams=streams)

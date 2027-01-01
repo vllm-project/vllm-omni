@@ -26,7 +26,7 @@ def _step(prefix, state, *, speech=False, expect_hit=False):
         features[0, 0, -1] += 0.001
     chunk = StreamingAudioChunk(features, state.audio_past_key_values, 2 if index else 0, 2)
 
-    def encode(requests):
+    def encode(requests, chunks):
         assert not expect_hit
         kv = chunk.cache or StreamingAudioKVCache(2, 4, 2, 1500, 50)
         kv.reserve(kv.length + 50, dtype=torch.float32, device=torch.device("cpu"))
@@ -134,7 +134,32 @@ def test_native_audio_cache_bypasses_silent_prefix_and_clears_cursors(silent_wor
         assert torch.equal(output, expected)
 
 
-def test_mixed_prefix_preserves_order_and_private_history_across_speech_and_reset():
+def test_misses_prepare_each_row_once_and_preserve_fallback(silent_worker, monkeypatch):
+    worker, request, calls = silent_worker
+    worker._stage_audio_embeddings_batch([request()])
+    get_chunk = worker._batched_audio_chunk
+    prepared = []
+
+    def prepare(row, **kwargs):
+        prepared.append(row)
+        return get_chunk(row, **kwargs)
+
+    monkeypatch.setattr(worker, "_batched_audio_chunk", prepare)
+    fallback = torch.full((12, 4), 3.0)
+    monkeypatch.setattr(worker, "_stage_audio_embeddings", lambda feature, state: fallback)
+    hit, speech, unsupported = request(), request(), request()
+    speech.batch_feature["audio_features"].zero_()
+    unsupported.batch_feature = {}
+    batch = [speech, hit, unsupported, request()]
+    outputs = worker._stage_audio_embeddings_batch(batch)
+    assert [id(row) for row in prepared] == [id(row) for row in batch]
+    assert calls == [1, 1]
+    assert outputs[2] is fallback
+    assert all(torch.equal(outputs[i], torch.ones(12, 4)) for i in (0, 1, 3))
+
+
+@pytest.fixture
+def prefix_oracle():
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 
     calls = []
@@ -170,6 +195,11 @@ def test_mixed_prefix_preserves_order_and_private_history_across_speech_and_rese
         return outputs
 
     cached, reference = worker(SilentPrefix()), worker(None)
+    return cached, reference, step, calls
+
+
+def test_mixed_prefix_preserves_order_and_private_history_across_speech_and_reset(prefix_oracle):
+    cached, reference, step, calls = prefix_oracle
     silent = -1.5
     warm = [_state(), _state()]
     for _ in range(3):
@@ -199,6 +229,40 @@ def test_mixed_prefix_preserves_order_and_private_history_across_speech_and_rese
             assert kv.length == ref.length
             assert torch.equal(kv.history(kv.length), ref.history(ref.length))
         assert len({s.audio_past_key_values.history(1).data_ptr() for s in states}) == len(states)
+
+
+def test_staggered_reset_and_reorder_at_prefix_limit(prefix_oracle):
+    cached, reference, step, calls = prefix_oracle
+    silent = -1.5
+    warm = [_state()]
+    for _ in range(29):
+        step(cached, warm, [silent])
+    sessions = {name: _state() for name in ("long", "reset", "speech")}
+    baseline = {name: _state() for name in sessions}
+
+    def check(values, expected):
+        states = [sessions[name] for name in values]
+        oracle = step(reference, [baseline[name] for name in values], values.values())
+        calls.clear()
+        actual = step(cached, states, values.values())
+        assert calls == expected
+        for name, output, target in zip(values, actual, oracle, strict=True):
+            assert torch.equal(output, target)
+            kv = sessions[name].audio_past_key_values
+            ref = baseline[name].audio_past_key_values
+            assert kv.length == ref.length
+            assert torch.equal(kv.history(kv.length), ref.history(ref.length))
+
+    for _ in range(26):
+        check({"long": silent}, [])
+    check({"long": silent, "reset": silent}, [])
+    check({"long": silent, "reset": 1.0, "speech": 2.0}, [2])
+    for state in (sessions["reset"], baseline["reset"]):
+        state.audio_encoder_chunk_idx = 0
+        state.audio_past_key_values = None
+    check({"long": silent, "reset": silent, "speech": silent}, [1])
+    check({"speech": silent, "reset": silent, "long": silent}, [2])
+    assert [state.audio_encoder_chunk_idx for state in sessions.values()] == [30, 2, 3]
 
 
 def test_silent_prefix_enabled_without_early_cpu_preprocessing(monkeypatch):

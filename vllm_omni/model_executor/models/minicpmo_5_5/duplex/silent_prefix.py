@@ -95,9 +95,10 @@ class SilentPrefix:
             and getattr(req.state, "_silent_prefix_cursor", None) is None
             for req in requests
         ):
-            return encode(requests)
+            return encode(requests, None)
         outputs: list[torch.Tensor | None] = [None] * len(requests)
         misses = []
+        chunks = []
         for row, request in enumerate(requests):
             chunk = get_chunk(request)
             signature = self._signature(request, chunk)
@@ -105,8 +106,9 @@ class SilentPrefix:
                 outputs[row] = self._restore(request.state, chunk, signature)
             if outputs[row] is None:
                 misses.append((row, request, signature))
+                chunks.append(chunk)
         if misses:
-            embeddings = encode([request for _, request, _ in misses])
+            embeddings = encode([request for _, request, _ in misses], chunks)
             for (row, request, signature), embedding in zip(misses, embeddings, strict=True):
                 outputs[row] = embedding
                 if signature is not None and embedding is not None:
