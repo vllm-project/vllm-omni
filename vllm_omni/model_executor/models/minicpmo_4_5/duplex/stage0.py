@@ -12,7 +12,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
@@ -37,6 +37,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     MiniCPMO45TurnState,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import EvictionCheckpoints
+from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
 
 if TYPE_CHECKING:
     import torch
@@ -350,6 +351,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         self.model_path = model_path
         self.device = device
         self._colocated_npu_duplex = colocated_npu_duplex
+        self._whisper_paged_kv = colocated_npu_duplex and getattr(stage_model, "_whisper_paged_kv", False)
         self.sessions: dict[tuple[str, int], _MiniCPMO45Stage0SessionState] = {}
         # (session_id, epoch, seq) -> (frame payload, per-frame embeddings) of this runner step.
         self._prefetched_vision: dict[tuple[str, int | None, int], tuple[tuple[object, ...], list[Any]]] = {}
@@ -371,13 +373,22 @@ class MiniCPMO45Stage0DuplexRuntime:
         self._incremental_fbank = (
             getattr(getattr(stage_model, "config", None), "duplex_incremental_fbank", False) is True
         )
+        from .duplex_ingress_fbank_prefetch import IngressFbankPrefetch
+
+        self._ingress = None
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
+        self._cube = None
         self._bf16_vision_processor = None
         if colocated_npu_duplex:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
+            if self._bf16_vision_processor is not None:
+                from .duplex_cube_frame_preprocess import CubeFramePreprocessor
+
+                self._cube = CubeFramePreprocessor(self._bf16_vision_processor)
+                self._cube.warmup(device)
         if (
             colocated_npu_duplex
             or early_cpu_preprocessing
@@ -385,6 +396,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         ):
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
+            if colocated_npu_duplex and self._vision_prefetch_workers:
+                pool = _frame_preprocess_pool(self._vision_prefetch_workers, prefetch=True)
+                if pool is not None:
+                    self._ingress = IngressFbankPrefetch(pool)
             # Keep the scheduled pool bounded by the visible CPU quota even when
             # early prefetch falls back below the 4-core threshold.
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
@@ -533,6 +548,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 for key in [key for key in pending if key[0] == session_id]:
                     _, _, discarded = pending.pop(key)
                     discarded.set()
+        if getattr(self, "_ingress", None):
+            self._ingress.release(session_id)
         for rid in list(self._replay_windows):
             if duplex_stage0_session_id(rid) == session_id:
                 self._replay_windows.pop(rid, None)
@@ -1085,7 +1102,17 @@ class MiniCPMO45Stage0DuplexRuntime:
                 if first_audio is not None and units_built == 0:
                     audio_embeds = first_audio[1]
                 else:
-                    batch_feature = self._streaming_audio_feature(audio_chunk, encoder_chunk_idx, processor)
+                    spec = (
+                        self._ingress.take(state, append_identity, processor, audio_chunk, encoder_chunk_idx)
+                        if getattr(self, "_ingress", None) and not units_built
+                        else None
+                    )
+                    if spec is None:
+                        batch_feature = self._streaming_audio_feature(audio_chunk, encoder_chunk_idx, processor)
+                    else:
+                        processor, batch_feature = spec
+                        state.streaming_processor = processor
+                        self._set_audio_chunk_metadata(batch_feature, encoder_chunk_idx)
                     audio_embeds = yield _MiniCPMO45AudioEncodeRequest(batch_feature, state)
                 if state.encoder_error:
                     return encoder_failure()
@@ -1273,6 +1300,8 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.prepared_append_identity = append_identity
             state.prepared_inputs_embeds = inputs_embeds
             state.prepared_input_token_ids = list(token_ids)
+            if getattr(self, "_ingress", None):
+                self._ingress.publish(self, state, append_identity)
             state.prepared_result = {k: v for k, v in result.items() if k not in {"inputs_embeds", "input_token_ids"}}
         return result
 
@@ -1946,6 +1975,11 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     def _streaming_audio_feature(self, audio_chunk, encoder_chunk_idx, processor):
         batch_feature = self._process_streaming_audio(audio_chunk, encoder_chunk_idx, processor=processor)
+        self._set_audio_chunk_metadata(batch_feature, encoder_chunk_idx)
+        return batch_feature
+
+    @staticmethod
+    def _set_audio_chunk_metadata(batch_feature, encoder_chunk_idx):
         for name, value in (
             ("chunk_idx", encoder_chunk_idx),
             ("use_extra_context", True),
@@ -1954,7 +1988,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         ):
             with suppress(Exception):
                 setattr(batch_feature, name, value)
-        return batch_feature
 
     def _process_streaming_audio(
         self,
@@ -2031,12 +2064,61 @@ class MiniCPMO45Stage0DuplexRuntime:
         """Encode one unit per request (distinct sessions); those the batched encoder takes share one pass."""
         results: list[torch.Tensor | None] = [None] * len(requests)
         encoder = self._batched_audio_encoder()
-        batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
         native_cache = self._use_native_audio_cache
-        for index, request in enumerate(requests):
+        overflow: list[tuple[int, _MiniCPMO45AudioEncodeRequest]] = []
+        self._encode_ready_audio(
+            list(enumerate(requests)),
+            results,
+            encoder,
+            streams,
+            legacy=native_cache and not self._whisper_paged_kv,
+            overflow=overflow,
+        )
+        if overflow:
+            self._encode_ready_audio(overflow, results, self._native_audio_batch, None, legacy=True, overflow=None)
+        return results
+
+    def _native_audio_batch(self, chunks):
+        from ..minicpmo_whisper_paged import PagedWhisperSession
+
+        # Only the active pair needs dense history. Keep queued rows in their original slots.
+        chunks = [
+            replace(chunk, cache=chunk.cache.to_legacy_cache())
+            if isinstance(chunk.cache, PagedWhisperSession)
+            else chunk
+            for chunk in chunks
+        ]
+        return self.thinker.get_audio_embedding_streaming_batch(chunks, native_cache=True)
+
+    def _encode_ready_audio(
+        self,
+        requests: list[tuple[int, _MiniCPMO45AudioEncodeRequest]],
+        results: list[torch.Tensor | None],
+        encoder: Callable | None,
+        streams: tuple[torch.Stream, torch.Stream] | None,
+        *,
+        legacy: bool,
+        overflow: list[tuple[int, _MiniCPMO45AudioEncodeRequest]] | None,
+    ) -> None:
+        from transformers.cache_utils import EncoderDecoderCache
+
+        from ..minicpmo_whisper_paged import PagedWhisperPoolFullError, PagedWhisperSession
+
+        native_cache = self._use_native_audio_cache
+        batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
+        for index, request in requests:
+            if (
+                native_cache
+                and not legacy
+                and encoder is not None
+                and isinstance(getattr(request.state, "audio_past_key_values", None), EncoderDecoderCache)
+            ):
+                assert overflow is not None
+                overflow.append((index, request))
+                continue
             chunk = (
-                self._batched_audio_chunk(request, native_cache=native_cache)
-                if encoder is not None and (not native_cache or len(requests) > 1)
+                self._batched_audio_chunk(request, native_cache=native_cache, legacy=legacy)
+                if encoder is not None
                 else None
             )
             if chunk is None:
@@ -2044,7 +2126,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             else:
                 batched.append((index, request, chunk))
         if not batched:
-            return results
+            return
         groups = [batched]
         if native_cache:
             compatible: dict[tuple[object, ...], list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]]] = {}
@@ -2055,7 +2137,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             # Packing more than two units can select a different BF16 linear kernel on Ascend.
             groups = [group[i : i + 2] for group in compatible.values() for i in range(0, len(group), 2)]
         for group in groups:
-            if encoder is not None and (not native_cache or len(group) == 2):
+            if encoder is not None and (not legacy or len(group) == 2):
                 chunks = [chunk for _, _, chunk in group]
                 try:
                     if streams is not None and len(requests) == 1 and chunks[0].features.device.type == "cpu":
@@ -2070,20 +2152,38 @@ class MiniCPMO45Stage0DuplexRuntime:
                                 embed.record_stream(owner)
                     else:
                         embeds, caches = encoder(chunks)
-                except (RuntimeError, NotImplementedError):
-                    if not native_cache:
+                except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                    if not native_cache or isinstance(exc, NPUGraphCaptureError):
                         raise
-                    self._batched_audio_encoder_fn = encoder = None
-                    logger.warning("MiniCPM-o Ascend streaming audio batch failed; encoding per session", exc_info=True)
+                    if isinstance(exc, PagedWhisperPoolFullError) and not legacy and overflow is not None:
+                        overflow.extend((index, request) for index, request, _ in group)
+                        continue
+                    if overflow is not None:
+                        self._batched_audio_encoder_fn = None
+                    encoder = None
+                    logger.warning("MiniCPM-o Whisper batch failed; encoding per session", exc_info=True)
                 else:
                     for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
                         assert request.state is not None
+                        previous = request.state.audio_past_key_values
                         request.state.audio_past_key_values = cache
+                        if isinstance(previous, PagedWhisperSession) and previous is not cache:
+                            previous.pool.release(previous)
                         results[index] = embed
                     continue
-            for index, request, _ in group:
-                results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
-        return results
+            for index, request, chunk in group:
+                state = request.state
+                assert state is not None
+                previous = state.audio_past_key_values
+                if legacy and isinstance(previous, PagedWhisperSession):
+                    pending = copy.copy(state)
+                    pending.audio_past_key_values = chunk.cache
+                    results[index] = self._stage_audio_embeddings(request.batch_feature, state=pending)
+                    if results[index] is not None:
+                        state.audio_past_key_values = pending.audio_past_key_values
+                        previous.pool.release(previous)
+                else:
+                    results[index] = self._stage_audio_embeddings(request.batch_feature, state=state)
 
     @cached_property
     def _use_native_audio_cache(self) -> bool:
@@ -2105,15 +2205,59 @@ class MiniCPMO45Stage0DuplexRuntime:
             encoder = None
             if callable(batch) and callable(supported):
                 if self._use_native_audio_cache:
-                    if supported(native_cache=True):
-                        encoder = partial(batch, native_cache=True)
-                        logger.info("MiniCPM-o duplex audio batching enabled with per-session native KV caches")
-                    else:
+                    if self._whisper_paged_kv and getattr(thinker, "_enforce_eager", False):
+                        self._batched_audio_encoder_fn = None
+                        return None
+                    if not supported(native_cache=True):
                         logger.info(
                             "MiniCPM-o duplex audio batching declined (duplex_audio_encoder_batching=%s, "
                             "requires BF16 Whisper with SDPA on NPU). Encoding per session.",
                             getattr(getattr(thinker, "config", None), "duplex_audio_encoder_batching", None),
                         )
+                    elif not self._whisper_paged_kv:
+                        encoder = partial(batch, native_cache=True)
+                        logger.info("MiniCPM-o duplex audio batching enabled with per-session native KV caches")
+                    else:
+                        from vllm_omni.platforms.npu.models.minicpmo_whisper_paged_graph import (
+                            PAGED_GRAPH_BATCHES,
+                            PAGED_GRAPH_CAPS,
+                            WhisperPagedTransformerGraph,
+                        )
+
+                        from ..minicpmo_whisper_paged import PAGED_SESSION_SLOTS, PagedWhisperHistory
+                        from ..streaming_audio_encoder import encode_streaming_audio_batch
+
+                        try:
+                            pool = PagedWhisperHistory(thinker.apm, PAGED_SESSION_SLOTS)
+                            graph = WhisperPagedTransformerGraph(thinker.apm, pool)
+                            if not graph.precapture([(b, c) for b in PAGED_GRAPH_BATCHES for c in PAGED_GRAPH_CAPS]):
+                                raise RuntimeError("paged Whisper graph capture is unavailable")
+                        except NPUGraphCaptureError:
+                            raise
+                        except (RuntimeError, ValueError, AttributeError, TypeError):
+                            logger.info(
+                                "MiniCPM-o paged Whisper fast path unavailable; using per-session encoding",
+                                exc_info=True,
+                            )
+                        else:
+                            logger.info(
+                                "MiniCPM-o paged Whisper graphs ready: %s, pool=%.1f MiB",
+                                graph.runner.stats,
+                                pool.storage.nbytes / (1 << 20),
+                            )
+
+                            def encoder(chunks):
+                                if not pool.accepts(chunks):
+                                    raise ValueError("paged Whisper history received a foreign cache")
+                                return encode_streaming_audio_batch(
+                                    thinker.apm,
+                                    thinker.audio_projection_layer,
+                                    thinker.audio_avg_pooler,
+                                    chunks,
+                                    pool_step=int(thinker.config.audio_pool_step),
+                                    paged_graph=graph,
+                                )
+
                 elif supported():
                     encoder = batch
             self._batched_audio_encoder_fn = encoder
@@ -2121,19 +2265,28 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     @staticmethod
     def _batched_audio_chunk(
-        request: _MiniCPMO45AudioEncodeRequest, *, native_cache: bool = False
+        request: _MiniCPMO45AudioEncodeRequest, *, native_cache: bool = False, legacy: bool = False
     ) -> Any | None:  # Any: StreamingAudioChunk
         import torch
-        from transformers.cache_utils import EncoderDecoderCache
 
         from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
             StreamingAudioChunk,
             StreamingAudioKVCache,
         )
 
+        from ..minicpmo_whisper_paged import PagedWhisperSession
+
         cache = getattr(request.state, "audio_past_key_values", None)
-        cache_type = EncoderDecoderCache if native_cache else StreamingAudioKVCache
-        if request.state is None or (cache is not None and not isinstance(cache, cache_type)):
+        if legacy:
+            from transformers.cache_utils import EncoderDecoderCache
+
+            expected_cache = (EncoderDecoderCache, PagedWhisperSession)
+        else:
+            expected_cache = PagedWhisperSession if native_cache else StreamingAudioKVCache
+        if request.state is None or (
+            cache is not None
+            and (not isinstance(cache, expected_cache) or (not native_cache and isinstance(cache, PagedWhisperSession)))
+        ):
             return None
         feature = request.batch_feature
         try:
@@ -2147,8 +2300,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not isinstance(lengths, torch.Tensor) or lengths.numel() != 1:
             return None
         prefix = 0 if int(getattr(feature, "chunk_idx", 0)) == 0 else 2
-        if native_cache and (features.shape[-1] + 1) // 2 - prefix // 2 - 1 != 50:
-            return None  # Only the checkpoint's native one-second encoder units take the Ascend fast path.
+        if legacy and (features.shape[-1] + 1) // 2 - prefix // 2 - 1 != 50:
+            return None
+        if legacy and isinstance(cache, PagedWhisperSession) and cache.length + 50 >= cache.max_positions:
+            cache = None
         # Same extra-context frames the per-session call passes.
         return StreamingAudioChunk(
             features=features,
@@ -2395,7 +2550,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 image.load()
             except Exception as exc:  # noqa: BLE001 - normalized below
                 raise ValueError("invalid omni duplex video frame payload") from exc
-            decoded.append(image.convert("RGB"))
+            decoded.append(image if image.mode == "RGB" and image.format == "JPEG" else image.convert("RGB"))
         return decoded
 
     def _vision_embedding_placeholder_token_id(self) -> int:
@@ -2465,6 +2620,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 flat_tgt: list[torch.Tensor] = []
                 slices_per_frame: list[int] = []
                 for frame in processed:
+                    if getattr(self, "_cube", None) is not None:
+                        frame = self._cube.materialize(frame, device, dtype)
                     num_slices = 0
                     for image_slices, image_tgt in zip(frame["pixel_values"], frame["tgt_sizes"]):
                         for slice_pixels in image_slices:
@@ -2480,6 +2637,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 tgt_sizes = torch.cat(flat_tgt, dim=0).to(device="cpu", dtype=torch.int64)
                 with torch.no_grad():
                     hidden = get_hidden({"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes})
+            except NPUGraphCaptureError:
+                raise
             except Exception:
                 logger.exception("Duplex vision encoding failed")
                 return None
@@ -2534,7 +2693,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 if fast is None:
                     out.append(process_image([frame], max_slice_nums=max_slices))
                 else:
-                    out.append(fast.process(frame, max_slices))
+                    pinned = self._cube.stage(frame, max_slices) if getattr(self, "_cube", None) is not None else None
+                    out.append(pinned if pinned is not None else fast.process(frame, max_slices))
             except Exception:
                 logger.exception("Duplex vision preprocessing failed")
                 return None
@@ -2547,7 +2707,8 @@ class MiniCPMO45Stage0DuplexRuntime:
             return {"encoded_frames": encoded}
         frames = payload.get("video_frames")
         if isinstance(frames, list) and frames:
-            ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), tuple(frames))
+            encoded_frames = tuple(frames)
+            ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), encoded_frames)
             if ready is not None:
                 if self._overlap_camera_decode and not ready.done():
                     return {"pending_frames": (len(frames), ready)}
@@ -2569,6 +2730,8 @@ class MiniCPMO45Stage0DuplexRuntime:
             return
         key = self._vision_prefetch_key(duplex)
         payload = duplex.get("payload")
+        if getattr(self, "_ingress", None):
+            self._ingress.enqueue(self, key, payload)
         frames = payload.get("video_frames") if isinstance(payload, dict) else None
         if key is None or not isinstance(frames, list) or not frames:
             return

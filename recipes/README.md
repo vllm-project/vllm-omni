@@ -78,6 +78,7 @@ the local URL printed in the terminal.
 
 | Recipe | Task | Hardware |
 | -------- | ------ | ---------- |
+| [`Skywork/Matrix-Game-4.0.md`](./Skywork/Matrix-Game-4.0.md) | Experimental Castle, Egypt and Racing geometry-to-video with serial chunk requests | Single CUDA GPU; measured on 1x RTX PRO 5000 72GB |
 | [ACE-Music-V1-Flash](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACE-Music/ACE-Music-V1-Flash-CUDA.md) | Streaming text-to-music | 1x 96 GB-class NVIDIA GPU (configuration target) |
 | [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
 | [`AURA/AURA_v2-H200.md`](./AURA/AURA_v2-H200.md) | Full-duplex speech + video assistant (Realtime, tool calls) | 1x or 2x H200 141GB |
@@ -92,6 +93,7 @@ the local URL printed in the terminal.
 | [`circlestone-labs/Anima.md`](./circlestone-labs/Anima.md) | Native single-file text-to-image serving | 1x AMD MI300X |
 | [`depth-anything/Depth-Anything-3-B300.md`](./depth-anything/Depth-Anything-3-B300.md) | Multi-view depth and camera (intrinsics, extrinsics) estimation for video frames | 1x B300 288GB |
 | [`depth-anything/Video-Depth-Anything-H200.md`](./depth-anything/Video-Depth-Anything-H200.md) | Temporally consistent video depth estimation (relative and metric) | 1x H200 141GB |
+| [`Dexmal/DM1-Flash-H200.md`](./Dexmal/DM1-Flash-H200.md) | PiperX dual-arm action prediction over OpenPI | 1x H200 141GB |
 | [`Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) | Refine a 768p draft to UHD with its AAC soundtrack | 1x B300 |
 | [`Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md) | Regenerate a 768P MiniMax-H3 draft at 2560x1440 (Open-H3-Regenerate-2K) | 2x H200 141GB |
 | [`FastVideo/FastH3.md`](./FastVideo/FastH3.md) | FastH3 four-step Preview V1 T2VA adapter | CUDA with a compatible dense or VSA attention backend |
@@ -165,6 +167,7 @@ the local URL printed in the terminal.
 | [`Runway/Praxis-1.md`](./Runway/Praxis-1.md) | Closed-loop video/action robot policy (DROID single arm, YAM two arms): offline, OpenPI and Positronic serving | 1x NVIDIA H100 80GB |
 | [`SandAI/MAGI-2/MAGI-2-CUDA.md`](./SandAI/MAGI-2/MAGI-2-CUDA.md) | MAGI-2 serving configurations and latency by request type | 8x H100, H200, RTX PRO 6000 Blackwell Server Edition, B200 or B300 |
 | [`SandAI/MAGI-2/MAGI-2-B300.md`](./SandAI/MAGI-2/MAGI-2-B300.md) | MAGI-2 online serving and offline generation | 8x NVIDIA B300, native BF16 and Ulysses 8 |
+| [`SandAI/MAGI-2/MAGI-2-ROCm.md`](./SandAI/MAGI-2/MAGI-2-ROCm.md) | MAGI-2 online serving with AITER attention and Triton kernels | 8x AMD Instinct MI325X, native BF16 and Ulysses 8 |
 | [`SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md`](./SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | MAGI-2 BF16, W8A8-FP8 (Block-128) and W4A16 checkpoints on Moore Threads MUSA | MTT S5000 |
 | [`SandAI/MAGI-2/MAGI-2-NPU.md`](./SandAI/MAGI-2/MAGI-2-NPU.md) | MAGI-2 online serving for builds with `Magi2BasePipeline` | 8x Ascend 950DT |
 | [`SandAI/MAGI-2/MAGI-2-XPU.md`](./SandAI/MAGI-2/MAGI-2-XPU.md) | MAGI-2 T2VA with BF16 offload or online MXFP8 experts | 8x Intel® GPU D-series, 160 GB each |
@@ -183,6 +186,7 @@ the local URL printed in the terminal.
 | [`OpenBMB/MiniCPM-o-4_5-NPU-950DT.md`](./OpenBMB/MiniCPM-o-4_5-NPU-950DT.md) | MiniCPM-o 4.5 text and speech chat and native duplex serving | 1x Ascend 950DT (A5) |
 | [`OpenBMB/MiniCPM-o-4_5.md`](./OpenBMB/MiniCPM-o-4_5.md) | Online full-duplex serving and offline inference for omni multimodal chat (text / image / audio / video → text + 24 kHz speech) | 2x A100/H100 80GB / 3x mid-tier GPU / 8x RTX 4090 24GB |
 | [`OpenBMB/MiniCPM-o-5_5-H100.md`](./OpenBMB/MiniCPM-o-5_5-H100.md) | Realtime duplex with text or speech output | 2x NVIDIA H100 80GB |
+| [`OpenBMB/MiniCPM-o-5_5-A100.md`](./OpenBMB/MiniCPM-o-5_5-A100.md) | Realtime duplex with text or speech output | 2x NVIDIA A100 80GB |
 | [`OpenBMB/MiniCPM-o-5_5-910B2.md`](./OpenBMB/MiniCPM-o-5_5-910B2.md) | Realtime duplex with text and speech output | 2x Ascend 910B2 |
 | [`OpenBMB/MiniCPM-o-5_5-950DT.md`](./OpenBMB/MiniCPM-o-5_5-950DT.md) | Realtime duplex with text and speech output | 1x Ascend 950DT |
 | [`OpenBMB/MiniCPM-o-5_5-RTX-PRO-6000.md`](./OpenBMB/MiniCPM-o-5_5-RTX-PRO-6000.md) | Realtime duplex with text and speech output | 1x NVIDIA RTX PRO 6000 96GB |
@@ -221,6 +225,7 @@ the local URL printed in the terminal.
 | [`Tencent/Covo-Audio-Chat.md`](./Tencent/Covo-Audio-Chat.md) | Online serving for audio chat | 1x A100 80GB |
 | [`Tencent/Hy-Nomas-AMD.md`](./Tencent/Hy-Nomas-AMD.md) | BF16 text-to-video and realtime-mode streaming (below real-time speed) | 1x or 2x AMD Instinct MI325X 256 GiB |
 | [`Tencent/Hy-Nomas.md`](./Tencent/Hy-Nomas.md) | Diffusers-format text-to-video, realtime interaction, and multi-turn continuation | 1x or 2x H200 141GB |
+| [`Tencent/Hy-SimulMT.md`](./Tencent/Hy-SimulMT.md) | Batch Chinese and English speech translation and BF16 validation | H200-class GPU |
 | [`Tencent/HunyuanImage-3.0-Instruct.md`](./Tencent/HunyuanImage-3.0-Instruct.md) | DiT-only text-to-image serving and benchmark, including ModelOpt mixed FP8/NVFP4 | 4x H100/H800 80GB / 2x B200 |
 | [`Tencent/HunyuanVideo-1.5.md`](./Tencent/HunyuanVideo-1.5.md) | Offline text-to-video (HunyuanVideo-1.5 Diffusers) | 1x Intel Arc Pro B70 32GB |
 | [`Tongyi-MAI/Z-Image-Turbo.md`](./Tongyi-MAI/Z-Image-Turbo.md) | Offline few-step text-to-image; online text-to-image and image-editing serving | 1x Intel Arc Pro B70 32GB / 1x RTX 5880 48GB |
