@@ -89,6 +89,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
 | `check-buildkite` | Buildkite schema, CUDA step dependencies and hardware limits, and source dependency registry references | runs |
+| `check-environment-variables` | Statically resolvable `os.getenv` / `os.environ` accesses in `vllm_omni/` are classified in `environment_variable_inventory.py`, transitional rows remain referenced, and `PUBLIC_OMNI` variables are documented | runs |
 
 CUDA Ready and Merge jobs must not newly target B200 through a hardware
 preset or inferred pytest markers. Outside AMD's separate pipeline flow, new
