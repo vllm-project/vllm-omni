@@ -1745,6 +1745,62 @@ for queue updates and the final validity check before delivery.
   span limits. See [session stats](../serving/realtime_duplex_api.md#session-lifecycle)
   for retention and interpretation.
 
+For occasional long-session diagnostics, a trusted caller holding the
+`DuplexOmniEngine` can sample Stage 0 while the engine is running, including
+after closing a session. Use the engine's session ID, before reusing it.
+This administrative call is independent of `collect_stats` and is not a
+Realtime client event.
+
+```python
+routes = await engine.collective_rpc_async(
+    "omni_duplex_resources", stage_ids=[0], args=(session_id,), timeout=10.0
+)
+```
+
+Each live replica returns `replica_id` and `engines`. Each EngineCore reports
+its `engine_index`, `kv`, and `workers` with rank and `retained_tensors`.
+The core and workers each stamp their own monotonic `sampled_ns` before
+reading state. Each EngineCore reads its KV tables before querying workers.
+Sampling can overlap across EngineCores. Use `sampled_ns` to compare start
+times on the same host. Array order does not imply sampling order. Snapshots
+are not atomic with each other or with `session.stats`. Missing routes, errors,
+empty group or worker lists and unsupported hooks (null tensor snapshot)
+are unavailable measurements. Compare the same live owners across samples.
+
+- **Live KV blocks.** For every cache group, the scheduler reads request
+  tables for the session across all epochs and roles on this stage.
+  `manager` identifies the actual implementation, e.g. `FullAttentionManager`
+  or `MambaManager` for Gated DeltaNet recurrent state. `logical_slots`
+  includes null placeholders. `session_references` counts non-null entries
+  including repeats. Per group and across groups, `physical_blocks` counts
+  distinct pool block objects, `shared_blocks` counts those with global
+  `ref_cnt > 1`, and `pool_references` sums global reference counts once per
+  distinct block. Sharing can occur within one session. Do not sum across
+  sessions or multiply by tensor parallel ranks. These are assigned slots
+  including lookahead, independent of pool capacity or valid token content.
+  Zero after close means no matching table entries hold blocks. In-flight
+  deferred frees, prefix-cache reuse and allocator residency are separate.
+- **Retained tensors.** The MiniCPM-o 5.5 worker reports `state_present`
+  and a sparse `devices` map. Per device, `logical_bytes` sums element sizes
+  over distinct tensor objects. Views can overlap. `storage_bytes` counts
+  each complete backing storage once, even for a narrow view. Roots include
+  context, prepared and staged embeddings, live, pending and replay windows,
+  packed host carry (even after request teardown), spoken history and private
+  streaming audio cache buffers. An unrecognized audio cache sets
+  `opaque_audio_cache` and is omitted. Storage in the runtime's marker and
+  shared context caches is excluded. These are reachable bytes per session
+  and rank, not exclusive allocation sizes. Other sessions can still alias
+  storage, for example after shared context cache eviction. Weights, graph
+  pools, processor internals, in-flight preprocessing, Python and NumPy
+  buffers and allocator overhead are outside this measurement.
+- **Cost and release.** No background sampling or sample history is added.
+  A call scans active request keys, matching block tables and tensor roots
+  plus shared cache metadata, without reading device values or copying
+  tensors. Worker RPCs can queue behind execution and delay scheduling.
+  Sample sparingly outside latency-sensitive intervals. After close, allow
+  pending cleanup to drain and sample again. Check for zero blocks, absent
+  state and empty device maps, without inferring a drop in GPU reservation.
+
 Model plugins may opt into one bounded auxiliary request per Session. The
 Session-owned `SessionMemoryRuntime` gives it a separate resource identity,
 submits and terminates it at the selected stage, and intercepts its output and

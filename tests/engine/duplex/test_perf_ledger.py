@@ -39,6 +39,21 @@ def _turn(ledger: SessionPerfLedger, turn_id: int = 0, epoch: int = 0) -> dict:
     return next(t for t in ledger.snapshot()["turns"] if (t["epoch"], t["turn_id"]) == (epoch, turn_id))
 
 
+def test_handling_latency_is_visible_before_turn_finality_and_freezes_on_close() -> None:
+    ledger, clock = _ledger()
+    _open(ledger, seq=1, at=3 * MS)
+    assert _turn(ledger)["chunks"][0]["handled_ns"] is None
+    _handle(ledger, clock, (0, 1), at=8 * MS)
+    chunk = _turn(ledger)["chunks"][0]
+    assert chunk["handled_ns"] - chunk["submitted_ns"] == 5 * MS
+    assert (chunk["done_ns"], chunk["complete"]) == (None, False)
+    _handle(ledger, clock, (0, 1), at=9 * MS)
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+    _handle(ledger, clock, (0, 1), at=11 * MS)
+    chunk = _turn(ledger)["chunks"][0]
+    assert (chunk["handled_ns"], chunk["done_ns"], chunk["complete"]) == (9 * MS, 3 * MS, True)
+
+
 def test_snapshot_is_session_relative_and_final_after_turn_and_responses_end() -> None:
     ledger, clock = _ledger()
     origin = ledger.opened_at_ns

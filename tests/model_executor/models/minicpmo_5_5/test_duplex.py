@@ -19,7 +19,6 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_K
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin, frame_grid, vision_slots
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import TOOLS, ToolProtocol, tool_definitions
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import TOOLS, tool_definitions
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

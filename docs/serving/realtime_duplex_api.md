@@ -2382,7 +2382,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `session.created` | 2 | Session opened. OpenAI name; adds `attachment_generation`, `resume_token` and vLLM-Omni keys inside `session` (`id` is the server-allocated session id, `epoch`, `turn_id`, `playback`, `capabilities`, ...). |
 | `session.updated` | 2 | Echo of the effective session config after every `session.update` (same extended `session` object). |
 | `session.heartbeat_ack` | 3 | Reply to `session.heartbeat`. |
-| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, plus the turn's audio pieces; times relative to the session open). Not journaled, so never replayed on resume. |
+| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `handled_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, plus the turn's audio pieces; times relative to the session open). Not journaled, so never replayed on resume. |
 | `session.closed` | 3 | Last event on the socket, emitted once the engine released the session; `reason` ∈ `client_close`, `disconnect`, `timeout`, `transport_error`, `shutdown`, `output_backpressure`, `close_details_exceed_output_limit`, ... |
 | `session.resumed` | 3 | Resume accepted; carries the new `attachment_generation` and rotated `resume_token`; journaled events are replayed after it. |
 | `session.replaced` | 3 | Sent to the superseded socket when another socket resumes the session. |
@@ -2563,6 +2563,23 @@ withholds numbers for a turn that emitted audio but has no spans from some stage
 (`missing_stage_ids`). The server still answers while the session closes. Times are
 comparable only when every stage runs on the API server's
 host.
+
+A unit receipt acknowledges an ordered input decision. It does not finalize
+a turn. While a turn is open, draining, cancelled or has unhandled or
+truncated chunks, `complete` stays false and `done_ns` stays null.
+For latency analysis with stats enabled, keep these intervals separate.
+
+- Union the selected `stage_work` spans for host-side engine work. Gaps are
+  excluded and overlapping spans count once.
+- The optional `handled_ns` is null until an output marks the chunk handled.
+  Subtract `submitted_ns` for elapsed server time from acceptance to the
+  latest handling mark. This includes waiting and may change before finality.
+  A mark can cover multiple chunks and does not imply successful delivery.
+- For client latency, time the send and matching unit receipt on the same
+  client clock, using session and cumulative audio end to match receipts.
+  Do not equate receipt order with chunk sequence or subtract server times
+  from client times. Report chunk timings per unit only with a verified
+  one-to-one mapping.
 
 ```json
 {"type": "session.stats.get", "event_id": "evt_42"}

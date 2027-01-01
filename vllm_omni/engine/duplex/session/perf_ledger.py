@@ -364,6 +364,7 @@ def _chunk_document(chunk: ChunkPerfRecord, origin: int, *, final: bool) -> dict
         "seq": chunk.seq,
         "turn_seq": chunk.turn_seq,
         "submitted_ns": chunk.submitted_ns - origin,
+        "handled_ns": None if chunk.handled_ns is None else chunk.handled_ns - origin,
         "done_ns": None if done_ns is None else done_ns - origin,
         "complete": final,
         "truncated": chunk.truncated,

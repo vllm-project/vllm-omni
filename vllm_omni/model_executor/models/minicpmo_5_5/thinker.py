@@ -291,6 +291,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self._capture_duplex_audio_graphs()
         return {f"thinker.{name}" for name in loaded}
 
+    def duplex_retained_tensors(self, session_id: str) -> dict[str, object] | None:
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        return helper.retained_tensors(session_id) if helper is not None else None
+
     def process_weights_after_loading(self) -> None:
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
         if helper is not None:

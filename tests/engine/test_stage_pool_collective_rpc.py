@@ -342,3 +342,16 @@ def test_diffusion_stage_keeps_add_lora_on_the_generic_path():
         client.collective_rpc_async.assert_awaited_once()
 
     asyncio.run(run())
+
+
+@pytest.mark.cpu
+async def test_duplex_resources_queries_every_engine_and_preserves_replica_identity(mocker):
+    replies = [{"engine_index": 0}, {"engine_index": 1}]
+    query = mocker.AsyncMock(return_value=replies)
+    pool, client = _make_pool(call_utility_all_async=query)
+    result = await pool.collective_rpc(0, "omni_duplex_resources", args=("s",), timeout=2.0)
+    assert result == {"replica_id": 0, "engines": replies}
+    query.assert_awaited_once_with("omni_duplex_resources", "s", 2.0)
+    client.collective_rpc_async.assert_not_awaited()
+    assert (await pool.collective_rpc(0, "omni_duplex_resources", args=("",)))["supported"] is False
+    query.assert_awaited_once()
