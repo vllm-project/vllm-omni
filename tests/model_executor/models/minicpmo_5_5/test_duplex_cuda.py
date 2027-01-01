@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import DuplexOptions
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import SpokenHistory, UnitSampler, _penalize
 from vllm_omni.model_executor.models.minicpmo_5_5.graphs import UnitGraphs
 
 pytestmark = [pytest.mark.core_model, pytest.mark.nvidia_only]
@@ -218,3 +220,36 @@ def test_vision_graph_captures_and_replays_with_cpu_merger_sizes():
             assert eager is not None
             for got, want in zip(actual, eager, strict=True):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_spoken_history_device_change():
+    options = DuplexOptions(repetition_window_size=2, repetition_penalty=2)
+    state = SimpleNamespace(options=options, generated_tokens=[1, 2, 3])
+    cpu = SpokenHistory.for_session(state, torch.ones(5))
+    logits = torch.ones(5, device="cuda")
+    _penalize(logits, cpu, options)
+    assert logits.tolist() == [1, 1, 0.5, 0.5, 1]
+    rebuilt = SpokenHistory.for_session(state, logits)
+    assert rebuilt is not cpu
+    assert rebuilt.ids.device == logits.device
+    assert rebuilt.ids.tolist() == [2, 3]
+    rebuilt.append(4)
+    assert sorted(rebuilt.ids.tolist()) == [3, 4]
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_spoken_history_preserves_draws_on_device():
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    options = DuplexOptions(repetition_window_size=3, top_k=5)
+    logits = torch.arange(12, device="cuda", dtype=torch.bfloat16)
+    history = SpokenHistory([], 3, logits)
+    reference = torch.Generator(device="cuda").manual_seed(42)
+    cached = torch.Generator(device="cuda").manual_seed(42)
+    tokens = []
+    for token in [11, 10, 11, 9, 8, 8, 7, 11]:
+        tokens.append(token)
+        history.append(token)
+        expected = sampler.text(logits, options, tokens, (), reference)
+        assert sampler.text(logits, options, history, (), cached) == expected
+        assert torch.equal(reference.get_state(), cached.get_state())
