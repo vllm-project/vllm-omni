@@ -350,14 +350,18 @@ def test_dual_expert_refresh_updates_step_count_and_boundary():
 def test_magcache_isolates_cfg_positive_and_negative_branches():
     """Positive and negative CFG passes must keep separate residuals and step indices."""
     model = WanTransformer3DModel(n_blocks=2, delta=0.0)
-    # Return branch-dependent deltas so cross-branch residual leakage is caught immediately.
-    model.blocks[0].forward = lambda hidden_states: (
-        setattr(model.blocks[0], "forward_calls", model.blocks[0].forward_calls + 1)
-        or (hidden_states + (1.0 if getattr(model, "cfg_branch", None) == "positive" else -2.0))
-    )
-    model.blocks[1].forward = lambda hidden_states: (
-        setattr(model.blocks[1], "forward_calls", model.blocks[1].forward_calls + 1) or hidden_states
-    )
+
+    def _fwd_block0(hidden_states):
+        model.blocks[0].forward_calls += 1
+        delta = 1.0 if getattr(model, "cfg_branch", None) == "positive" else -2.0
+        return hidden_states + delta
+
+    def _fwd_block1(hidden_states):
+        model.blocks[1].forward_calls += 1
+        return hidden_states
+
+    model.blocks[0].forward = _fwd_block0  # type: ignore[method-assign]
+    model.blocks[1].forward = _fwd_block1  # type: ignore[method-assign]
 
     from vllm_omni.diffusion.cache.magcache.strategy import get_strategy
 
@@ -515,3 +519,57 @@ def test_dual_expert_global_aligned_retention_budget():
     l_ov = _get_head_hook(t_low).config
     assert int(h_ov.retention_ratio * h_ov.num_inference_steps + 0.5) == 3
     assert int(l_ov.retention_ratio * l_ov.num_inference_steps + 0.5) == 2
+
+
+@pytest.mark.parametrize(("num_steps", "boundary_ratio", "expected"), [(10, 0.75, (3, 7)), (2, 0.875, (1, 1))])
+def test_dual_expert_fallback_split_matches_linear_scheduler(num_steps, boundary_ratio, expected):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+
+    sched_pipeline = SimpleNamespace(
+        scheduler=_LinearTimestepScheduler(num_train_timesteps=1000),
+        boundary_ratio=boundary_ratio,
+    )
+    fallback_pipeline = SimpleNamespace(boundary_ratio=boundary_ratio)
+
+    sched_split = MagCacheBackend._split_dual_transformer_steps(sched_pipeline, num_steps)
+    fallback_split = MagCacheBackend._split_dual_transformer_steps(fallback_pipeline, num_steps)
+    assert sched_split == expected
+    assert fallback_split == sched_split
+
+
+def test_custom_registered_strategy_used_for_user_supplied_mag_ratios():
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.cache.magcache.backend import MagCacheBackend
+    from vllm_omni.diffusion.cache.magcache.strategy import (
+        MagCacheStrategyRegistry,
+        Wan22MagCacheStrategy,
+        register_strategy,
+    )
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    class CustomTestTransformer3DModel(WanTransformer3DModel):
+        pass
+
+    cls_name = CustomTestTransformer3DModel.__name__
+    register_strategy(cls_name, Wan22MagCacheStrategy())
+    try:
+        model = CustomTestTransformer3DModel(n_blocks=2, delta=1.0)
+        pipeline = SimpleNamespace(transformer=model)
+        backend = MagCacheBackend(
+            DiffusionCacheConfig(
+                num_inference_steps=6,
+                mag_threshold=0.2,
+                mag_max_skip_steps=2,
+                mag_retention_ratio=0.2,
+                mag_ratios=[1.0, 0.99, 0.98],
+            )
+        )
+        backend.enable(pipeline)
+        hook = _get_head_hook(model)
+        assert hook.config.mag_ratios is not None
+        assert len(hook.config.mag_ratios) == 6
+    finally:
+        MagCacheStrategyRegistry._registry.pop(cls_name, None)

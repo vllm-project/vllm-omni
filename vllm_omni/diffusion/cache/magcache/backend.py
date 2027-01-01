@@ -19,6 +19,7 @@ from vllm_omni.diffusion.cache.magcache.hook import (
     apply_mag_cache_hook,
 )
 from vllm_omni.diffusion.cache.magcache.strategy import (
+    MagCacheStrategyRegistry,
     get_strategy,
 )
 from vllm_omni.diffusion.data import DiffusionCacheConfig
@@ -127,7 +128,14 @@ class MagCacheBackend(CacheBackend):
             return n_high, n_low
 
         # Fallback when no scheduler is attached (e.g., synthetic unit tests).
-        n_high = max(0, min(num_inference_steps, int(round((1.0 - boundary_ratio) * num_inference_steps))))
+        if num_inference_steps <= 0:
+            return 0, 0
+        if boundary_ratio <= 0.0:
+            n_high = num_inference_steps
+        elif boundary_ratio >= 1.0:
+            n_high = 1
+        else:
+            n_high = min(num_inference_steps, int(num_inference_steps * (1.0 - boundary_ratio)) + 1)
         return n_high, num_inference_steps - n_high
 
     @staticmethod
@@ -253,16 +261,7 @@ class MagCacheBackend(CacheBackend):
             logger.info(f"MagCache: Using mag_ratios from {type(strategy).__name__}")
         elif mag_ratios is not None and not self.config.mag_calibrate:
             mag_ratios = torch.as_tensor(mag_ratios, dtype=torch.float32)
-            strategy = (
-                get_strategy(transformer_type)
-                if transformer_type
-                in (
-                    "FluxTransformer2DModel",
-                    "Flux2Transformer2DModel",
-                    "WanTransformer3DModel",
-                )
-                else None
-            )
+            strategy = MagCacheStrategyRegistry.get_if_exists(transformer_type)
             if len(mag_ratios) != total_steps and strategy is not None and hasattr(strategy, "nearest_interp"):
                 mag_ratios = strategy.nearest_interp(mag_ratios, total_steps)
 
