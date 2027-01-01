@@ -2300,14 +2300,6 @@ class StageConfig:
         if StageType(self.stage_type) == StageType.DIFFUSION:
             _apply_diffusion_parallel_runtime_overrides(engine_args, runtime_overrides)
             reconcile_diffusion_attention_overrides(engine_args, runtime_overrides)
-            additional_config = engine_args.get("additional_config")
-            if additional_config is not None:
-                from vllm_omni.diffusion.compile import parse_diffusion_compile_config
-
-                parse_diffusion_compile_config(
-                    additional_config,
-                    path=f"stage {self.stage_id}.engine_args.additional_config",
-                )
 
         # CLI overrides take precedence over YAML defaults. Most dict-valued
         # overrides are deep-merged so a partial CLI dict (e.g. --no-guardrails
@@ -2333,6 +2325,20 @@ class StageConfig:
                 engine_args[key] = _get_recursively_merged_dict(existing, value)
             else:
                 engine_args[key] = value
+
+        # Validate the fully merged diffusion payload. Runtime overrides may
+        # replace or deep-merge nested compiler settings, so parsing before the
+        # loop above can reject a combination that is valid after CLI layers
+        # have been applied.
+        if StageType(self.stage_type) == StageType.DIFFUSION:
+            additional_config = engine_args.get("additional_config")
+            if additional_config is not None:
+                from vllm_omni.diffusion.compile import parse_diffusion_compile_config
+
+                parse_diffusion_compile_config(
+                    additional_config,
+                    path=f"stage {self.stage_id}.engine_args.additional_config",
+                )
 
         # Terminal-stage ownership comes from topology, not engine overrides.
         engine_args["final_output"] = self.final_output

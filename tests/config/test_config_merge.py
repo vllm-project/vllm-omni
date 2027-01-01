@@ -8,7 +8,9 @@ import yaml
 
 from vllm_omni.config.stage_config import (
     DeployConfig,
+    StageConfig,
     StageDeployConfig,
+    StageType,
     _apply_platform_overrides,
     _merge_config_fields,
     load_deploy_config,
@@ -16,6 +18,28 @@ from vllm_omni.config.stage_config import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_diffusion_compiler_validation_runs_after_runtime_override_merge():
+    stage = StageConfig(
+        stage_id=0,
+        model_stage="diffusion",
+        stage_type=StageType.DIFFUSION,
+        yaml_engine_args={
+            "additional_config": {
+                "diffusion": {
+                    "compilation": {"backend": "torch"},
+                    "offload": {"enabled": True},
+                }
+            }
+        },
+        runtime_overrides={"additional_config": {"diffusion": {"compilation": {"backend": "magi"}}}},
+    )
+
+    resolved = stage.to_omegaconf()
+
+    assert resolved.engine_args.additional_config.diffusion.compilation.backend == "magi"
+    assert resolved.engine_args.additional_config.diffusion.offload.enabled is True
 
 
 @pytest.mark.parametrize("model", ["higgs", "moss"])
