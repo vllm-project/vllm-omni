@@ -649,6 +649,20 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             self.replica_placement.release(session_id)
             raise
 
+    async def session_resources(self, session_id: str, *, timeout: float) -> list[object]:
+        pool = self.stage_pools[0]
+        replica_timeout = timeout * 0.9
+
+        async def sample(replica: int) -> dict[str, object]:
+            reply = await pool.collective_rpc(
+                replica, "omni_duplex_resources", timeout=replica_timeout, args=(session_id,)
+            )
+            if isinstance(reply, dict) and "engines" in reply:
+                return reply
+            return {"replica_id": replica, "error": "unavailable"}
+
+        return list(await asyncio.gather(*(sample(replica) for replica in pool.live_replica_ids())))
+
     async def release_session_window(self, session_id: str) -> None:
         # Session expiry and runtime failure can bypass graceful runner.close.
         # Sidecars outlive data-plane epochs, never the session admission.

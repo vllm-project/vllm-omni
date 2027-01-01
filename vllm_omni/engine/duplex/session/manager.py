@@ -51,6 +51,7 @@ from vllm_omni.engine.duplex.events import (
     ResponseDone,
     SessionClosed,
     SessionExpired,
+    SessionStats,
     error_event,
 )
 from vllm_omni.engine.duplex.messages import (
@@ -499,6 +500,17 @@ class DuplexSessionManager:
 
     def emit(self, session: DuplexEngineSession, events: list[DuplexEvent]) -> None:
         """Bind identity and deliver through the session's bounded output."""
+        if (
+            events
+            and isinstance(events[-1], SessionClosed)
+            and session.perf is not None
+            and self.plugin.supports_resource_stats
+        ):
+            try:
+                session.perf.record_resources([], cleanup="unconfirmed", error="early_terminal")
+                self._deliver(session.session_id, SessionStats(stats=session.perf.snapshot()), epoch=session.epoch)
+            except Exception:
+                logger.warning("Final duplex stats unavailable for %s", session.session_id, exc_info=True)
         self._emit_raw(session.session_id, events, epoch=session.epoch)
 
     def invalidate_output(self, session_id: str, response_id: str | None, *, through_epoch: int) -> None:
@@ -1074,17 +1086,25 @@ class DuplexSessionManager:
         session.close()
         # Stash sealed sets before the session becomes unreachable.
         self._stash_terminal_action_records(session)
+        cleanup = "failed"
         try:
             await self._finalize_pending_cleanup(pending, session)
+            cleanup = "completed"
         finally:
             # ``emit_after_cleanup`` was decided before the teardown awaits; a
             # runtime close racing them may have emitted the terminal already.
             if emit_after_cleanup and not runner.closed_emitted:
                 runner.mark_closed_emitted()
-                terminal: DuplexEvent = (
-                    SessionExpired(reason=reason) if kind == "expired" else SessionClosed(reason=reason)
-                )
-                self.emit(session, [terminal])
+                try:
+                    if session.perf is not None and self.plugin.supports_resource_stats:
+                        await runner.sample_resources(cleanup=cleanup)
+                except Exception:
+                    logger.warning("Final duplex stats unavailable for %s", session.session_id, exc_info=True)
+                finally:
+                    terminal: DuplexEvent = (
+                        SessionExpired(reason=reason) if kind == "expired" else SessionClosed(reason=reason)
+                    )
+                    self.emit(session, [terminal])
 
     def _capture_retention_sink(self, session_id: str) -> Callable[[DuplexActionRecordSet], None]:
         """A live session's spill target: the manager's terminal cache.

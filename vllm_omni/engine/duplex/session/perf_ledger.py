@@ -24,6 +24,7 @@ report times relative to the session's open time.
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -106,6 +107,35 @@ class TurnPerfRecord:
         )
 
 
+def _resource_status(routes: list[object]) -> str:
+    """Any observed residue is meaningful even if another owner is missing."""
+    complete = bool(routes)
+    for route in routes:
+        if not isinstance(route, dict) or not route.get("engines"):
+            complete = False
+            continue
+        for engine in route["engines"]:
+            kv = engine.get("kv") or {}
+            if kv.get("physical_blocks"):
+                return "residual"
+            if not kv.get("groups") or kv.get("physical_blocks") != 0 or not engine.get("workers"):
+                complete = False
+            for worker in engine.get("workers") or ():
+                tensors = worker.get("retained_tensors")
+                if not tensors:
+                    complete = False
+                    continue
+                if tensors.get("state_present") or tensors.get("devices"):
+                    return "residual"
+                if (
+                    tensors.get("opaque_audio_cache") is not False
+                    or tensors.get("state_present") is not False
+                    or tensors.get("devices") != {}
+                ):
+                    complete = False
+    return "no_visible_state" if complete else "unavailable"
+
+
 class SessionPerfLedger:
     """Bounded per-session store of turns and their chunks."""
 
@@ -123,6 +153,7 @@ class SessionPerfLedger:
         self.stages = [(int(stage_id), str(name)) for stage_id, name in stages]
         self.max_turns = max(1, int(max_turns))
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
+        self._resources: deque[dict[str, object]] = deque(maxlen=32)
         self.dropped_turns = 0
         self.dropped_spans = 0
         self._completed_step_scheduled_tokens: dict[int, int] = {}
@@ -134,6 +165,20 @@ class SessionPerfLedger:
         self._dropped_chunks: set[tuple[int, int]] = set()
         self._next_retry_id = -1
         self._response_turns: dict[str, tuple[int, int]] = {}
+
+    def record_resources(self, routes: list[object], *, cleanup: str | None = None, error: str | None = None) -> None:
+        """Keep bounded gauges and seal the series at the first terminal sample."""
+        if self._resources and "cleanup" in self._resources[-1]:
+            return
+        sample: dict[str, object] = {
+            "recorded_ns": self._clock() - self.opened_at_ns,
+            "routes": routes,
+        }
+        if error:
+            sample["error"] = error
+        if cleanup is not None:
+            sample.update(cleanup=cleanup, visible_state=_resource_status(routes), pool_release="unconfirmed")
+        self._resources.append(sample)
 
     def now_ns(self) -> int:
         return self._clock()
@@ -267,6 +312,7 @@ class SessionPerfLedger:
         origin = self.opened_at_ns
         return {
             "schema_version": SCHEMA_VERSION,
+            **({"resources": list(self._resources)} if self._resources else {}),
             "clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "origin": "session_opened"},
             "generated_at_ns": self._clock() - origin,
             "stages": [

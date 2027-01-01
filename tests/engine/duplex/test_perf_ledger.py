@@ -367,3 +367,72 @@ def test_with_perf_chunk_copies_existing_envelopes_and_creates_missing_ones(plai
         "model_intermediate_buffer": {"duplex": {"perf_chunk": [0, 3]}},
     }
     assert plain == original
+
+
+def _resource_routes(blocks=0):
+    return [
+        {
+            "replica_id": 3,
+            "engines": [
+                {
+                    "engine_index": 2,
+                    "sampled_ns": 123,
+                    "kv": {"physical_blocks": blocks, "groups": [{"group_id": 0}]},
+                    "workers": [
+                        {
+                            "rank": rank,
+                            "sampled_ns": 124 + rank,
+                            "retained_tensors": {"state_present": False, "opaque_audio_cache": False, "devices": {}},
+                        }
+                        for rank in range(2)
+                    ],
+                }
+            ],
+        }
+    ]
+
+
+def test_resource_snapshots_are_bounded_gauges_and_sealed_at_cleanup():
+    ledger, _ = _ledger()
+    assert "resources" not in ledger.snapshot()
+    for blocks in range(50):
+        ledger.record_resources(_resource_routes(blocks))
+    routes = _resource_routes(3)
+    worker = routes[0]["engines"][0]["workers"][1]
+    worker["retained_tensors"]["devices"]["cuda:1"] = {"logical_bytes": 8, "storage_bytes": 16}
+    ledger.record_resources(routes)
+    ledger.record_resources(_resource_routes(), cleanup="completed")
+    ledger.record_resources(_resource_routes(99))
+    samples = ledger.snapshot()["resources"]
+    assert len(samples) == 32
+    assert samples[-2]["routes"] == routes
+    assert samples[-1]["visible_state"] == "no_visible_state"
+    assert samples[-1]["pool_release"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("missing", ["kv", "workers", "retained_tensors", "replica"])
+def test_incomplete_snapshots_never_confirm_release(missing):
+    ledger, _ = _ledger()
+    routes = _resource_routes()
+    engine = routes[0]["engines"][0]
+    if missing == "replica":
+        routes.append({"replica_id": 4, "error": "unavailable"})
+    elif missing == "retained_tensors":
+        engine["workers"][1][missing] = None
+    else:
+        del engine[missing]
+    ledger.record_resources(routes, cleanup="failed")
+    sample = ledger.snapshot()["resources"][-1]
+    assert sample["cleanup"] == "failed"
+    assert sample["visible_state"] == "unavailable"
+    assert sample["pool_release"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("blocks", [0, 2])
+def test_final_resource_residue_in_either_owner(blocks):
+    ledger, _ = _ledger()
+    routes = _resource_routes(blocks)
+    if not blocks:
+        routes[0]["engines"][0]["workers"][1]["retained_tensors"]["state_present"] = True
+    ledger.record_resources(routes, cleanup="completed")
+    assert ledger.snapshot()["resources"][-1]["visible_state"] == "residual"

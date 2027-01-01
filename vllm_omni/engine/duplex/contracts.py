@@ -146,6 +146,10 @@ class DuplexStagePort(ABC):
     def reserve_session(self, session_id: str) -> None:
         """Atomically reserve capacity, leaving none on error; legacy ports do nothing."""
 
+    async def session_resources(self, session_id: str, *, timeout: float) -> list[object]:
+        """Stage 0 replica snapshots, empty when unavailable."""
+        return []
+
     async def release_session_window(self, session_id: str) -> None:
         """Release a session's retained model context after its requests have been retired."""
 

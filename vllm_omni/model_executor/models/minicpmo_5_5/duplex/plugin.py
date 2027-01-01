@@ -125,6 +125,7 @@ class _MiniCPMO55PcmAppendBuffer(MiniCPMO45PcmAppendBuffer):
 
 class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     plugin_id = "minicpmo55"
+    supports_resource_stats = True
     default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
     private_runtime_config_keys = MiniCPMO45DuplexPlugin.private_runtime_config_keys | {
         OPTIONS_KEY,

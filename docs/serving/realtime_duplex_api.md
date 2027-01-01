@@ -2597,6 +2597,24 @@ For latency analysis with stats enabled, keep these intervals separate.
   "dropped_turns": 0, "dropped_spans": 0}}
 ```
 
+MiniCPM-o 5.5 duplex sessions with stats enabled also report up to 32 recent
+Stage 0 snapshots in `stats.resources`. The first periodic query runs after
+10 seconds. Each query follows the previous one by at least 10 seconds.
+`recorded_ns` is relative to session open. Per-replica `routes` preserve
+[EngineCore and worker gauges](../design/fullduplex.md) and their absolute
+monotonic sample times. Read each EngineCore's KV counts once across ranks.
+Missing routes, errors and null readings mean unavailable data.
+
+On managed close or expiry the server attempts a final `session.stats`
+without a request ID before the terminal event. Sampling has a one-second
+budget and delivery is best effort within the existing output limit.
+The last sample distinguishes `cleanup` (completed, failed or unconfirmed)
+from `visible_state` (residual, no_visible_state or unavailable).
+An early terminal during independent request cleanup can only report
+unconfirmed cleanup. The scheduler's deferred frees lack session identity,
+so `pool_release` remains unconfirmed even with empty request tables.
+No reaper retry revises an already emitted report.
+
 To track token workload with `duplex_session.collect_stats` enabled, read
 `stats.stages[].completed_step_scheduled_tokens` for the cumulative workload
 of one stage since the session opened. For Thinker comparisons select

@@ -2722,3 +2722,151 @@ async def test_resumable_capacity_counts_prompt_embeddings(input_tokens):
     else:
         await orchestrator.submit(submission)
         assert clients[0].add_request_calls[0][0].prompt_embeds is embeddings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,supported", [(False, True), (True, False)])
+async def test_resource_sampling_requires_stats_and_model_support(mocker, enabled, supported):
+    plugin = MiniCPMO45DuplexPlugin(_encode_audio)
+    plugin.supports_resource_stats = supported
+    orch, _, rpc, _ = _build(plugin=plugin, runtime_config=DuplexSessionRuntimeConfig(collect_stats=enabled))
+    query = mocker.patch.object(orch, "session_resources")
+    assert (await _open(orch, rpc)).ok
+    runner = orch.session_manager.runners[SESSION_ID]
+    assert not any(t.get_name() == "duplex-resources" for t in runner._background_tasks)
+    assert (await _close(orch, rpc)).ok
+    query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_periodic_resources_do_not_block_commands_or_overlap_and_close_last(mocker, monkeypatch):
+    from vllm_omni.engine.duplex.session import runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_RESOURCE_INTERVAL_S", 0.01)
+    plugin = MiniCPMO45DuplexPlugin(_encode_audio)
+    plugin.supports_resource_stats = True
+    orch, _, rpc, output = _build(plugin=plugin, runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    released = asyncio.Event()
+
+    async def sample(replica, method, *, args, timeout):
+        assert 0 < timeout < runner_module._RESOURCE_TIMEOUT_S
+        assert (replica, method, args) == (0, "omni_duplex_resources", (SESSION_ID,))
+        if query.await_count == 1:
+            raise RuntimeError("transient failure")
+        if query.await_count == 2:
+            return {"replica_id": 0, "engines": [{"engine_index": 1}]}
+        if not started.is_set():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+        assert stopped.is_set() and released.is_set()
+        return {"replica_id": 0, "engines": []}
+
+    async def release(session_id):
+        assert session_id == SESSION_ID
+        released.set()
+
+    query = mocker.patch.object(orch.stage_pools[0], "collective_rpc", side_effect=sample)
+    mocker.patch.object(orch, "release_session_window", side_effect=release)
+    try:
+        assert (await _open(orch, rpc, output_buffer=buffer)).ok
+        runner = orch.session_manager.runners[SESSION_ID]
+        await asyncio.wait_for(started.wait(), 1)
+        runner.submit(commands.GetSessionStats(event_id="live"))
+        while (event := await asyncio.wait_for(buffer.get(), 1)).type != "session.stats":
+            pass
+        assert event.request_event_id == "live"
+        first, second = event.stats["resources"]
+        assert first["error"] == "unavailable"
+        assert second["routes"][0]["engines"] == [{"engine_index": 1}]
+        await asyncio.sleep(0.03)
+        assert query.await_count == 3
+        assert (await _close(orch, rpc)).ok
+        events = await _drain_events(buffer, output)
+        assert [event.type for event in events[-2:]] == ["session.stats", "session.closed"]
+        final = events[-2].stats["resources"][-1]
+        assert final["cleanup"] == "completed"
+        assert final["routes"] == [{"replica_id": 0, "engines": []}]
+        assert query.await_count == 4
+        assert not runner._background_tasks
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "exception", "cleanup"])
+async def test_final_resource_failure_preserves_terminal_and_cleanup_retry(mocker, monkeypatch, failure):
+    from vllm_omni.engine.duplex.session import runner as runner_module
+
+    monkeypatch.setattr(runner_module, "_RESOURCE_TIMEOUT_S", 0.02)
+    plugin = MiniCPMO45DuplexPlugin(_encode_audio)
+    plugin.supports_resource_stats = True
+    orch, _, rpc, output = _build(plugin=plugin, runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    manager = orch.session_manager
+
+    async def sample(session_id, *, timeout):
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "exception":
+            raise RuntimeError("unavailable")
+        return []
+
+    mocker.patch.object(orch, "session_resources", side_effect=sample)
+    if failure == "cleanup":
+        mocker.patch.object(orch, "release_session_window", side_effect=[RuntimeError("cleanup"), None])
+    try:
+        assert (await _open(orch, rpc, output_buffer=buffer)).ok
+        assert (await _close(orch, rpc)).ok
+        events = await _drain_events(buffer, output)
+        assert [event.type for event in events[-2:]] == ["session.stats", "session.closed"]
+        final = events[-2].stats["resources"][-1]
+        assert final["visible_state"] == "unavailable"
+        assert final["pool_release"] == "unconfirmed"
+        if failure == "cleanup":
+            assert final["cleanup"] == "failed"
+            assert manager._admission_count() == 1
+            await manager.reap_expired()
+        else:
+            assert final["error"] == ("timeout" if failure == "timeout" else "unavailable")
+        assert manager._admission_count() == 0
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resource_failure_keeps_replica_identity_without_internal_errors(mocker):
+    orch, _, _, _ = _build(replicas=2)
+    mocker.patch.object(
+        orch.stage_pools[0],
+        "collective_rpc",
+        side_effect=[{"replica_id": 0, "engines": []}, {"supported": False, "error": "private details"}],
+    )
+    assert await orch.session_resources(SESSION_ID, timeout=1) == [
+        {"replica_id": 0, "engines": []},
+        {"replica_id": 1, "error": "unavailable"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_runtime_close_samples_after_cleanup_and_before_terminal(mocker):
+    plugin = MiniCPMO45DuplexPlugin(_encode_audio)
+    plugin.supports_resource_stats = True
+    orch, _, rpc, output = _build(plugin=plugin, runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    query = mocker.patch.object(orch, "session_resources", return_value=[])
+    try:
+        assert (await _open(orch, rpc, output_buffer=buffer)).ok
+        await orch.session_manager.runners[SESSION_ID]._close_from_runtime("failure")
+        await _settle(orch)
+        events = await _drain_events(buffer, output)
+        assert [event.type for event in events[-2:]] == ["session.stats", "session.closed"]
+        assert events[-2].stats["resources"][-1]["cleanup"] == "completed"
+        query.assert_awaited_once()
+    finally:
+        await orch.session_manager.shutdown()
