@@ -299,11 +299,13 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block
 @pytest.mark.parametrize("warmup_tails", [False, True])
 def test_stream_warmup_replays_full_history_and_keeps_clean_prompt(warmup_tails):
     calls = []
+    tail_offsets = []
 
     class Decoder(_Decoder):
         def stream(self, tokens, *, last_chunk, return_waveform):
             assert not self.hift_cache_dict.get("finalized")
             if last_chunk:
+                tail_offsets.append(self.stream_cache["offset"].item())
                 self.hift_cache_dict["finalized"] = True
             calls.append((len(tokens), last_chunk))
             return super().stream(tokens, last_chunk=last_chunk, return_waveform=return_waveform)
@@ -316,6 +318,8 @@ def test_stream_warmup_replays_full_history_and_keeps_clean_prompt(warmup_tails)
     # The third full unit reuses the 100-frame history of the second.
     assert calls[:5] == [(16, False), (15, False), (28, False), (28, False), (28, False)]
     assert calls[5:] == ([(n, True) for n in range(3, 28)] if warmup_tails else [(3, True)])
+    history = sum(n for n, _ in calls[:5])
+    assert tail_offsets == [history] * (25 if warmup_tails else 1)
     assert backend._setup is not None
     item = SimpleNamespace(
         previous=None,

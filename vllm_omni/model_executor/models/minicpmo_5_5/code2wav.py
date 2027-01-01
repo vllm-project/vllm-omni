@@ -133,11 +133,12 @@ class CausalVocoder:
             pending.extend([SILENCE_CODE] * frames)
             self._render(decoder, pending, index > 0, False, unit_frames=frames)
             self._isolate_flow_cache(decoder)
-        # A final call consumes the lookahead plus 0..24 fresh codes. Start
-        # every length at the same history, before HiFT has been finalized.
+        # A final call can update Flow history in place and finalize HiFT.
+        # Give each tail length the same pre-flush state.
         flow, hift = decoder.stream_cache, decoder.hift_cache_dict
         for tail in range(CODES_PER_SECOND if warmup_tails else 1):
-            decoder.stream_cache = flow
+            if warmup_tails:
+                decoder.stream_cache = self._clone_cache(flow)
             decoder.hift_cache_dict = self._clone_cache(hift)
             self._render(decoder, pending + [SILENCE_CODE] * tail, True, True)
 

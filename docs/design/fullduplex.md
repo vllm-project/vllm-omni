@@ -3207,7 +3207,7 @@ Warmup follows the live 13-code and 12-code opening, then sends full
 distinct graphs per reference length. With `code2wav_npu_graph_warmup_tails`
 enabled, warmup also runs each possible final length (three lookahead
 codes plus zero to 24 fresh codes) against the same full history. Each
-flush gets a fresh HiFT cache. The worker retains the clean reference
+flush gets its own Flow and HiFT caches. The worker keeps the clean reference
 setup and discards the warmup turn. Graph capture then stops so a short
 turn with a different history cannot stall playback to record a new graph.
 
