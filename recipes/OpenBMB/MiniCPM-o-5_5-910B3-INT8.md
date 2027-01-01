@@ -2,7 +2,8 @@
 
 This [experimental profile](MiniCPM-o-5_5-910B3-INT8.yaml) targets one
 64 GB 910B3 and one audio session. The test covered spoken input and
-streamed text and audio output.
+streamed text and audio output. We observed an [incomplete reply](#known-limitations)
+on a Mandarin counting prompt.
 
 The Thinker runs at TP1 with 8,192 tokens of context. The recipe allows one
 image per prompt and disables video clips. The duplex camera sends JPEG frames.
@@ -164,9 +165,11 @@ python examples/online_serving/minicpmo/realtime_duplex_demo.py \
 ```
 
 Check `/tmp/minicpmo-910b3/result.json` for `ok: true`, a nonempty
-`transcript` and positive `audio_bytes`. Listen to the 24 kHz `output.wav`
-and compare it with the transcript. Repeat with another question to
-check the session state.
+`transcript` and positive `audio_bytes`. The client checks only transport
+and session lifecycle. Listen to the 24 kHz `output.wav` and verify that it
+matches the transcript. Then compare the reply with the original question
+and manually check that it answers every part. Repeat with another question
+to check the session state.
 
 To measure continuous microphone input, omit `--final-create-response`
 and use `--tail-silence-s 17` (increase it for longer replies). A response
@@ -175,3 +178,31 @@ For each response in `events.jsonl`, subtract the `response.created`
 receipt time from the last `response.output_audio.delta` receipt time and
 divide by the duration of the received PCM. Also check the gaps between
 packets: an average RTF below one does not guarantee uninterrupted playback.
+
+## Known limitations
+
+When asked to count from 1 to 30 in Mandarin, the single-card recipe
+omitted 1–24 in both runs. Before deploying, check that replies fully
+answer prompts representative of your workload.
+
+We ran the Thinker alone on Ascend 910B3 NPUs with the same recording,
+reference voice and `temperature=0`. The TP1 and TP2 W8A8 runs used the
+same checkpoint.
+
+| Thinker configuration | Count returned |
+| --- | --- |
+| Two cards, TP2, BF16, eager | 1–30 |
+| Two cards, TP2, W8A8, eager | 1–30 |
+| One card, TP1, W8A8, decode graphs | 25–30 |
+| One card, TP1, W8A8, eager | 25–30 |
+| One card, TP1, W8A8 experts with all 30 Q/K/V projections restored to BF16 | 26–30 |
+
+In the W8A8 traces, both TP1 and TP2 produced six LISTEN decisions followed
+by SPEAK. The first text token differed. TP1 selected `二十五` (25), while
+TP2 selected `没问题` (no problem) and then counted from 1 to 30. The
+omission occurred before speech synthesis and audio delivery, and persisted
+with decode graphs disabled.
+
+The first measured numerical difference appeared in the unquantized
+linear attention output of layer 0. The underlying cause of the change in
+token ranking remains unresolved.
