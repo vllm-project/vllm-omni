@@ -61,6 +61,12 @@ vllm serve Qwen/Qwen-Image-Edit --omni --port 8001 --model-class-name QwenImageE
   --num-gpus 4 --cfg-parallel-size 2 --ulysses-degree 2
 ```
 
+The runs quoted below used a pre-release build, vLLM-Omni `0.1.dev4171+gc958c8f5f`. That build
+rejects the released `model_index.json`, which names `MiniMaxAI/MiniMax-H3` as the text-encoder
+source although the repository bundles `text_encoder/`, so those servers loaded a copy of the
+weights with that source removed. vLLM-Omni v0.36.0 uses the bundled text encoder and serves the
+released weights, unmodified, with the flags above.
+
 ### 2. Check the data (no requests sent)
 
 ```bash
@@ -129,6 +135,11 @@ Output of the command above (abridged):
   tasks broke first at
       step 1: 1   step 2: 1
 ```
+
+Throughput and latency depend on what else the machine is doing. Re-runs on 2027-01-01 gave
+47.3 images/min on the same server and 47.7 on vLLM-Omni v0.36.0 (p50 4.58 s and 4.55 s;
+$0.00145 and $0.00144 per accepted image), with every delivery, acceptance and failure figure
+identical.
 
 Read it top down:
 
