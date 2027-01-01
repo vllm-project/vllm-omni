@@ -76,9 +76,10 @@ class OffloadPlan:
         mmap_cache_bytes: Per-worker budget for additional pinned copies of
             streamed rank-local DiT blocks backed by immutable checkpoints.
             Zero keeps only the two shared staging slots.
-        immutable_component_paths: Whole modules whose parameters and buffers
-            stay constant across forwards. Model-level offload may restore
-            their CPU storage without copying device changes back.
+        immutable_component_paths: Modules with immutable weights. Unless
+            listed in mutable_buffer_paths, their buffers are immutable too.
+        mutable_buffer_paths: Encoders whose buffers must move normally even
+            while their immutable weights use CPU masters.
         one_shot_component_paths: Component paths that run a single forward per
             prompt, so their weights only need to be read sequentially once.
             One-shot components qualify for sequential-read streaming; a
@@ -106,6 +107,7 @@ class OffloadPlan:
     immutable_component_paths: frozenset[str] = field(default_factory=frozenset)
     mmap_cache_bytes: int = 0
     streamed_dit_indices: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    mutable_buffer_paths: frozenset[str] = field(default_factory=frozenset)
 
 
 def get_offload_plan(pipeline: nn.Module) -> OffloadPlan | None:

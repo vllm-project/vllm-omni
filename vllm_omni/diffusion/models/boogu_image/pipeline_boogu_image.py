@@ -305,7 +305,9 @@ class BooguImagePipeline(CFGParallelMixin, nn.Module, ProgressBarMixin, Supports
             rope = getattr(config.text_config, "rope_parameters", None) or {}
             if method == "fp8" and rope.get("rope_type", "default") == "default":
                 self._offload_plan = replace(
-                    self._offload_plan, immutable_component_paths=frozenset({"transformer", "mllm"})
+                    self._offload_plan,
+                    immutable_component_paths=frozenset({"transformer", "mllm"}),
+                    mutable_buffer_paths=frozenset({"mllm"}),
                 )
 
         self.processor = Qwen3VLProcessor.from_pretrained(

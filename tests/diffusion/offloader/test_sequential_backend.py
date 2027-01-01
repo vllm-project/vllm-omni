@@ -612,11 +612,18 @@ def test_model_level_cpu_master_reuses_host_storage(
 
 
 @pytest.mark.parametrize("resident_mib", [0, 1])
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
 def test_model_level_encoder_cpu_master_preserves_mutable_buffers(
-    accelerator_device: torch.device, resident_mib: int
+    monkeypatch: pytest.MonkeyPatch, device_type: str, resident_mib: int
 ) -> None:
-    if not current_omni_platform.is_cuda():
-        pytest.skip("CUDA required for encoder CPU master staging")
+    if device_type == "cuda" and (not current_omni_platform.is_cuda() or not current_omni_platform.get_device_count()):
+        pytest.skip("CUDA required for real device staging")
+    accelerator_device = torch.device(device_type)
+    if device_type == "cpu":
+        patch_offload_runtime(monkeypatch, current_omni_platform, synchronize=True)
+        monkeypatch.setattr(current_omni_platform, "get_free_memory", lambda: 0)
+        monkeypatch.setattr(sequential_backend, "is_pin_memory_available", lambda: True)
+        monkeypatch.setattr(torch.Tensor, "pin_memory", lambda tensor: tensor.clone())
 
     class Encoder(nn.Module):
         def __init__(self) -> None:
@@ -631,7 +638,9 @@ def test_model_level_encoder_cpu_master_preserves_mutable_buffers(
     pipeline = nn.Module()
     pipeline.text_encoder = encoder = Encoder()
     pipeline.transformer = nn.Identity()
-    pipeline._offload_plan = OffloadPlan(immutable_component_paths=frozenset({"text_encoder"}))
+    pipeline._offload_plan = OffloadPlan(
+        immutable_component_paths=frozenset({"text_encoder"}), mutable_buffer_paths=frozenset({"text_encoder"})
+    )
     backend = ModelLevelOffloadBackend(
         OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, resident_mib_per_module=resident_mib), accelerator_device
     )

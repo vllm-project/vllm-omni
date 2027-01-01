@@ -38,7 +38,8 @@ packing for their immutable pinned masters.
 
 For selected components in `OffloadPlan.immutable_component_paths`, the
 sequential backend prepares pinned CPU masters before rebinding any module.
-Encoder buffers move separately to preserve updates made during forward.
+For encoders in `mutable_buffer_paths`, buffers move separately to preserve
+updates made during forward.
 If pinning fails, the pipeline falls back to regular pageable swaps.
 
 Compatible CUDA hooks can retain a bounded subset of immutable storages across

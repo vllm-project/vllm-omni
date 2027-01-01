@@ -113,6 +113,7 @@ class ResolvedOffloadPlan:
     # the strategy that honors it.
     skip_reason: str | None = None
     immutable_modules: tuple[nn.Module, ...] = ()
+    mutable_buffer_modules: tuple[nn.Module, ...] = ()
     mmap_cache_bytes: int = 0
 
     @property
@@ -636,14 +637,21 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
     ):
         raise ValueError("Packed BF16 weights require pinned rank-local DLO")
     immutable_modules: tuple[nn.Module, ...] = ()
+    mutable_buffer_modules: tuple[nn.Module, ...] = ()
     if config.strategy is OffloadStrategy.MODEL_LEVEL and declaration is not None and config.pin_cpu_memory:
         immutable_modules = tuple(
             component.module
             for component in (*dits, *encoders)
             if component.selected and component.path in declaration.immutable_component_paths
         )
+        mutable_buffer_modules = tuple(
+            component.module
+            for component in encoders
+            if component.module in immutable_modules and component.path in declaration.mutable_buffer_paths
+        )
     resolved = ResolvedOffloadPlan(
         immutable_modules=immutable_modules,
+        mutable_buffer_modules=mutable_buffer_modules,
         dits=tuple(dits),
         encoders=tuple(encoders),
         vaes=tuple(vaes),

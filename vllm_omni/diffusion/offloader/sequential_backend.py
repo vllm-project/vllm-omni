@@ -199,6 +199,7 @@ def apply_sequential_offload(
     immutable_modules: Collection[nn.Module] = (),
     encoder_stager_factories: Mapping[nn.Module, Callable[[], PinnedModuleStager | None]] | None = None,
     resident_weight_bytes: int = 0,
+    mutable_buffer_modules: Collection[nn.Module] = (),
 ) -> None:
     """Apply sequential offloading hooks to DiT and encoder modules.
 
@@ -222,7 +223,9 @@ def apply_sequential_offload(
         persistent_dit_staging: Keep DiT weights on fixed device staging
             storage across swaps, so CUDA-graph-captured weight pointers stay
             valid.
-        immutable_modules: Selected components whose parameters and buffers
+        mutable_buffer_modules: Immutable encoders whose buffers change during forward.
+        resident_weight_bytes: Maximum retained weight storage per staged module.
+        immutable_modules: Selected components whose parameters and immutable buffers
             can be restored from a CPU master without device-to-host copies.
 
     Example:
@@ -255,7 +258,7 @@ def apply_sequential_offload(
                 (module for module in immutable_modules if id(module) in selected_ids),
                 device,
                 resident_weight_bytes=resident_weight_bytes,
-                mutable_buffer_modules=encoder_modules,
+                mutable_buffer_modules=mutable_buffer_modules,
             )
             if prepared is None:
                 pin_memory = False
@@ -483,6 +486,7 @@ class ModelLevelOffloadBackend(OffloadBackend):
                 offload_dit_modules=selected_dits,
                 offload_encoder_modules=selected_encoders,
                 immutable_modules=resolved.immutable_modules,
+                mutable_buffer_modules=resolved.mutable_buffer_modules,
                 resident_weight_bytes=self.config.resident_mib_per_module * 1024**2,
                 # Fixed DiT staging keeps decode-graph weight pointers valid;
                 # only models that capture weight pointers (Qwen-Image-2.1's
