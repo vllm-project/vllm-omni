@@ -15,6 +15,7 @@ through the real mailbox and the real plugin.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import cast
 
 import pytest
@@ -125,6 +126,22 @@ def test_registration_records_the_origin_and_arms_one_deadline(ledger: ToolCallL
     assert ledger.record("call_a") is call
     assert ledger.record("call_missing") is None
     assert ledger.record(None) is None
+
+
+def test_overlap_follows_all_pending_calls_until_settlement(ledger: ToolCallLedger):
+    def publish(city: str):
+        return ledger.register(replace(_origin(city), name="temperature", arguments=city))
+
+    first = publish("Paris")
+    assert not first.overlapped
+    second = publish("Tokyo")
+    third = publish("Oslo")
+    for call in (second, first, third):
+        assert call.overlapped
+        acceptance = ledger.begin_accept(call.origin.call_id)
+        assert isinstance(acceptance, ToolCallAcceptance)
+        assert ledger.commit_accept(acceptance, epoch=0)
+    assert not publish("London").overlapped
 
 
 def test_duplicate_registration_never_rebinds_the_record(ledger: ToolCallLedger):

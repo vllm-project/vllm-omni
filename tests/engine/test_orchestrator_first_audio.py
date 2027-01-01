@@ -28,6 +28,7 @@ class _CodecPool:
         )
         self.output_kind = output_kind
         self.replica_id = replica_id
+        self.clients = [None] * replica_id + [object()]
         self.bound_replica = None
         if registered:
             self.register()
@@ -264,7 +265,9 @@ async def test_first_audio_flush_uses_set_with_real_raw_terminal_handlers(termin
     await obj._route_upstream_first_audio(0, 0, _raw(first=True, samples=(10, 11)))
 
     obj._finish_raw_terminal_requests.assert_awaited_once()
-    stage, replica, terminals = obj._finish_raw_terminal_requests.await_args.args
+    call = obj._finish_raw_terminal_requests.await_args
+    assert call is not None
+    stage, replica, terminals = call.args
     assert (stage, replica) == (1, 2)
     assert isinstance(terminals, set)
     assert terminals == ({"r"} if terminal else set())

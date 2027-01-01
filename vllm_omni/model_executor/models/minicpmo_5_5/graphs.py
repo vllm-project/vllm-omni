@@ -24,7 +24,7 @@ class _Replay:
 
     def run(self, args: Tensors) -> Tensors:
         for buf, arg in zip(self.inputs, args, strict=True):
-            buf.copy_(arg)
+            buf.copy_(arg, non_blocking=True)
         self.graph.replay()
         return tuple(out.clone(memory_format=torch.contiguous_format) for out in self.outputs)
 
@@ -40,6 +40,22 @@ class UnitGraphs:
         self._stream = None
         self._pool = None
         self._capture_disabled = False
+
+    def run_with_upload(
+        self, key: Hashable, fn: Callable[..., Tensors], device: torch.device, host: torch.Tensor, *args: torch.Tensor
+    ) -> Tensors:
+        """Upload directly into the first static input on a graph hit."""
+        if (
+            self._graphs
+            and host.device.type == "cpu"
+            and host.is_pinned()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            inputs = ((host.shape, host.dtype, device), *((x.shape, x.dtype, x.device) for x in args))
+            entry = self._graphs.get((key, inputs))
+            if entry is not None:
+                return entry.run((host, *args))
+        return self.run(key, fn, host.to(device, non_blocking=True), *args)
 
     def run(self, key: Hashable, fn: Callable[..., Tensors], *args: torch.Tensor) -> Tensors:
         if not args or any(not x.is_cuda for x in args) or torch.cuda.is_current_stream_capturing():

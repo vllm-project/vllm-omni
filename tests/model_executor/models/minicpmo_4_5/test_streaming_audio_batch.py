@@ -19,7 +19,13 @@ from transformers.models.whisper.modeling_whisper import WhisperConfig
 from tests.helpers.mark import hardware_test
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.model_executor.models.minicpmo_4_5 import streaming_audio_encoder
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+    supports_colocated_npu_duplex_preparation,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    MiniCPMO45Stage0DuplexRuntime,
     _MiniCPMO45AudioEncodeRequest,
     _MiniCPMO45Stage0SessionState,
 )
@@ -174,12 +180,90 @@ def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -
     assert concatenations and set(concatenations) == {2}
 
 
-@pytest.mark.cpu
-@pytest.mark.parametrize("batch_fails", [False, True])
-def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
-    """Keep two-row batches and disable them for the remaining groups after a failure."""
+def _ascend_audio_runtime(mocker, soc, *, colocated=True, requested=None):
+    mocker.patch("vllm_omni.platforms.npu.ascend_warmup_patch._probe_soc_name", return_value=soc)
     runtime = stage0_vision_runtime()
-    runtime._colocated_npu_duplex = True
+    runtime._colocated_npu_duplex = colocated and supports_colocated_npu_duplex_preparation()
+    runtime._whisper_paged_kv = False
+    runtime._audio_graph_attempted = True
+    placement = {COLOCATED_NPU_DUPLEX_PLACEMENT_KEY: MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU}
+    runtime.stage_model.vllm_config = SimpleNamespace(additional_config=placement if colocated else {})
+    runtime.thinker = _thinker()
+    runtime.thinker.apm.conv1 = nn.Module()
+    runtime.thinker.apm.conv1.weight = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
+    if requested is not None:
+        runtime.thinker.config.duplex_audio_encoder_batching = requested
+    return runtime
+
+
+@pytest.mark.cpu
+def test_native_audio_cache_without_stage_model(mocker):
+    runtime = object.__new__(MiniCPMO45Stage0DuplexRuntime)
+    probe = mocker.patch("vllm_omni.platforms.npu.ascend_warmup_patch._probe_soc_name")
+    assert runtime._use_native_audio_cache is False
+    probe.assert_not_called()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("soc", "colocated", "requested", "route"),
+    [
+        ("Ascend910B1", True, None, "native"),
+        ("Ascend910B1", True, True, "native"),
+        ("Ascend910B1", True, False, "single"),
+        ("Ascend910_9382", True, None, "native"),
+        ("ascend910_9382", True, None, "native"),
+        (" Ascend910_9382-rev1 ", True, None, "native"),
+        ("Ascend910_9382", True, True, "native"),
+        ("Ascend910_9382", True, False, "single"),
+        ("Ascend910_9382", False, None, "single"),
+        ("Ascend910_9382", False, True, "generic"),
+        ("Ascend910_9362", True, None, "single"),
+        ("Ascend910_9362", True, True, "generic"),
+        ("Ascend910C", True, None, "single"),
+        ("", True, None, "single"),
+        ("Ascend910B2", True, None, "single"),
+        ("Ascend910B2", True, True, "generic"),
+    ],
+)
+def test_stage0_ascend_audio_batching(mocker, soc, colocated, requested, route):
+    runtime = _ascend_audio_runtime(mocker, soc, colocated=colocated, requested=requested)
+    assert runtime._colocated_npu_duplex is (soc == "Ascend910B1")
+    batch = mocker.patch.object(runtime.thinker, "get_audio_embedding_streaming_batch")
+    encoder = runtime._batched_audio_encoder()
+    if route == "native":
+        assert encoder is not None
+        encoder([])
+        batch.assert_called_once_with([], native_cache=True)
+    elif route == "generic":
+        assert encoder is batch
+    else:
+        assert encoder is None
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("device", "dtype", "attention"),
+    [("npu", torch.float32, "sdpa"), ("npu", torch.bfloat16, "eager"), ("cpu", torch.bfloat16, "sdpa")],
+)
+def test_stage0_9382_native_batch_requires_bf16_sdpa(mocker, device, dtype, attention):
+    runtime = _ascend_audio_runtime(mocker, "Ascend910_9382")
+    runtime.thinker.apm.conv1.weight.device.type = device
+    runtime.thinker.apm.conv1.weight.dtype = dtype
+    runtime.thinker.apm.config._attn_implementation = attention
+    info = mocker.patch("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0.logger.info")
+    for _ in range(2):
+        assert runtime._batched_audio_encoder() is None
+    info.assert_called_once()
+    assert "Encoding per session" in info.call_args.args[0]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("soc", ["Ascend910B1", "Ascend910_9382"])
+@pytest.mark.parametrize("batch_fails", [False, True])
+def test_stage0_ascend_audio_pairs_and_fallback(mocker, soc, batch_fails):
+    """Keep two-row batches and disable them for the remaining groups after a failure."""
+    runtime = _ascend_audio_runtime(mocker, soc)
     states = [_MiniCPMO45Stage0SessionState(session_id=str(index)) for index in range(5)]
     requests = [
         _MiniCPMO45AudioEncodeRequest(
@@ -193,14 +277,15 @@ def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
     ]
     caches: list[object] = [object() for _ in requests]
 
-    def encode_pair(chunks):
+    def encode_pair(chunks, *, native_cache):
+        assert native_cache
         assert len(chunks) == 2
         if batch_fails:
             raise RuntimeError("injected audio batch failure")
         ids = [int(chunk.features[0, 0, 0]) for chunk in chunks]
         return [torch.tensor(index) for index in ids], [caches[index] for index in ids]
 
-    batch = runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=encode_pair)
+    batch = mocker.patch.object(runtime.thinker, "get_audio_embedding_streaming_batch", side_effect=encode_pair)
     single = mocker.patch.object(
         runtime, "_stage_audio_embeddings", side_effect=lambda _feature, *, state: torch.tensor(int(state.session_id))
     )
@@ -210,7 +295,7 @@ def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
     assert [int(output) for output in outputs if output is not None] == list(range(5))
     assert batch.call_count == (1 if batch_fails else 2)
     assert single.call_count == (5 if batch_fails else 1)
-    assert runtime._batched_audio_encoder_fn is (None if batch_fails else batch)
+    assert (runtime._batched_audio_encoder() is None) is batch_fails
     expected_caches: list[object] = [None] * 5 if batch_fails else [*caches[:4], None]
     assert [state.audio_past_key_values for state in states] == expected_caches
 
@@ -502,3 +587,211 @@ def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
 
     assert gc_states == [True, True, True, False]
     assert gc_after
+
+
+@pytest.mark.cpu
+def test_ascend_eager_skips_paged_graph(mocker):
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
+    runtime._audio_graph_attempted = True
+    runtime.thinker = mocker.Mock(_enforce_eager=True)
+    assert runtime._batched_audio_encoder() is None
+    runtime.thinker.supports_streaming_audio_batch.assert_not_called()
+
+
+@pytest.mark.cpu
+def test_ascend_capture_failure_is_not_retried_as_ordinary_audio(mocker):
+    from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
+    runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=NPUGraphCaptureError("restart"))
+    request = _MiniCPMO45AudioEncodeRequest(
+        {"audio_features": torch.zeros(1, N_MELS, 102), "audio_feature_lens": torch.tensor([102])},
+        _MiniCPMO45Stage0SessionState(session_id="test"),
+    )
+    with pytest.raises(NPUGraphCaptureError):
+        runtime._stage_audio_embeddings_batch([request])
+
+
+@pytest.mark.cpu
+def test_stage0_paged_whisper_wraps_all_sessions(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import PagedWhisperHistory
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
+    thinker = _thinker(max_positions=1500)
+    pool = PagedWhisperHistory(thinker.apm)
+    graph = SimpleNamespace(history=pool, run=lambda hidden, lengths, batch: hidden)
+
+    def encode(chunks):
+        return streaming_audio_encoder.encode_streaming_audio_batch(
+            thinker.apm,
+            thinker.audio_projection_layer,
+            thinker.audio_avg_pooler,
+            chunks,
+            pool_step=POOL,
+            paged_graph=graph,
+        )
+
+    runtime._batched_audio_encoder_fn = encode
+    single = mocker.patch.object(runtime, "_stage_audio_embeddings", return_value=None)
+    states = [_MiniCPMO45Stage0SessionState(session_id=str(i)) for i in range(pool.slots)]
+    feature = {"audio_features": torch.zeros(1, N_MELS, 102), "audio_feature_lens": torch.tensor([102])}
+
+    def steps(state, audio, *, seq):
+        output = yield _MiniCPMO45AudioEncodeRequest(feature, state)
+        return {"success": output is not None}
+
+    runtime._stage_prefill_steps = steps
+    for i, state in enumerate(states):
+        cache = pool.new_session()
+        cache.length = 1450 if i % 2 == 0 else 300
+        state.audio_past_key_values = cache
+    original = [state.audio_past_key_values for state in states]
+    runtime.stage_prefill_batch([(state, None, {"seq": 1}) for state in states])
+    single.assert_not_called()
+    assert all(state.staged_prefill[1]["success"] for state in states)
+    assert runtime._batched_audio_encoder_fn is encode
+    active = [state.audio_past_key_values for state in states]
+    assert active == original
+    assert [cache.length for cache in active] == [50, 350] * (pool.slots // 2)
+    assert len(pool._live) == pool.slots
+
+
+@pytest.mark.cpu
+def test_finished_request_releases_paged_history_and_ingress():
+    from unittest.mock import Mock
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_ingress_fbank_prefetch import IngressFbankPrefetch
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import PagedWhisperHistory
+
+    pool = PagedWhisperHistory(_thinker().apm, slots=1)
+    old = pool.new_session()
+    runtime = stage0_vision_runtime()
+    runtime.sessions = {"s": _MiniCPMO45Stage0SessionState(session_id="s", audio_past_key_values=old)}
+    runtime._ingress = IngressFbankPrefetch(Mock())
+    runtime._ingress.snapshots.update({"s": object(), "other": object()})
+    model = SimpleNamespace(
+        model=None, _minicpmo45_duplex_request_sessions={"r": "s"}, _minicpmo45_duplex_data_plane_helper=runtime
+    )
+    MiniCPMO45OmniForConditionalGeneration.on_requests_finished(model, ["r"])
+    assert list(runtime._ingress.snapshots) == ["other"]
+    replacement = pool.new_session()
+    assert replacement.slot == old.slot
+    with pytest.raises(ValueError, match="stale"):
+        old.to_legacy_cache()
+
+
+@pytest.mark.cpu
+def test_paged_pool_pressure_only_falls_back_for_affected_group(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import PagedWhisperPoolFullError
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
+    batch = runtime._batched_audio_encoder_fn = mocker.Mock(
+        side_effect=[PagedWhisperPoolFullError(), ([torch.tensor(3)], [object()])]
+    )
+    single = mocker.patch.object(runtime, "_stage_audio_embeddings", return_value=torch.tensor(1))
+    feature = {"audio_features": torch.zeros(1, N_MELS, 22), "audio_feature_lens": torch.tensor([22])}
+    requests = [
+        _MiniCPMO45AudioEncodeRequest(feature, _MiniCPMO45Stage0SessionState(session_id=str(i))) for i in range(3)
+    ]
+    assert runtime._stage_audio_embeddings_batch(requests) == [1, 1, 3]
+    assert single.call_count == 2
+    assert runtime._batched_audio_encoder_fn is batch
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("pool_full", [True, False])
+def test_native_batch_across_chunks_without_free_pages(mocker, pool_full):
+    from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+
+    from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_whisper_paged
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = pool_full
+    if pool_full:
+        paged = runtime._batched_audio_encoder_fn = mocker.Mock(
+            side_effect=minicpmo_whisper_paged.PagedWhisperPoolFullError()
+        )
+    runtime._audio_graph_attempted = True
+    pool = mocker.patch.object(minicpmo_whisper_paged, "PagedWhisperHistory")
+    single = mocker.patch.object(runtime, "_stage_audio_embeddings")
+    caches = [EncoderDecoderCache(DynamicCache(), DynamicCache()) for _ in range(2)]
+    runtime.thinker = mocker.Mock(_enforce_eager=False)
+    batch = runtime.thinker.get_audio_embedding_streaming_batch
+    batch.return_value = ([1, 2], caches)
+    feature = {"audio_features": torch.zeros(1, N_MELS, 102), "audio_feature_lens": torch.tensor([102])}
+    requests = [
+        _MiniCPMO45AudioEncodeRequest(feature, _MiniCPMO45Stage0SessionState(session_id=str(i))) for i in range(2)
+    ]
+    for _ in range(2):
+        assert runtime._stage_audio_embeddings_batch(requests) == [1, 2]
+    assert batch.call_count == 2 and batch.call_args.kwargs == {"native_cache": True}
+    assert [c.cache for c in batch.call_args.args[0]] == caches
+    single.assert_not_called()
+    pool.assert_not_called()
+    if pool_full:
+        paged.assert_called_once()
+        assert runtime._batched_audio_encoder_fn is paged
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("mixed", [False, True])
+@torch.inference_mode()
+def test_native_rollover_reuses_pages_without_copying_expired_kv(mocker, mixed):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import (
+        PagedWhisperHistory,
+        PagedWhisperSession,
+    )
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = runtime._whisper_paged_kv = True
+    thinker = runtime.stage_model = runtime.thinker = _thinker(max_positions=1500)
+    pool = PagedWhisperHistory(thinker.apm)
+    pool.storage.normal_()
+    graph = SimpleNamespace(history=pool)
+    runtime._batched_audio_encoder_fn = lambda chunks: streaming_audio_encoder.encode_streaming_audio_batch(
+        thinker.apm, thinker.audio_projection_layer, thinker.audio_avg_pooler, chunks, pool_step=POOL, paged_graph=graph
+    )
+    slots = [pool.new_session() for _ in range(10)]
+    requests = []
+    expected = []
+    for i, slot in enumerate(slots):
+        slot.length = 300 if mixed else 1450
+        state = _MiniCPMO45Stage0SessionState(session_id=str(i))
+        # A new partner still needs a free slot, even when the existing session wraps.
+        state.audio_past_key_values = None if i % 2 else slot
+        feature = {"audio_features": torch.randn(1, N_MELS, 102), "audio_feature_lens": [torch.tensor([102])]}
+        requests.append(_MiniCPMO45AudioEncodeRequest(feature, state))
+        expected.append(None if i % 2 else slot.to_legacy_cache())
+
+    convert = mocker.spy(PagedWhisperSession, "to_legacy_cache")
+    native = mocker.spy(runtime, "_native_audio_batch")
+    for step in (1, 2):
+        outputs = runtime._stage_audio_embeddings_batch(requests)
+        assert native.call_count == step * (len(slots) // 2)
+        assert convert.call_count == (5 if mixed else 0)
+        for i, request in enumerate(requests):
+            thinker.audio_past_key_values = expected[i]
+            reference = thinker.get_audio_embedding_streaming(
+                request.batch_feature, use_extra_context=True, prefix_extra_frames=0, suffix_extra_frames=2
+            )
+            reference_cache = thinker.audio_past_key_values
+            assert reference_cache is not None
+            expected[i] = reference_cache
+            torch.testing.assert_close(outputs[i], reference[0][0], atol=1e-5, rtol=1e-4)
+            actual = request.state.audio_past_key_values.self_attention_cache
+            for layer, ref in zip(actual.layers, reference_cache.self_attention_cache.layers, strict=True):
+                torch.testing.assert_close(layer.keys, ref.keys, atol=1e-5, rtol=1e-4)
+                torch.testing.assert_close(layer.values, ref.values, atol=1e-5, rtol=1e-4)
+        if step == 1:
+            reused = [pool.new_session() for _ in requests[::2]]
+            assert {s.slot for s in reused} == set(range(0, len(slots), 2))
+            pool.storage.zero_()

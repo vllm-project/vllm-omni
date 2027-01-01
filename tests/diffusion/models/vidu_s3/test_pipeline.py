@@ -206,7 +206,17 @@ def test_refiner_video_qk_dispatch_and_fallback(monkeypatch):
     monkeypatch.setattr(layer, "project_qkv", lambda *args: packed)
     monkeypatch.setattr(layer, "attend", lambda q, k, v: (q, k, v))
     monkeypatch.setattr(layer, "project_output", lambda out, *_: out)
-    monkeypatch.setattr(dense_refiner, "apply_rotary", lambda x, *args, **kwargs: x + 1)
+    shared_calls = []
+
+    def shared(qkv, rope, qw, kw):
+        assert rope is phases
+        assert qw is layer.q_layernorm.weight and kw is layer.k_layernorm.weight
+        torch.testing.assert_close(qkv, packed.permute(2, 0, 1, 3, 4))
+        shared_calls.append(True)
+        q, k, v = qkv.transpose(1, 2).unbind(-2)
+        return q + 1, k + 1, v
+
+    monkeypatch.setattr(dense_refiner, "apply_refiner_qkv", shared)
     calls = []
 
     def fused(qkv, qw, kw, rope):
@@ -227,6 +237,8 @@ def test_refiner_video_qk_dispatch_and_fallback(monkeypatch):
     actual, _ = layer(None, None, phases, None)
     assert len(calls) == 2
     assert actual[0] is outputs[0] and actual[1] is outputs[1]
+    assert len(shared_calls) == 2
+    torch.testing.assert_close(actual[2], baseline[2])
     assert actual[2].data_ptr() == baseline[2].data_ptr()
 
 
@@ -2377,7 +2389,7 @@ def test_refiner_attention_replicated_audio_matches_single_rank(tmp_path, monkey
         return x.to(output_dtype or x.dtype)
 
     monkeypatch.setattr(
-        "vllm_omni.diffusion.models.vidu_s3.dense_refiner.apply_rotary",
+        "vllm_omni.diffusion.models.vidu_s3.kernels.rope.apply_rotary",
         _cpu_refiner_rotary,
     )
     _cached_get_backend_cls.cache_clear()

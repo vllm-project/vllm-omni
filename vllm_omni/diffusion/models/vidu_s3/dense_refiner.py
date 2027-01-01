@@ -20,7 +20,7 @@ from .kernels.fused import refiner_affine, refiner_affine_pair
 from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import (
     RotaryPhases,
-    apply_rotary,
+    apply_refiner_qkv,
     temporal_rotary,
     video_rotary,
 )
@@ -367,51 +367,29 @@ class RefinerAttention(nn.Module):
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
-        q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         fused = None
         if self.fuse_video_qk:
             from vllm_omni.platforms.npu.models.vidu_s3_refiner import try_refiner_video_qk
 
             fused = try_refiner_video_qk(qkv, self.q_layernorm.weight, self.k_layernorm.weight, video_rope)
-        if fused is not None:
-            q, k = fused
+        if fused is None:
+            q, k, v = apply_refiner_qkv(
+                qkv.permute(2, 0, 1, 3, 4),
+                video_rope,
+                self.q_layernorm.weight,
+                self.k_layernorm.weight,
+            )
         else:
-            q = apply_rotary(
-                q,
-                video_rope,
-                norm_weight=self.q_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=q.dtype,
-            )
-            k = apply_rotary(
-                k,
-                video_rope,
-                norm_weight=self.k_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=k.dtype,
-            )
+            q, k = fused
+            v = qkv.select(-2, 2).permute(2, 1, 0, 3)
         if audio is not None:
             band = slice(self.head_start, self.head_start + self.local_heads)
-            aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
-            aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
             audio_tokens = audio.size(1)
-            aq = apply_rotary(
-                aq,
+            aq, ak, av = apply_refiner_qkv(
+                self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band],
                 audio_rope,
-                norm_weight=self.a_q_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=aq.dtype,
-            )
-            ak = apply_rotary(
-                ak,
-                audio_rope,
-                norm_weight=self.a_k_layernorm.weight,
-                apply_norm=True,
-                intermediate_cast=False,
-                output_dtype=ak.dtype,
+                self.a_q_layernorm.weight,
+                self.a_k_layernorm.weight,
             )
             q, k, v = (
                 torch.cat((q, aq), dim=2),
