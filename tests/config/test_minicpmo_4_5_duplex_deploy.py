@@ -22,7 +22,6 @@ from vllm_omni.config.stage_config import (
     resolve_deploy_yaml,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
-from vllm_omni.engine import duplex_omni_engine
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 from vllm_omni.engine.stage_init_utils import (
@@ -207,39 +206,13 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
 
 
 @pytest.mark.parametrize(
-    ("available", "allowed", "nodes", "devices", "expected"),
-    [
-        (True, {0, 1}, [1, 0], (0,), 1),
-        (True, {0, 1}, [1, 0], (0, 1), None),
-        (True, {0, 1}, [1, 1], (0, 1), 1),
-        (True, {0, 1}, [1], (0, 1), None),
-        (False, {0, 1}, [0], (0,), None),
-        (True, {1}, [0], (0,), None),
-        (True, {0, 1}, None, (0,), None),
-    ],
-)
-def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, devices, expected):
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(duplex_omni_engine.shutil, "which", lambda _: "/bin/numactl" if available else None)
-    monkeypatch.setattr(duplex_omni_engine.os, "sched_getaffinity", lambda _: allowed, raising=False)
-    monkeypatch.setattr(duplex_omni_engine.os, "cpu_count", lambda: 2)
-    monkeypatch.setattr(duplex_omni_engine, "Path", lambda _: SimpleNamespace(exists=lambda: True))
-    monkeypatch.setattr(current_platform, "get_all_device_numa_nodes", lambda: nodes)
-    assert duplex_omni_engine._duplex_numa_node(devices) == expected
-
-
-@pytest.mark.parametrize(
     ("deploy_name", "free_gib", "override", "capacity"),
     [
         (_DEPLOY, 80, {}, 64),
         ("./" + _DEPLOY, 80, {}, 64),
         (_DEPLOY, 79, {}, 16),
-        (_DEPLOY, 79, {"disable_chunked_mm_input": True}, 16),
-        (_DEPLOY, 80, {"disable_chunked_mm_input": True}, 16),
-        (_DEPLOY, 80, {"disable_chunked_mm_input": False}, 64),
-        (_DEPLOY, 80, {"enable_chunked_prefill": False}, 16),
-        (_DEPLOY, 80, {"stage_overrides": {"0": {"disable_chunked_mm_input": True}}}, 16),
+        (_DEPLOY, 80, {"disable_chunked_mm_input": True}, 64),
+        (_DEPLOY, 80, {"enable_chunked_prefill": False}, 64),
         ("sage_interaction.yaml", 80, {}, 16),
         ("realtime_venus_omni.yaml", 80, {}, 16),
         (_DEPLOY, 80, {"stage_overrides": {"0": {"kv_cache_memory_bytes": 12 * 1024**3}}}, 16),
@@ -253,7 +226,6 @@ def test_duplex_cpu_locality(monkeypatch, available, allowed, nodes, devices, ex
 def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, override, capacity) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._free_cuda_memory", lambda: free_gib * 1024**3)
-    monkeypatch.setattr("vllm_omni.engine.duplex_omni_engine._duplex_numa_node", lambda *_args: 0)
     path = str(get_deploy_config_path(deploy_name))
     deploy = load_deploy_config(path)
     assert deploy.pipeline is not None
@@ -298,12 +270,14 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     for key in ("max_num_seqs", "gpu_memory_utilization"):
         if key in override:
             assert thinker[key] == override[key]
+    assert thinker["attention_backend"] == "TRITON_ATTN"
+    assert thinker["speculative_config"]["num_speculative_tokens"] == 7
+    assert thinker["async_scheduling"] is True
+    assert thinker["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
     if capacity == 16:
-        assert thinker["attention_backend"] == "TRITON_ATTN"
         if pipeline is not MINICPMO_4_5_PIPELINE:
             assert [_project_omni_stage_engine_args(s)["max_num_seqs"] for s in stages] == [16, 16, 8]
         assert "duplex_cache_default_reference" not in thinker.get("hf_overrides", {})
-        assert thinker["speculative_config"]["num_speculative_tokens"] == 7
         custom_kv = "kv_cache_memory_bytes" in thinker_overrides or "stage_0_kv_cache_memory_bytes" in override
         assert thinker["kv_cache_memory_bytes"] == (12 if custom_kv else 8) * 1024**3
         if "stage_0_max_num_batched_tokens" in override:
@@ -312,19 +286,16 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert engine.duplex_session_config.model_custom_options == {"duplex_context_caching": False}
     for stage in stages:
         projected = _project_omni_stage_engine_args(stage)
-        assert projected["numa_bind"] is True
-        assert projected["numa_bind_nodes"] == [0]
+        assert "numa_bind" not in projected
+        assert "numa_bind_nodes" not in projected
     assert thinker["kv_cache_memory_bytes"] == 26 * 1024**3
-    assert thinker["max_num_batched_tokens"] == 320
-    assert thinker.get("speculative_config") is None
-    assert thinker["compilation_config"].max_prefill_cudagraph_capture_tokens == thinker["max_num_batched_tokens"]
-    assert thinker["attention_backend"] == "FLASH_ATTN"
+    assert thinker["max_num_batched_tokens"] == 16384
+    assert thinker["compilation_config"].max_prefill_cudagraph_capture_tokens == 320
     assert stages[1].speculative_config["num_speculative_tokens"] == 24
     assert thinker["additional_config"]["ar_max_prefill_rows_per_step"] == 2
     assert thinker["additional_config"]["ar_prioritize_streaming_turns"] is True
     assert thinker["additional_config"]["ar_decode_burst"] == 2
     assert thinker["additional_config"]["generation_min_batch_size"] == 1
-    assert thinker["async_scheduling"] is False
     assert stages[1].cache_config.kv_cache_memory_bytes == 4 * 1024**3
     assert "_attn_implementation" not in thinker["hf_overrides"].get("vision_config", {})
     assert not thinker["hf_overrides"].get("vision_fused_layers", False)
@@ -335,87 +306,10 @@ def test_duplex_cuda_capacity(monkeypatch, tmp_path, deploy_name, free_gib, over
     assert thinker["hf_overrides"]["duplex_cache_default_reference"] is True
     assert thinker["hf_overrides"]["duplex_overlap_encoders"] is True
     assert thinker["hf_overrides"]["vision_cuda_graph"] is True
-    assert thinker["hf_overrides"]["duplex_vision_cpu_prefetch_batches"] == 4096
+    assert thinker["hf_overrides"]["duplex_vision_cpu_prefetch_batches"] == 256
     assert thinker["hf_overrides"]["duplex_audio_encoder_pinned_h2d"] is True
     assert thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2]
     assert max(thinker["hf_overrides"]["duplex_audio_encoder_cuda_graph_cache_buckets"]) == 1450
-
-
-@pytest.mark.parametrize(
-    ("split_devices", "nodes", "override", "expected_node"),
-    [
-        (False, [1, 0], {}, 1),
-        (True, [0, 1], {}, None),
-        (True, [1, 1], {}, 1),
-        (False, [1, 0], {"numa_bind": False}, None),
-        (False, [1, 0], {"numa_bind_nodes": [0]}, None),
-    ],
-)
-def test_duplex_cuda_numa_binding_checks_stage_locality_and_overrides(
-    monkeypatch, tmp_path, caplog, split_devices, nodes, override, expected_node
-) -> None:
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
-    monkeypatch.setattr(duplex_omni_engine, "_free_cuda_memory", lambda: 80 * 1024**3)
-    monkeypatch.setattr(duplex_omni_engine.shutil, "which", lambda _: "/bin/numactl")
-    monkeypatch.setattr(duplex_omni_engine.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
-    monkeypatch.setattr(duplex_omni_engine.os, "cpu_count", lambda: 2)
-    orig_path = duplex_omni_engine.Path
-
-    def _fake_path(*args):
-        path = orig_path(*args)
-        if path.as_posix() == "/sys/devices/system/node/node1":
-            return SimpleNamespace(exists=lambda: True)
-        return path
-
-    monkeypatch.setattr(duplex_omni_engine, "Path", _fake_path)
-    monkeypatch.setattr(current_platform, "get_all_device_numa_nodes", lambda: nodes)
-
-    path = str(get_deploy_config_path(_DEPLOY))
-    deploy = load_deploy_config(path)
-    if split_devices:
-        for stage in deploy.stages:
-            stage.devices = "0" if stage.stage_id == 0 else "1"
-        for stage in deploy.platforms["cuda"]["stages"]:
-            if stage["stage_id"] == 2:
-                stage["devices"] = "1,1"
-
-    (tmp_path / "config.json").write_text(f'{{"model_type":"{MINICPMO_4_5_PIPELINE.model_type}"}}')
-    engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
-    engine.model = str(tmp_path)
-    engine.pipeline_config = MINICPMO_4_5_PIPELINE
-    engine.deploy_config = deploy
-    engine._deploy_config_source = path
-    engine._audio_encoder = lambda *_: None
-    engine._collect_stats = False
-    engine._client_config = None
-    engine._single_stage_id_filter = None
-    engine.single_stage_mode = False
-    kwargs = {"deploy_config": path, **override}
-    with caplog.at_level("INFO", logger=duplex_omni_engine.__name__):
-        engine._apply_deployment_defaults(kwargs)
-    engine._validate_deployment()
-    _, stages = engine._resolve_stage_configs(str(tmp_path), kwargs, trust_remote_code=True)
-    assert engine.duplex_session_config.max_sessions == 64
-    thinker = _project_omni_stage_engine_args(stages[0])
-    assert thinker["attention_backend"] == "FLASH_ATTN"
-    assert thinker["additional_config"]["ar_decode_burst"] == 2
-    for stage in stages:
-        projected = _project_omni_stage_engine_args(stage)
-        if expected_node is not None:
-            assert projected["numa_bind"] is True
-            assert projected["numa_bind_nodes"] == [expected_node]
-        else:
-            assert "numa_bind" not in (kwargs.get("stage_overrides") or {}).get(str(stage.stage_id), {})
-            assert "numa_bind_nodes" not in (kwargs.get("stage_overrides") or {}).get(str(stage.stage_id), {})
-            if "numa_bind" in override:
-                assert projected.get("numa_bind") is override["numa_bind"]
-            if "numa_bind_nodes" in override:
-                assert projected.get("numa_bind_nodes") == override["numa_bind_nodes"]
-    if expected_node is not None:
-        assert f"{MINICPMO_4_5_PIPELINE.model_type} selected CPU NUMA node {expected_node}" in caplog.text
-        assert "MiniCPM-o selected CPU NUMA node" not in caplog.text
 
 
 @pytest.mark.parametrize("source", ["cli", "yaml", "off"])

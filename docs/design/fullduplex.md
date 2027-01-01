@@ -2459,26 +2459,15 @@ inherit the MiniCPM-o deployment. Derived deploy files, distributed
 stages, explicit stage overrides (including SDK
 `stage_<id>_*` arguments), strategy overrides,
 custom parallelism and explicit `max_num_seqs` or `gpu_memory_utilization`
-bypass the automatic selection. Disabling chunked prefill or setting
-`disable_chunked_mm_input=True` also bypasses it. A single video can
-require 4,096 tokens, more than the automatic profile's 320-token budget.
-In local deployments,
+bypass the automatic selection. In local deployments,
 `--duplex-collect-stats` enables the session statistics used for busy RTF.
 
-For the automatic 64-session setting, the Thinker uses FlashAttention and decodes
-one token per row without n-gram proposals. This avoids reserving unused
-query positions in short decode batches. The Talker's K-step policy
-stays unchanged. Camera frames keep the same BF16 reference attention
-in the vision tower and resampler at both capacities. Selecting a larger
-session limit does not opt the model into SDPA or change image resolution.
-
-On a multi-node NUMA host the same profile requests that vLLM launch
-the colocated stages on the shared GPU CPU node when all selected stages
-map to one NUMA node. This requires `numactl`, known GPU topology and an
-unrestricted process CPU set. Split deployments spanning multiple NUMA
-nodes and explicit NUMA settings skip automatic binding. vLLM can fall back to CPU-only
-binding when the runtime disallows memory binding. Remove
-`prefer_gpu_local_cpus` to retain the launcher's usual policy.
+Both capacities keep the Thinker's `TRITON_ATTN` backend, default
+speculation, asynchronous scheduling, `max_num_batched_tokens`, and
+Talker K-step policy unchanged. Camera frames keep the same BF16
+reference attention in the vision tower and resampler at both
+capacities. Selecting a larger session limit does not opt the model into
+SDPA or change image resolution.
 
 The 64-session CUDA profile enables `duplex_cache_default_reference`.
 Stage 0 encodes the checkpoint's bundled reference voice once and keeps
@@ -2497,11 +2486,12 @@ dimensions can use separate vision graphs in input order. The image
 size and patch count stay unchanged. Once the graph cache is full,
 new shapes use eager execution instead of evicting active graphs.
 
-The prefill CUDA graph capture budget matches the 320-token step
-budget. Two regular camera and audio appends need about 158 tokens,
-above the default of 128 on the tested single-token configuration.
-Depending on the attention backend, vLLM may select piecewise prefill
-graphs and full decode graphs.
+The prefill CUDA graph capture budget is capped at 320 tokens while
+keeping `max_num_batched_tokens` unchanged. This covers two regular
+camera and audio appends (about 158 tokens) plus typical session
+prefixes while bounding CUDA graph capture size and memory across GPU
+architectures. Depending on the attention backend, vLLM may select
+piecewise prefill graphs and full decode graphs.
 
 With `duplex_cache_silent_start`, the audio encoder reuses one fixed
 batch of initial silent windows. A single-row encoder caches one row.
@@ -2518,9 +2508,8 @@ do not guarantee space for all active histories. Duplex sessions retain KV
 between appends. Check the stage-0 KV utilization, running requests and
 capacity waiters together when sizing the pool for a different workload.
 
-The automatic 64-session setting admits up to two appends per step with a
-320-token budget, including space for typical session prefixes.
-Longer prompts can span steps. During decode, `ar_decode_burst: 2`
+The automatic 64-session setting admits up to two appends per step.
+During decode, `ar_decode_burst: 2`
 defers new media for up to two consecutive scheduler steps. When
 at least four sessions have pending speech and only one row
 is running, the scheduler admits media immediately to reduce first
@@ -2556,8 +2545,7 @@ With a positive `duplex_vision_cpu_prefetch_batches`, a CUDA Thinker with BF16 i
 and a supported processor can decode and pack incoming frames on CPU before
 scheduling. The single-process executor reuses the bounded prefetch and
 scheduled worker pools described below. This option bounds the number
-of queued or prepared appends. The 64-session setting retains up to 4096 batches, which can
-require several GiB of host RAM at one frame per append. Unfinished work and mismatched
+of queued or prepared appends. The 64-session setting retains up to 256 batches. Unfinished work and mismatched
 payloads fall back to normal frame preparation. The encoder also uses pinned audio
 copies and CUDA graph buckets through 1450 cached audio positions. The
 64-session setting captures batches of one and two. Larger batches replay
@@ -2589,10 +2577,11 @@ nonzero windows still processed by the checkpoint. The Thinker can pass prompt
 IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
 and legacy lists.
 
-The 16-session MiniCPM-o 4.5 default uses `TRITON_ATTN` for CUDA stage 0,
-while the automatic 64-session profile uses `FLASH_ATTN`. The standalone
-2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode profiles
-retain `TRITON_ATTN`. Talker and NPU attention settings are unchanged.
+MiniCPM-o 4.5 deployments select `TRITON_ATTN` for CUDA stage 0, including the
+standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
+profiles. Talker and NPU attention settings are unchanged. This aligns the
+Thinker backend selection; it does not establish accuracy or performance parity
+across GPU types and layouts.
 
 The inherited CUDA duplex profile uses upstream `vllm_c` RMSNorm and fused
 add-RMSNorm, `silu_and_mul`, and QK-normalization/RoPE fusion for Thinker stage 0.

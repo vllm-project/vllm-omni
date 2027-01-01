@@ -492,17 +492,8 @@ for the command and configuration requirements.
 
 #### Compare MiniCPM-o attention backends
 
-The CUDA Thinker (stage 0) backend depends on the selected deployment.
-The [automatic selection rules](../design/fullduplex.md#minicpm-o-cuda-duplex-capacity)
-apply only to the built-in MiniCPM-o deployment.
-
-| CUDA duplex deployment | Sessions | Thinker attention |
-| --- | ---: | --- |
-| `minicpmo_4_5.yaml` without the high-memory profile | 16 | `TRITON_ATTN` |
-| `minicpmo_4_5.yaml` with automatic selection at 80 GiB free or more | 64 | `FLASH_ATTN` |
-
-The CUDA Talker (stage 1) uses FlashAttention in both modes.
-The vision tower defaults to reference attention for CUDA BF16 duplex sessions to
+The default `minicpmo_4_5.yaml` selects Triton attention for the CUDA Thinker
+(stage 0) and FlashAttention for the CUDA Talker (stage 1). The vision tower defaults to reference attention for CUDA BF16 duplex sessions to
 preserve long-video scene recognition. Turn-mode and non-CUDA vision use
 SDPA by default; explicit engine or vision overrides still win. The turn-mode
 profile also inherits the CUDA Thinker's Triton backend from the base
@@ -522,8 +513,7 @@ vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
 
-To isolate the Thinker backend, start both runs from the same derived overlay
-(derived files bypass automatic high-memory selection). Save the following as
+To compare vLLM's automatic Thinker backend selection, save the following as
 `minicpmo_thinker_auto.yaml`, replacing the base path with your checkout:
 
 ```yaml
@@ -535,11 +525,10 @@ platforms:
         attention_backend: null
 ```
 
-Pass `--deploy-config minicpmo_thinker_auto.yaml` with otherwise identical
-server arguments to compare vLLM's automatic backend choice against a fixed
-`TRITON_ATTN` or `FLASH_ATTN` overlay. A server-wide `--attention-backend`
-override also affects the Talker. Check each stage's startup log for the actual
-backend and graph mode.
+Pass `--deploy-config minicpmo_thinker_auto.yaml` to the server command above.
+A server-wide `--attention-backend` override also affects the Talker, so it is
+a different experiment. Check each stage's startup log for the actual backend
+and graph mode.
 
 For a quality comparison, keep the source and model revisions, reference audio,
 input audio/video, frame rate, pacing, window settings and sampling parameters
