@@ -78,8 +78,8 @@
 /vllm_omni/diffusion/attention/ @xuechendi @Bounty-hunter
 /vllm_omni/diffusion/attention/parallel/ @Bounty-hunter @princepride
 /vllm_omni/diffusion/offloader/ @david6666666 @Bounty-hunter
-/vllm_omni/diffusion/weight_management/ @david6666666
-/tests/diffusion/weight_management/coexistence/ @david6666666
+/vllm_omni/diffusion/weight_management/ @david6666666 @specture724
+/tests/diffusion/weight_management/coexistence/ @david6666666 @specture724
 
 # Diffusion models (split high-volume model families across active reviewers)
 /vllm_omni/diffusion/models/ @wtz2333 @Bounty-hunter
