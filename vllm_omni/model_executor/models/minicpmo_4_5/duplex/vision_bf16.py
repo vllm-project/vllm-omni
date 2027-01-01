@@ -31,7 +31,6 @@ class BF16VisionFrameProcessor:
             input_data_format=ChannelDimension.LAST,
         )
         self._lookup = torch.from_numpy(normalized[0].T.copy()).to(torch.bfloat16).view(torch.uint16).numpy()
-        self._channels = np.arange(3)[:, None, None]
         self._verified: dict[_FrameLayout, bool] = {}
         self._checked_inputs: set[_FrameInput] = set()
         self._lock = Lock()
@@ -72,8 +71,13 @@ class BF16VisionFrameProcessor:
             grid_h, grid_w = height // patch_size, width // patch_size
             rgb = np.asarray(tile)
             grid = rgb.transpose(2, 0, 1).reshape(3, grid_h, patch_size, grid_w, patch_size)
-            packed = np.ascontiguousarray(grid.transpose(0, 2, 1, 3, 4)).reshape(3, patch_size, -1)
-            bits = self._lookup[self._channels, packed]
+            packed = grid.transpose(0, 2, 1, 3, 4)
+            bits = np.empty(packed.shape, dtype=np.uint16)
+            # RGB is uint8, so every index fits the 256-entry table. Take
+            # can write directly to the destination without a bounds buffer.
+            for table, channel, target in zip(self._lookup, packed, bits, strict=True):
+                np.take(table, channel, out=target, mode="clip")
+            bits = bits.reshape(3, patch_size, -1)
             patches.append(torch.from_numpy(bits).view(torch.bfloat16))
             grids.append((grid_h, grid_w))
         return {

@@ -60,6 +60,7 @@ def _make_runner(model_output, num_reqs=1, prompt_len=10):
 
     runner._staged_writes = StagedWrites()
     runner.device = torch.device("cpu")
+    runner.model = SimpleNamespace()
     runner.model_config = MagicMock(hf_text_config=None)
     del runner.model_config.eos_token_id
     runner.postprocess = lambda *a, **kw: None
@@ -131,6 +132,7 @@ def test_cached_chunk_updates_request_and_model_state_with_or_without_slot(slot_
     from vllm_omni.worker.staged_writes import StagedWrites
 
     runner._staged_writes = StagedWrites()
+    runner.num_speculative_steps = 2
     runner.add_requests = MagicMock()
     runner._remove_request = MagicMock()
     runner.req_states = SimpleNamespace(
@@ -205,6 +207,100 @@ def test_cached_chunk_updates_request_and_model_state_with_or_without_slot(slot_
     assert added.prefill_token_ids == [1]
     assert added.num_computed_tokens == 0
     assert added.sampling_params is None
+
+
+def test_cached_chunk_skips_draft_token_reset_when_num_speculative_steps_zero():
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from vllm_omni.core.sched.output import OmniCachedRequestData
+    from vllm_omni.worker.staged_writes import StagedWrites
+
+    runner = object.__new__(OmniGenerationModelRunner)
+    runner._staged_writes = StagedWrites()
+    runner.num_speculative_steps = 0
+    runner.add_requests = MagicMock()
+    runner._remove_request = MagicMock()
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"req": 0},
+        max_seq_len=torch.tensor([999]),
+        draft_tokens=torch.ones(1, 2, dtype=torch.long),
+        prompt_len=SimpleNamespace(np=[999]),
+        prefill_len=SimpleNamespace(np=[999]),
+        total_len=MagicMock(),
+        all_token_ids=MagicMock(),
+        num_computed_tokens=MagicMock(),
+        num_computed_prefill_tokens=[999],
+        apply_staged_writes=MagicMock(),
+    )
+    runner.model_state = SimpleNamespace(
+        add_request=MagicMock(),
+        apply_staged_writes=MagicMock(),
+        remove_request=MagicMock(),
+    )
+    cached = OmniCachedRequestData(
+        req_ids=["req"],
+        new_token_ids=[[]],
+        new_block_ids=[()],
+        num_computed_tokens=[0],
+        num_output_tokens=[0],
+        prompt_token_ids={"req": [1]},
+        additional_information={"req": None},
+    )
+    scheduler_output = SchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=cached,
+        num_scheduled_tokens={"req": 1},
+        total_num_scheduled_tokens=1,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+    runner._handle_async_chunk_updates(scheduler_output)
+    assert runner.req_states.draft_tokens.tolist() == [[1, 1]]
+
+
+@pytest.mark.parametrize(
+    ("finite_check", "expected"),
+    [
+        (([0, 1], torch.tensor([True, False], dtype=torch.bool), "Non-finite image latent"), "Non-finite image latent"),
+        (([0, 1], torch.tensor([True, False], dtype=torch.bool)), "Generation model returned non-finite output"),
+    ],
+)
+def test_async_output_reports_custom_and_generic_nonfinite_reasons(monkeypatch, finite_check, expected):
+    from contextlib import nullcontext
+
+    from vllm_omni.outputs import OmniModelRunnerOutput
+    from vllm_omni.worker import omni_generation_model_runner as runner_mod
+
+    monkeypatch.setattr(runner_mod.torch.cuda, "stream", lambda _s: nullcontext())
+    copy_stream = SimpleNamespace(wait_stream=lambda _s: None)
+    copy_event = SimpleNamespace(record=lambda _s: None, synchronize=lambda: None)
+    runner_out = OmniModelRunnerOutput(
+        req_ids=["ok-req", "bad-req"],
+        sampled_token_ids=[[], []],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[None, None],
+    )
+    valid_latent = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    bad_latent = torch.tensor([float("nan"), 0.0], dtype=torch.float32)
+    async_out = runner_mod.OmniGenerationAsyncOutput(
+        model_runner_output=runner_out,
+        multimodal_outputs={"latent": [valid_latent, bad_latent]},
+        num_reqs=2,
+        main_stream=SimpleNamespace(),
+        copy_stream=copy_stream,
+        clone_cpu=False,
+        finite_check=finite_check,
+        copy_event=copy_event,
+    )
+
+    materialized = async_out.get_output()
+    assert materialized.request_errors == {"bad-req": expected}
+    assert materialized.multimodal_outputs is not None
+    assert torch.equal(materialized.multimodal_outputs[0]["latent"], valid_latent)
+    assert materialized.multimodal_outputs[1] == {}
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])

@@ -8,16 +8,22 @@ import copy
 import hashlib
 import os
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import cached_property, partial
+from functools import cached_property, lru_cache, partial
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+
+try:
+    import pybase64 as _fast_base64
+except ImportError:
+    _fast_base64 = base64
 
 import numpy as np
 from numpy.typing import NDArray
@@ -50,8 +56,30 @@ _MINICPMO45_OPTIONAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.OPTIONAL_TOKEN_FIELDS
 _MINICPMO45_FRAME_POOL_LOCK = Lock()
 _MINICPMO45_FRAME_POOLS: dict[tuple[int, bool], ThreadPoolExecutor] = {}
 _MAX_EARLY_FRAME_BATCHES = 32
-_MAX_VISION_CPU_WORKERS = 8
+_MAX_SHADOW_APPENDS = 64
+_AppendKey = tuple[str, int | None, int]
+_MAX_VISION_CPU_WORKERS = 20
 _MINICPMO45_SHARED_CONTEXT_CACHE_MAX_SIZE = 32
+_VISION_U8_PINNED_PRESIZE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _stack_u8_frames_to_host(
+    chw_list: list[torch.Tensor], host: torch.Tensor, *, pool: ThreadPoolExecutor | None = None
+) -> None:
+    import torch
+
+    if pool is not None:
+        host_np = host.numpy()
+        futs: list[Future] = []
+        try:
+            for i, chw in enumerate(chw_list):
+                futs.append(pool.submit(np.copyto, host_np[i], chw.numpy()))
+            for fut in futs:
+                fut.result()
+        finally:
+            wait(futs)
+    else:
+        torch.stack(chw_list, out=host)
 
 
 def _vision_cpu_budget() -> int:
@@ -131,8 +159,8 @@ def _cgroup_mount_cpu_limits(kind: str, directory: Path, group: Path) -> Generat
 def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -> ThreadPoolExecutor | None:
     """Keep incoming prefetch work separate from scheduled frame preparation."""
     available = os.cpu_count() or 1
-    workers = min(4 if max_workers is None else max_workers, available)
-    if workers <= 1:
+    workers = min(16 if max_workers is None else max_workers, available)
+    if workers < 1 or (workers == 1 and not prefetch):
         return None
     key = workers, prefetch
     with _MINICPMO45_FRAME_POOL_LOCK:
@@ -309,9 +337,89 @@ class _MiniCPMO45AudioEncodeRequest:
     #: Any: transformers BatchFeature (or the dict fallback of _process_streaming_audio).
     batch_feature: Any
     state: _MiniCPMO45Stage0SessionState | None
+    #: Optional deferred (audio_chunk, encoder_chunk_idx, processor) for parallel fbank in batch mode.
+    fbank_args: tuple[Any, int, Any] | None = None
 
 
 _PrefillSteps = Generator[_MiniCPMO45AudioEncodeRequest, "torch.Tensor | None", dict[str, object]]
+
+
+_SESSION_CONTEXT_CACHE_MAX_ENTRIES = 64
+_SESSION_CONTEXT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_SESSION_CONTEXT_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _SessionContext:
+    """Private packed template. All views in a session share its own writable copy."""
+
+    embeddings: torch.Tensor
+    prefix_ids: tuple[int, ...]
+    suffix_ids: tuple[int, ...]
+    reference_start: int | None
+
+    def install(self, state: _MiniCPMO45Stage0SessionState) -> None:
+        packed = self.embeddings.clone()
+        prefix_end = len(self.prefix_ids)
+        text_end = prefix_end if self.reference_start is None else self.reference_start
+        state.context_embeds[:] = [packed]
+        state.context_prefix_embeds[:] = [packed[:text_end]] if text_end else []
+        if self.reference_start is not None:
+            state.context_prefix_embeds.append(packed[text_end:prefix_end])
+        state.context_suffix_embeds[:] = [packed[prefix_end:]] if self.suffix_ids else []
+        state.context_token_ids[:] = (*self.prefix_ids, *self.suffix_ids)
+        state.context_prefix_token_ids[:] = self.prefix_ids
+        state.context_suffix_token_ids[:] = self.suffix_ids
+
+
+_IMMUTABLE_PROCESSOR_TYPES = (int, float, bool, str, bytes, type(None))
+
+
+@lru_cache(maxsize=16)
+def _frozen_mel_filters(data: bytes, shape: tuple[int, ...], dtype: np.dtype, order: str) -> np.ndarray:
+    """Share an immutable bank across sessions, including when the source has writable aliases."""
+    return np.ndarray(shape, dtype=dtype, buffer=data, order=order)
+
+
+def _fast_clone_streaming_component(obj: Any, memo: dict[int, Any], *, share_mel_filters: bool = False) -> Any:
+    """Copy plain processor fields with a shared memo, honoring custom copy protocols."""
+    if id(obj) in memo:
+        return memo[id(obj)]
+    cls = type(obj)
+    if share_mel_filters:
+        filters = getattr(obj, "mel_filters", None)
+        if type(filters) is np.ndarray and not filters.dtype.hasobject:
+            if isinstance(filters.base, bytes):
+                memo[id(filters)] = filters
+            elif filters.flags.c_contiguous or filters.flags.f_contiguous:
+                order = "F" if filters.flags.f_contiguous else "C"
+                memo[id(filters)] = _frozen_mel_filters(filters.tobytes(order), filters.shape, filters.dtype, order)
+    if (
+        not hasattr(obj, "__dict__")
+        or hasattr(cls, "__slots__")
+        or hasattr(cls, "__deepcopy__")
+        or hasattr(cls, "__setstate__")
+        or getattr(cls, "__getstate__", None) is not getattr(object, "__getstate__", None)
+        or cls.__reduce__ is not object.__reduce__
+        or cls.__reduce_ex__ is not object.__reduce_ex__
+        or cls.__new__ is not object.__new__
+    ):
+        return copy.deepcopy(obj, memo)
+    cloned = object.__new__(cls)
+    memo[id(obj)] = cloned
+    dst = cloned.__dict__
+    for key, val in obj.__dict__.items():
+        if type(val) in _IMMUTABLE_PROCESSOR_TYPES:
+            dst[key] = val
+        elif id(val) in memo:
+            dst[key] = memo[id(val)]
+        elif type(val) is np.ndarray and not val.dtype.hasobject:
+            dst[key] = memo[id(val)] = val.copy(order="K")
+        elif type(val) is list and all(type(item) in _IMMUTABLE_PROCESSOR_TYPES for item in val):
+            dst[key] = memo[id(val)] = val.copy()
+        else:
+            dst[key] = copy.deepcopy(val, memo)
+    return cloned
 
 
 class MiniCPMO45Stage0DuplexRuntime:
@@ -350,9 +458,14 @@ class MiniCPMO45Stage0DuplexRuntime:
         self.model_path = model_path
         self.device = device
         self._colocated_npu_duplex = colocated_npu_duplex
-        self.sessions: dict[tuple[str, int], _MiniCPMO45Stage0SessionState] = {}
+        self.sessions: dict[str, _MiniCPMO45Stage0SessionState] = {}
         # (session_id, epoch, seq) -> (frame payload, per-frame embeddings) of this runner step.
         self._prefetched_vision: dict[tuple[str, int | None, int], tuple[tuple[object, ...], list[Any]]] = {}
+        # All speculative entries share the append identity. Cleanup can
+        # occur after on_requests_finished has already removed the session.
+        self._shadow_vision_cache: dict[_AppendKey, tuple[tuple[object, ...], list[Any]]] = {}
+        self._shadow_audio_cache: dict[_AppendKey, tuple[str | bytes, NDArray[np.float32]]] = {}
+        self._shadow_generation = 0
         self.thinker = getattr(stage_model, "thinker", None) or getattr(stage_model, "model", None) or stage_model
         self.processor = (
             getattr(stage_model, "processor", None)
@@ -368,33 +481,56 @@ class MiniCPMO45Stage0DuplexRuntime:
         if self.tokenizer is not None:
             self._require_special_token_ids()
         # ``duplex_incremental_fbank`` (HF override, default off): see incremental_fbank.py.
-        self._incremental_fbank = (
-            getattr(getattr(stage_model, "config", None), "duplex_incremental_fbank", False) is True
-        )
+        config = getattr(stage_model, "config", None)
+        self._incremental_fbank = getattr(config, "duplex_incremental_fbank", False) is True
+        self._cache_default_reference = getattr(config, "duplex_cache_default_reference", False) is True
+        self._reference_embed_cache: dict[tuple[bytes, tuple[int, ...], str], torch.Tensor] = {}
+        self._last_custom_ref_raw: tuple[tuple[int, bytes], torch.Tensor] | None = None
+        self._last_custom_session_context: tuple[tuple[object, ...], _SessionContext] | None = None
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
         self._bf16_vision_processor = None
-        if colocated_npu_duplex:
+        from vllm_omni.utils.device_copy import PinnedHostBuffer
+
+        self._vision_pixels_pinned = PinnedHostBuffer(slots=4)
+        self._vision_u8_pinned = PinnedHostBuffer(slots=4)
+        self._shadow_u8_pinned_lock = Lock()
+        # Each ring slot holds [buf, done_event, generation, writing].
+        self._shadow_u8_pinned_slots: list[list[Any]] = [[None, None, 0, False] for _ in range(4)]
+        self._shadow_u8_pinned_next = 0
+        cuda_bf16_frames = device.split(":")[0] == "cuda" and getattr(config, "duplex_bf16_vision_input", False) is True
+        if colocated_npu_duplex or cuda_bf16_frames:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
+        batches = getattr(config, "duplex_vision_cpu_prefetch_batches", 0)
+        cuda_prefetch = (
+            cuda_bf16_frames and self._bf16_vision_processor is not None and type(batches) is int and batches > 0
+        )
+        self._early_vision_capacity = batches if cuda_prefetch else _MAX_EARLY_FRAME_BATCHES
         if (
             colocated_npu_duplex
             or early_cpu_preprocessing
+            or cuda_prefetch
             or getattr(self.thinker, "uses_encoder_engine", False) is True
         ):
             total_workers = _vision_cpu_budget()
-            self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
-            # Keep the scheduled pool bounded by the visible CPU quota even when
-            # early prefetch falls back below the 4-core threshold.
-            self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
+            # Keep background early-prefetch small (<=4) so burst arrivals at C=32 do not
+            # thrash the Python GIL against the main Stage 0 engine thread, while reserving
+            # up to 16 workers for scheduled batch vision decoding.
+            self._vision_prefetch_workers = min(4, total_workers // 2) if total_workers >= 4 else 0
+            self._vision_cpu_workers = max(1, min(16, total_workers - self._vision_prefetch_workers))
             if early_cpu_preprocessing and self._vision_prefetch_workers == 0:
                 logger.warning_once(
                     "minicpmo_duplex_early_cpu_preprocessing requires a CPU budget of at least 4 cores "
                     "(detected %d). Using scheduled CPU frame preparation instead.",
                     total_workers,
                 )
-        self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)
+            if cuda_prefetch and not (colocated_npu_duplex or early_cpu_preprocessing):
+                # The colocated runner consumes two camera rows per step.
+                # Avoid competing with it for the GIL during arrival bursts.
+                self._vision_prefetch_workers = min(2, self._vision_prefetch_workers)
+        self._early_vision_slots = BoundedSemaphore(self._early_vision_capacity)
         self._early_vision_frames_lock = Lock()
         self._early_vision_frames: dict[
             tuple[str, int | None, int], tuple[tuple[object, ...], Future[list[Any] | None], Event]
@@ -521,18 +657,31 @@ class MiniCPMO45Stage0DuplexRuntime:
                 else:
                     self._handed_window_units[session_id] = (request_id, kept)
 
+    @staticmethod
+    def release_session_fbank_caches(state: _MiniCPMO45Stage0SessionState | None) -> None:
+        """Return a finished session's incremental fbank scratch buffers and pooled audio KV slot."""
+        if state is None:
+            return
+        proc = getattr(state, "streaming_processor", None)
+        mel = getattr(proc, "_streaming_mel_processor", None)
+        release = getattr(mel, "_ifb_release_caches", None)
+        if callable(release):
+            release()
+        audio_cache = getattr(state, "audio_past_key_values", None)
+        if audio_cache is not None:
+            from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioKVCache
+
+            if isinstance(audio_cache, StreamingAudioKVCache):
+                audio_cache.release()
+                state.audio_past_key_values = None
+
     def release_session_window(self, session_id: str) -> None:
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import duplex_stage0_session_id
 
         self._carried_window_units.pop(session_id, None)
         self._handed_window_units.pop(session_id, None)
         self._replay_sources.pop(session_id, None)
-        pending = getattr(self, "_early_vision_frames", None)
-        if pending:
-            with self._early_vision_frames_lock:
-                for key in [key for key in pending if key[0] == session_id]:
-                    _, _, discarded = pending.pop(key)
-                    discarded.set()
+        self.forget_early_vision_sessions({session_id})
         for rid in list(self._replay_windows):
             if duplex_stage0_session_id(rid) == session_id:
                 self._replay_windows.pop(rid, None)
@@ -585,6 +734,38 @@ class MiniCPMO45Stage0DuplexRuntime:
             return False
         return bool(build(unit_frames=frames))
 
+    def warmup_gpu_fbank(self) -> bool:
+        """Warm GPU fbank pinned ring + cuFFT/cuBLAS plans after KV allocation and CUDA graph capture."""
+        if not getattr(self, "_incremental_fbank", False):
+            return False
+        dev = getattr(self, "device", None)
+        if dev is None:
+            return False
+        try:
+            probe = self._configure_streaming_processor(SimpleNamespace(streaming_processor=None))
+            mel_proc = getattr(probe, "_streaming_mel_processor", None)
+            fe = getattr(mel_proc, "feature_extractor", None)
+            if fe is None:
+                return False
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import (
+                warmup_gpu_fbank,
+            )
+
+            max_b = int(getattr(self.thinker, "_duplex_max_sessions", None) or 32)
+            return warmup_gpu_fbank(
+                dev,
+                n_fft=int(fe.n_fft),
+                hop=int(fe.hop_length),
+                mel_filters=getattr(fe, "mel_filters", None),
+                max_batch=max_b,
+                first_frames=self._streaming_chunk_size(probe) // int(fe.hop_length),
+                chunk_frames=int(mel_proc.chunk_frames),
+                n_samples=int(getattr(fe, "n_samples", 480000)),
+            )
+        except Exception:  # noqa: BLE001 - startup warmup is purely advisory
+            logger.debug("MiniCPM-o GPU fbank startup warmup skipped", exc_info=True)
+            return False
+
     def _stage_runtime_ready(self) -> bool:
         return self.processor is not None and self.tokenizer is not None and self.thinker is not None
 
@@ -608,11 +789,24 @@ class MiniCPMO45Stage0DuplexRuntime:
             memo: dict[int, Any] = {}
             shared_fe = getattr(self.processor, "audio_processor", None)
             if shared_fe is not None:
-                processor.audio_processor = copy.deepcopy(shared_fe, memo)
+                # The exact Whisper extractor only reads its filter bank. Keep
+                # its identity for batching, but isolate all other mutable state.
+                if type(shared_fe).__name__ == "MiniCPMAAudioProcessor":
+                    processor.audio_processor = _fast_clone_streaming_component(shared_fe, memo, share_mel_filters=True)
+                else:
+                    processor.audio_processor = copy.deepcopy(shared_fe, memo)
             shared_mel = getattr(self.processor, "_streaming_mel_processor", None)
             if shared_mel is not None:
-                processor._streaming_mel_processor = copy.deepcopy(shared_mel, memo)
-            state.streaming_processor = processor
+                # Only the stock remote processor rebuilds the mel state unconditionally.
+                # Other setters can mutate it before reset_streaming, or leave it intact.
+                if type(processor).__name__ == "MiniCPMOProcessor" and callable(
+                    getattr(processor, "set_streaming_mode", None)
+                ):
+                    processor._streaming_mel_processor = None
+                elif type(shared_mel).__name__ == "StreamingMelProcessorExact":
+                    processor._streaming_mel_processor = _fast_clone_streaming_component(shared_mel, memo)
+                else:
+                    processor._streaming_mel_processor = copy.deepcopy(shared_mel, memo)
         if processor is None:
             return None
         set_streaming_mode = getattr(processor, "set_streaming_mode", None)
@@ -631,16 +825,17 @@ class MiniCPMO45Stage0DuplexRuntime:
             reset_streaming = getattr(processor, "reset_streaming", None)
             if callable(reset_streaming):
                 reset_streaming()
-            return self._maybe_enable_incremental_fbank(processor)
-        configure_streaming = getattr(processor, "configure_streaming", None)
-        if callable(configure_streaming):
+        elif callable(configure_streaming := getattr(processor, "configure_streaming", None)):
             configure_streaming(
                 chunk_ms=int(self._stage_param("chunk_ms", 1000)),
                 enable_sliding_window=True,
                 slide_trigger_seconds=30.0,
                 slide_stride_seconds=10.0,
             )
-        return self._maybe_enable_incremental_fbank(processor)
+        processor = self._maybe_enable_incremental_fbank(processor)
+        if state is not None:
+            state.streaming_processor = processor
+        return processor
 
     def _maybe_enable_incremental_fbank(self, processor: Any) -> Any:  # Any: remote-code processor
         """Select an enabled streaming mel optimization for this session."""
@@ -691,7 +886,42 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not self._stage_runtime_ready():
             return
         self._require_special_token_ids()
-        ref_audio = self._decode_ref_audio_from_session_config(runtime_config or {})
+        signature = self._token_embedding_signature()
+        previous_signature = getattr(self, "_context_embedding_signature", None)
+        if previous_signature is not None and signature != previous_signature:
+            self.clear_reference_cache()
+        self._context_embedding_signature = signature
+        raw_ref_cache_key: tuple[int, bytes] | None = None
+        cached_ref_embeds: torch.Tensor | None = None
+        ref_audio: NDArray[np.float32] | None = None
+        is_bundled_ref = rt.get("duplex_default_reference") is True
+        stateless_ref = self._reference_is_stateless()
+        cache_bundled_ref = stateless_ref and getattr(self, "_cache_default_reference", False) and is_bundled_ref
+        cache_custom_ref = stateless_ref and (not is_bundled_ref) and getattr(self, "_cache_ref_audio", False) is True
+        raw_str = rt.get("ref_audio_data")
+        if (cache_bundled_ref or cache_custom_ref) and isinstance(raw_str, str):
+            fmt = rt.get("ref_audio_format") or "pcm_f32le"
+            if fmt == "pcm_f32le" and "ref_audio_path" not in rt and "tts_ref_audio_path" not in rt:
+                raw_ref_cache_key = (len(raw_str), hashlib.sha256(raw_str.encode("utf-8")).digest())
+                if cache_bundled_ref:
+                    raw_cache = getattr(self, "_ref_raw_embed_cache", None)
+                    if isinstance(raw_cache, dict) and raw_ref_cache_key in raw_cache:
+                        hit = raw_cache[raw_ref_cache_key]
+                        del raw_cache[raw_ref_cache_key]
+                        raw_cache[raw_ref_cache_key] = hit
+                        cached_ref_embeds = hit
+                else:
+                    last_custom = getattr(self, "_last_custom_ref_raw", None)
+                    if last_custom is not None and last_custom[0] == raw_ref_cache_key:
+                        cached_ref_embeds = last_custom[1]
+        if cached_ref_embeds is None:
+            ref_audio = self._decode_ref_audio_from_session_config(rt)
+        has_ref_audio = cached_ref_embeds is not None or ref_audio is not None
+        if cache_custom_ref and has_ref_audio and cached_ref_embeds is None:
+            # Strict single-entry custom voice retention: a new custom clip evicts
+            # any previously cached raw reference embedding and packed context.
+            self._last_custom_ref_raw = None
+            self._last_custom_session_context = None
         # Matches MiniCPMODuplex.prepare() in the released checkpoint's
         # modeling_minicpmo.py: the <|audio_start|>/<|audio_end|> markers are
         # only present when reference audio is embedded between them. The
@@ -702,70 +932,68 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not (isinstance(effective_instructions, str) and effective_instructions):
             effective_instructions = session_config.get("instructions")
         enable_context_caching = bool((runtime_config or {}).get("duplex_context_caching", False))
-        cache_key = None
-        cached = None
         if enable_context_caching:
             ref_hash = None
             if ref_audio is not None:
                 data = ref_audio.tobytes() if hasattr(ref_audio, "tobytes") else str(ref_audio).encode("utf-8")
                 ref_hash = hashlib.sha256(data).hexdigest()
             cache_key = (effective_instructions, ref_audio is not None, initial_user_text, ref_hash)
+            cached = None
             if cache_key in self._shared_context_cache:
                 self._shared_context_cache.move_to_end(cache_key)
                 cached = self._shared_context_cache[cache_key]
-        if cached is not None:
-            c_embeds, c_tokens, p_embeds, p_tokens, s_embeds, s_tokens, is_streaming_path = cached
-            # Only replay side effects if the streaming fallback path was used
-            if ref_audio is not None and is_streaming_path:
-                try:
-                    self._stage_ref_audio_embeddings(ref_audio, state=state)
-                except EncoderRequestError as exc:
-                    state.encoder_error = str(exc)
-                    return
-            state.context_embeds.extend(c_embeds)
-            state.context_token_ids.extend(c_tokens)
-            state.context_prefix_embeds.extend(p_embeds)
-            state.context_prefix_token_ids.extend(p_tokens)
-            state.context_suffix_embeds.extend(s_embeds)
-            state.context_suffix_token_ids.extend(s_tokens)
-        else:
-            c_embeds, c_tokens = [], []
-            p_embeds, p_tokens = [], []
-            s_embeds, s_tokens = [], []
-            is_streaming_path = False
-            prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
-                effective_instructions,
-                ref_audio is not None,
-                initial_user_text,
-            )
-            for token_id in self._encode_text(prefix):
-                embed = self._embed_token(token_id)
-                c_embeds.append(embed)
-                c_tokens.append(token_id)
-                p_embeds.append(embed)
-                p_tokens.append(token_id)
-            if ref_audio is not None:
-                self._last_ref_audio_used_streaming = False
-                try:
-                    ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
-                except EncoderRequestError as exc:
-                    state.encoder_error = str(exc)
-                    return
-                is_streaming_path = bool(getattr(self, "_last_ref_audio_used_streaming", False))
-                if ref_audio_embeds is not None:
-                    ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
-                    placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
-                    c_embeds.append(ref_audio_embeds)
-                    c_tokens.extend(placeholder_ids)
-                    p_embeds.append(ref_audio_embeds)
-                    p_tokens.extend(placeholder_ids)
-            for token_id in self._encode_text(suffix):
-                embed = self._embed_token(token_id)
-                c_embeds.append(embed)
-                c_tokens.append(token_id)
-                s_embeds.append(embed)
-                s_tokens.append(token_id)
-            if enable_context_caching and cache_key is not None:
+            if cached is not None:
+                c_embeds, c_tokens, p_embeds, p_tokens, s_embeds, s_tokens, is_streaming_path = cached
+                # Only replay side effects if the streaming fallback path was used
+                if ref_audio is not None and is_streaming_path:
+                    try:
+                        self._stage_ref_audio_embeddings(ref_audio, state=state)
+                    except EncoderRequestError as exc:
+                        state.encoder_error = str(exc)
+                        return
+                state.context_embeds.extend(c_embeds)
+                state.context_token_ids.extend(c_tokens)
+                state.context_prefix_embeds.extend(p_embeds)
+                state.context_prefix_token_ids.extend(p_tokens)
+                state.context_suffix_embeds.extend(s_embeds)
+                state.context_suffix_token_ids.extend(s_tokens)
+            else:
+                c_embeds, c_tokens = [], []
+                p_embeds, p_tokens = [], []
+                s_embeds, s_tokens = [], []
+                is_streaming_path = False
+                prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
+                    effective_instructions,
+                    ref_audio is not None,
+                    initial_user_text,
+                )
+                for token_id in self._encode_text(prefix):
+                    embed = self._embed_token(token_id)
+                    c_embeds.append(embed)
+                    c_tokens.append(token_id)
+                    p_embeds.append(embed)
+                    p_tokens.append(token_id)
+                if ref_audio is not None:
+                    self._last_ref_audio_used_streaming = False
+                    try:
+                        ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+                    except EncoderRequestError as exc:
+                        state.encoder_error = str(exc)
+                        return
+                    is_streaming_path = bool(getattr(self, "_last_ref_audio_used_streaming", False))
+                    if ref_audio_embeds is not None:
+                        ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
+                        placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
+                        c_embeds.append(ref_audio_embeds)
+                        c_tokens.extend(placeholder_ids)
+                        p_embeds.append(ref_audio_embeds)
+                        p_tokens.extend(placeholder_ids)
+                for token_id in self._encode_text(suffix):
+                    embed = self._embed_token(token_id)
+                    c_embeds.append(embed)
+                    c_tokens.append(token_id)
+                    s_embeds.append(embed)
+                    s_tokens.append(token_id)
                 if len(self._shared_context_cache) >= _MINICPMO45_SHARED_CONTEXT_CACHE_MAX_SIZE:
                     self._shared_context_cache.popitem(last=False)
                 self._shared_context_cache[cache_key] = (
@@ -777,12 +1005,153 @@ class MiniCPMO45Stage0DuplexRuntime:
                     s_tokens,
                     is_streaming_path,
                 )
-            state.context_embeds.extend(c_embeds)
-            state.context_token_ids.extend(c_tokens)
-            state.context_prefix_embeds.extend(p_embeds)
-            state.context_prefix_token_ids.extend(p_tokens)
-            state.context_suffix_embeds.extend(s_embeds)
-            state.context_suffix_token_ids.extend(s_tokens)
+                state.context_embeds.extend(c_embeds)
+                state.context_token_ids.extend(c_tokens)
+                state.context_prefix_embeds.extend(p_embeds)
+                state.context_prefix_token_ids.extend(p_tokens)
+                state.context_suffix_embeds.extend(s_embeds)
+                state.context_suffix_token_ids.extend(s_tokens)
+            if isinstance(initial_user_text, str) and initial_user_text:
+                state.pending_speech_context = True
+                state.current_turn_ended = False
+                state.pending_speech_response_open = True
+            return
+        use_custom_ctx_cache = cache_custom_ref and has_ref_audio
+        ctx_cache_key = (
+            (
+                effective_instructions if isinstance(effective_instructions, str) else None,
+                initial_user_text if isinstance(initial_user_text, str) else None,
+                raw_ref_cache_key,
+                has_ref_audio,
+            )
+            if (raw_ref_cache_key is not None or not has_ref_audio)
+            else None
+        )
+        ctx_cache = getattr(self, "_session_context_cache", None)
+        cached_ctx: _SessionContext | None = None
+        if ctx_cache_key is not None:
+            if use_custom_ctx_cache:
+                last_custom_ctx = getattr(self, "_last_custom_session_context", None)
+                if last_custom_ctx is not None and last_custom_ctx[0] == ctx_cache_key:
+                    cached_ctx = last_custom_ctx[1]
+            elif isinstance(ctx_cache, dict) and ctx_cache_key in ctx_cache:
+                cached_ctx = ctx_cache[ctx_cache_key]
+                del ctx_cache[ctx_cache_key]
+                ctx_cache[ctx_cache_key] = cached_ctx
+        if cached_ctx is not None:
+            cached_ctx.install(state)
+            if isinstance(initial_user_text, str) and initial_user_text:
+                state.pending_speech_context = True
+                state.current_turn_ended = False
+                state.pending_speech_response_open = True
+            return
+        prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
+            effective_instructions,
+            has_ref_audio,
+            initial_user_text,
+        )
+        prefix_ids = self._encode_text_cached(prefix)
+        if prefix_ids:
+            prefix_embeds = self._embed_tokens_batch(prefix_ids)
+            for token_id, embed in zip(prefix_ids, prefix_embeds, strict=True):
+                state.context_embeds.append(embed)
+                state.context_token_ids.append(token_id)
+                state.context_prefix_embeds.append(embed)
+                state.context_prefix_token_ids.append(token_id)
+        if has_ref_audio:
+            if cached_ref_embeds is not None:
+                ref_audio_embeds = cached_ref_embeds.clone()
+            else:
+                assert ref_audio is not None
+                shared_cached_ref: torch.Tensor | None = None
+                try:
+                    if cache_bundled_ref:
+                        shared_cached_ref = self._default_reference_cached_tensor(ref_audio, state)
+                        ref_audio_embeds = None if shared_cached_ref is None else shared_cached_ref.clone()
+                    else:
+                        ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+                except EncoderRequestError as exc:
+                    state.encoder_error = str(exc)
+                    return
+                if ref_audio_embeds is not None and raw_ref_cache_key is not None:
+                    if cache_bundled_ref:
+                        detached_ref = (
+                            shared_cached_ref if shared_cached_ref is not None else ref_audio_embeds.detach().clone()
+                        )
+                        raw_cache = getattr(self, "_ref_raw_embed_cache", None)
+                        if not isinstance(raw_cache, dict):
+                            raw_cache = {}
+                            self._ref_raw_embed_cache = raw_cache
+                        raw_cache[raw_ref_cache_key] = detached_ref
+                        while len(raw_cache) > 64:
+                            raw_cache.pop(next(iter(raw_cache)))
+                    elif cache_custom_ref:
+                        last_ref = getattr(self, "_last_ref", None)
+                        if (
+                            isinstance(last_ref, tuple)
+                            and len(last_ref) == 2
+                            and last_ref[0] == self._ref_audio_cache_key(ref_audio)
+                        ):
+                            detached_ref = last_ref[1]
+                        else:
+                            detached_ref = ref_audio_embeds.detach().clone()
+                        self._last_custom_ref_raw = (raw_ref_cache_key, detached_ref)
+            if ref_audio_embeds is not None:
+                ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
+                placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
+                state.context_embeds.append(ref_audio_embeds)
+                state.context_token_ids.extend(placeholder_ids)
+                state.context_prefix_embeds.append(ref_audio_embeds)
+                state.context_prefix_token_ids.extend(placeholder_ids)
+        suffix_ids = self._encode_text_cached(suffix)
+        if suffix_ids:
+            suffix_embeds = self._embed_tokens_batch(suffix_ids)
+            for token_id, embed in zip(suffix_ids, suffix_embeds, strict=True):
+                state.context_embeds.append(embed)
+                state.context_token_ids.append(token_id)
+                state.context_suffix_embeds.append(embed)
+                state.context_suffix_token_ids.append(token_id)
+        if ctx_cache_key is not None and state.context_embeds and (not has_ref_audio or ref_audio_embeds is not None):
+            import torch
+
+            first = state.context_embeds[0]
+            if all(
+                isinstance(part, torch.Tensor) and part.device == first.device and part.dtype == first.dtype
+                for part in state.context_embeds
+            ):
+                packed = torch.cat([self._as_2d_tensor(part) for part in state.context_embeds]).detach()
+                context = _SessionContext(
+                    packed,
+                    tuple(state.context_prefix_token_ids),
+                    tuple(state.context_suffix_token_ids),
+                    len(prefix_ids) if has_ref_audio else None,
+                )
+                context.install(state)
+                if use_custom_ctx_cache:
+                    self._last_custom_session_context = (ctx_cache_key, context)
+                else:
+                    entry_bytes = int(packed.numel() * packed.element_size())
+                    if entry_bytes <= _SESSION_CONTEXT_CACHE_MAX_ENTRY_BYTES:
+                        if not isinstance(ctx_cache, dict):
+                            ctx_cache = self._session_context_cache = {}
+                        prev = ctx_cache.pop(ctx_cache_key, None)
+                        cached_bytes = int(getattr(self, "_session_context_cache_bytes", 0))
+                        if prev is not None:
+                            cached_bytes = max(
+                                0, cached_bytes - int(prev.embeddings.numel() * prev.embeddings.element_size())
+                            )
+                        ctx_cache[ctx_cache_key] = context
+                        cached_bytes += entry_bytes
+                        while ctx_cache and (
+                            len(ctx_cache) > _SESSION_CONTEXT_CACHE_MAX_ENTRIES
+                            or cached_bytes > _SESSION_CONTEXT_CACHE_MAX_BYTES
+                        ):
+                            evicted = ctx_cache.pop(next(iter(ctx_cache)))
+                            cached_bytes = max(
+                                0,
+                                cached_bytes - int(evicted.embeddings.numel() * evicted.embeddings.element_size()),
+                            )
+                        self._session_context_cache_bytes = cached_bytes
         if isinstance(initial_user_text, str) and initial_user_text:
             # Seeded text is pending user content just like a speech append.
             # Otherwise the turn-ended latch forces its silent input clock to
@@ -794,28 +1163,55 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.current_turn_ended = False
             state.pending_speech_response_open = True
 
+    def prereserve_audio_kv_caches(self, session_ids: Any) -> None:
+        """Grow existing streaming Whisper KV caches on the owner stream before side-stream overlap.
+
+        Avoids cross-stream CUDA caching allocator contention against concurrent SigLIP kernels.
+        """
+        graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
+        if getattr(graphs, "isolated_pool", False) is not True:
+            return
+        from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioKVCache
+
+        unit_len = int(graphs.unit_length)
+        dtype = graphs.dtype
+        device = graphs.device
+        for sid in session_ids:
+            state = self.sessions.get(sid)
+            if state is None:
+                continue
+            cache = getattr(state, "audio_past_key_values", None)
+            if isinstance(cache, StreamingAudioKVCache) and cache.length > 0:
+                next_len = cache.length + unit_len
+                if next_len < cache.max_positions and next_len > cache.capacity:
+                    cache.reserve(next_len, dtype=dtype, device=device)
+
+    def begin_audio_overlap(self) -> tuple[torch.Stream, torch.Stream] | None:
+        """Fence prior cache writes before submitting this step's camera work."""
+        graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
+        if getattr(graphs, "isolated_pool", False) is not True:
+            return None
+        import torch
+
+        stream = getattr(self, "_audio_side_stream", None)
+        if stream is None:
+            self._audio_side_stream = stream = torch.Stream(device=graphs.device)
+        owner = torch.accelerator.current_stream(graphs.device)
+        stream.wait_stream(owner)
+        return stream, owner
+
     def _stage_prefill_embeddings_only(self, state, audio_waveform, **kwargs: Any) -> dict[str, object]:
         """Run :meth:`_stage_prefill_steps` for one append, encoding its units one at a time."""
         steps = [self._stage_prefill_steps(state, audio_waveform, **kwargs)]
-        graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
+        streams = None
         if (
-            getattr(graphs, "isolated_pool", False) is True
-            and (kwargs.get("video_frames") or kwargs.get("prepared_frames"))
+            (kwargs.get("video_frames") or kwargs.get("prepared_frames"))
             and kwargs.get("encoded_frames") is None
             and audio_waveform is not None
             and len(audio_waveform)
         ):
-            import torch
-
-            stream = getattr(self, "_audio_side_stream", None)
-            if stream is None:
-                self._audio_side_stream = stream = torch.Stream(device=graphs.device)
-            # At this point no camera work for this append has been launched.
-            # Prior audio caches or weights used by the singleton can come from the main stream.
-            owner = torch.accelerator.current_stream(graphs.device)
-            stream.wait_stream(owner)
-            return self._run_prefill_steps(steps, streams=(stream, owner))[0]
-        return self._run_prefill_steps(steps)[0]
+            streams = self.begin_audio_overlap()
+        return self._run_prefill_steps(steps, streams=streams)[0]
 
     @staticmethod
     def take_staged_prefill(
@@ -844,6 +1240,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     def stage_prefill_batch(
         self,
         appends: list[tuple[_MiniCPMO45Stage0SessionState, NDArray[np.float32] | None, dict[str, Any]]],
+        *,
+        streams: tuple[torch.Stream, torch.Stream] | None = None,
     ) -> None:
         """Build distinct sessions' appends (each with a ``seq``), batching their ``k``-th unit encodes.
 
@@ -851,12 +1249,86 @@ class MiniCPMO45Stage0DuplexRuntime:
         """
         if len({id(state) for state, _, _ in appends}) != len(appends):
             raise ValueError("stage_prefill_batch needs one append per session")
-        steps = [self._stage_prefill_steps(state, audio, **kwargs) for state, audio, kwargs in appends]
-        for (state, _, kwargs), result in zip(appends, self._run_prefill_steps(steps), strict=True):
-            state.staged_prefill = ((kwargs.get("epoch"), kwargs["seq"]), result)
+        defer_fbank = len(appends) >= 2 and getattr(self, "_incremental_fbank", False)
+        self._in_stage_prefill_batch = True
+        self._batch_defer_embed_cat = len(appends) >= 2
+        self._batch_special_token_ids: dict[str, int] | None = None
+        try:
+            steps = [
+                self._stage_prefill_steps(state, audio, defer_fbank=defer_fbank, **kwargs)
+                for state, audio, kwargs in appends
+            ]
+            for (state, _, kwargs), result in zip(
+                appends, self._run_prefill_steps(steps, streams=streams), strict=True
+            ):
+                identity = (kwargs.get("epoch"), kwargs["seq"])
+                if not result.get("success") or state.prepared_append_identity == identity:
+                    state.staged_prefill = (identity, result)
+        finally:
+            self._in_stage_prefill_batch = False
+            self._batch_defer_embed_cat = False
+            self._batch_special_token_ids = None
+
+    @staticmethod
+    def _materialize_deferred_prefill_embeds(results: list[dict[str, object] | None]) -> None:
+        """Assemble deferred ``embed_parts`` across uniform-shape sessions in one batched allocation."""
+        import torch
+
+        def publish(res, state, identity, emb):
+            res["inputs_embeds"] = emb
+            if identity is not None and state is not None and state.prepared_append_identity == identity:
+                state.prepared_inputs_embeds = emb
+
+        groups: dict[
+            tuple[torch.device, torch.dtype, tuple[int, ...], int],
+            list[tuple[dict[str, object], list[torch.Tensor], Any, Any]],
+        ] = {}
+        for res in results:
+            if not isinstance(res, dict) or "_deferred_embed_parts" not in res:
+                continue
+            parts = cast("list[torch.Tensor]", res.pop("_deferred_embed_parts"))
+            state = res.pop("_deferred_state")
+            identity = res.pop("_deferred_identity")
+            first = parts[0]
+            key = (first.device, first.dtype, tuple(int(p.shape[0]) for p in parts), int(first.shape[1]))
+            if all(p.device == first.device and p.dtype == first.dtype and p.shape[1] == first.shape[1] for p in parts):
+                groups.setdefault(key, []).append((res, parts, state, identity))
+            else:
+                publish(res, state, identity, torch.cat(parts, dim=0))
+
+        for (device, dtype, part_lens, hidden_dim), group in groups.items():
+            if len(group) == 1:
+                res, parts, state, identity = group[0]
+                publish(res, state, identity, torch.cat(parts, dim=0))
+                continue
+            total_len = sum(part_lens)
+            batch_embeds = torch.empty((len(group), total_len, hidden_dim), dtype=dtype, device=device)
+            offset = 0
+            for k, width in enumerate(part_lens):
+                if width == 0:
+                    continue
+                first_k = group[0][1][k]
+                if all(item[1][k] is first_k for item in group):
+                    batch_embeds[:, offset : offset + width].copy_(first_k)
+                else:
+                    srcs = [item[1][k] for item in group]
+                    from .incremental_fbank import _try_stack_contiguous_views
+
+                    stacked_src = _try_stack_contiguous_views(srcs)
+                    if stacked_src is not None:
+                        batch_embeds[:, offset : offset + width].copy_(stacked_src)
+                    else:
+                        dsts = [batch_embeds[bi, offset : offset + width] for bi in range(len(group))]
+                        torch._foreach_copy_(dsts, srcs)
+                offset += width
+            for bi, (res, _parts, state, identity) in enumerate(group):
+                publish(res, state, identity, batch_embeds[bi])
 
     def _run_prefill_steps(
-        self, steps: list[_PrefillSteps], *, streams: tuple[torch.Stream, torch.Stream] | None = None
+        self,
+        steps: list[_PrefillSteps],
+        *,
+        streams: tuple[torch.Stream, torch.Stream] | None = None,
     ) -> list[dict[str, object]]:
         """Drive prefills to completion, encoding each round's pending units together."""
         results: list[dict[str, object] | None] = [None] * len(steps)
@@ -875,6 +1347,68 @@ class MiniCPMO45Stage0DuplexRuntime:
         while pending:
             round_, pending = pending, []
             requests = [request for _, request in round_]
+            deferred_idxs = [
+                i for i, req in enumerate(requests) if req.batch_feature is None and req.fbank_args is not None
+            ]
+            fbank_on_audio_stream = False
+            if deferred_idxs:
+                args = [requests[i].fbank_args for i in deferred_idxs]
+                if getattr(self, "_incremental_fbank", False):
+                    from contextlib import nullcontext
+
+                    import torch
+                    from transformers.feature_extraction_utils import BatchFeature
+
+                    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import (
+                        process_incremental_fbank_cpu_batch,
+                    )
+
+                    batch_items = [(getattr(arg[2], "_streaming_mel_processor", None), arg[0]) for arg in args]
+                    dev = getattr(self, "device", None)
+                    fbank_dev = None if dev is None else torch.device(dev)
+                    apm = getattr(getattr(self, "thinker", None), "apm", None)
+                    conv1 = getattr(apm, "conv1", None)
+                    mel_dtype = conv1.weight.dtype if (fbank_dev is not None and hasattr(conv1, "weight")) else None
+                    fbank_on_audio_stream = streams is not None and fbank_dev is not None and fbank_dev.type == "cuda"
+                    with streams[0] if fbank_on_audio_stream else nullcontext():
+                        batched_out = process_incremental_fbank_cpu_batch(
+                            batch_items,
+                            device=fbank_dev,
+                            out_dtype=mel_dtype,
+                        )
+                    len_cache = getattr(self, "_cached_frame_len_tensors", None)
+                    if not isinstance(len_cache, dict):
+                        len_cache = {}
+                        self._cached_frame_len_tensors = len_cache
+                    for i, arg, out in zip(deferred_idxs, args, batched_out, strict=True):
+                        if out is not None:
+                            mel_t, info = out
+                            n_frames = int(info.get("emitted_frames", mel_t.shape[-1]))
+                            len_t = len_cache.get(n_frames)
+                            if len_t is None:
+                                len_t = torch.tensor([n_frames], device="cpu")
+                                if len(len_cache) < 64:
+                                    len_cache[n_frames] = len_t
+                            bf = BatchFeature(
+                                data={
+                                    "audio_features": mel_t,
+                                    "audio_feature_lens": [len_t],
+                                    "streaming_info": info,
+                                }
+                            )
+                            enc_idx = arg[1]
+                            bf.chunk_idx = enc_idx
+                            bf.use_extra_context = True
+                            bf.prefix_extra_frames = 0 if enc_idx == 0 else 2
+                            bf.suffix_extra_frames = 2
+                        else:
+                            bf = self._streaming_audio_feature(*arg)
+                        requests[i] = _MiniCPMO45AudioEncodeRequest(bf, requests[i].state)
+                else:
+                    for i, arg in zip(deferred_idxs, args, strict=True):
+                        bf = self._streaming_audio_feature(*arg)
+                        requests[i] = _MiniCPMO45AudioEncodeRequest(bf, requests[i].state)
+            self._fbank_on_audio_stream = fbank_on_audio_stream
             try:
                 embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
             except EncoderRequestError as exc:
@@ -882,10 +1416,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                     assert request.state is not None
                     request.state.encoder_error = str(exc)
                 embeds = [None] * len(requests)
+            finally:
+                self._fbank_on_audio_stream = False
             # Only the first unit in an append carries the camera frames.
             streams = None
             for (index, _), embed in zip(round_, embeds, strict=True):
                 advance(index, embed)
+        self._materialize_deferred_prefill_embeds(results)
         return cast("list[dict[str, object]]", results)
 
     def _stage_prefill_steps(
@@ -911,6 +1448,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         text_token_ids: list[int] | None = None,
         tool_frame_lengths: tuple[int, ...] = (),
         prepend_text_token_ids: list[int] | None = None,
+        defer_fbank: bool = False,
     ) -> _PrefillSteps:
         """Build scheduler-owned Stage0 input embeddings for one input unit.
 
@@ -942,7 +1480,13 @@ class MiniCPMO45Stage0DuplexRuntime:
             result["input_token_ids"] = list(state.prepared_input_token_ids)
             return result
         state.attempted_append_identity = append_identity
-        self._require_special_token_ids()
+        if (
+            not getattr(self, "_in_stage_prefill_batch", False)
+            or getattr(self, "_batch_special_token_ids", None) is None
+        ):
+            self._require_special_token_ids()
+            if getattr(self, "_in_stage_prefill_batch", False):
+                self._batch_special_token_ids = self._special_token_ids()
         if isinstance(stage0_window, dict):
             completed_ids = stage0_window.get("completed_token_ids")
             if isinstance(completed_ids, list):
@@ -992,7 +1536,14 @@ class MiniCPMO45Stage0DuplexRuntime:
         if vision_only and not num_frames and not has_text:
             return self._stage_prefill_result(False, start_time, "empty audio")
         if not vision_only:
-            state.audio_buffer = np.concatenate([state.audio_buffer, np.asarray(audio_waveform, dtype=np.float32)])
+            wav_f32 = np.asarray(audio_waveform, dtype=np.float32)
+            if len(state.audio_buffer) == 0:
+                owner = wav_f32.base
+                while isinstance(owner, np.ndarray):
+                    owner = owner.base
+                state.audio_buffer = wav_f32 if isinstance(owner, bytes) else wav_f32.copy()
+            else:
+                state.audio_buffer = np.concatenate([state.audio_buffer, wav_f32])
         chunk_size = first_audio[0] if first_audio is not None else self._streaming_chunk_size(processor)
         if not vision_only:
             self._pad_first_audio_chunk_if_needed(state, processor)
@@ -1084,6 +1635,10 @@ class MiniCPMO45Stage0DuplexRuntime:
                 encoder_chunk_idx = state.audio_encoder_chunk_idx
                 if first_audio is not None and units_built == 0:
                     audio_embeds = first_audio[1]
+                elif defer_fbank:
+                    audio_embeds = yield _MiniCPMO45AudioEncodeRequest(
+                        None, state, (audio_chunk, encoder_chunk_idx, processor)
+                    )
                 else:
                     batch_feature = self._streaming_audio_feature(audio_chunk, encoder_chunk_idx, processor)
                     audio_embeds = yield _MiniCPMO45AudioEncodeRequest(batch_feature, state)
@@ -1227,14 +1782,25 @@ class MiniCPMO45Stage0DuplexRuntime:
             return result
         if window_result is not None:
             embed_parts, token_ids = window_result
-        inputs_embeds = torch.cat([self._as_2d_tensor(embed) for embed in embed_parts], dim=0)
+        embed_parts, token_ids = self._finalize_prefill_embed_parts(
+            embed_parts, token_ids, state, event_count=len(text_token_ids or ())
+        )
+        norm_parts = [self._as_2d_tensor(embed) for embed in embed_parts]
+        defer_cat = getattr(self, "_batch_defer_embed_cat", False) and bool(norm_parts)
+        if defer_cat:
+            inputs_embeds = None
+            num_input_tokens = sum(int(p.shape[0]) for p in norm_parts)
+        else:
+            inputs_embeds = torch.cat(norm_parts, dim=0)
+            num_input_tokens = int(inputs_embeds.shape[0])
+        batch_special = getattr(self, "_batch_special_token_ids", None)
         result = self._stage_prefill_result(True, start_time)
         result.update(
             {
                 "inputs_embeds": inputs_embeds,
                 "input_token_ids": token_ids,
-                "special_token_ids": self._special_token_ids(),
-                "num_input_tokens": int(inputs_embeds.shape[0]),
+                "special_token_ids": dict(batch_special) if batch_special is not None else self._special_token_ids(),
+                "num_input_tokens": num_input_tokens,
                 "prompt_suffix_len": prompt_suffix_len,
                 "uses_model_runner_scheduler": True,
                 "runner_kv_backed": True,
@@ -1244,6 +1810,10 @@ class MiniCPMO45Stage0DuplexRuntime:
                 INTERRUPTION_KEY: interruption,
             }
         )
+        if defer_cat:
+            result["_deferred_embed_parts"] = norm_parts
+            result["_deferred_state"] = state
+            result["_deferred_identity"] = append_identity
         # Standalone VISION input can open a response without speech. Camera
         # frames accompanying silent audio must retain the OMNI speech gate:
         # otherwise every frame can re-open a completed conversation turn.
@@ -1273,8 +1843,31 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.prepared_append_identity = append_identity
             state.prepared_inputs_embeds = inputs_embeds
             state.prepared_input_token_ids = list(token_ids)
-            state.prepared_result = {k: v for k, v in result.items() if k not in {"inputs_embeds", "input_token_ids"}}
+            state.prepared_result = {
+                k: v
+                for k, v in result.items()
+                if k
+                not in {
+                    "inputs_embeds",
+                    "input_token_ids",
+                    "_deferred_embed_parts",
+                    "_deferred_state",
+                    "_deferred_identity",
+                }
+            }
         return result
+
+    def _finalize_prefill_embed_parts(
+        self,
+        embed_parts: list[torch.Tensor],
+        token_ids: list[int],
+        state: _MiniCPMO45Stage0SessionState,
+        *,
+        event_count: int = 0,
+    ) -> tuple[list[torch.Tensor], list[int]]:
+        """Hook for subclasses to splice marker tokens before the single ``torch.cat``."""
+        del state, event_count
+        return embed_parts, token_ids
 
     def _finalize_window_unit(
         self,
@@ -1458,12 +2051,13 @@ class MiniCPMO45Stage0DuplexRuntime:
         state.replay_inputs.clear()
         state.replay_samples.clear()
 
+        batch_special = getattr(self, "_batch_special_token_ids", None)
         result = self._stage_prefill_result(True, start_time)
         result.update(
             {
                 "inputs_embeds": inputs_embeds,
                 "input_token_ids": token_ids,
-                "special_token_ids": self._special_token_ids(),
+                "special_token_ids": dict(batch_special) if batch_special is not None else self._special_token_ids(),
                 "num_input_tokens": int(inputs_embeds.shape[0]),
                 "prompt_suffix_len": 0,
                 "uses_model_runner_scheduler": True,
@@ -1827,14 +2421,72 @@ class MiniCPMO45Stage0DuplexRuntime:
             return value.squeeze(0)
         return value
 
+    def _encode_text_cached(self, text: str) -> list[int]:
+        cache = getattr(self, "_encoded_text_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._encoded_text_cache = cache
+        cached = cache.get(text)
+        if cached is None:
+            cached = tuple(self._encode_text(text))
+            cache[text] = cached
+            if len(cache) > 128:
+                cache.pop(next(iter(cache)))
+        return list(cached)
+
     def _embed_token(self, token_id: int) -> torch.Tensor:
         import torch
 
+        tid = int(token_id)
+        dev = self._model_device()
+        cache_key = (tid, str(dev))
+        cache = getattr(self, "_special_token_embed_cache", None)
+        if isinstance(cache, dict) and cache_key in cache:
+            return cache[cache_key]
         # A device-side fill: ``torch.tensor(..., device=...)`` is a blocking copy, 2-3 per unit.
-        token = torch.full((1,), int(token_id), dtype=torch.long, device=self._model_device())
+        token = torch.full((1,), tid, dtype=torch.long, device=dev)
         embedder = self._token_embedder()
-        embeds = embedder(token)
-        return self._as_2d_tensor(embeds)
+        embeds = self._as_2d_tensor(embedder(token))
+        if tid in (
+            self.unit_token_id,
+            self.unit_end_token_id,
+            self.listen_token_id,
+            self.speak_token_id,
+            self.turn_eos_token_id,
+            self.chunk_eos_token_id,
+            getattr(self, "image_start_token_id", -1),
+            getattr(self, "image_end_token_id", -1),
+        ):
+            if not isinstance(cache, dict):
+                cache = {}
+                self._special_token_embed_cache = cache
+            cache[cache_key] = embeds.detach()
+        return embeds
+
+    def _embed_tokens_batch(self, token_ids: list[int]) -> list[torch.Tensor]:
+        """Embed a sequence of context tokens in one lookup instead of one launch per token."""
+        if len(token_ids) <= 1 or "_embed_token" in self.__dict__:
+            return [self._embed_token(token_id) for token_id in token_ids]
+        try:
+            embedder = self._token_embedder()
+        except AttributeError:
+            return [self._embed_token(token_id) for token_id in token_ids]
+        import torch
+
+        tokens = torch.tensor(token_ids, dtype=torch.long, device=self._model_device())
+        embeds = self._as_2d_tensor(embedder(tokens))
+        return list(embeds.split(1, dim=0))
+
+    def _token_embedding_signature(self) -> tuple[object, ...]:
+        """Invalidate session and reference embeddings together on a model move."""
+        try:
+            embedder = self._token_embedder()
+        except AttributeError:
+            embedder = None
+        weight = getattr(embedder, "weight", None)
+        if weight is None:
+            return (id(self.thinker), str(self._model_device()), getattr(self.thinker, "dtype", None))
+        return (id(weight), str(weight.device), weight.dtype, weight.data_ptr())
 
     def _token_embedding_dtype(self) -> torch.dtype | None:
         """dtype of the decoder token embeddings, the unit's reference dtype.
@@ -1843,18 +2495,26 @@ class MiniCPMO45Stage0DuplexRuntime:
         embedding dtype before they enter the sequence, so the vision tower's
         own dtype must not leak into the concatenated unit.
         """
-        embedder = self._token_embedder()
+        try:
+            embedder = self._token_embedder()
+        except AttributeError:
+            return None
         weight = getattr(embedder, "weight", None)
         dtype = getattr(weight, "dtype", None)
         if dtype is not None:
             return dtype
-        return getattr(next(self.thinker.parameters()), "dtype", None)
+        thinker = getattr(self, "thinker", None)
+        if thinker is None:
+            return None
+        param = next(thinker.parameters(), None)
+        return getattr(param, "dtype", None)
 
     def _token_embedder(self) -> Callable[[torch.Tensor], torch.Tensor]:
-        nested_embed = getattr(getattr(getattr(self.thinker, "llm", None), "model", None), "embed_tokens", None)
+        thinker = getattr(self, "thinker", None)
+        nested_embed = getattr(getattr(getattr(thinker, "llm", None), "model", None), "embed_tokens", None)
         if callable(nested_embed):
             return nested_embed
-        for target in (self.thinker, self.stage_model):
+        for target in (thinker, getattr(self, "stage_model", None)):
             embedder = getattr(target, "get_input_embeddings", None)
             if callable(embedder):
                 try:
@@ -1866,15 +2526,26 @@ class MiniCPMO45Stage0DuplexRuntime:
         raise AttributeError("MiniCPM-o stage0 model does not expose token embeddings")
 
     def _model_device(self) -> torch.device | str:
+        """Use a resident embedding weight, falling back for wrappers and offloaded weights."""
         try:
-            return next(self.thinker.parameters()).device
+            weight = getattr(self._token_embedder(), "weight", None)
+            device = getattr(weight, "device", None)
+            if device is not None and device.type not in ("meta", "cpu"):
+                return device
         except Exception:
             pass
-        try:
-            return next(self.stage_model.parameters()).device
-        except Exception:
-            pass
-        return self.device
+        fallback = self.device
+        for module in (getattr(self, "thinker", None), getattr(self, "stage_model", None)):
+            try:
+                for param in module.parameters():
+                    if param.device.type == "meta":
+                        continue
+                    if param.device.type != "cpu":
+                        return param.device
+                    fallback = param.device
+            except Exception:
+                continue
+        return fallback
 
     def _streaming_chunk_size(self, processor: Any | None = None) -> int:  # Any: remote-code processor
         processor = processor or self.processor
@@ -2040,6 +2711,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 else None
             )
             if chunk is None:
+                if getattr(self, "_fbank_on_audio_stream", False) and streams is not None:
+                    streams[1].wait_stream(streams[0])
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
             else:
                 batched.append((index, request, chunk))
@@ -2058,7 +2731,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             if encoder is not None and (not native_cache or len(group) == 2):
                 chunks = [chunk for _, _, chunk in group]
                 try:
-                    if streams is not None and len(requests) == 1 and chunks[0].features.device.type == "cpu":
+                    if streams is not None and (
+                        getattr(self, "_fbank_on_audio_stream", False)
+                        or all(chunk.features.device.type == "cpu" for chunk in chunks)
+                    ):
                         audio_stream, owner = streams
                         try:
                             with audio_stream:
@@ -2076,9 +2752,19 @@ class MiniCPMO45Stage0DuplexRuntime:
                     self._batched_audio_encoder_fn = encoder = None
                     logger.warning("MiniCPM-o Ascend streaming audio batch failed; encoding per session", exc_info=True)
                 else:
+                    kv_cache_cls = None
+                    if not native_cache:
+                        from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
+                            StreamingAudioKVCache,
+                        )
+
+                        kv_cache_cls = StreamingAudioKVCache
                     for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
                         assert request.state is not None
+                        old_cache = request.state.audio_past_key_values
                         request.state.audio_past_key_values = cache
+                        if kv_cache_cls is not None and isinstance(old_cache, kv_cache_cls) and old_cache is not cache:
+                            old_cache.release()
                         results[index] = embed
                     continue
             for index, request, _ in group:
@@ -2119,20 +2805,28 @@ class MiniCPMO45Stage0DuplexRuntime:
             self._batched_audio_encoder_fn = encoder
         return encoder
 
-    @staticmethod
-    def _batched_audio_chunk(
-        request: _MiniCPMO45AudioEncodeRequest, *, native_cache: bool = False
-    ) -> Any | None:  # Any: StreamingAudioChunk
-        import torch
-        from transformers.cache_utils import EncoderDecoderCache
+    _BATCHED_AUDIO_CHUNK_TYPES: tuple[Any, ...] | None = None
 
-        from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
-            StreamingAudioChunk,
-            StreamingAudioKVCache,
-        )
+    @classmethod
+    def _batched_audio_chunk(
+        cls, request: _MiniCPMO45AudioEncodeRequest, *, native_cache: bool = False
+    ) -> Any | None:  # Any: StreamingAudioChunk
+        types = cls._BATCHED_AUDIO_CHUNK_TYPES
+        if types is None:
+            import torch
+            from transformers.cache_utils import EncoderDecoderCache
+
+            from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
+                StreamingAudioChunk,
+                StreamingAudioKVCache,
+            )
+
+            types = (torch.Tensor, EncoderDecoderCache, StreamingAudioChunk, StreamingAudioKVCache)
+            cls._BATCHED_AUDIO_CHUNK_TYPES = types
+        tensor_cls, encoder_decoder_cache_cls, chunk_cls, kv_cache_cls = types
 
         cache = getattr(request.state, "audio_past_key_values", None)
-        cache_type = EncoderDecoderCache if native_cache else StreamingAudioKVCache
+        cache_type = encoder_decoder_cache_cls if native_cache else kv_cache_cls
         if request.state is None or (cache is not None and not isinstance(cache, cache_type)):
             return None
         feature = request.batch_feature
@@ -2140,17 +2834,17 @@ class MiniCPMO45Stage0DuplexRuntime:
             features, lengths = feature["audio_features"], feature["audio_feature_lens"]
         except (KeyError, TypeError):
             return None
-        if not isinstance(features, torch.Tensor) or features.ndim != 3 or features.shape[0] != 1:
+        if not isinstance(features, tensor_cls) or features.ndim != 3 or features.shape[0] != 1:
             return None
         if isinstance(lengths, (list, tuple)) and len(lengths) == 1:
             lengths = lengths[0]
-        if not isinstance(lengths, torch.Tensor) or lengths.numel() != 1:
+        if not isinstance(lengths, tensor_cls) or lengths.numel() != 1:
             return None
         prefix = 0 if int(getattr(feature, "chunk_idx", 0)) == 0 else 2
         if native_cache and (features.shape[-1] + 1) // 2 - prefix // 2 - 1 != 50:
             return None  # Only the checkpoint's native one-second encoder units take the Ascend fast path.
         # Same extra-context frames the per-session call passes.
-        return StreamingAudioChunk(
+        return chunk_cls(
             features=features,
             cache=cache,
             prefix_extra_frames=prefix,
@@ -2184,6 +2878,80 @@ class MiniCPMO45Stage0DuplexRuntime:
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import decode_native_ref_audio_from_config
 
         return decode_native_ref_audio_from_config({"extra_body": session_config})
+
+    def clear_reference_cache(self) -> None:
+        """Invalidate cached speaker and token embeddings before a weight reload."""
+        self._last_custom_ref_raw = None
+        self._last_custom_session_context = None
+        self._session_context_cache_bytes = 0
+        self._context_embedding_signature = None
+        for attr in (
+            "_reference_embed_cache",
+            "_ref_raw_embed_cache",
+            "_special_token_embed_cache",
+            "_session_context_cache",
+            "_shared_context_cache",
+            "_encoded_text_cache",
+        ):
+            cache = getattr(self, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
+    @staticmethod
+    def _ref_audio_cache_key(ref_audio: NDArray[np.float32]) -> tuple[bytes, tuple[int, ...], str]:
+        arr = np.ascontiguousarray(ref_audio)
+        return (hashlib.sha256(arr).digest(), tuple(arr.shape), str(arr.dtype))
+
+    def _reference_is_stateless(self) -> bool:
+        """Only offline reference encoders can skip per-session mel and KV updates on cache hits."""
+        if getattr(getattr(self.stage_model, "vllm_config", None), "lora_config", None) is not None:
+            return False
+        return callable(getattr(self.processor, "process_audio", None)) and any(
+            callable(getattr(target, method, None))
+            for target in (self.stage_model, self.thinker)
+            for method in ("get_audio_embedding", "get_audio_hidden_states")
+        )
+
+    def _default_reference_cached_tensor(
+        self, ref_audio: NDArray[np.float32], state: _MiniCPMO45Stage0SessionState
+    ) -> torch.Tensor | None:
+        """Return a private immutable cached reference tensor for bundled clips (64-entry LRU)."""
+        if not self._reference_is_stateless():
+            return self._stage_ref_audio_embeddings(ref_audio, state=state)
+
+        cache_key = self._ref_audio_cache_key(ref_audio)
+        cache = getattr(self, "_reference_embed_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._reference_embed_cache = cache
+        cached_embed = cache.get(cache_key)
+        if cached_embed is not None:
+            # Refresh LRU recency.
+            del cache[cache_key]
+            cache[cache_key] = cached_embed
+            logger.info_once("MiniCPM-o reused cached reference audio embeddings")
+            return cached_embed
+        embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+        if embeds is not None:
+            last_ref = getattr(self, "_last_ref", None)
+            if isinstance(last_ref, tuple) and len(last_ref) == 2 and last_ref[0] == cache_key:
+                stored = last_ref[1]
+            else:
+                stored = embeds.detach().clone()
+            cache[cache_key] = stored
+            while len(cache) > 64:
+                cache.pop(next(iter(cache)))
+            return stored
+        return None
+
+    def _default_reference_embeddings(
+        self, ref_audio: NDArray[np.float32], state: _MiniCPMO45Stage0SessionState
+    ) -> torch.Tensor | None:
+        """Reuse immutable reference-audio embeddings via a 64-entry SHA-256 LRU cache."""
+        if not self._reference_is_stateless():
+            return self._stage_ref_audio_embeddings(ref_audio, state=state)
+        stored = self._default_reference_cached_tensor(ref_audio, state)
+        return None if stored is None else stored.clone()
 
     def _stage_ref_audio_embeddings(
         self,
@@ -2367,12 +3135,14 @@ class MiniCPMO45Stage0DuplexRuntime:
             payload.get("video_frames") or payload.get("text_token_ids") or payload.get(INTERRUPTION_KEY) is True
         ):
             return np.empty(0, dtype=np.float32)
-        if not isinstance(audio, str):
-            raise ValueError("audio append payload requires base64 audio")
         fmt = payload.get("format") or "pcm_f32le"
         if fmt != "pcm_f32le":
             raise ValueError(f"MiniCPM-o stage0 expects pcm_f32le audio, got {fmt!r}")
-        return np.frombuffer(base64.b64decode(audio), dtype=np.float32)
+        if isinstance(audio, (bytes, bytearray, memoryview)):
+            return np.frombuffer(bytes(audio), dtype=np.float32)
+        if not isinstance(audio, str):
+            raise ValueError("audio append payload requires base64 audio")
+        return np.frombuffer(_fast_base64.b64decode(audio), dtype=np.float32)
 
     @staticmethod
     def _decode_video_frames_payload(payload: dict[str, object], *, lazy_jpeg: bool = False) -> list[Image.Image]:
@@ -2387,7 +3157,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             if not isinstance(frame_b64, str) or not frame_b64:
                 continue
             try:
-                raw = base64.b64decode(frame_b64, validate=True)
+                raw = _fast_base64.b64decode(frame_b64, validate=True)
                 image = open_image(BytesIO(raw))
                 if lazy_jpeg and image.format == "JPEG":
                     decoded.append(image)
@@ -2395,7 +3165,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 image.load()
             except Exception as exc:  # noqa: BLE001 - normalized below
                 raise ValueError("invalid omni duplex video frame payload") from exc
-            decoded.append(image.convert("RGB"))
+            decoded.append(image if image.mode == "RGB" and image.format == "JPEG" else image.convert("RGB"))
         return decoded
 
     def _vision_embedding_placeholder_token_id(self) -> int:
@@ -2461,25 +3231,161 @@ class MiniCPMO45Stage0DuplexRuntime:
 
                 vpm_param = next(vpm.parameters())
                 device, dtype = vpm_param.device, vpm_param.dtype
-                flat_pixels: list[torch.Tensor] = []
+                if device.type == "cuda":
+                    with torch.accelerator.device_index(device.index):
+                        if torch.cuda.is_current_stream_capturing():
+                            return None
+                raw_slices: list[torch.Tensor] = []
                 flat_tgt: list[torch.Tensor] = []
                 slices_per_frame: list[int] = []
-                for frame in processed:
-                    num_slices = 0
-                    for image_slices, image_tgt in zip(frame["pixel_values"], frame["tgt_sizes"]):
-                        for slice_pixels in image_slices:
-                            flat_pixels.append(slice_pixels.to(device=device, dtype=dtype))
-                            num_slices += 1
-                        tgt_tensor = image_tgt if hasattr(image_tgt, "reshape") else torch.tensor(image_tgt)
-                        flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))
-                    if num_slices == 0:
+                if (
+                    device.type == "cuda"
+                    and dtype == torch.bfloat16
+                    and processed
+                    and all(isinstance(frame, dict) and "raw_chw_u8" in frame for frame in processed)
+                ):
+                    chw_list = [frame["raw_chw_u8"] for frame in processed]
+                    for frame in processed:
+                        for image_tgt in frame["tgt_sizes"]:
+                            tgt_tensor = image_tgt if hasattr(image_tgt, "reshape") else torch.tensor(image_tgt)
+                            flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))
+                        slices_per_frame.append(1)
+                    tgt_sizes = torch.cat(flat_tgt, dim=0).to(device="cpu", dtype=torch.int64)
+                    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import (
+                        _BF16_RGB_LUT_U16,
+                        resize_and_pack_chw_u8_batch_to_bf16_patches,
+                    )
+
+                    cur_stream = torch.cuda.current_stream(device)
+                    lut_u16_gpu = getattr(self, "_vision_bf16_lut_u16_gpu", None)
+                    lut_u16_ev = getattr(self, "_vision_bf16_lut_u16_ready", None)
+                    if lut_u16_gpu is None or lut_u16_gpu.device != device:
+                        with torch.inference_mode(False):
+                            lut_u16_gpu = torch.from_numpy(_BF16_RGB_LUT_U16.copy()).to(device=device)
+                        lut_u16_ev = torch.cuda.Event()
+                        lut_u16_ev.record(cur_stream)
+                        self._vision_bf16_lut_u16_gpu = lut_u16_gpu
+                        self._vision_bf16_lut_u16_ready = lut_u16_ev
+                    elif lut_u16_ev is not None:
+                        if lut_u16_ev.query():
+                            self._vision_bf16_lut_u16_ready = None
+                        else:
+                            cur_stream.wait_event(lut_u16_ev)
+                    lut_u16_gpu.record_stream(cur_stream)
+
+                    n_frames = len(chw_list)
+                    grids_u8 = tgt_sizes.tolist()
+                    if (
+                        all(t.shape == chw_list[0].shape for t in chw_list)
+                        and len({(int(r), int(c)) for r, c in grids_u8}) == 1
+                    ):
+                        rows0, cols0 = int(grids_u8[0][0]), int(grids_u8[0][1])
+                        g_chw = self._copy_shadow_vision_pinned(processed, device)
+                        if g_chw is None:
+                            chw_shape = chw_list[0].shape
+                            frame_elems = int(chw_list[0].numel())
+                            target_frames = min(
+                                32,
+                                max(
+                                    n_frames,
+                                    int(getattr(self.thinker, "_duplex_max_sessions", None) or 0),
+                                    self._vision_prefetch_chunk_size(),
+                                ),
+                            )
+                            presize_elems = target_frames * frame_elems
+                            min_elements = presize_elems if presize_elems <= _VISION_U8_PINNED_PRESIZE_MAX_BYTES else 0
+                            with self._vision_u8_pinned.stage(
+                                (n_frames, *chw_shape), torch.uint8, device, min_elements=min_elements
+                            ) as host:
+                                _stack_u8_frames_to_host(
+                                    chw_list,
+                                    host,
+                                    pool=_frame_preprocess_pool(getattr(self, "_vision_cpu_workers", None))
+                                    if n_frames >= 4
+                                    else None,
+                                )
+                                g_chw = host.to(device=device, non_blocking=True)
+                        all_pixels = resize_and_pack_chw_u8_batch_to_bf16_patches(g_chw, rows0, cols0, lut_u16_gpu)
+                        vision_payload = {
+                            "all_pixels": all_pixels,
+                            "pixel_values": [all_pixels[i] for i in range(n_frames)],
+                            "tgt_sizes": tgt_sizes,
+                        }
+                    else:
+                        flat_pixels = [
+                            resize_and_pack_chw_u8_batch_to_bf16_patches(
+                                t.unsqueeze(0).to(device=device), int(r), int(c), lut_u16_gpu
+                            )[0]
+                            for t, (r, c) in zip(chw_list, grids_u8, strict=True)
+                        ]
+                        vision_payload = {"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes}
+                    with torch.no_grad():
+                        hidden = get_hidden(vision_payload)
+                else:
+                    for frame in processed:
+                        num_slices = 0
+                        if "raw_chw_u8" in frame:
+                            from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import (
+                                _BF16_RGB_LUT_U16,
+                                resize_and_pack_chw_u8_batch_to_bf16_patches,
+                            )
+
+                            tgt_tensor = frame["tgt_sizes"][0]
+                            r0, c0 = int(tgt_tensor[0, 0]), int(tgt_tensor[0, 1])
+                            lut_u16 = torch.from_numpy(_BF16_RGB_LUT_U16.copy())
+                            packed = resize_and_pack_chw_u8_batch_to_bf16_patches(
+                                frame["raw_chw_u8"].unsqueeze(0), r0, c0, lut_u16
+                            )[0]
+                            raw_slices.append(packed.to(dtype=dtype) if packed.dtype != dtype else packed)
+                            flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))
+                            num_slices = 1
+                        else:
+                            for image_slices, image_tgt in zip(frame["pixel_values"], frame["tgt_sizes"]):
+                                for slice_pixels in image_slices:
+                                    raw_slices.append(slice_pixels)
+                                    num_slices += 1
+                                tgt_tensor = image_tgt if hasattr(image_tgt, "reshape") else torch.tensor(image_tgt)
+                                flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))
+                        if num_slices == 0:
+                            return None
+                        slices_per_frame.append(num_slices)
+                    if not raw_slices:
                         return None
-                    slices_per_frame.append(num_slices)
-                if not flat_pixels:
-                    return None
-                tgt_sizes = torch.cat(flat_tgt, dim=0).to(device="cpu", dtype=torch.int64)
-                with torch.no_grad():
-                    hidden = get_hidden({"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes})
+                    tgt_sizes = torch.cat(flat_tgt, dim=0).to(device="cpu", dtype=torch.int64)
+                    vision_payload: dict[str, Any]
+                    if (
+                        device.type == "cuda"
+                        and len(raw_slices) >= 2
+                        and all(
+                            isinstance(t, torch.Tensor)
+                            and t.device.type == "cpu"
+                            and t.dtype == dtype
+                            and t.shape == raw_slices[0].shape
+                            for t in raw_slices
+                        )
+                    ):
+                        n_slices = len(raw_slices)
+                        slice_shape = raw_slices[0].shape
+                        with self._vision_pixels_pinned.stage((n_slices, *slice_shape), dtype, device) as host:
+                            torch.stack(raw_slices, out=host)
+                            all_pixels = host.to(device=device, non_blocking=True)
+                        vision_payload = {
+                            "all_pixels": all_pixels,
+                            "pixel_values": [all_pixels[i] for i in range(n_slices)],
+                            "tgt_sizes": tgt_sizes,
+                        }
+                    else:
+                        flat_pixels = [
+                            t.to(
+                                device=device,
+                                dtype=dtype,
+                                non_blocking=device.type == "cuda" and t.dtype == dtype,
+                            )
+                            for t in raw_slices
+                        ]
+                        vision_payload = {"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes}
+                    with torch.no_grad():
+                        hidden = get_hidden(vision_payload)
             except Exception:
                 logger.exception("Duplex vision encoding failed")
                 return None
@@ -2521,12 +3427,12 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not callable(process_image):
             return None
         fast = getattr(self, "_bf16_vision_processor", None)
-        if fast is not None and self._colocated_npu_duplex:
+        if fast is not None:
             import torch
 
             encoder = next(self._vision_encoders(), None)
             weight = next(encoder[1].parameters(), None) if encoder is not None else None
-            if weight is None or weight.device.type != "npu" or weight.dtype != torch.bfloat16:
+            if weight is None or weight.device.type not in ("npu", "cuda") or weight.dtype != torch.bfloat16:
                 fast = None
         out: list[Any] = []
         for frame, max_slices in zip(frames, self._official_max_slice_nums(len(frames))):
@@ -2547,20 +3453,35 @@ class MiniCPMO45Stage0DuplexRuntime:
             return {"encoded_frames": encoded}
         frames = payload.get("video_frames")
         if isinstance(frames, list) and frames:
-            ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), tuple(frames))
+            frames_tuple = tuple(frames)
+            key = self._vision_prefetch_key(duplex)
+            shadow = self._take_shadow_vision_frames(key, frames_tuple)
+            if shadow is not None:
+                return {"prepared_frames": shadow}
+            ready = self._take_early_vision_frames(key, frames_tuple)
             if ready is not None:
-                if self._overlap_camera_decode and not ready.done():
+                if getattr(self, "_overlap_camera_decode", False) and not ready.done():
                     return {"pending_frames": (len(frames), ready)}
                 processed = ready.result()
-                if processed is not None:
-                    return {"prepared_frames": processed}
+            else:
+                processed = self._prepare_inline_vision_frames(frames_tuple)
+            if processed is not None:
+                return {"prepared_frames": processed}
         return {"video_frames": self._decode_video_frames_payload(payload)}
+
+    def _prepare_inline_vision_frames(self, frames: tuple[object, ...]) -> list[Any] | None:
+        """Allow a model-specific inline path on a prefetch miss."""
+        return None
 
     @staticmethod
     def _vision_prefetch_key(duplex: dict[str, Any]) -> tuple[str, int | None, int] | None:
         """``(session_id, epoch, seq)`` of an append, parsed like ``preprocess`` does; ``None`` if unkeyed."""
         session_id, seq = str(duplex.get("session_id") or ""), optional_int(duplex.get("seq"))
         return (session_id, optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
+
+    @property
+    def vision_cpu_prefetch_enabled(self) -> bool:
+        return self._vision_prefetch_workers > 0
 
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
         """Dispatch frame preparation without blocking the stage socket on encoding."""
@@ -2579,7 +3500,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             pending = self._early_vision_frames
             if self._vision_prefetch_workers == 0 or key in pending:
                 return
-            if len(pending) >= _MAX_EARLY_FRAME_BATCHES:
+            if len(pending) >= getattr(self, "_early_vision_capacity", _MAX_EARLY_FRAME_BATCHES):
                 completed = next((old for old, (_, work, _) in pending.items() if work.done()), None)
                 if completed is None:
                     return
@@ -2589,7 +3510,9 @@ class MiniCPMO45Stage0DuplexRuntime:
             inputs = tuple(frames)
             discarded = Event()
             try:
-                future = pool.submit(self._prepare_early_vision_payload, inputs, discarded, duplex_input_work(buffer))
+                work = duplex_input_work(buffer)
+                args = (inputs, discarded) if work is None else (inputs, discarded, work)
+                future = pool.submit(self._prepare_early_vision_payload, *args)
             except (OSError, RuntimeError):
                 discarded.set()
                 self._early_vision_slots.release()
@@ -2598,6 +3521,36 @@ class MiniCPMO45Stage0DuplexRuntime:
                 return
             pending[key] = (inputs, future, discarded)
         future.add_done_callback(lambda _: self._early_vision_slots.release())
+
+    def close(self) -> None:
+        """Discard in-flight and cached CPU preparations without closing the shared pool."""
+        self._discard_cpu_preparations(None)
+
+    def forget_early_vision_sessions(self, session_ids: set[str]) -> None:
+        if session_ids:
+            self._discard_cpu_preparations(session_ids)
+
+    def _discard_cpu_preparations(self, session_ids: set[str] | None) -> None:
+        lock = getattr(self, "_early_vision_frames_lock", None)
+        if lock is None:
+            return
+        with lock:
+            # A release racing a pool job must not let it republish stale results.
+            self._shadow_generation = getattr(self, "_shadow_generation", 0) + 1
+            if session_ids is None:
+                self._vision_prefetch_workers = 0
+                self._shadow_closed = True
+            for cache in (
+                getattr(self, "_shadow_vision_cache", {}),
+                getattr(self, "_shadow_audio_cache", {}),
+            ):
+                for key in list(cache):
+                    if session_ids is None or key[0] in session_ids:
+                        del cache[key]
+            pending = getattr(self, "_early_vision_frames", {})
+            for key in list(pending):
+                if session_ids is None or key[0] in session_ids:
+                    pending.pop(key)[2].set()
 
     def _take_early_vision_frames(
         self, key: tuple[str, int | None, int] | None, frames: tuple[object, ...]
@@ -2617,6 +3570,364 @@ class MiniCPMO45Stage0DuplexRuntime:
             return None
         logger.info_once("MiniCPM-o early CPU frame preprocessing used")
         return future
+
+    def _take_shadow_vision_frames(self, key: _AppendKey | None, frames: tuple[object, ...]) -> list[Any] | None:
+        if key is None or not getattr(self, "_shadow_vision_cache", None):
+            return None
+        with self._early_vision_frames_lock:
+            entry = self._shadow_vision_cache.pop(key, None)
+            if entry is None or entry[0] != frames:
+                return None
+            pending = self._early_vision_frames.pop(key, None)
+            if pending is not None:
+                pending[2].set()
+            return entry[1]
+
+    def take_shadow_audio_waveform(
+        self, duplex: dict[str, Any], payload: dict[str, object]
+    ) -> NDArray[np.float32] | None:
+        if not getattr(self, "_shadow_audio_cache", None):
+            return None
+        key = self._vision_prefetch_key(duplex)
+        if key is None or (payload.get("format") or "pcm_f32le") != "pcm_f32le":
+            return None
+        with self._early_vision_frames_lock:
+            entry = self._shadow_audio_cache.pop(key, None)
+        raw = payload.get("audio") or payload.get("data")
+        if (
+            entry is not None
+            and (payload.get("format") or "pcm_f32le") == "pcm_f32le"
+            and isinstance(raw, (str, bytes))
+            and entry[0] == raw
+        ):
+            return entry[1]
+        return None
+
+    def prefetch_shadow_cpu(self, duplexes: list[dict[str, Any]]) -> None:
+        """Speculate on the runner thread. Only independent frame jobs enter the pool."""
+        if not duplexes:
+            return
+        with self._early_vision_frames_lock:
+            if getattr(self, "_shadow_closed", False):
+                return
+            generation = getattr(self, "_shadow_generation", 0)
+            vision_cache = self._shadow_vision_cache.copy()
+            audio_cache = self._shadow_audio_cache.copy()
+        vision_jobs: list[tuple[_AppendKey, tuple[object, ...]]] = []
+        audio = {}
+        for duplex in duplexes[:_MAX_SHADOW_APPENDS]:
+            key = self._vision_prefetch_key(duplex)
+            payload = duplex.get("payload")
+            if key is None or not isinstance(payload, dict) or payload.get(INTERRUPTION_KEY) is True:
+                continue
+            frames = payload.get("video_frames")
+            if isinstance(frames, list) and frames and callable(getattr(self.processor, "process_image", None)):
+                ft = tuple(frames)
+                existing = vision_cache.get(key)
+                if existing is None or existing[0] != ft:
+                    vision_jobs.append((key, ft))
+            if not getattr(self, "_incremental_fbank", False):
+                continue
+            state = self.sessions.get(key[0])
+            processor = getattr(state, "streaming_processor", None)
+            proc = getattr(processor, "_streaming_mel_processor", None)
+            raw = payload.get("audio") or payload.get("data")
+            if state is None or proc is None or not isinstance(raw, (str, bytes)) or not raw:
+                continue
+            if (payload.get("format") or "pcm_f32le") != "pcm_f32le":
+                continue
+            cached = audio_cache.get(key)
+            try:
+                if cached is not None and cached[0] == raw:
+                    wav = cached[1]
+                else:
+                    wav = self._decode_audio_payload(payload)
+                    if wav.flags.writeable:
+                        wav.setflags(write=False)
+            except ValueError:
+                continue
+            audio[key] = (raw, wav)
+
+        vision = {}
+        if vision_jobs:
+            pool = _frame_preprocess_pool(getattr(self, "_vision_cpu_workers", None)) if len(vision_jobs) > 1 else None
+            if pool is not None:
+                futures = []
+                try:
+                    for _, frames in vision_jobs:
+                        futures.append(pool.submit(self._prepare_vision_payload, frames))
+                    results = [future.result() for future in futures]
+                finally:
+                    wait(futures)
+            else:
+                results = [self._prepare_vision_payload(frames) for _, frames in vision_jobs]
+            for (key, frames), result in zip(vision_jobs, results, strict=True):
+                if result is not None:
+                    vision[key] = (frames, result)
+            self._pack_shadow_vision_pinned(vision, pool=pool)
+
+        with self._early_vision_frames_lock:
+            if generation != getattr(self, "_shadow_generation", 0):
+                return
+            for cache, additions in (
+                (self._shadow_vision_cache, vision),
+                (self._shadow_audio_cache, audio),
+            ):
+                cache.update(additions)
+                while len(cache) > _MAX_SHADOW_APPENDS:
+                    cache.pop(next(iter(cache)))
+
+    def _copy_shadow_vision_pinned(self, processed: list[Any], device: torch.device) -> torch.Tensor | None:
+        """Enqueue shadow H2D batch across one or multiple pinned slabs, fencing before reuse."""
+        import torch
+
+        if not processed:
+            return None
+        first = processed[0]
+        chw = first.get("raw_chw_u8")
+        if not isinstance(chw, torch.Tensor):
+            return None
+        chw_shape = chw.shape
+        n_slots = len(self._shadow_u8_pinned_slots)
+        slab_groups: dict[tuple[int, int], tuple[Any, int, list[tuple[int, int]]]] = {}
+        for out_idx, frame in enumerate(processed):
+            ref = frame.get("pinned_chw_batch")
+            ring_idx = frame.get("pinned_chw_ring_idx")
+            gen = frame.get("pinned_chw_gen")
+            slot = frame.get("pinned_chw_slot")
+            count_in_slab = frame.get("pinned_chw_count", 0)
+            frame_chw = frame.get("raw_chw_u8")
+            if (
+                ref is None
+                or type(ring_idx) is not int
+                or not 0 <= ring_idx < n_slots
+                or type(gen) is not int
+                or type(slot) is not int
+                or slot < 0
+                or type(count_in_slab) is not int
+                or slot >= count_in_slab
+                or not isinstance(frame_chw, torch.Tensor)
+                or frame_chw.shape != chw_shape
+                or frame.get("pinned_chw_shape") != chw_shape
+            ):
+                return None
+            key = (ring_idx, gen)
+            grp = slab_groups.get(key)
+            if grp is None:
+                slab_groups[key] = (ref, int(count_in_slab), [(out_idx, slot)])
+            else:
+                if grp[0] is not ref or grp[1] != count_in_slab:
+                    return None
+                grp[2].append((out_idx, slot))
+
+        elems = int(chw.numel())
+        plan: list[tuple[int, int, Any, int, int, list[tuple[int, int]]]] = []
+        for (ring_idx, gen), (ref, count_in_slab, pairs) in slab_groups.items():
+            slots = [s for _, s in pairs]
+            lo, hi = min(slots), max(slots) + 1
+            if hi > count_in_slab or (hi - lo) > len(pairs) * 2:
+                return None
+            plan.append((ring_idx, gen, ref, lo, hi, pairs))
+        copied_slabs: list[tuple[torch.Tensor, int, list[tuple[int, int]]]] = []
+        with self._shadow_u8_pinned_lock:
+            for ring_idx, gen, ref, _lo, hi, _pairs in plan:
+                buf, _prev, generation, writing = self._shadow_u8_pinned_slots[ring_idx]
+                if writing or gen != generation or buf is None or ref() is not buf or hi * elems > buf.numel():
+                    return None
+            stream = torch.cuda.current_stream(device)
+            for ring_idx, gen, _ref, lo, hi, pairs in plan:
+                entry = self._shadow_u8_pinned_slots[ring_idx]
+                buf, previous, generation, _writing = entry
+                if previous is not None:
+                    stream.wait_event(previous)
+                done = torch.Event(device=device)
+                host = buf.narrow(0, lo * elems, (hi - lo) * elems).view(hi - lo, *chw_shape)
+                try:
+                    copied = host.to(device=device, non_blocking=True)
+                    done.record(stream)
+                except BaseException:
+                    stream.synchronize()
+                    entry[:] = [None, None, generation + 1, False]
+                    raise
+                entry[1] = done
+                copied_slabs.append((copied, lo, pairs))
+        from vllm_omni.utils.device_copy import index_to_device
+
+        if len(copied_slabs) == 1:
+            copied, lo, pairs = copied_slabs[0]
+            slots = [s for _, s in pairs]
+            if slots[0] == lo and copied.shape[0] == len(slots) and all(s == lo + i for i, s in enumerate(slots)):
+                return copied
+            return copied.index_select(0, index_to_device([s - lo for s in slots], device))
+        out = torch.empty((len(processed), *chw_shape), dtype=torch.uint8, device=device)
+
+        for copied, lo, pairs in copied_slabs:
+            out_idxs = [oi for oi, _ in pairs]
+            src_idxs = [s - lo for _, s in pairs]
+            contig_out = out_idxs[-1] - out_idxs[0] + 1 == len(out_idxs) and all(
+                out_idxs[i] == out_idxs[0] + i for i in range(len(out_idxs))
+            )
+            contig_src = (
+                src_idxs[0] == 0
+                and len(src_idxs) == copied.shape[0]
+                and all(src_idxs[i] == i for i in range(len(src_idxs)))
+            )
+            if contig_out and contig_src:
+                out[out_idxs[0] : out_idxs[0] + len(out_idxs)].copy_(copied)
+            else:
+                src_t = copied if contig_src else copied.index_select(0, index_to_device(src_idxs, device))
+                if contig_out:
+                    out[out_idxs[0] : out_idxs[0] + len(out_idxs)].copy_(src_t)
+                else:
+                    out.index_copy_(0, index_to_device(out_idxs, device), src_t)
+        return out
+
+    def prewarm_pinned_host_buffers(self, device: torch.device | str) -> int:
+        """Pre-allocate shadow and vision pinned host slabs at startup to avoid live cudaHostAlloc stalls."""
+        import torch
+
+        dev = torch.device(device)
+        if dev.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return 0
+        dev_idx = dev.index if dev.index is not None else torch.accelerator.current_device_index()
+        target_frames = min(
+            32,
+            max(
+                int(getattr(self.thinker, "_duplex_max_sessions", None) or 0),
+                self._vision_prefetch_chunk_size(),
+                16,
+            ),
+        )
+        shadow_elems = min(_VISION_U8_PINNED_PRESIZE_MAX_BYTES, target_frames * 3 * 720 * 1280)
+        vision_weight = getattr(
+            getattr(getattr(self.thinker, "vpm", None), "embeddings", None), "patch_embedding", None
+        )
+        vision_dtype = getattr(vision_weight, "weight", None)
+        vision_dtype = getattr(vision_dtype, "dtype", torch.bfloat16)
+        warmed = 0
+        slots = getattr(self, "_shadow_u8_pinned_slots", None)
+        slot_lock = getattr(self, "_shadow_u8_pinned_lock", None)
+        if slots and slot_lock is not None:
+            with torch.accelerator.device_index(dev_idx), slot_lock:
+                for entry in slots:
+                    buf, done_ev, gen, writing = entry
+                    if writing or (done_ev is not None and not done_ev.query()):
+                        continue
+                    if buf is None or buf.numel() < shadow_elems or buf.dtype != torch.uint8:
+                        with torch.inference_mode(False):
+                            buf = torch.empty(shadow_elems, device="cpu", dtype=torch.uint8, pin_memory=True)
+                        entry[:] = [buf, None, gen + 1, False]
+                        warmed += 1
+        u8_pin = getattr(self, "_vision_u8_pinned", None)
+        if u8_pin is not None and hasattr(u8_pin, "prewarm"):
+            warmed += u8_pin.prewarm(shadow_elems, torch.uint8, dev, count=2)
+        px_pin = getattr(self, "_vision_pixels_pinned", None)
+        if px_pin is not None and hasattr(px_pin, "prewarm"):
+            warmed += px_pin.prewarm((target_frames + 1) * 3 * 448 * 448, vision_dtype, dev, count=2)
+        return warmed
+
+    def _pack_shadow_vision_pinned(
+        self,
+        vision: dict[_AppendKey, tuple[tuple[object, ...], list[Any]]],
+        *,
+        pool: ThreadPoolExecutor | None = None,
+    ) -> None:
+        """Pack uniform shadow-decoded uint8 frames into a pinned host ring.
+
+        Uses zero GPU memory and zero secondary CUDA streams so the CUDA caching allocator is untouched;
+        the next step submits a single owner-stream non-blocking H2D directly from this pinned slab.
+        """
+        slots = getattr(self, "_shadow_u8_pinned_slots", None)
+        slot_lock = getattr(self, "_shadow_u8_pinned_lock", None)
+        if not vision or not slots or slot_lock is None:
+            return
+        flat_frames = [
+            frame
+            for _frames, result in vision.values()
+            for frame in result
+            if isinstance(frame, dict) and "raw_chw_u8" in frame
+        ]
+        n_frames = len(flat_frames)
+        if n_frames < 2:
+            return
+        chw_list = [frame["raw_chw_u8"] for frame in flat_frames]
+        try:
+            import torch
+            from vllm.utils.platform_utils import is_pin_memory_available
+
+            if not torch.cuda.is_available() or not is_pin_memory_available():
+                return
+            patch_w = getattr(getattr(getattr(self.thinker, "vpm", None), "embeddings", None), "patch_embedding", None)
+            patch_weight = getattr(patch_w, "weight", None)
+            if isinstance(patch_weight, torch.Tensor) and patch_weight.device.type == "cuda":
+                dev_idx = (
+                    patch_weight.device.index
+                    if patch_weight.device.index is not None
+                    else torch.accelerator.current_device_index()
+                )
+            else:
+                dev_idx = torch.accelerator.current_device_index()
+            with torch.accelerator.device_index(dev_idx):
+                if torch.cuda.is_current_stream_capturing():
+                    return
+                chw_shape = chw_list[0].shape
+                if not all(
+                    t.device.type == "cpu" and t.dtype == torch.uint8 and t.shape == chw_shape for t in chw_list
+                ):
+                    return
+                frame_elems = int(chw_list[0].numel())
+                needed = n_frames * frame_elems
+                if not needed or needed > _VISION_U8_PINNED_PRESIZE_MAX_BYTES:
+                    return
+                target_frames = min(
+                    32,
+                    max(
+                        n_frames,
+                        int(getattr(self.thinker, "_duplex_max_sessions", None) or 0),
+                        self._vision_prefetch_chunk_size(),
+                    ),
+                )
+                alloc_elems = min(_VISION_U8_PINNED_PRESIZE_MAX_BYTES, max(needed, target_frames * frame_elems))
+                with slot_lock:
+                    cand_idx = self._shadow_u8_pinned_next % len(slots)
+                    chosen_idx = -1
+                    for offset in range(len(slots)):
+                        idx = (cand_idx + offset) % len(slots)
+                        entry = slots[idx]
+                        if entry[3]:
+                            continue
+                        if entry[1] is not None and not entry[1].query():
+                            continue
+                        chosen_idx = idx
+                        break
+                    if chosen_idx < 0:
+                        return
+                    ring_idx = chosen_idx
+                    slot_entry = slots[ring_idx]
+                    buf, _done_ev, gen, _writing = slot_entry
+                    if buf is None or buf.numel() < needed or buf.dtype != torch.uint8:
+                        with torch.inference_mode(False):
+                            buf = torch.empty(alloc_elems, device="cpu", dtype=torch.uint8, pin_memory=True)
+                    with torch.inference_mode(False):
+                        host = buf[:needed].view((n_frames, *chw_shape))
+                    new_gen = gen + 1
+                    self._shadow_u8_pinned_next = (ring_idx + 1) % len(slots)
+                    slot_entry[:] = [buf, None, new_gen, True]
+            try:
+                _stack_u8_frames_to_host(chw_list, host, pool=pool if n_frames >= 4 else None)
+            finally:
+                with slot_lock:
+                    slots[ring_idx][3] = False
+            batch_ref = weakref.ref(buf)
+            for slot_idx, frame in enumerate(flat_frames):
+                frame["pinned_chw_batch"] = batch_ref
+                frame["pinned_chw_slot"] = slot_idx
+                frame["pinned_chw_count"] = n_frames
+                frame["pinned_chw_shape"] = chw_shape
+                frame["pinned_chw_ring_idx"] = ring_idx
+                frame["pinned_chw_gen"] = new_gen
+        except Exception:  # noqa: BLE001 - speculative CPU pinned pack must never fail the step
+            logger.debug("MiniCPM-o shadow CPU pinned vision pack skipped", exc_info=True)
 
     def _prepare_early_vision_payload(
         self, frames: tuple[object, ...], discarded: Event, work: DuplexInputWork | None = None
@@ -2664,6 +3975,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         def start(chunk: list[tuple[Any, tuple[object, ...]]]) -> list[Any]:
             out = []
             for key, frames in chunk:
+                shadow = self._take_shadow_vision_frames(key, frames)
+                if shadow is not None:
+                    out.append(shadow)
+                    continue
                 early = self._take_early_vision_frames(key, frames)
                 out.append(early or (pool.submit(self._prepare_vision_payload, frames) if pool is not None else frames))
             return out
@@ -2671,6 +3986,9 @@ class MiniCPMO45Stage0DuplexRuntime:
         def finish(started: list[Any]) -> list[list[Any] | None]:
             ready = []
             for item in started:
+                if isinstance(item, list):
+                    ready.append(item)
+                    continue
                 if not isinstance(item, Future):
                     ready.append(self._prepare_vision_payload(item))
                     continue

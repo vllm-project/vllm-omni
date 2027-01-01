@@ -1073,6 +1073,62 @@ def _stub_cuda_capture(monkeypatch):
     return feg, caller, side
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("device_type", ["cuda", "npu"])
+def test_shared_arena_only_shortens_subsequent_cuda_warmups(monkeypatch, mock_nvidia_platform, device_type):
+    from contextlib import nullcontext
+
+    feg, caller, side = _stub_cuda_capture(monkeypatch)
+    events = []
+    api = SimpleNamespace(
+        current_stream=lambda device: caller,
+        Stream=lambda device: side,
+        stream=lambda stream: nullcontext(),
+        graph_pool_handle=object,
+        CUDAGraph=object,
+        NPUGraph=object,
+        graph=lambda *args, **kwargs: nullcontext(),
+        synchronize=lambda device: events.append("device"),
+    )
+    side.synchronize.side_effect = lambda: events.append("side")
+    monkeypatch.setattr(feg, "_graph_api", lambda device: api)
+    monkeypatch.setattr(feg, "_graph_execution_context", lambda device: nullcontext())
+    graphs = FlowEncoderGraphs(lambda *args: None)
+    graphs._body = lambda views: events.append("body")
+    views = {"att": SimpleNamespace(device=SimpleNamespace(type=device_type))}
+    graphs.graphs[1, 28, 400] = (graphs._record(views), views)
+    assert events == ["body", "body", "device", "body"]
+    events.clear()
+    graphs._record(views)
+    expected = ["body", "side", "body"] if device_type == "cuda" else ["body", "body", "device", "body"]
+    assert events == expected
+    assert caller.wait_stream.call_count == 2
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("failure_call", [1, 2])
+def test_shared_arena_joins_side_stream_on_later_warmup_or_capture_error(
+    monkeypatch, mock_nvidia_platform, failure_call
+):
+    feg, caller, side = _stub_cuda_capture(monkeypatch)
+    views = {"att": SimpleNamespace(device=torch.device("cuda:0"))}
+    graphs = FlowEncoderGraphs(lambda *args: None)
+    graphs.graphs[1, 28, 400] = (object(), views)
+    graphs._pool = object()
+    calls = 0
+
+    def fail(_views):
+        nonlocal calls
+        calls += 1
+        if calls == failure_call:
+            raise RuntimeError("injected failure")
+
+    monkeypatch.setattr(graphs, "_body", fail)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        graphs._record(views)
+    caller.wait_stream.assert_called_once_with(side)
+
+
 @pytest.mark.parametrize("fail_at", ["warmup", "capture"])
 def test_terminal_flow_graph_joins_capture_stream_on_failure(monkeypatch, fail_at):
     feg, caller, side = _stub_cuda_capture(monkeypatch)

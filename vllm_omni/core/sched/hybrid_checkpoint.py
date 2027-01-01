@@ -323,31 +323,49 @@ def truncate_hybrid_kv_blocks(
     return primary_keep_blocks
 
 
+_EMPTY_CHECKPOINT_DIRECTIVE: tuple[HybridCheckpointTag | None, HybridCheckpointTag | None, int | None, int, bool] = (
+    None,
+    None,
+    None,
+    0,
+    False,
+)
+
+
+def _extract_scalar(info: dict[str, Any], key: str) -> Any:
+    val = info.get(key)
+    if isinstance(val, list) and len(val) == 1:
+        return val[0]
+    return val
+
+
 def extract_checkpoint_directive(
     info: Any,
 ) -> tuple[HybridCheckpointTag | None, HybridCheckpointTag | None, int | None, int, bool]:
     """Read optional checkpoint directives from ``model_intermediate_buffer`` or ``additional_information``."""
     if info is None:
-        return None, None, None, 0, False
+        return _EMPTY_CHECKPOINT_DIRECTIVE
     if not isinstance(info, dict):
         if hasattr(info, "entries"):
             from vllm_omni.engine.serialization import deserialize_additional_information
 
             info = deserialize_additional_information(info)
         if not isinstance(info, dict):
-            return None, None, None, 0, False
+            return _EMPTY_CHECKPOINT_DIRECTIVE
+    if type(info) is dict and (
+        CHECKPOINT_SAVE_TAG_KEY not in info
+        and CHECKPOINT_RESTORE_TAG_KEY not in info
+        and CHECKPOINT_GENERATION_KEY not in info
+        and CHECKPOINT_ENCODER_CURSOR_KEY not in info
+        and CHECKPOINT_PAUSE_AND_PARK_KEY not in info
+    ):
+        return _EMPTY_CHECKPOINT_DIRECTIVE
 
-    def _scalar(key: str) -> Any:
-        val = info.get(key)
-        if isinstance(val, list) and len(val) == 1:
-            return val[0]
-        return val
-
-    save_tag = _scalar(CHECKPOINT_SAVE_TAG_KEY)
-    restore_tag = _scalar(CHECKPOINT_RESTORE_TAG_KEY)
-    gen = _scalar(CHECKPOINT_GENERATION_KEY)
-    cursor = _scalar(CHECKPOINT_ENCODER_CURSOR_KEY)
-    pause_and_park = bool(_scalar(CHECKPOINT_PAUSE_AND_PARK_KEY) or False)
+    save_tag = _extract_scalar(info, CHECKPOINT_SAVE_TAG_KEY)
+    restore_tag = _extract_scalar(info, CHECKPOINT_RESTORE_TAG_KEY)
+    gen = _extract_scalar(info, CHECKPOINT_GENERATION_KEY)
+    cursor = _extract_scalar(info, CHECKPOINT_ENCODER_CURSOR_KEY)
+    pause_and_park = bool(_extract_scalar(info, CHECKPOINT_PAUSE_AND_PARK_KEY) or False)
     if save_tag is not None and save_tag not in ("floor", "turn"):
         raise ValueError(f"Invalid {CHECKPOINT_SAVE_TAG_KEY}: {save_tag!r}")
     if restore_tag is not None and restore_tag not in ("floor", "turn"):

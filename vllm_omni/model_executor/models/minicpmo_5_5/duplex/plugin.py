@@ -3,15 +3,18 @@
 """Reuse the MiniCPM-o transport and reserve exactly one unsliced grid per frame."""
 
 import asyncio
+import stat
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from io import BytesIO
+from pathlib import Path
+from threading import Lock
 
 import pybase64
 from pydantic import ValidationError
 from vllm.multimodal.image import open_image
 
-from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexAppendPlan, DuplexFence, DuplexOutputAction, DuplexOutputDecision
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, reject_changed_runtime_value
 from vllm_omni.model_executor.common.audio.pcm import PCM_F32LE_BYTES_PER_SAMPLE, decode_pcm_f32le_base64
@@ -40,11 +43,105 @@ def vision_slots(grid: tuple[int, int]) -> int:
 
 
 def _grid_from_frame(frame: str) -> tuple[int, int]:
-    with open_image(BytesIO(pybase64.b64decode(frame, validate=True))) as image:
+    raw = pybase64.b64decode(frame, validate=True)
+    with open_image(BytesIO(raw)) as image:
         return frame_grid(*image.size)
 
 
-def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) -> DuplexOptions:
+def _read_bundled_ref_audio_uri(path: str) -> str:
+    encoded = pybase64.b64encode(Path(path).read_bytes()).decode("ascii")
+    return f"data:audio/wav;base64,{encoded}"
+
+
+_FileVersion = tuple[int, int, int, int, int]
+_CACHE_LOCK = Lock()
+
+
+def _bundled_ref_target(model_ref: str) -> tuple[Path, _FileVersion] | None:
+    """Resolve the active bundled fallback reference (en before zh) while HT audio is absent."""
+    assets = Path(model_ref) / "assets"
+    if (assets / "HT_ref_audio.wav").is_file():
+        return None
+    for name in ("ref_audio_en.wav", "ref_audio_zh.wav"):
+        candidate = assets / name
+        try:
+            info = candidate.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            return candidate, (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+    return None
+
+
+@dataclass
+class _BundledRefFlight:
+    task: asyncio.Task[str]
+    waiters: int = 0
+
+
+async def _bundled_zh_ref(
+    model_ref: str,
+    cache: dict[str, tuple[_FileVersion, str]],
+    inflight: dict[tuple[int, str, _FileVersion], _BundledRefFlight] | None = None,
+) -> str | None:
+    """Read on a worker thread with single-flight coalescing and version validation."""
+    loop_id = id(asyncio.get_running_loop())
+    if inflight is None:
+        inflight = {}
+    for _ in range(2):
+        target = _bundled_ref_target(model_ref)
+        with _CACHE_LOCK:
+            if target is None:
+                cache.pop(model_ref, None)
+                return None
+            ref_path, version = target
+            cached = cache.get(model_ref)
+            if cached is not None and cached[0] == version:
+                return cached[1]
+        fkey = (loop_id, model_ref, version)
+        flight = inflight.get(fkey)
+        if flight is None:
+            task = asyncio.create_task(asyncio.to_thread(_read_bundled_ref_audio_uri, str(ref_path)))
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            flight = inflight[fkey] = _BundledRefFlight(task)
+        flight.waiters += 1
+        try:
+            uri = await asyncio.shield(flight.task)
+        except FileNotFoundError:
+            if inflight.get(fkey) is flight:
+                del inflight[fkey]
+            continue
+        finally:
+            flight.waiters -= 1
+            if flight.waiters == 0:
+                if inflight.get(fkey) is flight:
+                    del inflight[fkey]
+                if not flight.task.done():
+                    flight.task.cancel()
+        after = _bundled_ref_target(model_ref)
+        if after is None or after[1] != version:
+            continue
+        with _CACHE_LOCK:
+            existing = cache.get(model_ref)
+            if existing is not cached:
+                if existing is not None and existing[0] == version:
+                    return existing[1]
+                continue
+            if len(cache) >= 8 and model_ref not in cache:
+                cache.pop(next(iter(cache)))
+            cache[model_ref] = (version, uri)
+        return uri
+    if _bundled_ref_target(model_ref) is None:
+        return None
+    raise DuplexRuntimeConfigError("Bundled reference audio changed during read")
+
+
+_SAMPLING_OPT_FIELDS = frozenset({"temperature", "top_k", "top_p", "repetition_penalty"})
+
+
+def _parse_options_bundle(
+    config: DuplexSessionConfig, defaults: Mapping[str, object]
+) -> tuple[DuplexOptions, dict[str, object], dict[str, object]]:
     if config.extra_body.get("realtime_tools") and (
         config.initial_user_text or config.extra_body.get("duplex_initial_user_text")
     ):
@@ -71,19 +168,32 @@ def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) 
     if config.extra_body.get("realtime_tools"):
         values.setdefault("temperature", 0.0)
     try:
-        return DuplexOptions.model_validate(values)
+        opts = DuplexOptions.model_validate(values)
     except ValidationError as exc:
         error = exc.errors(include_input=False)[0]
         raise DuplexRuntimeConfigError(f"{error['loc'][0]}: {error['msg']}") from exc
+    full_dump = opts.model_dump()
+    sampling_dump = {k: v for k, v in full_dump.items() if k in _SAMPLING_OPT_FIELDS}
+    return opts, full_dump, sampling_dump
 
 
-def _apply_options(runtime: dict, opts: DuplexOptions) -> dict:
-    runtime[OPTIONS_KEY] = opts.model_dump()
+def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) -> DuplexOptions:
+    return _parse_options_bundle(config, defaults)[0]
+
+
+def _apply_options(
+    runtime: dict,
+    opts: DuplexOptions,
+    *,
+    full_dump: Mapping[str, object] | None = None,
+    sampling_dump: Mapping[str, object] | None = None,
+) -> dict:
+    runtime[OPTIONS_KEY] = dict(full_dump) if full_dump is not None else opts.model_dump()
     runtime["duplex_window_config"]["sliding_window_mode"] = "off"
     runtime.pop("duplex_boundary_token_ids", None)
     runtime.setdefault("duplex_stage_max_tokens", {})["0"] = opts.max_new_speak_tokens_per_chunk
     sampling = runtime.setdefault("duplex_stage_sampling_params", {}).setdefault("0", {})
-    sampling.update(opts.model_dump(include={"temperature", "top_k", "top_p", "repetition_penalty"}))
+    sampling.update(sampling_dump if sampling_dump is not None else opts.model_dump(include=_SAMPLING_OPT_FIELDS))
     if TOOLS in runtime:
         runtime["duplex_stage_max_tokens"]["0"] += max(opts.listening_budget, opts.speaking_budget) + 5
     return runtime
@@ -126,6 +236,7 @@ class _MiniCPMO55PcmAppendBuffer(MiniCPMO45PcmAppendBuffer):
 class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     plugin_id = "minicpmo55"
     default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
+    _uses_vision_tile_pixels = False
     private_runtime_config_keys = MiniCPMO45DuplexPlugin.private_runtime_config_keys | {
         OPTIONS_KEY,
         TOOLS,
@@ -137,6 +248,9 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         super().__init__(encode_audio)
         self.data_plane = MiniCPMO55DataPlane(encode_audio)
         self.protocol = None
+        self._bundled_zh_ref_cache: dict[str, tuple[_FileVersion, str]] = {}
+        self._bundled_zh_ref_inflight: dict[tuple[int, str, _FileVersion], _BundledRefFlight] = {}
+        self.prefers_stage0_unit_pacing = True
 
     def create_session_state(self):
         return replace(super().create_session_state(), audio_buffer=_MiniCPMO55PcmAppendBuffer())
@@ -144,7 +258,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     def interruption_payload(self) -> dict[str, object] | None:
         return None
 
-    def capabilities(self, *, max_sessions: int):
+    def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return replace(
             super().capabilities(max_sessions=max_sessions),
             optional_input_modalities=frozenset({"audio", "video"}),
@@ -163,11 +277,27 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         if getattr(hf_config, "downsample_mode", "16x") != "16x":
             raise ValueError("MiniCPM-o 5.5 duplex requires 16x downsampling")
         defaults = {"slot_protocol": getattr(hf_config, "duplex_slot_protocol", True)}
-        opts = _parse_options(config, defaults)
+        opts, opts_full_dump, opts_sampling_dump = _parse_options_bundle(config, defaults)
         if config.extra_body.get("realtime_tools") and not opts.slot_protocol:
             raise DuplexRuntimeConfigError("Function calling requires the slot protocol")
+        used_bundled_zh_ref = False
+        if (
+            config.ref_audio is None
+            and "ref_audio" not in config.extra_body
+            and "tts_ref_audio" not in config.extra_body
+            and model_config is not None
+            and "audio" in self.deployment_capabilities(max_sessions=1).resolve_output_modalities(config.modalities)
+        ):
+            model_ref = getattr(model_config, "model", None)
+            if isinstance(model_ref, str) and model_ref:
+                uri = await _bundled_zh_ref(model_ref, self._bundled_zh_ref_cache, self._bundled_zh_ref_inflight)
+                if uri is not None:
+                    config = replace(config, ref_audio=uri)
+                    used_bundled_zh_ref = True
         runtime = await super().prepare_runtime_config(config, model_config=model_config)
-        return _apply_options(runtime, opts)
+        if used_bundled_zh_ref:
+            runtime["duplex_default_reference"] = True
+        return _apply_options(runtime, opts, full_dump=opts_full_dump, sampling_dump=opts_sampling_dump)
 
     async def _prepare_first_append_context(
         self, runtime, *, config, model_config, tokenizer, initial_user_text, ref_sample_count
@@ -225,17 +355,28 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         self, payload: dict[str, object], runtime_config: Mapping[str, object]
     ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
         audio = payload_audio(payload)
-        if TOOLS not in runtime_config or payload.get("format") != "pcm_f32le" or not isinstance(audio, str):
+        is_raw = isinstance(audio, (bytes, bytearray, memoryview))
+        if (
+            TOOLS not in runtime_config
+            or payload.get("format") != "pcm_f32le"
+            or not (is_raw or isinstance(audio, str))
+        ):
             return (), payload
         unit_bytes = _AUDIO_UNIT_SAMPLES * PCM_F32LE_BYTES_PER_SAMPLE
-        if (base64_decoded_size(audio) or 0) <= unit_bytes:
-            return (), payload
-        raw = decode_pcm_f32le_base64(audio, check_finite=False)
+        if is_raw:
+            raw = bytes(audio)
+            if len(raw) <= unit_bytes:
+                return (), payload
+        else:
+            assert isinstance(audio, str)
+            if (base64_decoded_size(audio) or 0) <= unit_bytes:
+                return (), payload
+            raw = decode_pcm_f32le_base64(audio, check_finite=False)
         units = []
         unit_pcm_bytes = payload.get("unit_pcm_bytes")
         for start in range(0, len(raw), unit_bytes):
             chunk = raw[start : start + unit_bytes].ljust(unit_bytes, b"\0")
-            part = {**payload, "audio": pybase64.b64encode(chunk).decode("ascii")}
+            part = {**payload, "audio": chunk if is_raw else pybase64.b64encode(chunk).decode("ascii")}
             part.pop("data", None)
             if isinstance(unit_pcm_bytes, list):
                 part["unit_pcm_bytes"] = [unit_pcm_bytes[len(units)]]
@@ -271,6 +412,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             payload.pop("unit_pcm_bytes", None)
             if payload.pop("minicpmo_frame_prefix", False) and TOOLS not in runtime_config:
                 self.data_plane.note_frame_prefix(request_id)
+        sample_count = payload_sample_count(payload)
         delta = 0
         if opts["slot_protocol"]:
             samples = payload_sample_count(payload) or 0
@@ -278,7 +420,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
                 raise DuplexRuntimeConfigError("Each MiniCPM-o tool append requires a single audio unit")
             first_audio = seq <= 1 or (isinstance(payload, dict) and payload.get("first_audio_window"))
             units = (
-                (duplex_first_append_unit_count(payload) or 1)
+                (duplex_first_append_unit_count(payload, sample_count=sample_count) or 1)
                 if first_audio
                 else max(1, samples // _AUDIO_UNIT_SAMPLES)
             )
@@ -304,6 +446,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             vision_tokens=sum(map(vision_slots, grids)),
             extra_tokens=delta,
             force_listen=seq <= opts["force_listen_count"],
+            sample_count=sample_count,
         )
         if events:
             prompt[EVENTS] = events

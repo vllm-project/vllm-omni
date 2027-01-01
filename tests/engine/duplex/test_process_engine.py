@@ -9,6 +9,7 @@ import asyncio
 import os
 import socket
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
@@ -25,6 +26,7 @@ from vllm_omni.engine.duplex.process_engine import (
     _QUEUE_BYTES,
     ProcessDuplexEngineClient,
     ProcessDuplexStageMetadata,
+    _DirectDuplexProcessWorker,
     _DuplexProcessWorker,
     _MessageSocket,
 )
@@ -293,6 +295,26 @@ def test_transport_abandoned_send_is_not_delivered(monkeypatch, cancel):
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+async def test_process_ipc_retains_no_custom_ref_audio_across_opens_and_rejections():
+    reader = asyncio.StreamReader()
+    channel = _MessageSocket(reader, None)
+    worker = _DuplexProcessWorker(fake_factory("fake", {}), channel)
+    uri_a = "data:audio/wav;base64," + "A" * 2048
+    uri_b = "data:audio/wav;base64," + "B" * 2048
+    for idx, uri in enumerate((uri_a, uri_b, uri_a)):
+        args = (f"s-{idx}", DuplexSessionConfig(ref_audio=uri))
+        reader.feed_data(channel.entry((idx, "open_session_async", args, {"timeout": 5})))
+    reader.feed_data(channel.entry((99, "shutdown", (), {})))
+    dispatched = []
+    worker.tasks = SimpleNamespace(
+        start_soon=lambda fn, *args: dispatched.append(args), cancel_scope=SimpleNamespace(cancel=lambda: None)
+    )
+    await worker.read_requests()
+    assert [args[1]["ref_audio"] for _, _, args, _ in dispatched] == [uri_a, uri_b, uri_a]
+    assert not hasattr(worker, "_ref_audio_intern_slots")
+
+
 def test_transport_rejects_oversized_message():
     with pytest.raises(ValueError, match="queue budget"):
         _MessageSocket.entry(("command", b"x" * _QUEUE_BYTES))
@@ -490,3 +512,64 @@ def test_worker_stops_all_tasks_on_disconnect_or_overflow(monkeypatch, failure):
 def test_startup_failure_propagates():
     with pytest.raises(RuntimeError, match="test startup failure"):
         ProcessDuplexEngineClient("fake", {"init_timeout": SPAWN_INIT_TIMEOUT_S}, factory=failing_factory)
+
+
+@pytest.mark.asyncio
+async def test_direct_worker_preserves_wait_for_closing_slot():
+    from tests.engine.duplex.test_session_manager import Harness, PlacementStagePort
+
+    port = PlacementStagePort(replicas=1, capacity=1)
+    async with Harness.create(stage_port=port, max_sessions=1) as harness:
+        channel = _MessageSocket(asyncio.StreamReader(), Mock(drain=AsyncMock()))
+        worker = _DirectDuplexProcessWorker(
+            fake_factory("fake", {}),
+            channel,
+            SimpleNamespace(session_manager=harness.manager),
+        )
+        worker.tasks = SimpleNamespace(
+            start_soon=lambda fn, *args: None,
+            cancel_scope=SimpleNamespace(cancel=lambda: None),
+        )
+        cfg = DuplexSessionConfig(model="fake-model")
+        try:
+            opened = await worker._run_control("open_session_async", ["a", cfg], {"timeout": 5.0})
+            assert opened.ok
+
+            port.cleanup_gate = asyncio.Event()
+            closing = asyncio.create_task(
+                worker._run_control("close_session_async", ["a"], {"reason": "client_close", "timeout": 5.0})
+            )
+            await asyncio.wait_for(port.cleanup_started.wait(), timeout=1.0)
+            try:
+                with pytest.raises(DuplexSessionError) as rejected:
+                    await asyncio.wait_for(
+                        worker._run_control(
+                            "open_session_async",
+                            ["b", cfg],
+                            {"timeout": 5.0, "wait_for_closing_slot": False},
+                        ),
+                        timeout=1.0,
+                    )
+                assert rejected.value.code == "resource_exhausted"
+                assert rejected.value.retryable
+                assert "b" not in worker.buffers
+
+                waiting = asyncio.create_task(
+                    worker._run_control(
+                        "open_session_async",
+                        ["c", cfg],
+                        {"timeout": 5.0, "wait_for_closing_slot": True},
+                    )
+                )
+                await asyncio.sleep(0.05)
+                assert not waiting.done()
+            finally:
+                port.cleanup_gate.set()
+                await asyncio.gather(closing, return_exceptions=True)
+
+            assert (await asyncio.wait_for(closing, timeout=2.0)).ok
+            assert (await asyncio.wait_for(waiting, timeout=2.0)).ok
+        finally:
+            for buf in tuple(worker.buffers.values()):
+                buf.close()
+            channel.close()

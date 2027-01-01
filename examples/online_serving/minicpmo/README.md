@@ -63,6 +63,44 @@ vllm serve openbmb/MiniCPM-o-4_5 \
     --host 0.0.0.0 --port 8099
 ```
 
+The default single-GPU CUDA deployment uses 64 duplex sessions when at
+least 80 GiB is free at startup. It reserves 26 GiB for Thinker KV and
+keeps the checkpoint precision. With less free memory or an unavailable
+memory reading, it keeps 16 sessions and 8 GiB of Thinker KV.
+The automatic profile requires chunked prefill and chunked multimodal
+inputs because a single video can exceed its 320-token step budget.
+To measure busy RTF in a local deployment, add `--duplex-collect-stats`.
+Distributed stage mode cannot use this option because remote replicas
+can join after startup.
+See [duplex capacity](../../../docs/design/fullduplex.md#minicpm-o-cuda-duplex-capacity)
+for the sizing and override rules.
+
+For up to eight concurrent audio and video sessions on one CUDA GPU,
+use the following profile. It admits one media append per Thinker step
+and uses one Code2Wav replica. It preserves the checkpoint precision,
+camera resolution and sampling defaults. Batch shapes can affect the
+generated answers. Responses can span several real-time input frames.
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+    --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_c8.yaml \
+    --duplex-collect-stats
+```
+
+For 64 sessions, start with the automatic deployment above. To try
+Triton text attention with up to three decode steps between media
+appends, use the fixed 64-session profile below. This option can
+increase response time. It requires at least 80 GiB free on one CUDA
+GPU and skips automatic CPU placement. The example binds all three
+stages to NUMA node 0. Adjust the node for your GPU or omit
+`--stage-overrides` to leave CPU placement to the operating system.
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code --duplex-collect-stats \
+    --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_c64.yaml \
+    --stage-overrides '{"0":{"numa_bind":true,"numa_bind_nodes":[0]},"1":{"numa_bind":true,"numa_bind_nodes":[0]},"2":{"numa_bind":true,"numa_bind_nodes":[0]}}'
+```
+
 For local ModelScope checkpoints, replace `openbmb/MiniCPM-o-4_5` with the
 checkpoint path. For native full-duplex, connect `/v1/realtime?duplex=1` on
 this same server.

@@ -40,6 +40,7 @@ from vllm_omni.engine.duplex.config import (
 )
 from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexToolExchange
 from vllm_omni.engine.duplex.events import TurnEvent
+from vllm_omni.engine.duplex.json_utils import copy_json_value as _copy_metric_value
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
 from vllm_omni.engine.duplex.session.context_view import DuplexHistoryView
@@ -70,6 +71,90 @@ def _default_lease() -> DuplexLeaseState:
     return DuplexLeaseState(config=DuplexLeaseConfig(), generation=0, last_activity=time.monotonic())
 
 
+def _is_runtime_scalar(value: object) -> bool:
+    # A container's metaclass can compare equal to a builtin scalar type.
+    kind = type(value)
+    return value is None or kind is str or kind is int or kind is float or kind is bool or kind is bytes
+
+
+_STAGE_METRIC_ADDITIVE_FIELDS = (
+    "num_tokens_in",
+    "num_tokens_out",
+    "stage_gen_time_ms",
+    "postprocess_time_ms",
+    "audio_generated_frames",
+    "audio_duration_s",
+    "image_pixels",
+    "output_unit_count",
+)
+_STAGE_METRIC_FIRST_POSITIVE_FIELDS = (
+    "serving_time_to_first_output_ms",
+    "vllm_ttft_ms",
+)
+_STAGE_METRIC_INTERVAL_FIELDS = (
+    ("inter_output_latencies_ms", "inter_output_latency_ms"),
+    ("vllm_itls_ms", "vllm_itl_ms"),
+)
+_STAGE_METRIC_HANDLED_FIELDS = frozenset(
+    {
+        *_STAGE_METRIC_ADDITIVE_FIELDS,
+        *_STAGE_METRIC_FIRST_POSITIVE_FIELDS,
+        "vllm_tpot_ms",
+        *(name for pair in _STAGE_METRIC_INTERVAL_FIELDS for name in pair),
+    }
+)
+
+
+def _copy_runtime_value(value: object) -> object:
+    """Copy mutable JSON-like runtime containers without aliasing session state."""
+    value_type = type(value)
+    if (
+        value is None
+        or value_type is str
+        or value_type is int
+        or value_type is float
+        or value_type is bool
+        or value_type is bytes
+    ):
+        return value
+    if type(value) is dict:
+        out: dict[object, object] = {}
+        for key, item in value.items():
+            ik = type(item)
+            out[key] = (
+                item
+                if (item is None or ik is str or ik is int or ik is float or ik is bool or ik is bytes)
+                else _copy_runtime_value(item)
+            )
+        return out
+    if type(value) is list:
+        out_list: list[object] = []
+        append = out_list.append
+        for item in value:
+            ik = type(item)
+            append(
+                item
+                if (item is None or ik is str or ik is int or ik is float or ik is bool or ik is bytes)
+                else _copy_runtime_value(item)
+            )
+        return out_list
+    if type(value) is tuple:
+        if all(map(_is_runtime_scalar, value)):
+            return value
+        return tuple(_copy_runtime_value(item) for item in value)
+    if type(value) is set:
+        return {_copy_runtime_value(item) for item in value}
+    if isinstance(value, list):
+        return [_copy_runtime_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_runtime_value(item) for item in value)
+    if isinstance(value, set):
+        return {_copy_runtime_value(item) for item in value}
+    if isinstance(value, dict | Mapping):
+        return {key: _copy_runtime_value(item) for key, item in value.items()}
+    return value
+
+
 def _object_dict(**fields: object) -> dict[str, object]:
     return dict(fields)
 
@@ -92,6 +177,7 @@ class InputBufferState:
     overlap_speech_ms: int = 0
     reserved_input_bytes: int = 0
     queued_input_bytes: int = 0
+    staged_input_bytes: int = 0
     pending_turns: int = 0
 
 
@@ -305,6 +391,7 @@ class DuplexEngineSession:
 
     def __post_init__(self) -> None:
         self.config = self.config.with_output_capabilities(self.capabilities)
+        self._runtime_config = _copy_runtime_value(self._runtime_config)  # type: ignore[assignment]
         if self.accepted_fence is None:
             self.accepted_fence = self.fence
         else:
@@ -525,10 +612,13 @@ class DuplexEngineSession:
 
     @property
     def runtime_config(self) -> Mapping[str, object]:
-        return MappingProxyType(dict(self._runtime_config))
+        # Return a detached read-only top-level view. Nested dict/list values
+        # are copied too; callers and plugins cannot mutate the session-owned
+        # runtime configuration without going through replace_runtime_config().
+        return MappingProxyType(_copy_runtime_value(self._runtime_config))  # type: ignore[arg-type]
 
     def replace_runtime_config(self, runtime_config: Mapping[str, object]) -> None:
-        self._runtime_config = dict(runtime_config)
+        self._runtime_config = _copy_runtime_value(runtime_config)  # type: ignore[assignment]
         self.config_generation += 1
 
     @property
@@ -1018,7 +1108,13 @@ class DuplexEngineSession:
 
     @property
     def pending_input_bytes(self) -> int:
-        return self._input.reserved_input_bytes + self._input.queued_input_bytes
+        return self._input.reserved_input_bytes + self._input.queued_input_bytes + self._input.staged_input_bytes
+
+    def charge_staged_input_bytes(self, size: int) -> None:
+        self._input.staged_input_bytes += max(0, int(size))
+
+    def release_staged_input_bytes(self, size: int) -> None:
+        self._input.staged_input_bytes = max(0, self._input.staged_input_bytes - max(0, int(size)))
 
     @property
     def pending_input_turns(self) -> int:
@@ -1534,7 +1630,7 @@ class DuplexEngineSession:
         return self.response_stage_metrics_snapshot()
 
     def response_stage_metrics_snapshot(self) -> dict[str, dict[str, object]]:
-        return copy.deepcopy(self._response.stage_metrics)
+        return _copy_metric_value(self._response.stage_metrics)
 
     def add_response_stage_metrics(self, stage_metrics: Mapping[Any, Any] | None) -> None:
         """Fold a stage snapshot into the active response without copying the totals."""
@@ -1547,30 +1643,10 @@ class DuplexEngineSession:
         if not isinstance(stage_metrics, Mapping):
             return
 
-        additive_fields = (
-            "num_tokens_in",
-            "num_tokens_out",
-            "stage_gen_time_ms",
-            "postprocess_time_ms",
-            "audio_generated_frames",
-            "audio_duration_s",
-            "image_pixels",
-            "output_unit_count",
-        )
-        first_positive_fields = (
-            "serving_time_to_first_output_ms",
-            "vllm_ttft_ms",
-        )
-        interval_fields = (
-            ("inter_output_latencies_ms", "inter_output_latency_ms"),
-            ("vllm_itls_ms", "vllm_itl_ms"),
-        )
-        handled_fields = {
-            *additive_fields,
-            *first_positive_fields,
-            "vllm_tpot_ms",
-            *(name for pair in interval_fields for name in pair),
-        }
+        additive_fields = _STAGE_METRIC_ADDITIVE_FIELDS
+        first_positive_fields = _STAGE_METRIC_FIRST_POSITIVE_FIELDS
+        interval_fields = _STAGE_METRIC_INTERVAL_FIELDS
+        handled_fields = _STAGE_METRIC_HANDLED_FIELDS
 
         for raw_stage_id, raw_values in stage_metrics.items():
             if not isinstance(raw_values, Mapping):
@@ -1625,7 +1701,12 @@ class DuplexEngineSession:
 
             for name, value in raw_values.items():
                 if name not in handled_fields:
-                    current[str(name)] = copy.deepcopy(value)
+                    vt = type(value)
+                    current[str(name)] = (
+                        value
+                        if (value is None or vt is str or vt is int or vt is float or vt is bool or vt is bytes)
+                        else _copy_metric_value(value)
+                    )
 
     def accumulate_overlap_speech(self, duration_ms: int) -> int:
         self._input.overlap_speech_ms += max(0, int(duration_ms))
@@ -2580,7 +2661,7 @@ class DuplexEngineSession:
         copied_session = _copy_mapping(extra_body.get("realtime_session_payload"))
         if copied_session is not None:
             for key, value in copied_session.items():
-                if key not in payload and key != "extra_body":
+                if key not in payload and key not in {"extra_body", "ref_audio", "tts_ref_audio"}:
                     payload[key] = value
         return payload
 

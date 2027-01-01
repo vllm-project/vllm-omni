@@ -17,6 +17,7 @@ one private pool; a replay's results stay valid until the next replay.
 
 from __future__ import annotations
 
+import inspect
 import math
 import weakref
 from collections import Counter, OrderedDict
@@ -54,6 +55,15 @@ def reachable_conformer_cache_frames(*, start: int, prompt_len: int, suffix: int
                 seen.add(following)
                 frontier.append(following)
     return sorted(seen)
+
+
+def _supports_out_buffers(fn: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    keyword_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return all(name in params and params[name].kind in keyword_kinds for name in ("new_cnn_out", "new_att_out"))
 
 
 def _precision_state() -> tuple[object, ...]:
@@ -98,12 +108,13 @@ class TerminalFlowGraph:
         self.position_tables = position_tables
         self.amp = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
         self.precision = _precision_state()
-        self.tokens = torch.zeros((rows, width), device=device, dtype=torch.long)
-        self.cnn = cnn.new_zeros((rows, *cnn.shape[1:]))
-        self.low = att.new_zeros((split, rows, att.shape[2], history // 2, att.shape[4]))
-        self.high = att.new_zeros((att.shape[0] - split, rows, att.shape[2], history, att.shape[4]))
-        self.lengths = self.tokens.new_full((rows,), width)
-        self.offsets = self.tokens.new_zeros(rows)
+        with torch.inference_mode(False), torch.no_grad():
+            self.tokens = torch.zeros((rows, width), device=device, dtype=torch.long)
+            self.cnn = cnn.new_zeros((rows, *cnn.shape[1:]))
+            self.low = att.new_zeros((split, rows, att.shape[2], history // 2, att.shape[4]))
+            self.high = att.new_zeros((att.shape[0] - split, rows, att.shape[2], history, att.shape[4]))
+            self.lengths = self.tokens.new_full((rows,), width)
+            self.offsets = self.tokens.new_zeros(rows)
         args = (self.tokens, self.cnn, self.low, self.high, self.lengths, self.lengths, self.offsets)
         self.caller, self.stream, self.graph, self.hidden = _capture_on_side_stream(
             device, self.amp, lambda: body(*args, terminal_only=True)
@@ -141,22 +152,24 @@ class TerminalFlowGraph:
     def run(self, tokens, states, rows):
         from vllm_omni.utils.device_copy import index_to_device
 
+        if not rows:
+            return []
         lengths, offsets = [], []
         for dst, idx in enumerate(rows):
             token = tokens[idx]
             cache = states[idx].flow_cache["conformer_att_cache"]
             n = cache.shape[3]
+            offset = self.history - n
             self.tokens[dst, : token.numel()].copy_(token)
             self.cnn[dst].copy_(states[idx].flow_cache["conformer_cnn_cache"][0])
-            self.low[:, dst, :, (self.history - n) // 2 :].copy_(cache[: self.split, 0, :, : n // 2])
-            self.high[:, dst, :, self.history - n :].copy_(cache[self.split :, 0])
+            self.low[:, dst, :, offset // 2 :].copy_(cache[: self.split, 0, :, : n // 2])
+            self.high[:, dst, :, offset:].copy_(cache[self.split :, 0])
             lengths.append(token.numel())
-            offsets.append(self.history - n)
-        count = len(rows)
-        self.lengths[:count].copy_(index_to_device(lengths, self.tokens.device))
-        self.offsets[:count].copy_(index_to_device(offsets, self.tokens.device))
+            offsets.append(offset)
+        self.lengths[: len(rows)].copy_(index_to_device(lengths, self.tokens.device))
+        self.offsets[: len(rows)].copy_(index_to_device(offsets, self.tokens.device))
         self.graph.replay()
-        return [self.hidden[i : i + 1, : 2 * n].clone() for i, n in enumerate(lengths)]
+        return [self.hidden[dst : dst + 1, : 2 * n].clone() for dst, n in enumerate(lengths)]
 
 
 class FlowEncoderGraphs:
@@ -191,6 +204,7 @@ class FlowEncoderGraphs:
         terminal: bool = False,
     ) -> None:
         self.encode_fn = encode_fn
+        self._encode_into_out = _supports_out_buffers(encode_fn)
         self.rows = tuple(sorted({int(r) for r in rows if int(r) > 0}))
         self.lookahead, self.upsample = int(lookahead), int(upsample)
         self.terminal = terminal
@@ -247,7 +261,16 @@ class FlowEncoderGraphs:
         return [(rows, width, length) for rows in self.rows for width in self.token_widths for length in frames]
 
     def _body(self, views: dict[str, torch.Tensor]) -> None:
-        outputs = self.encode_fn(views["tokens"], cnn_cache=views["cnn"], att_cache=views["att"])
+        if self._encode_into_out:
+            outputs = self.encode_fn(
+                views["tokens"],
+                cnn_cache=views["cnn"],
+                att_cache=views["att"],
+                new_cnn_out=views["new_cnn"],
+                new_att_out=views["new_att"],
+            )
+        else:
+            outputs = self.encode_fn(views["tokens"], cnn_cache=views["cnn"], att_cache=views["att"])
         for name, value in zip(("hidden", "new_cnn", "new_att"), outputs, strict=True):
             target = views[name]
             if value.shape != target.shape or value.dtype != target.dtype:
@@ -255,7 +278,8 @@ class FlowEncoderGraphs:
                     f"flow encoder {name} output {tuple(value.shape)}/{value.dtype} does not match "
                     f"the captured layout {tuple(target.shape)}/{target.dtype}"
                 )
-            target.copy_(value)
+            if value.data_ptr() != target.data_ptr() or value.stride() != target.stride():
+                target.copy_(value)
 
     def _record(self, views: dict[str, torch.Tensor]) -> Any:
         """Warm up on a side stream, then capture into the shared private pool."""
@@ -271,26 +295,32 @@ class FlowEncoderGraphs:
         side = self._capture_stream
         side.wait_stream(current)
         amp, dtype = torch.is_autocast_enabled(device.type), torch.get_autocast_dtype(device.type)
-        with (
-            api.stream(side),
-            _graph_execution_context(device),
-            torch.autocast(device.type, enabled=amp, dtype=dtype, cache_enabled=False),
-        ):
-            for _ in range(2):
+        primed_cuda = device.type == "cuda" and torch.version.hip is None and bool(self.graphs)
+        try:
+            with (
+                api.stream(side),
+                _graph_execution_context(device),
+                torch.autocast(device.type, enabled=amp, dtype=dtype, cache_enabled=False),
+            ):
+                for _ in range(1 if primed_cuda else 2):
+                    self._body(views)
+            if primed_cuda:
+                side.synchronize()
+            else:
+                api.synchronize(device)
+            if self._pool is None:
+                self._pool = api.graph_pool_handle()
+            graph = api.NPUGraph() if device.type == "npu" else api.CUDAGraph()
+            with (
+                _graph_execution_context(device),
+                torch.autocast(device.type, enabled=amp, dtype=dtype, cache_enabled=False),
+                api.graph(graph, pool=self._pool, stream=side),
+            ):
                 self._body(views)
-        current.wait_stream(side)
-        api.synchronize(device)
-        if self._pool is None:
-            self._pool = api.graph_pool_handle()
-        graph = api.NPUGraph() if device.type == "npu" else api.CUDAGraph()
-        with (
-            _graph_execution_context(device),
-            torch.autocast(device.type, enabled=amp, dtype=dtype, cache_enabled=False),
-            api.graph(graph, pool=self._pool, stream=side),
-        ):
-            self._body(views)
-        current.wait_stream(side)
-        return graph
+            return graph
+        finally:
+            # A failed warmup can still have queued work reading the arena.
+            current.wait_stream(side)
 
     def capture(
         self,
@@ -345,9 +375,10 @@ class FlowEncoderGraphs:
             del outputs, probe
         # Ordinary tensors, not inference tensors: replays write them in and outside inference mode.
         with torch.inference_mode(False):
-            for name in layouts[0]:
-                numel = max(math.prod(layout[name]) for layout in layouts)
-                self._storage[name] = torch.zeros(numel, dtype=dtypes[name], device=device)
+            self._storage = {
+                name: torch.zeros(max(math.prod(layout[name]) for layout in layouts), dtype=dtypes[name], device=device)
+                for name in layouts[0]
+            }
         self._precision = _precision_state()
         if device.type in {"cuda", "npu"}:
             self._caller_stream = _graph_api(device).current_stream(device)
@@ -361,6 +392,7 @@ class FlowEncoderGraphs:
                     with torch.inference_mode(False):
                         views = {name: self._storage[name][: math.prod(s)].view(s) for name, s in layout.items()}
                     self.graphs[key] = (self._record(views), views)
+            self._held = tuple(self._held_tensors())
         except Exception:
             # A partial set would replay some shapes and not others.
             self.graphs.clear()
@@ -369,7 +401,6 @@ class FlowEncoderGraphs:
             self.enabled = False
             self._failed = True
             raise
-        self._held = tuple(self._held_tensors())
         return len(self.graphs)
 
     def storage_bytes(self) -> int:
@@ -407,10 +438,14 @@ class FlowEncoderGraphs:
             return None
         key = (rows, int(tokens.shape[1]), int(att_rows[0].shape[3]) if att_rows[0].dim() == 5 else -1)
         if (entry := self.graphs.get(key)) is None:
-            # Large serving batches reuse the small startup arena. Never pad
-            # conformer cache lengths: relative attention depends on them.
-            sizes = sorted((r for r, w, f in self.graphs if (w, f) == key[1:]), reverse=True)
-            if not sizes or rows <= sizes[0] or 1 not in sizes:
+            # A truncated key for an explicitly configured batch size (or B=1)
+            # must stay eager so GEMM shape and FP32 rounding never drift.
+            if rows <= 1 or rows in self.rows:
+                return None
+            # Uncaptured serving batch sizes (e.g. 17..31 when rows=[1..16, 32],
+            # or >32) reuse smaller exact startup-arena graphs with zero padding.
+            sizes = sorted((r for r, w, f in self.graphs if (w, f) == key[1:] and r < rows), reverse=True)
+            if not sizes or 1 not in sizes:
                 return None
             outputs = None
             start = 0
@@ -762,17 +797,20 @@ class FlowEncoderGraphs:
             return existing[1]
         pool = torch.cuda.graph_pool_handle()
         stream = create_cuda_stream(device)
-        static = torch.zeros(1, device=device)
+        with torch.inference_mode(False), torch.no_grad():
+            static = torch.zeros(1, device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(stream):
-            for _ in range(2):
-                kept = static + 0
-            stream.synchronize()
-            sentinel = torch.cuda.CUDAGraph()
-            sentinel._capture_stream_owner = stream
-            with torch.cuda.graph(sentinel, pool=pool, stream=stream):
-                kept = static + 0
-        torch.cuda.current_stream(device).wait_stream(stream)
+        try:
+            with torch.cuda.stream(stream):
+                for _ in range(2):
+                    kept = static + 0
+                stream.synchronize()
+                sentinel = torch.cuda.CUDAGraph()
+                sentinel._capture_stream_owner = stream
+                with pause_gc_during_capture(), torch.cuda.graph(sentinel, pool=pool, stream=stream):
+                    kept = static + 0
+        finally:
+            torch.cuda.current_stream(device).wait_stream(stream)
         self._slots[slot] = (device, pool, sentinel, static, kept, stream)
         return pool
 
@@ -781,22 +819,25 @@ class FlowEncoderGraphs:
         pool = self._ensure_pool(device, slot)
         stream = self._slots[slot][5]
         stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(stream), torch.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
-            static = tuple(None if x is None else x.clone() for x in inputs)
+        try:
+            with torch.cuda.stream(stream), torch.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
+                with torch.inference_mode(False), torch.no_grad():
+                    static = tuple(None if x is None else x.detach().clone() for x in inputs)
 
-            def compute():
-                return self.forward(static[0], last_chunk=last_chunk, cnn_cache=static[1], att_cache=static[2])
+                def compute():
+                    return self.forward(static[0], last_chunk=last_chunk, cnn_cache=static[1], att_cache=static[2])
 
-            # Prime kernels on the capture stream, with autocast weight caching
-            # disabled so temporary casted weights cannot escape capture.
-            for _ in range(2):
-                compute()
-            stream.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            graph._capture_stream_owner = stream
-            with torch.cuda.graph(graph, pool=pool, stream=stream):
-                outputs = compute()
-        torch.cuda.current_stream(device).wait_stream(stream)
+                # Prime kernels on the capture stream, with autocast weight caching
+                # disabled so temporary casted weights cannot escape capture.
+                for _ in range(2):
+                    compute()
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                graph._capture_stream_owner = stream
+                with pause_gc_during_capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
+                    outputs = compute()
+        finally:
+            torch.cuda.current_stream(device).wait_stream(stream)
         return graph, static, outputs, tuple(position_tables)
 
 
@@ -834,9 +875,12 @@ class FlowPositionLinear(nn.Linear):
         if start < 0 or positions.data_ptr() != table.data_ptr() + start * table.stride(1) * table.element_size():
             return F.linear(positions, self.weight)
 
+        if self.weight.is_inference():
+            return F.linear(positions, self.weight)
+
         policy = (
             self.weight.data_ptr(),
-            None if self.weight.is_inference() else self.weight._version,
+            self.weight._version,
             None if table.is_inference() else table._version,
             torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
             torch.backends.cuda.matmul.allow_tf32,
@@ -848,7 +892,8 @@ class FlowPositionLinear(nn.Linear):
                 return F.linear(positions, self.weight)
             size = min(table.shape[1], 2047)
             low = (table.shape[1] - size) // 2
-            self._projected = cached = F.linear(table[:, low : low + size], self.weight)
+            with torch.inference_mode(False), torch.no_grad():
+                self._projected = cached = F.linear(table[:, low : low + size], self.weight)
             self._source = table
             self._policy = policy
         if table is not self._source or self._policy != policy or width > cached.shape[1]:

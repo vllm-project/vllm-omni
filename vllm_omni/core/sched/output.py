@@ -11,6 +11,20 @@ from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointOp
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.engine import AdditionalInformationPayload, PayloadSenderInfo
 
+_NEW_REQUEST_DATA_FIELD_NAMES = tuple(f.name for f in fields(NewRequestData))
+_NEW_REQUEST_DATA_FIELD_SET = frozenset(_NEW_REQUEST_DATA_FIELD_NAMES)
+_OMNI_NEW_REQUEST_DATA_EXTRA_FIELDS = frozenset(
+    {
+        "external_req_id",
+        "additional_information",
+        "model_intermediate_buffer",
+        "resumable",
+        "return_hidden_states",
+        "segment_generation",
+        "client_index",
+    }
+)
+
 
 @dataclass
 class OmniNewRequestData(NewRequestData):
@@ -47,7 +61,33 @@ class OmniNewRequestData(NewRequestData):
         request: Request | None,
     ) -> "OmniNewRequestData":
         """Preserve upstream request data while attaching Omni payloads."""
-        base_data = {field.name: getattr(data, field.name) for field in fields(NewRequestData)}
+        if (
+            cls is OmniNewRequestData
+            and type(data) is NewRequestData
+            and cls.__dataclass_fields__.keys() == _NEW_REQUEST_DATA_FIELD_SET | _OMNI_NEW_REQUEST_DATA_EXTRA_FIELDS
+        ):
+            src_dict = getattr(data, "__dict__", None)
+            if isinstance(src_dict, dict) and (
+                _NEW_REQUEST_DATA_FIELD_SET <= src_dict.keys()
+                if type(src_dict) is dict
+                else all(name in src_dict for name in _NEW_REQUEST_DATA_FIELD_NAMES)
+            ):
+                obj = object.__new__(cls)
+                dst = obj.__dict__
+                if type(src_dict) is dict and len(src_dict) == len(_NEW_REQUEST_DATA_FIELD_NAMES):
+                    dst.update(src_dict)
+                else:
+                    for name in _NEW_REQUEST_DATA_FIELD_NAMES:
+                        dst[name] = src_dict[name]
+                dst["external_req_id"] = getattr(request, "external_req_id", None)
+                dst["additional_information"] = getattr(request, "additional_information", None)
+                dst["model_intermediate_buffer"] = getattr(request, "model_intermediate_buffer", None)
+                dst["resumable"] = bool(getattr(request, "resumable", False))
+                dst["return_hidden_states"] = bool(getattr(request, "return_hidden_states", False))
+                dst["segment_generation"] = getattr(request, "_omni_segment_generation", None)
+                dst["client_index"] = int(getattr(request, "client_index", 0) or 0)
+                return obj
+        base_data = {name: getattr(data, name) for name in _NEW_REQUEST_DATA_FIELD_NAMES}
         return cls(
             **base_data,
             external_req_id=getattr(request, "external_req_id", None),
@@ -179,4 +219,7 @@ class OmniSchedulerOutput(SchedulerOutput):
     duplex_carry_ops: list[WindowOperation] = field(default_factory=list)
     #: Atomic hybrid (KV + GDN/Mamba) checkpoint save/restore/release ops.
     omni_checkpoint_ops: list[HybridCheckpointOp] = field(default_factory=list)
+    #: Next-queued duplex append envelopes peeked (not popped) for CPU-only
+    #: lookahead during the current step's GPU execution shadow (TP1/PP1 only).
+    duplex_lookahead_buffers: list[dict[str, object]] | None = None
     parked_duplex_req_ids: set[str] = field(default_factory=set)

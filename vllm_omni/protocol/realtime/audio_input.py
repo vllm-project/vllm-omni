@@ -26,7 +26,6 @@ session.
 
 from __future__ import annotations
 
-import base64
 import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -42,6 +41,7 @@ from vllm_omni.protocol.realtime.formats import (
 )
 from vllm_omni.protocol.realtime.items import validate_realtime_video_frames
 from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
+from vllm_omni.utils import base64_utils as base64
 
 __all__ = [
     "REALTIME_INPUT_HINT_KEYS",
@@ -136,7 +136,7 @@ def input_looks_like_speech(
         return float(probability) >= 0.5
     if fmt != "pcm_f32le":
         return True
-    if isinstance(audio, bytes | bytearray):
+    if isinstance(audio, bytes | bytearray | memoryview):
         raw = bytes(audio)
     elif isinstance(audio, str):
         try:
@@ -150,7 +150,9 @@ def input_looks_like_speech(
     samples = np.frombuffer(raw, dtype=np.float32)
     if samples.size == 0:
         return False
-    rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32)))))
+    # Preserve the float32 reduction and rounding at the speech threshold.
+    with np.errstate(over="ignore", invalid="ignore"):
+        rms = float(np.sqrt(np.mean(np.square(samples))))
     threshold = event.get("overlap_silence_rms")
     if not isinstance(threshold, int | float):
         vad = event.get("vad")
@@ -248,7 +250,7 @@ def decode_audio_append(
             audio_bytes = base64.b64decode(cast("str", audio), validate=True)
         except (binascii.Error, ValueError) as exc:
             raise RealtimeProtocolError("input audio is not valid base64", code="bad_audio", event_id=event_id) from exc
-    hints: dict[str, object] = {}
+    hints = {}
     if hints_source is not None:
         copy_realtime_input_hints(hints_source, hints)
     copy_realtime_input_hints(event, hints)

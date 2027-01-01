@@ -12,7 +12,9 @@ tokens. It inherits intermediate buffers and lifecycle hooks from
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import replace
+from threading import Lock, RLock
 from typing import Any
 
 import numpy as np
@@ -37,6 +39,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.omni_ar_model_runner import (
     _async_copy_mm,
+    _async_copy_tensor,
     _ensure_tensor_values,
     _OwnedTensorTracker,
 )
@@ -207,6 +210,387 @@ def _materialize_generation_payload_list(
     return pooler
 
 
+class _PinnedD2HSlabRing:
+    """Reusable pinned 1D host slabs for async generation D2H copies.
+
+    Avoids per-step ``cudaHostAlloc``/``cudaFreeHost`` on multi-MB audio slabs
+    and keeps pinned memory out of downstream output queues by copying into a
+    plain pageable CPU buffer once ``copy_event.synchronize()`` completes on
+    the background materialization thread.
+    """
+
+    _PAGEABLE_SLAB_BYTES = 16 * 1024 * 1024
+    _PAGEABLE_ALIGN_BYTES = 64
+    _MAX_PINNED_SLAB_BYTES = 64 * 1024 * 1024
+
+    def __init__(self, num_slots: int = 4) -> None:
+        # GC can discard an abandoned lease during another allocation.
+        self._lock = RLock()
+        self._slabs: list[torch.Tensor | None] = [None] * num_slots
+        self._in_use: list[bool] = [False] * num_slots
+        self._cursor = 0
+        self._pageable_slabs: dict[torch.dtype, tuple[torch.Tensor, int]] = {}
+
+    def _new_prefaulted_pageable_slab(self, dtype: torch.dtype) -> torch.Tensor:
+        itemsize = max(1, int(dtype.itemsize))
+        elems = max(1, self._PAGEABLE_SLAB_BYTES // itemsize)
+        with torch.inference_mode(False):
+            slab = torch.empty(elems, dtype=dtype, device="cpu")
+            if dtype.is_complex:
+                step = max(1, 4096 // itemsize)
+                slab[::step] = 0
+            else:
+                slab.view(torch.uint8)[::4096] = 0
+            return slab
+
+    def alloc_pageable(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
+        """Return a 64B-aligned disjoint slice from a pre-faulted 16 MiB CPU bump slab."""
+        if numel <= 0:
+            with torch.inference_mode(False):
+                return torch.empty(0, dtype=dtype, device="cpu")
+        itemsize = int(dtype.itemsize)
+        if itemsize <= 0 or (self._PAGEABLE_ALIGN_BYTES % itemsize) != 0:
+            with torch.inference_mode(False):
+                return torch.empty(numel, dtype=dtype, device="cpu")
+        slab_elems = self._PAGEABLE_SLAB_BYTES // itemsize
+        if numel > (slab_elems // 2):
+            with torch.inference_mode(False):
+                return torch.empty(numel, dtype=dtype, device="cpu")
+        align_elems = self._PAGEABLE_ALIGN_BYTES // itemsize
+        align_mask = align_elems - 1
+        with self._lock:
+            cur = self._pageable_slabs.get(dtype)
+            if cur is None or cur[1] + numel > int(cur[0].numel()):
+                slab = self._new_prefaulted_pageable_slab(dtype)
+                off = 0
+            else:
+                slab, off = cur
+            next_off = (off + numel + align_mask) & ~align_mask
+            self._pageable_slabs[dtype] = (slab, next_off)
+        with torch.inference_mode(False):
+            return slab[off : off + numel]
+
+    def acquire(self, numel: int, dtype: torch.dtype) -> tuple[int, torch.Tensor] | None:
+        with self._lock:
+            n = len(self._slabs)
+            slot = -1
+            fallback = -1
+            # Prefer an already-allocated free slot large enough to avoid live cudaHostAlloc.
+            for offset in range(n):
+                idx = (self._cursor + offset) % n
+                if self._in_use[idx]:
+                    continue
+                if fallback < 0:
+                    fallback = idx
+                cand = self._slabs[idx]
+                if cand is not None and cand.dtype == dtype and cand.numel() >= numel:
+                    slot = idx
+                    break
+            if slot < 0:
+                slot = fallback
+            if slot < 0:
+                return None
+            self._in_use[slot] = True
+            self._cursor = (slot + 1) % n
+            slab = self._slabs[slot]
+        try:
+            if slab is None or slab.dtype != dtype or slab.numel() < numel:
+                itemsize = max(1, int(dtype.itemsize))
+                max_elems = self._MAX_PINNED_SLAB_BYTES // itemsize
+                if numel > max_elems:
+                    self.release(slot)
+                    return None
+                floor = 1048576 if itemsize == 4 else 1024
+                alloc = max(numel, floor)
+                if slab is not None and slab.dtype == dtype and slab.numel() < alloc:
+                    alloc = max(alloc, min(slab.numel() * 2, max_elems))
+                with torch.inference_mode(False):
+                    slab = torch.empty(alloc, dtype=dtype, device="cpu", pin_memory=True)
+                with self._lock:
+                    self._slabs[slot] = slab
+            return slot, slab[:numel]
+        except Exception:
+            logger.debug("Pinned D2H slab allocation failed for numel=%d dtype=%s", numel, dtype, exc_info=True)
+            self.release(slot)
+            return None
+        except BaseException:
+            self.release(slot)
+            raise
+
+    def prewarm(self, numel: int, dtype: torch.dtype) -> None:
+        """Pre-allocate all pinned slab slots at startup to avoid live cudaHostAlloc."""
+        if not PIN_MEMORY or not torch.cuda.is_available() or torch.version.hip is not None:
+            return
+        itemsize = max(1, int(dtype.itemsize))
+        if numel > self._MAX_PINNED_SLAB_BYTES // itemsize:
+            return
+        with self._lock:
+            n = len(self._slabs)
+            for idx in range(n):
+                if self._in_use[idx]:
+                    continue
+                slab = self._slabs[idx]
+                if slab is not None and slab.dtype == dtype and slab.numel() >= numel:
+                    continue
+                try:
+                    with torch.inference_mode(False):
+                        self._slabs[idx] = torch.empty(numel, dtype=dtype, device="cpu", pin_memory=True)
+                except Exception:
+                    break
+            if int(dtype.itemsize) == 4 and dtype not in self._pageable_slabs:
+                try:
+                    self._pageable_slabs[dtype] = (self._new_prefaulted_pageable_slab(dtype), 0)
+                except Exception:
+                    pass
+
+    def release(self, slot: int, *, discard: bool = False) -> None:
+        with self._lock:
+            if 0 <= slot < len(self._in_use):
+                if discard:
+                    # Without a completed fence, leave reuse to PyTorch's
+                    # stream-aware pinned allocator, never the ring.
+                    self._slabs[slot] = None
+                self._in_use[slot] = False
+
+
+class _StagedSlab:
+    """One slot lease, including during partial construction or abandoned output."""
+
+    __slots__ = ("ring", "slot", "view")
+
+    def __init__(self, ring: _PinnedD2HSlabRing, slot: int, view: torch.Tensor) -> None:
+        self.ring = ring
+        self.slot = slot
+        self.view = view
+
+    def release(self, *, discard: bool = False) -> None:
+        # A failed sibling can revisit already materialized slots after wraparound.
+        if self.slot >= 0:
+            slot, self.slot = self.slot, -1
+            self.ring.release(slot, discard=discard)
+
+    def __del__(self) -> None:
+        if self.slot >= 0:
+            self.release(discard=True)
+
+
+class _StagedSlabSliceList(_StagedSlab):
+    """Marker holding a reusable pinned slab view to materialize into pageable CPU memory."""
+
+    __slots__ = ("lengths",)
+
+    def __init__(
+        self,
+        ring: _PinnedD2HSlabRing,
+        slot: int,
+        view: torch.Tensor,
+        lengths: list[int],
+    ) -> None:
+        super().__init__(ring, slot, view)
+        self.lengths = lengths
+
+    def materialize(self) -> list[torch.Tensor]:
+        try:
+            # Copy the entire batch once into a pre-faulted 16 MiB pageable CPU
+            # bump slab and return disjoint contiguous views. Downstream
+            # _OwnedTensorTracker tracks [start, end) byte intervals so disjoint
+            # views stay zero-copy while eliminating per-request Linux mmap() +
+            # page-fault storms on large C=32 audio chunks.
+            dtype = self.view.dtype
+            total = int(self.view.numel())
+            if total == 0:
+                return [torch.empty(0, dtype=dtype, device="cpu") for _ in self.lengths]
+            packed = self.ring.alloc_pageable(total, dtype)
+            packed.copy_(self.view)
+            out: list[torch.Tensor] = []
+            offset = 0
+            for n in self.lengths:
+                if n == 0:
+                    out.append(torch.empty(0, dtype=dtype, device="cpu"))
+                else:
+                    out.append(packed[offset : offset + n])
+                    offset += n
+            return out
+        finally:
+            self.release()
+
+
+def _materialize_staged_slabs(value: Any) -> Any:
+    if isinstance(value, _StagedSlabSliceList):
+        return value.materialize()
+    if isinstance(value, dict):
+        return {k: _materialize_staged_slabs(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_materialize_staged_slabs(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_materialize_staged_slabs(v) for v in value)
+    return value
+
+
+def _release_staged_slabs(value: Any, *, discard: bool = False) -> None:
+    if isinstance(value, _StagedSlabSliceList):
+        value.release(discard=discard)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _release_staged_slabs(v, discard=discard)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _release_staged_slabs(v, discard=discard)
+
+
+def _try_coalesced_cuda_slice_copy(
+    items: list[Any],
+    *,
+    copy_stream: torch.cuda.Stream | None,
+    pin_memory: bool | None,
+    slab_ring: _PinnedD2HSlabRing | None = None,
+) -> list[torch.Tensor] | _StagedSlabSliceList | None:
+    """Copy 1D contiguous CUDA slices into one reusable pinned slab with minimal DMAs."""
+    if not items:
+        return None
+    dtype: torch.dtype | None = None
+    device: torch.device | None = None
+    lengths: list[int] = []
+    # Coalesce adjacent slices sharing one storage into contiguous DMA spans
+    # (handles single-storage, multi-subbatch, and mixed empty-sentinel lists).
+    spans: list[tuple[torch.Tensor, int, int]] = []
+    run_first: torch.Tensor | None = None
+    run_base_ptr = 0
+    run_off0 = 0
+    run_len = 0
+    total = 0
+    for item in items:
+        if (
+            not isinstance(item, torch.Tensor)
+            or item.layout != torch.strided
+            or item.is_quantized
+            or item.is_conj()
+            or item.is_neg()
+            or item.ndim != 1
+            or not item.is_contiguous()
+        ):
+            return None
+        n = int(item.numel())
+        if dtype is None:
+            dtype = item.dtype
+        elif item.dtype != dtype:
+            return None
+        lengths.append(n)
+        if n == 0:
+            if item.device.type not in ("cuda", "cpu"):
+                return None
+            if item.is_cuda:
+                if device is None:
+                    device = item.device
+                elif item.device != device:
+                    return None
+            if run_first is not None:
+                spans.append((run_first, run_off0, run_len))
+                run_first = None
+                run_len = 0
+            continue
+        if not item.is_cuda:
+            return None
+        if device is None:
+            device = item.device
+        elif item.device != device:
+            return None
+        storage = item.untyped_storage()
+        ptr = storage.data_ptr()
+        off = item.storage_offset()
+        if off + n > storage.nbytes() // item.element_size():
+            return None
+        if run_first is not None and ptr == run_base_ptr and off == run_off0 + run_len:
+            run_len += n
+        else:
+            if run_first is not None:
+                spans.append((run_first, run_off0, run_len))
+            run_first = item
+            run_base_ptr = ptr
+            run_off0 = off
+            run_len = n
+        total += n
+    if run_first is not None:
+        spans.append((run_first, run_off0, run_len))
+    if device is None or dtype is None or total == 0 or not spans:
+        return None
+    use_pin = PIN_MEMORY if pin_memory is None else pin_memory
+    if use_pin and slab_ring is not None:
+        acquired = slab_ring.acquire(total, dtype)
+        if acquired is not None:
+            slot, staged_view = acquired
+            try:
+                stream = copy_stream if copy_stream is not None else torch.accelerator.current_stream(device)
+                dst_off = 0
+                for span_first, span_off0, span_len in spans:
+                    flat = torch.as_strided(span_first, (span_len,), (1,), span_off0)
+                    staged_view[dst_off : dst_off + span_len].copy_(flat.detach(), non_blocking=True)
+                    flat.record_stream(stream)
+                    dst_off += span_len
+            except BaseException:
+                slab_ring.release(slot, discard=True)
+                raise
+            return _StagedSlabSliceList(slab_ring, slot, staged_view, lengths)
+    if len(items) <= 1 or len(spans) != 1 or any(n == 0 for n in lengths):
+        return None
+    span_first, span_off0, span_len = spans[0]
+    flat = torch.as_strided(span_first, (span_len,), (1,), span_off0)
+    cpu_flat = _async_copy_tensor(flat, copy_stream=copy_stream, pin_memory=pin_memory)
+    return list(cpu_flat.split(lengths))
+
+
+def _async_copy_generation_value(
+    value: Any,
+    *,
+    copy_stream: torch.cuda.Stream | None,
+    pin_memory: bool | None,
+    slab_ring: _PinnedD2HSlabRing | None = None,
+) -> Any:
+    if isinstance(value, torch.Tensor):
+        if value.device.type == "cpu":
+            return value.detach() if value.requires_grad else value
+        return _async_copy_tensor(value, copy_stream=copy_stream, pin_memory=pin_memory)
+    if isinstance(value, Mapping):
+        return {
+            key: _async_copy_generation_value(val, copy_stream=copy_stream, pin_memory=pin_memory, slab_ring=slab_ring)
+            for key, val in value.items()
+        }
+    if isinstance(value, list):
+        coalesced = _try_coalesced_cuda_slice_copy(
+            value, copy_stream=copy_stream, pin_memory=pin_memory, slab_ring=slab_ring
+        )
+        if coalesced is not None:
+            return coalesced
+        return [
+            _async_copy_generation_value(val, copy_stream=copy_stream, pin_memory=pin_memory, slab_ring=slab_ring)
+            for val in value
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _async_copy_generation_value(val, copy_stream=copy_stream, pin_memory=pin_memory, slab_ring=slab_ring)
+            for val in value
+        )
+    return value
+
+
+def _async_copy_generation_mm(
+    mm_outputs: dict[str, Any] | None,
+    *,
+    copy_stream: torch.cuda.Stream | None = None,
+    pin_memory: bool | None = None,
+    clone_cpu: bool = True,
+    slab_ring: _PinnedD2HSlabRing | None = None,
+) -> dict[str, Any]:
+    if not mm_outputs:
+        return {}
+    if clone_cpu:
+        return _async_copy_mm(mm_outputs, copy_stream=copy_stream, pin_memory=pin_memory)
+    return {
+        key: _async_copy_generation_value(val, copy_stream=copy_stream, pin_memory=pin_memory, slab_ring=slab_ring)
+        for key, val in mm_outputs.items()
+    }
+
+
 class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
     """Overlap generation-stage D2H copies with the next model step."""
 
@@ -221,21 +605,69 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
         finalize_output: Any | None = None,
         check_ep_fault: bool = False,
         pending_aux_output: Any | None = None,
+        clone_cpu: bool = True,
+        finite_check: (
+            torch.Tensor | tuple[list[int], torch.Tensor] | tuple[list[int], torch.Tensor, str] | None
+        ) = None,
+        slab_ring: _PinnedD2HSlabRing | None = None,
+        finite_ring: _PinnedD2HSlabRing | None = None,
+        copy_event: torch.cuda.Event | None = None,
+        event_pool: list[torch.cuda.Event] | None = None,
+        event_pool_lock: Lock | None = None,
     ) -> None:
         self.model_runner_output = model_runner_output
         self.num_reqs = num_reqs
         self.finalize_output = finalize_output
         self.pending_aux_output = pending_aux_output
-        self.copy_event = torch.cuda.Event(blocking=True)
+        self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
+        self._event_pool = event_pool
+        self._event_pool_lock = event_pool_lock
+        self._output_lock = Lock()
+        self._consumed = False
+        self._result: OmniModelRunnerOutput | None = None
         self._has_fault: torch.Tensor | None = None
+        self._finite_check_cpu: torch.Tensor | None = None
+        self._finite_req_indices: list[int] | None = None
+        self._finite_error_reason: str = "Generation model returned non-finite output"
+        self._finite_slab: _StagedSlab | None = None
 
         with torch.cuda.stream(copy_stream):
             copy_stream.wait_stream(main_stream)
-            self.multimodal_outputs_cpu = _async_copy_mm(
+            self.multimodal_outputs_cpu = _async_copy_generation_mm(
                 multimodal_outputs,
                 copy_stream=copy_stream,
                 pin_memory=PIN_MEMORY,
+                clone_cpu=clone_cpu,
+                slab_ring=slab_ring,
             )
+            if finite_check is not None:
+                if isinstance(finite_check, tuple):
+                    if len(finite_check) == 3:
+                        req_indices, finite_tensor, reason = finite_check
+                        self._finite_error_reason = str(reason)
+                    else:
+                        req_indices, finite_tensor = finite_check
+                    self._finite_req_indices = list(req_indices)
+                else:
+                    finite_tensor = finite_check
+                n_flags = int(finite_tensor.numel())
+                acquired = (
+                    finite_ring.acquire(n_flags, finite_tensor.dtype)
+                    if (finite_tensor.is_cuda and PIN_MEMORY and finite_ring is not None and n_flags > 0)
+                    else None
+                )
+                if acquired is not None and finite_ring is not None:
+                    slot, staged_view = acquired
+                    self._finite_slab = _StagedSlab(finite_ring, slot, staged_view)
+                    staged_view.copy_(finite_tensor.detach().reshape(n_flags), non_blocking=True)
+                    finite_tensor.record_stream(copy_stream)
+                    self._finite_check_cpu = staged_view
+                elif finite_tensor.is_cuda:
+                    self._finite_check_cpu = _async_copy_tensor(
+                        finite_tensor, copy_stream=copy_stream, pin_memory=PIN_MEMORY
+                    )
+                else:
+                    self._finite_check_cpu = finite_tensor
             if pending_aux_output is not None:
                 # Generation stages emit no sampled/rejected token IDs.
                 counts = np.zeros(num_reqs, dtype=np.int32)
@@ -245,26 +677,85 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = has_fault.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def _recycle_copy_event(self) -> None:
+        pool = self._event_pool
+        ev = self.copy_event
+        if pool is None or ev is None:
+            return
+        self._event_pool = None
+        lock = self._event_pool_lock
+        if lock is not None:
+            with lock:
+                if len(pool) < 16:
+                    pool.append(ev)
+        elif len(pool) < 16:
+            pool.append(ev)
+
     def get_output(self) -> OmniModelRunnerOutput:
-        self.copy_event.synchronize()
-        if self.pending_aux_output is not None:
-            self.model_runner_output.aux_output_connector_output = self.pending_aux_output.process_output()
-        if self._has_fault is not None and self._has_fault.item():
-            mask = get_ep_all2all_manager().query_active_mask()
-            raise RuntimeError(
-                "Fault detected in EP all2all communication: one or more ranks "
-                f"timed out during dispatch/combine. Mask: {mask.cpu().tolist()}"
+        # Both the event and finite-check slot can belong to a later step as
+        # soon as materialization starts. Never wait, read or publish twice.
+        with self._output_lock:
+            if self._consumed:
+                if self._result is None:
+                    raise RuntimeError("Generation output materialization previously failed")
+                return self._result
+            self._consumed = True
+            self._result = self._materialize_output()
+            return self._result
+
+    def _materialize_output(self) -> OmniModelRunnerOutput:
+        synced = False
+        try:
+            self.copy_event.synchronize()
+            synced = True
+            self._recycle_copy_event()
+            non_finite_req_indices: set[int] = set()
+            if self._finite_check_cpu is not None:
+                raw_flags = self._finite_check_cpu.reshape(-1).tolist()
+                if self._finite_slab is not None:
+                    self._finite_slab.release()
+                if self._finite_req_indices is not None:
+                    for req_idx, ok in zip(self._finite_req_indices, raw_flags, strict=True):
+                        if not ok:
+                            non_finite_req_indices.add(req_idx)
+                elif not all(raw_flags):
+                    raise RuntimeError("Generation model returned non-finite output")
+            if self.pending_aux_output is not None:
+                self.model_runner_output.aux_output_connector_output = self.pending_aux_output.process_output()
+            if self._has_fault is not None and self._has_fault.item():
+                mask = get_ep_all2all_manager().query_active_mask()
+                raise RuntimeError(
+                    "Fault detected in EP all2all communication: one or more ranks "
+                    f"timed out during dispatch/combine. Mask: {mask.cpu().tolist()}"
+                )
+            materialized_cpu = _materialize_staged_slabs(self.multimodal_outputs_cpu)
+            self.multimodal_outputs_cpu = materialized_cpu
+            payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(
+                materialized_cpu,
+                self.num_reqs,
             )
-        payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(
-            self.multimodal_outputs_cpu,
-            self.num_reqs,
-        )
-        self.model_runner_output.multimodal_outputs = [
-            _ensure_tensor_values(payload) if payload else {} for payload in payloads
-        ]
-        if self.finalize_output is not None:
-            return self.finalize_output(self.model_runner_output)
-        return self.model_runner_output
+            mm_outputs = [_ensure_tensor_values(payload) if payload else {} for payload in payloads]
+            if non_finite_req_indices:
+                req_errors = dict(self.model_runner_output.request_errors or {})
+                req_ids = self.model_runner_output.req_ids
+                pending_gen = self.model_runner_output.pending_generation_req_ids
+                for req_idx in sorted(non_finite_req_indices):
+                    if 0 <= req_idx < len(mm_outputs):
+                        mm_outputs[req_idx] = {}
+                    if 0 <= req_idx < len(req_ids):
+                        bad_req_id = req_ids[req_idx]
+                        req_errors[bad_req_id] = self._finite_error_reason
+                        pending_gen.discard(bad_req_id)
+                self.model_runner_output.request_errors = req_errors
+            self.model_runner_output.multimodal_outputs = mm_outputs
+            if self.finalize_output is not None:
+                return self.finalize_output(self.model_runner_output)
+            return self.model_runner_output
+        except BaseException:
+            if self._finite_slab is not None:
+                self._finite_slab.release(discard=not synced)
+            _release_staged_slabs(self.multimodal_outputs_cpu, discard=not synced)
+            raise
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         return self.model_runner_output.kv_connector_output
@@ -288,6 +779,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         # once and reused every step to avoid per-forward allocation.
         self._dummy_hidden = torch.zeros(1, dtype=self.dtype, device=self.device)
         self._retains_state_across_chunks = bool(getattr(self.model_config, "retains_state_across_chunks", False))
+        self._d2h_slab_ring = _PinnedD2HSlabRing(num_slots=8)
+        self._d2h_finite_ring = _PinnedD2HSlabRing(num_slots=8)
+        self._copy_event_pool: list[torch.cuda.Event] = []
+        self._copy_event_pool_lock = Lock()
 
     def _call_optional_model_hook(self, name: str, *args: object) -> None:
         """Keep optional cache warmup failures from terminating the engine."""
@@ -373,7 +868,8 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             n = len(new_ids)
             # Match add_request's max_tokens=1 fallback for chunk_data above.
             self.req_states.max_seq_len[req_idx] = n + 1
-            self.req_states.draft_tokens[req_idx].zero_()
+            if getattr(self, "num_speculative_steps", None) != 0:
+                self.req_states.draft_tokens[req_idx].zero_()
             self.req_states.prompt_len.np[req_idx] = n
             self.req_states.prefill_len.np[req_idx] = n
             self.req_states.total_len.stage_write_elem(req_idx, n)
@@ -429,6 +925,15 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         random input_ids causes out-of-bounds indexing in codec lookup
         tables.
         """
+        if getattr(getattr(self, "device", None), "type", "cpu") == "cuda":
+            model = getattr(self, "model", None)
+            prewarm_audio_slabs = model is None or bool(getattr(model, "supports_async_cuda_audio_output", False))
+            if prewarm_audio_slabs:
+                self._d2h_slab_ring.prewarm(2097152, torch.float32)
+                self._d2h_finite_ring.prewarm(64, torch.bool)
+            with torch.accelerator.device_index(self.device.index), self._copy_event_pool_lock:
+                while len(self._copy_event_pool) < 8:
+                    self._copy_event_pool.append(torch.cuda.Event(blocking=True))
         torch.accelerator.synchronize()
 
     # ------------------------------------------------------------------
@@ -479,10 +984,13 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 )
             # Handle async_chunk prompt_token_ids replacement for cached
             # requests BEFORE add/update — update the existing slot
-            # in-place with the new chunk's tokens.
-            self._handle_async_chunk_updates(scheduler_output)
-            self.add_requests(scheduler_output)
-            self.update_requests(scheduler_output)
+            # in-place with the new chunk's tokens, coalescing staged GPU
+            # writes across chunk update, add_requests, and update_requests.
+            staged = getattr(self, "_staged_writes", None)
+            with staged.deferred() if staged is not None else nullcontext():
+                self._handle_async_chunk_updates(scheduler_output)
+                self.add_requests(scheduler_output)
+                self.update_requests(scheduler_output)
             self._apply_encoder_input_updates(scheduler_output)
             self._sync_native_data_plane_payloads(scheduler_output)
             self._apply_block_table_staged_writes_if_available()
@@ -578,24 +1086,40 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             # carries the lora state.
             num_active_loras=batch_desc.num_active_loras,
         )
-        with self._forward_context(
-            attn_metadata,
-            self.vllm_config,
-            num_tokens=input_batch.num_tokens_after_padding,
-            cudagraph_runtime_mode=batch_desc.cg_mode,
-            batch_descriptor=batch_descriptor,
-            slot_mapping=slot_mappings_by_layer,
-            is_padding=input_batch.is_padding,
-        ):
-            self.kv_connector.pre_forward(scheduler_output)
-            if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                assert self.cudagraph_manager is not None
-                model_output = self.cudagraph_manager.run_pw_graph(
-                    self.model,
-                    model_inputs,
-                )
-            else:
-                model_output = self.model(**model_inputs)
+        emit_cuda_audio_async = (
+            not dummy_run
+            and getattr(getattr(self, "device", None), "type", "cpu") == "cuda"
+            and bool(getattr(self.model, "supports_async_cuda_audio_output", False))
+        )
+        if emit_cuda_audio_async:
+            self.model._emit_cuda_audio_async = True
+            self.model._pending_async_finite_check = None
+        try:
+            with self._forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=input_batch.num_tokens_after_padding,
+                cudagraph_runtime_mode=batch_desc.cg_mode,
+                batch_descriptor=batch_descriptor,
+                slot_mapping=slot_mappings_by_layer,
+                is_padding=input_batch.is_padding,
+            ):
+                self.kv_connector.pre_forward(scheduler_output)
+                if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                    assert self.cudagraph_manager is not None
+                    model_output = self.cudagraph_manager.run_pw_graph(
+                        self.model,
+                        model_inputs,
+                    )
+                else:
+                    model_output = self.model(**model_inputs)
+        except BaseException:
+            if emit_cuda_audio_async:
+                self.model._pending_async_finite_check = None
+            raise
+        finally:
+            if emit_cuda_audio_async:
+                self.model._emit_cuda_audio_async = False
 
         # Convert raw model output to OmniOutput.
         if not isinstance(model_output, OmniOutput):
@@ -687,24 +1211,48 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         output.pending_generation_req_ids = pending
 
         raw_multimodal_outputs = model_output.multimodal_outputs
+        model = getattr(self, "model", None)
+        finite_check = getattr(model, "_pending_async_finite_check", None)
+        if finite_check is not None and model is not None:
+            model._pending_async_finite_check = None
         can_copy_async = getattr(getattr(self, "device", None), "type", "cpu") == "cuda" and (
-            self.check_ep_fault or pending_aux_output is not None or _contains_cuda_tensor(raw_multimodal_outputs)
+            self.check_ep_fault
+            or pending_aux_output is not None
+            or finite_check is not None
+            or _contains_cuda_tensor(raw_multimodal_outputs)
         )
         if can_copy_async:
+            materialize_native = self._uses_native_output_materializer()
+            copy_event: torch.cuda.Event | None = None
+            event_pool = getattr(self, "_copy_event_pool", None)
+            event_pool_lock = getattr(self, "_copy_event_pool_lock", None)
+            if event_pool is not None and event_pool_lock is not None:
+                with event_pool_lock:
+                    if event_pool:
+                        copy_event = event_pool.pop()
+            immutable_spec = getattr(model, "mm_cpu_outputs_immutable", False)
+            clone_cpu = not bool(immutable_spec(raw_multimodal_outputs) if callable(immutable_spec) else immutable_spec)
             async_output = OmniGenerationAsyncOutput(
                 model_runner_output=output,
                 multimodal_outputs=raw_multimodal_outputs,
                 num_reqs=num_reqs,
                 main_stream=self.main_stream,
                 copy_stream=self.output_copy_stream,
-                finalize_output=self._finalize_native_data_plane_output,
+                finalize_output=None if materialize_native else self._finalize_native_data_plane_output,
                 check_ep_fault=self.check_ep_fault,
                 pending_aux_output=pending_aux_output,
+                clone_cpu=clone_cpu,
+                finite_check=finite_check,
+                slab_ring=getattr(self, "_d2h_slab_ring", None),
+                finite_ring=getattr(self, "_d2h_finite_ring", None),
+                copy_event=copy_event,
+                event_pool=event_pool,
+                event_pool_lock=event_pool_lock,
             )
             self._reserve_native_data_plane_outputs(output)
             if not self._retains_state_across_chunks:
                 self._release_generation_slots(input_batch, keep=pending)
-            return async_output
+            return self._materialize_native_output(async_output) if materialize_native else async_output
 
         # Non-CUDA execution keeps the synchronous materialization path. Final
         # generation stages publish audio only through multimodal_outputs.

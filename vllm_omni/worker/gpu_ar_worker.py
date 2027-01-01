@@ -194,7 +194,11 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         warm_up_moe_prefill_kernels(self)
         warm_up_triton_attention_prefill(self)
         register_top_k_top_p_warmup(self)
-        return super().compile_or_warm_up_model()
+        result = super().compile_or_warm_up_model()
+        post_warmup = getattr(getattr(getattr(self, "model_runner", None), "model", None), "post_compile_warmup", None)
+        if callable(post_warmup):
+            post_warmup()
+        return result
 
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
         """

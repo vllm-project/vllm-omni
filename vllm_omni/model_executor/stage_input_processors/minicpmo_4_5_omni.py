@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MiniCPM-o 4.5 Thinker-to-Talker and Talker-to-Code2Wav bridges."""
 
+import hashlib
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -17,6 +20,7 @@ from vllm_omni.engine.duplex.intermediate import (
     set_ref_audio,
     set_tts_handoff,
 )
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.models.minicpmo_4_5 import (
     MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK,
@@ -42,6 +46,10 @@ _MINICPMO45_ASYNC_STATE = "_minicpmo45_async_codec_state"
 _MINICPMO45_STREAM_RECORD = "_minicpmo45_async_stream_record"
 _MINICPMO45_SILENCE_CODE = 4218
 _MINICPMO45_MIN_STREAM_BODY_FRAMES = 5
+_NATIVE_REF_AUDIO_PACK_CACHE_MAX_ENTRIES = 64
+_NATIVE_REF_AUDIO_MAX_KEY_CHARS = 512 * 1024
+_NATIVE_REF_AUDIO_PACK_CACHE: OrderedDict[tuple[int, str | bytes, int], tuple[bytes, int]] = OrderedDict()
+_NATIVE_REF_AUDIO_PACK_CACHE_LOCK = threading.Lock()
 
 
 class _MiniCPMO45MetaStruct(MetaStruct):
@@ -150,40 +158,126 @@ def _extract_native_runtime_ref_audio(data_plane_metadata):
     return torch.as_tensor(waveform, dtype=torch.float32).reshape(-1).cpu(), int(sample_rate)
 
 
+def _pack_native_runtime_ref_audio(data_plane_metadata) -> tuple[bytes, int, bool] | None:
+    """Decode and pack inline native-duplex ref audio.
+
+    Process-wide LRU reuse is reserved for bundled default references
+    (``duplex_default_reference=True``). Custom user voice clips are cached only
+    inside the live session's ``data_plane_metadata`` so they are reclaimed as
+    soon as the session closes.
+    """
+    if not isinstance(data_plane_metadata, dict):
+        return None
+    runtime_config = data_plane_metadata.get("runtime_config")
+    if not isinstance(runtime_config, dict):
+        return None
+    is_bundled = runtime_config.get("duplex_default_reference") is True
+    audio_data = runtime_config.get("ref_audio_data")
+    fmt = runtime_config.get("ref_audio_format") or "pcm_f32le"
+    raw_sr = runtime_config.get("ref_audio_sample_rate_hz") or 16000
+    cache_key: tuple[int, str | bytes, int] | None = None
+    if (
+        type(audio_data) is str
+        and fmt == "pcm_f32le"
+        and "ref_audio_path" not in runtime_config
+        and "tts_ref_audio_path" not in runtime_config
+    ):
+        try:
+            sample_rate = int(raw_sr)
+        except (TypeError, ValueError):
+            sample_rate = -1
+        if sample_rate > 0:
+            key: str | bytes = (
+                audio_data
+                if (is_bundled and len(audio_data) <= _NATIVE_REF_AUDIO_MAX_KEY_CHARS)
+                else hashlib.sha256(audio_data.encode("utf-8")).digest()
+            )
+            resolved_key: tuple[int, str | bytes, int] = (len(audio_data), key, sample_rate)
+            cache_key = resolved_key
+            if is_bundled:
+                with _NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+                    cached = _NATIVE_REF_AUDIO_PACK_CACHE.get(resolved_key)
+                    if cached is not None:
+                        _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(resolved_key)
+                        return cached[0], cached[1], True
+            else:
+                session_cached = data_plane_metadata.get("_packed_custom_ref_audio")
+                if isinstance(session_cached, tuple) and len(session_cached) == 2 and session_cached[0] == resolved_key:
+                    packed_bytes, cached_sr = session_cached[1]
+                    return packed_bytes, cached_sr, False
+    ref_audio = _extract_native_runtime_ref_audio(data_plane_metadata)
+    if ref_audio is None:
+        return None
+    ref_waveform, ref_sr = ref_audio
+    packed = (pack_handoff_tensor(ref_waveform), ref_sr)
+    if cache_key is not None:
+        if is_bundled:
+            with _NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+                _NATIVE_REF_AUDIO_PACK_CACHE[cache_key] = packed
+                _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(cache_key)
+                while len(_NATIVE_REF_AUDIO_PACK_CACHE) > _NATIVE_REF_AUDIO_PACK_CACHE_MAX_ENTRIES:
+                    _NATIVE_REF_AUDIO_PACK_CACHE.popitem(last=False)
+        else:
+            data_plane_metadata["_packed_custom_ref_audio"] = (cache_key, packed)
+    return packed[0], packed[1], is_bundled
+
+
+_INT_TORCH_DTYPES = frozenset((torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64))
+
+
 def _coerce_token_id_list(value):
     if value is None:
         return None
     if hasattr(value, "detach"):
-        value = value.detach().cpu().reshape(-1).tolist()
+        try:
+            t = value.detach().cpu().reshape(-1)
+            value = t.tolist()
+            if type(t) is torch.Tensor and t.dtype in _INT_TORCH_DTYPES:
+                return value
+        except (AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
+            return None
     if isinstance(value, list) and value and isinstance(value[0], list):
         value = value[0]
-    if isinstance(value, tuple):
-        value = list(value)
-    if not isinstance(value, list):
+    if not isinstance(value, (list, tuple)):
         return None
+    if type(value) in (list, tuple) and all(type(item) is int for item in value):
+        return list(value)
     out = []
     for item in value:
         try:
             out.append(int(item))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, RuntimeError):
             return None
     return out
 
 
 def _coerce_int(value):
+    if value is None:
+        return None
+    if type(value) is int:
+        return value
     # Output accumulation can concatenate repeated scalar metadata snapshots.
     while isinstance(value, (list, tuple)):
         if len(value) == 0:
             return None
         value = value[0]
-    if hasattr(value, "detach"):
-        flat = value.detach().cpu().reshape(-1)
-        if flat.numel() == 0:
-            return None
-        value = flat[0].item()
+    if value is None:
+        return None
+    if type(value) is int:
+        return value
     try:
+        if type(value) is torch.Tensor:
+            numel = value.numel()
+            if numel == 0:
+                return None
+            value = value.item() if numel == 1 else value[(0,) * value.ndim].item()
+        elif hasattr(value, "detach"):
+            flat = value.detach().cpu().reshape(-1)
+            if flat.numel() == 0:
+                return None
+            value = flat[0].item()
         return int(value)
-    except (TypeError, ValueError):
+    except (AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
         return None
 
 
@@ -231,6 +325,8 @@ def _codec_scalars(value: Any) -> list[int]:
     if isinstance(value, torch.Tensor):
         if value.numel() == 0:
             return []
+        if value.device.type == "cpu" and value.dtype == torch.long:
+            return value.detach().reshape(-1).tolist()
         return value.detach().to(device="cpu", dtype=torch.long).reshape(-1).tolist()
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         scalars: list[int] = []
@@ -242,28 +338,42 @@ def _codec_scalars(value: Any) -> list[int]:
     raise TypeError(f"Unsupported MiniCPM-o codec delta type: {type(value).__name__}")
 
 
+def _codec_route_matches(output: Mapping, request_id: str) -> bool:
+    meta = output.get("meta")
+    routed_id = meta.get("request_id") if isinstance(meta, Mapping) else None
+    if routed_id is None:
+        routed_id = output.get("meta.request_id", output.get("request_id"))
+    return routed_id is None or str(routed_id) == request_id
+
+
+def _codec_fields(output: Mapping) -> tuple[Any, Any]:
+    codes, meta = output.get("codes"), output.get("meta")
+    audio = codes.get("audio") if isinstance(codes, Mapping) else output.get("codes.audio")
+    valid = meta.get("codec_frame_valid") if isinstance(meta, Mapping) else None
+    return audio, valid if valid is not None else output.get("meta.codec_frame_valid")
+
+
 def _extract_codec_delta(pooling_output: Any, request_id: str) -> list[int]:
     if pooling_output is None:
         return []
     if isinstance(pooling_output, Mapping):
-        meta = pooling_output.get("meta")
-        routed_id = meta.get("request_id") if isinstance(meta, Mapping) else None
-        routed_id = routed_id or pooling_output.get("request_id")
-        if routed_id is not None and str(routed_id) != request_id:
+        if not _codec_route_matches(pooling_output, request_id):
             return []
-        codes = pooling_output.get("codes")
-        audio = codes.get("audio") if isinstance(codes, Mapping) else pooling_output.get("codes.audio")
-        valid = meta.get("codec_frame_valid") if isinstance(meta, Mapping) else None
-        if valid is None:
-            valid = pooling_output.get("meta.codec_frame_valid")
+        audio, valid = _codec_fields(pooling_output)
         if isinstance(valid, torch.Tensor) and isinstance(audio, torch.Tensor):
             # Device codec outputs carry a validity mask; prefill rows can
             # carry empty audio and masks. reshape(0, -1) is ambiguous even
             # for a correctly empty codec delta.
-            rows = valid.detach().to(device="cpu").reshape(-1).bool()
-            if rows.numel() == 0 and audio.numel() == 0:
+            if valid.numel() == 0 and audio.numel() == 0:
                 return []
-            audio = audio.detach().to(device="cpu").reshape(rows.numel(), -1)[rows]
+            if not valid.numel() or audio.numel() % valid.numel():
+                raise OmniClientError("MiniCPM-o codec audio cannot be reshaped to match codec_frame_valid")
+            rows = valid.detach().reshape(-1)
+            if rows.device.type != "cpu":
+                rows = rows.to(device="cpu")
+            if rows.dtype != torch.bool:
+                rows = rows.bool()
+            audio = audio.detach().cpu().reshape(rows.numel(), -1)[rows]
         return _codec_scalars(audio)
     if isinstance(pooling_output, Sequence) and not isinstance(
         pooling_output,
@@ -301,6 +411,39 @@ def _is_aborted(request: Any) -> bool:
     return any(marker in status_name for marker in ("ABORT", "CANCEL", "IGNORED", "ERROR"))
 
 
+_REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES = 16
+_REF_AUDIO_UNPACK_CACHE: OrderedDict[bytes, torch.Tensor] = OrderedDict()
+_REF_AUDIO_UNPACK_CACHE_LOCK = threading.Lock()
+_BOOL_TRUE = torch.tensor(True, dtype=torch.bool)
+_BOOL_FALSE = torch.tensor(False, dtype=torch.bool)
+_EMPTY_LONG_CPU = torch.empty(0, dtype=torch.long)
+_ZERO_LONG_CPU = torch.tensor([0], dtype=torch.long)
+_EMPTY_U8_CPU = torch.empty(0, dtype=torch.uint8)
+
+
+def _unpack_ref_audio_cached(value: object) -> object:
+    """Cache deserialized packed ref-audio tensors across concurrent first chunks."""
+    if not isinstance(value, bytes) or len(value) <= 1024:
+        return unpack_handoff_tensor(value)
+    with _REF_AUDIO_UNPACK_CACHE_LOCK:
+        cached = _REF_AUDIO_UNPACK_CACHE.get(value)
+        if cached is not None:
+            _REF_AUDIO_UNPACK_CACHE.move_to_end(value)
+            return cached
+    with torch.inference_mode(False):
+        unpacked = unpack_handoff_tensor(value)
+    if isinstance(unpacked, torch.Tensor) and unpacked.dtype == torch.float32 and unpacked.device.type == "cpu":
+        with torch.inference_mode(False):
+            normalized = unpacked.reshape(-1).contiguous()
+        with _REF_AUDIO_UNPACK_CACHE_LOCK:
+            _REF_AUDIO_UNPACK_CACHE[value] = normalized
+            _REF_AUDIO_UNPACK_CACHE.move_to_end(value)
+            while len(_REF_AUDIO_UNPACK_CACHE) > _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES:
+                _REF_AUDIO_UNPACK_CACHE.popitem(last=False)
+        return normalized
+    return unpacked
+
+
 def tts2code2wav_async_chunk(
     transfer_manager: Any,
     multimodal_output: Any,
@@ -314,6 +457,11 @@ def tts2code2wav_async_chunk(
     internal_id = getattr(request, "request_id", None)
     request_id = str(external_id if external_id is not None else internal_id)
     internal_id = str(internal_id if internal_id is not None else request_id)
+    if isinstance(multimodal_output, Mapping) and not _codec_route_matches(multimodal_output, request_id):
+        # A foreign turn fence or transcript must not mutate this request's stream.
+        if not _is_aborted(request):
+            return None
+        multimodal_output = None
     output_meta = multimodal_output.get("meta") if isinstance(multimodal_output, Mapping) else None
     output_meta = output_meta if isinstance(output_meta, Mapping) else {}
     native_duplex = bool(_coerce_int(output_meta.get("native_duplex")))
@@ -412,7 +560,7 @@ def tts2code2wav_async_chunk(
         state = {
             "internal_id": internal_id,
             "pending": [],
-            "pending_text_utf8": [],
+            "pending_text_utf8": bytearray(),
             "segment_text_recorded": False,
             "left_context": [],
             "codec_end": 0,
@@ -422,17 +570,27 @@ def tts2code2wav_async_chunk(
     pending = state["pending"]
     delta = _extract_codec_delta(multimodal_output, request_id)
     pending.extend(delta)
-    pending_text_utf8 = state.setdefault("pending_text_utf8", [])
-    current_text_utf8 = (
-        segment_text_utf8.detach().to(device="cpu", dtype=torch.uint8).reshape(-1).tolist()
-        if isinstance(segment_text_utf8, torch.Tensor)
-        else []
-    )
-    if native_duplex and current_text_utf8 and not state.get("segment_text_recorded", False):
-        # Talker repeats the unit text on every codec step. Queue it once for
-        # the first audio payload or an opted-in text-only unit boundary.
-        pending_text_utf8.extend(current_text_utf8)
-        state["segment_text_recorded"] = True
+    pending_text_utf8 = state.get("pending_text_utf8")
+    if pending_text_utf8 is None:
+        pending_text_utf8 = bytearray()
+        state["pending_text_utf8"] = pending_text_utf8
+    elif isinstance(pending_text_utf8, list):
+        pending_text_utf8 = bytearray(pending_text_utf8)
+        state["pending_text_utf8"] = pending_text_utf8
+    if native_duplex and not state.get("segment_text_recorded", False) and isinstance(segment_text_utf8, torch.Tensor):
+        if segment_text_utf8.numel():
+            if (
+                segment_text_utf8.device.type == "cpu"
+                and segment_text_utf8.dtype == torch.uint8
+                and segment_text_utf8.is_contiguous()
+            ):
+                pending_text_utf8.extend(memoryview(segment_text_utf8.detach().reshape(-1).numpy()))
+            else:
+                cpu_u8 = segment_text_utf8.detach().to(device="cpu", dtype=torch.uint8).reshape(-1).contiguous()
+                pending_text_utf8.extend(memoryview(cpu_u8.numpy()))
+            # Talker repeats the unit text on every codec step. Queue it once for
+            # the first audio payload or an opted-in text-only unit boundary.
+            state["segment_text_recorded"] = True
     request_finished = getattr(request, "is_finished", None)
     finished = bool(is_finished or (callable(request_finished) and request_finished()))
     request_terminal = finished
@@ -444,9 +602,8 @@ def tts2code2wav_async_chunk(
         finished = finished or any(token in stop_ids for token in getattr(request, "sampled_token_ids", ()))
     if finished and condition_key is not None:
         record["last_closed_condition"] = condition_key
-    chunk_frames, left_context_frames = _codec_config(
-        transfer_manager, first_chunk=unit_aligned and not state["codec_end"]
-    )
+    is_first_unit_chunk = unit_aligned and not state["codec_end"]
+    chunk_frames, left_context_frames = _codec_config(transfer_manager, first_chunk=is_first_unit_chunk)
     flush_pending = finished
     if live:
         last_chunk = bool(flush_pending and live_turn_end)
@@ -500,9 +657,13 @@ def tts2code2wav_async_chunk(
     state["codec_end"] = codec_end
     code_flat_numel = len(output_codes)
     if native_duplex and (code_flat_numel > 0 or (unit_aligned and last_chunk) or (text_without_audio and finished)):
-        segment_text_utf8 = torch.tensor(pending_text_utf8, dtype=torch.uint8)
-        pending_text_utf8.clear()
+        if pending_text_utf8:
+            segment_text_utf8 = torch.frombuffer(bytearray(pending_text_utf8), dtype=torch.uint8)
+            pending_text_utf8.clear()
+        else:
+            segment_text_utf8 = _EMPTY_U8_CPU
     elif native_duplex and unit_aligned:
+        # Hold text from a unit without codes until codes or the turn end arrive.
         segment_text_utf8 = None
     if native_duplex and finished:
         state["segment_text_recorded"] = False
@@ -524,15 +685,35 @@ def tts2code2wav_async_chunk(
     if int(record["cache_epoch"]) == 0 and chunk_seq == 0:
         codes_info = _request_intermediate_section(request, "codes")
         meta_info = _request_intermediate_section(request, "meta")
-        raw_ref_audio = unpack_handoff_tensor(codes_info.get("ref"))
+        raw_ref_value = codes_info.get("ref")
+        raw_ref_audio = (
+            _unpack_ref_audio_cached(raw_ref_value)
+            if meta_info.get("duplex_default_reference") is True
+            else unpack_handoff_tensor(raw_ref_value)
+        )
         raw_ref_audio_sr = meta_info.get("ref_audio_sr")
         ref_audio_sr = _coerce_int(raw_ref_audio_sr)
         if raw_ref_audio is not None:
-            ref_audio = torch.as_tensor(raw_ref_audio, dtype=torch.float32).reshape(-1).cpu()
-    finished_tensor = torch.tensor(last_chunk, dtype=torch.bool)
+            if (
+                isinstance(raw_ref_audio, torch.Tensor)
+                and raw_ref_audio.dtype == torch.float32
+                and raw_ref_audio.device.type == "cpu"
+                and raw_ref_audio.ndim == 1
+            ):
+                ref_audio = raw_ref_audio
+            else:
+                ref_audio = torch.as_tensor(raw_ref_audio, dtype=torch.float32).reshape(-1).cpu()
+    finished_tensor = _BOOL_TRUE if last_chunk else _BOOL_FALSE
+    terminal_tensor = (_BOOL_TRUE if request_terminal else _BOOL_FALSE) if native_duplex else finished_tensor
+    if not output_codes:
+        audio_codes_tensor = _EMPTY_LONG_CPU
+    elif len(output_codes) == 1 and output_codes[0] == 0:
+        audio_codes_tensor = _ZERO_LONG_CPU
+    else:
+        audio_codes_tensor = torch.tensor(output_codes, dtype=torch.long)
     payload = OmniPayloadStruct(
         codes=CodesStruct(
-            audio=torch.tensor(output_codes, dtype=torch.long),
+            audio=audio_codes_tensor,
             ref=ref_audio,
         ),
         meta=_MiniCPMO45MetaStruct(
@@ -545,7 +726,7 @@ def tts2code2wav_async_chunk(
             left_context_size=len(context),
             last_chunk=last_chunk,
             stream_finished=finished_tensor,
-            finished=torch.tensor(request_terminal, dtype=torch.bool) if native_duplex else finished_tensor,
+            finished=terminal_tensor,
             is_segment_finished=finished_tensor,
             req_id=[request_id],
             duplex_epoch=duplex_epoch,
@@ -664,26 +845,21 @@ def tts2code2wav_token_only(
 def _special_token_ids_from_mm_output(mm_output):
     if not isinstance(mm_output, Mapping):
         return {}
-    meta = mm_output.get("meta")
-    if not isinstance(meta, dict):
-        meta = {}
-    special_token_ids = mm_output.get("special_token_ids")
-    if not isinstance(special_token_ids, dict):
-        special_token_ids = {}
-    flat_meta = {
-        key.removeprefix("meta."): value
-        for key, value in mm_output.items()
-        if isinstance(key, str) and key.startswith("meta.")
-    }
-    return {
-        key: value
-        for key, value in (
-            (key, _coerce_int(value))
-            for source in (special_token_ids, meta, flat_meta)
-            for key, value in source.items()
-        )
-        if value is not None and value >= 0
-    }
+    out: dict[str, int] = {}
+    for source in (mm_output.get("special_token_ids"), mm_output.get("meta")):
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            coerced = _coerce_int(value)
+            if coerced is not None and coerced >= 0:
+                out[key] = coerced
+    for key, value in mm_output.items():
+        if not isinstance(key, str) or not key.startswith("meta."):
+            continue
+        coerced = _coerce_int(value)
+        if coerced is not None and coerced >= 0:
+            out[key[5:]] = coerced
+    return out
 
 
 def _has_native_duplex_prompt_metadata(mm_output):
@@ -914,15 +1090,27 @@ def _native_duplex_forwarded_hidden_rows(
     row_positions = mm_output.get("latent_positions")
     if not isinstance(row_ids, torch.Tensor) or not isinstance(row_positions, torch.Tensor):
         raise ValueError(f"MiniCPM-o native duplex: missing latent row ledger for request_id={request_id}")
-    ids = [int(token_id) for token_id in row_ids.reshape(-1).tolist()]
-    positions = [int(position) for position in row_positions.reshape(-1).tolist()]
+    ids = (
+        row_ids.reshape(-1).tolist()
+        if type(row_ids) is torch.Tensor and row_ids.dtype in _INT_TORCH_DTYPES
+        else [int(token_id) for token_id in row_ids.reshape(-1).tolist()]
+    )
+    positions = (
+        row_positions.reshape(-1).tolist()
+        if type(row_positions) is torch.Tensor and row_positions.dtype in _INT_TORCH_DTYPES
+        else [int(position) for position in row_positions.reshape(-1).tolist()]
+    )
     if len(ids) != int(thinker_hidden_states.shape[0]) or len(positions) != len(ids):
         raise ValueError(
             "MiniCPM-o native duplex: latent row ledger mismatch "
             f"ids={len(ids)} positions={len(positions)} rows={int(thinker_hidden_states.shape[0])} "
             f"for request_id={request_id}"
         )
-    unit = [int(token_id) for token_id in unit_ids]
+    unit = (
+        list(unit_ids)
+        if type(unit_ids) in (list, tuple) and all(type(token_id) is int for token_id in unit_ids)
+        else [int(token_id) for token_id in unit_ids]
+    )
     if not 0 <= slice_start < slice_end <= len(unit):
         raise ValueError(
             f"MiniCPM-o native duplex: invalid handoff slice [{slice_start}, {slice_end}) of {len(unit)} tokens"
@@ -930,7 +1118,12 @@ def _native_duplex_forwarded_hidden_rows(
 
     def _latest_block(width: int) -> int | None:
         block = unit[:width]
+        first_tok = block[0]
+        last_tok = block[-1]
+        last_off = width - 1
         for base in range(len(ids) - width, -1, -1):
+            if ids[base] != first_tok or ids[base + last_off] != last_tok:
+                continue
             if ids[base : base + width] != block:
                 continue
             first = positions[base]
@@ -1019,14 +1212,24 @@ def _turn_hidden_rows(
     return thinker_hidden_states[rows].to(torch.float32).contiguous()
 
 
-def _native_duplex_data_plane_metadata(streaming_context) -> dict[str, object] | None:
+def _native_duplex_bridge_state(streaming_context) -> dict[str, object] | None:
     bridge_states = getattr(streaming_context, "bridge_states", None)
     if not isinstance(bridge_states, dict):
         return None
     duplex_state = bridge_states.get("duplex")
     if not isinstance(duplex_state, dict):
         return None
+    return duplex_state
 
+
+def _native_duplex_data_plane_metadata(streaming_context) -> dict[str, object] | None:
+    duplex_state = _native_duplex_bridge_state(streaming_context)
+    if duplex_state is None:
+        return None
+
+    # Talker only consumes fence/session identity from duplex metadata; omit
+    # session_config and runtime_config (which carry ~670 KB of base64 ref
+    # audio) from the Stage 1 IPC payload.
     metadata: dict[str, object] = {"data_plane": True}
     session_id = duplex_state.get("session_id")
     if isinstance(session_id, str) and session_id:
@@ -1037,12 +1240,6 @@ def _native_duplex_data_plane_metadata(streaming_context) -> dict[str, object] |
     turn_id = duplex_state.get("model_turn_id", duplex_state.get("turn_id"))
     if isinstance(turn_id, int):
         metadata["turn_id"] = turn_id
-    session_config = duplex_state.get("session_config")
-    if isinstance(session_config, dict):
-        metadata["session_config"] = dict(session_config)
-    runtime_config = duplex_state.get("runtime_config")
-    if isinstance(runtime_config, dict):
-        metadata["runtime_config"] = dict(runtime_config)
     return metadata
 
 
@@ -1332,10 +1529,12 @@ def llm2tts(
 
         tts_token_ids_slice = tts_hidden_slice = None
         native_segment_end = False
-        has_delegation = (
-            special_token_ids.get("delegate_open_token_id", -1) >= 0
-            and special_token_ids.get("delegate_close_token_id", -1) >= 0
+        native_speech_yield = False
+        delegate_tags = (
+            special_token_ids.get("delegate_open_token_id", -1),
+            special_token_ids.get("delegate_close_token_id", -1),
         )
+        has_delegation = min(delegate_tags) >= 0
         delegate_decision = None
         if not is_native_duplex_handoff:
             # Not guarded on the row count: a prefix-cache hit on Model Runner V2
@@ -1411,10 +1610,7 @@ def llm2tts(
                 out_start = 0
             elif unit_start < len(out_ids) and out_ids[unit_start] not in tts_end_ids:
                 out_start = unit_start + 1
-                if has_delegation and out_ids[unit_start] in (
-                    special_token_ids["delegate_open_token_id"],
-                    special_token_ids["delegate_close_token_id"],
-                ):
+                if has_delegation and out_ids[unit_start] in delegate_tags:
                     delegate_decision = out_ids[unit_start]
             elif unit_start < len(out_ids) and out_ids[unit_start] in chunk_terminator_ids:
                 out_start = unit_start
@@ -1422,23 +1618,55 @@ def llm2tts(
                 out_start = None
             if out_start is not None:
                 out_end = len(out_ids)
+                control_rows: list[Any] = []
                 for idx_t in range(out_start, len(out_ids)):
                     token_id = out_ids[idx_t]
-                    if token_id in tts_end_ids:
+                    if token_id not in tts_end_ids:
+                        continue
+                    if out_end == len(out_ids):
                         out_end = idx_t
+                        if token_id == special_token_ids.get("tts_pad_token_id"):
+                            break
+                    # Speech framing may precede the unit boundary. Stop at the first
+                    # LISTEN or chunk terminator so lookahead cannot close this unit.
+                    if token_id in previous_unit_ends:
                         native_segment_end = token_id in chunk_terminator_ids
+                        native_speech_yield = (
+                            token_id == listen_id
+                            and idx_t == len(out_ids) - 1
+                            and idx_t > out_start
+                            and _coerce_int(mm_output.get("duplex_speech_yield")) == 1
+                        )
+                        terminal_eos = idx_t > out_end and out_ids[idx_t - 1] == special_token_ids.get(
+                            "turn_eos_token_id"
+                        )
+                        # Tags after the speech cutoff still mute or reopen the next
+                        # unit. Keep their rows aligned until the delegate filter.
+                        if has_delegation and (
+                            native_segment_end or native_speech_yield or terminal_eos or out_end > out_start
+                        ):
+                            control_rows.extend(i for i in range(out_end + 1, idx_t) if out_ids[i] in delegate_tags)
+                        if terminal_eos:
+                            control_rows.append(idx_t - 1)
                         break
-                if out_end > out_start:
-                    tts_token_ids_slice = torch.tensor(out_ids[out_start:out_end], dtype=torch.long)
+                if out_end > out_start or control_rows:
+                    slice_end = control_rows[-1] + 1 if control_rows else out_end
                     tts_hidden_slice = _native_duplex_forwarded_hidden_rows(
                         mm_output,
                         thinker_hidden_states,
                         unit_ids=out_ids[unit_start:],
                         slice_start=out_start - unit_start,
-                        slice_end=out_end - unit_start,
+                        slice_end=slice_end - unit_start,
                         request_id=str(llm_output.request_id),
                     )
-                elif native_segment_end:
+                    condition_ids = out_ids[out_start:out_end]
+                    if control_rows:
+                        # Retain only the control embeddings after the speech cutoff.
+                        keep = [*range(len(condition_ids)), *(i - out_start for i in control_rows)]
+                        tts_hidden_slice = tts_hidden_slice[keep]
+                        condition_ids.extend(out_ids[i] for i in control_rows)
+                    tts_token_ids_slice = torch.tensor(condition_ids, dtype=torch.long)
+                elif native_segment_end or native_speech_yield:
                     # A speech unit can contain just speak + chunk_eos, or the
                     # chunk terminator alone. Either still owns a segment
                     # boundary: dropping it would leave
@@ -1452,14 +1680,8 @@ def llm2tts(
         handoff_ids = _coerce_token_id_list(tts_token_ids_slice) if tts_token_ids_slice is not None else None
         native_turn_end_handoff = bool(
             is_native_duplex_handoff
-            and handoff_ids
-            and (
-                handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")
-                or (
-                    llm_output_ids[-1] == special_token_ids.get("listen_token_id")
-                    and _coerce_int(mm_output.get("duplex_speech_yield")) == 1
-                )
-            )
+            and handoff_ids is not None
+            and (native_speech_yield or (handoff_ids and handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")))
         )
         speech_flush = speech_restart = skip_speech = False
         spoken_text = None
@@ -1483,6 +1705,8 @@ def llm2tts(
         if is_native_duplex_handoff and handoff_ids is not None and tts_hidden_slice is not None:
             bridge_states = getattr(_streaming_context, "bridge_states", None)
             handoff_state = bridge_states.get("minicpmo45_tts_handoff") if isinstance(bridge_states, dict) else None
+            if handoff_state is None and has_delegation:
+                handoff_state = {}
             if isinstance(handoff_state, dict):
                 control_ids = [delegate_decision, *handoff_ids] if delegate_decision is not None else handoff_ids
                 speech_ids, tts_hidden_slice = filter_delegate_condition(
@@ -1509,6 +1733,8 @@ def llm2tts(
                 handoff_ids = speech_ids
         if spoken_text:
             _native_duplex_append_turn_text(_streaming_context, request_id=str(llm_output.request_id), text=spoken_text)
+        if is_native_duplex_handoff and handoff_ids is None:
+            continue
         model_intermediate_buffer = build_duplex_intermediate_buffer(
             request_id=str(llm_output.request_id),
             prompt_token_ids=prompt_token_ids,
@@ -1546,17 +1772,17 @@ def llm2tts(
             if native_segment_end:
                 meta["segment_end"] = True
         ref_audio = reference_audio_by_request_id.get(llm_output.request_id)
-        if ref_audio is None:
-            ref_audio = _extract_native_runtime_ref_audio(
-                model_intermediate_buffer.get("duplex"),
-            )
         if ref_audio is not None:
             ref_waveform, ref_sr = ref_audio
             set_ref_audio(model_intermediate_buffer, pack_handoff_tensor(ref_waveform), ref_sr)
+        elif is_native_duplex_handoff:
+            packed_ref_audio = _pack_native_runtime_ref_audio(_native_duplex_bridge_state(_streaming_context))
+            if packed_ref_audio is not None:
+                packed_bytes, packed_sr, is_bundled_ref = packed_ref_audio
+                set_ref_audio(model_intermediate_buffer, packed_bytes, packed_sr)
+                if is_bundled_ref:
+                    model_intermediate_buffer.setdefault("meta", {})["duplex_default_reference"] = True
         turn_text_ends_sentence = False
-        if is_native_duplex_handoff:
-            if handoff_ids is None:
-                continue
         set_tts_handoff(
             model_intermediate_buffer,
             handoff_ids,

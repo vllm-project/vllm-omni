@@ -20,26 +20,220 @@ not overwrite it until the copy has completed on the stream.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from math import prod
+from threading import Lock
 
 import numpy as np
 import torch
 from vllm.utils.platform_utils import is_uva_available
+from vllm.utils.torch_utils import is_pin_memory_available
+
+_PIN_MEMORY = is_pin_memory_available()
+
+
+def _is_capturing(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    if device.index is None or device.index == torch.accelerator.current_device_index():
+        return torch.cuda.is_current_stream_capturing()
+    if device.index < 0 or device.index >= torch.accelerator.device_count():
+        return False
+    with torch.accelerator.device_index(device.index):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def to_device_nonblocking(tensor: torch.Tensor, device: torch.device | str) -> torch.Tensor:
     """Copy CPU tensors to CUDA/NPU/XPU without waiting for queued device work."""
     device = torch.device(device)
-    if tensor.device.type != "cpu" or device.type not in {"cuda", "npu", "xpu"}:
+    if not _PIN_MEMORY or tensor.device.type != "cpu" or device.type not in {"cuda", "npu", "xpu"}:
         return tensor.to(device)
     return tensor.pin_memory().to(device, non_blocking=True)
 
 
 def index_to_device(values: Sequence[int], device: torch.device | str, dtype: torch.dtype = torch.long) -> torch.Tensor:
     """A host index list as a device tensor, without a host sync."""
-    if torch.device(device).type not in {"cuda", "npu", "xpu"}:
+    if not _PIN_MEMORY or torch.device(device).type not in {"cuda", "npu", "xpu"}:
         return torch.tensor(values, dtype=dtype, device=device)
     return torch.tensor(values, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
+
+
+class PinnedHostBuffer:
+    """Stage current-stream copies in up to ``slots`` lazily allocated pinned tensors.
+
+    Keep slots in submission order so an out-of-order completion on another
+    stream cannot change which outstanding transfer is oldest.
+    """
+
+    def __init__(self, *, slots: int = 1) -> None:
+        if type(slots) is not int or slots < 1:
+            raise ValueError(f"slots must be a positive int, got {slots!r}")
+        self._lock = Lock()
+        self._num_slots = slots
+        self._ring: list[tuple[torch.Tensor, torch.Event, torch.device]] = []
+        self._active_slot: tuple[torch.Tensor, torch.Event, torch.device] | None = None
+
+    @property
+    def _host(self) -> torch.Tensor | None:
+        if self._active_slot is not None:
+            return self._active_slot[0]
+        return self._ring[-1][0] if self._ring else None
+
+    @property
+    def _done(self) -> torch.Event | None:
+        if self._active_slot is not None:
+            return self._active_slot[1]
+        return self._ring[-1][1] if self._ring else None
+
+    @property
+    def _device(self) -> torch.device | None:
+        if self._active_slot is not None:
+            return self._active_slot[2]
+        return self._ring[-1][2] if self._ring else None
+
+    def prewarm(
+        self,
+        num_elements: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        count: int = 1,
+    ) -> int:
+        """Pre-allocate up to ``count`` pinned host slots at startup to avoid live cudaHostAlloc stalls."""
+        device = torch.device(device)
+        if not _PIN_MEMORY or device.type not in {"cuda", "npu", "xpu"} or num_elements <= 0 or count <= 0:
+            return 0
+        if _is_capturing(device):
+            return 0
+        num_elements = int(num_elements)
+        target = min(int(count), self._num_slots)
+        dev_idx = device.index if device.index is not None else torch.accelerator.current_device_index()
+        allocated = 0
+        with torch.accelerator.device_index(dev_idx):
+            stream = torch.accelerator.current_stream(device)
+            with self._lock:
+
+                def allocate_slot() -> tuple[torch.Tensor, torch.Event, torch.device]:
+                    with torch.inference_mode(False):
+                        host = torch.empty(num_elements, device="cpu", dtype=dtype, pin_memory=True)
+                    return host, torch.Event(device=stream.device), stream.device
+
+                matching = 0
+                for host, done_ev, _ in self._ring:
+                    if done_ev.query() and host.dtype == dtype and host.numel() >= num_elements:
+                        matching += 1
+                while len(self._ring) < self._num_slots and matching < target:
+                    self._ring.append(allocate_slot())
+                    matching += 1
+                    allocated += 1
+                if matching < target:
+                    for idx, (host, done_ev, _) in enumerate(self._ring):
+                        if matching >= target:
+                            break
+                        if not done_ev.query() or (host.dtype == dtype and host.numel() >= num_elements):
+                            continue
+                        self._ring[idx] = allocate_slot()
+                        matching += 1
+                        allocated += 1
+        return allocated
+
+    @contextmanager
+    def stage(
+        self,
+        shape: Sequence[int],
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        min_elements: int = 0,
+    ) -> Iterator[torch.Tensor]:
+        """Fill the view and enqueue its transfer inside the scope, without changing streams."""
+        device = torch.device(device)
+        size = prod(shape)
+        if _is_capturing(device):
+            # A captured H2D would retain a temporary or reusable host address
+            # across replays, beyond the lifetime protected by the slot event.
+            raise RuntimeError("Stage host transfers before CUDA graph capture")
+        try:
+            stream = torch.accelerator.current_stream(device)
+        except (RuntimeError, ValueError, AttributeError):
+            if device.type in {"cuda", "npu", "xpu"} and _PIN_MEMORY:
+                raise
+            with torch.inference_mode(False):
+                host = torch.empty(shape, device="cpu", dtype=dtype)
+            yield host
+            return
+        with self._lock:
+            exact_idx: int | None = None
+            fallback_idx: int | None = None
+            for candidate, (host, done, _) in enumerate(self._ring):
+                if not done.query():
+                    continue
+                if fallback_idx is None:
+                    fallback_idx = candidate
+                if host.numel() >= size and host.dtype == dtype:
+                    exact_idx = candidate
+                    break
+            if exact_idx is not None:
+                idx = exact_idx
+            elif len(self._ring) < self._num_slots:
+                idx = len(self._ring)
+            elif fallback_idx is not None:
+                idx = fallback_idx
+            else:
+                idx = 0
+                self._ring[idx][1].synchronize()
+
+            if idx == len(self._ring):
+                host = None
+                done_ev = torch.Event(device=stream.device)
+            else:
+                host, done_ev, ev_dev = self._ring[idx]
+                if ev_dev != stream.device:
+                    done_ev = torch.Event(device=stream.device)
+            if host is None or host.numel() < size or host.dtype != dtype:
+                alloc_size = max(size, int(min_elements))
+                with torch.inference_mode(False):
+                    host = torch.empty(alloc_size, device="cpu", dtype=dtype, pin_memory=_PIN_MEMORY)
+            if idx < len(self._ring):
+                self._ring.pop(idx)
+            self._active_slot = (host, done_ev, stream.device)
+            try:
+                with torch.inference_mode(False):
+                    view = host[:size].view(shape)
+                yield view
+            finally:
+                self._active_slot = None
+                try:
+                    done_ev.record(stream)
+                except BaseException:
+                    sync = getattr(stream, "synchronize", None)
+                    if callable(sync):
+                        sync()
+                    raise
+                self._ring.append((host, done_ev, stream.device))
+
+
+_SHARED_CANVAS_PINNED_LOCK = Lock()
+_SHARED_CANVAS_PINNED_BUFFERS: dict[int, PinnedHostBuffer] = {}
+
+
+def get_canvas_pinned_buffer(device: torch.device) -> PinnedHostBuffer:
+    """Return the shared per-device PinnedHostBuffer used for Canvas M-RoPE H2D staging."""
+    device = torch.device(device)
+    dev_idx = (
+        torch.accelerator.current_device_index()
+        if device.index is None and device.type in {"cuda", "npu", "xpu"}
+        else int(device.index or 0)
+    )
+    buf = _SHARED_CANVAS_PINNED_BUFFERS.get(dev_idx)
+    if buf is None:
+        with _SHARED_CANVAS_PINNED_LOCK:
+            buf = _SHARED_CANVAS_PINNED_BUFFERS.get(dev_idx)
+            if buf is None:
+                buf = PinnedHostBuffer(slots=16)
+                _SHARED_CANVAS_PINNED_BUFFERS[dev_idx] = buf
+    return buf
 
 
 class DeviceStager:
@@ -157,7 +351,7 @@ class HostCopyBatch:
         host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
         host.copy_(tensor, non_blocking=True)
         event = torch.cuda.Event()
-        event.record()
+        event.record(torch.accelerator.current_stream(tensor.device))
         self._event = event
         return host
 

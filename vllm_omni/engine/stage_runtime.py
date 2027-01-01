@@ -337,6 +337,10 @@ class StageRuntime:
 
     def initialize(self) -> None:
         """Run the full stage initialization sequence."""
+        # Topology validation resolves logical ``devices`` before replica
+        # initialization starts. Capture the same visibility baseline used by
+        # the later launch path so CUDA_VISIBLE_DEVICES mapping is stable.
+        self._init_visible_devices_baseline = os.environ.get(current_omni_platform.device_control_env_var)
         stage_plans = self._prepare_stage_plans()
         initialized_clients_by_stage: dict[int, list[StagePoolClient | None]] = {
             plan.stage_idx: [None] * len(plan.replicas) for plan in stage_plans
@@ -669,6 +673,69 @@ class StageRuntime:
                     )
                     for cfg in runtime_cfgs:
                         self._disable_cuda_mps(cfg)
+
+        # Avoid spawning a private MPS daemon on an exclusive single-tenant GPU
+        # (e.g. Stage 0 owning GPU 0 while Stage 1+2 share GPU 1): MPS IPC proxy
+        # adds per-kernel/graph launch overhead with zero sharing benefit. Keep
+        # operator-managed MPS pipes enabled (external processes may share the GPU).
+        gpu_replica_counts: dict[str, int] = {}
+        replica_targets: list[tuple[list[Any], str, Any]] = []
+        visible_baseline = getattr(self, "_init_visible_devices_baseline", None)
+        for plan in stage_plans:
+            for replica in plan.replicas:
+                stage_runtime_cfg = getattr(
+                    replica.stage_cfg, "runtime_config", getattr(replica.stage_cfg, "runtime", None)
+                )
+                runtime_cfgs = [stage_runtime_cfg]
+                if replica.metadata.runtime_cfg is not stage_runtime_cfg:
+                    runtime_cfgs.append(replica.metadata.runtime_cfg)
+                mps_enabled = any(self._mps_enabled(cfg) for cfg in runtime_cfgs)
+                # Count every colocated local LLM replica on the physical GPU,
+                # including one with cuda_mps=False. A mixed false/true
+                # topology is still shared and must not be treated as an
+                # exclusive single-tenant GPU for the MPS-enabled replica.
+                if replica.launch_mode != "local" or replica.metadata.stage_type == "diffusion":
+                    continue
+                launch_cfg = replica.metadata.runtime_cfg
+                if launch_cfg is None:
+                    launch_cfg = stage_runtime_cfg
+                runtime_env = (
+                    launch_cfg.get("env") if isinstance(launch_cfg, Mapping) else getattr(launch_cfg, "env", None)
+                )
+                pipe_directory = (
+                    str(runtime_env["CUDA_MPS_PIPE_DIRECTORY"])
+                    if isinstance(runtime_env, Mapping) and "CUDA_MPS_PIPE_DIRECTORY" in runtime_env
+                    else None
+                )
+                stage_id = getattr(replica.metadata, "stage_id", None)
+                devices = (
+                    launch_cfg.get("devices")
+                    if isinstance(launch_cfg, Mapping)
+                    else getattr(launch_cfg, "devices", None)
+                )
+                if stage_id is None or devices is None:
+                    continue
+                physical = resolve_stage_physical_devices(stage_id, devices, visible_baseline=visible_baseline)
+                if physical is None:
+                    continue
+                ordinals = [part.strip() for part in physical.split(",") if part.strip()]
+                if not ordinals or not all(ordinal.isdigit() for ordinal in ordinals):
+                    continue
+                for ordinal in set(ordinals):
+                    gpu_replica_counts[ordinal] = gpu_replica_counts.get(ordinal, 0) + 1
+                if len(ordinals) != 1 or not mps_enabled or resolve_operator_pipe_directory(pipe_directory) is not None:
+                    continue
+                replica_targets.append((runtime_cfgs, ordinals[0], stage_id))
+
+        for runtime_cfgs, physical, stage_id in replica_targets:
+            if gpu_replica_counts.get(physical, 0) < 2:
+                logger.info(
+                    "cuda_mps skipped for stage %s on exclusive GPU %s (single local replica)",
+                    stage_id,
+                    physical,
+                )
+                for cfg in runtime_cfgs:
+                    self._disable_cuda_mps(cfg)
 
     def _mps_environment(self, devices: str | None, runtime_cfg: Any) -> dict[str, str]:
         if not self._mps_enabled(runtime_cfg):

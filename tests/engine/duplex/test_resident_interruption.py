@@ -5,7 +5,6 @@
 
 import asyncio
 
-import pybase64 as base64
 import pytest
 import torch
 
@@ -225,7 +224,7 @@ async def test_barge_in_retains_partial_input_until_explicit_clear(h, clear_inpu
     assert len(h.port.submissions) == 3
     assert all(submission.context.request_id == request_id for submission in h.port.submissions)
     payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-    assert len(base64.b64decode(payload["audio"])) == 16000 * 4
+    assert payload["audio"] == append_audio(samples=16000).audio
     assert not h.port.aborts and not h.port.cleanups
 
 

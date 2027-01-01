@@ -28,13 +28,19 @@ from vllm_omni.engine.duplex.messages import (
 )
 from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, validate_duplex_replica_policy
 from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
-from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine, _free_cuda_memory
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _OrchestratorPlugin:
-    """Satisfies ``configure_async_chunk`` without a full duplex plugin."""
+    """Record the startup calls made before the orchestrator takes ownership."""
+
+    def __init__(self) -> None:
+        self.warmed: list[object] = []
+
+    def warm_startup(self, model_config: object) -> None:
+        self.warmed.append(model_config)
 
     def configure_async_chunk(self, *, enabled: bool) -> None:
         del enabled
@@ -284,6 +290,7 @@ def test_orchestrator_receives_real_frontend_identity_and_exposes_warmup_budget(
     )
 
     def create(**kwargs):
+        assert engine.plugin.warmed == [kwargs["model_config"]]
         received.update(kwargs)
         return orchestrator
 
@@ -295,6 +302,27 @@ def test_orchestrator_receives_real_frontend_identity_and_exposes_warmup_budget(
     assert engine._client_config["client_count"] == count and engine._client_config["client_index"] == index
     assert engine.duplex_frontend_group_count == 2
     assert engine.duplex_frontend_max_sessions == 16
+
+
+def test_cuda_memory_probe_uses_visible_device_and_falls_back_on_error(monkeypatch) -> None:
+    from vllm_omni.platforms import current_omni_platform
+
+    nvml = Mock(NVMLError=RuntimeError)
+    nvml.nvmlDeviceGetMemoryInfo.return_value.free = 81 * 1024**3
+    monkeypatch.setattr("vllm.utils.import_utils.import_pynvml", lambda: nvml)
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "device_control_env_var", "CUDA_VISIBLE_DEVICES")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,0")
+    assert _free_cuda_memory() == 81 * 1024**3
+    nvml.nvmlDeviceGetHandleByIndex.assert_called_once_with(3)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-abc")
+    nvml.nvmlDeviceGetMemoryInfo.side_effect = RuntimeError("not available")
+    assert _free_cuda_memory() == 0
+    nvml.nvmlDeviceGetHandleByUUID.assert_called_once_with("GPU-abc")
+    assert nvml.nvmlShutdown.call_count == 2
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    assert _free_cuda_memory() == 0
+    assert nvml.nvmlInit.call_count == 2
 
 
 def test_validate_deployment_requires_a_plugin_and_duplex_session_mode() -> None:
@@ -333,6 +361,7 @@ def test_duplex_runtime_uses_tokenizer_owner_model_config(monkeypatch):
     )
 
     def create(**kwargs):
+        assert engine.plugin.warmed == [configs[1]]
         received.update(kwargs)
         return orchestrator
 
@@ -446,3 +475,67 @@ async def test_async_wrappers_run_the_blocking_calls_off_the_event_loop() -> Non
     engine.rpc_client.execute = execute
     await engine.touch_session_async("sid", activity="heartbeat")
     assert seen == [False]
+
+
+@pytest.mark.asyncio
+async def test_uninitialized_async_control_is_a_typed_engine_error() -> None:
+    engine = _engine(None)
+    engine._correlated_rpc_client = None
+    with pytest.raises(DuplexSessionError, match="not initialized") as excinfo:
+        await engine.resume_session_async("sid", expected_lease_generation=1)
+    assert excinfo.value.code == "engine_error"
+    assert excinfo.value.session_id == "sid"
+
+
+@pytest.mark.asyncio
+async def test_closed_janus_request_queue_raises_typed_async_engine_error() -> None:
+    import janus
+
+    from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
+
+    engine = _engine(None)
+    requests = janus.Queue()
+    client = CorrelatedRpcClient(requests.sync_q, queue.Queue())
+    engine._correlated_rpc_client = client
+    requests.close()
+    try:
+        with pytest.raises(DuplexSessionError) as excinfo:
+            await engine.close_session_async("sid", timeout=1)
+        assert excinfo.value.code == "engine_error"
+        assert excinfo.value.session_id == "sid"
+    finally:
+        client.close()
+        await requests.wait_closed()
+
+
+def test_orchestrator_event_loop_scopes_uvloop_to_duplex_engine(monkeypatch) -> None:
+    import builtins
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+
+    base_loop = object()
+    uv_loop = object()
+    monkeypatch.setattr(asyncio, "new_event_loop", lambda: base_loop)
+    monkeypatch.setitem(sys.modules, "uvloop", SimpleNamespace(new_event_loop=lambda: uv_loop))
+
+    # Non-duplex AsyncOmniEngine keeps the unchanged asyncio default even when uvloop is installed.
+    async_engine = AsyncOmniEngine.__new__(AsyncOmniEngine)
+    assert async_engine._create_orchestrator_event_loop() is base_loop
+
+    # DuplexOmniEngine opts into uvloop when available...
+    duplex_engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    assert duplex_engine._create_orchestrator_event_loop() is uv_loop
+
+    # ...and falls back to asyncio when uvloop is unavailable.
+    monkeypatch.delitem(sys.modules, "uvloop", raising=False)
+    real_import = builtins.__import__
+
+    def _no_uvloop(name, *args, **kwargs):
+        if name == "uvloop":
+            raise ImportError("uvloop not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_uvloop)
+    assert duplex_engine._create_orchestrator_event_loop() is base_loop

@@ -62,6 +62,7 @@ def _qkv_head_layer_norm_kernel(
     k_bias_ptr,
     rows_ptr,
     positions_ptr,
+    q_active_rows_ptr,
     frames,
     stride_qkv_n,
     stride_qkv_t,
@@ -83,6 +84,7 @@ def _qkv_head_layer_norm_kernel(
     HAS_K_AFFINE: tl.constexpr,
     HAS_ROWS: tl.constexpr,
     HAS_POSITIONS: tl.constexpr,
+    SCATTER_Q_POOL: tl.constexpr,
 ):
     row = tl.program_id(0)
     n = row // frames
@@ -92,22 +94,27 @@ def _qkv_head_layer_norm_kernel(
     mask = (heads[:, None] < HEADS) & (dims[None, :] < HEAD_DIM)
     inner = HEADS * HEAD_DIM
     src = qkv_ptr + n * stride_qkv_n + t * stride_qkv_t + heads[:, None] * HEAD_DIM + dims[None, :]
+    kv_row = n
+    if HAS_ROWS:
+        kv_row = tl.load(rows_ptr + n).to(tl.int64)
 
     q = tl.load(src, mask=mask, other=0.0)
     if HAS_PROJECTION_BIAS:
         bias = tl.load(projection_bias_ptr + heads[:, None] * HEAD_DIM + dims[None, :], mask=mask, other=0)
         q = (q.to(tl.float32) + bias.to(tl.float32)).to(q.dtype)
     q = _head_layer_norm(q, mask, dims, q_weight_ptr, q_bias_ptr, q_eps, HEAD_DIM, HAS_Q_AFFINE)
-    tl.store(q_out_ptr + n * stride_qn + heads[:, None] * stride_qh + t * stride_qt + dims[None, :], q, mask=mask)
+    if SCATTER_Q_POOL:
+        is_active = tl.load(q_active_rows_ptr + n) != 0
+        q_dst = q_out_ptr + kv_row * stride_qn + heads[:, None] * stride_qh + t * stride_qt + dims[None, :]
+        tl.store(q_dst, q, mask=mask & is_active)
+    else:
+        tl.store(q_out_ptr + n * stride_qn + heads[:, None] * stride_qh + t * stride_qt + dims[None, :], q, mask=mask)
 
     k = tl.load(src + inner, mask=mask, other=0.0)
     if HAS_PROJECTION_BIAS:
         bias = tl.load(projection_bias_ptr + inner + heads[:, None] * HEAD_DIM + dims[None, :], mask=mask, other=0)
         k = (k.to(tl.float32) + bias.to(tl.float32)).to(k.dtype)
     k = _head_layer_norm(k, mask, dims, k_weight_ptr, k_bias_ptr, k_eps, HEAD_DIM, HAS_K_AFFINE)
-    kv_row = n
-    if HAS_ROWS:
-        kv_row = tl.load(rows_ptr + n).to(tl.int64)
     frame = t
     if HAS_POSITIONS:
         frame = tl.load(positions_ptr + row).to(tl.int64)
@@ -133,8 +140,10 @@ def qkv_head_layer_norm(
     projection_bias: torch.Tensor | None = None,
     rows: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
+    q_pool: torch.Tensor | None = None,
+    q_active_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Split packed ``qkv``, LayerNorm q/k per head, write q and the split ``kv`` cache."""
+    """Split packed ``qkv``, LayerNorm q/k per head, write q (or direct ``q_pool``) and ``kv``."""
     batch, frames, width = (int(dim) for dim in qkv.shape)
     inner = num_heads * head_dim
     if projection_bias is not None and (
@@ -145,6 +154,7 @@ def qkv_head_layer_norm(
         raise ValueError(f"qkv_head_layer_norm: qkv must be (N, T, 3*{inner}) with contiguous channels")
     if (
         kv.dim() != 5
+        or kv.shape[0] != 2
         or (rows is None and int(kv.shape[1]) != batch)
         or int(kv.shape[2]) != num_heads
         or (positions is None and int(kv.shape[3]) < frames)
@@ -152,29 +162,76 @@ def qkv_head_layer_norm(
         or kv.stride(4) != 1
     ):
         raise ValueError(f"qkv_head_layer_norm: kv must be (2, N, H, >= T, D), got {tuple(kv.shape)}")
-    if rows is not None and tuple(rows.shape) != (batch,):
-        raise ValueError(f"qkv_head_layer_norm: rows must be ({batch},), got {tuple(rows.shape)}")
+    if rows is not None and (
+        tuple(rows.shape) != (batch,)
+        or rows.dtype not in (torch.int32, torch.int64)
+        or rows.device != qkv.device
+        or not rows.is_contiguous()
+    ):
+        raise ValueError(f"qkv_head_layer_norm: rows must be contiguous int32/int64 ({batch},) on qkv.device")
     if positions is not None and (tuple(positions.shape) != (batch, frames) or not positions.is_contiguous()):
         raise ValueError(f"qkv_head_layer_norm: positions must be contiguous ({batch}, {frames})")
-    q_out = torch.empty((batch, num_heads, frames, head_dim), device=qkv.device, dtype=qkv.dtype)
+    if (q_pool is None) != (q_active_rows is None):
+        raise ValueError("qkv_head_layer_norm: q_pool and q_active_rows must be supplied together")
+    if q_pool is not None:
+        assert q_active_rows is not None
+        if rows is None:
+            raise ValueError("qkv_head_layer_norm: q_pool direct scatter requires rows")
+        # Each program writes Q and KV concurrently. An expanded pool or a view
+        # into either buffer would race even with unique active row indices.
+        pool_ptr = q_pool.untyped_storage().data_ptr()
+        if (
+            q_pool.ndim != 4
+            or int(q_pool.shape[0]) != int(kv.shape[1])
+            or int(q_pool.shape[1]) != num_heads
+            or int(q_pool.shape[2]) != frames
+            or int(q_pool.shape[3]) != head_dim
+            or not q_pool.is_contiguous()
+            or q_pool.device != qkv.device
+            or q_pool.dtype != qkv.dtype
+            or pool_ptr == qkv.untyped_storage().data_ptr()
+            or pool_ptr == kv.untyped_storage().data_ptr()
+        ):
+            raise ValueError(
+                f"qkv_head_layer_norm: q_pool must be contiguous (P, {num_heads}, {frames}, {head_dim}) "
+                "matching qkv with separate storage from qkv and kv"
+            )
+        if (
+            tuple(q_active_rows.shape) != (batch,)
+            or q_active_rows.device != qkv.device
+            or q_active_rows.dtype != torch.bool
+            or not q_active_rows.is_contiguous()
+        ):
+            raise ValueError(f"qkv_head_layer_norm: q_active_rows must be contiguous bool ({batch},)")
+        q_out = q_pool
+    else:
+        q_out = torch.empty((batch, num_heads, frames, head_dim), device=qkv.device, dtype=qkv.dtype)
 
-    npu_triton = rows is None and positions is None and _use_npu_triton(qkv, kv, q_norm, k_norm, head_dim)
+    npu_triton = (
+        rows is None and positions is None and q_pool is None and _use_npu_triton(qkv, kv, q_norm, k_norm, head_dim)
+    )
     if not (_use_triton(qkv) or npu_triton):
         if projection_bias is not None:
             qkv = (qkv + projection_bias).to(qkv.dtype)
         heads = qkv.view(batch, frames, 3, num_heads, head_dim)
-        q_out.copy_(q_norm(heads[:, :, 0].transpose(1, 2)))
+        q_normed = q_norm(heads[:, :, 0].transpose(1, 2))
         keys = k_norm(heads[:, :, 1].transpose(1, 2))
         values = heads[:, :, 2].transpose(1, 2)
         if rows is None and positions is None:
+            q_out.copy_(q_normed)
             kv[0, :, :, :frames].copy_(keys)
             kv[1, :, :, :frames].copy_(values)
             return q_out
+        if q_pool is None:
+            q_out.copy_(q_normed)
         pool_rows = rows.tolist() if rows is not None else range(batch)
+        active_flags = q_active_rows.tolist() if q_active_rows is not None else None
         # ``positions`` rows come from ``flatnonzero`` of the free-frame mask, so
         # frame targets never repeat; a duplicate would make the winning write
         # undefined here (last wins) and racy in the parallel Triton kernel.
         for n, pool_row in enumerate(pool_rows):
+            if q_pool is not None and active_flags is not None and active_flags[n]:
+                q_pool[pool_row].copy_(q_normed[n])
             frame_index = positions[n] if positions is not None else torch.arange(frames, device=kv.device)
             written = frame_index >= 0
             destination = frame_index[written].to(kv.device)
@@ -201,6 +258,7 @@ def qkv_head_layer_norm(
         k_bias if k_bias is not None else qkv,
         rows if rows is not None else qkv,
         positions if positions is not None else qkv,
+        q_active_rows if q_active_rows is not None else qkv,
         frames,
         qkv.stride(0),
         qkv.stride(1),
@@ -222,6 +280,7 @@ def qkv_head_layer_norm(
         HAS_K_AFFINE=k_weight is not None,
         HAS_ROWS=rows is not None,
         HAS_POSITIONS=positions is not None,
+        SCATTER_Q_POOL=q_pool is not None,
         num_warps=4,
         **launch_kwargs,
     )

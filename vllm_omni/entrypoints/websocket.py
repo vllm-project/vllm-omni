@@ -10,6 +10,8 @@ from contextlib import contextmanager
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+_WEBSOCKET_SEND_JSON = WebSocket.send_json
+
 
 class WebSocketTransport:
     """Remember a disconnect across all readers and writers on one connection."""
@@ -57,16 +59,24 @@ class WebSocketTransport:
             self._disconnected = True
             raise WebSocketDisconnect(code=1006) from exc
 
+    def can_send_encoded_json(self) -> bool:
+        """Respect class and instance overrides, including replacements after attachment."""
+        return (
+            getattr(self.send_json, "__func__", None) is _TRANSPORT_SEND_JSON
+            and isinstance(self._websocket, WebSocket)
+            and getattr(self._websocket.send_json, "__func__", None) is _WEBSOCKET_SEND_JSON
+        )
+
+    async def send_text(self, payload: str) -> None:
+        with self._sending():
+            await self._websocket.send_text(payload)
+
     async def send_json(
         self, payload: dict[str, object], *, encode_text: Callable[[object], str] | None = None
     ) -> None:
         with self._sending():
             websocket = self._websocket
-            if (
-                encode_text is not None
-                and isinstance(websocket, WebSocket)
-                and type(websocket).send_json is WebSocket.send_json
-            ):
+            if encode_text is not None and self.can_send_encoded_json():
                 await websocket.send_text(encode_text(payload))
             else:
                 await websocket.send_json(payload)
@@ -79,6 +89,9 @@ class WebSocketTransport:
         """Close the socket even if a failed send already marked it disconnected."""
         self._disconnected = True
         await self._websocket.close(code=code, reason=reason)
+
+
+_TRANSPORT_SEND_JSON = WebSocketTransport.send_json
 
 
 async def receive_text_with_timeout(websocket: WebSocket | WebSocketTransport, timeout_s: float | None) -> str | None:

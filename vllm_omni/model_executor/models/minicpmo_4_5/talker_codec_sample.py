@@ -23,11 +23,14 @@ no-op at its default value.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 from vllm.logger import init_logger
+
+from vllm_omni.utils.device_copy import PinnedHostBuffer, index_to_device
 
 if TYPE_CHECKING:
     import numpy as np
@@ -48,6 +51,8 @@ _SAMPLING_EPS = 1e-5
 #     compile or launch turns it off and every later step takes the eager chain.
 _FUSED_PRELUDE_OK = True
 _FUSED_PRELUDE_WARMED = False
+_CUDA_FUSED_PRELUDE_OK = True
+_CUDA_FUSED_PRELUDE_WARMED = False
 _PRELUDE_BLOCK = 1024
 
 # Engine step 7d (top-k + top-p) runs as one Triton kernel on NPU when both
@@ -63,9 +68,57 @@ _TAIL_FUSION_WARMED = False
 # The pairwise pass is single-block; wide candidate sets stay eager.
 _TAIL_MAX_CANDIDATES = 64
 
-try:  # Triton is NPU-only; other backends keep the eager prologue.
+try:  # Triton is optional; unsupported backends keep the eager prologue.
     import triton
     import triton.language as tl
+
+    try:
+        from triton.language.extra import libdevice as _triton_libdevice
+    except Exception:  # pragma: no cover - non-CUDA Triton builds
+        _triton_libdevice = None
+
+    @triton.jit
+    def _cuda_censor_rep_pen_temp_kernel(
+        logits_ptr,
+        hist_ptr,
+        hlen_ptr,
+        step_ptr,
+        min_ptr,
+        pen_ptr,
+        temp_ptr,
+        out_ptr,
+        eos_id: tl.constexpr,
+        eos_window_masked: tl.constexpr,
+        vocab_size: tl.constexpr,
+        hist_len: tl.constexpr,
+        block_size: tl.constexpr,
+    ):
+        """Fused CUDA censor + rep-penalty + temperature (0-ULP vs eager torch.pow / div)."""
+        row = tl.program_id(0).to(tl.int64)
+        pid_v = tl.program_id(1)
+        offs = pid_v * block_size + tl.arange(0, block_size)
+        mask = offs < vocab_size
+
+        hlen = tl.load(hlen_ptr + row).to(tl.int32)
+        step = tl.load(step_ptr + row).to(tl.int32)
+        min_tok = tl.load(min_ptr + row).to(tl.int32)
+        pen = tl.load(pen_ptr + row).to(tl.float32)
+        temp = tl.load(temp_ptr + row).to(tl.float32)
+
+        count = tl.zeros([block_size], dtype=tl.int32)
+        hist_row = hist_ptr + row * hist_len
+        for h in tl.static_range(hist_len):
+            tok = tl.load(hist_row + h).to(tl.int32)
+            count += tl.where((h < hlen) & (offs == tok), 1, 0)
+
+        x = tl.load(logits_ptr + row * vocab_size + offs, mask=mask, other=0.0).to(tl.float32)
+        censor = (step < min_tok) | eos_window_masked
+        x = tl.where(censor & (offs == eos_id), -float("inf"), x)
+
+        alpha = _triton_libdevice.pow(pen, count.to(tl.float32))
+        x = tl.where(x < 0.0, x * alpha, tl.div_rn(x, alpha))
+        x = tl.div_rn(x, temp)
+        tl.store(out_ptr + row * vocab_size + offs, x, mask=mask)
 
     @triton.jit
     def _rep_pen_temp_kernel(
@@ -262,6 +315,7 @@ def _sample_cuda(probabilities: torch.Tensor, generator: torch.Generator | None)
     if (
         _HAS_TRITON
         and probabilities.is_cuda
+        and torch.version.hip is None
         and probabilities.dtype == torch.float32
         and probabilities.ndim == 2
         and probabilities.shape[0] == 1
@@ -273,7 +327,8 @@ def _sample_cuda(probabilities: torch.Tensor, generator: torch.Generator | None)
         output = torch.empty(1, dtype=torch.long, device=probabilities.device)
         valid = torch.empty(1, dtype=torch.bool, device=probabilities.device)
         width = probabilities.shape[1]
-        _validate_argmax[(1,)](probabilities, ratios, output, valid, width, triton.next_power_of_2(width))
+        with torch.accelerator.device_index(probabilities.device.index):
+            _validate_argmax[(1,)](probabilities, ratios, output, valid, width, triton.next_power_of_2(width))
         torch._assert_async(valid, "probability tensor contains inf, nan or a negative value, or has zero mass")
         return output
     return torch.multinomial(probabilities, 1, generator=generator).reshape(1)
@@ -354,6 +409,46 @@ class TalkerCodecSampleResult:
     emit: torch.Tensor
 
 
+def kstep_sampling_key(
+    sampling: tuple, *, fused_prelude: bool = False
+) -> tuple[tuple[bool, int, float, tuple[int, ...]], ...]:
+    """Keep graph identity and native filtering groups identical.
+
+    CUDA cumsum uses different scans for single and multiple rows. For
+    top-p, preserve the original group boundaries even when a disabled
+    top-k or device stop mask would otherwise allow groups to merge.
+    """
+    mixed = any((row[1], row[3]) != (sampling[0][1], sampling[0][3]) for row in sampling[1:])
+    keys = []
+    for temperature, top_k, top_p, stop_ids in sampling:
+        stochastic = bool(temperature)
+        k = int(top_k) if stochastic else 0
+        p = float(top_p) if stochastic else 1.0
+        nucleus = 0.0 < p < 1.0
+        preserve_group = mixed and nucleus
+        keys.append(
+            (
+                stochastic,
+                k if preserve_group else max(0, k),
+                p if nucleus else 1.0,
+                () if fused_prelude and not preserve_group else tuple(stop_ids),
+            )
+        )
+    return tuple(keys)
+
+
+def is_homogeneous_fused_philox_draw(sampling: tuple, *, fused_prelude: bool) -> bool:
+    """Whether all rows share one stochastic profile handled by on-the-fly Philox draw."""
+    if not fused_prelude or not sampling:
+        return False
+    keys = kstep_sampling_key(sampling, fused_prelude=True)
+    first = keys[0]
+    if not all(key == first for key in keys[1:]):
+        return False
+    stochastic, top_k, top_p, _stop_ids = first
+    return stochastic and top_k == 0 and top_p == 1.0
+
+
 @dataclass
 class TalkerCudaKStepState:
     """Fixed-address batch workspace; request binding and host commit stay outside capture."""
@@ -403,9 +498,11 @@ class TalkerCudaKStepState:
             row_ids=torch.arange(rows, device=device),
             # Deterministic buffer: snapshot/restore compares it bit-for-bit.
             prelude_scores=torch.zeros((rows, VOCAB_SIZE), dtype=torch.float32, device=device),
+            rng_state=torch.zeros((2, rows), dtype=torch.int64, device=device),
         )
 
     exponential_noise: torch.Tensor | None = None
+    rng_state: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         # EOS id the native prelude was compiled/lauched for; None means eager.
@@ -415,22 +512,23 @@ class TalkerCudaKStepState:
         return {name: value for name, value in vars(self).items() if isinstance(value, torch.Tensor)}
 
     def _launch_native_prelude(self, logits: torch.Tensor, eos_token_id: int) -> torch.Tensor:
-        _cuda_codec_prelude_kernel[(self.history.shape[0], triton.cdiv(VOCAB_SIZE, _PRELUDE_BLOCK))](
-            logits,
-            self.history,
-            self.steps,
-            self.min_tokens,
-            self.stop_mask,
-            self.penalties,
-            self.temperatures,
-            self.prelude_scores,
-            eos_id=eos_token_id,
-            vocab=VOCAB_SIZE,
-            block=_PRELUDE_BLOCK,
-            hist=HISTORY_WINDOW,
-            num_warps=4,
-            enable_fp_fusion=False,
-        )
+        with torch.accelerator.device_index(logits.device.index):
+            _cuda_codec_prelude_kernel[(self.history.shape[0], triton.cdiv(VOCAB_SIZE, _PRELUDE_BLOCK))](
+                logits,
+                self.history,
+                self.steps,
+                self.min_tokens,
+                self.stop_mask,
+                self.penalties,
+                self.temperatures,
+                self.prelude_scores,
+                eos_id=eos_token_id,
+                vocab=VOCAB_SIZE,
+                block=_PRELUDE_BLOCK,
+                hist=HISTORY_WINDOW,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
         return self.prelude_scores
 
     def warmup_native_prelude(self, eos_token_id: int, enabled: bool = True) -> bool:
@@ -440,7 +538,7 @@ class TalkerCudaKStepState:
         if enabled and self._native_prelude_eos == eos_token_id:
             return True
         self._native_prelude_eos = None
-        if not enabled or not _HAS_TRITON or not self.history.is_cuda:
+        if not enabled or not _HAS_TRITON or not self.history.is_cuda or torch.version.hip is not None:
             return False
         try:
             self._launch_native_prelude(torch.zeros_like(self.prelude_scores), eos_token_id)
@@ -465,10 +563,11 @@ class TalkerCudaKStepState:
         for name, tensor in tensors.items():
             tensor.copy_(snapshot[name])
 
-    def storage_key(self) -> tuple:
+    def storage_key(self, *, exclude: frozenset[str] = frozenset()) -> tuple:
         return tuple(
             (name, tensor.data_ptr(), tuple(tensor.shape), tensor.stride(), tensor.dtype, tensor.device)
             for name, tensor in self._tensor_fields().items()
+            if name not in exclude
         )
 
     def sample(self, logits: torch.Tensor, frame: int, eos_token_id: int) -> torch.Tensor:
@@ -517,20 +616,54 @@ class TalkerCudaKStepState:
         ):
             # Do not catch a launch failure here: capture must be aborted by the caller.
             fused_scores = self._launch_native_prelude(logits, eos_token_id)
+        elif (
+            self.history.is_cuda
+            and self._native_prelude_eos == eos_token_id
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            # The graph key assumes a device stop mask. The fallback below
+            # embeds the host stop IDs as constants and must stay eager.
+            raise RuntimeError("Cannot capture a warmed codec prelude with incompatible logits")
+        groups: dict[tuple, list[int]] = {}
+        for row, key in enumerate(kstep_sampling_key(sampling, fused_prelude=fused_scores is not None)):
+            groups.setdefault(key, []).append(row)
+
+        if (
+            batched_noise
+            and fused_scores is not None
+            and self.rng_state is not None
+            and len(groups) == 1
+            and _HAS_TRITON
+            and torch.version.hip is None
+            and fused_scores.is_cuda
+            and fused_scores.dtype == torch.float32
+            and fused_scores.ndim == 2
+            and fused_scores.shape[-1] == VOCAB_SIZE
+            and fused_scores.is_contiguous()
+            and self.rng_state.shape == (2, fused_scores.shape[0])
+            and self.rng_state.dtype == torch.int64
+            and self.rng_state.is_cuda
+            and self.rng_state.device == fused_scores.device
+            and self.rng_state.is_contiguous()
+        ):
+            stochastic, top_k, top_p, _stop_ids = next(iter(groups))
+            if stochastic and top_k == 0 and top_p == 1.0:
+                from .ops.codec_nucleus import fused_softmax_philox_draw
+
+                sampled_ids = fused_softmax_philox_draw(
+                    fused_scores,
+                    self.rng_state,
+                    cursor=getattr(self, "_replay_cursor", None),
+                    frame=frame,
+                )
+                return self.advance(sampled_ids, frame, eos_token_id)
+
         history = self.history
-        lengths = (history >= 0).sum(dim=1)
+        lengths = None
         if fused_scores is None:
+            lengths = (history >= 0).sum(dim=1)
             positions = torch.arange(HISTORY_WINDOW, device=logits.device)[None, :] + HISTORY_WINDOW - lengths[:, None]
             history = history.gather(1, positions.remainder(HISTORY_WINDOW)).clamp_min(0)
-        groups: dict[tuple, list[int]] = {}
-        for row, (temperature, top_k, top_p, stop_ids) in enumerate(sampling):
-            key = (
-                bool(temperature),
-                int(top_k) if temperature else 0,
-                float(top_p) if temperature else 1.0,
-                tuple(stop_ids),
-            )
-            groups.setdefault(key, []).append(row)
 
         filtered = [None] * len(generators)
         for (stochastic, top_k, top_p, stop_ids), rows in groups.items():
@@ -546,16 +679,16 @@ class TalkerCudaKStepState:
                 def select(tensor):
                     return tensor.index_select(0, index)
 
-            group_state = TalkerCodecDeviceState(
-                history=select(history),
-                history_len=select(lengths),
-                step=select(self.steps),
-                max_tokens=select(self.max_tokens),
-                finished=select(self.finished),
-            )
             if fused_scores is not None:
                 scores = _truncate_codec_logits(select(fused_scores), top_k=top_k, top_p=top_p)
             else:
+                group_state = TalkerCodecDeviceState(
+                    history=select(history),
+                    history_len=select(lengths),
+                    step=select(self.steps),
+                    max_tokens=select(self.max_tokens),
+                    finished=select(self.finished),
+                )
                 scores = prepare_codec_logits(
                     select(logits),
                     group_state,
@@ -572,7 +705,8 @@ class TalkerCudaKStepState:
                 filtered[row] = scores[local_row : local_row + 1]
 
         if batched_noise:
-            assert self.exponential_noise is not None
+            if self.exponential_noise is None:
+                raise RuntimeError("batched codec sampling lost both fused nucleus eligibility and exponential noise")
             scores = scores if len(groups) == 1 else torch.cat(filtered)
             probabilities = scores.softmax(dim=-1)
             cursor = getattr(self, "_replay_cursor", None)
@@ -602,23 +736,24 @@ class TalkerCudaKStepState:
             and torch.version.hip is None
             and sampled.is_contiguous()
         ):
-            _advance_codec_frame[(sampled.numel(),)](
-                sampled,
-                self.history,
-                self.steps,
-                self.finished,
-                self.last_tokens,
-                self.max_tokens,
-                self.stop_mask,
-                self.row_ids,
-                self.tokens[frame],
-                self.emits[frame],
-                self.stops[frame],
-                eos_id=eos_token_id,
-                vocab=VOCAB_SIZE,
-                window=HISTORY_WINDOW,
-                num_warps=1,
-            )
+            with torch.accelerator.device_index(sampled.device.index):
+                _advance_codec_frame[(sampled.numel(),)](
+                    sampled,
+                    self.history,
+                    self.steps,
+                    self.finished,
+                    self.last_tokens,
+                    self.max_tokens,
+                    self.stop_mask,
+                    self.row_ids,
+                    self.tokens[frame],
+                    self.emits[frame],
+                    self.stops[frame],
+                    eos_id=eos_token_id,
+                    vocab=VOCAB_SIZE,
+                    window=HISTORY_WINDOW,
+                    num_warps=1,
+                )
             return self.last_tokens
         was_finished = self.finished.clone()
         next_step = self.steps + 1
@@ -640,6 +775,40 @@ class TalkerCudaKStepState:
         return self.last_tokens
 
 
+_SCALAR_I32_PINNED_BUFFERS: dict[int, PinnedHostBuffer] = {}
+_SCALAR_I32_RING_SLOTS = 8
+
+
+def _get_scalar_i32_ring(device_idx: int) -> PinnedHostBuffer:
+    buf = _SCALAR_I32_PINNED_BUFFERS.get(device_idx)
+    if buf is None:
+        buf = _SCALAR_I32_PINNED_BUFFERS[device_idx] = PinnedHostBuffer(slots=_SCALAR_I32_RING_SLOTS)
+    return buf
+
+
+def prewarm_scalar_i32_pinned_buffers(device: torch.device) -> None:
+    """Pre-allocate scalar setup pinned buffers so live make_device_state never blocks on cudaHostAlloc."""
+    if device.type != "cuda" or torch.version.hip is not None or torch.cuda.is_current_stream_capturing():
+        return
+    idx = device.index if device.index is not None else torch.accelerator.current_device_index()
+    _get_scalar_i32_ring(idx).prewarm(16, torch.int32, device, count=_SCALAR_I32_RING_SLOTS)
+
+
+def _stage_owned_i32_scalars(values: tuple[int, int, int], device: torch.device) -> torch.Tensor:
+    """Copy 3 scalar setup ints to an owned CUDA tensor via a reusable pinned host ring."""
+    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return index_to_device(values, device, dtype=torch.int32)
+    idx = device.index if device.index is not None else torch.accelerator.current_device_index()
+    buf = _get_scalar_i32_ring(idx)
+    out = torch.empty((len(values),), dtype=torch.int32, device=device)
+    with buf.stage((len(values),), torch.int32, device, min_elements=16) as host_view:
+        host_view[0] = values[0]
+        host_view[1] = values[1]
+        host_view[2] = values[2]
+        out.copy_(host_view, non_blocking=True)
+    return out
+
+
 def make_device_state(
     codes: torch.Tensor,
     *,
@@ -653,6 +822,25 @@ def make_device_state(
     history = torch.zeros((1, HISTORY_WINDOW), dtype=torch.int32, device=codes.device)
     if recent.numel():
         history[0, : recent.numel()].copy_(recent)
+    if codes.is_cuda:
+        # Pack the 3 scalar setup ints into one reusable pinned non-blocking H2D
+        # upload instead of per-call cudaHostAlloc or blocking pageable copies.
+        scalars = _stage_owned_i32_scalars((int(recent.numel()), int(step), int(max_tokens)), codes.device)
+        finished_t = torch.full((1,), bool(finished), dtype=torch.bool, device=codes.device)
+        rep_counts = (
+            None
+            if (_CUDA_FUSED_PRELUDE_OK and full_bins is None and torch.version.hip is None)
+            else torch.zeros((1, VOCAB_SIZE), dtype=torch.float32, device=codes.device)
+        )
+        return TalkerCodecDeviceState(
+            history=history,
+            history_len=scalars[0:1],
+            step=scalars[1:2],
+            max_tokens=scalars[2:3],
+            finished=finished_t,
+            full_bins=full_bins,
+            rep_counts=rep_counts,
+        )
     return TalkerCodecDeviceState(
         history=history,
         history_len=torch.tensor([recent.numel()], dtype=torch.int32, device=codes.device),
@@ -683,16 +871,22 @@ def _stop_id_tuple(eos_token_id: int, min_tokens_stop_ids: tuple[int, ...]) -> t
 # (index_select/index_copy read it, never write it), so one tensor per
 # (stop set, device) can be shared across frames and requests; the persistent
 # storage also gives graph capture a stable address.
-_STOP_INDEX_CACHE: dict[tuple[tuple[int, ...], str], torch.Tensor] = {}
+_STOP_INDEX_CACHE: OrderedDict[tuple[tuple[int, ...], str], torch.Tensor] = OrderedDict()
+_STOP_INDEX_CACHE_MAX = 256
 
 
 def _stop_index_tensor(stop_ids: tuple[int, ...], device: torch.device) -> torch.Tensor:
     """One device index tensor per (stop set, device), built on first use."""
     key = (stop_ids, str(device))
     cached = _STOP_INDEX_CACHE.get(key)
-    if cached is None:
+    if cached is not None:
+        _STOP_INDEX_CACHE.move_to_end(key)
+        return cached
+    with torch.inference_mode(False):
         cached = torch.tensor(stop_ids, dtype=torch.long, device=device)
-        _STOP_INDEX_CACHE[key] = cached
+    _STOP_INDEX_CACHE[key] = cached
+    while len(_STOP_INDEX_CACHE) > _STOP_INDEX_CACHE_MAX:
+        _STOP_INDEX_CACHE.popitem(last=False)
     return cached
 
 
@@ -846,19 +1040,123 @@ def _rep_pen_temp_fused(
     return out.reshape(logits.shape)
 
 
+def _cuda_censor_rep_pen_temp_fused(
+    logits: torch.Tensor,
+    state: TalkerCodecDeviceState,
+    min_tokens: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    temperature: torch.Tensor,
+    *,
+    eos_token_id: int,
+    eos_window_masked: bool,
+) -> torch.Tensor | None:
+    """Fused CUDA censor + rep-penalty + temperature (0-ULP vs eager torch.pow / div)."""
+    global _CUDA_FUSED_PRELUDE_OK
+    if (
+        not _CUDA_FUSED_PRELUDE_OK
+        or not _HAS_TRITON
+        or _triton_libdevice is None
+        or not logits.is_cuda
+        or torch.version.hip is not None
+        or logits.ndim != 2
+        or logits.dtype != torch.float32
+        or not logits.is_contiguous()
+        or not state.history.is_cuda
+        or state.history.device != logits.device
+        or not state.history.is_contiguous()
+        or state.history.shape != (logits.shape[0], HISTORY_WINDOW)
+        or not state.history_len.is_cuda
+        or state.history_len.device != logits.device
+        or not state.history_len.is_contiguous()
+        or state.history_len.numel() != logits.shape[0]
+        or not state.step.is_cuda
+        or state.step.device != logits.device
+        or not state.step.is_contiguous()
+        or state.step.numel() != logits.shape[0]
+        or not min_tokens.is_cuda
+        or min_tokens.device != logits.device
+        or not min_tokens.is_contiguous()
+        or min_tokens.numel() != logits.shape[0]
+        or not repetition_penalty.is_cuda
+        or repetition_penalty.device != logits.device
+        or not repetition_penalty.is_contiguous()
+        or repetition_penalty.numel() != logits.shape[0]
+        or not temperature.is_cuda
+        or temperature.device != logits.device
+        or not temperature.is_contiguous()
+        or temperature.numel() != logits.shape[0]
+    ):
+        return None
+    batch, vocab = int(logits.shape[0]), int(logits.shape[1])
+    if batch <= 0 or vocab <= 0:
+        return None
+    out = torch.empty_like(logits)
+    grid = (batch, triton.cdiv(vocab, _PRELUDE_BLOCK))
+    try:
+        with torch.accelerator.device_index(logits.device.index):
+            _cuda_censor_rep_pen_temp_kernel[grid](
+                logits,
+                state.history,
+                state.history_len,
+                state.step,
+                min_tokens,
+                repetition_penalty,
+                temperature,
+                out,
+                eos_id=int(eos_token_id),
+                eos_window_masked=bool(eos_window_masked),
+                vocab_size=vocab,
+                hist_len=HISTORY_WINDOW,
+                block_size=_PRELUDE_BLOCK,
+                num_warps=4,
+            )
+    except Exception as exc:
+        _CUDA_FUSED_PRELUDE_OK = False
+        logger.warning("fused CUDA talker codec prelude disabled after a kernel failure: %s", exc)
+        return None
+    return out
+
+
 def warmup_fused_prelude(device: torch.device, enabled: bool = True) -> None:
     """Compile the fused kernel once, before any graph capture.
 
     The first launch pays the Triton compile; running it here settles
     ``_FUSED_PRELUDE_OK`` outside capture, so a compile failure downgrades the
     process instead of poisoning a capture that just saw a failed launch.
-    Idempotent, and a no-op off NPU, without Triton, or when disabled -- an
+    Idempotent, and a no-op off NPU/CUDA, without Triton, or when disabled -- an
     eager-only configuration must never touch the kernel, because after a
     CANN/torch_npu upgrade a broken kernel can fault the device instead of
     raising.
     """
-    global _FUSED_PRELUDE_WARMED
-    if not enabled or _FUSED_PRELUDE_WARMED or not _HAS_TRITON or device.type != "npu":
+    global _FUSED_PRELUDE_WARMED, _CUDA_FUSED_PRELUDE_WARMED
+    if not enabled or not _HAS_TRITON:
+        return
+    if device.type == "cuda" and torch.version.hip is None:
+        if _CUDA_FUSED_PRELUDE_WARMED or torch.cuda.is_current_stream_capturing():
+            return
+        _CUDA_FUSED_PRELUDE_WARMED = True
+        state = TalkerCodecDeviceState(
+            history=torch.zeros((1, HISTORY_WINDOW), dtype=torch.int32, device=device),
+            history_len=torch.zeros(1, dtype=torch.int32, device=device),
+            step=torch.zeros(1, dtype=torch.int32, device=device),
+            max_tokens=torch.ones(1, dtype=torch.int32, device=device),
+            finished=torch.zeros(1, dtype=torch.bool, device=device),
+        )
+        logits = torch.zeros(1, VOCAB_SIZE, dtype=torch.float32, device=device)
+        min_t = torch.zeros(1, dtype=torch.int32, device=device)
+        ones = torch.ones(1, dtype=torch.float32, device=device)
+        for eos_wm in (False, True):
+            _cuda_censor_rep_pen_temp_fused(
+                logits,
+                state,
+                min_t,
+                ones,
+                ones,
+                eos_token_id=VOCAB_SIZE - 1,
+                eos_window_masked=eos_wm,
+            )
+        return
+    if _FUSED_PRELUDE_WARMED or device.type != "npu":
         return
     _FUSED_PRELUDE_WARMED = True
     state = TalkerCodecDeviceState(
@@ -993,33 +1291,55 @@ def prepare_codec_logits(
     """
     stop_ids = _stop_id_tuple(eos_token_id, min_tokens_stop_ids)
     logits = raw_logits.float()
-    # Engine step 3-4: stop censoring, before any penalty.
-    logits = _filter_codec_logits(
-        logits,
-        state,
-        min_tokens,
-        stop_ids=stop_ids,
-        eos_window_masked=eos_window_masked,
-    )
-    # Engine step 6a + 7b: repetition penalty then temperature. On NPU the
-    # pair runs as one fused Triton kernel when the whole-stream penalties
-    # are no-ops (they sit between the two in the eager order, so non-zero
-    # penalty requests fall back to the eager chain below).
-    fused = (
-        _rep_pen_temp_fused(logits, state, repetition_penalty, temperature)
-        if (fused_prelude and _FUSED_PRELUDE_OK and not frequency_penalty and not presence_penalty)
+    cuda_fused = (
+        _cuda_censor_rep_pen_temp_fused(
+            logits,
+            state,
+            min_tokens,
+            repetition_penalty,
+            temperature,
+            eos_token_id=eos_token_id,
+            eos_window_masked=eos_window_masked,
+        )
+        if (
+            fused_prelude
+            and _CUDA_FUSED_PRELUDE_OK
+            and not frequency_penalty
+            and not presence_penalty
+            and stop_ids == (int(eos_token_id),)
+        )
         else None
     )
-    if fused is not None:
-        logits = fused
+    if cuda_fused is not None:
+        logits = cuda_fused
     else:
-        # Engine step 6a: repetition penalty over the codec history window.
-        logits = _repetition_penalty_scaling(logits, state, repetition_penalty)
-        # Engine steps 6b/6c: frequency and presence penalties over the whole stream.
-        logits = _apply_stream_penalties(logits, state, frequency_penalty, presence_penalty)
-        # Engine step 7b: temperature is applied after the penalties. The division
-        # also gives the in-place masks below a tensor of their own.
-        logits = logits / temperature.reshape(-1, 1)
+        # Engine step 3-4: stop censoring, before any penalty.
+        logits = _filter_codec_logits(
+            logits,
+            state,
+            min_tokens,
+            stop_ids=stop_ids,
+            eos_window_masked=eos_window_masked,
+        )
+        # Engine step 6a + 7b: repetition penalty then temperature. On NPU the
+        # pair runs as one fused Triton kernel when the whole-stream penalties
+        # are no-ops (they sit between the two in the eager order, so non-zero
+        # penalty requests fall back to the eager chain below).
+        fused = (
+            _rep_pen_temp_fused(logits, state, repetition_penalty, temperature)
+            if (fused_prelude and _FUSED_PRELUDE_OK and not frequency_penalty and not presence_penalty)
+            else None
+        )
+        if fused is not None:
+            logits = fused
+        else:
+            # Engine step 6a: repetition penalty over the codec history window.
+            logits = _repetition_penalty_scaling(logits, state, repetition_penalty)
+            # Engine steps 6b/6c: frequency and presence penalties over the whole stream.
+            logits = _apply_stream_penalties(logits, state, frequency_penalty, presence_penalty)
+            # Engine step 7b: temperature is applied after the penalties. The division
+            # also gives the in-place masks below a tensor of their own.
+            logits = logits / temperature.reshape(-1, 1)
     # Engine step 7c: min_p. The engine runs it as an argmax-invariant
     # processor, i.e. after temperature and before top-k/top-p, and the greedy
     # branch never sees it -- which is why greedy_codec_sample has no min_p.

@@ -235,6 +235,32 @@ class OmniMambaHybridModelState(OmniModelState, MambaHybridModelState):
         self._mamba_live_state_tensors: list[torch.Tensor] = []
         self._mamba_tensor_group_ids: list[int] = []
         self._mamba_kv_group_ids: list[int] = []
+        # MambaHybridModelState initializes num_accepted_tokens_gpu to all ones.
+        # Without speculative decoding or prefix-cache/ReplaySSM/RecoverSSM
+        # updates, every step only rewrites 1 -> skip redundant postprocess launches.
+        self._num_accepted_all_ones: bool = True
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor | int,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> None:
+        # When speculative decoding is disabled (num_speculative_tokens == 0),
+        # upstream MambaHybridModelState clamps num_sampled via max(n, 1) == 1
+        # for both int (dummy_run) and 1D Tensor (postprocess_sampled) inputs.
+        can_skip_fill = (
+            getattr(self, "_num_accepted_all_ones", False)
+            and getattr(self, "num_speculative_tokens", 1) == 0
+            and (isinstance(num_sampled, torch.Tensor) or (type(num_sampled) is int and num_sampled <= 1))
+            and not getattr(self, "prefix_caching", True)
+            and not getattr(self, "_use_replayssm_trackers", True)
+            and getattr(self, "recoverssm", None) is None
+        )
+        if can_skip_fill:
+            return
+        self._num_accepted_all_ones = False
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
 
     def initialize_kv_cache(self, kv_cache_config: Any, block_tables: Any) -> None:
         """Bind all live Mamba/GDN KV cache tensors automatically for checkpoint D2D ops."""

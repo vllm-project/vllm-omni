@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import base64
 import binascii
 import io
 import math
@@ -12,6 +11,7 @@ from collections.abc import Callable
 
 import numpy as np
 
+from vllm_omni.utils import base64_utils as base64
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 
 _G711Codec = Callable[[bytes, int], bytes]
@@ -271,7 +271,8 @@ def convert_input_audio_to_pcm_f32(
     if isinstance(sample_rate_hz, int | float):
         sample_rate_hz = validate_input_sample_rate_hz(sample_rate_hz)
     try:
-        raw = base64.b64decode(audio.strip(), validate=False)
+        trimmed = audio.strip() if audio and (audio[0].isspace() or audio[-1].isspace()) else audio
+        raw = base64.b64decode(trimmed, validate=False)
     except (binascii.Error, ValueError):
         return None, fmt, sample_rate_hz
     if normalized == "g711_ulaw":
@@ -289,8 +290,9 @@ def convert_input_audio_to_pcm_f32(
             target_rate_hz=target_sample_rate_hz,
         )
         sample_rate_hz = target_sample_rate_hz
-    pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    return np.ascontiguousarray(pcm, dtype="<f4").tobytes(), "pcm_f32le", sample_rate_hz
+    pcm = np.frombuffer(raw, dtype="<i2").astype("<f4")
+    pcm *= np.float32(1.0 / 32768.0)
+    return pcm.tobytes(), "pcm_f32le", sample_rate_hz
 
 
 def base64_decoded_size(encoded: str) -> int | None:

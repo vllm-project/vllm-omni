@@ -6,15 +6,30 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import secrets
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 
-from vllm_omni.engine.duplex.json_utils import json_byte_len
+from vllm_omni.engine.duplex.json_utils import copy_json_value as _copy_journal_value
+from vllm_omni.engine.duplex.json_utils import json_dumps_text
+
+_SendText = Callable[[str], Awaitable[bool | None]]
+
+
+def _extract_send_text(
+    send: Callable[[dict[str, object]], Awaitable[None]],
+) -> _SendText | None:
+    # functools.wraps copies the original function's attributes. Dispatching
+    # through a copied _send_text would bypass the wrapper entirely.
+    if type(send) is not FunctionType or "__wrapped__" in send.__dict__:
+        return None
+    fn = send.__dict__.get("_send_text")
+    return fn if inspect.iscoroutinefunction(fn) else None
 
 
 class InvalidResumeTokenError(RuntimeError):
@@ -64,17 +79,61 @@ class DuplexTransportAttachment:
     generation: int
     send: Callable[[dict[str, object]], Awaitable[None]] = field(repr=False)
     close: Callable[[str], Awaitable[None]] = field(repr=False)
+    send_text: _SendText | None = field(default=None, repr=False)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class JournalEntry:
     sequence: int
     created_monotonic: float
     encoded_bytes: int
-    payload: Mapping[str, object] = field(repr=False)
+    _payload: dict[str, object] | None = field(repr=False)
+    encoded_text: str | None = field(repr=False)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
+    def __init__(
+        self,
+        sequence: int,
+        created_monotonic: float,
+        encoded_bytes: int,
+        payload: Mapping[str, object],
+        encoded_text: str | None = None,
+    ) -> None:
+        object.__setattr__(self, "sequence", sequence)
+        object.__setattr__(self, "created_monotonic", created_monotonic)
+        object.__setattr__(self, "encoded_bytes", encoded_bytes)
+        object.__setattr__(self, "encoded_text", encoded_text)
+        # Avoid holding both a deep dict copy and the serialized JSON string for large audio frames.
+        if encoded_text is not None:
+            object.__setattr__(self, "_payload", None)
+        else:
+            snapshot = {
+                (k if type(k) is str else _copy_journal_value(k)): v
+                if (v is None or type(v) is str or type(v) is int or type(v) is float or type(v) is bool)
+                else _copy_journal_value(v)
+                for k, v in payload.items()
+            }
+            object.__setattr__(self, "_payload", snapshot)
+
+    def _materialize_payload(self) -> dict[str, object]:
+        if self._payload is not None:
+            return _copy_journal_value(self._payload)
+        assert self.encoded_text is not None
+        import json
+
+        return json.loads(self.encoded_text)
+
+    @property
+    def payload(self) -> Mapping[str, object]:
+        """Return a fresh view so a caller cannot change subsequent replay."""
+        return MappingProxyType(self._materialize_payload())
+
+    async def deliver(self, attachment: DuplexTransportAttachment) -> None:
+        """Send the recorded snapshot on both initial delivery and replay."""
+        if attachment.send_text is not None and self.encoded_text is not None:
+            # A late send_json override can decline the fast path.
+            if await attachment.send_text(self.encoded_text) is not False:
+                return
+        await attachment.send(self._materialize_payload())
 
 
 class DuplexEventJournal:
@@ -117,7 +176,8 @@ class DuplexEventJournal:
         sequence = self._next_sequence
         sequenced_payload = dict(payload)
         sequenced_payload["server_event_seq"] = sequence
-        encoded_bytes = json_byte_len(sequenced_payload)
+        encoded_text = json_dumps_text(sequenced_payload)
+        encoded_bytes = len(encoded_text.encode("utf-8"))
         if self._retained_bytes + encoded_bytes > self._max_bytes:
             self._overflowed = True
             raise DuplexJournalOverflowError(
@@ -128,6 +188,7 @@ class DuplexEventJournal:
             created_monotonic=self._clock(),
             encoded_bytes=encoded_bytes,
             payload=sequenced_payload,
+            encoded_text=encoded_text,
         )
         self._entries.append(entry)
         self._retained_bytes += encoded_bytes
@@ -270,6 +331,7 @@ class DuplexSessionAttachmentRegistry:
                     generation=generation,
                     send=send,
                     close=close,
+                    send_text=_extract_send_text(send),
                 ),
                 attachment_generation=generation,
                 lease_generation=lease_generation,
@@ -314,12 +376,16 @@ class DuplexSessionAttachmentRegistry:
                         return None
                     entry = state.journal.record(payload) if journal else None
                     attachment = state.attachment
-                    wire_payload = dict(entry.payload) if entry is not None else dict(payload)
-            if entry is not None and on_accepted is not None:
-                on_accepted()
-            if attachment is not None:
+                    wire_payload = dict(payload) if entry is None else None
+            if entry is not None:
+                if on_accepted is not None:
+                    on_accepted()
+                if attachment is not None:
+                    await entry.deliver(attachment)
+            elif attachment is not None:
+                assert wire_payload is not None
                 await attachment.send(wire_payload)
-                if entry is None and on_accepted is not None:
+                if on_accepted is not None:
                     on_accepted()
             return entry
 
@@ -486,11 +552,13 @@ class DuplexSessionAttachmentRegistry:
                 replaced = state.attachment
                 state.attachment_generation += 1
                 attachment_generation = state.attachment_generation
-                state.attachment = DuplexTransportAttachment(
+                attachment = DuplexTransportAttachment(
                     generation=attachment_generation,
                     send=send,
                     close=close,
+                    send_text=_extract_send_text(send),
                 )
+                state.attachment = attachment
                 # The activating connection serves the newest lease the engine
                 # holds: its own resume's generation, or a newer one whose
                 # resume was abandoned while this one was pending.
@@ -504,7 +572,7 @@ class DuplexSessionAttachmentRegistry:
                 try:
                     await send(dict(activation_payload_factory(rotated_token, attachment_generation)))
                     for entry in replay_entries:
-                        await send(dict(entry.payload))
+                        await entry.deliver(attachment)
                 except (Exception, asyncio.CancelledError):
                     # CancelledError derives from BaseException, so an
                     # ``except Exception`` here would let a cancellation during

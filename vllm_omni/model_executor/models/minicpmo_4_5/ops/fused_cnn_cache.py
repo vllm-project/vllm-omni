@@ -58,11 +58,11 @@ def _update_cnn_cache(
     )
 
 
-def update_cnn_cache(first: torch.Tensor, second: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> None:
-    """Copy history[b, lengths[b]:lengths[b]+width] for both cache halves."""
-    rows, _, channels = first.shape
-    width = out.shape[-1]
-    if second.shape[:2] != first.shape[:2] or out.shape != (rows, channels + second.shape[2], width):
+def _validate_cnn_cache(first: torch.Tensor, second: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> None:
+    """Apply the same checks before single-layer and stacked Triton stores."""
+    rows = first.shape[-3]
+    output_prefix = (*first.shape[:-2], first.shape[-1] + second.shape[-1])
+    if second.shape[:-1] != first.shape[:-1] or out.shape[:-1] != output_prefix:
         raise ValueError("Incompatible causal CNN history/cache shapes")
     if lengths.shape != (rows,) or lengths.dtype not in (torch.int32, torch.int64):
         raise ValueError("CNN cache lengths must contain one integer per row")
@@ -72,6 +72,13 @@ def update_cnn_cache(first: torch.Tensor, second: torch.Tensor, lengths: torch.T
         raise ValueError("CNN histories and output cache must share a device")
     if second.dtype != first.dtype or out.dtype != first.dtype:
         raise ValueError("CNN histories and output cache must share a dtype")
+
+
+def update_cnn_cache(first: torch.Tensor, second: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> None:
+    """Copy history[b, lengths[b]:lengths[b]+width] for both cache halves."""
+    rows, _, channels = first.shape
+    width = out.shape[-1]
+    _validate_cnn_cache(first, second, lengths, out)
     if rows == 0:
         return
     _update_cnn_cache[(rows, triton.cdiv((channels + second.shape[2]) * width, 256))](
@@ -96,6 +103,9 @@ def update_layer_cnn_caches(
 ) -> None:
     """Gather every DiT layer's final convolution state in one launch."""
     depth, rows, _, first_channels = first.shape
+    _validate_cnn_cache(first, second, lengths, out)
+    if depth == 0 or rows == 0:
+        return
     width = out.shape[-1]
     second_channels = second.shape[-1]
     _update_cnn_cache[(rows, triton.cdiv((first_channels + second_channels) * width, 256), depth)](

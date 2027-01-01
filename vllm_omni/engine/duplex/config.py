@@ -930,10 +930,27 @@ class DuplexSessionConfig:
                 code="watermarking_update_unsupported",
             )
 
-        if isinstance(payload.get("ref_audio"), str):
+        if any(key in payload for key in ("ref_audio", "tts_ref_audio")):
             raise DuplexConfigError(
                 "session.update cannot change ref_audio after the session is open", code="ref_audio_update_unsupported"
             )
+        if any(key in payload for key in ("ref_audio_path", "tts_ref_audio_path")):
+            raise DuplexConfigError(
+                "ref_audio_path is not accepted by duplex sessions; use ref_audio URI instead",
+                code="unsupported_ref_audio_path",
+            )
+        extra_body_patch = payload.get("extra_body")
+        if isinstance(extra_body_patch, dict):
+            if any(key in extra_body_patch for key in ("ref_audio", "tts_ref_audio")):
+                raise DuplexConfigError(
+                    "session.update cannot change ref_audio after the session is open",
+                    code="ref_audio_update_unsupported",
+                )
+            if any(key in extra_body_patch for key in ("ref_audio_path", "tts_ref_audio_path")):
+                raise DuplexConfigError(
+                    "ref_audio_path is not accepted by duplex sessions; use ref_audio URI instead",
+                    code="unsupported_ref_audio_path",
+                )
         if isinstance(payload.get("instructions"), str):
             self.instructions = str(payload["instructions"])
         elif "instructions" in payload and payload.get("instructions") is None:

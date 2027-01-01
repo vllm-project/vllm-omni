@@ -261,3 +261,60 @@ def test_the_mailbox_channel_stayed_engine_side() -> None:
         assert wire_cls.wire_type != "turn.signal"
         # The wire class carries no mailbox vocabulary at all.
         assert "type" not in vars(wire_cls)
+
+
+@pytest.mark.parametrize("wire", ["AAAAAAAAAAAAAAAA=", "AAAA AAAA", "AAAA\nAAAA", "éAAA", "AA==A", "AAAA!"])
+def test_realtime_f32_append_preserves_strict_stdlib_base64(wire):
+    event = {"audio": wire, "format": "pcm_f32le", "event_id": "evt"}
+    defaults = protocol.RealtimeInputDefaults()
+    try:
+        expected = base64.b64decode(wire, validate=True)
+    except ValueError:
+        with pytest.raises(RealtimeProtocolError) as exc:
+            protocol.decode_audio_append(event, defaults=defaults)
+        assert (exc.value.code, exc.value.event_id) == ("bad_audio", "evt")
+    else:
+        assert protocol.decode_audio_append(event, defaults=defaults).audio == expected
+
+
+@pytest.mark.parametrize("wire", ["AAA=A", "AA A=\n", "AAA=AAAA"])
+def test_realtime_pcm16_append_preserves_permissive_stdlib_base64(wire):
+    defaults = protocol.RealtimeInputDefaults()
+    canonical = base64.b64encode(base64.b64decode(wire)).decode("ascii")
+
+    def decode(audio):
+        return protocol.decode_audio_append({"audio": audio, "format": "pcm16"}, defaults=defaults).audio
+
+    assert decode(wire) == decode(canonical)
+
+
+def test_pcm16_conversion_matches_float32_division_for_every_sample() -> None:
+    import numpy as np
+
+    from vllm_omni.protocol.realtime.audio import convert_input_audio_to_pcm_f32
+
+    samples = np.arange(-32768, 32768, dtype="<i2")
+    audio = base64.b64encode(samples.tobytes()).decode("ascii")
+    actual, fmt, rate = convert_input_audio_to_pcm_f32(audio, "pcm16", sample_rate_hz=16000)
+    assert (fmt, rate) == ("pcm_f32le", 16000)
+    assert actual == (samples.astype(np.float32) / 32768.0).astype("<f4").tobytes()
+
+
+@pytest.mark.parametrize(
+    ("values", "threshold", "expected"),
+    [
+        ([0.25, 0.125], 0.19764235615730286, True),
+        ([0.125, 0.0], 0.088388347, False),
+        ([float("nan")], 0.1, False),
+        ([float("inf")], 0.1, True),
+        ([1e25], 1e30, True),
+    ],
+)
+def test_overlap_detection_uses_float32_rms(values, threshold, expected) -> None:
+    import numpy as np
+
+    from vllm_omni.protocol.realtime.audio_input import input_looks_like_speech
+
+    audio = np.array(values, dtype="<f4").tobytes()
+    with np.errstate(over="ignore"):
+        assert input_looks_like_speech({}, audio=audio, fmt="pcm_f32le", overlap_silence_rms=threshold) is expected

@@ -66,6 +66,27 @@ logger = init_logger(__name__)
 _STATS_INTERVAL_S = 1.0
 _ASYNC_CHUNK_PREWARM_PREFIX = f"{ASYNC_CHUNK_PREWARM_NS}."
 _FINISH_ON_NEXT_STOP_ATTR = f"_{JOYAI_FINISH_ON_NEXT_STOP_KEY}"
+_SCHEDULER_OUTPUT_FIELD_NAMES = tuple(SchedulerOutput.__dataclass_fields__)
+_SCHEDULER_OUTPUT_FIELD_SET = frozenset(_SCHEDULER_OUTPUT_FIELD_NAMES)
+_OMNI_SCHEDULER_OUTPUT_EXTRA_FIELDS = frozenset(
+    {
+        "finished_requests_needing_kv_transfer",
+        "pending_input_registrations",
+        "data_plane_terminal_req_ids",
+        "input_terminal_req_ids",
+        "input_segment_finished_req_ids",
+        "pending_request_prewarms",
+        "chunk_commits",
+        "resume_chunk_receivers",
+        "discarded_req_ids",
+        "duplex_carry_ops",
+        "omni_checkpoint_ops",
+        "duplex_lookahead_buffers",
+    }
+)
+_OMNI_SCHEDULER_OUTPUT_FAST_WRAP = (
+    OmniSchedulerOutput.__dataclass_fields__.keys() == _SCHEDULER_OUTPUT_FIELD_SET | _OMNI_SCHEDULER_OUTPUT_EXTRA_FIELDS
+)
 
 
 def _request_finishes_on_next_stop(request: Request) -> bool:
@@ -346,9 +367,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 min_frames = 0
         elif spec_tokens:
             num_spec_tokens = int(getattr(self, "num_spec_tokens", 0) or 0)
-            uniform_full = len(spec_tokens) == len(num_scheduled_tokens) and {len(v) for v in spec_tokens.values()} == {
-                num_spec_tokens
-            }
+            uniform_full = len(spec_tokens) == len(num_scheduled_tokens) and all(
+                len(v) == num_spec_tokens for v in spec_tokens.values()
+            )
             if not uniform_full:
                 # A narrower K-step is not executable: the static-shape decode
                 # backend has no graph for q_len in (1, 1+num_spec), so a
@@ -971,11 +992,20 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
     ) -> OmniSchedulerOutput:
         """Wrap a base ``SchedulerOutput`` in ``OmniSchedulerOutput``.
 
-        Pulls each base ``SchedulerOutput`` dataclass field via ``getattr``
-        and forwards optional omni-specific fields.  Lifted from 4 separate
-        copy-pastes between AR (1) and generation (3) schedulers.
+        Snapshot the upstream fields before coordinator callbacks can replace them.
         """
-        base_data = {name: getattr(base, name) for name in SchedulerOutput.__dataclass_fields__}
+        base_dict = getattr(base, "__dict__", None) if type(base) is SchedulerOutput else None
+        if (
+            _OMNI_SCHEDULER_OUTPUT_FAST_WRAP
+            and type(base_dict) is dict
+            and base_dict.keys() == _SCHEDULER_OUTPUT_FIELD_SET
+        ):
+            scheduler_output = object.__new__(OmniSchedulerOutput)
+            dst = scheduler_output.__dict__
+            dst.update(base_dict)
+            base_data = None
+        else:
+            base_data = {name: getattr(base, name) for name in _SCHEDULER_OUTPUT_FIELD_NAMES}
         input_coordinator = getattr(self, "input_coordinator", None)
         if pending_input_registrations is None:
             if input_coordinator is None:
@@ -987,9 +1017,12 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 pending_input_registrations = list(input_coordinator.pending_input_registrations)
                 input_coordinator.pending_input_registrations = []
         if data_plane_terminal_req_ids is None:
-            pending_terminal: set[str] = getattr(self, "_pending_data_plane_terminal_req_ids", set())
-            data_plane_terminal_req_ids = set(pending_terminal)
-            pending_terminal.clear()
+            pending_terminal: set[str] | None = getattr(self, "_pending_data_plane_terminal_req_ids", None)
+            if pending_terminal:
+                data_plane_terminal_req_ids = set(pending_terminal)
+                pending_terminal.clear()
+            else:
+                data_plane_terminal_req_ids = set()
         if input_coordinator is not None:
             scheduled_terminal_req_ids = input_coordinator.get_scheduled_input_terminal_req_ids(base)
             if input_terminal_req_ids is None:
@@ -1001,35 +1034,55 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             input_coordinator.postprocess_scheduler_output(base)
         # Every step drains, so each prewarm reaches the runner at most once and
         # ids freed since add_request are dropped here.
-        pending_prewarms: dict[str, dict[str, Any]] = getattr(self, "_pending_request_prewarms", {})
-        request_prewarms = [
-            OmniRequestPrewarm(request_id=request_id, payload=payload)
-            for request_id, payload in pending_prewarms.items()
-            if request_id in self.requests
-        ]
-        pending_prewarms.clear()
+        pending_prewarms: dict[str, dict[str, Any]] | None = getattr(self, "_pending_request_prewarms", None)
+        if pending_prewarms:
+            request_prewarms = [
+                OmniRequestPrewarm(request_id=request_id, payload=payload)
+                for request_id, payload in pending_prewarms.items()
+                if request_id in self.requests
+            ]
+            pending_prewarms.clear()
+        else:
+            request_prewarms = []
         discarded_req_ids: set[str] | None = getattr(self, "_discarded_req_ids", None)
-        if discarded_req_ids is None:
+        if not discarded_req_ids or not base.finished_req_ids:
             finished_discarded_req_ids: set[str] = set()
         else:
             finished_discarded_req_ids = discarded_req_ids & set(base.finished_req_ids)
             discarded_req_ids.difference_update(finished_discarded_req_ids)
-        scheduler_output = OmniSchedulerOutput(
-            **base_data,
-            finished_requests_needing_kv_transfer=finished_requests_needing_kv_transfer or {},
-            pending_input_registrations=pending_input_registrations,
-            data_plane_terminal_req_ids=data_plane_terminal_req_ids,
-            input_terminal_req_ids=input_terminal_req_ids or set(),
-            input_segment_finished_req_ids=(
-                input_coordinator.segment_finished_req_ids.intersection(input_coordinator._scheduled_request_ids(base))
-                if input_coordinator is not None
-                else set()
-            ),
-            pending_request_prewarms=request_prewarms,
-            chunk_commits=getattr(self, "_pending_chunk_commits", []),
-            resume_chunk_receivers=getattr(self, "_resume_chunk_receivers", set()),
-            discarded_req_ids=finished_discarded_req_ids,
+        input_segment_finished_req_ids = (
+            input_coordinator.segment_finished_req_ids.intersection(input_coordinator._scheduled_request_ids(base))
+            if input_coordinator is not None
+            else set()
         )
+        chunk_commits = getattr(self, "_pending_chunk_commits", [])
+        resume_chunk_receivers: set[str] = getattr(self, "_resume_chunk_receivers", set())
+        if base_data is None:
+            dst["finished_requests_needing_kv_transfer"] = finished_requests_needing_kv_transfer or {}
+            dst["pending_input_registrations"] = pending_input_registrations
+            dst["data_plane_terminal_req_ids"] = data_plane_terminal_req_ids
+            dst["input_terminal_req_ids"] = input_terminal_req_ids or set()
+            dst["input_segment_finished_req_ids"] = input_segment_finished_req_ids
+            dst["pending_request_prewarms"] = request_prewarms
+            dst["chunk_commits"] = chunk_commits
+            dst["resume_chunk_receivers"] = resume_chunk_receivers
+            dst["discarded_req_ids"] = finished_discarded_req_ids
+            dst["duplex_carry_ops"] = []
+            dst["omni_checkpoint_ops"] = []
+            dst["duplex_lookahead_buffers"] = None
+        else:
+            scheduler_output = OmniSchedulerOutput(
+                **base_data,
+                finished_requests_needing_kv_transfer=finished_requests_needing_kv_transfer or {},
+                pending_input_registrations=pending_input_registrations,
+                data_plane_terminal_req_ids=data_plane_terminal_req_ids,
+                input_terminal_req_ids=input_terminal_req_ids or set(),
+                input_segment_finished_req_ids=input_segment_finished_req_ids,
+                pending_request_prewarms=request_prewarms,
+                chunk_commits=chunk_commits,
+                resume_chunk_receivers=resume_chunk_receivers,
+                discarded_req_ids=finished_discarded_req_ids,
+            )
         self._pending_chunk_commits = []
         self._resume_chunk_receivers = set()
         OmniSchedulerMixin._duplex_stage_work_recorder(self).step_begin(scheduler_output, getattr(self, "requests", {}))
@@ -1087,12 +1140,23 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
     ) -> OmniEngineCoreOutput:
         """Build the common request-output envelope used by LLM schedulers."""
         pooling_output_payload = None
-        if isinstance(pooling_output, dict):
-            pooling_output_payload = serialize_additional_information(pooling_output)
-            pooling_output = None
+        if pooling_output is not None:
+            if type(pooling_output) is dict:
+                pooling_output_payload = serialize_additional_information(pooling_output)
+                pooling_output = None
+            elif isinstance(pooling_output, AdditionalInformationPayload):
+                pooling_output_payload = pooling_output
+                pooling_output = None
+            elif isinstance(pooling_output, dict):
+                pooling_output_payload = serialize_additional_information(pooling_output)
+                pooling_output = None
         if segment_generation is None:
             raw_generation = getattr(request, "_omni_segment_generation", None)
-            if not isinstance(raw_generation, bool) and isinstance(raw_generation, int):
+            if type(raw_generation) is int:
+                segment_generation = raw_generation
+            elif (
+                raw_generation is not None and not isinstance(raw_generation, bool) and isinstance(raw_generation, int)
+            ):
                 segment_generation = raw_generation
 
         return OmniEngineCoreOutput(
@@ -1134,7 +1198,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             **output_fields,
         )
         if output.finish_reason in (FinishReason.STOP, FinishReason.LENGTH) and returns_stage_payload(
-            request.additional_information
+            getattr(request, "additional_information", None)
         ):
             self._outputs_awaiting_stage_payload[request.request_id] = (request.client_index, output)
             return

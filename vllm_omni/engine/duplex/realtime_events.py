@@ -1389,7 +1389,7 @@ def note_input_append(
     """
     audio = payload.get("audio")
     looks_like_speech = bool(vad_result.is_speech) if vad_result is not None else payload.get("is_speech") is not False
-    has_audio = isinstance(audio, str) and bool(audio)
+    has_audio = isinstance(audio, (str, bytes, bytearray, memoryview)) and bool(audio)
     video_frames = payload.get("video_frames")
     has_video = isinstance(video_frames, list) and any(isinstance(frame, str) and frame for frame in video_frames)
     independent_video = (

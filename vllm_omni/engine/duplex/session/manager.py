@@ -222,6 +222,8 @@ class DuplexSessionManager:
         self._pending_request_cleanups: dict[tuple[str, int], _PendingRequestCleanup] = {}
         self._request_cleanup_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
         self._request_cleanups_in_progress: set[tuple[str, int]] = set()
+        self._shutting_down = False
+        self._direct_result_waiters: dict[int, asyncio.Future[DuplexControlResultMessage]] = {}
         #: Sessions retained for cleanup retry after their runner is gone.
         self._session_snapshots: dict[str, DuplexEngineSession] = {}
         # Sealed record sets of closed sessions for post-close retrieval; touched
@@ -263,6 +265,63 @@ class DuplexSessionManager:
         for request_id in [rid for rid, sid in self._request_index.items() if sid == session_id]:
             self._request_index.pop(request_id, None)
 
+    async def execute_control_direct(
+        self,
+        message: _ControlMessage,
+        *,
+        operation: str,
+        timeout: float | None = None,
+    ) -> DuplexControlResultMessage:
+        """Run a control RPC directly on the orchestrator loop without janus or router hops."""
+        if self._shutting_down:
+            raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
+        # A resume's control_id is an idempotency key and can be replayed
+        # before its predecessor answers. Correlate the dispatch itself.
+        key = id(message)
+        if key in self._direct_result_waiters:
+            raise DuplexSessionError("Duplex control already in flight", code="control_in_flight")
+        session_id = message.session_id
+        future: asyncio.Future[DuplexControlResultMessage] = asyncio.get_running_loop().create_future()
+        self._direct_result_waiters[key] = future
+
+        def control_finished(_task: asyncio.Task[None]) -> None:
+            # Keep the message alive until its correlation entry is gone.
+            if self._direct_result_waiters.get(id(message)) is future:
+                self._direct_result_waiters.pop(key)
+            if not future.done():
+                future.set_exception(DuplexSessionError("Duplex control ended without a reply", code="engine_error"))
+
+        task = None
+        try:
+            task = self.dispatch(message)
+            if task is not None:
+                task.add_done_callback(control_finished)
+            try:
+                async with asyncio.timeout(timeout):  # type: ignore[attr-defined]
+                    result = await future
+            except TimeoutError as exc:
+                raise DuplexSessionError(
+                    f"duplex {operation} timed out for session {session_id}",
+                    code="timeout",
+                    retryable=True,
+                    session_id=session_id,
+                ) from exc
+        finally:
+            if not future.done():
+                future.cancel()
+            # Leave cancelled attempts recognizable to the publisher until
+            # the handler exits, so late replies never reach the RPC router.
+            if (task is None or task.done()) and self._direct_result_waiters.get(key) is future:
+                self._direct_result_waiters.pop(key)
+        if not result.ok:
+            raise DuplexSessionError(
+                result.error_message or f"duplex {operation} failed",
+                code=result.error_code or "internal_error",
+                retryable=result.error_retryable,
+                session_id=session_id,
+            )
+        return result
+
     # ------------------------------------------------------------------ #
     # Message routing                                                    #
     # ------------------------------------------------------------------ #
@@ -273,16 +332,15 @@ class DuplexSessionManager:
     def accepts(self, message: object) -> bool:
         return isinstance(message, DuplexSessionCommandMessage) or self._is_control(message)
 
-    def dispatch(self, message: object) -> None:
+    def dispatch(self, message: object) -> asyncio.Task[None] | None:
         """Route one engine request-queue message without blocking the request handler."""
         if isinstance(message, DuplexSessionCommandMessage):
             self._dispatch_command(message)
-            return
+            return None
         if not self._is_control(message):
             raise TypeError(f"Unsupported duplex control message: {type(message).__name__}")
         if isinstance(message, OpenDuplexSessionMessage):
-            self._dispatch_open(message)
-            return
+            return self._dispatch_open(message)
         session_id = message.session_id
         if isinstance(message, CloseDuplexSessionMessage):
             for queued in self._queued_opens.get(session_id, ()):
@@ -294,9 +352,9 @@ class DuplexSessionManager:
         async def handle_message() -> None:
             await self.handle(message)
 
-        self._run_control(session_id, f"duplex-control-{session_id}-{message.control_id}", handle_message)
+        return self._run_control(session_id, f"duplex-control-{session_id}-{message.control_id}", handle_message)
 
-    def _dispatch_open(self, message: OpenDuplexSessionMessage) -> None:
+    def _dispatch_open(self, message: OpenDuplexSessionMessage) -> asyncio.Task[None]:
         session_id = message.session_id
         queued = _QueuedOpen()
         pending = self._queued_opens.setdefault(session_id, set())
@@ -314,6 +372,7 @@ class DuplexSessionManager:
         task = self._run_control(session_id, f"duplex-control-{session_id}-{message.control_id}", handle_open)
         # A task cancelled behind its predecessor never reaches handle_open.
         task.add_done_callback(discard)
+        return task
 
     def _run_control(
         self,
@@ -622,6 +681,14 @@ class DuplexSessionManager:
             error_message=error_message,
             error_retryable=error_retryable,
         )
+        await self._publish_control_result(message, result)
+
+    async def _publish_control_result(self, message: _ControlMessage, result: DuplexControlResultMessage) -> None:
+        waiter = self._direct_result_waiters.get(id(message))
+        if waiter is not None:
+            if not waiter.done():
+                waiter.set_result(result)
+            return
         await self._result_sink.put(result)
 
     @staticmethod
@@ -776,6 +843,8 @@ class DuplexSessionManager:
         holds_admission_slot = False
         holds_replica_reservation = False
         try:
+            if self._shutting_down:
+                raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
             if (
                 session_id in self.runners
                 or session_id in self._closing
@@ -810,6 +879,8 @@ class DuplexSessionManager:
                 self.stage_port.check_session_availability(session_id)
                 if message.wait_for_closing_slot:
                     await self._wait_for_closing_slot(session_id, max_sessions)
+                if self._shutting_down:
+                    raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
                 if session_id in self._abandoned_opens:
                     raise DuplexSessionError(f"Duplex session open was abandoned: {session_id}", code="session_closed")
                 if self._admission_count() >= max_sessions:
@@ -835,6 +906,8 @@ class DuplexSessionManager:
                 raise
             except ValueError as exc:
                 raise DuplexRuntimeConfigError(str(exc)) from exc
+            if self._shutting_down:
+                raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
             validate_session_tools(capabilities, config.extra_body)
             created = self._clock()
             session = DuplexEngineSession(
@@ -1291,7 +1364,7 @@ class DuplexSessionManager:
             error_retryable=error_retryable,
             action_records=set_.to_wire() if set_ is not None else None,
         )
-        await self._result_sink.put(result)
+        await self._publish_control_result(message, result)
 
     async def reaper_loop(self, shutdown_event: asyncio.Event) -> None:
         interval = float(self.runtime_config.reaper_interval_s)
@@ -1485,16 +1558,25 @@ class DuplexSessionManager:
     # ------------------------------------------------------------------ #
 
     async def shutdown(self) -> None:
+        self._shutting_down = True
+        for waiter in self._direct_result_waiters.values():
+            if not waiter.done():
+                waiter.set_exception(DuplexSessionError("Duplex session manager shut down", code="engine_dead"))
+        self._direct_result_waiters.clear()
         session_ids = set(self.runners) | set(self._closing) | self._admitting
         runners = list(self.runners.values())
         self.runners.clear()
+        # No open may publish a new runner while shutdown awaits existing ones.
+        controls = self._dispatched_control_tasks.copy()
+        for task in controls:
+            task.cancel()
         for runner in runners:
             try:
                 await runner.shutdown()
             except Exception:
                 logger.exception("duplex runner shutdown failed for %s", runner.session.session_id)
-        tasks = tuple(self._dispatched_control_tasks | set(self._request_cleanup_tasks.values()))
-        for task in tasks:
+        tasks = self._dispatched_control_tasks | set(self._request_cleanup_tasks.values())
+        for task in tasks - controls:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

@@ -540,6 +540,36 @@ async def test_open_answers_with_capabilities_and_emits_session_created() -> Non
         assert harness.manager.sessions() == {"sid-open": session}
 
 
+async def test_reference_audio_stays_private_through_update_and_resume() -> None:
+    sid = "private-ref"
+    uri = "data:audio/wav;base64," + "A" * 2048
+    metadata = {"ref_audio": "name", "tts_ref_audio": "tag"}
+    config = DuplexSessionConfig.from_realtime({"ref_audio": uri, "tts_ref_audio": uri, "metadata": metadata})
+    async with Harness.create() as harness:
+        opened = await harness.open(sid, config)
+        assert opened.ok and opened.public_session is not None
+        events = await harness.events(sid)
+        assert [event.type for event in events] == ["session.created", "session.updated"]
+        sessions = [opened.public_session, *(event.to_realtime()["session"] for event in events)]
+        for key in ("ref_audio", "tts_ref_audio"):
+            for patch in ({key: uri}, {"extra_body": {key: uri}}):
+                harness.command(sid, UpdateSession(patch=patch))
+                error = await asyncio.wait_for(harness.outputs[sid].get(), 2)
+                assert isinstance(error, ErrorEvent) and error.code == "ref_audio_update_unsupported"
+        harness.command(sid, UpdateSession(patch={"instructions": "updated"}))
+        updated = await asyncio.wait_for(harness.outputs[sid].get(), 2)
+        assert isinstance(updated, SessionUpdated)
+        sessions.append(updated.to_realtime()["session"])
+        assert (await harness.touch(sid, DuplexLeaseActivity.DETACH.value)).ok
+        result = await harness.resume(sid, expected_lease_generation=0)
+        assert result.ok and result.public_session is not None
+        sessions.append(SessionResumed(session_id=sid, session=result.public_session).to_realtime()["session"])
+        for payload in sessions:
+            assert payload["metadata"] == metadata
+            assert not {"ref_audio", "tts_ref_audio"} & payload.keys()
+        assert harness.session(sid).config.ref_audio == uri
+
+
 async def test_open_reserves_the_fenced_stage0_request_with_a_frozen_context() -> None:
     async with Harness.create() as harness:
         await harness.open("sid-context", DuplexSessionConfig(model="fake-model", voice="test"))
@@ -2751,3 +2781,59 @@ async def test_completion_projection_retains_exactly_one_response_done(
                 assert not any(isinstance(event, ErrorEvent) for event in events)
                 assert events[-2] is endings[0]
                 assert events[-1].type == "rate_limits.updated"
+
+
+async def test_dispatch_open_during_and_after_shutdown_leaves_no_live_runner() -> None:
+    """Opens arriving via dispatch() during or after shutdown must fail cleanly without leaking runners."""
+    port = PlacementStagePort(replicas=2)
+    async with Harness.create(stage_port=port, max_sessions=2) as harness:
+        assert (await harness.open("existing")).ok is True
+        runner = harness.manager.runners["existing"]
+        shutdown_entered = asyncio.Event()
+        release_shutdown = asyncio.Event()
+        orig_shutdown = runner.shutdown
+
+        async def slow_shutdown() -> None:
+            shutdown_entered.set()
+            await release_shutdown.wait()
+            await orig_shutdown()
+
+        runner.shutdown = slow_shutdown  # type: ignore[method-assign]
+        shutdown_task = asyncio.create_task(harness.manager.shutdown())
+        await asyncio.wait_for(shutdown_entered.wait(), timeout=1.0)
+
+        racing_task = harness.manager.dispatch(
+            OpenDuplexSessionMessage(
+                control_id="open-racing",
+                session_id="racing",
+                session_config=DuplexSessionConfig(model="fake-model"),
+                output_buffer=DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512),
+            )
+        )
+        assert racing_task is not None
+        await asyncio.gather(racing_task, return_exceptions=True)
+        release_shutdown.set()
+        await asyncio.wait_for(shutdown_task, timeout=2.0)
+
+        post_task = harness.manager.dispatch(
+            OpenDuplexSessionMessage(
+                control_id="open-post",
+                session_id="post",
+                session_config=DuplexSessionConfig(model="fake-model"),
+                output_buffer=DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512),
+            )
+        )
+        assert post_task is not None
+        await asyncio.wait_for(post_task, timeout=1.0)
+
+        assert harness.manager.runners == {}
+        assert port.placement.snapshot()["sessions"] == {}
+        results = {}
+        while not harness.result_sink.empty():
+            msg = harness.result_sink.get_nowait()
+            results[msg.control_id] = msg
+        assert results["open-post"].ok is False
+        assert results["open-post"].error_code == "engine_dead"
+        if "open-racing" in results:
+            assert results["open-racing"].ok is False
+            assert results["open-racing"].error_code == "engine_dead"

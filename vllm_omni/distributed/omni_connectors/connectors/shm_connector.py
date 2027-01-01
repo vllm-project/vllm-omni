@@ -7,6 +7,7 @@ import hashlib
 import os
 import select
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -44,11 +45,38 @@ class SharedMemoryConnector(OmniConnectorBase):
     """
 
     shm_directory = "/dev/shm"
+    _HEX_CHARS = frozenset("0123456789abcdef")
+
+    def atomic_segment_digest(self, key: str) -> str:
+        """Return cached hex SHA-256 filename for ``key`` inside ``_atomic_dir``."""
+        with self._atomic_digest_lock:
+            cache = self._atomic_digest_cache
+            digest = cache.get(key)
+            if digest is None:
+                digest = hashlib.sha256(key.encode()).hexdigest()
+                if len(cache) >= 4096:
+                    cache.clear()
+                cache[key] = digest
+            return digest
+
+    def list_ready_atomic_names(self) -> set[str] | None:
+        """Snapshot filenames currently linked in ``_atomic_dir``, or None if inactive."""
+        atomic_dir = getattr(self, "_atomic_dir", None)
+        if not atomic_dir:
+            return None
+        try:
+            return set(os.listdir(atomic_dir))
+        except OSError:
+            return None
 
     def _shm_name(self, key: str) -> str:
         """Map a logical key to an OS segment name."""
         if self._atomic_dir:
-            return os.path.basename(self._atomic_dir) + "/" + hashlib.sha256(key.encode()).hexdigest()
+            base: str | None = getattr(self, "_atomic_basename", None)
+            if base is None:
+                base = os.path.basename(self._atomic_dir)
+                self._atomic_basename: str | None = base
+            return f"{base}/{self.atomic_segment_digest(key)}"
         return key
 
     def _shm_exists(self, key: str) -> bool:
@@ -120,9 +148,18 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._visibility_error: str | None = None
         self._publish_visibility()
         self._atomic_dir: str | None = None
+        self._atomic_basename = None
+        self._atomic_digest_lock = threading.Lock()
+        self._atomic_digest_cache: dict[str, str] = {}
         self._scope_fd: int | None = None
-        if config.get("atomic_chunk_shm") and type(self) is SharedMemoryConnector:
+        if (
+            config.get("atomic_chunk_shm")
+            and type(self) is SharedMemoryConnector
+            and sys.platform == "linux"
+            and hasattr(os, "O_TMPFILE")
+        ):
             self._atomic_dir = self._visibility_directory() + "_locked_chunks"
+            self._atomic_basename = os.path.basename(self._atomic_dir)
             self._scope_fd = self._join_chunk_scope(self._atomic_dir)
             pattern = f"{self.shm_directory}/omni_shm_visible_{os.getuid()}_" + "[0-9a-f]" * 24 + "_locked_chunks"
             for path in glob.iglob(pattern):
@@ -160,7 +197,11 @@ class SharedMemoryConnector(OmniConnectorBase):
                 if not info.st_nlink or info.st_uid != os.getuid() or info.st_mode & 0o077:
                     return
                 for key in os.listdir(fd):
-                    if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+                    if (len(key) == 64 and SharedMemoryConnector._HEX_CHARS.issuperset(key)) or (
+                        key.startswith("blob_")
+                        and len(key) == 69
+                        and SharedMemoryConnector._HEX_CHARS.issuperset(key[5:])
+                    ):
                         os.unlink(key, dir_fd=fd)
                 os.rmdir(path)
             finally:
@@ -355,15 +396,15 @@ class SharedMemoryConnector(OmniConnectorBase):
                     pass
 
     def _publish_atomic(self, name: str, payload: memoryview) -> None:
-        path = f"{self.shm_directory}/{name}"
         fd = os.open(self.shm_directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
         try:
-            while payload:
-                n = os.write(fd, payload)
+            mv = payload
+            while mv:
+                n = os.write(fd, mv)
                 if not n:
                     raise OSError("Short write to shared memory")
-                payload = payload[n:]
-            os.link(f"/proc/self/fd/{fd}", path, src_dir_fd=fd, follow_symlinks=True)
+                mv = mv[n:]
+            os.link(f"/proc/self/fd/{fd}", f"{self.shm_directory}/{name}", src_dir_fd=fd, follow_symlinks=True)
         finally:
             os.close(fd)
 
@@ -371,20 +412,26 @@ class SharedMemoryConnector(OmniConnectorBase):
         path = f"{self.shm_directory}/{self._shm_name(key)}"
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.unlink(path)
-                with self._pending_keys_lock:
-                    self._pending_keys.pop(key, None)
-                with os.fdopen(fd, "rb", closefd=False) as src:
-                    raw = src.read()
-            finally:
-                os.close(fd)
-            return self._serde.deserialize(raw), len(raw)
         except FileNotFoundError:
             return None
+        try:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                return None
+            with self._pending_keys_lock:
+                self._pending_keys.pop(key, None)
+            with self._atomic_digest_lock:
+                self._atomic_digest_cache.pop(key, None)
+            with os.fdopen(fd, "rb", closefd=False) as src:
+                raw = src.read()
+            obj = self._serde.deserialize(raw)
         except Exception as exc:
             logger.error("SharedMemoryConnector atomic get failed for %s: %s", key, exc)
             return None
+        finally:
+            os.close(fd)
+        return obj, len(raw)
 
     def put(
         self,
@@ -401,9 +448,11 @@ class SharedMemoryConnector(OmniConnectorBase):
                     put_key,
                 )
                 return False, 0, None
-            # Keep per-send housekeeping small when unread chunks accumulate.
-            # Explicit sweeps retain a larger budget to drain stale records.
-            self.reap_consumed(max_keys=4)
+            # Drain small queues on the next send, and sweep every send above
+            # the high watermark so cleanup can catch up with consumption.
+            pending = len(self._pending_keys)
+            if pending and (pending <= 4 or pending > 32 or (self._metrics["puts"] & 7) == 0):
+                self.reap_consumed(max_keys=4)
             buffer = self._thread_encode_buffer()
             size = self._serde.serialize_into(data, buffer)
             payload = memoryview(buffer)[:size]

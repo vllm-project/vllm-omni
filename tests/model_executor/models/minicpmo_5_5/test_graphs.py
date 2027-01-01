@@ -43,13 +43,21 @@ def test_causal_hift_materializes_filters_before_cast(fp16):
 
 @pytest.mark.parametrize("frames", [13, 121, 6001])
 def test_causal_hift_centered_istft_matches_torch(frames):
+    from collections import OrderedDict
+
     magnitude = torch.rand(2, 9, frames) * 110
     phase = torch.rand_like(magnitude)
     window = torch.hann_window(16)
     clipped = magnitude.clamp_max(100)
     spectrum = torch.complex(clipped * phase.cos(), clipped * phase.sin())
     ref = torch.istft(spectrum, 16, 4, window=window)
-    torch.testing.assert_close(_istft(magnitude, phase, window, 4), ref)
+    envelopes: OrderedDict = OrderedDict()
+    torch.testing.assert_close(_istft(magnitude, phase, window, 4, envelopes=envelopes), ref)
+    assert len(envelopes) == 1
+    cached_entry = next(iter(envelopes.values()))
+    torch.testing.assert_close(_istft(magnitude, phase, window, 4, envelopes=envelopes), ref)
+    assert len(envelopes) == 1
+    assert next(iter(envelopes.values())) is cached_entry
 
 
 def test_replay_owns_stream_state_and_refreshes_every_input():
@@ -213,6 +221,34 @@ def test_unit_graph_fences_capture_and_restores_gc(monkeypatch, mocker, fail_cap
         ("forward" if fail_capture else "replay", True),
     ]
     assert graph.reset.call_count == (1 if fail_capture else 0)
+
+
+def test_unit_graph_retains_istft_tensors_across_capture(monkeypatch):
+    from collections import OrderedDict
+    from unittest.mock import Mock
+
+    caller, side, graph = Mock(), Mock(), Mock()
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: side)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: "pool0")
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
+
+    graphs = UnitGraphs("causal HiFT", 4)
+    window = torch.hann_window(16)
+    envelopes: OrderedDict = OrderedDict()
+    mag = torch.rand(1, 9, 13)
+    phase = torch.rand_like(mag)
+    for _ in range(3):
+        graphs.run(True, lambda m, p: (_istft(m, p, window, 4, envelopes=envelopes),), mag, phase)
+
+    assert len(graphs._graphs) == 1
+    replay = next(iter(graphs._graphs.values()))
+    cached_envelope = next(iter(envelopes.values())).envelope
+    assert any(t is cached_envelope for t in replay.retained)
+    assert any(t is window for t in replay.retained)
 
 
 def test_unit_graph_shares_pool_preserves_inner_error_and_checks_all_cuda_args(monkeypatch, mocker):

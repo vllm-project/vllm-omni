@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 @triton.jit
-def _upload_frame(
+def _select_frame_meta_kernel(
     cursor,
     positions,
     slots,
@@ -24,6 +24,10 @@ def _upload_frame(
     out_positions,
     out_slots,
     out_lengths,
+    tokens_ptr,
+    emb_w_ptr,
+    out_emb_ptr,
+    frame_val,
     ps0: tl.constexpr,
     ps1: tl.constexpr,
     ss0: tl.constexpr,
@@ -33,33 +37,54 @@ def _upload_frame(
     op0: tl.constexpr,
     os0: tl.constexpr,
     ol0: tl.constexpr,
+    emb_stride: tl.constexpr = 0,
+    out_emb_stride: tl.constexpr = 0,
+    hidden_size: tl.constexpr = 0,
+    block_d: tl.constexpr = 256,
+    use_cursor: tl.constexpr = False,
+    do_embed: tl.constexpr = False,
 ):
     row = tl.program_id(0)
-    frame = tl.load(cursor)
-    tl.store(out_positions + row * op0, tl.load(positions + row * ps0 + frame * ps1))
-    tl.store(out_slots + row * os0, tl.load(slots + row * ss0 + frame * ss1))
-    tl.store(out_lengths + row * ol0, tl.load(lengths + row * ls0 + frame * ls1))
+    tile = tl.program_id(1) if do_embed else 0
+    if tile == 0:
+        frame = tl.load(cursor) if use_cursor else frame_val
+        tl.store(out_positions + row * op0, tl.load(positions + row * ps0 + frame * ps1))
+        tl.store(out_slots + row * os0, tl.load(slots + row * ss0 + frame * ss1))
+        tl.store(out_lengths + row * ol0, tl.load(lengths + row * ls0 + frame * ls1))
+    if do_embed:
+        tok = tl.load(tokens_ptr + row).to(tl.int64)
+        cols = tile * block_d + tl.arange(0, block_d)
+        mask = cols < hidden_size
+        vals = tl.load(emb_w_ptr + tok * emb_stride + cols, mask=mask)
+        tl.store(out_emb_ptr + row * out_emb_stride + cols, vals, mask=mask)
 
 
 def _upload_group(cursor, step_inputs, step_outputs):
     positions, slots, lengths = step_inputs
     out_positions, out_slots, out_lengths = step_outputs
-    _upload_frame[(positions.size(0),)](
-        cursor,
-        positions,
-        slots,
-        lengths,
-        out_positions,
-        out_slots,
-        out_lengths,
-        *positions.stride(),
-        *slots.stride(),
-        *lengths.stride(),
-        out_positions.stride(0),
-        out_slots.stride(0),
-        out_lengths.stride(0),
-        num_warps=4,
-    )
+    with torch.accelerator.device_index(positions.device.index):
+        _select_frame_meta_kernel[(positions.size(0),)](
+            cursor,
+            positions,
+            slots,
+            lengths,
+            out_positions,
+            out_slots,
+            out_lengths,
+            cursor,
+            cursor,
+            cursor,
+            0,
+            *positions.stride(),
+            *slots.stride(),
+            *lengths.stride(),
+            out_positions.stride(0),
+            out_slots.stride(0),
+            out_lengths.stride(0),
+            use_cursor=True,
+            do_embed=False,
+            num_warps=4,
+        )
 
 
 def upload_frame(cursor: torch.Tensor, narrow: CUDANarrowStep) -> None:
@@ -134,31 +159,32 @@ def collect_frame(
     """Store one frame in the original row/frame order; the cursor is unchanged."""
     if hidden.shape != hidden_frames[:, 0].shape or hidden.dtype != hidden_frames.dtype:
         raise ValueError("Talker hidden layout does not match the replay output buffer")
-    _collect_frame[(hidden.shape[0], triton.cdiv(hidden.shape[1], 256))](
-        cursor,
-        hidden,
-        stop,
-        mini.tokens,
-        mini.emits,
-        mini.stops,
-        hidden_frames,
-        stop_frames,
-        workspace.tokens,
-        workspace.emits,
-        workspace.stops,
-        *hidden.stride(),
-        *stop.stride(),
-        mini.tokens.stride(1),
-        mini.emits.stride(1),
-        mini.stops.stride(1),
-        *workspace.tokens.stride(),
-        *workspace.emits.stride(),
-        *workspace.stops.stride(),
-        frames=hidden_frames.shape[1],
-        width=hidden.shape[1],
-        block=256,
-        num_warps=4,
-    )
+    with torch.accelerator.device_index(hidden.device.index):
+        _collect_frame[(hidden.shape[0], triton.cdiv(hidden.shape[1], 256))](
+            cursor,
+            hidden,
+            stop,
+            mini.tokens,
+            mini.emits,
+            mini.stops,
+            hidden_frames,
+            stop_frames,
+            workspace.tokens,
+            workspace.emits,
+            workspace.stops,
+            *hidden.stride(),
+            *stop.stride(),
+            mini.tokens.stride(1),
+            mini.emits.stride(1),
+            mini.stops.stride(1),
+            *workspace.tokens.stride(),
+            *workspace.emits.stride(),
+            *workspace.stops.stride(),
+            frames=hidden_frames.shape[1],
+            width=hidden.shape[1],
+            block=256,
+            num_warps=4,
+        )
 
 
 def warmup_frame_io(
@@ -176,6 +202,10 @@ def warmup_frame_io(
         lengths = torch.ones_like(positions, dtype=torch.int32)
         outputs = tuple(value.new_empty((rows,)) for value in (positions, positions, lengths))
         _upload_group(cursor, (positions, positions, lengths), outputs)
+        if state.rng_state is not None and torch.version.hip is None:
+            from vllm_omni.model_executor.models.minicpmo_4_5.ops.codec_nucleus import fused_softmax_philox_draw
+
+            fused_softmax_philox_draw(state.prelude_scores, state.rng_state, frame=0)
         state.advance(state.last_tokens.clone(), 0, eos)
         hidden = torch.zeros((rows, hidden_size), dtype=dtype, device=device)
         stop = hidden.new_zeros((rows, 2))

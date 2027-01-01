@@ -355,3 +355,26 @@ def test_wire_round_trip_struct_to_dict_contract():
     assert set(decoded.keys()) == set(expected.keys())
     assert set(decoded["meta"].keys()) == set(expected["meta"].keys())
     assert set(decoded["codes"].keys()) == set(expected["codes"].keys())
+
+
+def test_msgpack_scalar_bool_preserves_stored_byte_and_cpu_device():
+    """0-D bool tensors must decode on CPU even under a non-CPU default device and preserve raw bytes."""
+    import torch
+
+    from vllm_omni.distributed.omni_connectors.utils.serialization import (
+        OmniMsgpackDecoder,
+        OmniMsgpackEncoder,
+    )
+
+    encoder = OmniMsgpackEncoder()
+    decoder = OmniMsgpackDecoder()
+    for raw in (0, 1, 254):
+        src = torch.tensor([raw], dtype=torch.uint8).view(torch.bool).reshape(())
+        msg = encoder.encode(src)
+        for device in ("cpu", "meta"):
+            with torch.device(device):
+                out = decoder.decode(msg)
+            assert out.device.type == "cpu"
+            assert out.dtype is torch.bool
+            assert out.shape == ()
+            assert out.numpy().tobytes() == bytes([raw])

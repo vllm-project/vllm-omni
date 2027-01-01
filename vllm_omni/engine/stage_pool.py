@@ -30,7 +30,7 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import (
     uses_full_payload_input_coordinator,
     uses_native_mrv2_data_plane,
 )
-from vllm_omni.data_entry_keys import flatten_payload
+from vllm_omni.data_entry_keys import deserialize_payload_flat, flatten_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_CONFIG_KEY, per_sample_kv_request_id
 from vllm_omni.distributed.omni_coordinator import (
     LoadBalancer,
@@ -48,7 +48,6 @@ from vllm_omni.engine import (
 )
 from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
-from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
     WEIGHT_TRANSFER_RPC_METHODS,
     DiffusionSubmitKwargs,
@@ -2021,11 +2020,15 @@ class StagePool:
             if payload is None:
                 continue
             if getattr(eco, "pooling_output", None) is None:
-                # deserialize_* returns the nested OmniPayload form; the producer
-                # serialized a flat (dotted-key) pooler dict, and downstream
-                # consumers (e.g. talker2code2wav_full_payload) read flat keys like
-                # "codes.audio". Re-flatten to restore the exact on-wire shape.
-                eco.pooling_output = flatten_payload(deserialize_additional_information(payload))
+                # The producer serialized a flat (dotted-key) pooler dict, and
+                # downstream consumers (e.g. talker2code2wav_full_payload) read
+                # flat keys like "codes.audio". Deserialize straight to flat
+                # keys when given an AdditionalInformationPayload to avoid an
+                # unflatten -> re-flatten round trip per request step.
+                if isinstance(payload, dict):
+                    eco.pooling_output = flatten_payload(payload)
+                else:
+                    eco.pooling_output = deserialize_payload_flat(payload)
             eco.pooling_output_payload = None
 
     async def process_llm_raw_outputs(

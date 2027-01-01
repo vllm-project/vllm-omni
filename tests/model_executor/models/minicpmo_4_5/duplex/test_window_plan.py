@@ -584,3 +584,10 @@ def test_duplex_stage0_context_caching_hit_miss_lru():
     key_prompt1 = ("Prompt 1", False, None, None)
     assert key_cfg1 in runtime._shared_context_cache
     assert key_prompt1 not in runtime._shared_context_cache
+
+    # An in-place weight reload keeps the signature but invalidates all cached embeddings.
+    runtime.clear_reference_cache()
+    runtime._embed_token = lambda token_id: torch.tensor([float(token_id + 1)])
+    reloaded = _MiniCPMO45Stage0SessionState(session_id="reloaded")
+    runtime._prepare_session_context(reloaded, cfg1, runtime_config=rt_on)
+    assert torch.equal(reloaded.context_embeds[0], s1.context_embeds[0] + 1)

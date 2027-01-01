@@ -3243,9 +3243,24 @@ class OrchestratorBase:
     def _coerce_int_list(cls, value: Any) -> list[int]:
         if value is None:
             return []
-        if hasattr(value, "detach"):
+        vtype = type(value)
+        if vtype is list or vtype is tuple:
+            if not value:
+                return []
+            if all(type(item) is int for item in value):
+                return list(value)
+        elif hasattr(value, "detach"):
             try:
-                value = value.detach().cpu().reshape(-1).tolist()
+                t = value.detach().cpu().reshape(-1)
+                value = t.tolist()
+                if type(t) is torch.Tensor and t.dtype in (
+                    torch.int8,
+                    torch.uint8,
+                    torch.int16,
+                    torch.int32,
+                    torch.int64,
+                ):
+                    return value
             except Exception:
                 return []
         if not isinstance(value, (list, tuple)):
@@ -3259,17 +3274,28 @@ class OrchestratorBase:
 
     @staticmethod
     def _coerce_int(value: Any) -> int | None:
+        if value is None:
+            return None
+        if type(value) is int:
+            return value
         if hasattr(value, "detach"):
             try:
-                value = value.detach().cpu().reshape(-1)
-                if value.numel() == 0:
-                    return None
-                value = value[0].item()
+                t = value.detach()
+                if type(t) is torch.Tensor:
+                    numel = t.numel()
+                    if numel == 0:
+                        return None
+                    value = t.item() if numel == 1 else t[(0,) * t.ndim].item()
+                else:
+                    flat = t.cpu().reshape(-1)
+                    if flat.numel() == 0:
+                        return None
+                    value = flat[0].item()
             except Exception:
                 return None
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     async def _handle_cfg_companion_ready(self, req_id: str) -> None:

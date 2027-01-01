@@ -349,9 +349,14 @@ def input_audio_duration_ms(event: dict[str, object], payload: dict[str, object]
     fmt = payload.get("format")
     sample_rate_hz = payload.get("sample_rate_hz")
     audio = payload.get("audio")
-    if fmt == "pcm_f32le" and isinstance(sample_rate_hz, int) and sample_rate_hz > 0 and isinstance(audio, str):
-        # Measured, not decoded: the runner's segments are base64 this process encoded.
-        size = base64_decoded_size(audio) or 0
+    if fmt == "pcm_f32le" and isinstance(sample_rate_hz, int) and sample_rate_hz > 0:
+        if isinstance(audio, (bytes, bytearray, memoryview)):
+            size = audio.nbytes if isinstance(audio, memoryview) else len(audio)
+        elif isinstance(audio, str):
+            # Measured, not decoded: the runner's segments are base64 this process encoded.
+            size = base64_decoded_size(audio) or 0
+        else:
+            return 0
         raw_channels = payload.get("channels", 1)
         channels = int(raw_channels) if isinstance(raw_channels, int | float) else 1
         return int((size // 4) * 1000 / sample_rate_hz / max(1, channels))
@@ -387,15 +392,24 @@ def merge_audio_payloads(first: dict[str, object], second: dict[str, object]) ->
         return second
     first_audio = first.get("audio")
     second_audio = second.get("audio")
-    if not isinstance(first_audio, str) or not isinstance(second_audio, str):
+    if not isinstance(first_audio, (str, bytes, bytearray, memoryview)) or not isinstance(
+        second_audio, (str, bytes, bytearray, memoryview)
+    ):
         return second
     try:
-        first_raw = base64.b64decode(first_audio, validate=True)
-        second_raw = base64.b64decode(second_audio, validate=True)
+        first_raw = base64.b64decode(first_audio, validate=True) if isinstance(first_audio, str) else bytes(first_audio)
+        second_raw = (
+            base64.b64decode(second_audio, validate=True) if isinstance(second_audio, str) else bytes(second_audio)
+        )
     except (binascii.Error, ValueError):
         return second
     merged = dict(second)
-    merged["audio"] = base64.b64encode(first_raw + second_raw).decode("ascii")
+    combined = first_raw + second_raw
+    merged["audio"] = (
+        base64.b64encode(combined).decode("ascii")
+        if isinstance(first_audio, str) or isinstance(second_audio, str)
+        else combined
+    )
     merged["sample_rate_hz"] = first_rate
     first_units, second_units = first.get("unit_pcm_bytes"), merged.pop("unit_pcm_bytes", None)
     if isinstance(first_units, list) and isinstance(second_units, list):
@@ -484,11 +498,14 @@ def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, objec
 
     fmt = payload.get("format")
     audio = payload.get("audio")
-    if fmt in {"pcm_f32le", "pcm16"} and isinstance(audio, str):
-        try:
-            raw = base64.b64decode(audio, validate=True)
-        except (binascii.Error, ValueError):
-            return True
+    if fmt in {"pcm_f32le", "pcm16"} and isinstance(audio, (str, bytes, bytearray, memoryview)):
+        if isinstance(audio, (bytes, bytearray, memoryview)):
+            raw = bytes(audio) if not isinstance(audio, bytes) else audio
+        else:
+            try:
+                raw = base64.b64decode(audio, validate=True)
+            except (binascii.Error, ValueError):
+                return True
         if fmt == "pcm_f32le":
             if len(raw) < 4 or len(raw) % 4 != 0:
                 return True
@@ -499,6 +516,7 @@ def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, objec
             samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
         if samples.size == 0:
             return False
-        rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32)))))
+        with np.errstate(over="ignore", invalid="ignore"):
+            rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float32))))
         return rms >= session.config.overlap_silence_rms
     return True

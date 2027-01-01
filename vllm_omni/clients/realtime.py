@@ -9,7 +9,6 @@ keeps its explicit handshake and media clock for reproducible workloads."""
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Any
@@ -26,7 +25,6 @@ from vllm_omni.clients.duplex import (
     DuplexProtocolError,
     EventCollector,
     duplex_unit_boundary_ms,
-    wait_for_condition,
 )
 
 try:
@@ -34,6 +32,27 @@ try:
     from websockets.exceptions import ConnectionClosed
 except ImportError as exc:  # pragma: no cover - example dependency
     raise SystemExit("Install websockets first: pip install websockets") from exc
+
+try:
+    import orjson
+
+    json_loads = orjson.loads
+
+    def json_dumps_text(payload: object) -> str:
+        try:
+            return orjson.dumps(payload).decode("utf-8")
+        except TypeError:
+            import json
+
+            return json.dumps(payload)
+
+except ImportError:  # lightweight standalone client
+    import json as _stdlib_json
+
+    def json_dumps_text(payload: object) -> str:
+        return _stdlib_json.dumps(payload)
+
+    from json import loads as json_loads
 
 _BACKEND_UNAVAILABLE_CODES = frozenset({"server_vad_unavailable", "semantic_vad_unavailable"})
 
@@ -132,6 +151,7 @@ class RealtimeDuplexClient:
             self.url,
             max_size=self.max_size,
             additional_headers=self.additional_headers,
+            compression=None,
         )
         self._reader_task = asyncio.create_task(self._read_events())
         return self
@@ -153,7 +173,7 @@ class RealtimeDuplexClient:
                 received_at_s = time.monotonic()
                 if not isinstance(raw, str):
                     continue
-                event = json.loads(raw)
+                event = json_loads(raw)
                 if isinstance(event, dict):
                     event.setdefault("_media_clock_ms", self._media_clock_ms)
                     if event.get("type") in AUDIO_DELTA_TYPES:
@@ -161,6 +181,8 @@ class RealtimeDuplexClient:
                     self.events.add(event)
         except ConnectionClosed:
             return
+        finally:
+            self.events.notify()
 
     async def get_session_stats(
         self,
@@ -178,7 +200,7 @@ class RealtimeDuplexClient:
                 self.send({"type": "session.stats.get", "event_id": request_id}),
                 timeout=timeout_s if send_timeout_s is None else min(timeout_s, send_timeout_s),
             )
-        except TimeoutError as exc:
+        except (asyncio.TimeoutError, TimeoutError) as exc:
             raise TimeoutError("Timed out sending session.stats.get") from exc
 
         def arrived() -> bool:
@@ -195,7 +217,7 @@ class RealtimeDuplexClient:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Timed out sending session.stats.get")
-        await wait_for_condition(arrived, timeout_s=remaining, label="session.stats")
+        await self.events.wait_for(arrived, timeout_s=remaining, label="session.stats")
         for event in self.events.events[from_index:]:
             if event.get("type") == "session.stats" and event.get("request_event_id") == request_id:
                 stats = event.get("stats")
@@ -207,7 +229,7 @@ class RealtimeDuplexClient:
         return {}
 
     async def send(self, event: dict[str, object]) -> None:
-        await self._ws.send(json.dumps(event))
+        await self._ws.send(json_dumps_text(event))
         if event.get("type") == "input_audio_buffer.commit":
             self.events.commit_sent_at_s = time.monotonic()
         if event.get("type") != "input_audio_buffer.append":
@@ -298,7 +320,7 @@ class RealtimeDuplexClient:
                 return True
             return False
 
-        await wait_for_condition(
+        await self.events.wait_for(
             session_created,
             timeout_s=timeout_s,
             label="session.created",
@@ -472,7 +494,7 @@ class RealtimeDuplexClient:
             self.raise_if_reader_stopped()
             return False
 
-        await wait_for_condition(
+        await self.events.wait_for(
             session_closed,
             timeout_s=timeout_s,
             label="session.closed",

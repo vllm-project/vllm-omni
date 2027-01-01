@@ -433,3 +433,86 @@ def test_first_audio_metadata_round_trips_as_a_tensor():
     payload = {"meta": {"first_audio": torch.tensor(True)}}
     restored = to_dict(to_struct(payload))
     assert restored["meta"]["first_audio"].item() is True
+
+
+def test_deserialize_payload_flat_and_fast_tensor_paths():
+    from vllm_omni.data_entry_keys import deserialize_payload_flat, flatten_payload
+
+    payload = {
+        "latent": torch.empty((0, 2048), dtype=torch.bfloat16),
+        "meta.duplex_input_item_id_utf8": torch.empty((0,), dtype=torch.uint8),
+        "meta.listen_token_id": torch.tensor([9303], dtype=torch.int64),
+        "meta.flag": torch.tensor(True, dtype=torch.bool),
+        "meta.u8": torch.tensor([255], dtype=torch.uint8),
+        "meta.i32": torch.tensor([-7], dtype=torch.int32),
+        "non_contig": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4).t(),
+        "f32_nan": torch.tensor([1.5, float("nan"), -0.0], dtype=torch.float32),
+        "duplex_prompt_token_ids": [1, 2, 3],
+        "duplex_speech_yield": 0,
+    }
+    wire = serialize_payload(payload)
+    assert wire is not None
+    flat = deserialize_payload_flat(wire)
+    nested_flat = flatten_payload(deserialize_payload(wire))
+    assert set(flat) == set(payload) == set(nested_flat)
+    for key, expected in payload.items():
+        got = flat[key]
+        if isinstance(expected, torch.Tensor):
+            assert got.dtype == expected.dtype and got.shape == expected.shape
+            if expected.dtype is torch.float32:
+                assert got.view(torch.int32).equal(expected.view(torch.int32))
+            else:
+                assert torch.equal(got, expected)
+            assert nested_flat[key].dtype == expected.dtype
+        else:
+            assert got == expected == nested_flat[key]
+
+
+def test_tensor_bytes_and_device_survive_scalar_fast_path():
+    from vllm_omni.data_entry_keys import deserialize_payload_flat
+
+    payload = {
+        "flag": torch.tensor([254], dtype=torch.uint8).view(torch.bool).reshape(()),
+        "nan": torch.tensor([0x7FA12345, 0], dtype=torch.int32).view(torch.float32)[::2],
+        "int": torch.tensor(-11, dtype=torch.int16),
+        "long": torch.tensor([2**63 - 1], dtype=torch.long),
+    }
+    wire = serialize_payload(payload)
+    with torch.device("meta"):
+        restored = deserialize_payload_flat(wire)
+    for key, original in payload.items():
+        expected = original.numpy().tobytes()
+        assert wire.entries[key].tensor_data == expected
+        assert restored[key].device.type == "cpu"
+        assert restored[key].shape == original.shape
+        assert restored[key].numpy().tobytes() == expected
+
+
+@pytest.mark.parametrize("shape", [[], [1], [2, 3]])
+def test_empty_tensor_bytes_reject_nonempty_shapes(shape):
+    from vllm_omni.engine import AdditionalInformationEntry
+
+    entry = AdditionalInformationEntry(tensor_data=b"", tensor_dtype="int64", tensor_shape=shape)
+    with pytest.raises(RuntimeError):
+        deserialize_payload(AdditionalInformationPayload(entries={"latent": entry}))
+
+
+def test_flat_pooling_output_keeps_legacy_key_normalization_and_order():
+    from vllm_omni.data_entry_keys import deserialize_payload_flat
+
+    for payload in ({"other.id": 1}, {"hidden_states.layer_07": 2}, {"meta.a": 1, "latent": 2, "meta.b": 3}):
+        wire = serialize_payload(payload)
+        assert list(deserialize_payload_flat(wire).items()) == list(flatten_payload(deserialize_payload(wire)).items())
+
+
+def test_msgpack_scalar_list_preserves_copy_and_subclass_behavior():
+    from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder
+
+    class IdList(list):
+        pass
+
+    ids = [1, False, None]
+    decoded = OmniMsgpackDecoder()._post_process([ids, ids, IdList(ids)])
+    assert all(type(item) is list for item in decoded)
+    decoded[0].append("changed")
+    assert decoded[1] == decoded[2] == ids == [1, False, None]

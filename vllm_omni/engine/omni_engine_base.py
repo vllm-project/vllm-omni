@@ -167,6 +167,7 @@ class OmniEngineBase:
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
+    _orchestrator: OrchestratorBase | None = None
     _stage0_sender_in_orchestrator: bool = False
 
     def __init__(
@@ -304,8 +305,7 @@ class OmniEngineBase:
                     exc_info=True,
                 )
 
-        # Subclasses check deployment invariants here, before any stage
-        # process is launched (a failure is cheap at this point).
+        self._apply_deployment_defaults(kwargs)
         self._validate_deployment()
 
         # Tri-state: None means "not specified" — the deploy yaml's per-stage
@@ -380,7 +380,7 @@ class OmniEngineBase:
         # sees a non-None ``self.request_queue`` when on_register fires.
         # ``async_q`` lazily binds to whatever event loop first awaits on
         # it (the orchestrator loop), so cross-thread use stays correct.
-        self.request_queue: janus.Queue[EngineQueueMessage] = janus.Queue(maxsize=_REQUEST_QUEUE_MAXSIZE)
+        self.request_queue: janus.Queue[EngineQueueMessage] = janus.Queue(maxsize=self._request_queue_maxsize())
         self.output_queue: janus.Queue[EngineQueueMessage] = janus.Queue()
         # The orchestrator thread's event loop, captured once startup finishes.
         # janus's async_q binds to the first loop that awaits it (the
@@ -535,6 +535,14 @@ class OmniEngineBase:
         ]
         self.supported_tasks = _derive_supported_tasks(self.stage_configs)
 
+    def _request_queue_maxsize(self) -> int:
+        """Capacity of the engine's request queue; subclasses may size it for concurrency."""
+        return _REQUEST_QUEUE_MAXSIZE
+
+    def _create_orchestrator_event_loop(self) -> asyncio.AbstractEventLoop:
+        """Create the orchestrator thread's event loop; subclasses may opt into uvloop."""
+        return asyncio.new_event_loop()
+
     def _bootstrap_orchestrator(
         self,
         stage_init_timeout: int,
@@ -542,7 +550,7 @@ class OmniEngineBase:
     ) -> None:
         """Create loop, initialize stages, then run Orchestrator."""
 
-        loop = asyncio.new_event_loop()
+        loop = self._create_orchestrator_event_loop()
         asyncio.set_event_loop(loop)
 
         async def _run_orchestrator() -> None:
@@ -575,6 +583,7 @@ class OmniEngineBase:
             )
             if self._weight_sharing_config is not None:
                 orchestrator.weight_sharing = self._runtime.sharing
+            self._orchestrator = orchestrator
             await orchestrator.publish_stage_post_warmup_memory()
             if not startup_future.done():
                 startup_future.set_result(asyncio.get_running_loop())
@@ -599,6 +608,7 @@ class OmniEngineBase:
                 pass
             raise
         finally:
+            self._orchestrator = None
             try:
                 pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
                 for task in pending:
@@ -619,6 +629,9 @@ class OmniEngineBase:
                 loop.close()
                 if self.tracer_provider is not None:
                     self.tracer_provider.shutdown()
+
+    def _apply_deployment_defaults(self, kwargs: dict[str, Any]) -> None:
+        """Select a deployment before plugin validation and stage resolution."""
 
     def _validate_deployment(self) -> None:
         """Seam: check ``pipeline_config`` / ``deploy_config`` before stages start (default: nothing)."""
@@ -760,8 +773,12 @@ class OmniEngineBase:
         # in docs/design/fullduplex.md keeps duplex vocabulary out of the base.
         self.duplex_session_config = DuplexSessionRuntimeConfig()
         if config_path is not None:
-            if self.deploy_config is not None and self._deploy_config_source == str(config_path):
-                # Already parsed in __init__; the same yaml twice is pure cost.
+            if (
+                self.deploy_config is not None
+                and self._deploy_config_source is not None
+                and Path(self._deploy_config_source).resolve() == Path(config_path).resolve()
+            ):
+                # Resolution can normalize the path. Preserve runtime overrides on the parsed deployment.
                 self.duplex_session_config = self.deploy_config.duplex_session
             else:
                 self.duplex_session_config = load_deploy_config(config_path).duplex_session

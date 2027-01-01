@@ -253,7 +253,7 @@ def test_native_sampling_matches_independent_generators_and_history(device, hete
     if fused:
         if device == "cuda":
             pytest.importorskip("triton")
-        assert state.warmup_native_prelude(VOCAB_SIZE - 1) == (device == "cuda")
+        assert state.warmup_native_prelude(VOCAB_SIZE - 1) == (device == "cuda" and torch.version.hip is None)
 
     source = torch.Generator().manual_seed(789)
     for frame in range(3):

@@ -349,16 +349,36 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 "Omni Model Runner V2 does not support prefill context parallelism; set prefill_context_parallel_size=1"
             )
 
+    def _static_staged_writes_enabled(self) -> bool:
+        sampler = getattr(self, "sampler", None)
+        return (type(sampler) is Sampler or getattr(sampler, "omni_static_staged_writes", False)) and [
+            type(p) for p in getattr(sampler, "logits_processors", ())
+        ] == [LogitBiasState, PenaltiesState, BadWordsState]
+
+    def _evict_request_slots(
+        self, remove_ids: set[str], suspend_ids: set[str], parked_ids: set[str] | tuple[()] = ()
+    ) -> None:
+        if suspend_ids:
+            on_preempt = getattr(self.model_state, "on_request_preempted", None)
+            # A parked duplex row keeps its live session. Without a park hook, fall back to preemption.
+            on_park = getattr(self.model_state, "on_request_parked", on_preempt)
+            for req_id in suspend_ids:
+                idx = self.req_states.req_id_to_index.get(req_id)
+                callback = on_park if req_id in parked_ids else on_preempt
+                if idx is not None and callable(callback):
+                    callback(req_id, idx)
+        for req_id in remove_ids:
+            idx = self.req_states.req_id_to_index.get(req_id)
+            if idx is not None:
+                self.model_state.remove_request(idx)
+
     @staged_writes.runner_context
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         # The upstream Sampler stages static parameters only in add_request.
         # With no new requests, its UVA snapshots remain valid and immutable.
         # Keep the upstream path for custom/speculative samplers, whose staged
         # writes may have a different lifecycle.
-        sampler = getattr(self, "sampler", None)
-        static_staged_writes = (type(sampler) is Sampler or getattr(sampler, "omni_static_staged_writes", False)) and [
-            type(p) for p in getattr(sampler, "logits_processors", ())
-        ] == [LogitBiasState, PenaltiesState, BadWordsState]
+        static_staged_writes = self._static_staged_writes_enabled()
         hidden_state_req_ids = self._hidden_state_req_ids
         if hidden_state_req_ids is None:
             # object.__new__-constructed runners (unit-test doubles) skip __init__.
@@ -385,8 +405,6 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                         sampling_params,
                         logits_vocab,
                     )
-        # Custom processors may read request tokens in apply_staged_writes;
-        # preserve upstream's request-state flush before their callback.
         with self._staged_writes.deferred() if static_staged_writes else nullcontext():
             super().add_requests(scheduler_output)
 
@@ -741,6 +759,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if callable(capture_stream):
             sizes = [int(s) for s in self.model_state._get_mtp_capture_sizes()]
             capture_stream(sorted(set(sizes + [1])))
+        if self._kstep_frames > 1 and self.device.type == "cuda" and torch.version.hip is None:
+            from vllm_omni.worker.talker_cuda_graph import precapture_talker_kstep_graphs
+
+            free_before = torch.accelerator.get_memory_info(self.device)[0]
+            if precapture_talker_kstep_graphs(self):
+                result += max(0, free_before - torch.accelerator.get_memory_info(self.device)[0])
         return result
 
     def _capture_mtp_graphs(self, profile_only: bool) -> int:
@@ -1249,13 +1273,27 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
             expected_frames = self._kstep_frames
             if expected_frames and not any(is_warmup_request(req_id) for req_id in input_batch.req_ids):
-                cast(SupportsMRv2MultiFrameDecode, self.model).flush_cuda_kstep_feedback()
+                flush_for_reqs = getattr(self.model, "flush_cuda_kstep_feedback_for_requests", None)
+                if callable(flush_for_reqs):
+                    buffers = model_inputs.get("model_intermediate_buffer")
+                    if isinstance(buffers, list) and len(buffers) == len(input_batch.req_ids):
+                        flush_ids = [
+                            str(info.get("req_id") or info.get("request_id") or rid) if isinstance(info, dict) else rid
+                            for info, rid in zip(buffers, input_batch.req_ids, strict=True)
+                        ]
+                    else:
+                        flush_ids = input_batch.req_ids
+                    flush_for_reqs(flush_ids)
+                else:
+                    cast(SupportsMRv2MultiFrameDecode, self.model).flush_cuda_kstep_feedback()
                 kstep_extra = self._build_kstep_model_kwargs_extra(model_inputs, input_batch)
             if kstep_extra and scheduler_output.scheduled_spec_decode_tokens:
                 kstep_frames = talker_multiframe.applies(self.model, kstep_extra)
-                if kstep_frames != expected_frames:
+                scheduled_widths = {len(v) + 1 for v in scheduler_output.scheduled_spec_decode_tokens.values()}
+                expected_step_frames = next(iter(scheduled_widths)) if len(scheduled_widths) == 1 else expected_frames
+                if kstep_frames != expected_step_frames or kstep_frames > expected_frames:
                     raise RuntimeError(
-                        f"MiniCPM-o scheduled {expected_frames}-frame Talker drafts "
+                        f"MiniCPM-o scheduled {expected_step_frames}-frame Talker drafts "
                         "without an executable multi-frame decode batch"
                     )
 
@@ -1467,20 +1505,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if finished and callable(finish_state):
             finish_state(finished)
         preempted = scheduler_output.preempted_req_ids
-        if preempted:
-            parked = getattr(scheduler_output, "parked_duplex_req_ids", ())
-            on_preempt = getattr(self.model_state, "on_request_preempted", None)
-            on_park = getattr(self.model_state, "on_request_parked", on_preempt)
-            for req_id in preempted - finished:
-                idx = self.req_states.req_id_to_index.get(req_id)
-                callback = on_park if req_id in parked else on_preempt
-                if idx is not None and callable(callback):
-                    callback(req_id, idx)
         all_done = finished | preempted if preempted else finished
-        for req_id in all_done:
-            idx = self.req_states.req_id_to_index.get(req_id)
-            if idx is not None:
-                self.model_state.remove_request(idx)
+        self._evict_request_slots(
+            all_done,
+            preempted - finished if preempted else set(),
+            getattr(scheduler_output, "parked_duplex_req_ids", ()),
+        )
         super().finish_requests(scheduler_output)
         if lifecycle is not None:
             for req_id in sorted(lifecycle.release_req_ids - all_done):

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
+import asyncio
 import queue
 import threading
 from typing import TypeAlias
@@ -18,6 +19,28 @@ logger = init_logger(__name__)
 
 RpcCorrelationKey: TypeAlias = tuple[str, str]
 RpcWaiter: TypeAlias = queue.Queue[EngineQueueMessage]
+_AsyncRpcWaiter: TypeAlias = tuple[asyncio.AbstractEventLoop, asyncio.Future[EngineQueueMessage]]
+_PendingRpcWaiter: TypeAlias = RpcWaiter | _AsyncRpcWaiter
+
+
+def _deliver_to_future(future: asyncio.Future[EngineQueueMessage], message: EngineQueueMessage) -> None:
+    if not future.done():
+        future.set_result(message)
+
+
+def _deliver_waiter(waiter: _PendingRpcWaiter, message: EngineQueueMessage) -> None:
+    if isinstance(waiter, tuple):
+        loop, future = waiter
+        try:
+            loop.call_soon_threadsafe(_deliver_to_future, future, message)
+        except RuntimeError:
+            # Event loop is already closed; the caller is gone.
+            pass
+        return
+    try:
+        waiter.put_nowait(message)
+    except queue.Full:
+        pass
 
 
 class RpcResultRouter:
@@ -25,7 +48,7 @@ class RpcResultRouter:
 
     def __init__(self, source_queue) -> None:
         self._source_queue = source_queue
-        self._pending: dict[RpcCorrelationKey, RpcWaiter] = {}
+        self._pending: dict[RpcCorrelationKey, _PendingRpcWaiter] = {}
         self._lock = threading.Lock()
         self._stopped = threading.Event()
         self._terminal_error: ErrorMessage | None = None
@@ -36,8 +59,7 @@ class RpcResultRouter:
         )
         self._thread.start()
 
-    def register(self, key: RpcCorrelationKey) -> RpcWaiter:
-        waiter: RpcWaiter = queue.Queue(maxsize=1)
+    def _register_waiter(self, key: RpcCorrelationKey, waiter: _PendingRpcWaiter) -> None:
         with self._lock:
             if self._stopped.is_set():
                 raise RuntimeError("RPC result router is closed")
@@ -46,9 +68,18 @@ class RpcResultRouter:
             if key in self._pending:
                 raise RuntimeError(f"duplicate pending RPC correlation key: {key!r}")
             self._pending[key] = waiter
+
+    def register(self, key: RpcCorrelationKey) -> RpcWaiter:
+        waiter: RpcWaiter = queue.Queue(maxsize=1)
+        self._register_waiter(key, waiter)
         return waiter
 
-    def unregister(self, key: RpcCorrelationKey, waiter: RpcWaiter) -> None:
+    def register_future(self, key: RpcCorrelationKey, loop: asyncio.AbstractEventLoop) -> _AsyncRpcWaiter:
+        waiter: _AsyncRpcWaiter = (loop, loop.create_future())
+        self._register_waiter(key, waiter)
+        return waiter
+
+    def unregister(self, key: RpcCorrelationKey, waiter: _PendingRpcWaiter) -> None:
         with self._lock:
             if self._pending.get(key) is waiter:
                 self._pending.pop(key, None)
@@ -95,7 +126,7 @@ class RpcResultRouter:
             if waiter is None:
                 logger.warning("Dropping late or unknown RPC result correlation_key=%s", key)
                 continue
-            waiter.put_nowait(message)
+            _deliver_waiter(waiter, message)
 
     def _broadcast_error(self, message: ErrorMessage) -> None:
         with self._lock:
@@ -104,10 +135,7 @@ class RpcResultRouter:
             waiters = list(self._pending.values())
             self._pending.clear()
         for waiter in waiters:
-            try:
-                waiter.put_nowait(message)
-            except queue.Full:
-                pass
+            _deliver_waiter(waiter, message)
 
     @staticmethod
     def _correlation_key(message: EngineQueueMessage) -> RpcCorrelationKey | None:
@@ -148,6 +176,41 @@ class CorrelatedRpcClient:
             return result
         finally:
             self._router.unregister(key, waiter)
+
+    async def execute_async(
+        self,
+        key: RpcCorrelationKey,
+        message: EngineQueueMessage,
+        *,
+        timeout: float | None,
+        timeout_message: str,
+        block_on_submit: bool = False,
+    ) -> EngineQueueMessage:
+        """Wait for admission and the correlated reply under one cancellable deadline."""
+        loop = asyncio.get_running_loop()
+        waiter = self._router.register_future(key, loop)
+        future = waiter[1]
+        try:
+            async with asyncio.timeout(timeout):  # type: ignore[attr-defined]
+                while not future.done():
+                    try:
+                        self._request_queue.put_nowait(message)
+                        break
+                    except queue.Full:
+                        if not block_on_submit:
+                            raise
+                        # An executor put could enqueue after cancellation or block
+                        # loop shutdown forever if the consumer has already exited.
+                        await asyncio.wait((future,), timeout=0.01)
+                result = await future
+            if isinstance(result, ErrorMessage):
+                raise RuntimeError(result.error)
+            return result
+        except TimeoutError as exc:
+            raise TimeoutError(timeout_message) from exc
+        finally:
+            self._router.unregister(key, waiter)
+            future.cancel()
 
     def close(self) -> None:
         self._router.close()

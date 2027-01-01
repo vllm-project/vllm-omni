@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.model_executor.models.common.istft import retain_istft_tensors
 from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
@@ -21,6 +22,7 @@ class _Replay:
     graph: torch.cuda.CUDAGraph
     inputs: Tensors
     outputs: Tensors
+    retained: Tensors = ()
 
     def run(self, args: Tensors) -> Tensors:
         for buf, arg in zip(self.inputs, args, strict=True):
@@ -98,7 +100,7 @@ class UnitGraphs:
             inner_exc: BaseException | None = None
             try:
                 try:
-                    with torch.cuda.stream(self._stream), pause_gc_during_capture():
+                    with torch.cuda.stream(self._stream), pause_gc_during_capture(), retain_istft_tensors() as retained:
                         graph.capture_begin(pool=self._pool, capture_error_mode="thread_local")
                         try:
                             outputs = fn(*buffers)
@@ -128,7 +130,7 @@ class UnitGraphs:
                 if hasattr(graph, "reset"):
                     graph.reset()
                 raise
-            entry = self._graphs[signature] = _Replay(graph, buffers, outputs)
+            entry = self._graphs[signature] = _Replay(graph, buffers, outputs, tuple(retained))
             logger.info(
                 "Captured MiniCPM-o 5.5 %s graph %s (%d/%d)",
                 self.name,

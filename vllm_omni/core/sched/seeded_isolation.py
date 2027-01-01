@@ -76,7 +76,7 @@ def request_is_seeded(sampling_params: object | None) -> bool:
     if sampling_params is None:
         return False
     extra_args = getattr(sampling_params, "extra_args", None)
-    if not isinstance(extra_args, dict):
+    if extra_args is None or (type(extra_args) is not dict and not isinstance(extra_args, dict)):
         return False
     # Only an explicit client marker opts in, and only together with a seed:
     # every other path - stage defaults, realtime responses, offline fallbacks -

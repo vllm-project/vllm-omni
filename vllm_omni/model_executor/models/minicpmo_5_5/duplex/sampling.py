@@ -169,6 +169,24 @@ def _draw(
         _validate_logits(logits, "sampling")
         return int(logits.argmax())
     if graphs is None:
+        if generator is None:
+            values = logits / options.temperature
+            vocab = values.numel()
+            if 0 < options.top_k < vocab and vocab > 1024:
+                probe_k = min(options.top_k + 32, vocab)
+                top_vals, top_idx = values.topk(probe_k, sorted=True)
+                _validate_logits(top_vals[:1], "sampling")
+                cutoff = top_vals[options.top_k - 1]
+                if probe_k == vocab or top_vals[-1] < cutoff:
+                    cand_vals = top_vals.masked_fill(top_vals < cutoff, -torch.inf)
+                    if options.top_p < 1:
+                        remove = cand_vals.softmax(-1).cumsum(-1) > options.top_p
+                        if remove.numel() > 1:
+                            mask = torch.zeros_like(remove)
+                            mask[1:] = remove[:-1]
+                            cand_vals = cand_vals.masked_fill(mask, -torch.inf)
+                    choice = torch.multinomial(cand_vals.softmax(-1), 1)
+                    return int(top_idx[choice])
         probs = _distribution(logits, options)
     else:
         key = (options.temperature, options.top_k, options.top_p)
@@ -258,13 +276,17 @@ class UnitSampler:
         blocked = (self.listen, self.speak, *slot_ids, *self.private_tokens)
         values.index_fill_(0, _control_index(blocked, values.device), -torch.inf)
         _validate_logits(values, "chunk boundary")
-        pre = (
-            values.argmax()
-            if not options.temperature
-            else torch.multinomial(values.softmax(-1), 1, generator=generator)
-        )
-        if int(pre) == self.chunk_eos:
-            return self.chunk_eos
+        if not options.temperature:
+            if int(values.argmax()) == self.chunk_eos:
+                return self.chunk_eos
+        elif generator is None and values.numel() > 1024:
+            p_eos = torch.exp(values[self.chunk_eos].float() - torch.logsumexp(values.float(), dim=-1))
+            if bool((torch.rand((), device=values.device, dtype=torch.float32) < p_eos).item()):
+                return self.chunk_eos
+        else:
+            pre = torch.multinomial(values.softmax(-1), 1, generator=generator)
+            if int(pre) == self.chunk_eos:
+                return self.chunk_eos
         values.index_fill_(0, _control_index((self.chunk_eos, *self.forbidden), values.device), -torch.inf)
         _penalize(values, history, options)
         return _draw(values, options, generator, graphs)

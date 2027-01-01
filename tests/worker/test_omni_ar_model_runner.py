@@ -2717,3 +2717,107 @@ def test_failed_deferred_draft_is_not_retried(monkeypatch):
         runner.take_draft_token_ids()
     readback.assert_not_called()
     assert runner.take_draft_token_ids() == "tokens"
+
+
+@pytest.mark.cpu
+def test_build_async_chunk_outputs_fused_parity_and_isolation():
+    from vllm_omni.worker.omni_ar_model_runner import _build_async_chunk_outputs_fused
+
+    shared_tok = torch.tensor([42], dtype=torch.int64)
+    shared_sr = torch.tensor(24000, dtype=torch.int32)
+    hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    layer0 = torch.arange(12, dtype=torch.float32).reshape(3, 4) + 100
+    mm = {
+        "hidden_states": {"output": hidden, "layers": {0: layer0}},
+        "meta": {"tok_id": [shared_tok, shared_tok], "chunk_seq": [1, 2], "duplex_epoch": [0, 0]},
+        "sr": [shared_sr, shared_sr],
+    }
+    q_loc = np.array([0, 1, 3])
+    counts = np.array([1, 2])
+
+    common = (q_loc, counts, 2, 3, None, ["r0", "r1"], "latent")
+    ro_kw = dict(owned_snapshot=True, read_only_inter_stage=True)
+
+    # read_only_inter_stage=True shares read-only inter-stage tensors while keeping client-facing tensors isolated.
+    inter, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(mm, *common, **ro_kw)
+    assert inter is not None and client is not None
+    assert inter[0]["meta.tok_id"] is shared_tok and inter[1]["meta.tok_id"] is shared_tok
+    assert client[0]["sr"].data_ptr() != client[1]["sr"].data_ptr()
+    assert torch.equal(inter[0]["hidden_states.output"], hidden[0:1])
+    assert torch.equal(inter[1]["hidden_states.layer_0"], layer0[1:3])
+    assert inter[0]["meta.chunk_seq"] == 1 and inter[1]["meta.chunk_seq"] == 2
+    assert client[0]["meta.duplex_epoch"] == 0 and client[1]["meta.duplex_epoch"] == 0
+
+    # Per-request list under a nested key cleanly falls back to generic path.
+    mm_per_req = {"meta": [{"chunk_seq": 10}, {"chunk_seq": 20}]}
+    assert _build_async_chunk_outputs_fused(mm_per_req, *common, (), **ro_kw) is None
+    fallback_inter, _ = OmniARModelRunner._build_async_chunk_outputs_from_mm(mm_per_req, *common)
+    assert fallback_inter == [{"meta.chunk_seq": 10}, {"meta.chunk_seq": 20}]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("packing", ["ordinary", "packed", "borrowed"])
+def test_async_chunk_output_isolates_shared_host_rows_and_client(monkeypatch, packing):
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
+    shared = torch.tensor([17])
+    mm = {"codes": {"audio": [shared] * 2, "ref": [shared] * 2}}
+    if packing != "ordinary":
+        mm = pack_output_snapshot(mm, {}, max_buckets=1, cuda_only=packing == "borrowed")
+        assert isinstance(mm, PackedOutputSnapshot)
+        if packing == "borrowed":
+            assert mm["codes"]["ref"][0] is shared
+    output = _async_output(
+        req_ids=("one", "two"),
+        sampler_output=SamplerOutput(
+            torch.tensor([[1], [2]]), None, None, torch.ones(2, dtype=torch.int32), torch.zeros(2, dtype=torch.int32)
+        ),
+        input_batch=SimpleNamespace(
+            num_reqs=2,
+            query_start_loc_np=np.array([0, 1, 2]),
+            num_scheduled_tokens=np.array([1, 1]),
+            num_tokens_after_padding=2,
+        ),
+        multimodal_outputs=mm,
+        async_chunk=True,
+        partition_async_payload=True,
+        client_output_keys=("codes.audio",),
+    ).get_output()
+    first, second = output.inter_stage_outputs
+    first["codes.ref"].zero_()
+    first["codes.audio"].fill_(11)
+    assert second["codes.ref"].item() == second["codes.audio"].item() == shared.item() == 17
+    assert [row["codes.audio"].item() for row in output.multimodal_outputs] == [17, 17]
+    assert all(set(row) == {"codes.audio"} for row in output.multimodal_outputs)
+
+
+@pytest.mark.cpu
+def test_fused_sparse_rows_match_generic_partition():
+    from vllm_omni.utils.mm_outputs import partition_flat_payload
+
+    shared = torch.tensor([3])
+    mm = {
+        "meta": {"sparse_audio": ["1"], "req_id": ["r2", "outside", "r0"], "duplex_epoch": [7, 8, 9]},
+        "audio": [None, torch.tensor([8]), torch.tensor([9])],
+        "sr": [shared] * 3,
+        "hidden": torch.arange(8),
+        "hidden_states": {"layers": {3: torch.arange(16).reshape(2, 8).T}},
+        "codes": {"ref": [1, 2, 3], "audio": [4, 5, 6]},
+    }
+    args = (mm, np.array([0, 2, 3, 4]), np.array([2, 1, 1]), 3, 4, 8, ["r0", "r1", "r2"], "audio")
+    client_keys = ("codes.audio", "hidden")
+    inter, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+        *args, client_output_keys=client_keys, owned_snapshot=True, read_only_inter_stage=True
+    )
+    rows = list(omni_ar_model_runner._iter_pooler_payloads(*args, owned_snapshot=True))
+    for idx, row in enumerate(rows):
+        if row is None:
+            assert inter[idx] is client[idx] is None
+            continue
+        expected_inter, expected_client = partition_flat_payload(row, client_keys)
+        torch.testing.assert_close(inter[idx], expected_inter, rtol=0, atol=0)
+        torch.testing.assert_close(client[idx], expected_client, rtol=0, atol=0)
+    assert "hidden" not in inter[2] and "hidden" not in client[2] and "audio" not in client[2]
+    assert inter[0]["hidden_states.layer_3"].is_contiguous()
+    assert inter[2]["codes.ref"] == 1 and client[0]["codes.audio"] == 6
+    client[0]["sr"].zero_()
+    assert client[2]["sr"].item() == 3

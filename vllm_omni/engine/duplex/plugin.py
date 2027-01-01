@@ -16,13 +16,16 @@ import asyncio
 import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING
 
+import msgspec
 import pybase64 as base64
 from vllm.logger import init_logger
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.config import (
     DEFAULT_IMAGE_HISTORY_MAX_BYTES,
@@ -625,6 +628,9 @@ class DuplexModelPlugin(ABC):
     #: Sample rate of that unit: the runner submits it through ``plan_append``
     #: exactly like client audio, so it must be a unit the model accepts.
     silence_continuation_sample_rate_hz: int = 16000
+    #: Plugins that accept raw decoded ``pcm_f32le`` bytes on ``payload["audio"]``
+    #: opt in to skip redundant runner-side base64 re-encoding when no detector split it.
+    accepts_raw_audio_bytes: bool = False
     auto_response_max_continuation_units: int | None = None
     data_plane: DuplexDataPlane
     _pipeline_config: PipelineConfig | None = None
@@ -678,6 +684,10 @@ class DuplexModelPlugin(ABC):
         """Validate server-owned model options before accepting sessions."""
         if runtime_config.model_custom_options:
             raise DuplexRuntimeConfigError(f"{self.plugin_id} does not support model_custom_options")
+
+    def warm_startup(self, model_config: ModelConfig | None) -> None:
+        """Optionally preload shared read-only startup assets before admitting sessions."""
+        del model_config
 
     def input_stage_id(self, payload: object) -> int:
         """Select the entry stage for one append before reserving its request."""
@@ -1494,6 +1504,44 @@ def load_duplex_plugin(path: str, encode_audio: EncodeAudio) -> DuplexModelPlugi
     return plugin
 
 
+_IMMUTABLE_SAMPLING_TYPES = (type(None), bool, int, float, str, bytes, RequestOutputKind)
+
+
+def mutable_sampling_fields(value: object) -> tuple[str, ...] | None:
+    """Return the fields to detach on plain vLLM structs, or None for native cloning."""
+    if type(value) is not SamplingParams or value.skip_clone or getattr(value, "__dict__", None):
+        return None
+    mutable = []
+    for name in SamplingParams.__struct_fields__:
+        field_type = type(getattr(value, name))
+        if field_type in _IMMUTABLE_SAMPLING_TYPES:
+            continue
+        if field_type not in (list, set, frozenset, dict):
+            return None
+        mutable.append(name)
+    return tuple(mutable)
+
+
+def copy_sampling_field(value: object) -> object:
+    """Detach containers shared with a sampling template or runtime override."""
+    if type(value) in _IMMUTABLE_SAMPLING_TYPES:
+        return value
+    if type(value) is list or type(value) is set or type(value) is frozenset:
+        if all(type(item) in _IMMUTABLE_SAMPLING_TYPES for item in value):
+            return value.copy()
+    return deepcopy(value)
+
+
+def clone_sampling_param(value: SamplingParams) -> SamplingParams:
+    """Isolate session state and run vLLM's post-init validation and derived-field updates."""
+    if value.skip_clone:
+        return deepcopy(value if type(value) is SamplingParams else value.clone())
+    fields = mutable_sampling_fields(value)
+    if fields is None:
+        return value.clone()
+    return msgspec.structs.replace(value, **{name: copy_sampling_field(getattr(value, name)) for name in fields})
+
+
 def validate_duplex_plugin_sampling(plugin: DuplexModelPlugin, *, sampling_defaults: tuple[object, ...]) -> None:
     """Fail fast when the plugin cannot produce one sampling parameter per stage."""
     configured = plugin.configure_sampling_params(runtime_config={}, defaults=sampling_defaults)
@@ -1564,8 +1612,11 @@ __all__ = [
     "EncodeAudio",
     "PcmAppendBuffer",
     "PcmAppendReservation",
+    "clone_sampling_param",
     "coerce_int",
+    "copy_sampling_field",
     "load_duplex_plugin",
+    "mutable_sampling_fields",
     "payload_turn_id",
     "reject_changed_runtime_value",
     "settle_response_runtime",

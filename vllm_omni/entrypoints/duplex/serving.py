@@ -215,6 +215,11 @@ class OmniDuplexSessionHandler:
                 await self._submit_wire_event(attachment, envelope, pending_command, send_json)
             await self._read_loop(transport, envelope, attachment, send_json)
             await self._drain_terminal_pump(attachment)
+        except asyncio.CancelledError:
+            if attachment is not None:
+                with suppress(Exception):
+                    await self._on_disconnect(attachment)
+            raise
         except WebSocketDisconnect:
             if attachment is not None and relay_refusal is None:
                 await self._on_disconnect(attachment)
@@ -763,6 +768,10 @@ class OmniDuplexSessionHandler:
                 await self._handle_envelope_event(attachment, envelope, payload, send_json)
                 continue
             await self._submit_wire_event(attachment, envelope, payload, send_json)
+            if payload.get("type") == "input_audio_buffer.append":
+                # Yield one event-loop turn after an append so a connection with
+                # buffered frames cannot monopolize ingress ahead of peers.
+                await asyncio.sleep(0)
 
     async def _handle_envelope_event(
         self,

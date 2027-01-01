@@ -12,6 +12,7 @@ def stage0_vision_runtime():
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
         MiniCPMO45Stage0DuplexRuntime,
     )
+    from vllm_omni.utils.device_copy import PinnedHostBuffer
 
     class _StageModel(torch.nn.Module):
         def __init__(self):
@@ -25,6 +26,8 @@ def stage0_vision_runtime():
             return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
 
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._vision_pixels_pinned = PinnedHostBuffer()
+    runtime._vision_u8_pinned = PinnedHostBuffer()
     runtime.stage_model = _StageModel()
     runtime.thinker = runtime.stage_model
     runtime.tokenizer = SimpleNamespace(

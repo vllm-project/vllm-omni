@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
@@ -36,12 +37,18 @@ EncodeAudio = Callable[[object, int, str, float | None], str | None]
 @dataclass(slots=True)
 class _TurnState:
     pending_audio_without_text: list[dict[str, object]] = field(default_factory=list)
+    pending_text_without_audio: str = ""
     sent_segment_text: str = ""
     last_text_chunk: tuple[int, int] | None = None
     has_text: bool = False
     tts_eos_done: bool = False
     last_tts_chunk: tuple[int, int] | None = None
     turn_eos_done: bool = False
+
+    def take_pending_text(self, delta: str) -> str:
+        text = self.pending_text_without_audio + delta
+        self.pending_text_without_audio = ""
+        return text
 
 
 _MAX_GAP_STEP_IDS = 1024
@@ -148,7 +155,10 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         if end <= start or not tail:
             return False
         previous = tail[-2] if end - start > 1 and len(tail) == 2 else None
-        special = _special_token_ids(multimodal_output(output, completion))
+        special = _special_token_ids(
+            multimodal_output(output, completion),
+            keys=_FINAL_STAGE0_LISTEN_KEYS,
+        )
         return _stage0_unit_outcome(tail[-1], previous, special) == "listen"
 
     def begin_request(self, request_id: str) -> None:
@@ -179,6 +189,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         state.audio_restart_candidate = None
         state.audio_buffer_start_turn = None
         state.turns.pop(None, None)
+        for turn in state.turns.values():
+            turn.pending_text_without_audio = ""
         for cursor in state.eos_cursors.values():
             cursor.pending_turn = None
 
@@ -377,13 +389,14 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
 
         finished = bool(getattr(output, "finished", False))
         tts_is_last_chunk = is_last_tts_chunk(mm_output)
-        token_ids = _completion_token_ids(completion)
-        native_decision = _native_decision(completion, mm_output, token_ids=token_ids, finished=finished)
+        native_decision = _native_decision(completion, mm_output, finished=finished) if finished else None
         if native_decision == "listen":
             if interruption and request_state is not None:
+                interrupted_turn = output_turn_id if output_turn_id is not None else context.turn_id
                 for turn_id, turn_state in request_state.turns.items():
-                    if turn_id is None or (output_turn_id is not None and turn_id <= output_turn_id):
+                    if turn_id is None or turn_id <= interrupted_turn:
                         turn_state.pending_audio_without_text.clear()
+                        turn_state.pending_text_without_audio = ""
             explicit_reply = coerce_int(mm_output.get("duplex_explicit_reply")) == 1
             speech_yield = coerce_int(mm_output.get("duplex_speech_yield")) == 1
             end_of_turn = explicit_reply or speech_yield
@@ -401,6 +414,10 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             if listen_turn_id is not None:
                 listen_result["model_turn_id"] = listen_turn_id
             yield listen_result
+            return
+
+        if stage_id == 1 and raw_audio is None and not tts_is_last_chunk:
+            # The Talker repeats its text and turn_end before Code2Wav drains.
             return
 
         if not self.thinker_only and stage_id == 0 and (context.projects_intermediate or "audio" in context.modalities):
@@ -500,6 +517,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
         text_turn_state = request_state.turn(text_turn_id) if request_state is not None else None
         if audio_chunks:
             delta_text = self.segment_text_delta(request_id, text, turn_id=text_turn_id, chunk_key=chunk_key)
+            if text_turn_state is not None:
+                delta_text = text_turn_state.take_pending_text(delta_text)
             last_idx = len(audio_chunks) - 1
             audio_text_marks = _audio_text_marks(mm_output)
             fallback_marks = _fallback_audio_text_marks(audio_chunks, delta_text)
@@ -566,15 +585,15 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             yield from audio_results
             return
 
-        if context.auto_responds and text_turn_state is not None and isinstance(text, str) and text:
+        if text_turn_state is not None and isinstance(text, str) and text:
             pending_audio = text_turn_state.pending_audio_without_text
-            text_turn_state.pending_audio_without_text = []
-            if pending_audio:
+            if context.auto_responds and pending_audio:
+                text_turn_state.pending_audio_without_text = []
                 delta_text = self.segment_text_delta(request_id, text, turn_id=text_turn_id, chunk_key=chunk_key)
+                delta_text = text_turn_state.take_pending_text(delta_text)
                 if delta_text:
                     pending_audio[0]["text"] = delta_text
-                    if text_turn_state is not None:
-                        text_turn_state.has_text = True
+                    text_turn_state.has_text = True
                     total_duration_ms = sum(
                         max(0, int(result.get("audio_duration_ms", 0) or 0)) for result in pending_audio
                     )
@@ -590,6 +609,25 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     yield from pending_audio
                     return
                 text_turn_state.pending_audio_without_text = pending_audio
+            elif (
+                chunk_key is not None
+                and raw_audio is not None
+                and raw_audio_samples is not None
+                and (raw_audio_samples == 0 or raw_audio_samples == offset_before)
+                and not unit_end_of_turn
+                and not stage_turn_end
+                and not text_turn_state.turn_eos_done
+                and not _bool_metadata(mm_output, (TEXT_WITHOUT_AUDIO_KEY,), default=False)
+            ):
+                # Causal vocoder onset buffering can hold a short first unit's
+                # codec tokens and return 0 audio samples until the next unit
+                # arrives; retain its segment text so it is emitted together
+                # with the synthesized waveform instead of dropping leading text.
+                buffered_text = self.segment_text_delta(request_id, text, turn_id=text_turn_id, chunk_key=chunk_key)
+                if buffered_text:
+                    text_turn_state.pending_text_without_audio += buffered_text
+                if not tts_segment_end:
+                    return
 
         # Terminal text gets the last chance to claim this turn's buffered PCM.
         if unit_end_of_turn and text_turn_state is not None:
@@ -599,6 +637,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             # Venus text also carries delegation control. Deliver it even
             # when a mixed speech unit reaches codec EOS without a waveform.
             delta_text = self.segment_text_delta(request_id, text, turn_id=text_turn_id, chunk_key=chunk_key)
+            if text_turn_state is not None:
+                delta_text = text_turn_state.take_pending_text(delta_text)
             result = runtime_result(
                 stage_role="tts",
                 is_listen=False,
@@ -617,6 +657,9 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 text_turn_state.has_text = True
             yield result
             return
+
+        if unit_end_of_turn and text_turn_state is not None:
+            text_turn_state.pending_text_without_audio = ""
 
         if tts_segment_end:
             terminal_result = runtime_result(
@@ -845,7 +888,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 delta = request_state.stage0_decoder.step(self.tokenizer, token_id) or ""
                 request_state.stage0_decoded_tokens = start + index + 1
             decoded_text.append(delta)
-        special_token_ids = _special_token_ids(mm_output)
+        special_token_ids = _special_token_ids(mm_output, keys=_STAGE0_PROJECTION_KEYS)
         listen_id = special_token_ids.get("listen_token_id")
         terminators = {
             token_id
@@ -1091,51 +1134,95 @@ def _native_decision(
     completion: object,
     mm_output: dict[str, object],
     *,
-    token_ids: list[int],
+    token_ids: list[int] | None = None,
     finished: bool,
 ) -> str | None:
     if not finished:
         return None
     if mm_output.get("duplex_native_decision") == "listen" or mm_output.get("model_listen") is True:
         return "listen"
-    special_token_ids = _special_token_ids(mm_output)
-    listen_id = special_token_ids.get("listen_token_id")
+    listen_id = _lookup_special_token_id(mm_output, "listen_token_id")
     if listen_id is None:
         return None
+    if token_ids is None:
+        token_ids = _completion_token_ids(completion)
+    stop_reason = getattr(completion, "stop_reason", None) if completion is not None else None
+    is_listen_stop = coerce_int(stop_reason) == listen_id or bool(token_ids and token_ids[-1] == listen_id)
+    if not is_listen_stop:
+        return None
+    special_token_ids = _special_token_ids(mm_output, keys=_NATIVE_DECISION_KEYS)
     unit_ids = max(token_ids, _coerce_int_list(getattr(completion, "cumulative_token_ids", None)), key=len)
     if MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids):
         return None
-    stop_reason = getattr(completion, "stop_reason", None) if completion is not None else None
-    if coerce_int(stop_reason) == listen_id:
-        return "listen"
-    return "listen" if token_ids and token_ids[-1] == listen_id else None
+    return "listen"
 
 
-def _special_token_ids(mm_output: dict[str, object]) -> dict[str, int]:
-    sources: list[object] = []
-    raw_special = mm_output.get("special_token_ids")
-    if isinstance(raw_special, dict):
-        sources.append(raw_special)
-    raw_meta = mm_output.get("meta")
-    if isinstance(raw_meta, dict):
-        sources.append(raw_meta)
-    sources.append(
-        {
-            key.removeprefix("meta."): value
-            for key, value in mm_output.items()
-            if isinstance(key, str) and key.startswith("meta.")
-        }
-    )
-    out: dict[str, int] = {}
-    for source in sources:
+_FINAL_STAGE0_LISTEN_KEYS = ("listen_token_id", "turn_eos_token_id")
+_NATIVE_DECISION_KEYS = (*_FINAL_STAGE0_LISTEN_KEYS, "chunk_eos_token_id", "chunk_tts_eos_token_id")
+_STAGE0_PROJECTION_KEYS = (*_NATIVE_DECISION_KEYS, "speak_token_id")
+
+
+def _lookup_special_token_id(mm_output: dict[str, object], key: str) -> int | None:
+    """Return the highest-priority valid ID, falling through invalid overrides."""
+    if not mm_output:
+        return None
+    if key.endswith("_token_id"):
+        flat_key = f"meta.{key}"
+        if flat_key in mm_output:
+            token_id = coerce_int(mm_output[flat_key])
+            if token_id is not None and token_id >= 0:
+                return token_id
+        meta = mm_output.get("meta")
+        if isinstance(meta, dict) and key in meta:
+            token_id = coerce_int(meta[key])
+            if token_id is not None and token_id >= 0:
+                return token_id
+    special = mm_output.get("special_token_ids")
+    if isinstance(special, dict) and key in special:
+        token_id = coerce_int(special[key])
+        if token_id is not None and token_id >= 0:
+            return token_id
+    return None
+
+
+def _special_token_ids(
+    mm_output: dict[str, object],
+    *,
+    keys: tuple[str, ...] | None = None,
+    skip: dict[str, int] | None = None,
+) -> dict[str, int]:
+    if keys is not None:
+        out: dict[str, int] = {}
+        for key in keys:
+            if skip is not None and key in skip:
+                continue
+            token_id = _lookup_special_token_id(mm_output, key)
+            if token_id is not None:
+                out[key] = token_id
+        return out
+    out = {}
+    for source_key in ("special_token_ids", "meta"):
+        source = mm_output.get(source_key)
         if not isinstance(source, dict):
             continue
+        require_suffix = source_key == "meta"
         for key, value in source.items():
-            if not isinstance(key, str):
+            if not isinstance(key, str) or (require_suffix and not key.endswith("_token_id")):
+                continue
+            if skip is not None and key in skip:
                 continue
             token_id = coerce_int(value)
             if token_id is not None and token_id >= 0:
                 out[key] = token_id
+    for key, value in mm_output.items():
+        if not isinstance(key, str) or not key.startswith("meta.") or not key.endswith("_token_id"):
+            continue
+        short_key = key[5:]
+        if skip is not None and short_key in skip:
+            continue
+        token_id = coerce_int(value)
+        if token_id is not None and token_id >= 0:
+            out[short_key] = token_id
     return out
 
 
@@ -1260,18 +1347,19 @@ def _bool_metadata(
     *,
     default: bool,
 ) -> bool:
+    torch_mod = sys.modules.get("torch")
+    tensor_cls = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+
     def coerce(value: object) -> bool | None:
         if value is None:
             return None
         if isinstance(value, bool):
             return value
-        try:
-            import torch
-
-            if isinstance(value, torch.Tensor):
+        if isinstance(tensor_cls, type) and isinstance(value, tensor_cls):
+            try:
                 return bool(value.reshape(-1)[-1].item()) if value.numel() else None
-        except Exception:
-            pass
+            except (AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
+                return None
         if isinstance(value, np.ndarray):
             return bool(value.reshape(-1)[-1].item()) if value.size else None
         if isinstance(value, np.generic):
@@ -1284,12 +1372,17 @@ def _bool_metadata(
 
     meta = mm_output.get("meta")
     for name in names:
-        for key in (name, f"meta.{name}"):
-            result = coerce(mm_output.get(key))
+        if name in mm_output:
+            result = coerce(mm_output[name])
             if result is not None:
                 return result
-        if isinstance(meta, dict):
-            result = coerce(meta.get(name))
+        dotted = f"meta.{name}"
+        if dotted in mm_output:
+            result = coerce(mm_output[dotted])
+            if result is not None:
+                return result
+        if isinstance(meta, dict) and name in meta:
+            result = coerce(meta[name])
             if result is not None:
                 return result
     return default

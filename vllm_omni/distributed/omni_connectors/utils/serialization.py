@@ -93,28 +93,72 @@ class OmniMsgpackEncoder:
             "RequestOutput, and standard Python types (dict, list, str, int, float, bool, None, bytes)."
         )
 
+    _DTYPE_STR_CACHE: dict[torch.dtype, str] = {}
+    _DIRECT_NUMPY_DTYPES = frozenset(
+        (torch.int64, torch.int32, torch.uint8, torch.float32, torch.float16, torch.int16, torch.int8, torch.bool)
+    )
+
     def _encode_tensor(self, tensor: torch.Tensor) -> dict[str, Any]:
         """Encode torch.Tensor to dict."""
+        dtype = tensor.dtype
+        dtype_str = self._DTYPE_STR_CACHE.get(dtype)
+        if dtype_str is None:
+            dtype_str = str(dtype).removeprefix("torch.")
+            self._DTYPE_STR_CACHE[dtype] = dtype_str
+        if tensor.numel() == 0:
+            return {
+                _TENSOR_MARKER: True,
+                "dtype": dtype_str,
+                "shape": list(tensor.shape),
+                "data": b"",
+            }
+        if (
+            not tensor.requires_grad
+            and tensor.device.type == "cpu"
+            and tensor.ndim == 1
+            and tensor.is_contiguous()
+            and dtype in self._DIRECT_NUMPY_DTYPES
+        ):
+            mv = memoryview(tensor.numpy())
+            return {
+                _TENSOR_MARKER: True,
+                "dtype": dtype_str,
+                "shape": [tensor.shape[0]],
+                "data": mv if dtype is torch.uint8 else mv.cast("B"),
+            }
         # Flatten: a contiguous tensor can still have a non-unit last stride
         # beside a size-1 dimension, which view(uint8) rejects. This also
         # covers 0-d tensors; decode restores the shape.
-        t = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+        t = tensor.detach() if tensor.requires_grad else tensor
+        if t.device.type != "cpu":
+            t = t.cpu()
+        if not t.is_contiguous():
+            t = t.contiguous()
+        if t.ndim != 1:
+            t = t.reshape(-1)
         return {
             _TENSOR_MARKER: True,
-            "dtype": str(tensor.dtype).removeprefix("torch."),
+            "dtype": dtype_str,
             "shape": list(tensor.shape),
-            "data": memoryview(t.numpy()),
+            "data": memoryview(t.view(torch.uint8).numpy()),
         }
 
     def _encode_ndarray(self, arr: np.ndarray) -> dict[str, Any]:
         """Encode numpy.ndarray to dict."""
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
+        if not arr.size:
+            raw: bytes | memoryview = b""
+        else:
+            try:
+                raw = memoryview(arr).cast("B")
+            except (TypeError, ValueError):
+                raw = arr.tobytes()
         return {
             _NDARRAY_MARKER: True,
             "dtype": arr.dtype.str,
             "shape": list(arr.shape),
-            "data": arr.tobytes(),
+            "data": raw,
         }
 
     def _encode_pil_image(self, img: Image.Image) -> dict[str, Any]:
@@ -181,6 +225,10 @@ class OmniMsgpackEncoder:
         return result
 
 
+# Scalar types returned verbatim by msgpack.Decoder without post-processing.
+_PASSTHROUGH_SCALAR_TYPES = frozenset((int, float, str, bytes, bool, type(None)))
+
+
 class OmniMsgpackDecoder:
     """
     This implementation is adapted from vLLM’s MsgpackDecoder.
@@ -191,44 +239,81 @@ class OmniMsgpackDecoder:
     TODO: Enable zero-copy support.
     """
 
+    _STR_DTYPE_CACHE: dict[str, torch.dtype] = {}
+    _DIRECT_FROMBUFFER_DTYPES = OmniMsgpackEncoder._DIRECT_NUMPY_DTYPES
+    _OMNI_REQUEST_OUTPUT_FIELDS: frozenset[str] | None = None
+
     def __init__(self):
         self.decoder = msgpack.Decoder()
 
     def decode(self, data: bytes | bytearray | memoryview) -> Any:
         """Decode bytes to object."""
         result = self.decoder.decode(data)
-        return self._post_process(result)
+        return self._post_process_inplace(result)
+
+    def _decode_marked_dict(self, obj: dict[str, Any]) -> Any | None:
+        if obj.get(_TENSOR_MARKER):
+            return self._decode_tensor(obj)
+        if obj.get(_NDARRAY_MARKER):
+            return self._decode_ndarray(obj)
+        if obj.get(_PIL_IMAGE_MARKER):
+            return self._decode_pil_image(obj)
+        return None
+
+    def _reconstruct_output_dict(self, obj: dict[str, Any]) -> Any:
+        # Check OmniRequestOutput before RequestOutput since it shares fields.
+        if "finished" in obj and self._is_omni_request_output(obj):
+            return self._decode_omni_request_output(obj)
+        if "outputs" in obj and _REQUEST_OUTPUT_KEYS.issubset(obj.keys()):
+            return self._decode_request_output(obj)
+        if "token_ids" in obj and _COMPLETION_OUTPUT_KEYS.issubset(obj.keys()):
+            return self._decode_completion_output(obj)
+        return obj
+
+    def _post_process_inplace(self, obj: Any) -> Any:
+        """Recursively restore encoded markers in place on a freshly decoded msgpack graph."""
+        if type(obj) in _PASSTHROUGH_SCALAR_TYPES:
+            return obj
+
+        if type(obj) is dict:
+            marked = self._decode_marked_dict(obj)
+            if marked is not None:
+                return marked
+
+            for k, v in obj.items():
+                if type(v) not in _PASSTHROUGH_SCALAR_TYPES:
+                    new_v = self._post_process_inplace(v)
+                    if new_v is not v:
+                        obj[k] = new_v
+
+            return self._reconstruct_output_dict(obj)
+
+        if type(obj) is list:
+            for i, item in enumerate(obj):
+                if type(item) not in _PASSTHROUGH_SCALAR_TYPES:
+                    new_item = self._post_process_inplace(item)
+                    if new_item is not item:
+                        obj[i] = new_item
+            return obj
+
+        return self._post_process(obj)
 
     def _post_process(self, obj: Any) -> Any:
         """Recursively restore tensor/ndarray/image/RequestOutput/OmniRequestOutput from their dict representations."""
+        if type(obj) in _PASSTHROUGH_SCALAR_TYPES:
+            return obj
+
         if isinstance(obj, dict):
-            # Check for type markers first
-            if obj.get(_TENSOR_MARKER):
-                return self._decode_tensor(obj)
-            if obj.get(_NDARRAY_MARKER):
-                return self._decode_ndarray(obj)
-            if obj.get(_PIL_IMAGE_MARKER):
-                return self._decode_pil_image(obj)
+            marked = self._decode_marked_dict(obj)
+            if marked is not None:
+                return marked
 
-            # Process values recursively first
             processed = {k: self._post_process(v) for k, v in obj.items()}
-
-            # Check if this looks like an OmniRequestOutput (check before RequestOutput
-            # since OmniRequestOutput may also have some RequestOutput-like fields)
-            if self._is_omni_request_output(processed):
-                return self._decode_omni_request_output(processed)
-
-            # Check if this looks like a RequestOutput
-            if _REQUEST_OUTPUT_KEYS.issubset(processed.keys()):
-                return self._decode_request_output(processed)
-
-            # Check if this looks like a CompletionOutput
-            if _COMPLETION_OUTPUT_KEYS.issubset(processed.keys()):
-                return self._decode_completion_output(processed)
-
-            return processed
+            return self._reconstruct_output_dict(processed)
 
         if isinstance(obj, list):
+            if type(obj) is list and all(type(item) in _PASSTHROUGH_SCALAR_TYPES for item in obj):
+                return obj.copy()
             return [self._post_process(item) for item in obj]
 
         if isinstance(obj, tuple):
@@ -270,7 +355,10 @@ class OmniMsgpackDecoder:
         # Legacy wire format (pre-inheritance): the stage output was nested
         # under "request_output". Merge its content into the new object.
         legacy_inner = data.pop("request_output", None)
-        field_names = {f.name for f in fields(OmniRequestOutput)}
+        field_names = self._OMNI_REQUEST_OUTPUT_FIELDS
+        if field_names is None:
+            field_names = frozenset(f.name for f in fields(OmniRequestOutput))
+            type(self)._OMNI_REQUEST_OUTPUT_FIELDS = field_names
         known = {k: v for k, v in data.items() if k in field_names}
         try:
             out = OmniRequestOutput(**known)
@@ -288,11 +376,17 @@ class OmniMsgpackDecoder:
         shape = obj["shape"]
         data = obj["data"]
 
-        torch_dtype = getattr(torch, dtype_str)
+        torch_dtype = self._STR_DTYPE_CACHE.get(dtype_str)
+        if torch_dtype is None:
+            torch_dtype = getattr(torch, dtype_str)
+            self._STR_DTYPE_CACHE[dtype_str] = torch_dtype
         if not data:
-            return torch.empty(shape, dtype=torch_dtype)
+            return torch.empty(shape, dtype=torch_dtype, device="cpu")
 
         buffer = bytearray(data) if isinstance(data, (bytes, memoryview)) else data
+        if torch_dtype in self._DIRECT_FROMBUFFER_DTYPES:
+            arr = torch.frombuffer(buffer, dtype=torch_dtype)
+            return arr if (len(shape) == 1 and arr.shape[0] == shape[0]) else arr.reshape(shape)
         arr = torch.frombuffer(buffer, dtype=torch.uint8)
         return arr.view(torch_dtype).reshape(shape)
 

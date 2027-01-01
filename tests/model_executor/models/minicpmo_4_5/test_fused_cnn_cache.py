@@ -47,14 +47,23 @@ def test_cnn_cache_graph_replay_matches_gather_and_preserves_inputs(dtype, shape
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA required")
-def test_all_layer_cnn_caches_obey_strides_lengths_and_replay():
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_all_layer_cnn_caches_obey_strides_lengths_and_replay(dtype):
     from vllm_omni.model_executor.models.minicpmo_4_5.ops.fused_cnn_cache import update_layer_cnn_caches
 
     depth, rows, width, frames = 3, 4, 2, 16
-    first = torch.randn(depth, rows, frames + width, 29, device="cuda", dtype=torch.float16)
-    second = torch.randn(depth, rows, frames + width, 37, device="cuda", dtype=torch.float16)
+    first = torch.randn(depth, rows, frames + width, 29, device="cuda", dtype=dtype)
+    second = torch.randn(depth, rows, frames + width, 37, device="cuda", dtype=dtype)
     lengths = torch.tensor([1, 4, 12, 16], device="cuda")
     out = first.new_empty((depth, rows, 66, 2 * width))[..., ::2]
+    # The fused Triton store would otherwise silently cast to the output dtype.
+    other_dtype = torch.float16 if dtype == torch.float32 else torch.float32
+    with pytest.raises(ValueError, match="share a dtype"):
+        update_layer_cnn_caches(first, second, lengths, torch.empty_like(out, dtype=other_dtype))
+    with pytest.raises(ValueError, match="shapes"):
+        update_layer_cnn_caches(first, second, lengths, out[:, :, :-1])
+    with pytest.raises(ValueError, match="one integer per row"):
+        update_layer_cnn_caches(first, second, lengths[:-1], out)
     update_layer_cnn_caches(first, second, lengths, out)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -63,6 +72,10 @@ def test_all_layer_cnn_caches_obey_strides_lengths_and_replay():
         lengths.copy_(torch.tensor(offsets, device="cuda"))
         first.add_(0.25)
         graph.replay()
+        reference = torch.empty_like(out)
+        for layer in range(depth):
+            update_cnn_cache(first[layer], second[layer], lengths, reference[layer])
+        torch.testing.assert_close(out, reference, rtol=0, atol=0)
         for layer in range(depth):
             for row, n in enumerate(offsets):
                 expected = torch.cat((first[layer, row, n : n + width], second[layer, row, n : n + width]), dim=-1).T

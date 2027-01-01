@@ -4,6 +4,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_omni.utils.seeded_exponential import torch_exponential_noise, torch_exponential_policy
+
 
 @triton.jit(do_not_specialize=["k"])
 def _build_sorted_logits(
@@ -46,6 +48,8 @@ def _mask_nucleus(logits, thresholds, ordered, cumulative, invalid, tail, vocab:
 
 
 def filter_codec_nucleus(logits: torch.Tensor, k: int, p: float) -> torch.Tensor:
+    if not logits.is_contiguous():
+        raise ValueError("filter_codec_nucleus requires contiguous logits")
     rows, vocab = logits.shape
     if not 0 < k <= vocab:
         raise ValueError("k must fit the codec vocabulary")
@@ -54,9 +58,10 @@ def filter_codec_nucleus(logits: torch.Tensor, k: int, p: float) -> torch.Tensor
     invalid = torch.empty(rows, device=logits.device, dtype=torch.bool)
     block = triton.next_power_of_2(vocab)
     top_width = min(block, max(32, triton.next_power_of_2(k)))
-    _build_sorted_logits[(rows,)](logits, thresholds, ordered, invalid, vocab, k, block, top_width, num_warps=8)
-    cumulative = ordered.softmax(-1).cumsum(-1)
-    _mask_nucleus[(rows,)](logits, thresholds, ordered, cumulative, invalid, 1.0 - p, vocab, block, num_warps=8)
+    with torch.accelerator.device_index(logits.device.index):
+        _build_sorted_logits[(rows,)](logits, thresholds, ordered, invalid, vocab, k, block, top_width, num_warps=8)
+        cumulative = ordered.softmax(-1).cumsum(-1)
+        _mask_nucleus[(rows,)](logits, thresholds, ordered, cumulative, invalid, 1.0 - p, vocab, block, num_warps=8)
     return logits
 
 
@@ -75,7 +80,133 @@ def _draw_frame_noise(probabilities, noise, cursor, output, vocab: tl.constexpr,
 
 
 def draw_frame_noise(probabilities: torch.Tensor, noise: torch.Tensor, cursor: torch.Tensor) -> torch.Tensor:
+    if not probabilities.is_contiguous() or not noise.is_contiguous():
+        raise ValueError("draw_frame_noise requires contiguous tensors")
     rows, vocab = probabilities.shape
     output = torch.empty(rows, device=probabilities.device, dtype=torch.long)
-    _draw_frame_noise[(rows,)](probabilities, noise, cursor, output, vocab, triton.next_power_of_2(vocab), num_warps=8)
+    with torch.accelerator.device_index(probabilities.device.index):
+        _draw_frame_noise[(rows,)](
+            probabilities, noise, cursor, output, vocab, triton.next_power_of_2(vocab), num_warps=8
+        )
+    return output
+
+
+@triton.jit(do_not_specialize=["threads", "step_inc", "static_frame"])
+def _fused_softmax_philox_draw_kernel(
+    logits_ptr,
+    seeds_ptr,
+    offsets_ptr,
+    cursor_ptr,
+    output_ptr,
+    best_ptr,
+    threads,
+    step_inc,
+    static_frame,
+    has_cursor: tl.constexpr,
+    has_out_best: tl.constexpr,
+    vocab: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    ids = tl.arange(0, block)
+    valid = ids < vocab
+    values = tl.load(logits_ptr + row * vocab + ids, valid, -float("inf"))
+
+    has_nan_or_pos_inf = tl.sum((valid & ((values != values) | (values == float("inf")))).to(tl.int32), 0) > 0
+    row_max = tl.max(values, 0)
+    has_invalid = has_nan_or_pos_inf | (row_max == -float("inf"))
+
+    exps = tl.where(valid, tl.extra.cuda.libdevice.exp(values - row_max), 0.0)
+    prob = tl.div_rn(exps, tl.sum(exps, 0))
+
+    frame = (tl.load(cursor_ptr) if has_cursor else static_frame).to(tl.uint64)
+    seed = tl.load(seeds_ptr + row).to(tl.uint64)
+    offset = tl.load(offsets_ptr + row).to(tl.uint64) + frame * step_inc.to(tl.uint64)
+    sample = torch_exponential_noise(seed, offset, ids, threads)
+
+    scores = tl.div_rn(prob, sample)
+    nan_index = tl.min(tl.where(valid & (scores != scores), ids, vocab), 0)
+    maximum = tl.max(tl.where(valid & (scores == scores), scores, -float("inf")), 0)
+    winner = tl.min(tl.where(valid & (scores == maximum), ids, vocab), 0)
+    selected = tl.where(nan_index < vocab, nan_index, winner)
+    tl.store(output_ptr + row, tl.where(has_invalid, 0, selected).to(tl.int64))
+    if has_out_best:
+        best_val = tl.where(has_invalid | (nan_index < vocab), float("nan"), maximum)
+        tl.store(best_ptr + row, best_val.to(tl.float32))
+
+
+def fused_softmax_philox_draw(
+    logits: torch.Tensor,
+    rng_state: torch.Tensor,
+    *,
+    cursor: torch.Tensor | None = None,
+    frame: int = 0,
+    out_best: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-kernel 0-ULP unfiltered softmax + on-the-fly Philox exponential draw."""
+    if (
+        logits.ndim != 2
+        or not logits.is_cuda
+        or torch.version.hip is not None
+        or logits.dtype != torch.float32
+        or not logits.is_contiguous()
+    ):
+        raise ValueError("logits must be a contiguous CUDA float32 matrix")
+    rows, vocab = int(logits.shape[0]), int(logits.shape[1])
+    if (
+        rng_state.shape != (2, rows)
+        or rng_state.dtype != torch.int64
+        or not rng_state.is_cuda
+        or rng_state.device != logits.device
+        or not rng_state.is_contiguous()
+    ):
+        raise ValueError(
+            f"rng_state must be contiguous CUDA int64 on {logits.device} with shape (2, {rows}), "
+            f"got shape={tuple(rng_state.shape)}, device={rng_state.device}, contiguous={rng_state.is_contiguous()}"
+        )
+    if cursor is not None and (
+        cursor.numel() != 1
+        or cursor.dtype != torch.int64
+        or not cursor.is_cuda
+        or cursor.device != logits.device
+        or not cursor.is_contiguous()
+    ):
+        raise ValueError(f"cursor must be a contiguous CUDA int64 scalar on {logits.device}")
+    if out_best is not None and (
+        out_best.shape != (rows,)
+        or out_best.dtype != torch.float32
+        or not out_best.is_cuda
+        or out_best.device != logits.device
+        or not out_best.is_contiguous()
+    ):
+        raise ValueError(
+            f"out_best must be contiguous CUDA float32 on {logits.device} with shape ({rows},), "
+            f"got shape={tuple(out_best.shape)}, dtype={out_best.dtype}, device={out_best.device}"
+        )
+    if rows == 0:
+        return torch.empty(0, device=logits.device, dtype=torch.long)
+    threads, step_inc = torch_exponential_policy(vocab, logits.device)
+    output = torch.empty(rows, device=logits.device, dtype=torch.long)
+    block = triton.next_power_of_2(vocab)
+    seeds = rng_state[0]
+    offsets = rng_state[1]
+    cursor_arg = cursor if cursor is not None else seeds
+    best_arg = out_best if out_best is not None else logits
+    with torch.accelerator.device_index(logits.device.index):
+        _fused_softmax_philox_draw_kernel[(rows,)](
+            logits,
+            seeds,
+            offsets,
+            cursor_arg,
+            output,
+            best_arg,
+            int(threads),
+            int(step_inc),
+            int(frame),
+            has_cursor=cursor is not None,
+            has_out_best=out_best is not None,
+            vocab=vocab,
+            block=block,
+            num_warps=8,
+        )
     return output

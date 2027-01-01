@@ -33,6 +33,14 @@ def _to_cpu(x: Any) -> Any:
     """Move a tensor to CPU; pass through non-tensors unchanged."""
     if isinstance(x, torch.Tensor):
         try:
+            if (
+                type(x) is torch.Tensor
+                and x.device.type == "cpu"
+                and not x.requires_grad
+                and x.is_contiguous()
+                and torch.autograd.forward_ad.unpack_dual(x).tangent is None
+            ):
+                return x
             return x.detach().to("cpu", non_blocking=True).contiguous()
         except (RuntimeError, AttributeError):
             return x

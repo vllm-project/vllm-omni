@@ -14,6 +14,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.dit_fused import (
     tiled_attention_supported,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import _stage_matmul_policy
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
 
@@ -73,6 +74,33 @@ def test_fused_body_matches_ragged_body(device: str) -> None:
     actual = _run(blocks_forward_chunk_fused, estimator, rows=4, frames=6, cached=5, lengths=[6, 4])
     for want, got in zip(expected, actual, strict=True):
         torch.testing.assert_close(got, want, rtol=1e-4, atol=2e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA required")
+@_stage_matmul_policy("off")
+def test_fp32_staged_histories_match_per_layer_bitwise(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import dit_fused
+
+    estimator = _upstream_dit("cuda").float()
+    settings = dict(rows=4, frames=6, cached=5, lengths=[6, 4])
+    updates = []
+    update = dit_fused.update_layer_cnn_caches
+
+    def record_update(first, second, lengths, out):
+        updates.append((first.dtype, second.dtype))
+        return update(first, second, lengths, out)
+
+    def stacked(model, inputs, time, mask, cnn, *args):
+        return blocks_forward_chunk_fused(model, inputs, time, mask, torch.stack(cnn), *args)
+
+    monkeypatch.setattr(dit_fused, "update_layer_cnn_caches", record_update)
+    # A list keeps the per-layer implementation used before FP32 staging.
+    expected = _run(blocks_forward_chunk_fused, estimator, **settings)  # type: ignore[arg-type]
+    assert not updates
+    actual = _run(stacked, estimator, **settings)  # type: ignore[arg-type]
+    assert updates == [(torch.float32, torch.float32)]
+    for want, got in zip(expected, actual, strict=True):
+        assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))
 
 
 def test_unsupported_estimator_is_refused() -> None:

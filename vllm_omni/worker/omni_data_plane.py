@@ -238,6 +238,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         if max_pending_batches <= 0:
             raise ValueError("max_pending_batches must be positive")
         self._native_output_queue: Queue[_NativeOutputBatch | object] = Queue(maxsize=max_pending_batches)
+        self._native_complete_lock = threading.Lock()
         self._native_output_error_lock = threading.Lock()
         self._native_output_error: BaseException | None = None
         self._connector_send_error_sink = self._record_output_error
@@ -276,14 +277,15 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 if self._native_output_error is not None:
                     continue
                 assert isinstance(batch, _NativeOutputBatch)
-                self.complete_outputs(
-                    req_ids=batch.req_ids,
-                    inter_stage_outputs=batch.inter_stage_outputs,
-                    sampled_token_ids=batch.sampled_token_ids,
-                    perf_chunks=batch.perf_chunks,
-                    full_payload_token_ranges=batch.full_payload_token_ranges,
-                    full_payload_prefix_cache_keys=batch.full_payload_prefix_cache_keys,
-                )
+                with self._native_complete_lock:
+                    self.complete_outputs(
+                        req_ids=batch.req_ids,
+                        inter_stage_outputs=batch.inter_stage_outputs,
+                        sampled_token_ids=batch.sampled_token_ids,
+                        perf_chunks=batch.perf_chunks,
+                        full_payload_token_ranges=batch.full_payload_token_ranges,
+                        full_payload_prefix_cache_keys=batch.full_payload_prefix_cache_keys,
+                    )
             except BaseException as error:
                 self._record_output_error(error)
             finally:
@@ -291,6 +293,22 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def publish_output(self, output: OmniModelRunnerOutput) -> None:
         """Enqueue a materialized batch and remove transported output aliases."""
+        self._publish_output(output, inline_complete=False)
+
+    def publish_output_inline(self, output: OmniModelRunnerOutput) -> None:
+        """Complete a materialized batch inline on the caller's background worker when safe."""
+        self._publish_output(output, inline_complete=True)
+
+    def _is_local_atomic_shm_sender(self) -> bool:
+        """True when outgoing transfers use the local atomic SharedMemoryConnector."""
+        connector = getattr(self, "_omni_connector", None)
+        if connector is None or not getattr(connector, "_atomic_dir", None):
+            return False
+        from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+        return type(connector) is SharedMemoryConnector and "put" not in vars(connector)
+
+    def _publish_output(self, output: OmniModelRunnerOutput, *, inline_complete: bool) -> None:
         inter_stage_outputs = getattr(output, "inter_stage_outputs", None)
         req_ids = list(output.req_ids)
         sampled = getattr(output, "sampled_token_ids", None)
@@ -313,14 +331,58 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             sampled = [sampled[index] for index in eligible] if sampled is not None else None
         else:
             queued_payloads = inter_stage_outputs
-        self.enqueue_outputs(
-            req_ids=req_ids,
-            inter_stage_outputs=queued_payloads,
-            sampled_token_ids=sampled,
-            perf_chunks=output._duplex_perf_chunks,
-            full_payload_token_ranges=getattr(output, "full_payload_token_ranges", None),
-            full_payload_prefix_cache_keys=getattr(output, "full_payload_prefix_cache_keys", None),
-        )
+        full_ranges = getattr(output, "full_payload_token_ranges", None)
+        full_prefix_keys = getattr(output, "full_payload_prefix_cache_keys", None)
+        completed_inline = False
+        if (
+            inline_complete
+            and req_ids
+            and not getattr(self, "_native_resumable", False)
+            and getattr(self.enqueue_outputs, "__func__", None) is OmniRunnerDataPlane.enqueue_outputs
+            and getattr(self, "_native_complete_lock", None) is not None
+            and hasattr(self, "_native_output_queue")
+            and (not self._can_send or self._is_local_atomic_shm_sender())
+        ):
+            self._raise_output_error()
+            if self._native_output_closed:
+                raise RuntimeError("native output worker is closed")
+            queue = self._native_output_queue
+            with self._native_complete_lock:
+                run_inline = False
+                with queue.all_tasks_done:
+                    if queue.unfinished_tasks == 0 and not self._native_output_closed:
+                        queue.unfinished_tasks += 1
+                        run_inline = True
+                if run_inline:
+                    try:
+                        if self._native_output_error is None:
+                            self.complete_outputs(
+                                req_ids=req_ids,
+                                inter_stage_outputs=queued_payloads,
+                                sampled_token_ids=sampled,
+                                perf_chunks=output._duplex_perf_chunks,
+                                full_payload_token_ranges=(dict(full_ranges) if full_ranges is not None else None),
+                                full_payload_prefix_cache_keys=(
+                                    {req_id: frozenset(keys) for req_id, keys in full_prefix_keys.items()}
+                                    if full_prefix_keys is not None
+                                    else None
+                                ),
+                            )
+                    except BaseException as error:
+                        self._record_output_error(error)
+                    finally:
+                        queue.task_done()
+                    self._raise_output_error()
+                    completed_inline = True
+        if not completed_inline:
+            self.enqueue_outputs(
+                req_ids=req_ids,
+                inter_stage_outputs=queued_payloads,
+                sampled_token_ids=sampled,
+                perf_chunks=output._duplex_perf_chunks,
+                full_payload_token_ranges=full_ranges,
+                full_payload_prefix_cache_keys=full_prefix_keys,
+            )
         # Clear only after enqueueing succeeds: the queue retains the payload.
         # Keep independent pooling results and inline output without a send path.
         if inter_stage_outputs is not None and output.pooler_output is inter_stage_outputs and self._can_send:
@@ -520,12 +582,36 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Deliver pending spans in scheduler order, before registering the next prompt."""
         self._raise_output_error()
         with self._native_output_lock:
+            batch_entries: list[tuple[Any, Any | None]] = []
+            batch_req_ids: set[str] = set()
+            batch_seg_finished_ext_ids: list[str] = []
+            batch_req_finished_ids: list[str] = []
+
+            def flush_batch() -> None:
+                if batch_entries:
+                    entries = list(batch_entries)
+                    batch_entries.clear()
+                    self._send_chunk_entries(entries)
+                if batch_seg_finished_ext_ids:
+                    for ext_id in batch_seg_finished_ext_ids:
+                        self._code_prompt_token_ids.pop(ext_id, None)
+                        self._ramp_chunk_count.pop(ext_id, None)
+                    batch_seg_finished_ext_ids.clear()
+                if batch_req_finished_ids:
+                    finished = list(batch_req_finished_ids)
+                    batch_req_finished_ids.clear()
+                    self._cleanup_finished_entries(finished)
+                batch_req_ids.clear()
+
             for commit in commits:
+                if commit.request_id in batch_req_ids:
+                    flush_batch()
                 state = self._native_requests.get(commit.request_id)
                 pending = self._uncommitted_payloads.get(commit.request_id)
                 if state is None or pending is None:
                     continue
                 if not pending:
+                    flush_batch()
                     raise RuntimeError(f"Missing resumable output for {commit.request_id}")
                 payload = pending.popleft()
                 pending_perf = getattr(self, "_uncommitted_perf_chunks", {}).get(commit.request_id)
@@ -544,15 +630,17 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                         perf_chunk=perf_chunk,
                     )
                     snapshot.is_segment_finished = commit.segment_finished
-                    self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
+                    batch_entries.append((snapshot, unflatten_payload(payload) if payload is not None else None))
+                    batch_req_ids.add(commit.request_id)
                 if commit.segment_finished:
-                    ext_id = state.external_req_id
-                    self._code_prompt_token_ids.pop(ext_id, None)
-                    self._ramp_chunk_count.pop(ext_id, None)
+                    batch_seg_finished_ext_ids.append(state.external_req_id)
                     state.output_token_ids.clear()
+                    batch_req_ids.add(commit.request_id)
                 if commit.request_finished:
                     self._native_terminal_pending.discard(commit.request_id)
-                    self._cleanup_finished_entries([commit.request_id])
+                    batch_req_finished_ids.append(commit.request_id)
+                    batch_req_ids.add(commit.request_id)
+            flush_batch()
 
     def reserve_outputs(self, req_ids: list[str]) -> None:
         """Keep request state alive until deferred runner outputs are consumed."""
