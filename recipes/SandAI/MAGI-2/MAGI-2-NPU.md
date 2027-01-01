@@ -19,6 +19,69 @@ These combinations still need end-to-end validation. Start with the
 [asynchronous text request](MAGI-2-requests.md#text) and
 [download the result](MAGI-2-requests.md#poll-and-download).
 
+## ModelSlim checkpoints
+
+For pre-quantized weights on Ascend 950, use a build with
+`Magi2VideoPipeline` and MindIE-SD support for D512 MX MHMoE and RainFusion.
+[Mount the export](#mount-the-checkpoint) at `/models/MAGI-2` in place of the
+BF16 checkpoint. Both `base/` and `text_encoder/` should contain
+`quant_model_description.json`, `quant_model_weights.safetensors.index.json`
+and the indexed shards. Keep the tokenizer, processor, codecs and
+`base/audio_latent_stats.safetensors`.
+
+Omit `--diffusion-quantization-config` for automatic detection. The export
+must use groups of 32. Routed experts can use W8A8 MXFP8 or W4A4 MXFP4.
+Attention, shared and modality experts and the quantized text projections
+use MXFP8 in both cases. The flags below can also check the export against
+an explicit configuration.
+
+Each worker assembles its local expert banks, attention projections and
+E8M0 scales once on CPU during initialization. Rank-local DLO then packs
+the buffers in pinned host memory for asynchronous layerwise prefetch.
+Budget pinned memory for the full local shard. Keep `pin_cpu_memory=true`
+and `--dlo-no-use-allgather`. Omit `magi2_dlo_cache_gib` and
+`magi2_dlo_retain_resident`. Disable HSDP, weight broadcast and LoRA.
+
+### Offline MX with sparse attention
+
+Run this command inside the container. Keep `--dtype bfloat16` and use TP1
+for the quantized text encoder. RainFusion precision is independent of the
+checkpoint format.
+
+```bash
+export MODEL_PATH=/models/MAGI-2
+
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+VLLM_TARGET_DEVICE=npu \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=7200 \
+VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200 \
+VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=7200 \
+vllm serve "$MODEL_PATH" \
+  --omni \
+  --model-class-name Magi2VideoPipeline \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --max-num-seqs 1 \
+  --num-gpus 8 \
+  --dtype bfloat16 \
+  --diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"precision":"mix","sparsity":0.8,"dense_steps":[0,1,14,15]}}}' \
+  --enforce-eager \
+  --tensor-parallel-size 1 \
+  --ulysses-degree 8 \
+  --ring-degree 1 \
+  --text-encoder-tp-size 1 \
+  --vae-patch-parallel-size 8 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --enable-distributed-layerwise-offload \
+  --dlo-no-use-allgather \
+  --dlo-resident-layers 0 \
+  --init-timeout 7200 \
+  --stage-init-timeout 7200
+```
+
 ## Builds with Magi2BasePipeline
 
 The rest of this guide applies to [MAGI-2](https://huggingface.co/sand-ai/MAGI-2)

@@ -963,3 +963,29 @@ def test_video_to_host_keeps_reference_truncation_and_tail(frames, tail):
     assert result.flags.c_contiguous
     if tail:
         np.testing.assert_array_equal(result[-1], result[-2])
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_quantized_checkpoint_root_and_component_policy(tmp_path, bits, monkeypatch):
+    from vllm_omni.diffusion.models.magi2 import weight_loading
+    from vllm_omni.diffusion.models.magi2.weight_loading import resolve_mxfp_bits, resolve_mxfp_config
+
+    monkeypatch.setattr(weight_loading.current_omni_platform, "is_npu", lambda: True)
+    _checkpoint_tree(tmp_path, skip=("base/model.safetensors.index.json",))
+    base = tmp_path / "base"
+    description = {"group_size": 32, "model_quant_type": f"W{bits}A{bits}_MXFP{bits}"}
+    (base / "quant_model_description.json").write_text(json.dumps(description))
+    with pytest.raises(ValueError, match="quant_model_weights"):
+        _resolve_checkpoint_root(str(tmp_path))
+    (base / "quant_model_weights.safetensors.index.json").touch()
+    assert _resolve_checkpoint_root(str(tmp_path)) == str(tmp_path.resolve())
+    assert resolve_mxfp_bits(base, None) == bits
+    requested = resolve_mxfp_config(None, bits)
+    assert resolve_mxfp_bits(base, requested) == bits
+    assert Magi2VideoPipeline.supports_cpu_load_with_online_quantization(requested, torch.device("cpu"))
+    with pytest.raises(ValueError, match="quant_method"):
+        resolve_mxfp_bits(base, resolve_mxfp_config(None, 12 - bits))
+    description["group_size"] = 64
+    (base / "quant_model_description.json").write_text(json.dumps(description))
+    with pytest.raises(ValueError, match="group_size"):
+        resolve_mxfp_bits(base, None)

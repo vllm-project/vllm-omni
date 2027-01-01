@@ -24,10 +24,12 @@ interchangeable.
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 from contextlib import contextmanager
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -36,6 +38,10 @@ from PIL import Image
 from vllm_omni.errors import OmniClientError
 
 from .references import MAX_REFERENCE_SECONDS, ffmpeg_exe, load_image, media_seconds, video_size
+from .weight_loading import MX_DESCRIPTION, iter_mx_tensors, mxfp8_linear, resolve_mxfp_config
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
 RULES = (
@@ -133,6 +139,65 @@ def _find(ids: list[int], needle: list[int], after: int = 0) -> int:
     raise ValueError(f"missing Qwen marker {needle}")
 
 
+_MXFP8 = "W8A8_MXFP8"
+_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+class _MXFP8Linear(nn.Module):
+    """Keep the serialized projection and its E8M0 scales together during CPU staging."""
+
+    def __init__(self, linear: nn.Linear) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty_like(linear.weight, dtype=torch.float8_e4m3fn), requires_grad=False)
+        self.bias = linear.bias
+        shape = (linear.out_features, linear.in_features // 32)
+        self.register_buffer("weight_scale", self.weight.new_empty(shape, dtype=torch.uint8))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return mxfp8_linear(x, self.weight, self.weight_scale, self.bias)
+
+
+def _load_mxfp8_projections(model: nn.Module, root: Path, description: dict) -> None:
+    converted = False
+    for name, layer in model.named_modules():
+        if isinstance(layer, nn.Linear) and description.get(f"model.{name}.weight") == _MXFP8:
+            if layer.in_features % 32 or description.get(f"model.{name}.weight_scale") != _MXFP8:
+                raise ValueError(f"Invalid MAGI-2 text encoder MXFP8 scale metadata for {name}")
+            model.set_submodule(name, _MXFP8Linear(layer))
+            converted = True
+    if not converted:
+        raise ValueError("MAGI-2 text encoder has no MXFP8 projections in its retained layers")
+
+    # Only load retained decoder layers and the vision tower. The export also
+    # contains the language-model head, which Qwen3_5Model does not use.
+    state = model.state_dict()
+    for key, tensor in iter_mx_tensors(root, (f"model.{name}" for name in state)):
+        name = key.removeprefix("model.")
+        dtype = state[name].dtype
+        if tensor.dtype != dtype and (tensor.dtype not in _FLOAT_DTYPES or dtype not in _FLOAT_DTYPES):
+            raise ValueError(f"Expected {dtype} for MAGI-2 text encoder {name}, got {tensor.dtype}")
+        state[name] = tensor.to(dtype=dtype)
+    model.load_state_dict(state, assign=True)
+
+
+def _load_mxfp8_text_model(root: Path, dtype: torch.dtype, requested: QuantizationConfig | None) -> nn.Module:
+    from accelerate import init_empty_weights
+    from transformers import AutoModel, Qwen3_5Config
+
+    description = json.loads((root / MX_DESCRIPTION).read_text())
+    if description.get("model_quant_type") != _MXFP8 or description.get("group_size") != 32:
+        raise ValueError("MAGI-2 text encoder requires W8A8_MXFP8 with group_size=32")
+    resolve_mxfp_config(requested, 8)
+    config = Qwen3_5Config.from_pretrained(root, local_files_only=True)
+    # Keep non-persistent buffers (including RoPE) on CPU. Only parameters
+    # start on meta, so the BF16 version of this 27B model is never allocated.
+    with init_empty_weights(include_buffers=False):
+        model = AutoModel.from_config(config, dtype=dtype, attn_implementation="sdpa")
+    del model.language_model.layers[FEATURE_LAYER + 1 :]
+    _load_mxfp8_projections(model, root, description)
+    return model
+
+
 class Magi2TextEncoder(nn.Module):
     """Qwen3.5 features of the prompt, read with the reference media in context.
 
@@ -146,6 +211,7 @@ class Magi2TextEncoder(nn.Module):
         *,
         dtype: torch.dtype = torch.bfloat16,
         local_files_only: bool = True,
+        quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__()
         from transformers import AutoProcessor, Qwen3_5Model
@@ -156,19 +222,22 @@ class Magi2TextEncoder(nn.Module):
             self.processor.chat_template = self.processor.tokenizer.chat_template
         if not self.processor.chat_template:
             raise ValueError("MAGI-2 requires a Qwen3.5 chat template on the processor or tokenizer")
-        self.model = Qwen3_5Model.from_pretrained(
-            model_path,
-            dtype=dtype,
-            attn_implementation="sdpa",
-            local_files_only=local_files_only,
-        )
+        if (Path(model_path) / MX_DESCRIPTION).is_file():
+            self.model = _load_mxfp8_text_model(Path(model_path), dtype, quant_config)
+        else:
+            self.model = Qwen3_5Model.from_pretrained(
+                model_path,
+                dtype=dtype,
+                attn_implementation="sdpa",
+                local_files_only=local_files_only,
+            )
+            del self.model.language_model.layers[FEATURE_LAYER + 1 :]
         text = self.model.config.text_config
         if text.num_hidden_layers != NUM_DECODER_LAYERS or text.hidden_size != FEATURE_DIM:
             raise ValueError(
                 "the MAGI-2 text encoder must be Qwen3.5-27B: "
                 f"{NUM_DECODER_LAYERS} decoder layers of width {FEATURE_DIM}"
             )
-        del self.model.language_model.layers[FEATURE_LAYER + 1 :]
         self.model.eval().requires_grad_(False)
 
     @property

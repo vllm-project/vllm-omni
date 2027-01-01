@@ -54,6 +54,17 @@ def _quantize_mx(tile: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, 
         scale[mask] = 1
 
 
+def allocate_experts(count: int, outputs: int, width: int, *, fp4: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate the final D512 operand and E8M0 scale for either checkpoint format."""
+    if width % _MX_GROUP_SIZE:
+        raise ValueError(f"MAGI-2 MX requires K divisible by {_MX_GROUP_SIZE}")
+    # DLO rebinds the buffers outside inference mode. Keep normal tensor version counters.
+    with torch.inference_mode(False):
+        weight = torch.empty(count, outputs, width // (2 if fp4 else 1), dtype=torch.uint8, device="cpu")
+        scale = torch.empty(count, outputs, width // _MX_GROUP_SIZE, dtype=torch.uint8, device="cpu")
+    return weight, scale
+
+
 @torch.no_grad()
 def _pack_experts(layer: Magi2MoELayer, name: str, *sources: torch.Tensor, fp4: bool = False) -> None:
     """Write each source into its final expert range without a BF16 stack."""
@@ -63,9 +74,7 @@ def _pack_experts(layer: Magi2MoELayer, name: str, *sources: torch.Tensor, fp4: 
     ):
         raise ValueError(f"MAGI-2 {name} requires matching BF16 CPU matrices with K divisible by {_MX_GROUP_SIZE}")
     count = sum(len(x) for x in sources)
-    with torch.inference_mode(False):
-        weight = torch.empty(count, outputs, width // (2 if fp4 else 1), dtype=torch.uint8, device="cpu")
-        scale = torch.empty(count, outputs, width // _MX_GROUP_SIZE, dtype=torch.uint8, device="cpu")
+    weight, scale = allocate_experts(count, outputs, width, fp4=fp4)
     offset = 0
     for source in sources:
         for tile in source.split(_EXPERT_LOAD_BATCH_SIZE):
