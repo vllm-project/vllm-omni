@@ -218,12 +218,16 @@ class ViduS3DenseBackbone(nn.Module):
         projections.check_overrides()
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
         prepare_quantized_weights(self, self.device)
+        self._prepare_loaded_backbone()
+        self.reset()
+
+    def _prepare_loaded_backbone(self) -> None:
+        """Fold timestep projections into lookup tables for fixed-step inference."""
         precompute_device = precompute_adaln(
             self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), self.timesteps, dtype=self.dtype
         )
         self.timestep_embed = None
         self.to(self.device, non_blocking=precompute_device.type != "cpu").eval().requires_grad_(False)
-        self.reset()
 
     @torch.inference_mode()
     def infer(
@@ -1359,8 +1363,21 @@ class DenseBlock(ViduS3BackboneBlock):
         return video, kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
-        rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
-        cs, cg, cms, cmg = self.c_modulation.unbind(0)
+        return self.prefill_editing_modulated(
+            reference,
+            caption,
+            reference_rope,
+            reference_segment,
+            self.x_modulation[0].unbind(0),
+            self.c_modulation.unbind(0),
+        )
+
+    def prefill_editing_modulated(
+        self, reference, caption, reference_rope, reference_segment, reference_modulation, caption_modulation
+    ):
+        """Build Editing conditions with precomputed or differentiable AdaLN parameters."""
+        rs, rg, rms, rmg = reference_modulation
+        cs, cg, cms, cmg = caption_modulation
         rx, cx, conditions = self.self_attention.prefill_editing(
             self.norm(reference) * rs,
             self.norm(caption) * cs,
@@ -1386,8 +1403,9 @@ class DenseBlock(ViduS3BackboneBlock):
         cache_sink: bool,
         source_kv: KV | None = None,
     ):
-        xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
+        target_modulation = self.x_modulation[step].unbind(0)
         if source_kv is not None:
+            xs, xg, xms, xmg = target_modulation
             vx, _, video_kv, _ = self.self_attention.forward_editing(
                 self.norm(target) * xs,
                 None,
@@ -1400,7 +1418,23 @@ class DenseBlock(ViduS3BackboneBlock):
             target = target + self.norm(vx) * xg
             target = target + self.norm(self.x_mlp(self.norm(target) * xms)) * xmg
             return target, None, video_kv, source_kv
-        ns, ng, nms, nmg = self.x_modulation[0].unbind(0)
+        return self.forward_editing_modulated(
+            target,
+            source,
+            conditions,
+            history,
+            pos,
+            target_modulation,
+            self.x_modulation[0].unbind(0),
+            cache_sink=cache_sink,
+        )
+
+    def forward_editing_modulated(
+        self, target, source, conditions, history, pos, target_modulation, source_modulation, *, cache_sink: bool
+    ):
+        """Compute both streams and their KV when no source cache is available."""
+        xs, xg, xms, xmg = target_modulation
+        ns, ng, nms, nmg = source_modulation
         vx, nx, video_kv, source_kv = self.self_attention.forward_editing(
             self.norm(target) * xs,
             self.norm(source) * ns,
