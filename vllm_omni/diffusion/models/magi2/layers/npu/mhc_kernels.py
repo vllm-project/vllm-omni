@@ -12,13 +12,13 @@ from vllm_omni.platforms.npu import is_a5
 _cann = getattr(getattr(tl, "extra", None), "cann", None) if HAS_TRITON else None
 extract_slice = getattr(getattr(_cann, "extension", None), "extract_slice", None)
 _FORMAT_ND = 2
-# With one program per token, the grid must fit in the 16-bit coreDim field.
-_MAX_TOKENS = 65535
+_MAX_TOKENS_PER_LAUNCH = 65535
 
 
 @triton.jit
-def _pre_mix_kernel(streams, read, output, width: tl.constexpr, block: tl.constexpr):
-    t = tl.program_id(0)
+def _pre_mix_kernel(streams, read, output, token_offset, width: tl.constexpr, block: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64) + token_offset
+    w64 = tl.full((), width, tl.int64)
     # A wider load would read past the last token's gates.
     gates = tl.load(read + 4 * t + tl.arange(0, 4)).to(tl.float32)
     g0 = extract_slice(gates, offsets=(0,), sizes=(1,), strides=(1,))
@@ -27,12 +27,12 @@ def _pre_mix_kernel(streams, read, output, width: tl.constexpr, block: tl.conste
     g3 = extract_slice(gates, offsets=(3,), sizes=(1,), strides=(1,))
     for part in tl.static_range(width // block):
         c = part * block + tl.arange(0, block)
-        src = streams + t * (4 * width) + c
+        src = streams + t * (4 * w64) + c
         acc = tl.load(src).to(tl.float32) * g0
-        acc = acc + tl.load(src + width).to(tl.float32) * g1
-        acc = acc + tl.load(src + 2 * width).to(tl.float32) * g2
-        acc = acc + tl.load(src + 3 * width).to(tl.float32) * g3
-        tl.store(output + t * width + c, acc.to(tl.bfloat16))
+        acc = acc + tl.load(src + w64).to(tl.float32) * g1
+        acc = acc + tl.load(src + 2 * w64).to(tl.float32) * g2
+        acc = acc + tl.load(src + 3 * w64).to(tl.float32) * g3
+        tl.store(output + t * w64 + c, acc.to(tl.bfloat16))
 
 
 def mhc_kernels_supported(s: torch.Tensor) -> bool:
@@ -44,7 +44,7 @@ def mhc_kernels_supported(s: torch.Tensor) -> bool:
         and is_a5(s.device)
         and s.ndim == 3
         and s.shape[1:] == (4, 6144)
-        and 0 < s.shape[0] <= _MAX_TOKENS
+        and s.shape[0] > 0
         and s.is_contiguous()
         and torch_npu.get_npu_format(s) == _FORMAT_ND
     )
@@ -82,7 +82,9 @@ def mhc_pre_mix(s: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
     rows, _, features = s.shape
     gates = coefficients.contiguous().view(rows, 4)
     mixed = s.new_empty((rows, features))
-    _pre_mix_kernel[(rows,)](s, gates, mixed, features, features)
+    for offset in range(0, rows, _MAX_TOKENS_PER_LAUNCH):
+        chunk = min(_MAX_TOKENS_PER_LAUNCH, rows - offset)
+        _pre_mix_kernel[(chunk,)](s, gates, mixed, offset, features, features)
     return mixed
 
 

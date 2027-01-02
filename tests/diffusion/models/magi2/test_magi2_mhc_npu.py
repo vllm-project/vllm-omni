@@ -183,7 +183,8 @@ def test_mhc_layout_and_fallback(monkeypatch):
         (49152, True),
         (49153, True),
         (65535, True),
-        (65536, False),
+        (65536, True),
+        (131072, True),
     ],
 )
 @torch.inference_mode()
@@ -199,6 +200,68 @@ def test_mhc_token_limits(monkeypatch, rows, supported):
     monkeypatch.setenv("MAGI2_MHC_FUSION", "1")
     with patch.object(torch_npu, "get_npu_format", return_value=2):
         assert model._use_npu_mhc_kernels(s) is supported
+
+
+@pytest.mark.parametrize("rows", [65540, 87384])
+@torch.inference_mode()
+def test_mhc_pre_mix_above_65535_matches_eager(rows):
+    from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
+
+    torch.manual_seed(42)
+    s = torch.randn(rows, 4, 6144, dtype=torch.bfloat16, device="npu")
+    gates = torch.randn(rows, 4, dtype=torch.bfloat16, device="npu")
+    expected = torch.empty((rows, 6144), dtype=torch.bfloat16, device="npu")
+    for start in range(0, rows, 16384):
+        end = min(start + 16384, rows)
+        expected[start:end] = torch.einsum("tn,tnc->tc", gates[start:end].float(), s[start:end].float()).to(
+            torch.bfloat16
+        )
+    actual = mhc_kernels.mhc_pre_mix(s, gates)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("modalities", [1, 3])
+@torch.inference_mode()
+def test_mhc_full_path_above_65535_matches_eager(monkeypatch, modalities):
+    from vllm_omni.diffusion.models.magi2 import modeling as model
+    from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
+
+    rows = 65536
+    layer = model.Magi2HyperConnection(model.Magi2Config(), modalities).npu()
+    layer.proj.weight.normal_(0, 0.006)
+    layer.bias.normal_()
+    s = torch.randn(rows, 4, 6144, dtype=torch.bfloat16, device="npu")
+    out = torch.randn(rows, 6144, dtype=torch.bfloat16, device="npu")
+    ctx = model.ForwardContext(torch.arange(rows) % modalities, rows, [rows])
+    assert not model._use_npu_mhc_kernels(s)
+    ref = layer.pre(s, ctx)
+    expected = layer.post(s, out, ref[0], ref[1])
+
+    hits = []
+
+    def checked(fn):
+        def run(*args):
+            hits.append(fn.__name__)
+            result = fn(*args)
+            assert result is not None
+            return result
+
+        return run
+
+    for name in ("mhc_pre", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"):
+        monkeypatch.setattr(mhc_kernels, name, checked(getattr(mhc_kernels, name)))
+    monkeypatch.delenv("MAGI2_MHC_FUSION")
+    assert model._use_npu_mhc_kernels(s)
+    actual = layer.pre(s, ctx)
+    result = layer.post(s, out, actual[0], actual[1])
+    if modalities == 1:
+        assert hits == ["mhc_pre", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"]
+    else:
+        assert hits == ["mhc_sinkhorn", "mhc_post_mix"]
+    for value, target in zip((*actual, result), (*ref, expected), strict=True):
+        assert value.dtype == target.dtype == torch.bfloat16 and value.shape == target.shape
+        assert torch.isfinite(value).all()
+        assert (value.float() - target.float()).norm() / target.float().norm().clamp_min(1e-8) < 0.02
 
 
 @pytest.mark.parametrize(
