@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::{c_int, c_uint, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use super::scope::DeviceScope;
+use super::{
+    CoreApi, CudaBackend, CudaRuntime, D2dApi, EventHandle, Handle, IpcEventApi, IpcMemApi,
+    MemHandle,
+};
+use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Call {
+    GetDev,
+    SetDev(c_int),
+    DelStream,
+    DelEvent,
+    LastErr,
+}
+
+#[derive(Default)]
+pub(super) struct FakeState {
+    pub(super) count: c_int,
+    pub(super) count_rc: c_int,
+    pub(super) current: c_int,
+    pub(super) next_handle: usize,
+    pub(super) calls: Vec<Call>,
+    pub(super) set_rcs: VecDeque<c_int>,
+    pub(super) last_errs: VecDeque<c_int>,
+    pub(super) destroy_rc: c_int,
+    pub(super) record_rc: c_int,
+    pub(super) query_rc: c_int,
+    pub(super) alloc_rc: c_int,
+    pub(super) free_rc: c_int,
+    pub(super) memcpy_rcs: VecDeque<c_int>,
+    pub(super) copies: Vec<(usize, usize, usize, c_int)>,
+    pub(super) frees: Vec<usize>,
+    pub(super) enable_peer_rc: c_int,
+    pub(super) ipc_open_mem_rc: c_int,
+    pub(super) ipc_open_mem_null: bool,
+    pub(super) ipc_open_ev_null: bool,
+    pub(super) ipc_closes: Vec<usize>,
+    pub(super) memsets: Vec<(usize, c_int, usize)>,
+}
+
+thread_local! {
+    pub(super) static FAKE: RefCell<FakeState> = RefCell::new(FakeState::default());
+}
+
+pub(super) fn with_fake<R>(f: impl FnOnce(&mut FakeState) -> R) -> R {
+    FAKE.with(|c| f(&mut c.borrow_mut()))
+}
+pub(super) fn reset_fake() {
+    with_fake(|s| {
+        *s = FakeState {
+            count: 2,
+            next_handle: 0x1000,
+            ..FakeState::default()
+        }
+    });
+}
+
+unsafe extern "C" fn ok1<A>(_: A) -> c_int {
+    0
+}
+unsafe extern "C" fn ok3<A, B, C>(_: A, _: B, _: C) -> c_int {
+    0
+}
+unsafe extern "C" fn get_cnt(o: *mut c_int) -> c_int {
+    with_fake(|s| {
+        unsafe { o.write(s.count) };
+        s.count_rc
+    })
+}
+unsafe extern "C" fn get_dev(o: *mut c_int) -> c_int {
+    with_fake(|s| {
+        s.calls.push(Call::GetDev);
+        unsafe { o.write(s.current) };
+        0
+    })
+}
+unsafe extern "C" fn set_dev(d: c_int) -> c_int {
+    with_fake(|s| {
+        s.calls.push(Call::SetDev(d));
+        let rc = s.set_rcs.pop_front().unwrap_or(0);
+        if rc == 0 {
+            s.current = d;
+        }
+        rc
+    })
+}
+unsafe extern "C" fn peer(o: *mut c_int, _: c_int, _: c_int) -> c_int {
+    unsafe { o.write(1) };
+    0
+}
+unsafe extern "C" fn last_err() -> c_int {
+    with_fake(|s| {
+        s.calls.push(Call::LastErr);
+        s.last_errs.pop_front().unwrap_or(0)
+    })
+}
+unsafe extern "C" fn alloc_h(o: *mut Handle, _: c_uint) -> c_int {
+    with_fake(|s| {
+        s.next_handle += 16;
+        unsafe { o.write(s.next_handle as Handle) };
+        0
+    })
+}
+unsafe extern "C" fn del<const EV: bool>(_: Handle) -> c_int {
+    with_fake(|s| {
+        s.calls
+            .push(if EV { Call::DelEvent } else { Call::DelStream });
+        s.destroy_rc
+    })
+}
+unsafe extern "C" fn rec(_: Handle, _: Handle) -> c_int {
+    with_fake(|s| s.record_rc)
+}
+unsafe extern "C" fn qry(_: Handle) -> c_int {
+    with_fake(|s| s.query_rc)
+}
+unsafe extern "C" fn cu_dev(o: *mut c_int, ord: c_int) -> c_int {
+    unsafe { o.write(ord + 10) };
+    0
+}
+unsafe extern "C" fn cu_uuid(o: *mut [u8; 16], d: c_int) -> c_int {
+    unsafe { o.write([d as u8; 16]) };
+    0
+}
+
+pub(super) fn fake_core_api() -> CoreApi {
+    CoreApi {
+        get_device_count: get_cnt,
+        get_device: get_dev,
+        set_device: set_dev,
+        can_access_peer: peer,
+        last_error: last_err,
+        stream_create: alloc_h,
+        stream_destroy: del::<false>,
+        stream_synchronize: ok1,
+        stream_wait: ok3,
+        event_create: alloc_h,
+        event_destroy: del::<true>,
+        event_record: rec,
+        event_query: qry,
+        event_synchronize: ok1,
+        cu_init: ok1,
+        cu_device_get: cu_dev,
+        cu_device_get_uuid: cu_uuid,
+    }
+}
+
+pub(super) fn fake_d2d_api() -> D2dApi {
+    unsafe extern "C" fn malloc(out: *mut Handle, bytes: usize) -> c_int {
+        with_fake(|s| {
+            if s.alloc_rc != 0 {
+                return s.alloc_rc;
+            }
+            s.next_handle = (s.next_handle + 0x1000) & !0xfff;
+            unsafe { out.write(s.next_handle as Handle) };
+            s.next_handle += bytes;
+            0
+        })
+    }
+    unsafe extern "C" fn free(ptr: Handle) -> c_int {
+        with_fake(|s| {
+            s.frees.push(ptr as usize);
+            s.free_rc
+        })
+    }
+    unsafe extern "C" fn memcpy_async(
+        dst: Handle,
+        src: *const c_void,
+        bytes: usize,
+        kind: c_int,
+        _: Handle,
+    ) -> c_int {
+        with_fake(|s| {
+            let rc = s.memcpy_rcs.pop_front().unwrap_or(0);
+            if rc == 0 {
+                s.copies.push((dst as usize, src as usize, bytes, kind));
+            }
+            rc
+        })
+    }
+    D2dApi {
+        malloc,
+        free,
+        memcpy_async,
+    }
+}
+
+pub(super) fn fake_ipc_mem_api() -> IpcMemApi {
+    unsafe extern "C" fn enable(_: c_int, _: c_uint) -> c_int {
+        with_fake(|s| s.enable_peer_rc)
+    }
+    unsafe extern "C" fn memset(p: Handle, v: c_int, n: usize, _: Handle) -> c_int {
+        with_fake(|s| {
+            s.memsets.push((p as usize, v, n));
+            0
+        })
+    }
+    unsafe extern "C" fn get_mem(out: *mut MemHandle, _: Handle) -> c_int {
+        unsafe { out.write(MemHandle([0xAB; 64])) };
+        0
+    }
+    unsafe extern "C" fn open_mem(out: *mut Handle, _: MemHandle, _: c_uint) -> c_int {
+        with_fake(|s| {
+            if s.ipc_open_mem_rc != 0 {
+                return s.ipc_open_mem_rc;
+            }
+            let h = if s.ipc_open_mem_null {
+                std::ptr::null_mut()
+            } else {
+                s.next_handle += 0x1000;
+                s.next_handle as Handle
+            };
+            unsafe { out.write(h) };
+            0
+        })
+    }
+    unsafe extern "C" fn close_mem(p: Handle) -> c_int {
+        with_fake(|s| {
+            s.ipc_closes.push(p as usize);
+            0
+        })
+    }
+    IpcMemApi {
+        enable_peer: enable,
+        memset_async: memset,
+        get_mem_handle: get_mem,
+        open_mem_handle: open_mem,
+        close_mem_handle: close_mem,
+    }
+}
+
+pub(super) fn fake_ipc_event_api() -> IpcEventApi {
+    unsafe extern "C" fn get_ev(out: *mut EventHandle, _: Handle) -> c_int {
+        unsafe { out.write(EventHandle([0xCD; 64])) };
+        0
+    }
+    unsafe extern "C" fn open_ev(out: *mut Handle, _: EventHandle) -> c_int {
+        with_fake(|s| {
+            let h = if s.ipc_open_ev_null {
+                std::ptr::null_mut()
+            } else {
+                s.next_handle += 16;
+                s.next_handle as Handle
+            };
+            unsafe { out.write(h) };
+            0
+        })
+    }
+    IpcEventApi {
+        get_event_handle: get_ev,
+        open_event_handle: open_ev,
+    }
+}
+
+pub(super) fn fake_runtime() -> crate::platforms::DeviceResult<std::sync::Arc<CudaRuntime>> {
+    CudaRuntime::from_api(
+        fake_core_api(),
+        Ok(fake_d2d_api()),
+        Ok(fake_ipc_mem_api()),
+        Ok(fake_ipc_event_api()),
+        None,
+    )
+}
+
+pub(super) fn fake_backend() -> CudaBackend {
+    reset_fake();
+    CudaBackend::from_runtime(fake_runtime().unwrap())
+}
+
+#[test]
+fn device_count_zero_vs_error_and_metadata() {
+    reset_fake();
+    with_fake(|s| s.count = 0);
+    let z = CudaBackend::from_runtime(fake_runtime().unwrap());
+    assert!(
+        z.device_count() == 0 && z.current_device().is_err() && z.caps(DeviceId::cuda(0)).is_err()
+    );
+
+    reset_fake();
+    with_fake(|s| {
+        s.count_rc = 100;
+        s.last_errs.push_back(700);
+    });
+    let err = fake_runtime().err().unwrap();
+    assert!(matches!(
+        err,
+        DeviceError::Cuda {
+            code: 100,
+            last: Some(700),
+            ..
+        }
+    ));
+
+    let b = fake_backend();
+    let caps = b.caps(DeviceId::cuda(1)).unwrap();
+    assert!(b.device_count() == 2 && b.current_device().unwrap() == DeviceId::cuda(0));
+    assert!(caps.supports(Capability::Streams) && caps.supports(Capability::Events));
+    assert_eq!(b.uuid(DeviceId::cuda(1)).unwrap(), [11u8; 16]);
+    assert!(
+        b.can_access_peer(DeviceId::cuda(0), DeviceId::cuda(1))
+            .unwrap()
+    );
+}
+
+#[test]
+fn device_scope_nested_switch_failures_cleanup_and_panic_restore() {
+    let b = fake_backend();
+    let (d0, d1) = (DeviceId::cuda(0), DeviceId::cuda(1));
+    DeviceScope::run(&b.rt, d1, false, || {
+        assert_eq!(with_fake(|s| s.current), 1);
+        DeviceScope::run(&b.rt, d0, false, || {
+            assert_eq!(with_fake(|s| s.current), 0);
+            Ok(())
+        })?;
+        assert_eq!(with_fake(|s| s.current), 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(with_fake(|s| s.current), 0);
+
+    let p = catch_unwind(AssertUnwindSafe(|| {
+        let _ = DeviceScope::run(&b.rt, d1, false, || -> Result<(), _> { panic!("boom") });
+    }));
+    assert!(p.is_err() && with_fake(|s| s.current) == 0 && !b.rt.is_poisoned());
+
+    with_fake(|s| {
+        s.calls.clear();
+        s.set_rcs.extend([101, 0]);
+    });
+    let e = DeviceScope::run(&b.rt, d1, false, || Ok(())).unwrap_err();
+    assert!(matches!(e, DeviceError::Cuda { code: 101, .. }) && !b.rt.is_poisoned());
+    let log = with_fake(|s| s.calls.clone());
+    assert_eq!(
+        log,
+        [
+            Call::GetDev,
+            Call::SetDev(1),
+            Call::LastErr,
+            Call::SetDev(0)
+        ]
+    );
+
+    with_fake(|s| s.set_rcs.extend([0, 202]));
+    let op = || -> Result<(), _> { Err(DeviceError::InvalidState("op")) };
+    let e = DeviceScope::run(&b.rt, d1, false, op).unwrap_err();
+    assert!(matches!(
+        e,
+        DeviceError::Cleanup {
+            phase: "restore",
+            ..
+        }
+    ));
+    assert!(b.rt.is_poisoned() && matches!(b.stream(d0), Err(DeviceError::Poisoned)));
+}
