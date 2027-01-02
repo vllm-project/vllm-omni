@@ -449,17 +449,34 @@ async def test_get_session_stats_times_out_when_send_stalls(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_resync_required_drops_resume_credential():
+async def test_handshake_preserves_session_update_received_after_creation():
     sock = FakeSocket()
     sock.feed(SESSION_CREATED)
+    updated = {"id": SESSION_ID, "model": "test-model", "sample_rate_hz": 24_000}
+    sock.feed({"type": "session.updated", "session": updated, "server_event_seq": 1})
+    client, _ = make_client(sock)
+    async with client:
+        assert client.session_info == updated
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_handshake", [False, True])
+async def test_resync_required_drops_resume_credential(during_handshake):
+    sock = FakeSocket()
+    sock.feed(SESSION_CREATED)
+    if during_handshake:
+        # The first journaled event can overflow before the handshake waiter wakes.
+        sock.feed({"type": "session.resync_required", "session_id": SESSION_ID, "reason": "journal_overflow"})
     client, calls = make_client(sock, reconnect=ReconnectPolicy(max_attempts=2, backoff_s=(0.0, 0.0)))
     async with client:
-        assert client.resume_token == "tok-1"
         stream = client.events()
-        sock.feed({"type": "session.resync_required", "session_id": SESSION_ID, "server_event_seq": 2})
-        async for event in stream:
-            if event.type == "session.resync_required":
-                break
+        if not during_handshake:
+            assert client.resume_token == "tok-1"
+            sock.feed({"type": "session.resync_required", "session_id": SESSION_ID, "server_event_seq": 2})
+            async for event in stream:
+                if event.type == "session.resync_required":
+                    break
         assert client.resume_token is None
         # With the credential gone, a transport drop must finalize instead of
         # attempting session.resume against a server that stopped journaling.

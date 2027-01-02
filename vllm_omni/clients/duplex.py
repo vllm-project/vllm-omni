@@ -734,7 +734,9 @@ class DuplexClientBase(ABC):
                     "session": self.config.to_session_payload(model=self.model),
                 }
             )
-            created = await self._wait_on_queue(
+            # _dispatch adopts session.created before notifying us. Reapplying it
+            # here could undo a later update or restore a revoked resume token.
+            await self._wait_on_queue(
                 handshake_queue,
                 ("session.created",),
                 timeout_s=self._handshake_timeout_s,
@@ -746,8 +748,6 @@ class DuplexClientBase(ABC):
             raise
         finally:
             self._remove_subscriber(handshake_queue)
-        assert isinstance(created, SessionCreated)
-        self._adopt_session(created)
         return self
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
