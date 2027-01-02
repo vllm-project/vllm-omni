@@ -130,6 +130,8 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         self._listener_thread: threading.Thread | None = None
         self._listener_ready = threading.Event()
         self._local_buffers: dict[str, Any] = {}
+        self._unread_chunks: dict[str, set[str]] = {}
+        self._in_flight_buffers: set[str] = set()
         self._local_buffers_lock = threading.Lock()
         self._req_local = threading.local()
         self._worker_local = threading.local()
@@ -467,12 +469,13 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                 return False, 0, None
 
             with self._local_buffers_lock:
-                old = self._local_buffers.pop(put_key, None)
-                if old:
-                    _, _, oh, osr, _, _ = old
-                    if osr and isinstance(oh, ManagedBuffer):
-                        oh.release()
-                        logger.warning(f"Released stale buffer for duplicate key: {put_key}")
+                if put_key in self._in_flight_buffers:
+                    if should_release and isinstance(holder, ManagedBuffer):
+                        holder.release()
+                    return False, 0, None
+                if put_key in self._local_buffers:
+                    self._release_buffer_locked(put_key)
+                    logger.warning("Replaced duplicate put_key: %s", put_key)
                 # (offset, size, holder, should_release, is_fast_path, ts)
                 self._local_buffers[put_key] = (
                     src_offset,
@@ -482,6 +485,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                     is_fast_path,
                     _time_mod.monotonic(),
                 )
+                self._remember_unread_locked(put_key)
 
             metadata = {
                 "source_host": self.host,
@@ -649,6 +653,41 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             return None
 
     # ------------------------------------------------------------- cleanup()
+    @staticmethod
+    def _chunk_prefix(key: str) -> str | None:
+        """Parse <external_id>_<stage>_<chunk>@<stage>_<next> from the right."""
+        raw, _, route = key.rpartition("@")
+        source, _, target = route.partition("_")
+        prefix, _, chunk = raw.rpartition("_")
+        if not (source.isdecimal() and target.isdecimal() and chunk.isdecimal() and prefix.endswith(f"_{source}")):
+            return None
+        return f"{prefix}_"
+
+    def _remember_unread_locked(self, key: str) -> None:
+        prefix = self._chunk_prefix(key)
+        if prefix is not None:
+            self._unread_chunks.setdefault(prefix, set()).add(key)
+
+    def _forget_unread_locked(self, key: str) -> None:
+        prefix = self._chunk_prefix(key)
+        if prefix is not None and (keys := self._unread_chunks.get(prefix)):
+            keys.discard(key)
+            if not keys:
+                del self._unread_chunks[prefix]
+
+    def _release_buffer_locked(self, key: str) -> None:
+        _, _, holder, should_release, _, _ = self._local_buffers.pop(key)
+        if should_release and isinstance(holder, ManagedBuffer):
+            holder.release()
+
+    def cleanup_prefix(self, key_prefix: str) -> int:
+        """Retire unread chunks for one request and source stage, atomically with pull admission."""
+        with self._local_buffers_lock:
+            keys = self._unread_chunks.pop(key_prefix, ())
+            for key in keys:
+                self._release_buffer_locked(key)
+            return len(keys)
+
     def cleanup(
         self,
         request_id: str,
@@ -660,11 +699,9 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         if from_stage is not None and to_stage is not None:
             request_id = self._make_key(request_id, from_stage, to_stage)
         with self._local_buffers_lock:
-            item = self._local_buffers.pop(request_id, None)
-            if item:
-                _, _, holder, sr, _, _ = item
-                if sr and isinstance(holder, ManagedBuffer):
-                    holder.release()
+            if request_id in self._local_buffers and request_id not in self._in_flight_buffers:
+                self._forget_unread_locked(request_id)
+                self._release_buffer_locked(request_id)
 
     # -------------------------------------------------------------- health()
     def health(self) -> dict[str, Any]:
@@ -697,11 +734,10 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             self._sender_executor.shutdown(wait=True, cancel_futures=False)
 
         with self._local_buffers_lock:
-            for _k, item in list(self._local_buffers.items()):
-                _, _, holder, sr, _, _ = item
-                if sr and isinstance(holder, ManagedBuffer):
-                    holder.release()
-            self._local_buffers.clear()
+            for key in list(self._local_buffers):
+                self._release_buffer_locked(key)
+            self._unread_chunks.clear()
+            self._in_flight_buffers.clear()
 
         cache: dict[str, zmq.Socket] | None = getattr(self._req_local, "cache", None)
         if cache:
@@ -763,12 +799,14 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         """
         now = _time_mod.monotonic()
         with self._local_buffers_lock:
-            stale = [k for k, v in self._local_buffers.items() if now - v[5] > _BUFFER_TTL_SECONDS]
+            stale = [
+                k
+                for k, v in self._local_buffers.items()
+                if k not in self._in_flight_buffers and now - v[5] > _BUFFER_TTL_SECONDS
+            ]
             for k in stale:
-                item = self._local_buffers.pop(k)
-                _, _, holder, sr, _, _ = item
-                if sr and isinstance(holder, ManagedBuffer):
-                    holder.release()
+                self._forget_unread_locked(k)
+                self._release_buffer_locked(k)
                 logger.warning(f"TTL expired ({_BUFFER_TTL_SECONDS}s): reclaimed buffer for {k}")
 
     def _zmq_listener_loop(self) -> None:
@@ -864,60 +902,77 @@ class MoriTransferEngineConnector(OmniConnectorBase):
 
             pull: MoriPullRequest = msgspec.msgpack.decode(payload, type=MoriPullRequest)
 
+            length_mismatch_src_size: int | None = None
             with self._local_buffers_lock:
-                item = self._local_buffers.get(pull.request_id)
+                item = None if pull.request_id in self._in_flight_buffers else self._local_buffers.get(pull.request_id)
+                if item is not None:
+                    src_offset, src_size, _, _, _, _ = item
+                    # Validate against sender's own src_size before claiming in-flight:
+                    # length < src_size silently truncates the payload; length >
+                    # src_size reads past this allocation into adjacent in-flight
+                    # buffers because pool_mem_desc covers the whole pool, not just
+                    # this slot, so Mori does not bound-check. Refuse on mismatch
+                    # rather than corrupt or leak data silently.
+                    if pull.length != src_size:
+                        length_mismatch_src_size = src_size
+                        item = None
+                    else:
+                        self._forget_unread_locked(pull.request_id)
+                        self._in_flight_buffers.add(pull.request_id)
 
-            if not item:
-                response_queue.put((identity, TRANS_ERROR))
-                self._notify_listener(notify_addr)
-                return
-
-            src_offset, src_size, _, _, _, _ = item
-
-            # Validate against sender's own src_size before RDMA write:
-            # length < src_size silently truncates the payload; length >
-            # src_size reads past this allocation into adjacent in-flight
-            # buffers because pool_mem_desc covers the whole pool, not just
-            # this slot, so Mori does not bound-check. Refuse on mismatch
-            # rather than corrupt or leak data silently.
-            if pull.length != src_size:
+            if length_mismatch_src_size is not None:
                 logger.error(
                     "Length mismatch for %s: sender src_size=%d != receiver length=%d; refusing transfer",
                     pull.request_id,
-                    src_size,
+                    length_mismatch_src_size,
                     pull.length,
                 )
                 response_queue.put((identity, TRANS_ERROR))
                 self._notify_listener(notify_addr)
                 return
 
-            # Register the receiver's IOEngine (idempotent)
-            self._ensure_remote_registered(pull.engine_desc_packed)
+            if not item:
+                response_queue.put((identity, TRANS_ERROR))
+                self._notify_listener(notify_addr)
+                return
 
-            # Reconstruct the receiver's pool MemoryDesc
-            remote_mem = MemoryDesc.unpack(pull.mem_desc_packed)
+            success = False
+            try:
+                # Register the receiver's IOEngine (idempotent)
+                self._ensure_remote_registered(pull.engine_desc_packed)
 
-            # RDMA write from local pool → remote pool. Use src_size (sender's
-            # own record); it has just been validated to equal pull.length.
-            transfer_uid = self.engine.allocate_transfer_uid()
-            statuses = self.engine.batch_write(
-                [self.pool_mem_desc],
-                [[src_offset]],
-                [remote_mem],
-                [[pull.dst_offset]],
-                [[src_size]],
-                [transfer_uid],
-            )
+                # Reconstruct the receiver's pool MemoryDesc
+                remote_mem = MemoryDesc.unpack(pull.mem_desc_packed)
 
-            success = True
-            for st in statuses:
-                st.Wait()
-                if st.Failed():
-                    logger.error(f"RDMA write failed for {pull.request_id}: {st.Message()}")
-                    success = False
+                # RDMA write from local pool → remote pool. Use src_size (sender's
+                # own record); it has just been validated to equal pull.length.
+                transfer_uid = self.engine.allocate_transfer_uid()
+                statuses = self.engine.batch_write(
+                    [self.pool_mem_desc],
+                    [[src_offset]],
+                    [remote_mem],
+                    [[pull.dst_offset]],
+                    [[src_size]],
+                    [transfer_uid],
+                )
+
+                all_ok = True
+                for st in statuses:
+                    st.Wait()
+                    if st.Failed():
+                        logger.error(f"RDMA write failed for {pull.request_id}: {st.Message()}")
+                        all_ok = False
+                success = all_ok
+            finally:
+                with self._local_buffers_lock:
+                    self._in_flight_buffers.discard(pull.request_id)
+                    if pull.request_id in self._local_buffers:
+                        if success:
+                            self._release_buffer_locked(pull.request_id)
+                        else:
+                            self._remember_unread_locked(pull.request_id)
 
             if success:
-                self.cleanup(pull.request_id)
                 response_queue.put((identity, TRANS_DONE))
             else:
                 logger.warning(f"RDMA write failed for {pull.request_id}. Buffer retained for retry.")
