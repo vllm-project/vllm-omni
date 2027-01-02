@@ -233,3 +233,123 @@ def test_pipeline_cache_reset_stage_resolution_and_relay_scheduler():
     torch.testing.assert_close(state.latents, torch.tensor([[2.0, 4.0]]))
     pipe.step_scheduler(state, torch.zeros_like(state.latents))
     assert float(state.latents[0, 0]) > 50.0
+
+
+def test_merged_transformer_source_resolution_and_qat_adapter_rejection(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    assert pipeline_mod._resolve_transformer_source(base, None) == (str(base), "transformer")
+
+    flat_merged = tmp_path / "merged_flat"
+    flat_merged.mkdir()
+    assert pipeline_mod._resolve_transformer_source(base, str(flat_merged)) == (str(flat_merged), "")
+
+    nested_merged = tmp_path / "merged_nested"
+    (nested_merged / "transformer").mkdir(parents=True)
+    assert pipeline_mod._resolve_transformer_source(base, str(nested_merged)) == (str(nested_merged), "transformer")
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    od_config = OmniDiffusionConfig(
+        model=str(base),
+        model_class_name="SparkStreamerH3Pipeline",
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        max_num_seqs=1,
+        quantization_config="sparkstreamer_qat",
+        model_config={"sparkstreamer_checkpoint_path": str(tmp_path / "ckpt")},
+    )
+    with pytest.raises(ValueError, match="sparkstreamer_merged_transformer"):
+        pipeline_mod.SparkStreamerH3Pipeline(od_config=od_config)
+
+
+def test_generate_av_honors_relay_steps_and_forward_trims_audio_to_num_frames(monkeypatch):
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import transformer as av
+
+    pipe: Any = object.__new__(pipeline_mod.SparkStreamerH3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe._relay_steps = 1
+    pipe._ar_state = None
+    pipe._rank = 0
+    pipe._av = True
+    pipe._stage_spec = SimpleNamespace(steps=4)
+    pipe.height = 32
+    pipe.width = 32
+    pipe.decoder = None
+    pipe._sessions = {}
+
+    plan = av.SparkARAVPlan.build(2, lag_latents=0)
+    video_noise = torch.full((1, 24, 10, 2, 2), 2.0)
+    audio_noise = torch.full((1, 2, 32, plan.num_latents), 3.0)
+    session: Any = SimpleNamespace(
+        next_chunk=0,
+        av_plan=plan,
+        initial_noise=video_noise,
+        audio_noise=audio_noise,
+        audio_out=[],
+        generator=torch.Generator().manual_seed(0),
+        cache=runtime.SparkARServingKVCache(1),
+        decode=SimpleNamespace(close=lambda: None),
+    )
+
+    seen_inputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def fake_predict_av(_sess, video, audio, _vt, _at, *, cache, commit=False):
+        if commit:
+            cache.stage(0, _sess.next_chunk, torch.zeros(1, 1, 1, 1), torch.zeros(1, 1, 1, 1))
+            cache.stage_audio(0, _sess.next_chunk, torch.zeros(1, 1, 1, 1), torch.zeros(1, 1, 1, 1))
+        else:
+            seen_inputs.append((video.clone(), audio.clone()))
+        return torch.zeros_like(video), torch.zeros_like(audio)
+
+    monkeypatch.setattr(pipe, "_predict_av", fake_predict_av)
+    monkeypatch.setattr(torch, "randn", lambda shape, **kw: torch.full(shape, 99.0, dtype=kw.get("dtype")))
+    pipe._generate_av(session)
+    # Step 0 is a relay step (v=0 => x0 == video, deterministic noise == video => step 1 input stays 2.0 / 3.0).
+    torch.testing.assert_close(seen_inputs[1][0], torch.full_like(seen_inputs[1][0], 2.0))
+    torch.testing.assert_close(seen_inputs[1][1], torch.full_like(seen_inputs[1][1], 3.0))
+    # Step 1 is non-relay (injects fresh 99.0 noise => step 2 input shifts well above 2.0 / 3.0).
+    assert float(seen_inputs[2][0].mean()) > 10.0
+    assert float(seen_inputs[2][1].mean()) > 10.0
+
+    # Verify forward() trims audio latents to 5 * inputs.num_frames // 3 rather than decoded_frames.
+    geometry = av.full_length_geometry(100)
+    assert geometry.decoded_frames == 107
+    req_inputs = SimpleNamespace(
+        camera=SimpleNamespace(geometry=geometry),
+        num_frames=100,
+        fps=24.0,
+        output_type="np",
+    )
+    av_plan_100 = av.SparkARAVPlan.build(geometry.rollout_latents // 5, lag_latents=0)
+    fwd_session: Any = SimpleNamespace(
+        inputs=req_inputs,
+        next_chunk=0,
+        av_plan=av_plan_100,
+        audio_out=[],
+        cache=None,
+        decode=SimpleNamespace(close=lambda: None),
+    )
+    decoded_audio_len: list[int] = []
+
+    def fake_generate(sess):
+        count = int(sess.av_plan.latents(sess.next_chunk).numel())
+        sess.audio_out.append(torch.zeros(1, 2, 32, count))
+        return torch.zeros(1, 24, 5, 2, 2)
+
+    def fake_decode_audio(latents):
+        decoded_audio_len.append(int(latents.shape[-1]))
+        return torch.zeros(2, 16), 32000
+
+    monkeypatch.setattr(pipeline_mod, "parse_request", lambda *a, **kw: req_inputs)
+    monkeypatch.setattr(pipe, "_reset_request_caches", lambda: None)
+    monkeypatch.setattr(pipe, "_session", lambda _sid, _inp: fwd_session)
+    monkeypatch.setattr(pipe, "_generate", fake_generate)
+    monkeypatch.setattr(pipe, "_decode", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pipe, "_decode_audio", fake_decode_audio)
+    monkeypatch.setattr(pipe, "close_ar_diffusion_session", lambda _sid: None)
+
+    req = SimpleNamespace(num_reqs=1, prompts=[{"prompt": "hi"}], sampling_params=SimpleNamespace(), request_id="r1")
+    pipe.forward(req)
+    assert decoded_audio_len == [5 * 100 // 3]

@@ -86,7 +86,14 @@ VIDEO_SHIFT = 12.0
 AUDIO_SHIFT = 3.0
 ANCHOR_TIMESTEP = 0.999
 CHUNK_LATENTS = 5
-HISTORY_CHUNKS = 5
+
+
+def _resolve_transformer_source(model_root: Path, merged_transformer: str | None) -> tuple[str, str]:
+    if not merged_transformer:
+        return str(model_root), "transformer"
+    merged_root = Path(merged_transformer)
+    subfolder = "transformer" if (merged_root / "transformer").is_dir() else ""
+    return str(merged_root), subfolder
 
 
 @dataclass(frozen=True)
@@ -458,6 +465,11 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 "model_config.sparkstreamer_checkpoint_path and "
                 "model_config.sparkstreamer_merged_transformer are mutually exclusive"
             )
+        if checkpoint and qc is not None and getattr(qc, "get_name", lambda: None)() == "sparkstreamer_qat":
+            raise ValueError(
+                "model_config.sparkstreamer_checkpoint_path runs live BF16 LoRA sidecars and cannot be combined "
+                "with --quantization sparkstreamer_qat; use model_config.sparkstreamer_merged_transformer"
+            )
         self._adapter_has_writer = False
         if merged_transformer:
             self._adapter = None
@@ -503,10 +515,11 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         od_config.cache_config.minimax_h3_adaln_offload = adaln_offload
         self._adaln_offload = adaln_offload
         self.transformer = SparkARTransformer(od_config, od_config.quantization_config, diffusers_weights=True)
+        transformer_source, transformer_subfolder = _resolve_transformer_source(model_root, merged_transformer)
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(Path(merged_transformer)) if merged_transformer else str(model_root),
-                subfolder="transformer",
+                model_or_path=transformer_source,
+                subfolder=transformer_subfolder,
                 revision=od_config.revision,
                 prefix="transformer.",
                 fall_back_to_pt=False,
@@ -957,7 +970,12 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             audio_x0 = audio + (1.0 - audio_ts[step]) * audio_velocity.float()
             if not bool(torch.isfinite(video_x0).all()) or not bool(torch.isfinite(audio_x0).all()):
                 raise FloatingPointError(f"non-finite SparkStreamer AV chunk={chunk}, denoise={step}")
-            if step < len(video_ts) - 1:
+            if step < self._relay_steps:
+                video_noise = (video - video_ts[step] * video_x0) / (1.0 - video_ts[step])
+                audio_noise = (audio - audio_ts[step] * audio_x0) / (1.0 - audio_ts[step])
+                video = scale_noise(video_x0, video_noise, video_ts[step + 1])
+                audio = scale_noise(audio_x0, audio_noise, audio_ts[step + 1])
+            elif step < len(video_ts) - 1:
                 fresh = torch.randn(
                     video_x0.shape, device=self.device, dtype=video_x0.dtype, generator=session.generator
                 )
@@ -1136,7 +1154,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             )
             metadata: dict[str, Any] = {"video": {"fps": inputs.fps}}
             if self._rank == 0 and session.av_plan is not None and session.audio_out:
-                count = 5 * inputs.camera.geometry.decoded_frames // 3
+                count = 5 * inputs.num_frames // 3
                 audio_latents = torch.cat(session.audio_out, dim=3)[0, :, :, :count]
                 if inputs.output_type == "latent":
                     payload["audio_latents"] = audio_latents.cpu()

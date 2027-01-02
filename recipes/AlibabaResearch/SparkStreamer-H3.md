@@ -18,8 +18,9 @@ that a given GPU can run the model.
   (transformer, Qwen3-VL text encoder, tokenizer, processor, video VAE, audio
   VAE).
 - **Adapter checkpoint (Stage-7 chunk-causal AV)**:
-  `alibabagroup/SparkStreamer-H3-33B-158F-4Step-FP8` (RoLA + SGF+ writer +
-  MXFP8 QAT).
+  `alibabagroup/SparkStreamer-H3-33B-158F-4Step-FP8` (RoLA + SGF+ writer;
+  `sparkstreamer_checkpoint_path` loads the live LoRA sidecar in unquantized
+  BF16).
 - **Packed merged export**: the `merged/` subfolder of
   `alibabagroup/SparkStreamer-H3-33B-158F-4Step-FP8` merges the student into
   packed MXFP8/NVFP4 transformer shards for `--quantization sparkstreamer_qat`.
@@ -41,11 +42,16 @@ All serving knobs are configured through `model_config` in the deploy YAML
 (prefixed with `sparkstreamer_*`):
 
 - `sparkstreamer_checkpoint_path`: path to an SGF / SGF+ adapter checkpoint
-  directory (mutually exclusive with `sparkstreamer_merged_transformer`).
+  directory (BF16 live LoRA sidecar; mutually exclusive with
+  `sparkstreamer_merged_transformer` and `--quantization sparkstreamer_qat`).
 - `sparkstreamer_merged_transformer`: path to a packed merged transformer
-  directory (pair with `--quantization sparkstreamer_qat`).
+  directory (root shards or a `transformer/` subfolder; pair with
+  `--quantization sparkstreamer_qat`).
 - `sparkstreamer_sgf_plus_writer`: optional standalone SGF+ writer correction
   directory for pre-merged weights.
+- `sparkstreamer_rola_checkpoint_path`, `sparkstreamer_sgf_plus_split_rola`:
+  optional standalone RoLA sidecar weights and split writer RoLA flag for
+  pre-merged transformer weights.
 - `sparkstreamer_rola_enabled`, `sparkstreamer_rola_provider` (`triton`),
   `sparkstreamer_rola_topk_ratio` (`0.1`), `sparkstreamer_rola_block_size`
   (`64`): RoLA block-sparse attention controls.
