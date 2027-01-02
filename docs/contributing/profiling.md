@@ -461,3 +461,29 @@ This monitor is intentionally separate from the existing profiling tools:
 The orchestrator monitor does not use `torch.profiler` because the bottleneck signal lives in the orchestrator process (poll-loop duty cycle and queue depth), not inside stage workers. It complements Prometheus metrics when you need a post-run time series for a benchmark or regression run.
 
 Process liveness monitors (`monitor_engine_liveness`, worker/engine-core monitors) are unrelated: they detect crashed workers, not orchestrator load.
+
+## NPU memory-peak measurement notes
+
+The workflows above assume CUDA's `torch.cuda.memory._record_memory_history`
+and `memory_snapshot_rank*.pickle`. On NPU, the available tooling gives a
+different kind of number, and the difference matters when you're trying to
+confirm a peak rather than just watch a trend.
+
+A vendor utility such as `npu-smi` reports the device's total memory at the
+moment it is queried, not a process high-water mark. Polling it on a fixed
+interval can miss a peak that occurs entirely between two samples; the
+shorter the phase relative to the polling interval, the lower the chance any
+sample lands inside it.
+
+Where the installed `torch_npu` exposes an allocator-reported peak counter,
+prefer it for anything the PyTorch allocator manages: it is not subject to a
+sampling interval. Check the API surface for the version in use, since it has
+moved across `torch_npu` releases. Either way, an allocator counter will not
+see memory a kernel takes outside the PyTorch allocator, such as a vendor
+op's own workspace.
+
+When neither a peak counter nor sampling settles the question — for example,
+confirming a change fits inside a fixed memory budget — pre-allocate down to
+the target headroom and run real concurrent requests against it. A clean run
+at the reduced headroom is direct evidence of safety, where an unconfirmed
+peak from sampling is not.
