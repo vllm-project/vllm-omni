@@ -757,11 +757,12 @@ def test_mhc_pre_dispatch_replicated_and_sharded_proj(monkeypatch):
     hits: list[str] = []
     for name in ("mhc_mean_square_project", "mhc_mean_square"):
         orig = getattr(mhc_kernels, name)
-        monkeypatch.setattr(
-            mhc_kernels,
-            name,
-            lambda *a, _n=name, _f=orig, **kw: (hits.append(_n), _f(*a, **kw))[1],
-        )
+
+        def _record(*a, _n=name, _f=orig, **kw):
+            hits.append(_n)
+            return _f(*a, **kw)
+
+        monkeypatch.setattr(mhc_kernels, name, _record)
 
     fused = layer.pre(s, ctx)
     assert hits == ["mhc_mean_square_project"]
@@ -799,7 +800,12 @@ def test_mhc_mean_square_project_rejects_invalid_inputs(monkeypatch):
     monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
     hits: list[str] = []
     orig = mhc_kernels.mhc_mean_square
-    monkeypatch.setattr(mhc_kernels, "mhc_mean_square", lambda *a, **kw: (hits.append("fallback"), orig(*a, **kw))[1])
+
+    def _record_fallback(*a, **kw):
+        hits.append("fallback")
+        return orig(*a, **kw)
+
+    monkeypatch.setattr(mhc_kernels, "mhc_mean_square", _record_fallback)
     monkeypatch.setattr(
         mhc_kernels, "mhc_mean_square_project", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected"))
     )
