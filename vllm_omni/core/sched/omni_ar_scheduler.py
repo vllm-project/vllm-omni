@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, cast
 
 import numpy as np
@@ -39,6 +39,13 @@ from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, 
 from vllm_omni.core.sched.pd_rotation import LocalPDRotator
 from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
+from vllm_omni.core.sched.streaming_session import (
+    extend_streaming_session_upstream,
+    prepare_streaming_update_fence,
+    try_hybrid_checkpoint_update,
+    try_native_downstream_prompt_update,
+    try_window_policy_update,
+)
 from vllm_omni.core.sched.utils import (
     free_kv_blocks_in_physical_order,
 )
@@ -267,6 +274,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._parked_duplex_req_ids: set[str] = set()
         policy_path = getattr(self.vllm_config.model_config, "scheduler_window_policy", None)
         if isinstance(policy_path, str) and policy_path:
             self._window_policy = resolve_obj_by_qualname(policy_path)()
@@ -984,22 +992,70 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 len(running),
             )
 
+    @staticmethod
+    def _kv_holding_request_may_prefill(
+        request: Request,
+        *,
+        num_spec: int = 0,
+        max_model_len: int | None = None,
+    ) -> bool:
+        """Whether a KV-holding request is runnable now and may add a non-uniform span."""
+        if getattr(request, "status", None) not in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ):
+            return False
+        computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+        prompt_len = getattr(request, "num_prompt_tokens", None)
+        if prompt_len is None:
+            prompt_ids = getattr(request, "prompt_token_ids", None)
+            if prompt_ids is not None:
+                prompt_len = len(prompt_ids)
+        if prompt_len is not None:
+            if computed < int(prompt_len):
+                return True
+            total = getattr(request, "num_tokens", None)
+            if total is not None:
+                if int(total) - computed != 1:
+                    return True
+                if max_model_len is not None and num_spec > 0:
+                    return computed + 1 + num_spec + 1 > max_model_len
+                return False
+            return False
+        return True
+
     def _talker_waiting_prefill_may_run(self) -> bool:
-        """Check whether waiting input can join this step.
+        """Check whether waiting or resumed KV-holding input can join this step.
 
         Retain K-step drafts when running and streaming-input slots already
-        fill capacity. A waiting request then cannot introduce a prefill."""
-        if not self.waiting:
+        fill the active admission cap. A waiting request then cannot introduce
+        a prefill."""
+        kv_holding = getattr(self, "kv_holding_waiting", ())
+        if not self.waiting and not kv_holding:
             return False
-        max_running = getattr(self, "max_num_running_reqs", None)
-        if max_running is None:
-            # Unknown capacity: assume the waiting request joins (the
-            # pre-existing behaviour, which is the safe direction -- an
-            # uneven batch is dropped a step later instead of being fed to
-            # the runner as a mixed span).
+        max_active = getattr(self, "max_num_active_reqs", None)
+        if max_active is None:
+            max_active = getattr(self, "max_num_running_reqs", None)
+        if max_active is not None:
+            num_running = len(self.running) + int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+            if num_running >= int(max_active):
+                return False
+        if self.waiting:
             return True
-        num_running = len(self.running) + int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
-        return num_running < int(max_running)
+        num_spec = int(getattr(self, "num_spec_tokens", 0) or 0)
+        max_len = getattr(self, "max_model_len", None)
+        try:
+            max_len = int(max_len) if max_len is not None else None
+        except (TypeError, ValueError):
+            max_len = None
+        return any(
+            OmniARScheduler._kv_holding_request_may_prefill(
+                req,
+                num_spec=num_spec,
+                max_model_len=max_len,
+            )
+            for req in kv_holding
+        )
 
     def _drop_talker_drafts_if_prefill_pending(self, *, prefill_admission_deferred: bool = False) -> None:
         """Clear batch drafts when the next step would have uneven query spans.
@@ -1538,8 +1594,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if coalesce_talker_refill:
             logger.info_once("MiniCPM-o Talker coalesced a refill for one K-step")
         self._last_talker_refill_deferred = coalesce_talker_refill
-        if not coalesce_talker_refill and not coalescing_enabled:
-            self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
 
         step = self._begin_seeded_isolation(
             coalesce_talker_refill=coalesce_talker_refill,
@@ -1579,7 +1633,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     defer_generation = self._should_defer_ar_generation(self._get_ar_coalescing_ready_request_ids())
                 if defer_generation:
                     self.max_num_scheduled_tokens = 0
-            if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
+            if not defer_generation:
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
             phase_guard = (
                 self._pd_rotator.step(self, throttle_prefills)
@@ -1643,6 +1697,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             scheduler_output,
             finished_requests_needing_kv_transfer=finished_reqs,
         )
+        if parked := getattr(self, "_parked_duplex_req_ids", None):
+            omni_output.parked_duplex_req_ids = parked - omni_output.finished_req_ids
+            parked.clear()
         if window_ops:
             omni_output.duplex_carry_ops = window_ops
         if checkpoint_ops:
@@ -2515,262 +2572,43 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """Apply the next streaming update to a persistent session.
 
-        Stage 0 uses upstream prompt extension. A MiniCPM Talker preserves its
-        accumulated prompt while it fits, then rebuilds a bounded window and
-        re-enters admission. Other downstream stages retain their existing
-        replacement or connector-polling behavior.
-
-        Discards the last sampled output token from the prior input chunk at
-        stage 0.
+        Execution order is explicit across five stages:
+        1. Fence async in-flight tokens and capture the confirmed boundary.
+        2. Handle hybrid (KV + GDN/Mamba) checkpoint pause/restore/save.
+        3. Run stage-owned window compaction / tail rollback before appending.
+        4. Apply downstream native streaming prompt growth / rollover (Talker).
+        5. Replace the prompt on ``meta.replace_streaming_prompt`` or extend
+           via upstream ``Scheduler._update_request_as_session``.
 
         Returns whether the update was applied, per the pinned upstream
         contract: ``_handle_stopped_request`` resumes a session only on a
         truthy result and parks it (``WAITING_FOR_STREAMING_REQ``) otherwise.
-        Every replacement path here ends with the session re-entering
-        admission, so it reports True; an overflow reports False and is
-        finished by ``_handle_stopped_request``'s overflow guard. An update
-        upstream's own ``max_model_len`` guard drops also reports False, but
-        leaves the session alive (``dropped_streaming_updates``): its
-        provisional token state is rolled back and its empty reply is frozen
-        at the rejection.
         """
-        req_id = session.request_id
-        perf_chunk = perf_chunk_from_buffer(getattr(update, "model_intermediate_buffer", None))
-        # Kept so an update upstream drops can hand the snapshot back to the
-        # turn it interrupted.
-        prior_prompt_len_snapshot = self._new_prompt_len_snapshot.get(req_id)
-        self._new_prompt_len_snapshot[req_id] = len(update.prompt_token_ids)
-        outstanding_async_tokens = getattr(session, "num_output_placeholders", 0)
-        # Use the same confirmed span that upstream preserves when extending
-        # a session. The segment output list is cleared on a resumable stop,
-        # and, for an already queued append, can still include its terminator.
-        confirmed_end = session.num_computed_tokens - outstanding_async_tokens
-        segment_output_ids = list(session._all_token_ids[session.num_prompt_tokens : confirmed_end])
-        completed_terminator = (
-            session._all_token_ids[confirmed_end]
-            if session.num_prompt_tokens <= confirmed_end < len(session._all_token_ids)
-            else None
-        )
-        # Seed the stale share in SCHEDULED-token units (see the segment-stop
-        # site in update_from_output): num_in_flight_tokens matches what each
-        # pre-replacement frame will drain, so the counter reaches exactly
-        # zero and the new segment's frames are never swallowed. This also
-        # covers an in-flight prefill chunk, which carries no placeholders
-        # but must still have its late output dropped. Assign, never
-        # accumulate: update_from_output fences the same in-flight tokens when
-        # a resumable stop applies a queued update through this helper.
-        in_flight_tokens = int(getattr(session, "num_in_flight_tokens", 0) or 0)
-        if in_flight_tokens > 0:
-            session.drop_stale_output = True
-            session.num_stale_output_tokens = in_flight_tokens
-        if outstanding_async_tokens > 0:
-            # Async scheduling may already have sampled the previous
-            # segment's next token. Drop that late token instead of
-            # appending it to the new streaming segment.
-            session.async_tokens_to_discard = 1
-            session.num_computed_tokens -= session.num_output_placeholders
-            session.num_output_placeholders = 0
-            session.num_output_placeholder_steps = 0
-        # Clear stale drafts unconditionally, not only under
-        # async scheduling. With async off -- which the K-step vehicle
-        # requires -- a draft proposed before the segment boundary survived
-        # into the next segment's prefill; the runner discards prefill rows
-        # that are not the final chunk, so that row produced no token
-        # forever and the request either tripped a negative num_new_tokens
-        # or livelocked until it timed out.
-        session.spec_token_ids = []
-        stage_id = self.vllm_config.model_config.stage_id
+        fence = prepare_streaming_update_fence(self, session, update)
 
-        update_infos = (
-            getattr(update, "model_intermediate_buffer", None),
-            getattr(update, "additional_information", None),
-        )
-        upd_buf = update_infos[0]
-        from vllm_omni.core.sched.hybrid_checkpoint import ORDERED_CONTROL_BARRIER_KEY
+        handled, pending_save = try_hybrid_checkpoint_update(self, session, update, fence)
+        if handled is not None:
+            return handled
 
-        is_upd_interruption = bool(isinstance(upd_buf, dict) and upd_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True)
-        session._is_interruption_barrier = is_upd_interruption
-        if is_upd_interruption:
-            queued_barriers = int(getattr(session, "_queued_interruption_barriers", 0) or 0)
-            session._queued_interruption_barriers = max(0, queued_barriers - 1)
-        # Hybrid (KV + GDN/Mamba) state checkpoint directives on streaming updates.
-        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
-        pending_save = None
-        if ckpt_coord is not None:
-            from vllm_omni.core.sched.hybrid_checkpoint import (
-                DeferredCheckpointRestore,
-                extract_checkpoint_directive,
-            )
-
-            for info in update_infos:
-                save_tag, restore_tag, expected_gen, enc_cursor, pause_park = extract_checkpoint_directive(info)
-                if save_tag is None and restore_tag is None and not pause_park:
-                    continue
-                update_mm_features = getattr(update, "mm_features", None)
-                caller_owns_free = RequestStatus.is_finished(session.status)
-                parked_by_update = False
-                if pause_park:
-                    was_parked = session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-                    quiescent_now = ckpt_coord.request_pause_and_park(session, discard_uncommitted=True)
-                    if quiescent_now:
-                        if not was_parked:
-                            self.num_waiting_for_streaming_input += 1
-                            parked_by_update = True
-                    elif restore_tag is not None:
-                        # Tick 1 of 2-tick protocol: let the <=1 in-flight step drain
-                        # in update_from_output() before atomically restoring on Tick 2.
-                        ckpt_coord.defer_restore(
-                            req_id,
-                            DeferredCheckpointRestore(
-                                tag=restore_tag,
-                                expected_generation=expected_gen,
-                                save_tag_after=save_tag,
-                                encoder_cursor=enc_cursor,
-                                new_prompt_token_ids=list(update.prompt_token_ids),
-                                new_mm_features=list(update_mm_features) if update_mm_features else None,
-                                arrival_time=update.arrival_time,
-                                sampling_params=update.sampling_params,
-                                perf_chunk=perf_chunk,
-                            ),
-                        )
-                        return False
-                if restore_tag is not None:
-                    return self._apply_hybrid_checkpoint_restore(
-                        session,
-                        restore_tag=restore_tag,
-                        expected_gen=expected_gen,
-                        save_tag=save_tag,
-                        enc_cursor=enc_cursor,
-                        new_prompt_token_ids=update.prompt_token_ids,
-                        new_mm_features=update_mm_features,
-                        arrival_time=update.arrival_time,
-                        sampling_params=update.sampling_params,
-                        perf_chunk=perf_chunk,
-                        caller_owns_free=caller_owns_free,
-                        undo_park_count=parked_by_update,
-                    )
-                if save_tag is not None:
-                    pending_save = (save_tag, enc_cursor)
-                break
-        if self._window_policy is not None:
-            replacement_len = self._window_policy.prepare_append(
+        applied = try_window_policy_update(self, session, update, fence)
+        if applied is None:
+            applied = try_native_downstream_prompt_update(self, session, update, fence)
+        if applied is None and _streaming_update_replaces_prompt(fence.update_infos):
+            self._release_replaced_streaming_prompt_cache(session)
+            self._replace_streaming_session(session, update)
+            applied = True
+        if applied is None:
+            applied = extend_streaming_session_upstream(
                 self,
                 session,
                 update,
-                segment_output_ids=segment_output_ids,
-                completed_terminator=completed_terminator,
+                fence,
+                super()._update_request_as_session,
+                pending_save=pending_save,
             )
-            if replacement_len is not None:
-                # The rebuilt prompt is bounded by the client's window settings,
-                # not by the model, so it needs the same max_model_len check as
-                # a plain extension. The policy replaces the whole prompt, so the
-                # replacement length is the projection, not the session's current
-                # prompt plus an extension.
-                if self._streaming_update_overflows(session, update, projected_len=replacement_len):
-                    return False
-                self._release_replaced_streaming_prompt_cache(session)
-                self._replace_streaming_session(session, update)
-                set_request_perf_chunk(session, perf_chunk)
-                return True
-        streaming_prompt_payload = next(
-            (
-                info
-                for info in update_infos
-                if isinstance(info, dict)
-                and isinstance(info.get("meta"), dict)
-                and "next_stage_prompt_len" in info["meta"]
-            ),
-            None,
-        )
-        if stage_id != 0 and streaming_prompt_payload is not None and self._native_data_plane:
-            mm_feature_base = session.num_computed_tokens
-            try:
-                replaced = self._update_native_streaming_prompt(session, streaming_prompt_payload)
-            except ValueError as exc:
-                # This streaming update has already been dequeued. Report the
-                # permanent contract failure so the next scheduling pass
-                # finishes only this request instead of crashing EngineCore.
-                self._streaming_context_overflow[req_id] = (session.client_index, str(exc))
-                if not session.is_finished():
-                    self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
-                # The failure is terminal for the session. Upstream's drain
-                # tries the next queued entry after a False verdict, which
-                # would resume a request that is about to be failed, so
-                # discard the pending turns as a context overflow does.
-                # Queue only: the free stays with whichever path above (or
-                # the ``_handle_stopped_request`` caller) already owns it.
-                pending_updates = getattr(session, "streaming_queue", None)
-                if pending_updates is not None:
-                    pending_updates.clear()
-                return False
-            if replaced is not None:
-                if replaced:
-                    # The window recipe needs the old prompt and confirmed
-                    # codec ids, so it runs before their KV/encoder state is
-                    # released. The rebuilt prompt is then admitted from zero.
-                    self._release_replaced_streaming_prompt_cache(session)
-                    self._reset_streaming_session_replacement_state(session)
-                else:
-                    session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
-                    if update.mm_features:
-                        # Match upstream streaming-session extension semantics.
-                        # The helper has already appended this condition, so use
-                        # the pre-append confirmed length as the MM offset base.
-                        for mm_feature in update.mm_features:
-                            mm_feature.mm_position = replace(
-                                mm_feature.mm_position,
-                                offset=mm_feature.mm_position.offset + mm_feature_base,
-                            )
-                        session.mm_features.extend(update.mm_features)
-                self._finish_streaming_session_update(session, update)
-                set_request_perf_chunk(session, perf_chunk)
-                return True
-        if _streaming_update_replaces_prompt(update_infos):
-            self._release_replaced_streaming_prompt_cache(session)
-            self._replace_streaming_session(session, update)
-            set_request_perf_chunk(session, perf_chunk)
-            return True
-        if self._streaming_update_overflows(session, update):
-            return False
-        session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
-        # The pin truncates at ``num_tokens - 1`` and asserts that
-        # ``num_computed_tokens`` does not pass that index. Omni still keeps
-        # every computed token: when the computed span already includes the
-        # final token, append a sentinel so the truncation drops the copy
-        # and the ``hash_block_size`` slice stays in range.
-        # Both adjustments are provisional: upstream runs its own
-        # ``max_model_len`` guard before it truncates, so a dropped update
-        # never consumes them.
-        prior_num_computed_tokens = session.num_computed_tokens
-        sentinel_appended = False
-        if session.num_computed_tokens >= session.num_tokens and session._all_token_ids:
-            session._all_token_ids.append(session._all_token_ids[-1])
-            sentinel_appended = True
-        if session.num_tokens > 0 and session.num_computed_tokens > session.num_tokens - 1:
-            session.num_computed_tokens = session.num_tokens - 1
-        applied = super()._update_request_as_session(session, update)
-        if not applied:
-            # Dropped by upstream, session kept alive. Undo the provisional
-            # token/computed state so the sentinel does not survive as a
-            # phantom output token, and leave the active turn's
-            # ``model_intermediate_buffer`` and prompt-length snapshot alone.
-            if sentinel_appended:
-                session._all_token_ids.pop()
-            session.num_computed_tokens = prior_num_computed_tokens
-            if prior_prompt_len_snapshot is None:
-                self._new_prompt_len_snapshot.pop(req_id, None)
-            else:
-                self._new_prompt_len_snapshot[req_id] = prior_prompt_len_snapshot
-            self._snapshot_dropped_streaming_update_reply(session)
-            return False
-        if pending_save is not None and ckpt_coord is not None:
-            ckpt_coord.arm_save(req_id, tag=pending_save[0], encoder_cursor=pending_save[1])
-        if hasattr(update, "model_intermediate_buffer"):
-            session.model_intermediate_buffer = update.model_intermediate_buffer
-        # Stage 0 extends the prompt through upstream's body; propagate its
-        # applied/dropped verdict for the pinned _handle_stopped_request loop.
-        set_request_perf_chunk(session, perf_chunk)
-        return True
+        if applied:
+            set_request_perf_chunk(session, fence.perf_chunk)
+        return applied
 
     def _snapshot_dropped_streaming_update_reply(self, session: Request) -> None:
         """Freeze the empty LENGTH reply of an update upstream just dropped.
@@ -3096,8 +2934,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._finish_overflowed_streaming_session(request)
             return True
         if not finished:
-            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ and self._is_duplex_stage0():
+            if self._is_duplex_stage0():
                 self.reset_preempted_req_ids.add(request.request_id)
+                self._parked_duplex_req_ids.add(request.request_id)
             if request not in self.waiting:
                 # This path admits resumed sessions because Omni overrides the
                 # upstream update_from_output path that normally does so.

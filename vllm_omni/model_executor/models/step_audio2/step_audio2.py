@@ -135,7 +135,7 @@ class StepAudio2ForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
         """Explicit vLLM embedding hook for both stages."""
         if self.model_stage == "token2wav":
             return self.model.embed_input_ids(input_ids)
-        return self.model.get_input_embeddings(input_ids, multimodal_embeddings)
+        return self.model.get_input_embeddings(input_ids, multimodal_embeddings, is_multimodal=is_multimodal)
 
     def embed_multimodal(self, **kwargs):
         """Delegate multimodal embedding to thinker stage only."""

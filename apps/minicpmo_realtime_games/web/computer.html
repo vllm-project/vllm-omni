@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>浏览器控制台 · MiniCPM-o 5.5</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #f5f6ef; color: #202936; font: 16px/1.5 system-ui, sans-serif }
+    main { max-width: 1380px; margin: auto; padding: 24px 3vw }
+    header { display: flex; align-items: center; gap: 16px; margin-bottom: 16px }
+    h1 { font-size: 24px; margin: 0 }
+    #origin { margin-left: auto; font: 14px monospace; overflow-wrap: anywhere }
+    section { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 22px; align-items: start }
+    figure { margin: 0; max-width: 100%; justify-self: center; width: fit-content }
+    #view { position: relative; background: #e5eae4; border-radius: 12px; overflow: hidden; outline: 2px solid }
+    #screen { display: block; max-width: 100%; max-height: 76vh; touch-action: none; cursor: crosshair }
+    #mark { position: absolute; width: 26px; height: 26px; transform: translate(-50%,-50%);
+      pointer-events: none; border-radius: 50%; border: 3px solid white; box-shadow: 0 0 0 3px #ed3356 }
+    figcaption, p { font-size: 14px; color: #4a5b69; margin: 12px 0 0; overflow-wrap: anywhere }
+    form { background: #fff; display: grid; gap: 14px; border: 2px solid; border-radius: 16px; padding: 18px }
+    label, button { font-weight: 650 }
+    textarea, button, select { font: inherit; border: 2px solid #202936; border-radius: 10px; padding: 10px; color: inherit }
+    select { display: block; background: white; width: 100%; margin-top: 6px }
+    textarea { display: block; width: 100%; resize: vertical; margin-top: 6px; font-weight: 400 }
+    button { font-weight: 700; background: #ffdaad; cursor: pointer }
+    button:disabled { opacity: .55; cursor: default }
+    input { accent-color: #207767 }
+    #start { background: #94e3d8 }
+    #status { font-weight: 650; color: #16594e; overflow-wrap: anywhere }
+    @media (max-width: 820px) { section { grid-template-columns: 1fr } header { flex-wrap: wrap } }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>浏览器控制台</h1><b>MiniCPM-o 5.5</b><span id="origin"></span></header>
+    <section>
+      <figure>
+        <div id="view"><img id="screen" draggable="false" alt="目标网页的实时画面"><i id="mark" hidden></i></div>
+        <figcaption>点击或拖动画面即可手动接管。按 Esc 停止模型，关闭窗口结束浏览器会话。</figcaption>
+        <p id="last"></p>
+      </figure>
+      <form>
+        <label>任务<textarea id="task" required maxlength="500" rows="4" placeholder="例如，请点击向左的箭头按钮。"></textarea></label>
+        <label>允许的操作<select id="tool">
+          <option value="click">仅点击</option>
+          <option value="drag">仅拖动</option>
+          <option value="key_press">仅按键</option>
+          <option value="all">点击、移动、拖动和按键</option>
+        </select></label>
+        <label><input type="checkbox" id="single"> 只执行一步</label>
+        <label><input type="checkbox" id="mic"> 用麦克风指挥</label>
+        <button id="start" disabled>开始控制</button>
+        <button id="stop" type="button" disabled>停止并接管</button>
+        <output id="status">请通过 browser_use.py 启动独立浏览器</output>
+        <p>开始后，网页截图和已启用的麦克风音频会发送给模型。仅在可信的测试页面上使用。</p>
+      </form>
+    </section>
+  </main>
+  <script type="module" src="computer.mjs"></script>
+</body>
+</html>

@@ -445,6 +445,29 @@ class TestAsyncOutputLoopLogic:
         with pytest.raises(FileNotFoundError):
             shared_memory.SharedMemory(name=str(created_handles[0]["name"]))
 
+    @pytest.mark.parametrize("raise_in_loop", [False, True])
+    def test_async_output_loop_releases_pinned_d2h_buffer_on_exit(
+        self,
+        mocker,
+        raise_in_loop: bool,
+    ) -> None:
+        proc = _make_worker_proc(step_execution=False)
+
+        def _seed_and_maybe_fail(_video_shm):
+            diffusion_ipc._PINNED_HOST_TLS.buffer = torch.empty((16,), dtype=torch.uint8)
+            if raise_in_loop:
+                raise RuntimeError("async loop failure")
+
+        mocker.patch.object(proc, "_process_async_outputs", side_effect=_seed_and_maybe_fail)
+
+        if raise_in_loop:
+            with pytest.raises(RuntimeError, match="async loop failure"):
+                proc._async_output_loop()
+        else:
+            proc._async_output_loop()
+
+        assert not hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer")
+
 
 class TestAsyncOutputLoopStreamDevice:
     """The D2H stream must live on the device the worker selected."""

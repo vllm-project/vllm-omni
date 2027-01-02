@@ -414,6 +414,7 @@ class DuplexSessionRunner:
         if clocked or unit_receipts_enabled(session.config.extra_body):
             clock_options = session.config.extra_body if clocked else None
             self._unit_tracker = InputClock(
+                session_id=session.session_id,
                 receipts_only=not clocked,
                 emit=self._emit_events,
                 plugin=plugin,
@@ -1939,7 +1940,7 @@ class DuplexSessionRunner:
             candidate = self.plugin.runtime_config_for_abandoned_tool_call(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
-                ToolCallAbandonment(settlement.origin, reason),
+                ToolCallAbandonment(settlement.origin, reason, overlapped=settlement.overlapped),
                 history_len=len(session.history),
             )
             if candidate is not None:
@@ -3484,6 +3485,12 @@ class DuplexSessionRunner:
             and session.turn_id > 0
         )
 
+    def is_late_model_turn(self, epoch: int, turn_id: int) -> bool:
+        """Indicates whether the passed epoch & turn_id are late; this is primarily used
+        for tracking in watermarking when strict watermarking failures are disabled.
+        """
+        return (epoch, turn_id) < (self.session.epoch, self.session.turn_id + self.run.pending_interruptions)
+
     async def _interrupt_resident_response(self, *, reason: str) -> bool:
         """Stop playback and enqueue the model's ordered resident control, if supported."""
         session = self.session
@@ -4050,7 +4057,10 @@ class DuplexSessionRunner:
                 unanswered_source_ids=unanswered_source_ids,
             )
             return
-        if session.capabilities.supports_text_only_turn:
+        if (
+            session.capabilities.supports_text_only_turn
+            or session.capabilities.function_call_output_continuation == "client_response_create"
+        ):
             runtime = session.runtime_config
             updated = self.plugin.prune_tool_followups(runtime, history_source_ids=session.history_source_ids)
             if updated is not None:

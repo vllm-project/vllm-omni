@@ -15,25 +15,23 @@ vLLM-Omni currently recommends using the Docker image setup steps below.
 #### Installation of vLLM
 
 vLLM-Omni is built on vLLM. The XPU builds of vLLM and PyTorch are not on PyPI,
-and `requirements/xpu.txt` does not install them. Install vLLM for XPU first,
-following the
-[vLLM XPU installation guide](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/getting_started/installation/gpu.xpu.inc.md)
-for vLLM 0.34.0, the release the published 0.34.0 XPU wheel below is built
-for, including the oneAPI runtime packages it lists for XPU graph support.
-A source checkout of this branch instead targets vLLM 0.36.0, installed
-over that runtime; see the source and Docker build instructions below.
+and `requirements/xpu.txt` does not install them. Install vLLM 0.36.0 for XPU
+first, following the
+[vLLM XPU installation guide](https://github.com/vllm-project/vllm/blob/v0.36.0/docs/getting_started/installation/gpu.xpu.inc.md)
+(or start from `vllm/vllm-openai-xpu:v0.36.0`), including the Intel oneAPI
+runtime packages required for XPU graph support.
 
 #### Installation of vLLM-Omni
 
-Install the 0.34.0 XPU wheel after installing the matching vLLM XPU runtime:
+Install the 0.36.0 XPU wheel after installing the matching vLLM 0.36.0 XPU runtime:
 
 ```bash
-uv pip install 'vllm-omni==0.34.0+xpu' --extra-index-url https://wheels.vllm.ai/omni/v0.34.0/xpu \
-  --excludes <(printf 'torch\ntriton-xpu\n')
+uv pip install 'vllm-omni==0.36.0+xpu' --extra-index-url https://wheels.vllm.ai/omni/v0.36.0/xpu \
+  --excludes <(printf 'torch\ntriton\ntriton-xpu\n')
 ```
 
-`--excludes` keeps the PyTorch and Intel runtime packages from the vLLM XPU
-install; without it, `uv` re-resolves `torch` and can downgrade them.
+`--excludes` keeps the PyTorch, Triton, and Intel runtime packages from the
+vLLM XPU install; without it, `uv` re-resolves `torch` and can replace them.
 
 Nightly wheels use `https://wheels.vllm.ai/omni/nightly/xpu` and require a
 matching development runtime.
@@ -44,10 +42,9 @@ matching development runtime.
 
 This checkout targets vLLM v0.36.0 at commit
 `770a0d5eab903ce8c34f7fd24334cb190dabae94`; it does not import on vLLM 0.34.0.
-Start from a Python 3.12 environment that
-has the vLLM 0.34.0 XPU runtime installed as described above. That runtime
-ships the same Torch 2.15.0+xpu and Triton 3.9.0+xpu that vLLM 0.36.0
-requires.
+Start from an environment that has the matching XPU runtime (`torch==2.15.0+xpu`
+and `triton==3.9.0+xpu`) installed as described above (or inside
+`vllm/vllm-openai-xpu:v0.36.0`).
 
 For development or Gradio demos, run from the Omni repository root. The
 command replaces vLLM with the official `0.36.0+xpu` wheel from the
@@ -138,6 +135,6 @@ Pre-built XPU images are published to Docker Hub as
 - `nightly` and `nightly-<commit>`: builds of the latest main branch
 
 Run them with the same `docker run` options as the locally built image above,
-replacing `vllm-omni-xpu` with `vllm/vllm-omni-xpu:v0.34.0`.
+replacing `vllm-omni-xpu` with `vllm/vllm-omni-xpu:v0.36.0`.
 
 # --8<-- [end:pre-built-images]

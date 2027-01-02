@@ -473,3 +473,17 @@ def test_filtered_out_list_and_group_dependencies_keep_the_remaining_steps() -> 
     assert steps["job-b"]["depends_on"] == ["amd-build"]
     assert steps["job-b"]["allow_dependency_failure"] is True
     assert filtered["steps"][-1]["depends_on"] == "amd-build"
+
+
+def test_rocm_platform_change_keeps_diffusion_parallel_parity_jobs() -> None:
+    filtered = FILTER.filter_amd_nightly_suite(
+        _load_pipeline(AMD_NIGHTLY_PIPELINE),
+        ["vllm_omni/platforms/rocm/platform.py"],
+        pipeline_path=AMD_NIGHTLY_PIPELINE,
+    )
+
+    assert {
+        "FLUX TP2 and MOSS-Image SP2 Parity",
+        "Diffusion Pipeline Parallel Parity · 2 GPUs",
+        "Diffusion Pipeline Parallel and CFG Parity · 4 GPUs",
+    }.issubset(_labels(filtered))

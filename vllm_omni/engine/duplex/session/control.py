@@ -627,12 +627,17 @@ class SessionControl:
         try:
             # The client returns a result, not an authoritative function name
             # or argument list. Adaptation uses the call this session exposed.
-            prepared_item = {key: value for key, value in item.items() if key not in {"name", "arguments"}}
+            prepared_item = {
+                key: value for key, value in item.items() if key not in {"name", "arguments", "overlapped"}
+            }
             prepared_item["call_id"] = call.origin.call_id
             if call.origin.name is not None:
                 prepared_item["name"] = call.origin.name
             if call.origin.arguments is not None:
                 prepared_item["arguments"] = call.origin.arguments
+            prepared_item["response_id"] = call.origin.response_id
+            if call.overlapped:
+                prepared_item["overlapped"] = True
             candidate_runtime_config = self._ctx.plugin.runtime_config_for_function_output(
                 session.config,
                 deepcopy(dict(session.runtime_config)),
