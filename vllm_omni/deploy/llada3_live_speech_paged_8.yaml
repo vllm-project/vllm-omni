@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+base_config: llada3_live_speech_paged.yaml
+duplex_session:
+  max_sessions: 8
+stages:
+  - stage_id: 0
+    max_num_seqs: 8
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 5, 6, 7, 8]
+      prefill_cudagraph_capture_token_sizes: [
+        1, 2, 3, 4, 5, 6, 7, 8, 17, 18, 34, 36, 51, 54, 68, 72,
+        85, 90, 102, 108, 119, 126, 128, 136, 144, 256, 512
+      ]
+  - stage_id: 1
+    max_num_seqs: 8

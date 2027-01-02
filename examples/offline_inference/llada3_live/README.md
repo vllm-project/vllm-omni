@@ -177,6 +177,33 @@ checking numerical drift. For a local checkpoint, set
 `LLADA_LIVE_SPEECH_ROOT` and run `test_paged_codec_ragged_decode` in
 `tests/model_executor/models/llada3_live/test_speech_slots.py`.
 
+### Eight concurrent speech sessions
+
+Use `llada3_live_speech_paged_8.yaml` for up to eight sessions on one
+CUDA worker. The Thinker uses vLLM's native BailingMoE V3 projections,
+router and attention backend selection. Short audio appends reuse
+`chunk_kda` graphs with the native packed row order, including leading
+decode rows. Other layouts use the native KDA path. The paged Talker
+can process up to eight ready slots together.
+
+### Optional batch invariance
+
+The default profile allows BF16 rounding to vary with batch composition.
+For a vLLM version and backend that support batch invariance, set
+`VLLM_BATCH_INVARIANT=1` before launching the engine. This process-wide
+option leaves KDA execution to vLLM and skips the auxiliary KDA graphs.
+It does not guarantee identical sampled speech.
+
+vLLM 0.36.0 rejects this option for Bailing's `GDN_ATTN` backend.
+Leave the variable unset on that version. LLaDA Live does not override
+the backend check or provide a separate implementation.
+
+On a supported backend, set `LLADA_LIVE_MODEL` to the Thinker directory
+and `LLADA_LIVE_WAV` to a 16 kHz mono PCM16 recording of at least four
+seconds. Run `test_llada3_live_batch_consistency` in
+`tests/e2e/offline_inference/test_llada3_live.py` with the flag enabled
+to compare greedy decisions and token histories at concurrency 1, 4 and 8.
+
 ### Reference checks
 
 For test-only comparisons, add the [official HF checkout](https://github.com/inclusionAI/LLaDA3.0-Live/tree/978590d/hf)

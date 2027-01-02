@@ -701,7 +701,7 @@ def test_duplex_mel_wire_roundtrip(config):
 
 
 @pytest.mark.parametrize(
-    "sessions,slots,paged", [(1, False, False), (4, False, False), (4, True, False), (4, True, True)]
+    "sessions,slots,paged", [(1, False, False), (4, False, False), (4, True, False), (4, True, True), (8, True, True)]
 )
 def test_native_speech_deploy(sessions, slots, paged):
     from tests.helpers.stage_config import get_deploy_config_path
@@ -711,6 +711,8 @@ def test_native_speech_deploy(sessions, slots, paged):
     name = "llada3_live_speech_batch.yaml" if sessions > 1 else "llada3_live_speech.yaml"
     if slots:
         name = "llada3_live_speech_paged.yaml" if paged else "llada3_live_speech_slots.yaml"
+    if sessions == 8:
+        name = "llada3_live_speech_paged_8.yaml"
     deploy = load_deploy_config(get_deploy_config_path(name))
     stages = merge_pipeline_deploy(LLADA3_LIVE_SPEECH_PIPELINE, deploy)
     assert deploy.duplex_session.max_sessions == sessions
@@ -726,18 +728,22 @@ def test_native_speech_deploy(sessions, slots, paged):
     assert not thinker["enable_prefix_caching"]
     assert not thinker["async_scheduling"]
     assert thinker["additional_config"]["llada_cuda_graphs"]
+    assert "llada_stable_batch" not in thinker["additional_config"]
+    assert not thinker.get("attention_backend")
     assert talker["additional_config"]["llada_cuda_graphs"]
     assert talker["additional_config"].get("llada_paged_codec", False) is paged
     for option in ("llada_talker_slots", "llada_fused_mtp", "llada_streaming_wave"):
         assert talker["additional_config"].get(option, False) is slots
 
 
-def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
+@pytest.mark.parametrize("strict", [False, True])
+def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch, strict):
     from unittest.mock import Mock
 
     from vllm_omni import platforms
     from vllm_omni.model_executor.models.llada3_live import audio_graph, kda_graph, thinker
 
+    monkeypatch.setattr(thinker.envs, "VLLM_BATCH_INVARIANT", strict)
     cls = thinker.LLaDA3LiveForConditionalGeneration
     audio = SimpleNamespace(graphs=None, conv1=SimpleNamespace(weight=SimpleNamespace(is_cuda=True, device="cuda:0")))
     language = Mock()
@@ -752,7 +758,10 @@ def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
     model.capture_auxiliary_graphs()
     model.capture_auxiliary_graphs()
     audio_graph.AudioGraphs.assert_called_once_with(audio)
-    kda_graph.KDAGraphs.assert_called_once_with(language, 4, "cuda:0")
+    if strict:
+        kda_graph.KDAGraphs.assert_not_called()
+    else:
+        kda_graph.KDAGraphs.assert_called_once_with(language, 4, "cuda:0")
     assert audio.graphs is not None
     x = torch.arange(4)[:, None]
     for key, row in (("a", x[:1]), ("b", x[1:])):
@@ -761,5 +770,6 @@ def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch):
     assert model(None, positions, inputs_embeds=x) is language.return_value
     language.assert_called_once_with(None, positions, None, x)
     model.release_auxiliary_graphs()
-    kda_graph.KDAGraphs.return_value.release.assert_called_once_with()
+    if not strict:
+        kda_graph.KDAGraphs.return_value.release.assert_called_once_with()
     assert audio.graphs is None

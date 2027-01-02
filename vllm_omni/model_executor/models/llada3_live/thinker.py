@@ -6,6 +6,7 @@ from collections.abc import Iterable
 
 import torch
 from torch import nn
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3ForCausalLM
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
@@ -59,7 +60,9 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         from .kda_graph import KDAGraphs
 
         self.audio_encoder.graphs = AudioGraphs(self.audio_encoder)
-        self._kda_graphs = KDAGraphs(self.language_model, self._max_seqs, self.audio_encoder.conv1.weight.device)
+        # Strict mode must use the upstream backend's own metadata and kernels.
+        if not envs.VLLM_BATCH_INVARIANT:
+            self._kda_graphs = KDAGraphs(self.language_model, self._max_seqs, self.audio_encoder.conv1.weight.device)
 
     def release_auxiliary_graphs(self):
         if self._kda_graphs is not None:

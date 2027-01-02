@@ -187,3 +187,62 @@ def test_llada3_live_talker_graph_replay():
     for i in (0, 1, 2, 0):
         np.testing.assert_array_equal(audio(cases[i]), expected[i])
         assert set(model._graphs) == {(model.backbone, 1), (model.acoustic, 1)}
+
+
+@pytest.mark.skipif(
+    not os.getenv("LLADA_LIVE_MODEL") or not os.getenv("LLADA_LIVE_WAV"),
+    reason="requires a local Thinker checkpoint and PCM16 recording",
+)
+@pytest.mark.skipif(os.getenv("VLLM_BATCH_INVARIANT") != "1", reason="requires upstream batch invariance")
+@pytest.mark.asyncio
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+async def test_llada3_live_batch_consistency(tmp_path):
+    """Compare every greedy token, including control IDs, as other streams join and leave."""
+    import yaml
+
+    from vllm_omni import AsyncOmni
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+
+    path = os.environ["LLADA_LIVE_MODEL"]
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    config = AutoConfig.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    with wave.open(os.environ["LLADA_LIVE_WAV"], "rb") as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
+        pcm = np.frombuffer(wav.readframes(64 * SAMPLES), dtype="<i2").astype(np.float32) / 32768
+    frames = pcm[: len(pcm) // SAMPLES * SAMPLES].reshape(-1, SAMPLES)
+    assert len(frames) >= 10
+
+    # Use the actual speech profile's Stage 0 without the waveform decoder.
+    deploy = resolve_deploy_yaml(get_deploy_config_path("llada3_live_speech_paged_8.yaml"))
+    deploy.pop("session_mode")
+    deploy.pop("duplex_session")
+    deploy.update(pipeline="llada3_live", stages=deploy["stages"][:1])
+    profile = tmp_path / "thinker.yaml"
+    profile.write_text(yaml.safe_dump(deploy))
+    engine = AsyncOmni(model=path, deploy_config=str(profile))
+
+    async def run(width, index):
+        session = ThinkerSession(config, tokenizer, capacity=4096)
+        count = len(frames) - index % 3
+
+        async def chunks():
+            for frame in frames[:count]:
+                yield frame, ""
+
+        rows = []
+        async for decision in stream_thinker(engine, f"batch-{width}-{index}", session, chunks()):
+            rows.append((decision, tuple(session.tokens)))
+        assert len(rows) == count
+        return rows
+
+    try:
+        async with asyncio.timeout(240):
+            reference = await run(1, 0)
+            for width in (4, 8):
+                results = await asyncio.gather(*(run(width, i) for i in range(width)))
+                for index, rows in enumerate(results):
+                    for block, row in enumerate(rows):
+                        if row != reference[block]:
+                            pytest.fail(f"Divergence at concurrency {width}, row {index}, block {block}")
+    finally:
+        engine.shutdown()

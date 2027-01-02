@@ -27,6 +27,11 @@ def _meta(offsets):
 def test_layout_is_exact_and_scoped_to_one_step():
     keys = set(kda._layouts(4))
     assert len(keys) == 20
+    extended = set(kda._layouts(8))
+    assert len(extended) == 72 and set(kda._layouts(9)) == extended
+    assert (0, 1, 2, 3, 21, 39, 57, 75, 93) in extended
+    assert kda._layout(SimpleNamespace(additional_kwargs={}), _meta(list(range(0, 145, 18)))) in extended
+    assert kda._layout(SimpleNamespace(additional_kwargs={}), _meta(list(range(10)))) is None
     assert set(kda._layouts(1)) == {(0, 17), (0, 18)}
     ctx = SimpleNamespace(additional_kwargs={})
     meta = _meta([0, 1, 19])
@@ -129,8 +134,8 @@ def test_chunk_graph_reuse_after_index_cache_eviction():
     )
     stream = torch.cuda.Stream(device=device)
     with torch.cuda.stream(stream):
-        graphs = {loc: kda._ChunkGraph(layer, loc, stream) for loc in kda._layouts(4)}
-        for loc in [(0, 18), (0, 1, 19), (0, 18, 36), (0, 17), (0, 1, 19), (0, 18)]:
+        graphs = {loc: kda._ChunkGraph(layer, loc, stream) for loc in kda._layouts(8)}
+        for loc in [*graphs, (0, 17), (0, 1, 19), (0, 18)]:
             graph = graphs[loc]
             q, k, v = (torch.randn_like(x) for x in graph.qkv)
             g = -torch.rand_like(graph.g)

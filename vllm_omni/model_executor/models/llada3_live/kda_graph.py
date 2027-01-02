@@ -15,12 +15,15 @@ from vllm.third_party.flash_linear_attention.ops.index import (
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
+_MAX_SEQS = 8
+_APPEND_WIDTHS = (18, 17)
+
 
 def _layouts(max_seqs):
     # vLLM orders decode rows first. An audio append can include a deferred im_end.
-    for size in range(1, min(max_seqs, 4) + 1):
+    for size in range(1, min(max_seqs, _MAX_SEQS) + 1):
         for decodes in range(size):
-            for width in (18, 17):
+            for width in _APPEND_WIDTHS:
                 yield tuple(accumulate((1,) * decodes + (width,) * (size - decodes), initial=0))
 
 
@@ -30,11 +33,11 @@ def _layout(ctx, meta):
         or not meta.num_prefills
         or meta.spec_sequence_masks is not None
         or meta.checkpoint is not None
-        or meta.num_actual_tokens > 72
+        or meta.num_actual_tokens > _MAX_SEQS * max(_APPEND_WIDTHS)
     ):
         return None
     cu = meta.non_spec_query_start_loc
-    if cu is None or cu.numel() > 5 or cu.dtype != torch.int32:
+    if cu is None or cu.numel() > _MAX_SEQS + 1 or cu.dtype != torch.int32:
         return None
     if cu.numel() == 2:
         return (0, meta.num_actual_tokens)

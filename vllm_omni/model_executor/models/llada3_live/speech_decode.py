@@ -442,7 +442,8 @@ def step_batch(streams):
     """Advance each ready stream by at most one frame, preserving input order."""
     if not streams:
         return []
-    if len(streams) > 1:
+    # Fixed slots capture every active width, including ragged subsets.
+    if len(streams) > 1 and not all(s.slot is not None for s in streams):
         from vllm_omni.model_executor.models.qwen3_tts.segmented_graph_wrapper import CUDAGraphDecoderWrapper
 
         ranges = CUDAGraphDecoderWrapper._split_for_graph_buckets(len(streams), _BATCH_SIZES)

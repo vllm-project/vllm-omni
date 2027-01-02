@@ -2,14 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.model_executor.models.llada3_live import speech_decode
 from vllm_omni.model_executor.models.llada3_live.speech_slots import SlotBatch
 
 pytestmark = [pytest.mark.core_model]
+
+
+@pytest.mark.cpu
+def test_slotted_frame_uses_all_captured_rows(monkeypatch):
+    streams = [SimpleNamespace(slot=i) for i in reversed(range(8))]
+    run = Mock(return_value=list(range(8)))
+    monkeypatch.setattr(speech_decode, "_step_group", run)
+    assert speech_decode.step_batch(streams) == list(range(8))
+    run.assert_called_once_with(streams)
 
 
 def check_attention(device, dtype, ring, sentinel):

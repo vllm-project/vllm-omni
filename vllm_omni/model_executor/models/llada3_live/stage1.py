@@ -46,8 +46,8 @@ class LLaDA3LiveTalkerStage(nn.Module):
         self._codec_config = vllm_config if vllm_config.additional_config.get("llada_paged_codec", False) else None
         self._limit = vllm_config.scheduler_config.max_num_seqs
         if self._codec_config is not None:
-            if not self._slots or not 1 <= self._limit <= 4:
-                raise ValueError("Paged codec requires fixed slots and 1 to 4 active streams")
+            if not self._slots or not 1 <= self._limit <= 8:
+                raise ValueError("Paged codec requires fixed slots and 1 to 8 active streams")
             if torch.device(self.device).type != "cuda" or vllm_config.parallel_config.world_size != 1:
                 raise ValueError("Paged codec requires a single CUDA worker")
         self.requests: dict[str, _Request] = {}
@@ -71,7 +71,7 @@ class LLaDA3LiveTalkerStage(nn.Module):
                 from .speech_slots import SpeechSlots
                 from .speech_weights import Checkpoint
 
-                count = min(self._limit, 4)
+                count = self._limit if self._codec_config is not None else min(self._limit, 4)
                 cuda = self.model.freq.is_cuda and current_omni_platform.is_cuda()
                 wave = None
                 if cuda and self._streaming_wave:
