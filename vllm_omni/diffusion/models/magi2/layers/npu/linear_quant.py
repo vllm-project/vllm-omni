@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Online MXFP8 attention projections for MAGI-2 on Ascend."""
+"""MXFP8 attention projections for MAGI-2 on Ascend."""
 
 from __future__ import annotations
 
@@ -39,9 +39,14 @@ class GroupedMXFP8Method:
         else:
             parts, scales = zip(*(self._pack(weight) for weight in weights), strict=True)
             packed, scale = torch.stack(parts), torch.stack(scales)
+        self.register_projection(layer, packed, scale)
+
+    def register_projection(self, layer: Magi2GroupedLinear, weight: torch.Tensor, scale: torch.Tensor) -> None:
+        """Bind K-major weights and paired E8M0 scales before DLO inventories the layer."""
         del layer.weight
-        layer.register_buffer("weight", packed, persistent=False)
+        layer.register_buffer("weight", weight, persistent=False)
         layer.register_buffer("weight_scale", scale, persistent=False)
+        layer.quant_method = self
 
     def _pack(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Convert one modality at a time to the shared NPU linear method's K-major format."""
@@ -83,6 +88,4 @@ def finalize_mx_projections(transformer: Magi2Transformer) -> None:
     for block in transformer.layers:
         attention = block.attention
         for layer in (attention.linear_qkv, attention.linear_proj):
-            method = GroupedMXFP8Method()
-            method.process_weights_after_loading(layer)
-            layer.quant_method = method
+            GroupedMXFP8Method().process_weights_after_loading(layer)

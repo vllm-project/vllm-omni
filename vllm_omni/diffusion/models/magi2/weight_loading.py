@@ -8,19 +8,26 @@ must never be combined by a second weight exchange over that group.
 
 from __future__ import annotations
 
+import json
 import os
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from safetensors import safe_open
+from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.component_staging import execution_offload_facts
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
     from vllm_omni.diffusion.component_staging import OffloadPlan
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.lora.capability import MergedLoRASpec
@@ -30,6 +37,10 @@ if TYPE_CHECKING:
     from .modeling import Magi2Transformer
 
 logger = init_logger(__name__)
+
+MX_DESCRIPTION = "quant_model_description.json"
+MX_INDEX = "quant_model_weights.safetensors.index.json"
+_MX_TYPES = {4: "W4A4_MXFP4", 8: "W8A8_MXFP8"}
 
 
 def _flashinfer_quantization(config: object | None) -> str | None:
@@ -161,9 +172,24 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
     sp = int(getattr(parallel, "sequence_parallel_size", 1) or 1)
     tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
     placement = execution_offload_facts(od_config)
-    online, offline = _quantization_mode(od_config.quantization_config)
-    quantized = online or offline
-    use_npu_mx = online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu()
+    root = Path(str(getattr(od_config, "model", ""))).expanduser()
+    mx_dit = (root / "base" / MX_DESCRIPTION).is_file()
+    mx_text = (root / "text_encoder" / MX_DESCRIPTION).is_file()
+    if mx_dit or mx_text:
+        if not current_omni_platform.is_npu() or hsdp or tp != 1:
+            raise ValueError("MAGI-2 offline MX requires NPU and TP1 without HSDP")
+        if mx_text and (getattr(parallel, "text_encoder_tp_size", 1) or 1) != 1:
+            raise ValueError("MAGI-2 offline MX text encoder requires text encoder TP1")
+        if getattr(od_config, "enable_broadcast_weight_load", False):
+            raise ValueError("MAGI-2 offline MX requires rank-local loading without weight broadcast")
+    if mx_text and not mx_dit:
+        from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+        if isinstance(od_config.quantization_config, ComponentQuantizationConfig):
+            _validate_mx_components(od_config.quantization_config, mx_text=True)
+    online, offline = (None, "mx") if mx_dit else _quantization_mode(od_config.quantization_config)
+    quantized = online or offline or mx_text
+    use_npu_mx = mx_dit or (online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu())
     if use_npu_mx:
         if tp != 1 or parallel.ulysses_degree != sp or hsdp:
             raise ValueError("MAGI-2 NPU MX requires TP1, Ulysses equal to SP and no HSDP")
@@ -175,7 +201,9 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
             or getattr(od_config, "weight_transfer_config", None) is not None
             or getattr(od_config, "enable_broadcast_weight_load", False)
         ):
-            raise ValueError("MAGI-2 NPU MX requires immutable local BF16 checkpoints without HWR or weight updates")
+            raise ValueError(
+                "MAGI-2 NPU MX requires immutable local weights and BF16 activations without HWR or weight updates"
+            )
     if offline == "fp8":
         from .layers.musa.offline_fp8 import validate_offline_fp8_tp
 
@@ -336,6 +364,12 @@ class Magi2WeightsMixin:
 
     @staticmethod
     def supports_cpu_load_with_online_quantization(quant_config: object, device: torch.device) -> bool:
+        if current_omni_platform.is_npu():
+            from vllm_omni.quantization import resolve_component_quant_config
+
+            component = resolve_component_quant_config(quant_config, "transformer")
+            if component is not None and component.get_name() in ("mxfp4", "mxfp8"):
+                return True
         online, _ = _quantization_mode(quant_config)
         return online is not None
 
@@ -355,7 +389,9 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
     from .modeling import Magi2Transformer
 
     parallel = od_config.parallel_config
-    online, offline = _quantization_mode(od_config.quantization_config)
+    online, offline = (
+        (None, "mx") if config.moe.npu_precision_mode else _quantization_mode(od_config.quantization_config)
+    )
     int4_checkpoint = None
     if offline is None and current_omni_platform.is_musa() and getattr(od_config, "model", None):
         from .layers.musa.offline_int4 import Magi2Int4Checkpoint
@@ -440,3 +476,94 @@ def load_mxfp8_bank(target: torch.Tensor, scales: torch.Tensor, source: torch.Te
         values, scale = quantize_mxfp8(source[span].to(device=target.device))
         target[span].copy_(values)
         scales[span].copy_(scale)
+
+
+def resolve_mxfp_config(requested: QuantizationConfig | None, bits: int) -> QuantizationConfig:
+    """Reconcile the requested precision with the serialized ModelSlim format."""
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    if isinstance(requested, DiffusionMXFP4Config) and (
+        requested.mxfp4_scale_alg != 0 or requested.mxfp4_recipe != "default"
+    ):
+        raise ValueError("MAGI-2 offline MX requires mxfp4_scale_alg=0 and mxfp4_recipe='default'")
+    if any(
+        getattr(requested, key, None)
+        for key in ("ignored_layers", "require_smooth_scale", "w4a8_fallback_steps", "w4a8_fallback_layers")
+    ):
+        raise ValueError("MAGI-2 offline MX does not support quantization overrides or Smooth scales")
+    method = f"mxfp{bits}"
+    config = resolve_quant_config_from_disk(
+        requested, {"quant_method": method, f"is_checkpoint_{method}_serialized": True}
+    )
+    if config is None or not getattr(config, f"is_checkpoint_{method}_serialized", False):
+        raise ValueError(f"Expected serialized MAGI-2 {method} weights")
+    return config
+
+
+def _validate_mx_components(requested: ComponentQuantizationConfig, *, mx_text: bool) -> None:
+    unsupported = requested.component_configs.keys() - {"transformer", "transformer.shared_experts", "text_encoder"}
+    if unsupported:
+        raise ValueError(f"Unsupported MAGI-2 offline MX component prefixes: {sorted(unsupported)}")
+    if "text_encoder" in requested.component_configs:
+        text = requested.component_configs["text_encoder"]
+        if mx_text != (text is not None):
+            raise ValueError("MAGI-2 text_encoder quantization must match the checkpoint")
+        if text is not None:
+            resolve_mxfp_config(text, 8)
+
+
+def resolve_mxfp_bits(root: Path, requested: QuantizationConfig | None) -> int:
+    from vllm_omni.quantization import resolve_component_quant_config
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+    with (root / MX_DESCRIPTION).open() as file:
+        description = json.load(file)
+    bits = next((n for n, name in _MX_TYPES.items() if name == description.get("model_quant_type")), None)
+    if bits is None or description.get("group_size") != 32:
+        raise ValueError("MAGI-2 requires W8A8_MXFP8 or routed W4A4_MXFP4 with group_size=32")
+    component = resolve_component_quant_config(requested, "transformer")
+    if isinstance(requested, ComponentQuantizationConfig):
+        if component is None:
+            raise ValueError("MAGI-2 serialized checkpoint requires transformer quantization")
+        _validate_mx_components(requested, mx_text=(root.parent / "text_encoder" / MX_DESCRIPTION).is_file())
+        if "transformer.shared_experts" in requested.component_configs:
+            shared = requested.component_configs["transformer.shared_experts"]
+            if shared is None:
+                raise ValueError("MAGI-2 offline MX requires MXFP8 shared experts")
+            resolve_mxfp_config(shared, 8)
+    resolve_mxfp_config(component, bits)
+    return bits
+
+
+def mxfp8_linear(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Use the common Ascend MX path without re-quantizing serialized weights."""
+    from vllm_omni.quantization.npu_mx import native_mx_linear
+
+    if x.numel() == 0:
+        return x.new_empty((*x.shape[:-1], weight.shape[0]))
+    if weight_scale.shape[1] % 2:
+        weight_scale = nn.functional.pad(weight_scale, (0, 1))
+        weight = nn.functional.pad(weight.view(torch.uint8), (0, 32))
+    return native_mx_linear(x, weight.view(torch.uint8), weight_scale.view(weight.shape[0], -1, 2), 8, bias)
+
+
+def iter_mx_tensors(root: Path, keys: Iterable[str]) -> Iterator[tuple[str, torch.Tensor]]:
+    """Open each required Ascend shard once, skipping other ranks and unused encoder layers."""
+    with (root / MX_INDEX).open() as file:
+        index = json.load(file).get("weight_map")
+    if not isinstance(index, dict):
+        raise ValueError(f"Expected a weight_map in {root / MX_INDEX}")
+    shards: dict[str, list[str]] = defaultdict(list)
+    for key in keys:
+        filename = index.get(key)
+        if not isinstance(filename, str) or not filename.endswith(".safetensors") or Path(filename).name != filename:
+            raise ValueError(f"Missing or invalid MAGI-2 shard for {key}")
+        shards[filename].append(key)
+    del index
+    for filename, names in sorted(shards.items()):
+        with safe_open(root / filename, framework="pt", device="cpu") as source:
+            for name in names:
+                yield name, source.get_tensor(name)
