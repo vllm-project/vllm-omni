@@ -1295,3 +1295,32 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params.seed == default.seed
         assert stage_params.num_outputs_per_prompt == default.num_outputs_per_prompt
         assert stage_params is not default
+
+
+def test_single_stage_diffusion_without_quality_keeps_default(mock_engine_client) -> None:
+    """A request that omits quality keeps the engine's default quality."""
+    engine = SimpleNamespace(
+        stage_configs=[SimpleNamespace(stage_type="diffusion", is_comprehension=False)],
+        default_sampling_params_list=[OmniDiffusionSamplingParams(quality="lossless")],
+    )
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = engine
+
+    _, _, request_params, _ = server._prepare_diffusion_image_request(prompt="cat", extra_body={})
+
+    assert request_params.quality == "lossless"
+
+
+@pytest.mark.parametrize("quality", ["auto", "hd"])
+def test_single_stage_diffusion_sets_quality_without_validating(mock_engine_client, quality: str) -> None:
+    """Only multi-stage requests validate quality up front; the single-stage path sets it as given."""
+    engine = SimpleNamespace(
+        stage_configs=[SimpleNamespace(stage_type="diffusion", is_comprehension=False)],
+        default_sampling_params_list=[OmniDiffusionSamplingParams()],
+    )
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = engine
+
+    _, _, request_params, _ = server._prepare_diffusion_image_request(prompt="cat", extra_body={"quality": quality})
+
+    assert request_params.quality == quality
