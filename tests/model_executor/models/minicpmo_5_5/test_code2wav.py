@@ -3,11 +3,13 @@
 
 import sys
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 import torch
 
-from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import SILENCE_CODE, CausalVocoder
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import _RequestState, _WorkItem
+from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import SILENCE_CODE, CausalVocoder, MiniCPMO55Code2Wav
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -85,7 +87,8 @@ def test_short_turn_silence_padding():
     assert not state.pending
 
 
-def test_interleaved_solver_buffers_are_request_local():
+@pytest.mark.parametrize("vary_shape", [False, True])
+def test_interleaved_solver_buffers_are_request_local(vary_shape):
     class SharedBufferDecoder(_Decoder):
         def set_stream_cache(self, prompt):
             super().set_stream_cache(prompt)
@@ -97,8 +100,9 @@ def test_interleaved_solver_buffers_are_request_local():
             cache = self.stream_cache
             solver = self.flow.decoder
             result = [cache["estimator_cnn_cache"].item(), cache["estimator_att_cache"].sum().item()]
-            cache["estimator_cnn_cache"] = solver.cnn_cache_buffer.fill_(tokens[0])
-            cache["estimator_att_cache"] = solver.att_cache_buffer[:, 1:3].fill_(tokens[0])
+            cache["estimator_cnn_cache"] = solver.cnn_cache_buffer.fill_(tokens[-1])
+            end = 4 if vary_shape and tokens[-1] == 9 else 3
+            cache["estimator_att_cache"] = solver.att_cache_buffer[:, 1:end].fill_(tokens[-1])
             return result
 
     backend = CausalVocoder.__new__(CausalVocoder)
@@ -106,18 +110,58 @@ def test_interleaved_solver_buffers_are_request_local():
     backend.decoder.flow.decoder = SimpleNamespace(cnn_cache_buffer=torch.zeros(1), att_cache_buffer=torch.zeros(2, 4))
     backend.silence_prefix = False
 
-    def decode(token, count, state=None):
-        previous = SimpleNamespace(token2wav=state) if state else None
+    def decode(token, count, state=None, *, final=False):
         return backend.decode(
-            SimpleNamespace(
-                previous=previous, tokens=torch.full((count,), token), last_chunk=state is not None, prompt_wav="a.wav"
+            _WorkItem(
+                output_index=0,
+                state_id="stream",
+                request_id="stream",
+                cache_epoch=0,
+                chunk_seq=0,
+                prompt_cache_id="a",
+                prompt_wav="a.wav",
+                last_chunk=final,
+                tokens=torch.full((count,), token),
+                previous=_RequestState(0, 0, "a", "a.wav", state) if state else None,
+                runtime_prompt_key=None,
+                duplex_epoch=0,
+                duplex_turn_id=0,
+                segment_text_utf8=torch.empty(0, dtype=torch.uint8),
+                tts_is_last_chunk=final,
+                segment_end=final,
+                turn_end=final,
             )
         )
 
     _, pending = decode(3, 4)
     _, running = decode(7, 25)
-    assert decode(4, 1, pending)[0].tolist() == [1, 8]
-    assert decode(5, 1, running)[0].tolist() == [7, 28]
+    cnn = running.flow_cache["estimator_cnn_cache"]
+    att = running.flow_cache["estimator_att_cache"]
+    assert cnn is not pending.flow_cache["estimator_cnn_cache"]
+    assert att is not pending.flow_cache["estimator_att_cache"]
+    empty, running = decode(0, 0, running)
+    assert not empty.numel()
+    audio, running = decode(9, 25, running)
+    assert audio[-2:].tolist() == [7, 28]
+    assert running.flow_cache["estimator_cnn_cache"] is cnn
+    if vary_shape:
+        assert running.flow_cache["estimator_att_cache"].shape == (2, 3)
+        assert running.flow_cache["estimator_att_cache"] is not att
+    else:
+        assert running.flow_cache["estimator_att_cache"] is att
+    _, cancelled = decode(8, 25)
+    released = ref(cancelled.flow_cache["estimator_cnn_cache"])
+    model = MiniCPMO55Code2Wav.__new__(MiniCPMO55Code2Wav)
+    model._states = {"cancelled": _RequestState(0, 0, "a", "a.wav", cancelled)}
+    model._request_prompt_keys = {}
+    model._prefetch_queue = {}
+    model._prefetch_pins = {}
+    model._prefetch_setup_holder = None
+    del cancelled
+    model.on_requests_finished(["cancelled"])
+    assert released() is None
+    assert decode(4, 1, pending, final=True)[0].tolist() == [1, 8]
+    assert decode(5, 1, running, final=True)[0].tolist() == [9, 54 if vary_shape else 36]
 
 
 def test_prefix_mel_budget_is_request_local():
