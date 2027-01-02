@@ -244,6 +244,12 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
         predictor = Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM
         extra = predictor._stage_connector_extra_config(vllm_config)
+        if current_omni_platform.is_npu():
+            from vllm_omni.platforms.npu.layers.triton_paged_attention import (
+                install_npu_triton_decode_attention_patch,
+            )
+
+            install_npu_triton_decode_attention_patch(max_decode_tokens=int(vllm_config.scheduler_config.max_num_seqs))
         if current_omni_platform.is_npu() and predictor._parse_bool_config(extra.get("code_predictor_frame_graph")):
             # The 15 codebook steps replay their own NPU graph. An outer MTP
             # graph would record the eager fallback and never enter that replay.
@@ -1904,6 +1910,34 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             sample_uniforms=sample_uniforms,
         )  # [B, Q]
 
+        if self._stacked_codec_embed is None:
+            self._build_stacked_codec_embed()
+        embed_weight = self._stacked_codec_embed
+        if embed_weight.device != dev:
+            embed_weight = embed_weight.to(device=dev)
+            self._stacked_codec_embed = embed_weight
+        if (
+            dev.type == "npu"
+            and q == 16
+            and embed_weight.dtype == torch.bfloat16
+            and last_id_hidden.dtype == torch.bfloat16
+            and text_step.dtype == torch.bfloat16
+            and text_step.numel() == bsz * embed_weight.shape[2]
+        ):
+            from vllm_omni.platforms.npu.layers.triton_paged_attention import (
+                HAS_TRITON,
+                fused_mtp_post_embed,
+            )
+
+            if HAS_TRITON:
+                return fused_mtp_post_embed(
+                    audio_codes,
+                    embed_weight,
+                    last_id_hidden,
+                    text_step,
+                    int(self._codebook_vocab_size),
+                )
+
         # Map invalid layer-0 ids (e.g. EOS) to PAD=0 so SpeechTokenizer sees only real codes.
         layer0 = audio_codes[:, :1]
         invalid0 = (layer0 < 0) | (layer0 >= int(self._codebook_vocab_size))
@@ -1911,9 +1945,6 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
         # Single gather over stacked [Q-1, V, H] replaces Q-1 serial embedding kernels.
         residual_ids_t = audio_codes[:, 1:]
-        if self._stacked_codec_embed is None:
-            self._build_stacked_codec_embed()
-        embed_weight = self._stacked_codec_embed.to(device=dev)
         row_idx = torch.arange(max_steps, device=dev).unsqueeze(0).expand(bsz, -1)
         gathered = embed_weight[row_idx, residual_ids_t]
         summed = (last_id_hidden.squeeze(1) + gathered.sum(dim=1)).unsqueeze(1)
