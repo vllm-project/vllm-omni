@@ -8,9 +8,9 @@ quantization-aware training (QAT).
 
 Both profiles are experimental. Only CPU contract tests have run. Real-checkpoint
 video generation, audio output and audio-video alignment remain unverified.
-GPU memory use is unmeasured for both four-GPU Ulysses and single-card
-streaming. The AR profile sets `gpu_memory_fraction: 0.6` for KV allocation.
-This setting does not establish that a given GPU can run the model.
+GPU memory use is unmeasured for four-GPU Ulysses serving. The AR profile sets
+`gpu_memory_fraction: 0.6` for KV allocation. This setting does not establish
+that a given GPU can run the model.
 
 ## Checkpoints
 
@@ -20,10 +20,9 @@ This setting does not establish that a given GPU can run the model.
 - **Adapter checkpoint (Stage-7 chunk-causal AV)**:
   `alibabagroup/SparkStreamer-H3-33B-158F-4Step-FP8` (RoLA + SGF+ writer +
   MXFP8 QAT).
-- **Single-card packed merged export**: the `merged/` subfolder of
+- **Packed merged export**: the `merged/` subfolder of
   `alibabagroup/SparkStreamer-H3-33B-158F-4Step-FP8` merges the student into
-  packed MXFP8 transformer shards for block streaming from host
-  memory.
+  packed MXFP8/NVFP4 transformer shards for `--quantization sparkstreamer_qat`.
 
 ## Deploy Profiles
 
@@ -41,18 +40,19 @@ and `streaming_buffer_seconds` because the VAE can delay frames until the final 
 All serving knobs are configured through `model_config` in the deploy YAML
 (prefixed with `sparkstreamer_*`):
 
-- `sparkstreamer_checkpoint_path`: path to a Stage 5–7 adapter checkpoint
+- `sparkstreamer_checkpoint_path`: path to an SGF / SGF+ adapter checkpoint
   directory (mutually exclusive with `sparkstreamer_merged_transformer`).
 - `sparkstreamer_merged_transformer`: path to a packed merged transformer
   directory (pair with `--quantization sparkstreamer_qat`).
+- `sparkstreamer_sgf_plus_writer`: optional standalone SGF+ writer correction
+  directory for pre-merged weights.
 - `sparkstreamer_rola_enabled`, `sparkstreamer_rola_provider` (`triton`),
   `sparkstreamer_rola_topk_ratio` (`0.1`), `sparkstreamer_rola_block_size`
   (`64`): RoLA block-sparse attention controls.
-- `sparkstreamer_single_card`: enables the single-GPU streaming preset
-  (`offload_blocks: 50`, `offload_mode: streaming`, `adaln_offload: true`,
-  `vae_layerwise: true`, `encoder_layerwise: true`, `kv_offload: auto`).
-- `sparkstreamer_vae_tiling`, `sparkstreamer_vae_tiles`,
-  `sparkstreamer_video_vae_dtype`: video VAE decode memory and tiling controls.
+- `sparkstreamer_adaln_offload`: offloads AdaLN projections to host memory for
+  pre-merged transformer weights.
+- `sparkstreamer_vae_tiling`, `sparkstreamer_video_vae_dtype`: video VAE decode
+  tiling and precision controls.
 
 ## Launch
 
