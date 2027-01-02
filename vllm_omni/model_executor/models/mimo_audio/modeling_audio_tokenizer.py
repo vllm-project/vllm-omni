@@ -1,5 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Copyright 2025 Xiaomi Corporation.
 import math
+import weakref
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
@@ -8,6 +14,8 @@ from torch.nn import functional as F
 from transformers.activations import ACT2FN
 from transformers.modeling_utils import PreTrainedModel
 from vllm.logger import init_logger
+
+from vllm_omni.model_executor.models.common.istft import EnvelopeCacheEntry, overlap_add_istft
 
 from .config_mimo_audio import MiMoAudioTokenizerConfig
 from .modeling_rope_utils import ROPE_INIT_FUNCTIONS, apply_rotary_pos_emb, dynamic_rope_update
@@ -185,6 +193,49 @@ class ISTFT(nn.Module):
         self.win_length = win_length
         window = torch.hann_window(win_length)
         self.register_buffer("window", window)
+        self._istft_envelopes: OrderedDict[tuple, EnvelopeCacheEntry] = OrderedDict()
+        self._window_reload_epoch: int = 0
+        self._window_reload_callbacks: list[weakref.ReferenceType[Callable[[], None]]] = []
+
+    def register_window_reload_callback(self, callback: Callable[[], None]) -> None:
+        """Register a weak callback invoked whenever ``self.window`` is reloaded."""
+        ref: weakref.ReferenceType[Callable[[], None]] = (
+            weakref.WeakMethod(callback) if hasattr(callback, "__self__") else weakref.ref(callback)
+        )
+        self._window_reload_callbacks.append(ref)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        window_loaded = f"{prefix}window" in state_dict
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        if window_loaded:
+            self._istft_envelopes.clear()
+            self._window_reload_epoch += 1
+            live_callbacks: list[weakref.ReferenceType[Callable[[], None]]] = []
+            for ref in self._window_reload_callbacks:
+                cb = ref()
+                if cb is not None:
+                    live_callbacks.append(ref)
+                    cb()
+            self._window_reload_callbacks = live_callbacks
+
+    def window_state(self) -> tuple[int, int, int | None]:
+        """Return an opaque token that changes when ``self.window`` is reloaded or mutated."""
+        win_version = None if self.window.is_inference() else self.window._version
+        return (self._window_reload_epoch, id(self.window), win_version)
+
+    def _run_istft(self, spec: torch.Tensor, *, check_nola: bool) -> torch.Tensor:
+        if spec.dim() != 3:
+            raise ValueError(f"Expected a 3D tensor as input, got shape {tuple(spec.shape)}")
+        return overlap_add_istft(
+            spec,
+            self.n_fft,
+            self.hop_length,
+            self.window,
+            win_length=self.win_length,
+            padding=self.padding,
+            check_nola=check_nola,
+            envelopes=self._istft_envelopes,
+        )
 
     def forward(self, spec: torch.Tensor) -> torch.Tensor:
         """
@@ -197,89 +248,11 @@ class ISTFT(nn.Module):
         Returns:
             Tensor: Reconstructed time-domain signal of shape (B, L), where L is the length of the output signal.
         """
-        if self.padding == "center":
-            # Fallback to pytorch native implementation
-            return torch.istft(
-                spec,
-                self.n_fft,
-                self.hop_length,
-                self.win_length,
-                self.window,
-                center=True,
-            )
-        elif self.padding == "same":
-            pad = (self.win_length - self.hop_length) // 2
-        else:
-            raise ValueError("Padding must be 'center' or 'same'.")
-
-        assert spec.dim() == 3, "Expected a 3D tensor as input"
-        B, N, T = spec.shape
-
-        # Inverse FFT
-        ifft = torch.fft.irfft(spec, self.n_fft, dim=1, norm="backward")
-        ifft = ifft * self.window[None, :, None]
-
-        # Overlap and Add
-        output_size = (T - 1) * self.hop_length + self.win_length
-        y = torch.nn.functional.fold(
-            ifft,
-            output_size=(1, output_size),
-            kernel_size=(1, self.win_length),
-            stride=(1, self.hop_length),
-        )[:, 0, 0, pad:-pad]
-
-        # Window envelope
-        window_sq = self.window.square().expand(1, T, -1).transpose(1, 2)
-        window_envelope = torch.nn.functional.fold(
-            window_sq,
-            output_size=(1, output_size),
-            kernel_size=(1, self.win_length),
-            stride=(1, self.hop_length),
-        ).squeeze()[pad:-pad]
-
-        # Normalize
-        assert (window_envelope > 1e-11).all()
-        y = y / window_envelope
-
-        return y
+        return self._run_istft(spec, check_nola=True)
 
     def forward_fixed(self, spec: torch.Tensor) -> torch.Tensor:
-        """CUDA-Graph-safe ISTFT: identical to forward() but without assert."""
-        if self.padding == "center":
-            return torch.istft(
-                spec,
-                self.n_fft,
-                self.hop_length,
-                self.win_length,
-                self.window,
-                center=True,
-            )
-
-        pad = (self.win_length - self.hop_length) // 2
-        B, N, T = spec.shape
-
-        ifft = torch.fft.irfft(spec, self.n_fft, dim=1, norm="backward")
-        ifft = ifft * self.window[None, :, None]
-
-        output_size = (T - 1) * self.hop_length + self.win_length
-        y = torch.nn.functional.fold(
-            ifft,
-            output_size=(1, output_size),
-            kernel_size=(1, self.win_length),
-            stride=(1, self.hop_length),
-        )[:, 0, 0, pad:-pad]
-
-        window_sq = self.window.square().expand(1, T, -1).transpose(1, 2)
-        window_envelope = torch.nn.functional.fold(
-            window_sq,
-            output_size=(1, output_size),
-            kernel_size=(1, self.win_length),
-            stride=(1, self.hop_length),
-        ).squeeze()[pad:-pad]
-
-        y = y / window_envelope
-
-        return y
+        """CUDA-Graph-safe ISTFT: skips NOLA check on cache miss only for 'same' padding."""
+        return self._run_istft(spec, check_nola=self.padding == "center")
 
 
 class ISTFTHead(nn.Module):
@@ -1174,6 +1147,14 @@ class MiMoAudioTokenizer(PreTrainedModel):
         hidden_states = hidden_states.unsqueeze(0)  # [1, padded_len, d_model]
         output = self.decoder.forward_fixed(hidden_states, vocoder_attn_mask=vocoder_attn_mask)
         return output
+
+    def istft_window_state(self) -> tuple[int, int, int | None]:
+        """Return the current ISTFT window state token for CUDA Graph invalidation."""
+        return self.decoder.vocoder.head.istft.window_state()
+
+    def register_istft_window_reload_callback(self, callback: Callable[[], None]) -> None:
+        """Register a weak callback invoked when the vocoder ISTFT window is reloaded."""
+        self.decoder.vocoder.head.istft.register_window_reload_callback(callback)
 
     @torch.no_grad()
     def streaming_decode(
