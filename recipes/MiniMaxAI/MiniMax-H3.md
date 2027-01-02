@@ -513,10 +513,12 @@ end. Add the feature gate, then raise `--max-num-seqs` to co-batch:
 --step-execution --max-num-seqs 4
 ```
 
-Co-batched requests are packed into a single sequence that keeps one attention
-document per request, so a batch costs one DiT forward. That packing requires
-`--diffusion-attention-backend FLASH_ATTN`; other backends fall back to one
-forward per request. `--max-num-seqs 1` keeps the conservative single-request
+For example, use `--diffusion-attention-backend FLASH_ATTN` on CUDA.
+See [MiniMax-H3 execution modes](../../docs/user_guide/diffusion/execution_modes.md#minimax-h3)
+for when co-batched requests can share a DiT forward and when H3 runs a
+separate forward per request.
+
+`--max-num-seqs 1` keeps the conservative single-request
 step path. Cache acceleration (`--cache-backend`) is not available in step mode.
 
 !!! warning "Co-batching does not improve H3 throughput for large simultaneous requests"
