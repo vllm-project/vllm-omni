@@ -54,6 +54,7 @@ from .stream_decode import stream_ref_context_frames, talker_stream_decode_enabl
 from .text_lead import text_lead
 from .tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Config
 from .tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Encoder
+from .weight_order import group_code_predictor_weights
 
 logger = init_logger(__name__)
 
@@ -1533,7 +1534,13 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
                     yield k, v
 
         loader = AutoWeightsLoader(self)
-        loaded = loader.load_weights(_talker_and_collect_speaker(weights), mapper=self.hf_to_vllm_mapper)
+        # Keep the code-predictor shards adjacent: AutoWeightsLoader groups
+        # only neighbouring names, and CodePredictorBaseModel.load_weights
+        # needs every q/k/v and gate/up shard of a layer in one call.
+        loaded = loader.load_weights(
+            group_code_predictor_weights(_talker_and_collect_speaker(weights)),
+            mapper=self.hf_to_vllm_mapper,
+        )
 
         if speaker_weights:
             # speaker_encoder module is already constructed in __init__; here we
