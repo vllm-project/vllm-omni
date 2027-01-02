@@ -198,3 +198,20 @@ def test_structured_stage_devices_override_satisfies_tp_strategy():
         strategy_specs={"thinker": [_tp(2)]},
     )
     assert cfg is not None
+
+
+def test_post_cli_reconcile_rejects_explicit_zero_tp():
+    with pytest.raises(StrategyApplyError, match=r"role 'thinker'.*tensor_parallel_size"):
+        StageConfigFactory._create_legacy_from_registry(
+            OMNI_PIPELINES["qwen2_5_omni"],
+            cli_overrides={"stage_0_tensor_parallel_size": 0, "stage_0_devices": "0,1"},
+            strategy_specs={"thinker": [_stage_replica(2, "round_robin")]},
+        )
+
+    stages = _qwen_stages()
+    thinker = _stage(stages, "thinker")
+    thinker.yaml_engine_args["tensor_parallel_size"] = 0
+    thinker.yaml_runtime["devices"] = "0,1"
+    applied = StageConfigFactory._apply_strategy_specs(stages, {"thinker": [_stage_replica(2, "round_robin")]})
+    with pytest.raises(StrategyApplyError, match=r"role 'thinker'.*tensor_parallel_size"):
+        StageConfigFactory._reconcile_strategy_with_cli(stages, applied)

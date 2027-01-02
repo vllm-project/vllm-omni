@@ -17,6 +17,7 @@ from vllm_omni.config.composable_parallel import (
     StrategySpec,
     TakeRank,
     apply_strategy_specs,
+    check_device_layout,
 )
 from vllm_omni.config.omni_config import OmniStageParallelConfig, OmniStageRuntimeConfig
 from vllm_omni.config.stage_config import StageConfig
@@ -241,3 +242,117 @@ def test_partial_strategy_validates_against_existing_yaml_parallel_axes(engine_a
     for key, value in engine_args.items():
         assert stages[0].yaml_engine_args[key] == value
     assert stages[0].yaml_runtime["num_replicas"] == 2
+
+
+@pytest.mark.parametrize("explicit_tp", [0, -2, False])
+def test_yaml_explicit_nonpositive_tp_rejected_while_unset_falls_back(explicit_tp: int | bool):
+    # Explicit non-positive tensor_parallel_size (e.g. YAML ``tensor_parallel_size: 0``)
+    # must not silently fall back to 1 and accept a 2-device pool for stage_replica(2).
+    stages = _qwen_stages()
+    stages[0].yaml_engine_args["tensor_parallel_size"] = explicit_tp
+    stages[0].yaml_runtime["devices"] = "0,1"
+
+    with pytest.raises(StrategyApplyError, match=r"role 'thinker'.*tensor_parallel_size"):
+        apply_strategy_specs(stages, {"thinker": [_stage_replica(2)]})
+
+
+@pytest.mark.parametrize("yaml_tp_kwargs", [{}, {"tensor_parallel_size": None}])
+def test_yaml_unset_tp_falls_back_to_default_and_accepts_two_devices(yaml_tp_kwargs: dict[str, int | None]):
+    stages = _qwen_stages()
+    stages[0].yaml_engine_args.update(yaml_tp_kwargs)
+    stages[0].yaml_runtime["devices"] = "0,1"
+
+    apply_strategy_specs(stages, {"thinker": [_stage_replica(2)]})
+
+    assert stages[0].yaml_runtime["num_replicas"] == 2
+
+
+@pytest.mark.parametrize(
+    ("axis", "bad_value"),
+    [
+        ("data_parallel_size", 0),
+        ("data_parallel_size", -1),
+        ("pipeline_parallel_size", 0),
+        ("pipeline_parallel_size", -2),
+        ("num_replicas", 0),
+        ("num_replicas", -1),
+    ],
+)
+def test_yaml_explicit_nonpositive_axis_rejected(axis: str, bad_value: int):
+    stages = _qwen_stages()
+    stages[0].yaml_runtime["devices"] = "0,1"
+    if axis == "num_replicas":
+        stages[0].yaml_runtime["num_replicas"] = bad_value
+        specs: list[StrategySpec] = []
+    else:
+        stages[0].yaml_engine_args[axis] = bad_value
+        specs = [_stage_replica(2)]
+
+    with pytest.raises(StrategyApplyError, match=rf"role 'thinker'.*{axis}"):
+        apply_strategy_specs(stages, {"thinker": specs})
+
+
+@pytest.mark.parametrize(
+    ("axis", "bad_value"),
+    [
+        ("tensor_parallel_size", 0),
+        ("tensor_parallel_size", -2),
+        ("data_parallel_size", 0),
+        ("pipeline_parallel_size", -1),
+        ("num_replicas", 0),
+    ],
+)
+def test_structured_explicit_nonpositive_axis_rejected(axis: str, bad_value: int):
+    stage = _structured_stage(0, "thinker", tp=1, devices="0,1")
+    if axis == "num_replicas":
+        stage.runtime_config.num_replicas = bad_value
+        specs: list[StrategySpec] = []
+    else:
+        setattr(stage.parallel_config, axis, bad_value)
+        specs = [_stage_replica(2)]
+
+    with pytest.raises(StrategyApplyError, match=rf"role 'thinker'.*{axis}"):
+        apply_strategy_specs([stage], {"thinker": specs})
+
+
+def test_structured_unset_tp_falls_back_and_accepts_two_devices():
+    stage = _structured_stage(0, "thinker", tp=1, devices="0,1")
+    stage.parallel_config.tensor_parallel_size = None  # type: ignore[assignment]
+
+    apply_strategy_specs([stage], {"thinker": [_stage_replica(2)]})
+
+    assert stage.runtime_config.num_replicas == 2
+
+
+@pytest.mark.parametrize("devices", ["0,1", None])
+@pytest.mark.parametrize(
+    ("kwargs", "axis"),
+    [
+        ({"tensor_parallel_size": 0}, "tensor_parallel_size"),
+        ({"data_parallel_size": -1}, "data_parallel_size"),
+        ({"pipeline_parallel_size": 0}, "pipeline_parallel_size"),
+        ({"num_replicas": 0}, "num_replicas"),
+    ],
+)
+def test_check_device_layout_rejects_nonpositive_sizes_directly(
+    devices: str | None,
+    kwargs: dict[str, int],
+    axis: str,
+):
+    params: dict[str, int] = {
+        "tensor_parallel_size": 1,
+        "data_parallel_size": 1,
+        "pipeline_parallel_size": 1,
+        "num_replicas": 1,
+    }
+    params.update(kwargs)
+
+    with pytest.raises(StrategyApplyError, match=rf"role 'thinker'.*{axis}"):
+        check_device_layout(
+            devices,
+            tensor_parallel_size=params["tensor_parallel_size"],
+            data_parallel_size=params["data_parallel_size"],
+            pipeline_parallel_size=params["pipeline_parallel_size"],
+            num_replicas=params["num_replicas"],
+            role="thinker",
+        )

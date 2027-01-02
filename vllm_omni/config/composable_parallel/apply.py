@@ -151,6 +151,25 @@ def _parse_device_count(devices: Any) -> int | None:
     return len([d for d in text.split(",") if d.strip()])
 
 
+def _validate_positive_axis(value: Any, *, field_name: str, role: RoleKey) -> int:
+    """Validate that an effective parallel or replica axis is a positive integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        _fail(f"role {role!r}: effective {field_name} must be a positive integer, got {value!r}.")
+    return value
+
+
+def _resolve_effective_axis(
+    explicit_value: Any,
+    fallback: int,
+    *,
+    field_name: str,
+    role: RoleKey,
+) -> int:
+    """Resolve an effective axis, distinguishing absent/``None`` from explicit non-positive values."""
+    resolved = fallback if explicit_value is None else explicit_value
+    return _validate_positive_axis(resolved, field_name=field_name, role=role)
+
+
 def check_device_layout(
     devices: Any,
     *,
@@ -162,16 +181,20 @@ def check_device_layout(
 ) -> None:
     """Validate a stage's device count against its world size (× replicas in pool mode).
 
-    Raises :class:`StrategyApplyError` when the declared ``devices`` count is
-    neither the per-replica world size nor the full ``num_replicas`` pool.
-    Exposed publicly so the resolved (post-CLI) layout can be re-checked after
-    later override layers, not just the strategy-derived snapshot.
+    Raises :class:`StrategyApplyError` when any effective parallel/replica axis
+    is non-positive or when the declared ``devices`` count is neither the
+    per-replica world size nor the full ``num_replicas`` pool. Exposed publicly
+    so the resolved (post-CLI) layout can be re-checked after later override
+    layers, not just the strategy-derived snapshot.
     """
+    tp = _validate_positive_axis(tensor_parallel_size, field_name="tensor_parallel_size", role=role)
+    dp = _validate_positive_axis(data_parallel_size, field_name="data_parallel_size", role=role)
+    pp = _validate_positive_axis(pipeline_parallel_size, field_name="pipeline_parallel_size", role=role)
+    replicas = _validate_positive_axis(num_replicas, field_name="num_replicas", role=role)
     count = _parse_device_count(devices)
     if count is None:
         return
-    world = int(tensor_parallel_size) * int(data_parallel_size) * int(pipeline_parallel_size)
-    replicas = int(num_replicas or 1)
+    world = tp * dp * pp
     # Two valid shapes: a single per-replica template (== world) or the full
     # pool across replicas (== replicas * world). This mirrors omni's own
     # per-replica device splitter.
@@ -179,7 +202,7 @@ def check_device_layout(
     if count not in valid:
         _fail(
             f"role {role!r}: declared {count} device id(s) but the strategy world size is {world} "
-            f"(tp={tensor_parallel_size} * dp={data_parallel_size} * pp={pipeline_parallel_size}). "
+            f"(tp={tp} * dp={dp} * pp={pp}). "
             f"Provide either {world} (per-replica template) or {replicas * world} "
             f"(num_replicas={replicas} pool)."
         )
@@ -195,10 +218,30 @@ def _check_devices(
     """Pre-spawn check using the stage's effective parallel layout (see :func:`check_device_layout`)."""
     check_device_layout(
         runtime.get("devices"),
-        tensor_parallel_size=int(engine_args.get("tensor_parallel_size") or cfg.tensor_parallel_size),
-        data_parallel_size=int(engine_args.get("data_parallel_size") or cfg.data_parallel_size),
-        pipeline_parallel_size=int(engine_args.get("pipeline_parallel_size") or cfg.pipeline_parallel_size),
-        num_replicas=int(runtime.get("num_replicas", 1) or 1),
+        tensor_parallel_size=_resolve_effective_axis(
+            engine_args.get("tensor_parallel_size"),
+            cfg.tensor_parallel_size,
+            field_name="tensor_parallel_size",
+            role=role,
+        ),
+        data_parallel_size=_resolve_effective_axis(
+            engine_args.get("data_parallel_size"),
+            cfg.data_parallel_size,
+            field_name="data_parallel_size",
+            role=role,
+        ),
+        pipeline_parallel_size=_resolve_effective_axis(
+            engine_args.get("pipeline_parallel_size"),
+            cfg.pipeline_parallel_size,
+            field_name="pipeline_parallel_size",
+            role=role,
+        ),
+        num_replicas=_resolve_effective_axis(
+            runtime.get("num_replicas"),
+            1,
+            field_name="num_replicas",
+            role=role,
+        ),
         role=role,
     )
 
@@ -230,12 +273,30 @@ def _apply_to_stage(stage: Any, cfg: OmniParallelConfig, *, role: RoleKey, check
         if check_devices:
             check_device_layout(
                 stage.runtime_config.devices,
-                tensor_parallel_size=int(getattr(parallel, "tensor_parallel_size", None) or cfg.tensor_parallel_size),
-                data_parallel_size=int(getattr(parallel, "data_parallel_size", None) or cfg.data_parallel_size),
-                pipeline_parallel_size=int(
-                    getattr(parallel, "pipeline_parallel_size", None) or cfg.pipeline_parallel_size
+                tensor_parallel_size=_resolve_effective_axis(
+                    getattr(parallel, "tensor_parallel_size", None),
+                    cfg.tensor_parallel_size,
+                    field_name="tensor_parallel_size",
+                    role=role,
                 ),
-                num_replicas=int(stage.runtime_config.num_replicas or 1),
+                data_parallel_size=_resolve_effective_axis(
+                    getattr(parallel, "data_parallel_size", None),
+                    cfg.data_parallel_size,
+                    field_name="data_parallel_size",
+                    role=role,
+                ),
+                pipeline_parallel_size=_resolve_effective_axis(
+                    getattr(parallel, "pipeline_parallel_size", None),
+                    cfg.pipeline_parallel_size,
+                    field_name="pipeline_parallel_size",
+                    role=role,
+                ),
+                num_replicas=_resolve_effective_axis(
+                    stage.runtime_config.num_replicas,
+                    1,
+                    field_name="num_replicas",
+                    role=role,
+                ),
                 role=role,
             )
         return
