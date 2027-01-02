@@ -776,12 +776,18 @@ class StageConfigFactory:
                 val = overrides.get(field_name)
                 return val if val is not None else fallback
 
-            def _eff_degree(field_name: str, source: dict[str, Any]) -> int:
+            def _eff_degree(field_name: str, source: dict[str, Any]) -> Any:
                 # Single place the per-axis "default to 1" fallback is applied,
                 # for both the override and the YAML-default sides (see the
-                # _DEFAULT_PARALLEL_DEGREE TODO).
-                value = _eff(field_name, source.get(field_name, _DEFAULT_PARALLEL_DEGREE))
-                return int(value or _DEFAULT_PARALLEL_DEGREE)
+                # _DEFAULT_PARALLEL_DEGREE TODO). Preserve explicit non-positive
+                # values (e.g. 0) so check_device_layout rejects them instead of
+                # masking them with the fallback.
+                value = _eff(field_name, source.get(field_name))
+                if value is None:
+                    return _DEFAULT_PARALLEL_DEGREE
+                if isinstance(value, bool) or not isinstance(value, int):
+                    return value
+                return int(value)
 
             check_device_layout(
                 _eff("devices", stage.yaml_runtime.get("devices")),
