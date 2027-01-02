@@ -105,6 +105,123 @@ def prepare_image_for_output_format(image: PIL.Image.Image, format: str) -> PIL.
     return image.convert("RGB")
 
 
+# ---------------------------------------------------------------------------
+# Parallel PNG encoder for the compressed levels.
+#
+# ``encode_png_uncompressed`` above only serves ``compress_level == 0``. Every
+# other level (``output_compression`` 0..98) currently falls back to PIL's
+# single-threaded encoder, which filters rows adaptively and then runs one
+# serial zlib/level-N deflate over the whole scanline buffer.
+#
+# Both stages parallelise without touching a single pixel:
+#   * filtering is per row (a row's prediction reads *original* bytes only, so
+#     rows do not depend on each other's output);
+#   * deflate is cut on row boundaries: each chunk ends with ``Z_FULL_FLUSH``
+#     so the chunk bytes concatenate into one valid stream, and the zlib
+#     Adler-32 is computed once over the whole payload.
+#
+# The result decodes to exactly the pixels of ``image``.
+# ---------------------------------------------------------------------------
+
+_PNG_FILTER_SUB = 1
+_PNG_FILTER_PAETH = 4
+
+
+def _png_filter_block(flat, start, stop, stride, mode):
+    rows = flat[start:stop]
+    count = stop - start
+    out = np.empty((count, stride + 1), dtype=np.uint8)
+    out[:, 0] = mode
+
+    left = np.zeros_like(rows)
+    left[:, 3:] = rows[:, :-3]
+
+    if mode == _PNG_FILTER_SUB:
+        out[:, 1:] = (rows.astype(np.int16) - left.astype(np.int16)).astype(np.uint8)
+        return out.tobytes()
+
+    up = np.zeros_like(rows)
+    up[1:] = rows[:-1]
+    ul = np.zeros_like(rows)
+    ul[1:, 3:] = rows[:-1, :-3]
+    left_i = left.astype(np.int16)
+    up_i = up.astype(np.int16)
+    ul_i = ul.astype(np.int16)
+    est = left_i + up_i - ul_i
+    pa = np.abs(est - left_i)
+    pb = np.abs(est - up_i)
+    pc = np.abs(est - ul_i)
+    pred = np.where((pa <= pb) & (pa <= pc), left_i, np.where(pb <= pc, up_i, ul_i))
+    out[:, 1:] = (rows.astype(np.int16) - pred).astype(np.uint8)
+    return out.tobytes()
+
+
+def _png_filter_rows(pixels, width, height, mode, channels):
+    stride = width * channels
+    flat = pixels.reshape(height, stride)
+    if height < 32:
+        return _png_filter_block(flat, 0, height, stride, mode)
+    step = -(-height // _PNG_THREADS)
+    parts = [None] * (-(-height // step))
+
+    def run(start, stop):
+        parts[start // step] = _png_filter_block(flat, start, stop, stride, mode)
+
+    _parallel_ranges(run, height)
+    return b"".join(p for p in parts if p)
+
+
+def _png_deflate_block(task):
+    data, level, last = task
+    compressor = zlib.compressobj(level, zlib.DEFLATED, -15, 8, zlib.Z_DEFAULT_STRATEGY)
+    out = compressor.compress(data)
+    out += compressor.flush(zlib.Z_FINISH if last else zlib.Z_FULL_FLUSH)
+    return out
+
+
+def encode_png_compressed(image, compress_level):
+    """Encode an 8-bit RGB/RGBA image as a level-N PNG using the thread pool.
+
+    RGB scanlines use the Sub filter and RGBA scanlines use Paeth; the filtered
+    payload is deflated in row-aligned chunks that concatenate into a single
+    valid zlib stream. The output decodes to exactly the pixels of ``image``.
+    """
+    if image.mode not in ("RGB", "RGBA"):
+        image = image.convert("RGB")
+    channels = 4 if image.mode == "RGBA" else 3
+    width, height = image.size
+    pixels = np.frombuffer(image.tobytes(), dtype=np.uint8)
+
+    mode = _PNG_FILTER_SUB if channels == 3 else _PNG_FILTER_PAETH
+    filtered = _png_filter_rows(pixels, width, height, mode, channels)
+
+    rowbytes = 1 + width * channels
+    chunks = min(max(_PNG_THREADS * 2, 4), height)
+    rows_per = -(-height // chunks)
+    tasks = []
+    start = 0
+    while start < height:
+        stop = min(height, start + rows_per)
+        tasks.append((filtered[start * rowbytes : stop * rowbytes], compress_level, stop >= height))
+        start = stop
+
+    parts = [None] * len(tasks)
+
+    def deflate(index):
+        parts[index] = _png_deflate_block(tasks[index])
+
+    list(_png_pool().map(deflate, range(len(tasks))))
+
+    stream = b"\x78\x9c" + b"".join(parts) + struct.pack(">I", zlib.adler32(filtered) & 0xFFFFFFFF)
+    color_type = 2 if channels == 3 else 6
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", stream)
+        + _png_chunk(b"IEND", b"")
+    )
+
 def encode_image_with_compression(
     image: PIL.Image.Image, format: str = "png", output_compression: int = 100
 ) -> bytes | memoryview:
@@ -121,6 +238,11 @@ def encode_image_with_compression(
         # Level 0 stores the image uncompressed; PIL still runs per-row
         # adaptive filtering, which cannot shrink stored data.
         return encode_png_uncompressed(image)
+    if pil_format == "png" and image.mode in _UNCOMPRESSED_PNG_MODES:
+        # Any other level: use the parallel filtered encoder instead of PIL.'s
+        # single-threaded save, which filters rows adaptively and deflates
+        # serially.
+        return encode_png_compressed(image, save_kwargs["compress_level"])
     with io.BytesIO() as buffer:
         image.save(buffer, format=pil_format, **save_kwargs)
         return buffer.getvalue()
