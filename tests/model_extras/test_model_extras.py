@@ -487,6 +487,14 @@ def test_flux3_extra_registry_declares_contract() -> None:
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_model_extra_registry_uses_only_typed_specs() -> None:
+    for name, spec in registry._EXTRA_SPECS.items():
+        assert isinstance(spec, registry.ModelExtraSpec), name
+    assert registry.has_request_video_generation_defaults("Magi2VideoPipeline")
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_model_extra_registry_accepts_typed_specs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(
         registry._EXTRA_SPECS,
