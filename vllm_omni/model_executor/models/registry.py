@@ -457,6 +457,12 @@ _OMNI_MODELS = {
         "covo_audio_code2wav",
         "CovoAudioCode2WavForConditionalGeneration",
     ),
+    ## Duo duplex Intent AR stage
+    "DuoIntentForConditionalGeneration": (
+        "duo",
+        "intent",
+        "DuoIntentForConditionalGeneration",
+    ),
     ## MOSS-TTS-Nano
     "MossTTSNanoForCausalLM": (
         "moss_tts_nano",

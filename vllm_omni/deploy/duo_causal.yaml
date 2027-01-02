@@ -1,0 +1,32 @@
+# Duo 1.2 causal-base standalone Realization TP1 (single 96 GB GPU, e.g. RTX PRO 6000 sm_120; 50 Euler steps, flow shift 1.0).
+# For multi-GPU TP4, increase tensor_parallel_size/devices and scale num_blocks/kv_capacity accordingly.
+# Full duplex deploys must set diffusion_model_runner_cls: DuoModelRunner on both Realization and Codec stages.
+async_chunk: false
+trust_remote_code: true
+distributed_executor_backend: mp
+stages:
+- stage_id: 0
+  model_class_name: DuoPipeline
+  devices: '0'
+  dtype: bfloat16
+  step_execution: true
+  streaming_output: false
+  diffusion_model_runner_cls: vllm_omni.diffusion.models.duo.model_runner.DuoModelRunner
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.9
+  max_num_seqs: 1
+  model_config:
+    duo:
+      sampling_stage: causal
+      sampling_steps: 50
+      flow_shift: 1.0
+      merge_adapter: true
+      compact_padding: true
+      first_gen_ref_chunks: 10
+      kv_reset_chunks: 20
+      history_blocks: 21
+      page_size: 32
+      num_blocks: 480
+      kv_capacity: 15360
+      max_sessions: 1
+  default_sampling_params: {num_inference_steps: 50, seed: 42}

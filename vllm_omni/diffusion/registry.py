@@ -167,6 +167,8 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3_image",
         "MiniMaxH3ImagePipeline",
     ),
+    "DuoPipeline": ("duo", "pipeline", "DuoPipeline"),
+    "DuoCodecPipeline": ("duo", "codec", "DuoCodecPipeline"),
     "PH3ImageModularPipeline": (
         "p_image_oss",
         "pipeline_p_image_oss",
@@ -644,6 +646,8 @@ _NO_CACHE_ACCELERATION = {
     "QwenImage21Pipeline",
     # Four-step causal student with a paged KV ring; step-skipping caches do not apply.
     "Cosmos3NanoSimAutoPipeline",
+    "DuoPipeline",
+    "DuoCodecPipeline",
 }
 
 
@@ -1020,6 +1024,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "PAN2ModularPipeline": "get_pan2_pre_process_func",
     "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",
     "MiniMaxH3ModularPipeline": "get_minimax_h3_pre_process_func",
+    "DuoPipeline": "get_duo_pre_process_func",
+    "DuoCodecPipeline": "get_duo_codec_pre_process_func",
 }
 
 

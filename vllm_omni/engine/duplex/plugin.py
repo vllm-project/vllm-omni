@@ -457,6 +457,10 @@ class DuplexDataPlane(ABC):
         """Read a final Stage0 unit's listen outcome before projecting it on the session mailbox."""
         return False
 
+    def owner_request_id(self, request_id: str) -> str:
+        """Return the owning parent request id for a stage request, or itself."""
+        return request_id
+
     @abstractmethod
     def begin_request(self, request_id: str) -> None: ...
 
@@ -503,6 +507,9 @@ class PartialStageForward:
     queue_close_after: bool = False
     source_stage_id: int | None = None
     target_stage_id: int | None = None
+    forward: bool = True
+    child_request_id: str | None = None
+    model_state_session_key: str | None = None
 
 
 def duplex_text_history(conversation: Iterable[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:
@@ -592,6 +599,8 @@ class DuplexModelPlugin(ABC):
     projects_intermediate_outputs: bool = False
     supports_auxiliary_requests: bool = False
     refresh_auxiliary_policy_while_running: bool = True
+    uses_resumable_mm_preprocessing: bool = False
+    defers_unreleased_video_commits: bool = False
     #: Whether sessions of this model may set ``extra_body.clock == "input"``;
     #: otherwise such a session is refused (``input_clock_unsupported``).
     #: MiniCPM-o 4.5 opts in. A plugin opts in once ``unit_decision`` /
@@ -785,6 +794,10 @@ class DuplexModelPlugin(ABC):
         """
         return frozenset()
 
+    def model_state_stage_ids(self) -> tuple[int, ...] | frozenset[int]:
+        """Stage IDs that hold worker-local model session state across turns."""
+        return ()
+
     # ---- engine policy (was DuplexRuntimeExtension) ----
 
     @abstractmethod
@@ -881,6 +894,9 @@ class DuplexModelPlugin(ABC):
 
     def commit_append_plan(self, request_id: str) -> None:
         """Commit model-owned context after the stage accepts a fenced append."""
+
+    def rollback_append_plan(self, request_id: str) -> None:
+        """Roll back model-owned reservations when a planned append is not submitted."""
 
     @abstractmethod
     def plan_append(

@@ -25,6 +25,7 @@ module is the duplex consumer of it (RFC #6592 P0a).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -82,6 +83,7 @@ from vllm_omni.engine.duplex.events import (
 )
 from vllm_omni.engine.duplex.realtime_commands import build_append_audio
 from vllm_omni.protocol.duplex import (
+    REALTIME_OUTPUT_AUDIO_FORMATS,
     PCM16OutputStream,
     RealtimeInputDefaults,
     RealtimeProtocolError,
@@ -581,6 +583,44 @@ def _flush_pcm16(
     ]
 
 
+def _is_validated_synchronized_av(
+    event: Mapping[str, object],
+    *,
+    source_fmt: str | None = None,
+    source_sample_rate_hz: int | None = None,
+) -> bool:
+    raw_fmt_field = event.get("format") or event.get("audio_format")
+    if raw_fmt_field is None:
+        return False
+    raw_fmt, parsed_rate = parse_realtime_audio_format(raw_fmt_field)
+    fmt = source_fmt if source_fmt is not None else realtime_output_format(raw_fmt)
+    if source_sample_rate_hz is None:
+        raw_rate = event.get("sample_rate_hz") or parsed_rate
+        rate = (
+            int(raw_rate)
+            if isinstance(raw_rate, int | float) and not isinstance(raw_rate, bool) and math.isfinite(raw_rate)
+            else None
+        )
+    else:
+        rate = source_sample_rate_hz
+    raw_video, raw_channels = event.get("video"), event.get("channels")
+    return (
+        event.get("synchronized_av") is True
+        and isinstance(fmt, str)
+        and fmt.lower() in REALTIME_OUTPUT_AUDIO_FORMATS
+        and type(rate) is int
+        and rate > 0
+        and type(raw_channels) is int
+        and raw_channels >= 1
+        and isinstance(raw_video, Mapping)
+        and isinstance(raw_video.get("frames"), list)
+        and bool(raw_video["frames"])
+        and all(isinstance(f, str) and bool(f) for f in raw_video["frames"])
+        and type(raw_video.get("chunk_index")) is int
+        and raw_video["chunk_index"] >= 0
+    )
+
+
 def _realtime_audio_delta_events(
     state: RealtimeProjectionState,
     event: Mapping[str, object],
@@ -591,7 +631,9 @@ def _realtime_audio_delta_events(
     fmt, format_rate = parse_realtime_audio_format(event.get("format", "wav"))
     source_fmt = realtime_output_format(fmt)
     rate = event.get("sample_rate_hz") or format_rate
-    source_sample_rate_hz = int(rate) if isinstance(rate, int | float) else None
+    source_sample_rate_hz = (
+        int(rate) if isinstance(rate, int | float) and not isinstance(rate, bool) and math.isfinite(rate) else None
+    )
     projection = _response_state(state, response_id)
     events: list[DuplexEvent] = []
     if projection is not None:
@@ -600,15 +642,29 @@ def _realtime_audio_delta_events(
         ):
             events.extend(_flush_pcm16(projection, response_id, event))
         _remember_response_audio_metadata(state, response_id, event)
-    audio, fmt, converted_sample_rate_hz = convert_output_audio(
-        audio,
-        source_fmt=source_fmt,
-        target_fmt=state.output_audio_format,
-        source_sample_rate_hz=source_sample_rate_hz,
-        target_sample_rate_hz=state.output_sample_rate_hz,
-        pcm16_stream=projection.pcm16_stream if projection is not None else None,
-        final=event.get("end_of_turn") is True,
+    raw_video = event.get("video")
+    raw_channels = event.get("channels")
+    is_av_packet = _is_validated_synchronized_av(
+        event, source_fmt=source_fmt, source_sample_rate_hz=source_sample_rate_hz
     )
+    video = dict(raw_video) if is_av_packet and isinstance(raw_video, Mapping) else None
+    channels = raw_channels if is_av_packet and type(raw_channels) is int else None
+    if is_av_packet:
+        # Validated synchronized AV packets preserve their native audio format,
+        # sample rate, and channel layout locked to the paired video frames
+        # rather than mono-resampling.
+        fmt = source_fmt
+        converted_sample_rate_hz = source_sample_rate_hz
+    else:
+        audio, fmt, converted_sample_rate_hz = convert_output_audio(
+            audio,
+            source_fmt=source_fmt,
+            target_fmt=state.output_audio_format,
+            source_sample_rate_hz=source_sample_rate_hz,
+            target_sample_rate_hz=state.output_sample_rate_hz,
+            pcm16_stream=projection.pcm16_stream if projection is not None else None,
+            final=event.get("end_of_turn") is True,
+        )
     if not audio:
         return events
     sample_rate_hz = (
@@ -640,6 +696,8 @@ def _realtime_audio_delta_events(
             delta=str(audio),
             format=str(fmt),
             sample_rate_hz=int(sample_rate_hz) if isinstance(sample_rate_hz, int | float) else None,
+            channels=channels,
+            video=video,
             metadata=metadata or None,
         )
     )
@@ -686,8 +744,12 @@ def _realtime_response_done_event(
             "status_details": status_details,
             "output": [_response_done_output_item(state, response_id, status=status), *calls],
             # Audio was delivered by output_audio.delta. Copying the waveform
-            # into the terminal doubles queue usage and defeats its reserve.
-            "metadata": {key: value for key, value in event.items() if key != "audio"},
+            # (or synchronized AV payload) into the terminal doubles queue usage.
+            "metadata": {
+                key: value
+                for key, value in event.items()
+                if key != "audio" and not (key == "video" and _is_validated_synchronized_av(event))
+            },
         },
     )
 

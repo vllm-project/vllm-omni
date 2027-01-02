@@ -573,6 +573,7 @@ class ModelChannel:
                         stale_ids,
                         exc_info=True,
                     )
+        plan_prepared = False
         try:
             session.begin_lease_operation(fence, lease_operation_id)
             operation_started = True
@@ -660,6 +661,7 @@ class ModelChannel:
                 final=final,
                 sampling_params=request_context.stage_sampling_params,
             )
+            plan_prepared = True
             # Preparation may yield while cancellation or session teardown runs.
             # Never submit the worker's stale result to the model.
             if session.epoch != fence.epoch or session.state != DuplexSessionState.OPEN:
@@ -801,6 +803,7 @@ class ModelChannel:
                         source_ids[-1] if source_ids else None,
                     )
                 self._ctx.plugin.commit_append_plan(request_id)
+                plan_prepared = False
                 if interruption:
                     self._ctx.run.submitted_unit_ledger.clear()
                     self._ctx.run.submitted_unit_ledger_generation += 1
@@ -851,6 +854,8 @@ class ModelChannel:
                 ],
             }
         except DuplexInputCapacityError:
+            if plan_prepared:
+                self._ctx.plugin.rollback_append_plan(request_id)
             resource = session.request_resources.get((stage_id, request_id))
             if resource is not None and not resource.submitted:
                 try:
@@ -864,6 +869,8 @@ class ModelChannel:
                 self._ctx.plugin.data_plane.close_stream(request_id)
             raise
         except BaseException:
+            if plan_prepared:
+                self._ctx.plugin.rollback_append_plan(request_id)
             self._input_transcriptions.pop(request_id, None)
             if not resumable:
                 self._ctx.plugin.data_plane.close_stream(request_id)
@@ -1157,9 +1164,10 @@ class ModelChannel:
             return None
         if self._ctx.plugin.data_plane.is_terminal(item.request_id):
             return None
+        owner_request_id = self._ctx.plugin.data_plane.owner_request_id(item.request_id)
         if self._out.auto_responds():
             active_request_id = session.active_request_id
-            if active_request_id is not None and active_request_id != item.request_id:
+            if active_request_id is not None and active_request_id != owner_request_id:
                 if not (
                     session.capabilities.supports_concurrent_turn_requests
                     and session.is_draining_request(item.request_id)
@@ -1285,8 +1293,9 @@ class ModelChannel:
         request_id, _ = duplex_data_plane_request_info(result) if isinstance(result, dict) else (None, None)
         if self._ctx.plugin.data_plane.is_terminal(request_id):
             return None, False
-        if request_id is not None and session.active_request_id is None:
-            session.bind_request(request_id)
+        owner_request_id = self._ctx.plugin.data_plane.owner_request_id(request_id) if request_id is not None else None
+        if owner_request_id is not None and session.active_request_id is None:
+            session.bind_request(owner_request_id)
         context = self._runtime_data_plane_context()
         if isinstance(context, DuplexDataPlaneContext) and (model_turn_id is not None or projects_intermediate):
             context = replace(
@@ -1294,7 +1303,23 @@ class ModelChannel:
                 model_turn_id=context.model_turn_id if model_turn_id is None else model_turn_id,
                 projects_intermediate=projects_intermediate or context.projects_intermediate,
             )
+        completed_child_ids: list[str] = []
         for model_result in self._ctx.plugin.data_plane.project(result, context=context):
+            cid = model_result.get("completed_child_request_id")
+            expected_owner = model_result.get("data_plane_request_id") or owner_request_id
+            if (
+                isinstance(cid, str)
+                and cid
+                and isinstance(expected_owner, str)
+                and cid != expected_owner
+                and cid not in completed_child_ids
+                and self._ctx.plugin.data_plane.owner_request_id(cid) == expected_owner
+                and any(
+                    rid == cid and resource.fence.epoch == session.epoch
+                    for (_sid, rid), resource in session.request_resources.items()
+                )
+            ):
+                completed_child_ids.append(cid)
             # Consume the projector even when discarding output: cumulative
             # token/audio cursors must not replay the cancelled reply later.
             run = self._ctx.run
@@ -1353,6 +1378,21 @@ class ModelChannel:
                 )
                 close_reason = close_reason or pending_close
                 emitted_response = emitted_response or pending_emitted
+        if completed_child_ids:
+            await self._ctx.stage_port.cleanup(completed_child_ids, abort=False)
+            session.release_resources_for_request_ids(completed_child_ids)
+            for cid in completed_child_ids:
+                self._ctx.plugin.data_plane.close_stream(cid)
+            if session.capabilities.supports_concurrent_turn_requests and not self._ctx.run.closing:
+                self._ctx.run.concurrent_turn_requests_released = True
+                if (
+                    self._ctx.model_state.deferred_response_create
+                    and (pending_obs := self._ctx.model_state.committed_audio_payload) is not None
+                ):
+                    precreate = self._ctx.model_state.deferred_precreate_response
+                    self._ctx.model_state.deferred_response_create = False
+                    self._ctx.model_state.deferred_precreate_response = False
+                    self._out._promote_deferred_overlap(pending_obs, precreate)
         return close_reason, emitted_response
 
     def _fail_response_from_model_error(self, model_result: dict[str, object]) -> None:
@@ -2125,7 +2165,8 @@ class ModelChannel:
         response_stage_metrics = (
             session.response_stage_metrics_snapshot() if response_created or session.capabilities.emits_audio else None
         )
-        if response_created:
+        model_speak = model_result.get("model_speak", True) is not False
+        if response_created and model_speak:
             speak_payload = {
                 "type": "response.speak",
                 "session_id": session.session_id,
@@ -2233,7 +2274,7 @@ class ModelChannel:
                     else session.response_config.response_format
                 ),
                 "end_of_turn": end_of_turn,
-                "model_speak": True,
+                "model_speak": model_speak,
             }
             if mark_duration_ms is not None:
                 payload["audio_duration_ms"] = mark_duration_ms
@@ -2247,6 +2288,13 @@ class ModelChannel:
             sample_rate_hz = model_result.get("sample_rate_hz") or model_result.get("audio_sample_rate_hz")
             if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) > 0:
                 payload["sample_rate_hz"] = int(sample_rate_hz)
+            video = model_result.get("video")
+            if model_result.get("synchronized_av") is True and isinstance(video, Mapping):
+                payload["synchronized_av"] = True
+                payload["video"] = dict(video)
+                channels = model_result.get("channels")
+                if type(channels) is int and channels > 0:
+                    payload["channels"] = channels
             self._attach_runtime_metadata(
                 payload,
                 model_result,

@@ -79,6 +79,7 @@ from vllm_omni.model_executor.models.cosmos3_nano_sim_bimanual.pipeline import (
 from vllm_omni.model_executor.models.cosyvoice3.pipeline import resolve_cosyvoice3_pipeline
 from vllm_omni.model_executor.models.covo_audio.pipeline import COVO_AUDIO_PIPELINE
 from vllm_omni.model_executor.models.dreamzero.pipeline import DREAMZERO_PIPELINE
+from vllm_omni.model_executor.models.duo.pipeline import DUO_PIPELINE
 from vllm_omni.model_executor.models.fish_omni.pipeline import resolve_fish_omni_pipeline
 from vllm_omni.model_executor.models.fish_realtime.pipeline import (
     FISH_ATD_PIPELINE,
@@ -201,7 +202,7 @@ logger = init_logger(__name__)
 
 PipelineResolverFunc: TypeAlias = Callable[[PretrainedConfig | None], PipelineConfig | None]
 
-DEPLOY_PIPELINE_ALIASES = {"minicpmo_5_5": "minicpmo_5_5_thinker_only"}
+DEPLOY_PIPELINE_ALIASES = {"minicpmo_5_5": "minicpmo_5_5_thinker_only", "duo": "duo_duplex"}
 
 # --- Multi-stage omni pipelines (LLM-centric; audio / video I/O) ---
 OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
@@ -240,6 +241,8 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "cosyvoice3": resolve_cosyvoice3_pipeline,
     "covo_audio": COVO_AUDIO_PIPELINE,
     "dreamzero": DREAMZERO_PIPELINE,
+    # Opt-in / architecture-matched: avoid matching unrelated "duo*" basenames.
+    "duo_duplex": DUO_PIPELINE,
     "fish_atd": FISH_ATD_PIPELINE,
     "fish_omni": resolve_fish_omni_pipeline,
     "fish_omni_thinker": FISH_REALTIME_THINKER_PIPELINE,

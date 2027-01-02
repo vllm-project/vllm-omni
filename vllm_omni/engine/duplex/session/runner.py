@@ -4419,7 +4419,10 @@ class DuplexSessionRunner:
         if (
             not next_commit_allowed
             and session.capabilities.allows_video_without_audio()
-            and not session.capabilities.supports_concurrent_turn_requests
+            and (
+                not session.capabilities.supports_concurrent_turn_requests
+                or self.plugin.defers_unreleased_video_commits
+            )
             and self._defer_commit_behind_active_response(
                 event,
                 realtime_item_id=realtime_item_id,
