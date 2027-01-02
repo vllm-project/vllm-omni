@@ -876,7 +876,16 @@ On larger GPUs such as H200 or L20X, you can restore the previous placement
 by adding `--stage-overrides '{"0":{"gpu_memory_utilization":0.65},"1":{"devices":"0"}}'`
 to the command above. Keep vLLM's breakable
 CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
-the stock `turn` profile. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
+all `turn` profiles (`turn` and `thinker_turn` for Stage-0 Thinker-only
+multimodal chat). On CUDA, set
+`VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD=dspark` on `turn` or `thinker_turn`
+(or override Stage-0 `speculative_config` via `--stage-overrides`) to enable
+`DSpark` speculative decoding on Stage 0 using
+`openbmb/MiniCPM-o-5_5-VL-only-DSpark` (override the checkpoint path with
+`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`, or set `none` to disable Stage-0
+speculation). `DSpark` is supported on CUDA in `turn` mode only and fails
+fast on non-CUDA platforms or in `duplex` mode. See
+the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
 for the graph and synthesis settings.
 
 ### Multiple Frontends
@@ -2346,6 +2355,17 @@ aliases `push_chunk` and `input.audio.append` are **not** accepted on this
 route: send `input_audio_buffer.append` with one of the supported input
 formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 `g711_alaw`).
+
+PCM16 and G.711 appends at another rate are resampled to 16 kHz as one
+continuous stream, so the append size does not change the result. The only
+exception is an append shorter than one 16 kHz sample, which still counts as
+one. The audio reaches the model at most 1.25 ms late. An append that is
+refused on arrival leaves no trace in the next one. One that is heard but not
+used, such as silence, or speech over a reply that is to be ignored, still
+continues the stream. A client commit that leaves no audio buffered, a change
+of sample rate, an append in `pcm_f32le`, a resumed connection, and anything
+that discards buffered input, such as a clear, start a new stream and drop that
+last part.
 
 #### Client to server
 

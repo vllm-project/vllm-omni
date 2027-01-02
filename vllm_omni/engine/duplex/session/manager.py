@@ -440,12 +440,10 @@ class DuplexSessionManager:
         if isinstance(command, AppendAudio | AppendText | BufferedAudioItem):
             limit = int(self.runtime_config.max_pending_input_bytes_per_session)
             try:
-                if isinstance(command, BufferedAudioItem):
-                    pending_bytes = command.pending_bytes
-                elif isinstance(command, AppendText):
+                if isinstance(command, AppendText):
                     pending_bytes = len(command.text.encode("utf-8"))
                 else:
-                    pending_bytes = len(command.audio) + sum(len(frame) for frame in command.video_frames)
+                    pending_bytes = command.pending_bytes
             except UnicodeEncodeError:
                 self.emit(session, [self._error_event("bad_event", "Text must be valid UTF-8", command=command)])
                 return
@@ -553,6 +551,9 @@ class DuplexSessionManager:
                 ):
                     return
             output.put(event)
+            if isinstance(event, ResponseDone):
+                # Handle Watermarking metrics for delivered ResponseDone events
+                self.stage_port.response_done(session_id, event.status)
         else:
             if isinstance(event, SessionClosed):
                 self._outputs.pop(session_id, None)
@@ -1218,6 +1219,7 @@ class DuplexSessionManager:
                 )
             except ValueError as exc:
                 raise DuplexSessionError(str(exc), code="session_resume_conflict") from exc
+            runner.connection_resumed()
             # An input-clocked client learns how many of its inputs reached the
             # session (``input_index`` of the latest), so it can resend exactly
             # those lost with the old connection.

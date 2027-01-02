@@ -1215,7 +1215,8 @@ vllm_omni/
 │   │   ├── session.py               session-object readers; RealtimeInputDefaults (append defaults)
 │   │   ├── items.py                 conversation item shape, truncation, transcripts, camera frames
 │   │   ├── audio_input.py           decode_audio_append -> RealtimeAudioAppend; client speech hints
-│   │   ├── audio.py                 PCM / G.711 / WAV decode, resample, re-encode
+│   │   ├── audio.py                 PCM / G.711 / WAV decode, resample, re-encode;
+│   │   │                            PCM16InputStream (resampling state between appends)
 │   │   ├── errors.py                RealtimeProtocolError (the envelope's exception type)
 │   │   └── capabilities.py          RealtimeProtocolCapabilities: what one consumer can serve
 │   └── duplex/                      Tier 2 + Tier 3, and the one door a duplex consumer uses
@@ -1479,7 +1480,50 @@ for queue updates and the final validity check before delivery.
   the task awaits `_offload(decode/resample/VAD)` on a dedicated
   `ThreadPoolExecutor` owned by the manager, then `plugin.plan_append`, then
   `stage_port.submit`. The worker returns to the mailbox immediately, so a
-  later `CancelResponse` is not blocked behind an in-flight append.
+  later `CancelResponse` is not blocked behind an in-flight append. Only up to
+  200 ms of audio from a front end is resampled on the loop, because the thread
+  hop costs about as much as that work. The thread resamples with a copy of the
+  session's stream, because an append task can reset the stream meanwhile.
+- **The input a session accepts is one audio stream.** The front end unpacks
+  PCM16 and G.711 appends and leaves any rate other than 16 kHz to the runner,
+  which resamples them with one `PCM16InputStream`. Its filter state carries
+  over between appends, so append edges add no distortion and uneven appends
+  add no samples. It starts with the filter's look-ahead as silence. Each
+  append therefore still completes its units at once, with the audio at most
+  1.25 ms late.
+    - The state moves on when the input buffer takes an append. It also moves
+      on when the session hears an append but does not buffer it, such as
+      silence, or speech over a reply that is to be ignored: the microphone
+      goes on, and so does turn detection. An append that the front end, the
+      admission check or the runner refuses leaves no trace: the next one
+      continues the last accepted one. One refused only in part ends the
+      stream.
+    - A client commit that leaves the buffer empty starts a new stream. So does
+      whatever discards the buffered input: a clear, `input.cancel`, a barge-in
+      that drops the input, and a sound too short for a turn that is committed
+      during a reply or still buffered when the reply ends. An interruption
+      that keeps the input keeps the stream, and so does any other server VAD
+      commit, because the microphone goes on.
+    - A change of sample rate, an append in `pcm_f32le`, audio inside a
+      conversation item (a complete clip, converted on its own) and the first
+      append after a resume start a new stream too.
+    - A new stream drops the last 1.25 ms or less of the old one. Draining it
+      at a commit would add up to 20 samples, which opens another padded unit
+      when the audio ends on a unit boundary.
+    - A weight update can refuse a unit after the buffer took it. That starts a
+      new stream unless later audio already waits in the buffer or as a unit of
+      its own. If an append is being handled at that moment, the new stream
+      starts with it. Audio behind the refused unit was resampled as its
+      continuation and stays as it is.
+    - Admission charges an append the front end left unresampled at its size
+      in the queue or once decoded to 16 kHz, whichever is larger
+      (`AppendAudio.pending_bytes`), so both stay within the session's input
+      limit. Above 32 kHz the queued size is the larger one.
+    - The runner also decides whether such an append is speech, because the
+      loudness check needs the resampled audio. It skips the part that can
+      still hold the end of the append before it (`carried_samples`), so
+      silence after speech is not taken for speech. An append no longer than
+      that part, at most 2.5 ms, is judged whole.
 - **Re-validation after every `await`.** A tracked task captures `(epoch,
   turn_id)` when it starts and re-checks them before the stage submit and
   before committing ledgers; a task that finds the epoch advanced rolls back
@@ -1711,7 +1755,13 @@ for queue updates and the final validity check before delivery.
   Stage schedulers (`DuplexStageWorkRecorder`) time
   every step of a request that carries a chunk and return the spans on
   `OmniEngineCoreOutput.stage_work`, which the orchestrator hands to the
-  session as it collects them. For MiniCPM-o 4.5 duplex, early audio and vision
+  session as it collects them. An optional observer,
+  `DuplexSessionRunner.on_stage_step`, receives each measured raw output as a
+  `StageStepTrace`: its tokens, and its spans as the stage reported them, not
+  joined by the ledger. Records are numbered per session and stage, so an
+  observer that queues them can tell that one was dropped. The observer is unset
+  by default. Its errors are counted and do not reach the session.
+  For MiniCPM-o 4.5 duplex, early audio and vision
   work can run on a separate encoder before Stage 0 schedules the append.
   The encoder measures host-side model dispatch with the same monotonic clock,
   excluding RPC queueing and embedding transfer. Stage 0 reports those spans
@@ -2433,7 +2483,7 @@ outputs and requires rechecking long-video recognition for the workload.
 
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
 camera frames in an affinity-aware CPU pool when the three native MRv2 stages
-share one 910B1 device and each stage has one replica. The two CPU pools share a
+share one 910B1 device and each stage has one replica. The two vision CPU pools share a
 budget of up to eight workers, bounded by process CPU affinity and the
 visible Linux cgroup CPU quota.
 The MiniCPM-o plugin authorizes the path after checking the resolved placement.
@@ -2444,13 +2494,45 @@ placement decision for the full local pipeline.
 It matches ready results by session, epoch, append sequence, and frame payload.
 An unfinished prefetch falls back to ordinary frame preparation.
 The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
-The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
-It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+A separate pool of up to four workers prepares audio features from a private
+snapshot. The runner accepts a ready result only for matching stream state and
+PCM. Whisper encodes one or two ready units without waiting for another session.
+A weight reload retires vision and paged Whisper graphs that captured the old
+weights. Paged sessions fall back to per-session audio until restart. With paging
+disabled, native audio batching remains available across reloads.
+The bundled NPU profile enables Whisper paging on Stage 0. To opt out, set
+`enable_whisper_paged_kv: false` directly on Stage 0 under `platforms.npu.stages`
+and restart the worker. This keeps native audio batching and skips both the
+Whisper pool and graph capture. Custom stages that omit the field default to
+`false`. Preparation alone does not enable paging.
+
+With paging enabled, ten slots reserve 1,440 MiB
+for BF16 Whisper history before automatic KV sizing. Steady 50-position
+units replay SDPA graphs with separate Q, K and V projections. The admission
+limit remains 16. When slots run out, compatible requests use native pairs.
+Only the active pair copies unexpired history. Unpaired requests run individually.
+
+For common camera sizes the NPU performs bicubic resize and BF16 patch packing.
+The first output per geometry is checked against the CPU path. The 24 by 43
+patch layout can also replay the vision encoder and resampler together.
+Camera frames use Pillow for decoding. RGB JPEG frames reuse the decoded image.
 
 The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
-buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
-overrides, eager execution, custom prefill buckets, and turn deployments keep
-their resolved graph settings.
+buckets of 80, 96, 160, 240, 320 and 400 tokens. It clears the stock seven-token
+ngram configuration unless Stage 0 explicitly overrides `speculative_config` in a custom deploy YAML or on the CLI. Explicit compilation overrides, eager execution, custom
+prefill buckets and turn deployments keep their resolved graph settings.
+
+The Thinker keeps BF16 by default. To opt in to online W8A8, set
+`enable_prefill_w8a8: true` in the NPU Thinker stage's `engine_extras.additional_config`.
+At load time the BF16 Thinker then packs additional INT8 gate/up weights for layers
+9 through 26 (zero-based). This costs about 1.69 GiB per worker in addition to
+graph, vision and audio buffers. Batches with at least 79 rows use dynamic
+activation quantization. Smaller batches keep BF16. No quantized checkpoint is
+needed. Quantization can change generated tokens. Check correction quality and
+first-audio latency as well as Busy RTF before deploying.
+Sampling graphs cover top-k 20, top-p
+0.8 and widths 1 through 8. These graph widths do not limit the 16 sessions.
+The Talker checks fused native decode against ordinary decode before committing.
 
 Entirely zero PCM windows use the guarded log-mel shortcut, with
 nonzero windows still processed by the checkpoint. The Thinker can pass prompt
@@ -3221,7 +3303,18 @@ The BF16 Thinker runs alone on GPU 0 with a memory budget of 0.93.
 The Talker (0.15) shares GPU 1 with two Code2Wav replicas (0.40 each).
 The Thinker relies on vLLM's breakable CUDA graphs (leave
 `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled) and verifies up to 15
-prompt n-gram tokens per step. The replicas receive 50-code chunks, which can delay
+prompt n-gram tokens per step by default. Use
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker_turn` for Stage-0 Turn
+multimodal chat (text, vision, and audio inputs) without Talker/Code2Wav.
+On CUDA, set `VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD=dspark` on either
+`turn` or `thinker_turn` (or pass a Stage-0 `speculative_config` override)
+to verify 15-token blocks from `openbmb/MiniCPM-o-5_5-VL-only-DSpark`
+(`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`) with
+`enable_adaptive_verification: false` so target verification remains
+strictly lossless (`none` disables Stage-0 speculation); `dspark` is
+supported on CUDA in `turn` mode only and raises a startup `ValueError`
+under `duplex` or on non-CUDA platforms.
+The replicas receive 50-code chunks, which can delay
 the first packet at low load. Reference-based routing preserves cache
 locality. Use the TTS template with greedy text decoding. The Talker
 samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT

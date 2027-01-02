@@ -75,6 +75,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | runs |
 | `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual workflow or `pre-commit run --hook-stage manual mypy-3.12` |
 | `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | runs |
+| `check-runtime` | Checks new eager debug conversions and silent broad exception handlers in `vllm_omni/` | runs |
 | `check-test` | New direct test-case imports and selected module-level process launches | runs |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
 | `shellcheck` | `*.sh` quoting / undefined vars | runs |
@@ -89,6 +90,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
 | `check-buildkite` | Buildkite schema, CUDA step dependencies and hardware limits, and source dependency registry references | runs |
+| `check-environment-variables` | Statically resolvable `os.getenv` / `os.environ` accesses in `vllm_omni/` are classified in `environment_variable_inventory.py`, transitional rows remain referenced, and `PUBLIC_OMNI` variables are documented | runs |
 
 CUDA Ready and Merge jobs must not newly target B200 through a hardware
 preset or inferred pytest markers. Outside AMD's separate pipeline flow, new
@@ -104,6 +106,16 @@ LingBot-World, or MiniCPM. This also applies to explicit paths passed to
 
 `check-mark` requires each test item to select at most one of L4 and H100.
 Use separate pytest parameters when the same test needs coverage on both GPUs.
+
+`check-runtime` flags direct `.item()`, `.cpu()` and `.tolist()` calls in
+debug log arguments, including f-strings. Guard the call with
+`if logger.isEnabledFor(logging.DEBUG):` on the same logger. Passing a
+conversion as a separate formatting argument still evaluates it eagerly.
+
+In `__init__`, `__post_init__`, `from_config`, `validate`, `validate_config`,
+`load_model`, `load_weights` and `forward`, the hook also flags broad
+exception handlers whose only action is `pass`, `continue`, `return` or
+`return None`. Catch a specific exception or make the failure observable.
 
 The API hook also checks new calls at specific shared entry points. Pass
 `trust_remote_code` from the caller in the config factory, construct connectors

@@ -194,6 +194,14 @@ repos:
       language: python
       types: [python]
 
+    - id: check-runtime
+      name: Check new eager debug conversions and silent runtime failures
+      entry: python tools/pre_commit/check_runtime.py
+      language: python
+      types: [python]
+      files: ^vllm_omni/
+      require_serial: true
+
     - id: check-removed-config
       name: Check for removed serve flags and deprecated deploy settings
       entry: python tools/pre_commit/check_removed_config.py
@@ -207,6 +215,12 @@ repos:
       language: python
       files: ^\.buildkite/.*\.ya?ml$
       additional_dependencies: [pyyaml, check-jsonschema==0.38.0]
+
+    - id: check-environment-variables
+      name: Check reviewed environment-variable inventory
+      entry: python tools/pre_commit/check_environment_variables.py
+      language: python
+      files: ^(vllm_omni/.*\.py|docs/configuration/environment_variables\.md|tools/pre_commit/check_environment_variables\.py)$
 
     # Keep `suggestion` as the final hook. Run after autofix hooks so the
     # bypass/SKIP tip is not displaced.

@@ -67,6 +67,7 @@ def test_spec_decode_bookkeeping_keeps_per_request_accepted_counts() -> None:
     # calling it once per request inside the update loop, so assert the
     # per-request accepted-count sequence instead.
     assert [item["num_accepted_tokens"] for item in stats] == [3, 1]
+    assert [request.num_computed_tokens for request in requests] == [10, 8]
     assert [output.new_token_ids for output in outputs[0].outputs] == [[10, 11, 12, 13], [20, 21]]
 
 

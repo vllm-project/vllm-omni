@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from .config import DuplexOptions
-from .sampling import UnitSampler, _draw, _penalize, _sampling_logits, must_end_spoken
+from .sampling import SpokenHistory, UnitSampler, _draw, _penalize, _sampling_logits, must_end_spoken
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,7 @@ class SlotDecoder:
         sampler: UnitSampler,
         options: DuplexOptions,
         generator: torch.Generator | None,
-        history: list[int] | None = None,
+        history: list[int] | SpokenHistory | None = None,
     ) -> int:
         last = generated[-1]
         spoken = self.non_spoken_start not in generated

@@ -29,6 +29,8 @@ def test_duplex_preserves_resolved_full_buckets(monkeypatch, custom_sizes):
     thinker = SimpleNamespace(
         model_config=SimpleNamespace(session_mode="duplex", enforce_eager=False),
         compilation_config_overridden=custom_sizes is not None,
+        speculative_config_overridden=False,
+        speculative_config=None,
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode.FULL if custom_sizes else mode.FULL_DECODE_ONLY,
             prefill_cudagraph_capture_token_sizes=custom_sizes,

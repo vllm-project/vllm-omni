@@ -125,6 +125,19 @@ steps:
           pytest -sv tests/diffusion/models/auk/test_auk_vae_fastpath.py
           -m 'core_model and rocm and cards_1' --run-level core_model
 
+    - label: "Diffusion · MAGI-2 ROCm GPU Test"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 40
+      commands:
+        - >-
+          timeout --signal=TERM --kill-after=2m 35m
+          pytest -sv tests/diffusion/models/magi2/test_magi2_rocm.py
+          tests/diffusion/models/magi2/test_magi2_cuda.py
+          -m 'core_model and rocm and cards_1' --run-level core_model
+
     - label: "Simple · Engine&Entrypoints Test"
       agent_pool: mi300_1
       depends_on: amd-build
