@@ -20,7 +20,9 @@ stream.
 
 Selected, plan-declared text-encoder blocks can use the same rank-local
 streaming mechanism. Image encoders, VAEs, and non-block DiT modules remain
-device resident.
+device resident unless the pipeline declares them on-demand in its
+`OffloadPlan`; such a module waits in host memory and is on the device only
+while the pipeline runs it.
 
 ## Usage
 

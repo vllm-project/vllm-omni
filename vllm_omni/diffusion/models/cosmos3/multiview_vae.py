@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import cached_property, partial
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,34 @@ class MultiviewVaeMixin:
     def _vae_scheduler(self) -> OwnerScheduler:
         return OwnerScheduler.create(self.device, self.vae)
 
+    _loaded_vae_modules: tuple[str, ...] = ()
+
+    def _on_demand(self, name: str, run: Callable[[Any], torch.Tensor]) -> Callable[[Any], torch.Tensor]:
+        """Return ``run`` for a resident module, else ``run`` preceded by loading the staged module ``name``.
+
+        A module is loaded by its first task on this rank and stays on the
+        device until ``_release_vae_modules``.
+        """
+        module = getattr(self, name)
+        if getattr(module, "_stager", None) is None:
+            return run
+
+        def staged_run(prepared: Any) -> torch.Tensor:
+            """Load ``name`` unless an earlier task did, then run the task."""
+            if name not in self._loaded_vae_modules:
+                module.load_to_device()
+                self._loaded_vae_modules += (name,)
+            return run(prepared)
+
+        return staged_run
+
+    def _release_vae_modules(self) -> None:
+        """Offload every staged module that this rank's tasks loaded, also when one offload fails."""
+        names, self._loaded_vae_modules = self._loaded_vae_modules, ()
+        with ExitStack() as stack:
+            for name in reversed(names):
+                stack.callback(getattr(self, name).offload_to_cpu)
+
     def _encode_inputs(
         self,
         *,
@@ -61,6 +90,7 @@ class MultiviewVaeMixin:
         Returns camera-major vision latents, camera-major control latents, LiDAR
         control latents and LiDAR condition latents, each None when absent.
         Vision is encoded only for ``vision_views`` and is zero for other views.
+        Staged VAE modules are on the device only while this rank runs their tasks.
         """
         latent_shape = (
             1,
@@ -78,7 +108,7 @@ class MultiviewVaeMixin:
                 _CAMERA_ENCODE_COST * num_frames * height * width,
                 latent_shape,
                 self.sampling_dtype,
-                run=self._encode_video_tensor,
+                run=self._on_demand("vae", self._encode_video_tensor),
                 prepare=partial(
                     self._prepare_camera_major_pixels,
                     [views[index]],
@@ -105,7 +135,10 @@ class MultiviewVaeMixin:
                     _LIDAR_ENCODE_COST * sweeps * h * w,
                     lidar_shape,
                     self.dtype,
-                    run=lambda frames: self.lidar_encoder(frames).to(device=self.device, dtype=self.dtype),
+                    run=self._on_demand(
+                        "lidar_encoder",
+                        lambda frames: self.lidar_encoder(frames).to(device=self.device, dtype=self.dtype),
+                    ),
                     prepare=partial(load_lidar_frames, lidar_request["control_path"], num_sweeps=sweeps),
                 )
             )
@@ -120,12 +153,18 @@ class MultiviewVaeMixin:
                         _LIDAR_ENCODE_COST * padded * h * w,
                         (*lidar_shape[:2], count, *lidar_shape[3:]),
                         self.sampling_dtype,
-                        run=lambda _: self._encode_lidar_condition(lidar_request, sweeps, lidar_shape),
+                        run=self._on_demand(
+                            "lidar_encoder",
+                            lambda _: self._encode_lidar_condition(lidar_request, sweeps, lidar_shape),
+                        ),
                     )
                 )
 
         os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
-        results = self._vae_scheduler.run_on_all(tasks)
+        try:
+            results = self._vae_scheduler.run_on_all(tasks)
+        finally:
+            self._release_vae_modules()
         vision = control = lidar_control = None
         if vision_views:
             blank = torch.zeros(latent_shape, dtype=self.sampling_dtype, device=self.device)
@@ -151,7 +190,8 @@ class MultiviewVaeMixin:
         """Decode every camera, and the LiDAR when ``return_lidar``, onto the output rank.
 
         The output rank gets the camera-major video clamped to [-1, 1] and the
-        float32 LiDAR, both on the CPU. Other ranks get None.
+        float32 LiDAR, both on the CPU. Other ranks get None. Staged VAE modules
+        are on the device only while this rank runs their tasks.
         """
         latents = final_targets[0]
         latent_frames = latents.shape[2] // num_views
@@ -161,7 +201,10 @@ class MultiviewVaeMixin:
                 _CAMERA_DECODE_COST * num_frames * height * width,
                 (1, 3, num_frames, height, width),
                 self.vae.dtype,
-                run=lambda _, view=latents.narrow(2, index * latent_frames, latent_frames): self._decode_latents(view),
+                run=self._on_demand(
+                    "vae",
+                    lambda _, view=latents.narrow(2, index * latent_frames, latent_frames): self._decode_latents(view),
+                ),
             )
             for index in range(num_views)
         ]
@@ -177,13 +220,16 @@ class MultiviewVaeMixin:
                     _LIDAR_DECODE_COST * lidar_latents.shape[2] * h * w,
                     lidar_shape,
                     torch.float32,
-                    run=lambda _: self.lidar_decoder(lidar_latents),
+                    run=self._on_demand("lidar_decoder", lambda _: self.lidar_decoder(lidar_latents)),
                 )
             )
 
         scheduler = self._vae_scheduler
         if not scheduler.is_output_rank:
-            scheduler.run_to_output(tasks, None)
+            try:
+                scheduler.run_to_output(tasks, None)
+            finally:
+                self._release_vae_modules()
             return None
         # Pinned host memory lets transported results copy asynchronously.
         pin = scheduler.distributed
@@ -192,7 +238,10 @@ class MultiviewVaeMixin:
         lidar = None
         if return_lidar:
             lidar = outputs["lidar"] = torch.empty(lidar_shape, dtype=torch.float32, pin_memory=pin)
-        scheduler.run_to_output(tasks, outputs)
+        try:
+            scheduler.run_to_output(tasks, outputs)
+        finally:
+            self._release_vae_modules()
         return video.clamp_(-1, 1), lidar
 
     def _encode_lidar_condition(
