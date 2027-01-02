@@ -1402,11 +1402,18 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         else:
             cache.release_if_needed()
 
+    @torch.inference_mode()
+    def encode_image_features(
+        self, pixels: torch.Tensor, grid: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        return self.vision(pixels.to(self.device_target, torch.bfloat16), grid.to(self.device_target, torch.long))
+
     def _encode(
         self,
         input_ids: torch.Tensor,
         *,
         pixel_values: torch.Tensor | None = None,
+        image_features: tuple[torch.Tensor, list[torch.Tensor]] | None = None,
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
@@ -1424,11 +1431,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         deepstack_image_embeds: list[torch.Tensor] | None = None
         deepstack_video_embeds: list[torch.Tensor] | None = None
 
-        if pixel_values is not None:
-            image_embeds, deepstack_image_embeds = self.vision(
-                pixel_values.to(device, torch.bfloat16),
-                image_grid_thw.to(device, torch.long),
-            )
+        if pixel_values is not None or image_features is not None:
+            if image_features is None:
+                assert pixel_values is not None and image_grid_thw is not None
+                image_features = self.encode_image_features(pixel_values, image_grid_thw)
+            image_embeds, deepstack_image_embeds = image_features
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, image_features=image_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
@@ -1527,6 +1534,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         input_ids: torch.Tensor,
         *,
         pixel_values: torch.Tensor | None = None,
+        image_features: tuple[torch.Tensor, list[torch.Tensor]] | None = None,
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
@@ -1541,7 +1549,15 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
         if input_ids.ndim != 1:
             raise ValueError(f"input_ids must be 1-D, got {list(input_ids.shape)}")
-        if (pixel_values is None) != (image_grid_thw is None):
+        if image_features is not None:
+            if pixel_values is not None or image_grid_thw is None:
+                raise ValueError("precomputed features require image_grid_thw and exclude pixel_values")
+            merged, levels = image_features
+            if len(levels) != len(self.vision.deepstack_visual_indexes) or any(
+                level.shape != merged.shape for level in levels
+            ):
+                raise ValueError("incompatible DeepStack features")
+        elif (pixel_values is None) != (image_grid_thw is None):
             raise ValueError("pixel_values and image_grid_thw must be provided together")
         if (pixel_values_videos is None) != (video_grid_thw is None):
             raise ValueError("pixel_values_videos and video_grid_thw must be provided together")
@@ -1554,6 +1570,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             hidden = self._encode(
                 input_ids,
                 pixel_values=pixel_values,
+                image_features=image_features,
                 image_grid_thw=image_grid_thw,
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,

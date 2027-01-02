@@ -50,7 +50,7 @@ from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, validate_diffusion_sleep
-from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.distributed.utils import get_local_device, sync_stage_errors
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
@@ -87,6 +87,7 @@ from .denoise_loop import (
     minimax_h3_publish_denoise_progress,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
+from .image_reference_cache import ImageReference, ReferenceCache, image_key
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_blocks import MiniMaxH3Attention
@@ -597,6 +598,22 @@ class MiniMaxH3ImagePipeline(
             self.vae.assemble_tiles = assemble_image_vae_tiles
             logger.info("MiniMax-H3-Image: using Triton VAE tile assembly on NPU")
         self.vae.decode_tile_batch_size = decode_batch_size
+        cache_mib = additional.get("npu_h3_reference_cache_mib", 0)
+        if type(cache_mib) is not int or cache_mib < 0:
+            raise ValueError("npu_h3_reference_cache_mib must be a nonnegative integer")
+        if cache_mib and (
+            self.device.type != "npu"
+            or dit_world != 4
+            or tp_size != 4
+            or self._vae_group is None
+            or offload_enabled(od_config)
+            or od_config.enable_sleep_mode
+            or od_config.lora_path
+            or additional.get("npu_vae_encoder_precision", "fp32") != "fp32"
+            or additional.get("npu_vae_encoder_batch", 1) != 1
+        ):
+            raise ValueError("Reference reuse requires four resident NPUs, text TP4, FP32 VAE tiles and fixed weights")
+        self._reference_cache = ReferenceCache(cache_mib * 1024**2) if cache_mib else None
         if self._vae_group is not None and decode_batch_size > 1:
             self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
@@ -693,6 +710,9 @@ class MiniMaxH3ImagePipeline(
         set_torch_threads_for_runtime()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if getattr(self, "_reference_cache", None) is not None:
+            self._reference_cache.clear()
+
         def component_of(item: tuple[str, torch.Tensor]) -> str:
             component = item[0].partition(".")[0]
             if component not in ("transformer", "text_encoder"):
@@ -829,13 +849,18 @@ class MiniMaxH3ImagePipeline(
         references: list[Image.Image],
         *,
         prepared: tuple[torch.Tensor, torch.Tensor, int, dict[str, torch.Tensor]] | None = None,
+        reference: ImageReference | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
         ids, tags, text_len, vision = self._prepare_text_inputs(prompt, references) if prepared is None else prepared
         keep_on_device = self.device.type == "npu" and not offload_enabled(self.od_config)
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
-            if has_sequential_offload_hook(self.text_encoder):
+            if reference is not None:
+                hidden = self.text_encoder.encode_ids(
+                    ids, image_grid_thw=reference.grid, image_features=reference.visual, return_on_device=True
+                )
+            elif has_sequential_offload_hook(self.text_encoder):
                 hidden = self.text_encoder(ids, **vision)
             elif self._uses_manual_component_offload(self.text_encoder):
                 with self._component_on_device(self.text_encoder):
@@ -847,15 +872,35 @@ class MiniMaxH3ImagePipeline(
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
         return (hidden if keep_on_device else hidden.cpu()), tags
 
+    def _compute_reference(
+        self, prompt: str, image: Image.Image, vae_image: Image.Image
+    ) -> tuple[ImageReference, tuple[torch.Tensor, torch.Tensor, int, dict[str, torch.Tensor]]]:
+        pending = self._text_executor.submit(self._prepare_text_inputs, prompt, [image])
+        try:
+            moments = self.vae.encode_image_moments(vae_image, group=self._vae_group)
+            with sync_stage_errors(
+                "H3 image features", _dit_cpu_rank_world()[0], torch.zeros(1, dtype=torch.int32, device="cpu")
+            ):
+                ids, tags, length, inputs = pending.result()
+                grid = inputs["image_grid_thw"]
+                visual = self.text_encoder.encode_image_features(inputs["pixel_values"], grid)
+        finally:
+            pending.cancel()
+        return ImageReference(moments, grid, visual), (ids, tags, length, {})
+
+    def _reference_rows(self, latent: torch.Tensor, grid: tuple[int, int]) -> torch.Tensor:
+        h, w = grid
+        clean = self.vae.normalize_latent(latent[..., :h, :w])
+        return minimax_h3_patchify_video_latent(clean, patch_size=list(_PATCH)).to(torch.float32)
+
     def _encode_references(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
     ) -> list[torch.Tensor]:
         """Clean normalized rows of VAE-bounded edit references on their latent grids (draw 3)."""
         rows = []
-        for image, (latent_h, latent_w) in zip(references, grids):
+        for image, grid in zip(references, grids):
             latent = self.vae.encode_image_latent(image, generator=generator, group=self._vae_group).cpu()
-            latent = self.vae.normalize_latent(latent[..., :latent_h, :latent_w])
-            rows.append(minimax_h3_patchify_video_latent(latent, patch_size=list(_PATCH)).to(torch.float32))
+            rows.append(self._reference_rows(latent, grid))
         return rows
 
     def _denoise(
@@ -960,7 +1005,30 @@ class MiniMaxH3ImagePipeline(
         grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
         anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
         prepared_text = None
-        if references and self.device.type == "npu":
+        reference = None
+        cache = getattr(self, "_reference_cache", None)
+        if (
+            cache is not None
+            and len(references) == 1
+            and not request.is_dummy_run()
+            and not request.sampling_params.lora_request
+        ):
+            raw = request.prompts[0]
+            salt = raw.get("cache_salt") if isinstance(raw, dict) else None
+            key = image_key(references[0], salt)
+            reference = cache.lookup(key, _dit_cpu_rank_world()[0])
+            if reference is None:
+                reference, prepared_text = self._compute_reference(parsed["prompt"], references[0], vae_refs[0])
+                cache.put(key, reference)
+            else:
+                ids, tags, length = minimax_h3_image_presentation(
+                    self.tokenizer, prompt=parsed["prompt"], image_token_counts=[reference.visual[0].shape[0]]
+                )
+                prepared_text = (ids, tags, length, {})
+            latent = self.vae.sample_image_moments(reference.moments, generator=generator).cpu()
+            clean_rows = [self._reference_rows(latent, grids[0])]
+            del latent
+        elif references and self.device.type == "npu":
             pending_text = self._text_executor.submit(self._prepare_text_inputs, parsed["prompt"], references)
             try:
                 clean_rows = self._encode_references(vae_refs, grids, generator)
@@ -981,7 +1049,12 @@ class MiniMaxH3ImagePipeline(
 
         del clean_rows, anchor_noise, vae_refs
         check_request_cancellation()
-        if prepared_text is None:
+        if reference is not None:
+            hidden, text_tags = self._encode_text(
+                parsed["prompt"], references, prepared=prepared_text, reference=reference
+            )
+            del reference, prepared_text
+        elif prepared_text is None:
             hidden, text_tags = self._encode_text(parsed["prompt"], references)
         else:
             hidden, text_tags = self._encode_text(parsed["prompt"], references, prepared=prepared_text)

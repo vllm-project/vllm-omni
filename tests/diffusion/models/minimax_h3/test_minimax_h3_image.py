@@ -719,6 +719,19 @@ def test_image_dispatch_is_independent_per_operation(
     assert (pipe.vae.assemble_tiles is not image_vae._assemble_tiles) is (npu and triton)
     assert prepare.called is nz
 
+    assert pipe._reference_cache is None
+    if device == "npu" and ulysses == 4:
+        mocker.patch.object(h3i, "_dit_rank_world", return_value=(object(), 0, 4))
+        config.additional_config = {"npu_h3_reference_cache_mib": 1}
+        with pytest.raises(ValueError, match="text TP4"):
+            h3i.MiniMaxH3ImagePipeline(od_config=config)
+        config.parallel_config.text_encoder_tp_size = 4
+        assert h3i.MiniMaxH3ImagePipeline(od_config=config)._reference_cache.capacity == 1024**2
+        for invalid in (True, -1, 0.5):
+            config.additional_config = {"npu_h3_reference_cache_mib": invalid}
+            with pytest.raises(ValueError, match="nonnegative integer"):
+                h3i.MiniMaxH3ImagePipeline(od_config=config)
+
     if npu and not settings and ulysses == 1:
         dit.return_value._diffusers_weights = True
         assert not h3i.MiniMaxH3ImagePipeline(od_config=config)._reuse_refined_text

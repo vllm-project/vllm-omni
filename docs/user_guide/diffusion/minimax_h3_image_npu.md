@@ -141,3 +141,24 @@ For one `[15120, 5376]` call on one 910C die, after 5 warm-up calls and 7 rounds
 calls, the whole-row kernel took 1.245 ms and the dedicated kernel 0.768 ms (minimum;
 medians 1.246 ms and 0.768 ms). Measure complete HTTP response receipt separately from
 profiling, as described above.
+
+## Reuse a single edit reference
+
+On a trusted single-tenant service with fixed resident weights, four NPUs, text TP4
+and FP32 VAE tile parallelism, add
+`--additional-config '{"npu_h3_reference_cache_mib":128}'` to cache image-only
+features across edits. The default is zero (disabled). The budget counts tensor
+storage per worker. Entries larger than the budget are skipped. Eviction uses
+least-recently-used order. This can retain information about an uploaded image
+until eviction, weight reload or shutdown. Do not enable this on a shared endpoint
+without tenant isolation.
+
+The key includes oriented RGB dimensions, the pixel digest and `cache_salt` if
+present in the internal prompt dictionary. The image edits HTTP form does not
+forward a salt. Use separate services for different tenants.
+
+The service recomputes the language model and draws
+new posterior noise from the request generator even on a hit. A miss on any rank
+forces a miss on all ranks. Text-only requests, multiple images, dummy requests
+and per-request adapters bypass reuse. Restart after changing the checkpoint
+or processor. Offloading, sleep mode and fixed LoRA adapters are unsupported.
