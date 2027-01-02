@@ -35,7 +35,7 @@ steps:
         source_file_dependencies: [simple_common, simple_diffusion]
         commands:
           - pytest -sv tests/diffusion/ tests/model_tests/ -m 'core_model and cpu' -n 4 --dist loadgroup
-        mirror_hardwares: cpu
+        mirror_hardwares: l4_1
 
       - label: "Simple · Model Executor"
         timeout_in_minutes: 25
@@ -45,7 +45,7 @@ steps:
         source_file_dependencies: [simple_common, simple_model_executor]
         commands:
           - pytest -sv tests/model_executor/ tests/model_extras/ -m 'core_model and cpu' -n 4 --dist loadgroup
-        mirror_hardwares: cpu
+        mirror_hardwares: l4_1
 
       - label: "Simple · Engine, Core, Distributed & Worker"
         timeout_in_minutes: 25
@@ -55,7 +55,7 @@ steps:
             pytest -sv tests/engine/ tests/core/ tests/distributed/ tests/worker/
             tests/attention/ tests/host_weight_runtime/ tests/kernels/ tests/quantization/
             -m 'core_model and cpu' -n 4 --dist loadgroup
-        mirror_hardwares: cpu
+        mirror_hardwares: l4_1
 
       - label: "Simple · Entrypoints & E2E"
         timeout_in_minutes: 25
@@ -64,7 +64,7 @@ steps:
           - >-
             pytest -sv tests/entrypoints/ tests/e2e/ tests/clients/ tests/inputs/ tests/protocol/ tests/reasoning/
             -m 'core_model and cpu' -n 4 --dist loadgroup
-        mirror_hardwares: cpu
+        mirror_hardwares: l4_1
 
       - label: "Simple · Config, Platforms & Tools"
         timeout_in_minutes: 25
@@ -75,7 +75,7 @@ steps:
             tests/docs/ tests/examples/ tests/helpers/ tests/metrics/ tests/platforms/ tests/profile/
             tests/rl_rollout/ tests/tools/ tests/utils/ tests/watermarking/
             -m 'core_model and cpu' -n 4 --dist loadgroup
-        mirror_hardwares: cpu
+        mirror_hardwares: l4_1
 
   - label: "Simple · ROCm R2-01 Collection Count"
     depends_on: upload-ready-pipeline

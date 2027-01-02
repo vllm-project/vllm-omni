@@ -1186,31 +1186,6 @@ def test_mirror_hardwares_a2b3_npu_4_expands_agents_image_and_plugins() -> None:
     assert step["commands"] == ["pytest -sv tests/example"]
 
 
-def test_mirror_hardwares_cpu_expands_docker_without_cuda_runtime_setup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
-    doc = {
-        "steps": [
-            {
-                "label": "Simple · Diffusion",
-                "mirror_hardwares": "cpu",
-                "commands": ["pytest -sv tests/diffusion -m 'core_model and cpu'"],
-            },
-        ],
-    }
-    rendered = _render_test_pipeline(doc, changed_files=None)
-    step = rendered["steps"][0]
-    assert "mirror_hardwares" not in step
-    assert step["agents"] == {"queue": "medium_cpu_queue_premerge"}
-    assert step["retry"] == _load_mirror_hardwares()["cpu"]["retry"]
-    docker = step["plugins"][0]["docker#v5.2.0"]
-    assert docker["image"].endswith("$BUILDKITE_COMMIT")
-    assert docker["mount-buildkite-agent"] is True
-    assert docker["propagate-environment"] is True
-    assert step["commands"] == ["pytest -sv tests/diffusion -m 'core_model and cpu'"]
-
-
 def _gpu_limit(step: dict) -> int:
     return step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpu"]
 
@@ -1248,7 +1223,6 @@ def test_mirror_hardwares_b200_omits_cuda_strings_and_remaps_inferred(
     monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "b200")
     assert _expand_mirror_hardwares({"label": "h100", "mirror_hardwares": "h100_4"}) is None
     assert _expand_mirror_hardwares({"label": "l4", "mirror_hardwares": "l4_1"}) is None
-    assert _expand_mirror_hardwares({"label": "cpu", "mirror_hardwares": "cpu"}) is None
     b200 = _expand_mirror_hardwares({"label": "b200", "mirror_hardwares": "b200_2"})
     assert b200 is not None and b200["agents"]["queue"] == "b200-k8s"
     npu = _expand_mirror_hardwares({"label": "npu", "mirror_hardwares": "a2b3_npu_4"})

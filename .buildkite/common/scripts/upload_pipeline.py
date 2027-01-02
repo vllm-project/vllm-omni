@@ -546,14 +546,13 @@ def _resolve_mirror_hardware_name(hardware: Any, *, step_label: str) -> str | No
 
     selector = _get_mirror_hw_selector()
     token = name.lower()
-    is_cpu = token == "cpu" or token.startswith("cpu_")
     chip = next(
         (c for c in _cuda_mirror_chips() if token == c or token.startswith(f"{c}_")),
         None,
     )
-    if selector and (is_cpu or (chip is not None and chip != selector)):
+    if selector and chip is not None and chip != selector:
         _log(
-            f"skip {step_label}: preset {name!r} is {chip or 'cpu'} hardware; MIRROR_HW={selector!r}",
+            f"skip {step_label}: preset {name!r} is {chip} hardware; MIRROR_HW={selector!r}",
         )
         return None
     return name

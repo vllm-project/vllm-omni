@@ -915,9 +915,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/distributed/parallel_state.py
     - vllm_omni/diffusion/distributed/group_coordinator.py
     - vllm_omni/diffusion/distributed/comm.py
-    - vllm_omni/platforms/__init__.py
-    - vllm_omni/platforms/interface.py
-    - vllm_omni/platforms/cuda/
+    - vllm_omni/platforms/
 
   diffusion_distributed_attention:
     - tests/diffusion/distributed/
@@ -968,9 +966,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/config.py
     - vllm_omni/diffusion/data.py
     - vllm_omni/diffusion/forward_context.py
-    - vllm_omni/platforms/__init__.py
-    - vllm_omni/platforms/interface.py
-    - vllm_omni/platforms/cuda/
+    - vllm_omni/platforms/
 
   custom_pipeline:
     - tests/e2e/features/custom_pipeline/
