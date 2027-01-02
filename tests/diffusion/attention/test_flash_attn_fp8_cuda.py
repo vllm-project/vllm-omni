@@ -132,6 +132,7 @@ class TestForwardCudaQuantDispatch:
             calls.append(metadata)
             return q
 
+        monkeypatch.setattr(fa_utils, "HAS_FLASH_ATTN", True)
         monkeypatch.setattr(
             FlashAttentionImpl,
             "forward_fa_quant_cuda",
@@ -141,7 +142,8 @@ class TestForwardCudaQuantDispatch:
         impl.forward_cuda(_randn_bshd(1, 8), _randn_bshd(1, 8), _randn_bshd(1, 8), metadata)
         assert calls == [metadata]
 
-    def test_non_fp8_precision_is_rejected_on_cuda(self):
+    def test_non_fp8_precision_is_rejected_on_cuda(self, monkeypatch):
+        monkeypatch.setattr(fa_utils, "HAS_FLASH_ATTN", True)
         impl = _make_impl()
         with pytest.raises(ValueError, match="supports only 'fp8'"):
             impl.forward_cuda(

@@ -16,6 +16,11 @@ import vllm_omni.platforms as platforms
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.fixture(autouse=True)
+def _clear_platform_override(monkeypatch):
+    monkeypatch.delenv(platforms.OMNI_PLATFORM_ENV, raising=False)
+
+
 def _install_fake_torch_and_torch_npu(monkeypatch, *, preinstalled_npu: bool, torch_npu_loader):
     fake_torch = ModuleType("torch")
     if preinstalled_npu:

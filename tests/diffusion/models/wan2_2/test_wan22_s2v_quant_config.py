@@ -28,6 +28,7 @@ from vllm.utils.network_utils import get_file_store_init_method
 
 import vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_s2v as s2v_pipeline_module
 import vllm_omni.diffusion.models.wan2_2.wan2_2_s2v_transformer as s2v_transformer_module
+from tests.helpers.device import DIST_BACKEND
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_s2v import Wan22S2VPipeline
 from vllm_omni.diffusion.models.wan2_2.wan2_2_s2v_transformer import (
     WanS2VTransformer3DModel,
@@ -222,6 +223,7 @@ def tp1_group():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend=DIST_BACKEND,
     )
     try:
         initialize_model_parallel()

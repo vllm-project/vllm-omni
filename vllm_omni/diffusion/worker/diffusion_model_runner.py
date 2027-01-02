@@ -62,6 +62,7 @@ from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
 )
 from vllm_omni.diffusion.distributed.member_batch import BatchMember, ExecutionBatch
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
+from vllm_omni.diffusion.distributed.utils import sync_world_stage_errors
 from vllm_omni.diffusion.forward_context import bind_attention_schedule, set_forward_context
 from vllm_omni.diffusion.graph import release_pipeline_denoise_graphs, warn_if_denoise_graph_unsupported
 from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
@@ -2340,40 +2341,41 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self,
         request_id: str,
         interaction: OmniInteractionPrompt,
-    ) -> None:
+    ) -> ExitStack:
         """Route a midway interaction through the pipeline interaction coordinator."""
-        assert self.pipeline is not None and self._interaction_coordinator is not None, (
-            "Model not loaded. Call load_model() first."
-        )
-        if not self.od_config.streaming_output:
-            raise ValueError("submit_interaction requires streaming_output=True")
-        if not self._supports_step_mode():
-            raise ValueError("submit_interaction requires step execution support")
-
-        state = self.state_cache.get(request_id)
-        if state is None:
-            raise ValueError(f"No active request state for interaction: {request_id!r}")
-
-        event = interaction["event"]
-        parts: list[tuple[str, InteractionPayload]] = []
-        prompt = event.get("prompt")
-        if prompt is not None:
-            parts.append(("prompt", {"prompt": prompt}))
-        multi_modal_data = event.get("multi_modal_data")
-        if multi_modal_data:
-            parts.extend(
-                (str(modality), cast(InteractionPayload, payload)) for modality, payload in multi_modal_data.items()
+        with sync_world_stage_errors("Interaction request validation"):
+            assert self.pipeline is not None and self._interaction_coordinator is not None, (
+                "Model not loaded. Call load_model() first."
             )
+            if not self.od_config.streaming_output:
+                raise ValueError("submit_interaction requires streaming_output=True")
+            if not self._supports_step_mode():
+                raise ValueError("submit_interaction requires step execution support")
 
-        received_at = interaction.get("received_at", time.monotonic())
-        if (
-            isinstance(received_at, bool)
-            or not isinstance(received_at, (int, float))
-            or not math.isfinite(received_at)
-            or received_at < 0
-        ):
-            raise ValueError("interaction received_at must be finite and non-negative")
-        self._interaction_coordinator.enqueue_parts(
+            state = self.state_cache.get(request_id)
+            if state is None:
+                raise ValueError(f"No active request state for interaction: {request_id!r}")
+
+            event = interaction["event"]
+            parts: list[tuple[str, InteractionPayload]] = []
+            prompt = event.get("prompt")
+            if prompt is not None:
+                parts.append(("prompt", {"prompt": prompt}))
+            multi_modal_data = event.get("multi_modal_data")
+            if multi_modal_data:
+                parts.extend(
+                    (str(modality), cast(InteractionPayload, payload)) for modality, payload in multi_modal_data.items()
+                )
+
+            received_at = interaction.get("received_at", time.monotonic())
+            if (
+                isinstance(received_at, bool)
+                or not isinstance(received_at, (int, float))
+                or not math.isfinite(received_at)
+                or received_at < 0
+            ):
+                raise ValueError("interaction received_at must be finite and non-negative")
+        return self._interaction_coordinator.enqueue_parts(
             state,
             parts=parts,
             event_id=interaction["event_id"],

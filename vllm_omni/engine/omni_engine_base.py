@@ -89,6 +89,12 @@ def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[s
         if not stage.final_output:
             continue
 
+        if (
+            stage.is_comprehension
+            and stage.final_output_type == "text"
+            and stage.stage_pipeline_config.supports_transcription
+        ):
+            tasks.add("transcription")
         output_types = {stage.final_output_type}
         audio_task = "speech"
         if isinstance(stage, VllmOmniDiffusionStageConfig):
@@ -481,6 +487,7 @@ class OmniEngineBase:
             log_stats=self._log_stats,
             client_config=self._client_config,
             watermark_config=self._watermark_config,
+            prom_metrics=self._prom_metrics,
         )
         if self._weight_sharing_config is None:
             self._runtime.initialize()

@@ -818,7 +818,7 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
     from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
 
-    host_is_npu = host_platform.device_type == "npu"
+    host_is_cuda = host_platform.is_cuda()
 
     # Select CUDA before resolving a fresh deploy; the production merge applies its overlay once.
     monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
@@ -853,9 +853,9 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
         assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         assert resolved.compilation_config.custom_ops == ["none", "+rotary_embedding"]
         # All other CLI checks above must pass before marking this host limit.
-        if host_is_npu and resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is not True:
+        if not host_is_cuda and resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is not True:
             pytest.xfail(
-                "Ascend host normalizes the CUDA-only QK norm/RoPE fusion flag despite the mocked Omni platform"
+                "Non-CUDA host normalizes the CUDA-only QK norm/RoPE fusion flag despite the mocked Omni platform"
             )
         assert args["compilation_config"].pass_config.enable_qk_norm_rope_fusion is True
         assert resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is True
@@ -2485,6 +2485,7 @@ def test_sub_config_fields_match_structured_scopes():
         "active_stream_window",
         "session_mode",
         "duplex_max_sessions",
+        "enable_whisper_paged_kv",
         "use_v2_model_runner",
         "enable_sleep_mode",
         "default_sampling_params",
@@ -2528,6 +2529,7 @@ def test_sub_config_fields_match_structured_scopes():
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
         "supports_local_pd_rotation",
+        "supports_parallel_graph_warmup",
     }
     vllm_load_fields = {f.name for f in fields(VllmLoadConfig)}
     assert issubclass(OmniStageLoadConfig, VllmLoadConfig)
@@ -4216,7 +4218,14 @@ def test_qwen3_tts_prefill_grid_respects_overrides(
     assert compilation.cudagraph_capture_sizes == expected_sizes
 
 
-def test_qwen3_tts_explicit_deploy_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_qwen3_tts_explicit_deploy_unchanged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(platforms.current_omni_platform, "device_name", "npu")
-    config = create_tts_config(monkeypatch, path=str(_DEPLOY_DIR / "qwen3_tts.yaml"))
+    default = _DEPLOY_DIR / "qwen3_tts.yaml"
+    config = create_tts_config(monkeypatch, path=str(default))
+    assert not config.stage_by_id(0).compilation_config_overridden
+    assert config.stage_by_id(0).compilation_config.prefill_cudagraph_capture_token_sizes is None
+    custom = tmp_path / default.name
+    custom.write_bytes(default.read_bytes())
+    config = create_tts_config(monkeypatch, path=str(custom))
+    assert config.stage_by_id(0).compilation_config_overridden
     assert config.stage_by_id(0).compilation_config.prefill_cudagraph_capture_token_sizes is None

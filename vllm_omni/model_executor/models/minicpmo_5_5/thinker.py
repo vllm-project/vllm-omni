@@ -23,6 +23,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalKwargsItems, NestedTensors
 from vllm.multimodal.parse import MultiModalDataItems
 from vllm.multimodal.processing.processor import MultiModalPromptUpdates
+from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
@@ -35,9 +36,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMWhisperEncoder,
     MultiModalProjector,
 )
+from vllm_omni.platforms import current_omni_platform
 
 from .duplex.canvas import Canvas, apply_canvas_positions
-from .duplex.sampling import UnitSampler, must_end_spoken
+from .duplex.sampling import SpokenHistory, UnitSampler, must_end_spoken
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings, encode_uniform_frames
@@ -191,7 +193,21 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
         self.vllm_config = vllm_config
+        self._returns_aux_hidden_states = False
+        self._num_aux_hidden_states = 0
         mc = vllm_config.model_config
+        spec = vllm_config.speculative_config
+        if spec is not None and getattr(spec, "method", None) == "dspark":
+            if mc.session_mode != "turn":
+                raise ValueError(
+                    "MiniCPM-o 5.5 DSpark speculative decoding requires session_mode='turn'; "
+                    f"got session_mode={mc.session_mode!r}."
+                )
+            if current_omni_platform.device_name != "cuda":
+                raise ValueError(
+                    "MiniCPM-o 5.5 DSpark speculative decoding is supported on CUDA only; "
+                    f"got platform={current_omni_platform.device_name!r}."
+                )
         graph_mode = vllm_config.compilation_config.cudagraph_mode
         if graph_mode is not None and graph_mode.has_full_cudagraphs() and graph_mode.name != "FULL_DECODE_ONLY":
             if not (
@@ -275,16 +291,35 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     ):
         if self.has_preprocess and model_intermediate_buffer is not None and seq_token_counts is not None:
             apply_canvas_positions(positions, model_intermediate_buffer, seq_token_counts)
-        if self._prefill_graphs is not None and intermediate_tensors is None:
+        if not self._returns_aux_hidden_states and self._prefill_graphs is not None and intermediate_tensors is None:
             hidden = self._prefill_graphs.run(self.thinker, inputs_embeds, positions, seq_token_counts)
             if hidden is not None:
                 return hidden
-        return self.thinker(
+        thinker_output = self.thinker(
             input_ids=None if inputs_embeds is not None else input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
         )
+        if not self._returns_aux_hidden_states or isinstance(thinker_output, IntermediateTensors):
+            return thinker_output
+        if not isinstance(thinker_output, tuple) or len(thinker_output) != 2:
+            raise RuntimeError(
+                f"MiniCPM-o 5.5 Thinker returned {type(thinker_output).__name__} instead of "
+                "(hidden_states, aux_hidden_states)"
+            )
+        text_hidden_states, aux_hidden_states = thinker_output
+        if not isinstance(aux_hidden_states, (list, tuple)) or len(aux_hidden_states) != self._num_aux_hidden_states:
+            actual_aux = (
+                f"{len(aux_hidden_states)} tensors"
+                if isinstance(aux_hidden_states, (list, tuple))
+                else type(aux_hidden_states).__name__
+            )
+            raise RuntimeError(
+                f"MiniCPM-o 5.5 Thinker returned {actual_aux} for the drafter's "
+                f"{self._num_aux_hidden_states} target layers"
+            )
+        return text_hidden_states, aux_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = self.thinker.load_weights(weights)
@@ -440,18 +475,26 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
-        history = state.generated_tokens
         if state.tools_enabled:
             decoder = self.slot_decoder
+            history = None
+            if (
+                decoder.spoken_end not in generated
+                and generated[-1] not in (sampler.listen, sampler.chunk_eos)
+                and not must_end_spoken(generated, sampler.turn_eos, options)
+            ):
+                history = SpokenHistory.for_session(state, logits)
             token = decoder.sample(logits, generated, sampler, options, generator, history)
-            if token == decoder.spoken_end or decoder.spoken_end in generated:
+            if history is None or token == decoder.spoken_end:
                 return token
         else:
             if must_end_spoken(generated, sampler.turn_eos, options):
                 return sampler.chunk_eos
+            history = SpokenHistory.for_session(state, logits)
             slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
             token = sampler.text(logits, options, history, slots, generator, self._sampling_graphs)
         if token not in sampler.controls and options.repetition_window_size:
             history.append(token)
-            del history[: -options.repetition_window_size]
+            if isinstance(history, list):
+                del history[: -options.repetition_window_size]
         return token

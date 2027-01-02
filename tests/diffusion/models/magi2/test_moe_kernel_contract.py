@@ -56,6 +56,9 @@ def _inputs(*, gate_up: bool):
     [(True, True, False), (False, False, True)],
 )
 def test_bf16_launch_contract(monkeypatch, gate_up, fuse_swiglu, mul_weight):
+    # vLLM's CPU-only Triton placeholder lacks tl.bfloat16 when no GPU is present.
+    if not hasattr(kernels.tl, "bfloat16"):
+        monkeypatch.setattr(kernels, "tl", SimpleNamespace(bfloat16="tl.bfloat16", float32="tl.float32"))
     probe = _LaunchProbe()
     monkeypatch.setattr(kernels, "_fused_moe_bf16_kernel", probe)
     args = _inputs(gate_up=gate_up)
@@ -131,12 +134,14 @@ def expert_launch(monkeypatch):
     class ResourceError(Exception):
         pass
 
-    # vLLM's CPU-only Triton placeholder has no runtime error module.
+    # vLLM's CPU-only Triton placeholder has no runtime error module or dtype attrs.
     monkeypatch.setattr(
         kernels,
         "triton",
         SimpleNamespace(runtime=SimpleNamespace(errors=SimpleNamespace(OutOfResources=ResourceError))),
     )
+    if not hasattr(kernels.tl, "float32"):
+        monkeypatch.setattr(kernels, "tl", SimpleNamespace(bfloat16="tl.bfloat16", float32="tl.float32"))
     monkeypatch.setattr(kernels, "_RESOLVED_BLOCK_CONFIG", {})
     monkeypatch.setattr(
         kernels.current_omni_platform, "get_device_capability", lambda device_id: DeviceCapability(10, 0)

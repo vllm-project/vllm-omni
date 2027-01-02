@@ -104,6 +104,89 @@ def test_default_is_event_driven_loop(monkeypatch, value, expected) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_driven", [True, False])
+@pytest.mark.parametrize("types", [("add_request",), ("streaming_update",), ("add_request", "streaming_update")])
+async def test_backlogged_admission_yields_to_output_reader(event_driven, types):
+    queue: asyncio.Queue[SimpleNamespace | ShutdownRequestMessage] = asyncio.Queue()
+    queue.put_nowait(SimpleNamespace(type=types[0], index=-1))
+
+    def enqueue_burst():
+        for i in range(16):
+            queue.put_nowait(SimpleNamespace(type=types[i % len(types)], index=i))
+        queue.put_nowait(ShutdownRequestMessage())
+
+    admitted = []
+    progress = []
+
+    async def dispatch(msg):
+        if isinstance(msg, ShutdownRequestMessage):
+            return False
+        if msg.index == -1:
+            # Let the handler block on an empty queue before the next burst.
+            asyncio.get_running_loop().call_soon(enqueue_burst)
+            return True
+        admitted.append(msg.index)
+        if len(admitted) == 1:
+            asyncio.get_running_loop().call_soon(lambda: progress.append(len(admitted)))
+        return True
+
+    orch = object.__new__(orchestrator_module.Orchestrator)
+    orch.request_async_queue = queue
+    orch._dispatch_message = dispatch
+    orch._event_driven_orch = event_driven
+    orch._shutdown_event = asyncio.Event()
+    orch._shared_requests = orch.weight_sharing = None
+    orch.stage_pools = []
+    await orch._request_handler()
+    await asyncio.sleep(0)
+    assert admitted == list(range(16))
+    assert progress == ([2] if event_driven else [16])
+
+
+@pytest.mark.asyncio
+async def test_backlogged_reader_preserves_output_order(orchestrator_factory):
+    stage = FakeStageClient(stage_type="llm", final_output=True)
+    processor = RecordingOutputProcessor()
+    expected = [f"burst-{i}" for i in range(16)]
+    for tag in expected:
+        stage.push_engine_core_outputs(_engine_core_outputs(tag, 1.0))
+    fixture = orchestrator_factory([stage], output_processors=[processor])
+    try:
+        await _wait_for(lambda: len(processor.process_calls) >= len(expected))
+        assert [output.request_id for args, _ in processor.process_calls for output in args[0]] == expected
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
+async def test_diffusion_backlog_preserves_order_across_reconcile(orchestrator_factory, monkeypatch):
+    stage = FakeStageClient(stage_type="diffusion", final_output=True, final_output_type="image")
+    fixture = orchestrator_factory([stage])
+    orch = fixture.orchestrator
+    pool = orch.stage_pools[0]
+    expected = [f"diff-{i}" for i in range(8)]
+    received: list[str] = []
+
+    async def collect(stage_id, replica_id, outputs):
+        if not received:
+            # Hold the pending-get delivery until the poller has queued the rest.
+            await _wait_for(stage._diffusion_outputs.empty)
+            pool.membership_listener()
+        received.extend(output.request_id for output in outputs)
+
+    try:
+        monkeypatch.setattr(orch, "_handle_processed_outputs", collect)
+        await _wait_for(lambda: pool.membership_listener is not None)
+        pool.membership_listener()
+        for tag in expected:
+            stage.push_diffusion_output(OmniRequestOutput.from_diffusion(request_id=tag, images=[]))
+        await _wait_for(lambda: len(received) >= len(expected))
+    finally:
+        await _shutdown_orchestrator(fixture)
+    assert received == expected
+
+
+@pytest.mark.asyncio
 async def test_reader_reconcile_picks_up_swapped_client(orchestrator_factory) -> None:
     """Outputs from a replica whose client object was replaced still flow.
 

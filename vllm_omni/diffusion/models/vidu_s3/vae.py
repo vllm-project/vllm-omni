@@ -38,6 +38,7 @@ from torch import nn
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     OmniAutoencoderKLWan,
 )
+from vllm_omni.diffusion.distributed.utils import sync_world_stage_errors
 
 from .utils import resolve_gpu_device
 
@@ -295,30 +296,33 @@ class ViduS3VideoCodec(nn.Module):
         """
         saved_feat_map = self.vae._feat_map
         try:
-            pixels = pixels.to(self.mean)
             size = 1 if self.group is None else dist.get_world_size(self.group)
             if size == 1:
+                pixels = pixels.to(self.mean)
                 use_tiling = not image and pixels.size(-2) * pixels.size(-1) > 1376 * 224
                 result = (self.encode_tiles(pixels) if use_tiling else self.encode_tile(pixels)).float()
             else:
-                rank = dist.get_rank(self.group)
-                h, w = pixels.shape[-2:]
-                pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
-                axis = -1 if pad_w <= pad_h else -2
-                pad = min(pad_h, pad_w)
-                original = pixels.size(axis) // 16
-                pixels = F.pad(pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad))
-                width = pixels.size(axis) // (16 * size)
-                start = rank * width
-                left = min(max(start - 1, 0), max(0, width * size - width - 2))
-                end = min(left + width + 2, width * size)
-                local = pixels.narrow(axis, left * 16, (end - left) * 16)
-                use_tiling = not image and local.size(-2) * local.size(-1) > 1376 * 224
-                z = self.encode_tiles(local) if use_tiling else self.encode_tile(local)
-                z = z.narrow(axis, start - left, width).contiguous()
-                parts = [torch.empty_like(z) for rank_index in range(size)]
+                with sync_world_stage_errors("Vidu S3 VAE shard encode"):
+                    pixels = pixels.to(self.mean)
+                    rank = dist.get_rank(self.group)
+                    h, w = pixels.shape[-2:]
+                    pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
+                    axis = -1 if pad_w <= pad_h else -2
+                    pad = min(pad_h, pad_w)
+                    original = pixels.size(axis) // 16
+                    pixels = F.pad(pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad))
+                    width = pixels.size(axis) // (16 * size)
+                    start = rank * width
+                    left = min(max(start - 1, 0), max(0, width * size - width - 2))
+                    end = min(left + width + 2, width * size)
+                    local = pixels.narrow(axis, left * 16, (end - left) * 16)
+                    use_tiling = not image and local.size(-2) * local.size(-1) > 1376 * 224
+                    z = self.encode_tiles(local) if use_tiling else self.encode_tile(local)
+                    z = z.narrow(axis, start - left, width).contiguous()
+                    parts = [torch.empty_like(z) for rank_index in range(size)]
                 dist.all_gather(parts, z, group=self.group)
-                result = torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
+                with sync_world_stage_errors("Vidu S3 VAE shard assembly"):
+                    result = torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
             return result
         finally:
             # Restore the decoder state wiped by the encoder's clear_cache().

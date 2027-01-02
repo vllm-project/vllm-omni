@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import io
 import math
 import wave
 from collections.abc import Callable
+from functools import lru_cache
 
 import numpy as np
 
@@ -53,7 +55,9 @@ def _use_polyphase(source_rate: int, target_rate: int) -> bool:
 
 
 class _LinearResampler:
-    """Bounded interpolation for PCM16 output ratios too large for the FIR."""
+    """Bounded interpolation for PCM16 ratios too large for the FIR."""
+
+    lookahead_samples = 1
 
     def __init__(self, source_rate: int, target_rate: int) -> None:
         self.source_rate = source_rate
@@ -71,6 +75,20 @@ class _LinearResampler:
         values = np.concatenate(([self._last], samples))
         self._last = values[-1]
         return np.interp(positions, np.arange(-1, samples.size) * self.target_rate, values)
+
+
+def _streaming_resampler(source_rate: int, target_rate: int) -> StreamingAudioResampler | _LinearResampler:
+    if _use_polyphase(source_rate, target_rate):
+        return StreamingAudioResampler(source_rate, target_rate)
+    return _LinearResampler(source_rate, target_rate)
+
+
+@lru_cache(maxsize=16)
+def _silent_start(source_rate: int, target_rate: int) -> StreamingAudioResampler | _LinearResampler:
+    """A resampler that has taken its look-ahead as silence, to be copied by each stream that starts."""
+    resampler = _streaming_resampler(source_rate, target_rate)
+    resampler.process(np.zeros(resampler.lookahead_samples, dtype=np.float32), final=False)
+    return resampler
 
 
 def _process_pcm16(raw: bytes, resampler: StreamingAudioResampler | _LinearResampler, *, final: bool) -> bytes:
@@ -108,10 +126,7 @@ class PCM16OutputStream:
         if source_rate == target_rate:
             return prefix + raw
         if resampler is None:
-            if _use_polyphase(source_rate, target_rate):
-                resampler = StreamingAudioResampler(source_rate, target_rate)
-            else:
-                resampler = _LinearResampler(source_rate, target_rate)
+            resampler = _streaming_resampler(source_rate, target_rate)
         self.resampler = None if final else resampler
         return prefix + _process_pcm16(raw, resampler, final=final)
 
@@ -123,7 +138,75 @@ class PCM16OutputStream:
         return _encode_output_audio(tail, self.target_fmt)
 
 
+class PCM16InputStream:
+    """Resample a session's PCM16 input as one continuous stream.
+
+    Filter state carries over from one append to the next, so the output does
+    not depend on where the client splits its audio. The stream starts with as
+    much silence as the filter looks ahead. Each append then yields its full
+    duration at once, at most 1.25 ms late, instead of holding its end back
+    until the next append.
+
+    Audio that the session accepts moves the stream on, and so does audio that
+    it hears but does not buffer, such as silence. An append that it refuses
+    leaves no trace: the next one continues the last accepted one.
+
+    ``carried_samples`` is how many samples at the start of the last result can
+    still hold the append before it. A check of one append's own audio skips them.
+    """
+
+    def __init__(self) -> None:
+        self._accepted: StreamingAudioResampler | _LinearResampler | None = None
+        self._latest: StreamingAudioResampler | _LinearResampler | None = None
+        self.carried_samples = 0
+
+    def process(self, raw: bytes, *, source_rate_hz: int, target_rate_hz: int) -> bytes:
+        """Return one append at ``target_rate_hz``.
+
+        An append shorter than one output sample still yields one, because a
+        session refuses an append without audio.
+        """
+        if source_rate_hz == target_rate_hz:
+            self.skip()
+            return raw
+        previous = self._accepted
+        if previous is not None and (previous.source_rate, previous.target_rate) == (source_rate_hz, target_rate_hz):
+            self.carried_samples = math.ceil(2 * previous.lookahead_samples * target_rate_hz / source_rate_hz)
+        else:
+            previous = _silent_start(source_rate_hz, target_rate_hz)
+            self.carried_samples = 0
+        self._latest = resampler = copy.copy(previous)
+        return _process_pcm16(raw, resampler, final=False) or raw[:2]
+
+    def skip(self) -> None:
+        """Take an append that needs no resampling. Once accepted, it ends the stream."""
+        self._latest = None
+        self.carried_samples = 0
+
+    def fork(self) -> PCM16InputStream:
+        """Return a copy that another thread can process the next append with."""
+        return copy.copy(self)
+
+    def take(self, fork: PCM16InputStream) -> None:
+        """Take over the append that ``fork`` processed."""
+        self._latest = fork._latest
+        self.carried_samples = fork.carried_samples
+
+    def accept(self, *, complete: bool = True) -> None:
+        """Let the next append continue the last one, or start over if its end was not accepted."""
+        self._accepted = self._latest if complete else None
+
+    def reset(self) -> None:
+        """Start over: the next append continues no audio accepted so far.
+
+        An append that is still being handled is not part of that audio. Once
+        it is accepted, the next one continues it.
+        """
+        self._accepted = None
+
+
 def resample_pcm16_mono(raw: bytes, *, source_rate_hz: int, target_rate_hz: int) -> bytes:
+    """Resample one complete clip. Appends of a stream go through :class:`PCM16InputStream`."""
     if source_rate_hz <= 0 or target_rate_hz <= 0 or source_rate_hz == target_rate_hz:
         return raw
     if not _use_polyphase(source_rate_hz, target_rate_hz):
@@ -240,12 +323,16 @@ def convert_input_audio_with_rate(
     *,
     sample_rate_hz: int | float | None = None,
     target_sample_rate_hz: int = 16_000,
+    stream: PCM16InputStream | None = None,
 ) -> tuple[object, object, int | float | None]:
+    """Convert ``audio``, base64 or already unpacked bytes, and return it in the same form."""
     pcm, out_fmt, out_rate = convert_input_audio_to_pcm_f32(
-        audio, fmt, sample_rate_hz=sample_rate_hz, target_sample_rate_hz=target_sample_rate_hz
+        audio, fmt, sample_rate_hz=sample_rate_hz, target_sample_rate_hz=target_sample_rate_hz, stream=stream
     )
     if pcm is None:
         return audio, out_fmt, out_rate
+    if isinstance(audio, bytes):
+        return pcm, out_fmt, out_rate
     return base64.b64encode(pcm).decode("ascii"), out_fmt, out_rate
 
 
@@ -255,6 +342,8 @@ def convert_input_audio_to_pcm_f32(
     *,
     sample_rate_hz: int | float | None = None,
     target_sample_rate_hz: int = 16_000,
+    resample: bool = True,
+    stream: PCM16InputStream | None = None,
 ) -> tuple[bytes | None, object, int | float | None]:
     """:func:`convert_input_audio_with_rate` returning the converted PCM as raw bytes.
 
@@ -262,8 +351,12 @@ def convert_input_audio_to_pcm_f32(
     the audio is left as it came (a format this does not convert, or input it
     cannot decode), with ``fmt`` and the rate as :func:`convert_input_audio_with_rate`
     reports them. A caller that needs the samples skips a base64 round trip.
+
+    ``stream`` resamples the audio as the continuation of its last accepted
+    append; without it the audio is one complete clip. With ``resample=False``
+    audio at another rate comes back as ``pcm16`` at that rate.
     """
-    if not isinstance(audio, str) or not isinstance(fmt, str):
+    if not isinstance(audio, str | bytes) or not isinstance(fmt, str):
         return None, fmt, sample_rate_hz
     normalized = fmt.lower()
     if normalized not in CONVERTIBLE_INPUT_FORMATS:
@@ -271,7 +364,7 @@ def convert_input_audio_to_pcm_f32(
     if isinstance(sample_rate_hz, int | float):
         sample_rate_hz = validate_input_sample_rate_hz(sample_rate_hz)
     try:
-        raw = base64.b64decode(audio.strip(), validate=False)
+        raw = audio if isinstance(audio, bytes) else base64.b64decode(audio.strip(), validate=False)
     except (binascii.Error, ValueError):
         return None, fmt, sample_rate_hz
     if normalized == "g711_ulaw":
@@ -282,12 +375,11 @@ def convert_input_audio_to_pcm_f32(
         sample_rate_hz = sample_rate_hz if isinstance(sample_rate_hz, int | float) else G711_RATE_HZ
     elif len(raw) % 2:
         return None, fmt, sample_rate_hz
-    if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) != target_sample_rate_hz:
-        raw = resample_pcm16_mono(
-            raw,
-            source_rate_hz=int(sample_rate_hz),
-            target_rate_hz=target_sample_rate_hz,
-        )
+    if isinstance(sample_rate_hz, int | float):
+        if not resample and int(sample_rate_hz) != target_sample_rate_hz:
+            return raw, "pcm16", int(sample_rate_hz)
+        convert = resample_pcm16_mono if stream is None else stream.process
+        raw = convert(raw, source_rate_hz=int(sample_rate_hz), target_rate_hz=target_sample_rate_hz)
         sample_rate_hz = target_sample_rate_hz
     pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
     return np.ascontiguousarray(pcm, dtype="<f4").tobytes(), "pcm_f32le", sample_rate_hz

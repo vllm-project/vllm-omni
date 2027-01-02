@@ -13,11 +13,12 @@
 
 | Profile | Inputs | Stream |
 | --- | --- | --- |
-| `avatar-mini` | A text prompt, one portrait, and driving audio | 24 fps video with 48 kHz AAC audio |
+| `avatar-mini` | A text prompt, one portrait, driving audio, and 0–3 optional reference images | 24 fps video with 48 kHz AAC audio |
 | `editing-mini` | A text prompt, a source video, and one or two ordered reference images | 24 fps video |
 
 The server runs one active session. Avatar accepts 25 to 1441 frames in steps
-of 12 and applies `session.interaction` prompt updates at generation window
+of 12 and applies `session.interaction` prompt and `multi_modal_data.reference`
+updates (0–3 reference images, or `[]` to clear) at generation window
 boundaries. Editing uses one prompt for the session. Each request streams
 fragmented MP4 as its windows complete.
 
@@ -58,10 +59,12 @@ python examples/online_serving/streaming_video_generation/streaming_video_client
 ```
 
 The server accepts local media only under `--allowed-local-media-path`. Avatar
-can also use an inline `image_reference` and `extra_params.audio_base64` when
-the server is started without local media access; the full `session.start` JSON
-message is capped at 4 MiB, so longer uncompressed 48 kHz clips should use
-`audio_path` or a compressed audio container.
+can also use an inline `image_reference`, `extra_params.audio_base64`, and
+optional `extra_params.reference_image_paths`,
+`extra_params.reference_image_references`, or `extra_params.reference_timeline`
+(0–3 reference images); the full `session.start` JSON message is capped at
+4 MiB, so longer uncompressed 48 kHz clips should use `audio_path` or a
+compressed audio container.
 
 ## Editing Mini
 
@@ -108,6 +111,7 @@ window. A new connection then completed a 37-frame session.
 | `model_config.expert_int8_weights` | `true` | On NVIDIA CUDA, expand Pro MoE expert weights to INT8 with resident stages (about 12 GiB extra per GPU). Set to `false` to keep the **experts** in packed W4. The video projections `x_qkv` and `x_proj` still use INT8. |
 | `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
 | `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
+| `model_config.enable_vae_fast_path` | `true` (1-GPU non-NPU Mini) / `false` (multi-GPU Mini, Pro, NPU) | Applies Wan VAE decoder (`vae_fast_path`) and encoder (`vae_encode_fast_path`) fast-path hooks when loading the video codec. |
 | `model_config.fp8_linear` | `off` | Convert eligible `Int8Linear` weights to per-channel W8A8 FP8 on NVIDIA SM89+ GPUs. This can reduce latency at the cost of quantization drift relative to INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
 | `ulysses_degree` | `1` | Sequence-parallel degree for Mini (`1`, `2`, `4`, or `8`, dividing Mini's 32 attention heads across all GPUs). Pro uses `tensor_parallel_size: 4` across four devices. |
@@ -132,6 +136,17 @@ Mini and ROCm skip both searches. Resident INT8 experts use a fixed tile. Keep T
 on persistent storage to reuse tuned tiles across launches. Cold starts can
 take several minutes. Allow extra time with `--stage-init-timeout 900` and
 `--init-timeout 1200`. New input shapes can still trigger tuning on first use.
+
+For realtime Mini with default INT8 on one NVIDIA GPU, `cpu_offload` keeps the backbone and
+refiner weights in host memory and loads only the active stage onto the GPU.
+Switching stages discards the device copy without copying weights back to the
+host. Budget host RAM for both stages throughout the worker lifetime. Host
+pinning inherits stage `pin_cpu_memory` by default and can be overridden with
+`model_config.pin_realtime_offload_memory` (`false` for pageable host memory,
+`true` to opt in); if host pinning fails at startup, the worker falls back to
+pageable CPU masters.
+Multi-GPU deployments, other platforms, FP8 conversion and the opt-in
+SM90 INT8 kernel retain the original two-way transfers.
 
 The [Pro realtime configuration](../../vllm_omni/deploy/vidu_s3_pro_realtime.yaml)
 uses TP4 (`tensor_parallel_size: 4`) across four devices and was validated at

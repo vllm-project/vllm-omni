@@ -60,6 +60,22 @@ def test_quiet_audio_below_the_configured_rms_is_not_speech() -> None:
     assert overlap_policy.input_looks_like_speech(session, {}, quiet) is False
 
 
+@pytest.mark.parametrize(
+    ("samples", "is_speech"),
+    [
+        ([8000] * 20 + [0] * 300, False),
+        ([0] * 20 + [8000] * 300, True),
+        ([8000] * 16, True),
+        ([0] * 16, False),
+    ],
+)
+def test_an_append_is_judged_without_what_it_carries_over(samples: list[int], is_speech: bool) -> None:
+    """An append no longer than the carried part is judged whole, or it could never be speech."""
+    audio = base64.b64encode(np.array(samples, dtype=np.int16).tobytes()).decode("ascii")
+    payload = {"format": "pcm16", "audio": audio}
+    assert overlap_policy.input_looks_like_speech(_session(), {"carried_samples": 20}, payload) is is_speech
+
+
 def test_undecodable_audio_is_treated_as_speech() -> None:
     """Fail toward listening: dropping real speech is worse than a spurious turn."""
     session = _session()

@@ -11,6 +11,7 @@ import torch
 from pytest_mock import MockerFixture
 from vllm.utils.network_utils import get_file_store_init_method
 
+from tests.helpers.device import DIST_BACKEND
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.models.glm_image.glm_image_transformer import (
     ColumnParallelGELU,
@@ -48,6 +49,7 @@ def _init_distributed():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend=DIST_BACKEND,
     )
     try:
         initialize_model_parallel()
@@ -74,6 +76,7 @@ def test_distributed_fixture_uses_file_rendezvous(mocker: MockerFixture):
             rank=0,
             local_rank=0,
             distributed_init_method="file:///tmp/glm-image-rendezvous",
+            backend=DIST_BACKEND,
         )
         initialize_model_parallel.assert_called_once_with()
     finally:

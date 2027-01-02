@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Input, validation and reporting contracts for the standalone encoder benchmark."""
 
 import itertools
@@ -190,6 +190,7 @@ def cpu_main(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(benchmark, "distributed_setup", lambda _: 0)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "test GPU")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     monkeypatch.setattr(benchmark.dist, "is_initialized", lambda: False)
@@ -331,7 +332,7 @@ def cpu_rounds(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda: None)
     monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda: 1000)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
-    calls = []
+    calls: list[str] = []
 
     def make(fail_at=None):
         return [

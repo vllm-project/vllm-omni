@@ -37,6 +37,18 @@ last_reviewed: 2026-07-16
 Diffusion model integration owns pipeline contracts, registration, checkpoint
 loading, adapters, shared layers, and model-specific processing.
 
+## Custom pipeline startup contract
+
+When `custom_pipeline_args` contains `pipeline_class`, startup resolves and
+validates the selected class before creating a diffusion worker. The loader
+constructs it with `od_config=...`, and also supplies `checkpoint_loader` when
+the constructor declares that keyword. The class must accept those loader
+arguments, and an explicitly supplied worker extension must provide a
+synchronous `re_init_pipeline(custom_pipeline_args)` method that accepts the
+custom arguments as one positional argument. The check is static and does not
+construct the pipeline or load weights. Native custom arguments without a
+`pipeline_class` entry remain unchanged.
+
 ## Candidate invariants
 
 ### DIFF-MODEL-INV-001: Pipelines implement one runtime contract

@@ -21,7 +21,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -80,6 +80,7 @@ from vllm_omni.diffusion.ipc import (
     StreamingVideoSHM,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
+    release_pinned_d2h_buffer,
 )
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager, LoRABackend
 from vllm_omni.diffusion.registry import get_diffusion_ir_op_priority_func
@@ -91,6 +92,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.utils.pipeline_utils import validate_custom_pipeline_config
 from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
 from vllm_omni.diffusion.vae_tile_runtime import GateClosure, VaeTileDrainTimeoutError
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
@@ -1627,10 +1629,14 @@ class DiffusionWorker:
         self,
         request_id: str,
         interaction: OmniInteractionPrompt,
+        *,
+        _rollback: ExitStack | None = None,
     ) -> None:
         """Apply a midway interaction to an active stepwise request."""
         assert self.model_runner is not None, "Model runner not initialized"
-        self.model_runner.submit_interaction(request_id, interaction)
+        undo = self.model_runner.submit_interaction(request_id, interaction)
+        if _rollback is not None:
+            _rollback.callback(undo.close)
 
     def list_loras(self) -> list[int]:
         if self.lora_manager is None:
@@ -2260,9 +2266,12 @@ class WorkerProc:
         Uses a side stream so the D2H transfer does not block the default
         stream where the next forward runs.
         """
-        with closing(StreamingVideoSHM()) as video_shm:
-            self._chunk_video_shm = video_shm
-            self._process_async_outputs(video_shm)
+        try:
+            with closing(StreamingVideoSHM()) as video_shm:
+                self._chunk_video_shm = video_shm
+                self._process_async_outputs(video_shm)
+        finally:
+            release_pinned_d2h_buffer()
 
     def _process_async_outputs(self, video_shm: StreamingVideoSHM) -> None:
         # init_device() already selected the worker's device. gpu_id is the
@@ -2547,6 +2556,11 @@ class WorkerProc:
             "bool_result": None,
         }
 
+        rollback = None
+        if collect_rank_status and method == "submit_interaction":
+            rollback = ExitStack()
+            kwargs = {**kwargs, "_rollback": rollback}
+
         rank_vote = collect_rank_status and method in getattr(self.worker, "rank_vote_methods", ())
         try:
             if method == "synchronize_device" and not self.drain_async_outputs(timeout=kwargs.get("timeout")):
@@ -2587,7 +2601,16 @@ class WorkerProc:
 
             if method == CONTROL_METHOD:
                 status[RANK_RESULTS_KEY] = result
-            rank_statuses = self._gather_rpc_rank_statuses(status)
+            if rollback is None:
+                rank_statuses = self._gather_rpc_rank_statuses(status)
+            else:
+                with rollback:
+                    rank_statuses = self._gather_rpc_rank_statuses(status)
+                    expected = dist.get_world_size() if dist.is_initialized() else 1
+                    if len(rank_statuses) != expected:
+                        raise RuntimeError("Incomplete interaction commit vote")
+                    if all(item["ok"] for item in rank_statuses):
+                        rollback.pop_all()
             if should_reply:
                 if rank_vote:
                     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
@@ -2871,6 +2894,7 @@ class WorkerWrapperBase:
         self.worker_extension_cls: str | type | None = worker_extension_cls
         self.custom_pipeline_args = custom_pipeline_args
         self.uses_custom_pipeline = bool(custom_pipeline_args and "pipeline_class" in custom_pipeline_args)
+        validate_custom_pipeline_config(custom_pipeline_args, worker_extension_cls)
 
         # Prepare worker class with extension support
         worker_class = self._prepare_worker_class()

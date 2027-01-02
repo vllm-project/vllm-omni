@@ -101,6 +101,7 @@ from vllm_omni.model_executor.models.hunyuan_image3.pipeline import (
     HUNYUAN_IMAGE3_PIPELINE,
 )
 from vllm_omni.model_executor.models.hunyuan_video.pipeline import HUNYUAN_VIDEO_15_PIPELINE
+from vllm_omni.model_executor.models.hy_simulmt.pipeline import HY_SIMULMT_PIPELINE
 from vllm_omni.model_executor.models.indextts2.pipeline import (
     INDEXTTS2_PIPELINE,
     INDEXTTS25_PIPELINE,
@@ -145,6 +146,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
     MINICPMO_5_5_AUDIO_PIPELINE,
     MINICPMO_5_5_THINKER_ONLY_PIPELINE,
     MINICPMO_5_5_TURN_PIPELINE,
+    MINICPMO_5_5_TURN_THINKER_ONLY_PIPELINE,
     resolve_minicpmo_5_5_pipeline,
 )
 from vllm_omni.model_executor.models.minimax_h3.pipeline import (
@@ -258,6 +260,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "hunyuan_image3_dit": HUNYUAN_IMAGE3_DIT_PIPELINE,
     "hunyuan_image_3_moe": HUNYUAN_IMAGE3_PIPELINE,
     "hunyuan_video_15": HUNYUAN_VIDEO_15_PIPELINE,
+    "hy_simulmt": HY_SIMULMT_PIPELINE,
     "indextts2": INDEXTTS2_PIPELINE,
     "indextts2_5": INDEXTTS25_PIPELINE,
     "invoker_render": INVOKER_RENDER_PIPELINE,
@@ -291,6 +294,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "minicpmo_5_5_audio": MINICPMO_5_5_AUDIO_PIPELINE,
     "minicpmo_5_5_thinker_only": MINICPMO_5_5_THINKER_ONLY_PIPELINE,
     "minicpmo_5_5_turn": MINICPMO_5_5_TURN_PIPELINE,
+    "minicpmo_5_5_turn_thinker_only": MINICPMO_5_5_TURN_THINKER_ONLY_PIPELINE,
     "minimax_h3_disaggregated": MINIMAX_H3_PIPELINE,
     "minimax_h3_disaggregated_decode": MINIMAX_H3_DECODE_PIPELINE,
     "minimax_h3_s0_only": MINIMAX_H3_S0_ONLY_PIPELINE,

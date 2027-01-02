@@ -8,9 +8,13 @@ For `sand-ai/MAGI-2-preview`, use the [Preview guides](../MAGI-2-preview/README.
 
 ## Choose a server configuration
 
+**[Single GPU](MAGI-2-single-GPU.md)** · RTX 5090 and RTX PRO 6000 requirements,
+benchmarks and launch commands for 720p video with audio.
+
 | Platform | Start here |
 | --- | --- |
 | NVIDIA | [Recommended setup and Docker](MAGI-2-CUDA.md#recommended-setup) · [H100](MAGI-2-H100.md) · [H200](MAGI-2-H200.md) · [B200](MAGI-2-B200.md) · [B300](MAGI-2-B300.md) · [RTX PRO 6000](MAGI-2-RTX-PRO-6000.md) |
+| AMD | [Instinct MI325X](MAGI-2-ROCm.md) |
 | Ascend | [Interactive BF16 profiles](MAGI-2-NPU.md#interactive-recipe) · [Builds with Magi2BasePipeline](MAGI-2-NPU.md#builds-with-magi2basepipeline) |
 | Intel | [GPU D-series](MAGI-2-XPU.md) |
 | Moore Threads | [MTT S5000](MAGI-2-MUSA-MTTS5000.md) |
@@ -20,9 +24,10 @@ Select **Hardware**, keep the recommended **Variant** and choose **Text**.
 
 ## Prepare the checkpoint
 
-Install the Hugging Face CLI on the host and download all five components.
-Allow about **955 GiB** for the full checkpoint. All expert formats use
-the same BF16 weights.
+Install the Hugging Face CLI on the host. The full checkpoint takes about **955 GiB**.
+If you [reuse a single-GPU NVFP4 cache](MAGI-2-single-GPU.md#pack-once), skip the
+`sand-ai/MAGI-2` download for `base/` and download the other four components.
+Otherwise, download all five.
 
 ```console
 pip install huggingface_hub
@@ -33,9 +38,8 @@ hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir /models/MAGI-2/vae
 hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir /models/MAGI-2/ear_vae
 ```
 
-The transformer repository stores all 41 shards at its root, so download
-it into `base/`. Pass the parent directory `/models/MAGI-2` to the server.
-Every worker needs access to all five directories.
+Pass the parent directory `/models/MAGI-2` to the server.
+Make the required directories accessible to every worker.
 
 | Directory | Required files |
 | --- | --- |

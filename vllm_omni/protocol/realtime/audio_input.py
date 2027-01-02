@@ -62,6 +62,7 @@ REALTIME_INPUT_HINT_KEYS = (
     "speech",
     "speech_probability",
     "vad",
+    "overlap_silence_rms",
     "overlap_action",
     "overlap",
     "force_barge_in",
@@ -77,7 +78,7 @@ class RealtimeAudioAppend:
 
     ``audio`` is raw bytes in ``format`` at ``sample_rate_hz`` --- after
     :func:`decode_audio_append` that is 16 kHz ``pcm_f32le`` for every input
-    format the codec converts.
+    format the codec converts, unless the caller resamples.
     """
 
     audio: bytes
@@ -119,7 +120,12 @@ def input_looks_like_speech(
     audio: object,
     fmt: object,
     overlap_silence_rms: float,
+    skip_samples: int = 0,
 ) -> bool:
+    """Whether the client's hints, or else the loudness of ``pcm_f32le`` audio, mark this append as speech.
+
+    The loudness leaves out the first ``skip_samples``, unless the audio is no longer than that.
+    """
     if input_explicitly_non_speech(event):
         return False
     for key in ("is_speech", "speech"):
@@ -150,6 +156,8 @@ def input_looks_like_speech(
     samples = np.frombuffer(raw, dtype=np.float32)
     if samples.size == 0:
         return False
+    if skip_samples < samples.size:
+        samples = samples[skip_samples:]
     rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32)))))
     threshold = event.get("overlap_silence_rms")
     if not isinstance(threshold, int | float):
@@ -174,6 +182,7 @@ def decode_audio_append(
     *,
     defaults: RealtimeInputDefaults,
     hints_source: Mapping[str, object] | None = None,
+    resample: bool = True,
 ) -> RealtimeAudioAppend:
     """Validate and pack one input append (audio and/or video frames).
 
@@ -183,6 +192,10 @@ def decode_audio_append(
     ``hints_source`` is the enclosing payload when the audio arrives inside
     something larger than a bare append --- a ``conversation.item.create``
     audio part, say --- so its hints apply unless the part overrides them.
+
+    ``resample=False`` leaves resampling to a caller that treats its appends as
+    one stream. Audio at another rate then stays ``pcm16`` at that rate, and
+    ``is_speech`` is None because the verdict needs the resampled audio.
 
     Raises :class:`RealtimeProtocolError` for an unsupported format, undecodable
     audio or invalid camera frames.
@@ -240,6 +253,7 @@ def decode_audio_append(
             audio,
             fmt,
             sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int | float) else None,
+            resample=resample,
         )
     except ValueError as exc:
         raise RealtimeProtocolError(str(exc), code="bad_event", event_id=event_id) from exc
@@ -248,16 +262,18 @@ def decode_audio_append(
             audio_bytes = base64.b64decode(cast("str", audio), validate=True)
         except (binascii.Error, ValueError) as exc:
             raise RealtimeProtocolError("input audio is not valid base64", code="bad_audio", event_id=event_id) from exc
-    hints: dict[str, object] = {}
+    hints = {}
     if hints_source is not None:
         copy_realtime_input_hints(hints_source, hints)
     copy_realtime_input_hints(event, hints)
-    looks_like_speech = input_looks_like_speech(
-        {**(hints_source or {}), **event},
-        audio=audio_bytes,
-        fmt=fmt,
-        overlap_silence_rms=defaults.overlap_silence_rms,
-    )
+    looks_like_speech = None
+    if resample or fmt != "pcm16":
+        looks_like_speech = input_looks_like_speech(
+            {**(hints_source or {}), **event},
+            audio=audio_bytes,
+            fmt=fmt,
+            overlap_silence_rms=defaults.overlap_silence_rms,
+        )
     duration_ms = hints.get("duration_ms", hints.get("audio_duration_ms"))
     audio_end_ms = hints.get("audio_end_ms")
     return RealtimeAudioAppend(

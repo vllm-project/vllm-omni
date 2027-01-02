@@ -98,6 +98,7 @@ from .references import (
 )
 from .sampler import Magi2EulerSchedule, denoise, latent_lengths, sample_noise
 from .weight_loading import Magi2WeightsMixin, build_base_transformer, resident_offload_plan, validate_base_weights
+from .weight_loading import pipeline_arg as _pipeline_arg
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
@@ -106,6 +107,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
     from vllm_omni.diffusion.worker.utils import StepRequestState
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniPromptType
+
+    from .streamed_encoder import StreamedTextEncoder
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -169,7 +172,7 @@ def _video_to_host(video: torch.Tensor, *, pin_memory: bool, tail: int = 1) -> n
     return host.numpy()
 
 
-def _resolve_checkpoint_root(model: str) -> str:
+def _resolve_checkpoint_root(model: str, *, packed_dense: Path | None = None) -> str:
     path = Path(model).expanduser()
     if not path.is_dir():
         raise ValueError(
@@ -179,8 +182,14 @@ def _resolve_checkpoint_root(model: str) -> str:
         )
     root = path.resolve()
     missing = {
-        relative: source for relative, source in _REQUIRED_CHECKPOINT_PATHS.items() if not (root / relative).is_file()
+        relative: source
+        for relative, source in _REQUIRED_CHECKPOINT_PATHS.items()
+        if not (packed_dense is not None and relative.startswith("base/")) and not (root / relative).is_file()
     }
+    if packed_dense is not None:
+        for name in ("model.safetensors.index.json", "audio_latent_stats.safetensors"):
+            if not (packed_dense / name).is_file():
+                raise ValueError(f"Incomplete MAGI-2 NVFP4 checkpoint: missing {packed_dense / name}")
     if missing:
         raise ValueError(
             f"Incomplete MAGI-2 checkpoint at {root}: missing "
@@ -277,13 +286,6 @@ def _validate_base_topology(od_config: OmniDiffusionConfig) -> tuple[int, RainFu
     if hsdp_dp and getattr(od_config, "cache_backend", None) not in (None, "none"):
         raise ValueError("MAGI-2 HSDP-DP does not share request cache decisions")
     return sp, rainfusion
-
-
-def _pipeline_arg(od_config: OmniDiffusionConfig, key: str, default: Any = None) -> Any:
-    for source in (od_config.custom_pipeline_args, od_config.additional_config):
-        if source and key in source:
-            return source[key]
-    return default
 
 
 def _base_transformer_config(od_config: OmniDiffusionConfig) -> Magi2Config:
@@ -499,6 +501,7 @@ class Magi2VideoPipeline(
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["image_vae", "video_decoder", "audio_vae"]
     _moe_precision: str | None = None
+    text_encoder: _Magi2StagedComponent | StreamedTextEncoder
     _flashinfer_packed: bool = False
     _npu_mx_packed: bool = False
     _sol2_warmup: bool = False
@@ -541,7 +544,12 @@ class Magi2VideoPipeline(
         )
         self._hsdp_dp = od_config.parallel_config.hsdp_data_parallel
         self.device_str = f"{current_omni_platform.device_type}:{torch.accelerator.current_device_index()}"
-        self.checkpoint_root = _resolve_checkpoint_root(str(od_config.model))
+        from .weight_loading import flashinfer_precision, nvfp4_stream_config
+
+        stream = nvfp4_stream_config(od_config)
+        packed_dense = stream.root / "dense" if stream is not None else None
+        self.checkpoint_root = _resolve_checkpoint_root(str(od_config.model), packed_dense=packed_dense)
+        dense_dir = packed_dense or Path(self.checkpoint_root) / MAGI2_TRANSFORMER_SUBFOLDER
         self.video_decoder_name = str(_pipeline_arg(od_config, "magi2_video_decoder", "turbo")).lower()
         if self.video_decoder_name not in _VIDEO_DECODERS:
             raise ValueError(f"magi2_video_decoder must be one of {_VIDEO_DECODERS}, got {self.video_decoder_name!r}")
@@ -551,15 +559,14 @@ class Magi2VideoPipeline(
             _pipeline_arg(od_config, "magi2_deterministic"),
             default=bool(getattr(od_config, "fa_deterministic", False)),
         )
-        from .weight_loading import flashinfer_precision
-
-        self._moe_precision = flashinfer_precision(od_config)
-        if self._moe_precision is not None:
-            from .weight_loading import validate_flashinfer_moe
-
+        self._moe_precision = flashinfer_precision(od_config) if stream is None else None
+        if stream is not None or self._moe_precision is not None:
             if self.deterministic:
                 raise ValueError("FlashInfer routing cannot be used with deterministic MAGI-2 inference")
-            validate_flashinfer_moe(od_config, self._moe_precision)
+            if self._moe_precision is not None:
+                from .weight_loading import validate_flashinfer_moe
+
+                validate_flashinfer_moe(od_config, self._moe_precision)
             if self._offload_plan.mmap_cache_bytes:
                 raise ValueError("FlashInfer packed weights cannot use the BF16 checkpoint mmap cache")
             self._offload_plan = replace(self._offload_plan, component_backing={"transformer": BackingKind.PINNED})
@@ -587,7 +594,11 @@ class Magi2VideoPipeline(
         ) >= (200 << 30)
         keep_encoder_arg = _pipeline_arg(od_config, "magi2_keep_encoder", None)
         keep_codecs_arg = _pipeline_arg(od_config, "magi2_keep_codecs", None)
-        self._keep_encoder = large_device_memory if keep_encoder_arg is None else _env_flag(keep_encoder_arg)
+        self._keep_encoder = (
+            (large_device_memory and stream is None) if keep_encoder_arg is None else _env_flag(keep_encoder_arg)
+        )
+        if stream is not None and self._keep_encoder:
+            raise ValueError("Streamed MAGI-2 NVFP4 requires magi2_keep_encoder=false")
         self._keep_codecs = large_device_memory if keep_codecs_arg is None else _env_flag(keep_codecs_arg)
         from .attention_parallel import agree_enabled
 
@@ -692,7 +703,7 @@ class Magi2VideoPipeline(
 
                 audio_vae = Magi2EarVAE(
                     root / "ear_vae",
-                    root / MAGI2_TRANSFORMER_SUBFOLDER / "audio_latent_stats.safetensors",
+                    dense_dir / "audio_latent_stats.safetensors",
                     device="cpu",
                 )
                 if not self._is_output_rank:
@@ -708,16 +719,24 @@ class Magi2VideoPipeline(
                     fused_rms_norm=not self.deterministic and current_omni_platform.is_cuda(),
                     reference_scale=self.deterministic,
                 )
-        pin_memory = execution_offload_facts(od_config).pin_memory
-        self.text_encoder = _Magi2StagedComponent(text_encoder, self.device_str, pin_memory=pin_memory)
+        placement = execution_offload_facts(od_config)
+        pin_memory = placement.pin_memory
+        if stream is not None:
+            from .streamed_encoder import StreamedTextEncoder
+
+            self.text_encoder = StreamedTextEncoder(
+                text_encoder, self.device_str, pin_memory=pin_memory, keep_checkpoint_views=placement.layerwise
+            )
+        else:
+            self.text_encoder = _Magi2StagedComponent(text_encoder, self.device_str, pin_memory=pin_memory)
         self.image_vae = _Magi2StagedComponent(image_vae, self.device_str, pin_memory=pin_memory)
         self.video_decoder = _Magi2StagedComponent(video_decoder, self.device_str, pin_memory=pin_memory)
         self.audio_vae = _Magi2StagedComponent(audio_vae, self.device_str, pin_memory=pin_memory)
 
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
-                model_or_path=self.checkpoint_root,
-                subfolder=MAGI2_TRANSFORMER_SUBFOLDER,
+                model_or_path=str(dense_dir.parent),
+                subfolder=dense_dir.name,
                 revision=None,
                 prefix="transformer.",
                 fall_back_to_pt=False,
@@ -771,11 +790,14 @@ class Magi2VideoPipeline(
                 yield name[len(prefix) :], tensor
 
         started = time.perf_counter()
+        streaming = self.transformer.nvfp4_stream is not None
         loaded = self.transformer.load_weights(
             stripped_weights(),
-            expert_checkpoint_dir=str(Path(self.checkpoint_root) / MAGI2_TRANSFORMER_SUBFOLDER),
+            expert_checkpoint_dir=None if streaming else str(Path(self.checkpoint_root) / MAGI2_TRANSFORMER_SUBFOLDER),
         )
-        if self._moe_precision is not None:
+        if streaming:
+            self._flashinfer_packed = True
+        elif self._moe_precision is not None:
             from .weight_loading import prepare_flashinfer_moe
 
             self._flashinfer_packed = True
@@ -798,7 +820,7 @@ class Magi2VideoPipeline(
     # -- staging and rank communication -------------------------------------
 
     @contextmanager
-    def _component_on_device(self, component: _Magi2StagedComponent):
+    def _component_on_device(self, component: _Magi2StagedComponent | StreamedTextEncoder):
         swapped = self._make_room_for_encoder() if component is self.text_encoder else None
         try:
             component.load_to_device()

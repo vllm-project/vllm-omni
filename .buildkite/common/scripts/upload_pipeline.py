@@ -91,6 +91,8 @@ from ci_conditions import (
     SOURCE_FILTER_FALLBACK_KEY,
     WEEKLY_E2E_IF,
     WEEKLY_MAIN_IF,
+    is_pull_request,
+    is_release_line_branch,
 )
 from skip_ci import resolve_ci_context_from_git
 
@@ -174,6 +176,8 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
         image_expr = " || ".join(image_parts)
     else:
         image_expr = BOOTSTRAP_ENABLED_IF
+        if platform == "npu" and is_release_line_branch() and not is_pull_request():
+            image_expr = NIGHTLY_MAIN_IF
         ready_expr = ready_upload
         merge_expr = merge_upload if platform == "cuda" else BOOTSTRAP_DISABLED_IF
         nightly_expr = NIGHTLY_MAIN_IF
@@ -542,13 +546,14 @@ def _resolve_mirror_hardware_name(hardware: Any, *, step_label: str) -> str | No
 
     selector = _get_mirror_hw_selector()
     token = name.lower()
+    is_cpu = token == "cpu" or token.startswith("cpu_")
     chip = next(
         (c for c in _cuda_mirror_chips() if token == c or token.startswith(f"{c}_")),
         None,
     )
-    if selector and chip is not None and chip != selector:
+    if selector and (is_cpu or (chip is not None and chip != selector)):
         _log(
-            f"skip {step_label}: preset {name!r} is {chip} hardware; MIRROR_HW={selector!r}",
+            f"skip {step_label}: preset {name!r} is {chip or 'cpu'} hardware; MIRROR_HW={selector!r}",
         )
         return None
     return name
