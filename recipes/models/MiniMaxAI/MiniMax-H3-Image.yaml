@@ -43,6 +43,12 @@ model:
         uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
           --extra-index-url https://download.pytorch.org/whl/cu132 \
           --index-strategy unsafe-best-match
+        OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+        uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+          --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+        export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+        export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
         uv pip check
   architecture: dense
   # 33.1B DiT + 33.4B Qwen3-VL text encoder (loaded from MiniMaxAI/MiniMax-H3) + 0.58B VAE.
@@ -210,7 +216,10 @@ guide: |
 
   ### CUDA wheels
 
-  The NVIDIA pip tab uses these same published packages.
+  The NVIDIA pip tab installs cuDNN 9.25.1 separately for correct
+  `CUDNN_ATTN` output. This keeps Torch's cuDNN 9.24 dependency intact.
+  In a new shell, reactivate the wheel environment, set
+  `OMNI_CUDNN_RUNTIME_DIR` and repeat both exports below.
 
   ```bash
   uv venv --python 3.12 --seed .venv-h3-wheel
@@ -218,6 +227,12 @@ guide: |
   uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
     --extra-index-url https://download.pytorch.org/whl/cu132 \
     --index-strategy unsafe-best-match
+  OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+  uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+    --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+  export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+  export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
   uv pip check
   ```
 

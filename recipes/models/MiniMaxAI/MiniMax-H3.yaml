@@ -48,6 +48,12 @@ model:
         uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
           --extra-index-url https://download.pytorch.org/whl/cu132 \
           --index-strategy unsafe-best-match
+        OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+        uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+          --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+        export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+        export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
         uv pip check
   architecture: dense
   parameter_count: "64B"
@@ -618,11 +624,6 @@ dependencies:
     install_modes: [pip]
     brand: NVIDIA
     optional: true
-  - note: "Optional pip extra for comparing FA4 on datacenter Blackwell. Run from the source checkout. The generated B300/GB200 route uses the TRTLLM_ATTN default; RTX PRO 5000 and the two-GPU RTX routes use CUDNN_ATTN."
-    command: "uv pip install -e '.[fa4]'"
-    install_modes: [pip]
-    brand: NVIDIA
-    optional: true
   - note: "Docker path only: clone current vLLM-Omni main to the path mounted by the generated command so it overrides the older package in the image."
     command: "git clone --depth 1 https://github.com/vllm-project/vllm-omni.git /path/to/vllm-omni"
     install_modes: [docker]
@@ -912,7 +913,10 @@ guide: |
 
   #### CUDA wheels
 
-  The NVIDIA pip tab uses these same published packages.
+  The NVIDIA pip tab installs cuDNN 9.25.1 separately for correct
+  `CUDNN_ATTN` output. This keeps Torch's cuDNN 9.24 dependency intact.
+  In a new shell, reactivate the wheel environment, set
+  `OMNI_CUDNN_RUNTIME_DIR` and repeat both exports below.
 
   ```bash
   uv venv --python 3.12 --seed .venv-h3-wheel
@@ -920,6 +924,12 @@ guide: |
   uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
     --extra-index-url https://download.pytorch.org/whl/cu132 \
     --index-strategy unsafe-best-match
+  OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+  uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+    --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+  export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+  export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
   uv pip check
   ```
 
@@ -960,9 +970,11 @@ guide: |
   For ROCm or Ascend, select the matching hardware in the command builder
   for platform-specific installation instructions.
 
-  The generated datacenter Blackwell route uses the default `TRTLLM_ATTN`; RTX PRO 5000 and the two-GPU RTX profiles use `CUDNN_ATTN`. These routes need no
-  FlashAttention-4 install. To compare FA4, run this from the source checkout:
-  `uv pip install -e '.[fa4]'`.
+  B300 and GB200 use `TRTLLM_ATTN` by default. DGX Spark, RTX PRO 5000
+  and the two-GPU RTX profiles use `CUDNN_ATTN`. None requires FA4.
+  Skip the `[fa4]` extra with vLLM 0.36.0. It pulls in FlashAttention-4
+  4.0.0b33, which requires `apache-tvm-ffi>=0.1.12`, while vLLM pins
+  `apache-tvm-ffi==0.1.11`.
 
   ## Launch — two 24/32 GB GPUs with distributed layerwise offload
 
@@ -1074,8 +1086,7 @@ guide: |
   ```
 
   Omitting the attention flag is intentional: current datacenter Blackwell builds default to
-  dense BF16 `TRTLLM_ATTN`. Install `[fa4]` and add `--diffusion-attention-backend FLASH_ATTN`
-  only for an explicit FA4 comparison.
+  dense BF16 `TRTLLM_ATTN`.
 
   ### Optional lossy attention: SAGE + Skip-Softmax
 
