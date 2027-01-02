@@ -806,6 +806,8 @@ class MiniMaxH3SPGather(nn.Module):
 
 
 class MiniMaxH3DiTModel(nn.Module):
+    _packed_projection_leaves: tuple[str, ...] = ()
+
     # Loading is tensor-complete: constructor state plus final-layout
     # parameters and persistent buffers is sufficient to reconstruct a ready
     # inference model. The model-specific validator below checks the preserved
@@ -1044,7 +1046,14 @@ class MiniMaxH3DiTModel(nn.Module):
         if offload_adaln:
             if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
-            if quant_config is not None:
+            quantizes_prefix = getattr(quant_config, "quantizes_prefix", None)
+            quantizes_adaln = quant_config is not None and (
+                not callable(quantizes_prefix)
+                or bool(
+                    quantizes_prefix("blocks.0.adaln_proj.linear") or quantizes_prefix("final_layer.adaln_proj.linear")
+                )
+            )
+            if quantizes_adaln:
                 raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
             parallel = od_config.parallel_config
             hwr_mode = getattr(od_config, "host_weight_runtime_mode", "disabled")
@@ -1379,6 +1388,8 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         strict_offline = getattr(self, "_strict_offline_loading", False)
+        packed_leaves = getattr(self, "_packed_projection_leaves", ())
+        packed_params = {n for n in params if n.rpartition(".")[2] in packed_leaves} if packed_leaves else set()
         for name, loaded_weight in weights:
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
@@ -1394,7 +1405,10 @@ class MiniMaxH3DiTModel(nn.Module):
                 default_weight_loader(params[name], loaded_weight)
                 loaded.add(name)
                 continue
-            if diffusers_weights or strict_offline:
+            packed = name.rpartition(".")[2] in packed_leaves
+            if packed and startup_lora is not None:
+                raise ValueError("startup-merge does not support packed checkpoints")
+            if diffusers_weights or strict_offline or packed:
                 if name in source_names:
                     raise ValueError(f"duplicate {'Diffusers' if diffusers_weights else 'offline'} H3 weight: {name}")
                 source_names.add(name)
@@ -1409,12 +1423,12 @@ class MiniMaxH3DiTModel(nn.Module):
                     continue
                 module, _, kind = name.rpartition(".")
                 target = _resolve_native_target(module)
-                if target is None or kind not in {"weight", "bias", "weight_scale"}:
+                if target is None or (not packed and kind not in {"weight", "bias", "weight_scale"}):
                     raise ValueError(f"unsupported Diffusers H3 weight: {name}")
                 name, layout = f"{target[0]}.{kind}", target[1]
             param = params.get(name)
             if param is None:
-                if diffusers_weights:
+                if diffusers_weights or packed:
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
                 if name in skipped_adaln:
                     continue
@@ -1449,12 +1463,23 @@ class MiniMaxH3DiTModel(nn.Module):
                 load_device = getattr(module, "_load_device", current_parameter.device)
                 weight_loader = partial(startup_lora.load_weight, name, weight_loader, device=load_device)
 
-            if layout in {"q", "k", "v"}:
+            if packed and name.endswith(".weight_global_scale"):
+                if loaded_weight.numel() != 1:
+                    raise ValueError(f"expected a scalar global scale for {name}")
+                scale = loaded_weight.reshape_as(param).to(param)
+                if name in loaded and not torch.equal(param, scale):
+                    raise ValueError(f"inconsistent fused QKV global scales for {name}")
+                default_weight_loader(param, scale)
+                if layout in {"q", "k", "v"}:
+                    qkv_parts.setdefault(name, set()).add(layout)
+            elif layout in {"q", "k", "v"}:
                 # vLLM can load each projection directly into its packed QKV
                 # parameter, including TP slicing and online quantization.
                 weight_loader(param, loaded_weight, layout)
                 qkv_parts.setdefault(name, set()).add(layout)
-            elif name.endswith(
+            elif (
+                packed and name.endswith((".attn.qkv_proj.weight_codes", ".attn.qkv_proj.weight_scales"))
+            ) or name.endswith(
                 (".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale", ".attn.qkv_proj.weight_dual_scale")
             ):
                 # The native checkpoint groups Q/K/V per head for both the
@@ -1497,7 +1522,9 @@ class MiniMaxH3DiTModel(nn.Module):
                     head_dim=self.arch.attention_head_dim,
                 ).T.contiguous()
                 weight_loader(param, loaded_weight)
-            elif name.endswith((".mlp.fc1.weight", ".mlp.fc1.weight_scale", ".mlp.fc1.weight_dual_scale")):
+            elif (packed and name.endswith((".mlp.fc1.weight_codes", ".mlp.fc1.weight_scales"))) or name.endswith(
+                (".mlp.fc1.weight", ".mlp.fc1.weight_scale", ".mlp.fc1.weight_dual_scale")
+            ):
                 if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
@@ -1513,6 +1540,8 @@ class MiniMaxH3DiTModel(nn.Module):
             else:
                 weight_loader(param, loaded_weight)
             loaded.add(name)
+        if missing_packed := packed_params - loaded:
+            raise ValueError(f"missing packed H3 weights: {sorted(missing_packed)[:8]}")
         if getattr(self, "_serialized_mxfp4", False):
             required_mx = {
                 name for name, param in self.named_parameters() if not getattr(param, "is_checkpoint_optional", False)
