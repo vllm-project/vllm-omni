@@ -966,8 +966,6 @@ guide: |
 
   ## Launch — two 24/32 GB GPUs with distributed layerwise offload
 
-  For the low-memory TP2 path, use the vLLM-Omni source install above.
-
   The two-GPU profile combines TP2 with distributed layerwise offload (DLO). Each rank
   keeps its rank-local TP shard in pinned host memory; `--dlo-no-use-allgather` streams
   those shards directly instead of reconstructing full DiT blocks on every rank. A
