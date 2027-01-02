@@ -27,6 +27,12 @@ class StreamingAudioResampler:
     _half_filter_width = 10
     _kaiser_beta = 5.0
     max_polyphase_factor = 2_048
+    # For large upsampling factors (e.g. 44.1k <-> 48k, up=147/160), small
+    # chunks emit fewer outputs than _adaptive_phase_chunk_factor * up, where
+    # direct gather+einsum avoids per-phase Python loop overhead while larger
+    # chunks switch to the zero-copy phase-grouped stride loop.
+    _adaptive_phase_min_up = 8
+    _adaptive_phase_chunk_factor = 48
 
     def __init__(self, source_rate: int, target_rate: int):
         if (
@@ -112,7 +118,7 @@ class StreamingAudioResampler:
             stop = start + (output_count - 1) * self._down + 1
             return np.einsum("ij,j->i", windows[start : stop : self._down], self._phase_kernels[0])
 
-        if self._up > 8 and output_count < 48 * self._up:
+        if self._up > self._adaptive_phase_min_up and output_count < self._adaptive_phase_chunk_factor * self._up:
             output_indexes: np.ndarray = np.arange(first_output, first_output + output_count, dtype=np.int64)
             filter_indexes: np.ndarray = output_indexes * self._down + self._half_len
             source_indexes: np.ndarray = filter_indexes // self._up
