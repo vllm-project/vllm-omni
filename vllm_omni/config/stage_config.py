@@ -660,6 +660,7 @@ class PipelineConfig:
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
     capabilities: PipelineCapabilities = PipelineCapabilities()
+    supports_transcription: bool = False
 
     def allows_parallel_graph_warmup(self, stage: StagePipelineConfig) -> bool:
         return self.capabilities.parallel_graph_warmup_target == (self.model_type, stage.model_stage)

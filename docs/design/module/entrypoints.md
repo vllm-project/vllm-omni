@@ -151,6 +151,11 @@ choice cannot excuse missing audio. A non-streaming reply without a call
 still reports missing audio unless the stage explicitly skipped generation.
 Streaming can receive empty chunks before the first audio samples arrive.
 
+Standalone GLM-ASR declares file transcription on its pipeline. This enables
+the upstream multipart handler for `POST /v1/audio/transcriptions`. Its
+endpoint policy rejects translation requests before inference. Pipelines
+that use GLM-ASR internally advertise their own public tasks.
+
 Image and video generation expose asynchronous jobs at `/v1/images` and `/v1/videos`. The synchronous endpoints remain `/v1/images/generations` and `/v1/videos/sync`. Both job APIs require a single API worker because `stores.JOB_STORE` and `stores.JOB_TASKS` are process-local. Each route checks the job type before accessing a record. Lists filter by type before pagination. Video continuation rejects image jobs and unfinished video jobs. With a configured latent cache directory, a persisted clip and its completion marker can supply a continuation source after a restart.
 
 `generation_jobs.py` handles registration and rollback, status updates, errors, pagination, downloads, and deletion. Diffusion scheduler admission marks a job `in_progress`. Image pipelines without admission events mark it when generation starts. `images/jobs.py` handles image lifecycle events and saves the synchronous response as JSON, an image file, or a ZIP archive. Video generation handles encoding, upload cleanup, metrics, and optional LiDAR output. Jobs reach `completed` and 100% progress after all output writes finish.
