@@ -16,7 +16,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from vllm_omni.metrics.definitions import compute_audio_rtf
 
@@ -221,7 +221,40 @@ def apply_session_stats_to_request_metrics(
         )
 
 
-def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> dict[str, dict[str, float | None]]:
+class ReplayEvents(Protocol):
+    """Normalized response and timing data required by the replay runner."""
+
+    events: list[dict[str, object]]
+    event_received_at_s: list[float]
+    response_ids: list[str]
+    output_sample_rate_hz: int
+
+    def response_id(self, event: dict[str, object]) -> str | None: ...
+
+    def audio_bytes(self) -> bytes: ...
+
+    def errors(self) -> list[dict[str, object]]: ...
+
+    def timing_summary(
+        self,
+        *,
+        after_s: float,
+        input_committed_at_s: float | None,
+        response_id: str,
+        measurement_origin: dict[str, str],
+    ) -> dict[str, object]: ...
+
+    def global_timing_summary(
+        self,
+        *,
+        after_s: float,
+        window_started_at_s: float,
+        response_ids: list[str],
+        measurement_origin: dict[str, str],
+    ) -> dict[str, object]: ...
+
+
+def _reply_audio_metrics(collector: ReplayEvents, *, stream_start: float) -> dict[str, dict[str, float | None]]:
     from vllm_omni.clients.duplex import AUDIO_DELTA_TYPES, PCM16_BYTES_PER_SAMPLE, AudioFormat
 
     pcm = AudioFormat("pcm16", collector.output_sample_rate_hz)
@@ -256,7 +289,7 @@ def _reply_audio_metrics(collector: EventCollector, *, stream_start: float) -> d
 
 
 def collect_duplex_session_metrics(
-    collector: EventCollector,
+    collector: ReplayEvents,
     *,
     stream_start: float,
     session_id: str | None,
