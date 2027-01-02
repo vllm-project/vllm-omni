@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed
@@ -63,6 +63,7 @@ from .host_registration import (
 )
 from .offload_plan import BackingKind
 from .plan_resolver import BlockStack, ResolvedComponent, resolve_offload_plan
+from .submodule.head_adapter_factory import HeadAdapterFactory, supports_block_group
 from .tensor_utils import (
     OffloadTensorInventory,
     clear_block_storage,
@@ -82,6 +83,9 @@ from .tensor_utils import (
 from .tensor_utils import (
     dtype_size as _dtype_size,
 )
+
+if TYPE_CHECKING:
+    from .submodule.common.head_bucket_adapter import HeadBucketAdapter
 
 logger = init_logger(__name__)
 
@@ -1435,6 +1439,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self.dp_size = config.dp_size
         self.rank = 0
         self._blocks: list[list[nn.Module]] = []
+        self._head_adapters: list[HeadBucketAdapter] = []
+        self._head_adapter_factory: HeadAdapterFactory | None = None
         self._all_hook_groups: list[list[DistributedLayerwiseOffloadHook]] = []
         self._tensor_inventory = OffloadTensorInventory()
         self._resident_blocks: list[nn.Module] = []
@@ -1454,6 +1460,13 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._poisoned_reason: str | None = None
         self._guard_dit_weights = False
         self._cleanup_pending = False
+
+    def prepare_for_request(self) -> None:
+        if self._head_adapter_factory is not None:
+            if self.device.type != "cpu":
+                current_omni_platform.synchronize()
+            for workspace in self._head_adapter_factory.workspaces.values():
+                workspace.reset_after_synchronize()
 
     @property
     def has_resident_layers(self) -> bool:
@@ -2340,6 +2353,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if self.config.pin_cpu_memory and current_omni_platform.is_cuda():
             _configure_pinned_host_allocator()
 
+        if self.config.attention_head_buckets and not current_omni_platform.is_npu():
+            raise ValueError("dlo_attention_head_buckets requires dense MiniMax H3 on Ascend NPU")
+
         # Initialize DP group (if not already done by early init)
         if self.dp_group is None and self._has_multirank_allgather():
             self._init_dp_group()
@@ -2347,6 +2363,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # One resolver call validates the whole topology; an explicit selection
         # has already failed by the time any of the checks below run.
         resolved = resolve_offload_plan(pipeline, self.config)
+        if self.config.attention_head_buckets and not any(
+            component.selected and component.stacks and supports_block_group(component.stacks[0].streaming)
+            for component in resolved.dits
+        ):
+            raise ValueError("dlo_attention_head_buckets requires a streaming MiniMax H3 DiT block group")
+
         if self.host_weight_plan is not None and resolved.tensor_inventory.contains_independent(pipeline):
             raise ValueError("Independent CPU roots cannot use loader-owned host plans")
         self._tensor_inventory = resolved.tensor_inventory
@@ -2490,6 +2512,21 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             if not streaming:
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
+
+            if self.config.attention_head_buckets and supports_block_group(streaming):
+                if self._head_adapter_factory is None:
+                    from ..distributed.parallel_state import get_sp_group
+
+                    attention_group = get_sp_group().ulysses_group
+                    if attention_group is self.dp_group:
+                        raise ValueError("Weight and attention collectives require distinct communicators")
+                    self._head_adapter_factory = HeadAdapterFactory(
+                        attention_group,
+                        self.config.attention_head_buckets,
+                        tensor_transforms=self._mmap_transforms_by_tensor_id,
+                    )
+                for block in streaming:
+                    self._head_adapters.extend(self._head_adapter_factory(block))
 
             hooks = self._install_hook_group(
                 streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
@@ -2711,6 +2748,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             or self._encoder_modules
             or self._staged_components
             or self._resident_layer_group is not None
+            or self._head_adapter_factory is not None
             or self._residency_pipeline_ref is not None
         )
         if (
@@ -2843,6 +2881,19 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         cleanup_error = lifecycle_error or registration_error
         if cleanup_error is not None:
             raise cleanup_error
+
+        if self._head_adapters:
+            adapter_error = run_cleanup_steps(
+                (
+                    "restoring a head-split adapter",
+                    partial(adapter.close, restore_weights=restore_host_weights and self._poisoned_reason is None),
+                )
+                for adapter in self._head_adapters
+            )
+            if adapter_error is not None:
+                raise adapter_error
+            self._head_adapters.clear()
+        self._head_adapter_factory = None
 
         release_error = run_cleanup_steps([("releasing DLO mmap handles", self._release_mmap_handles)])
 

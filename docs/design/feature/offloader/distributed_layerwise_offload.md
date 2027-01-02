@@ -172,6 +172,31 @@ When DP is greater than one, the engine can process one request per DP rank in
 the same denoising wave. Because AllGather is a collective, all participating
 requests must take the same execution path at every denoising step.
 
+### Optional MiniMax-H3 head buckets
+
+On Ascend NPU, `dlo_attention_head_buckets > 0` enables a bucketed attention
+pipeline for dense MiniMax-H3 with TP1 and equal SP shards of one packed
+request. Enabling buckets on other platforms or without a selected, streaming
+MiniMax H3 DiT block group raises a configuration error before the backend
+installs hooks. A token refiner alone cannot enable bucketing. Zero keeps the
+original attention path. QKV projection, input
+AlltoAll, fused attention, and output AlltoAll are scheduled by head bucket;
+the pipeline validates the actual real/padding sequence boundaries before
+launching collectives. FastH3 VSA, Ring/USP, and VDN attention are rejected.
+
+H3 checkpoints interleave Q, K, and V by head. With checkpoint mmap, DLO
+first converts each projection to contiguous Q, K, and V groups and then
+packs the head buckets while building a shard or staging a rank-local block.
+This keeps the mapped source intact. Disabling DLO restores the ordinary
+projection layout after reconstructing the CPU weights.
+
+Blocks share bounded receive workspaces on one compute stream. A failed lease
+poisons the cache. At request preparation, every rank synchronizes device work
+before clearing the shared caches, including ranks whose previous forward
+succeeded. This prevents one rank from rejecting a later forward while its
+peers enter AlltoAll. Teardown synchronizes before restoring projections and
+releasing the workspaces.
+
 ### Rank-local path without DLO AllGather
 
 With `weight_transfer="rank-local"`, DLO forces the affected component's internal

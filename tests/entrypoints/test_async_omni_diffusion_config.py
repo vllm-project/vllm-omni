@@ -908,6 +908,34 @@ def test_default_stage_config_includes_quantization_config():
     assert stage_cfg["engine_args"]["quantization_config"] == quantization_config
 
 
+@pytest.mark.parametrize("buckets", [None, 0, 4])
+def test_serve_cli_forwards_chunk_and_head_settings(buckets):
+    from vllm_omni.diffusion.offloader.base import OffloadConfig
+
+    parser = TrackingArgumentParser()
+    OmniServeCommand().subparser_init(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(
+        [
+            "serve",
+            "MiniMaxAI/MiniMax-H3",
+            "--omni",
+            "--enable-distributed-layerwise-offload",
+            "--dlo-chunk-size-mb",
+            "32",
+        ]
+        + ([] if buckets is None else ["--dlo-attention-head-buckets", str(buckets)])
+    )
+    stage = StageConfigFactory.create_default_diffusion(args.get_explicit_kwargs_dict())[0]
+    od_config = _terminal_config(stage)
+    config = OffloadConfig.from_od_config(od_config)
+    if buckets:
+        od_config.parallel_config.ulysses_overlap_chunks = 2
+        with pytest.raises(ValueError, match="ulysses_overlap_chunks"):
+            OffloadConfig.from_od_config(od_config)
+    assert config.chunk_size_bytes == 32 * 1024 * 1024
+    assert config.attention_head_buckets == (buckets or 0)
+
+
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
 def test_default_diffusion_factory_preserves_engine_quantization(typed, monkeypatch, tmp_path):
     monkeypatch.setattr(OmniDiffusionConfig, "_resolve_master_port", lambda _self: 29500)

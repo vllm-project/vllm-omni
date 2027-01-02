@@ -26,6 +26,16 @@ Slots:           slot 0: Layer N    slot 1: Layer N+1
 AllGather communicates only request-independent weight shards, so data-
 parallel ranks may process different requests concurrently.
 
+For dense MiniMax H3 inference on Ascend NPU, use
+`--dlo-attention-head-buckets 4` with DLO to overlap sequence-parallel
+AlltoAll with attention computation. This option targets lower inference
+latency for a single request with TP1 and equal sequence shards. It defaults
+to `0` (disabled). A positive value requires a streaming H3 DiT block group.
+Other platforms and pipelines without such a group raise a configuration
+error during DLO setup. Use only one overlap option at a time. The general
+`--ulysses-overlap-chunks` path starts after QKV projection. The H3 option
+also splits the projection so that it can overlap with communication.
+
 The public API describes intent in one nested configuration:
 
 | Level | Setting | Question answered |

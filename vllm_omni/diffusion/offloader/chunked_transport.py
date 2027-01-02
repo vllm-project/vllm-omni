@@ -69,10 +69,6 @@ class PartManifest:
     dtypes: tuple[DTypeManifest, ...]
     digest: str
 
-    @property
-    def chunk_count(self) -> int:
-        return sum(len(item.chunks) for item in self.dtypes)
-
 
 TensorSpec = tuple[str, torch.Tensor, bool]
 PinnedAllocator = Callable[[int, torch.dtype], torch.Tensor]

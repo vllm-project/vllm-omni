@@ -1134,6 +1134,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     dlo_use_allgather: bool = True
     dlo_chunk_size_mb: int = Field(default=64, gt=0, strict=True)
     dlo_resident_layers: int = Field(default=0, ge=0)
+    dlo_attention_head_buckets: int = Field(default=0, ge=0)
     mh_moe_num_head_groups: int = Field(default=0, ge=0)
     mh_moe_prefetch_overlap_layers: int = Field(default=0, strict=True)
     host_weight_runtime_mode: Literal["disabled", "preferred", "required"] = "disabled"

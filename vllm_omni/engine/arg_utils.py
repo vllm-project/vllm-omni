@@ -972,6 +972,7 @@ class OrchestratorArgs:
     dlo_use_allgather: bool = True
     dlo_chunk_size_mb: int = 64
     dlo_resident_layers: int = 0
+    dlo_attention_head_buckets: int = 0
     mh_moe_num_head_groups: int = 0
     mh_moe_prefetch_overlap_layers: int = 0
     host_weight_runtime_mode: str = "disabled"

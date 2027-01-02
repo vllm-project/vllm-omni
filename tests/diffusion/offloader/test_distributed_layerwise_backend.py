@@ -22,6 +22,7 @@ import vllm_omni.diffusion.offloader.distributed_layerwise_backend as dist_backe
 import vllm_omni.diffusion.offloader.tensor_utils as tensor_utils_module
 from tests.diffusion.offloader.helpers import (
     DummyStream,
+    _DummyBlock,
     _PlainEncoder,
     _SingleBlockModel,
     _StagedEncoder,
@@ -840,13 +841,14 @@ class TestDistributedLayerwiseOffloadHook:
                 # CUDA online int8: Parameter(qweight.t().data) -> transposed
                 # view (stride (1, K)) over the (N, K) storage, scalar scale
                 self.cuda_weight = nn.Parameter((logical + 100).to(torch.int8).t(), requires_grad=False)
-                self.cuda_weight_scale = nn.Parameter(torch.tensor([0.5]), requires_grad=False)
+                self.cuda_weight_scale = nn.Parameter(torch.tensor(0.5), requires_grad=False)
+                self.register_buffer("scalar_buffer", torch.tensor(2.0))
 
         current_block = OnlineInt8Block()
         rank0_block = OnlineInt8Block()
         rank1_block = OnlineInt8Block()
-        expected = {name: tensor.detach().clone() for name, tensor in rank0_block.named_parameters()}
-        expected_strides = {name: tensor.stride() for name, tensor in rank0_block.named_parameters()}
+        expected = {name: tensor.detach().clone() for name, tensor in rank0_block.state_dict().items()}
+        expected_strides = {name: tensor.stride() for name, tensor in rank0_block.state_dict().items()}
 
         def make_hook(block: OnlineInt8Block, rank: int) -> DistributedLayerwiseOffloadHook:
             return DistributedLayerwiseOffloadHook(
@@ -876,16 +878,14 @@ class TestDistributedLayerwiseOffloadHook:
             output[shard_size : 2 * shard_size].copy_(remote_shard)
 
         monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fake_allgather)
-        rank0_hook.prefetch_layer(slot=0, non_blocking=False)
-
-        for name, tensor in rank0_block.named_parameters():
-            assert tensor.stride() == expected_strides[name]
-            torch.testing.assert_close(
-                tensor.float(),
-                expected[name].float(),
-                rtol=0,
-                atol=0,
-            )
+        for restore in (False, True):
+            if restore:
+                rank0_hook.restore_next_block_to_cpu()
+            else:
+                rank0_hook.prefetch_layer(slot=0, non_blocking=False)
+            for name, tensor in rank0_block.state_dict().items():
+                assert tensor.stride() == expected_strides[name]
+                torch.testing.assert_close(tensor.float(), expected[name].float(), rtol=0, atol=0)
 
     @pytest.mark.parametrize("chunked", [True, False], ids=["manifest", "flat"])
     @pytest.mark.parametrize("h3_bits", [None, 4, 8])
@@ -3642,6 +3642,60 @@ class _GenericDistributedEncoderPipeline(nn.Module):
 
 
 class TestDistributedComponentSelection:
+    @pytest.mark.parametrize("count", [0, 1])
+    def test_explicit_head_buckets_cannot_skip_device_validation(self, monkeypatch, count):
+        import vllm_omni.diffusion.offloader as offloader
+
+        config = SimpleNamespace(
+            enable_cpu_offload=False,
+            enable_layerwise_offload=False,
+            enable_distributed_layerwise_offload=True,
+            dlo_use_allgather=False,
+            dlo_chunk_size_mb=64,
+            dlo_attention_head_buckets=2,
+            dlo_resident_layers=0,
+            pin_cpu_memory=False,
+            model="unused",
+        )
+        platform = offloader.current_omni_platform
+        monkeypatch.setattr(platform, "supports_cpu_offload", lambda: True)
+        monkeypatch.setattr(platform, "get_device_count", lambda: count)
+        monkeypatch.setattr(platform, "get_torch_device", Mock(side_effect=NotImplementedError))
+        monkeypatch.setattr(platform, "get_device_name", lambda: "cpu")
+        with pytest.raises(ValueError, match="Ascend NPU"):
+            offloader.get_offload_backend(config)
+        config.dlo_attention_head_buckets = 0
+        assert offloader.get_offload_backend(config) is None
+
+    @pytest.mark.parametrize(
+        ("is_npu", "blocks", "message"),
+        [
+            (False, ["MiniMaxH3DiTBlock"] * 2, "Ascend NPU"),
+            (True, ["OtherBlock"] * 2, "MiniMax H3"),
+            (True, ["MiniMaxH3DiTBlock", "OtherBlock"], "MiniMax H3"),
+            (True, ["MiniMaxH3TokenRefinerBlock"] * 2, "MiniMax H3"),
+        ],
+    )
+    def test_head_buckets_reject_unsupported_targets(
+        self, patched_offload_runtime, monkeypatch, is_npu, blocks, message
+    ):
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: is_npu)
+        pipeline = _GenericDistributedEncoderPipeline()
+        pipeline.transformer.blocks = nn.ModuleList([type(name, (_DummyBlock,), {})() for name in blocks])
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                attention_head_buckets=2,
+                components=frozenset({"dit"}),
+                pin_cpu_memory=False,
+            ),
+            torch.device("cpu" if is_npu else "cuda"),
+        )
+        with pytest.raises(ValueError, match=message):
+            backend.enable(pipeline)
+        assert not backend.enabled
+        assert not backend._all_hook_groups
+
     def test_on_demand_only_encoder_cannot_claim_allgather(self, patched_offload_runtime):
         class Pipeline(nn.Module):
             _offload_plan = OffloadPlan(

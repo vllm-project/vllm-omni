@@ -1022,8 +1022,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         kv_prefetch_job: KVPrefetchJob | None = None,
         use_prefetch: bool = False,
     ) -> None:
-        # Fetch upstream conditioning before anything else: the pipeline reads
-        # it out of the prompt during the forward below.
+        if self.offload_backend is not None:
+            self.offload_backend.prepare_for_request()
         self._maybe_recv_stage_payload(req)
 
         if self.kv_transfer_manager is None:
@@ -1690,6 +1690,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
                 per_req_exc: BaseException | None = None
                 try:
+                    if self.offload_backend is not None:
+                        self.offload_backend.prepare_for_request()
                     clear_pipeline_stage_durations(pipeline)
                     if state.request_id in new_request_ids:
                         if getattr(

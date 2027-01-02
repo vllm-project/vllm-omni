@@ -100,6 +100,7 @@ class OffloadConfig:
     dlo_use_allgather: bool = True
     dlo_resident_layers: int = 0  # leading DiT layers kept on device
     chunk_size_bytes: int = 64 * 1024 * 1024
+    attention_head_buckets: int = 0
     # Optional per-worker ceiling for registering an HWR mmap. Zero means no
     # additional ceiling; pin_cpu_memory controls whether registration is tried.
     dlo_host_registration_limit_gib: float = 0.0
@@ -239,6 +240,17 @@ class OffloadConfig:
         if type(chunk_size_mb) is not int or chunk_size_mb <= 0:
             raise ValueError(f"dlo_chunk_size_mb must be a positive integer, got {chunk_size_mb!r}")
         chunk_size_bytes = chunk_size_mb * 1024 * 1024
+        head_buckets = getattr(od_config, "dlo_attention_head_buckets", 0)
+        if head_buckets and getattr(parallel_config, "ulysses_overlap_chunks", 0):
+            raise ValueError("dlo_attention_head_buckets and ulysses_overlap_chunks cannot be enabled together")
+        if (
+            type(head_buckets) is not int
+            or head_buckets < 0
+            or (head_buckets and strategy != OffloadStrategy.DISTRIBUTED_LAYER_WISE)
+        ):
+            raise ValueError(
+                "dlo_attention_head_buckets must be nonnegative and requires distributed layerwise offload"
+            )
 
         return cls(
             strategy=strategy,
@@ -248,6 +260,7 @@ class OffloadConfig:
             dlo_use_allgather=dit_uses_allgather,
             dlo_resident_layers=dlo_resident_layers,
             chunk_size_bytes=chunk_size_bytes,
+            attention_head_buckets=head_buckets,
             dlo_host_registration_limit_gib=dlo_host_registration_limit_gib,
             components=components,
             dlo_transfers=dlo_transfers,
@@ -292,3 +305,6 @@ class OffloadBackend(ABC):
 
     def is_enabled(self) -> bool:
         return self.enabled
+
+    def prepare_for_request(self) -> None:
+        """Reset request-owned state before any model work on every rank."""
