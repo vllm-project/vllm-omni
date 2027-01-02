@@ -68,14 +68,14 @@ curl http://localhost:8098/v1/audio/generate \
 
 To reduce denoising latency for `LTX2TextToAudioPipeline` on CUDA + BF16
 (without offload, quantization, HSDP, or LoRA), you can opt in to audio
-Transformer CUDA Graph replay via `additional_config`. Setting
+Transformer CUDA Graph replay via `diffusion_use_graph`. Setting
 `enforce_eager=True` disables replay even when this option is enabled:
 
 ```python
 omni = Omni(
     model="Lightricks/LTX-2.5-Diffusers",
     model_class_name="LTX2TextToAudioPipeline",
-    additional_config={"ltx2_audio_cuda_graph": {"enabled": True, "max_entries": 4}},
+    diffusion_use_graph=True,
 )
 ```
 

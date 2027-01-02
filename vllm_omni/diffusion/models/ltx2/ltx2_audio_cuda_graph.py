@@ -79,5 +79,5 @@ class LTX2AudioGraphForward(torch.nn.Module):
             self.restore_eager = None
             logger.warning("LTX2 audio lazy compilation failed; restored eager Transformer forwards: %s", exc)
             if torch.cuda.is_current_stream_capturing():
-                raise  # GraphedForward retries after leaving the failed capture.
+                raise
         return self.transformer(audio_encoder_hidden_states=audio_encoder_hidden_states, **kwargs)

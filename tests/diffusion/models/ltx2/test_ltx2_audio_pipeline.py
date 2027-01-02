@@ -94,7 +94,7 @@ def test_ltx_t2a_setup_compile_prepares_norms_before_regional_compile(monkeypatc
 def test_ltx_t2a_setup_compile_delegates_to_audio_graph_compile_when_enabled():
     calls: list[str] = []
     pipe = object.__new__(LTX2TextToAudioPipeline)
-    object.__setattr__(pipe, "audio_graph_runner", object())
+    object.__setattr__(pipe, "_denoise_graph_runner", object())
     object.__setattr__(pipe, "setup_audio_cuda_graph_compile", lambda: calls.append("graph_compile"))
 
     pipe.setup_compile()
@@ -413,7 +413,7 @@ def test_ltx_t2a_checkpoint_metadata_selects_profile(tmp_path, monkeypatch):
     assert pipe.model_version == "2.5"
     assert pipe.component_profile is LTX25_T2A_COMPONENT_PROFILE
     assert pipe.pipeline_recipe is LTX25_T2A_RECIPE
-    assert pipe.audio_graph_runner is None
+    assert pipe._denoise_graph_runner is None
 
 
 @pytest.mark.parametrize("cache_backend", ["cache_dit", "tea_cache"])
@@ -446,7 +446,8 @@ def test_ltx_t2a_foundation_rejects_distributed_execution(tp_size, sp_size):
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatch, enforce_eager):
+@pytest.mark.parametrize("unified_flag", [False, True])
+def test_ltx_t2a_runtime_owns_configured_denoise_graph_runner(tmp_path, monkeypatch, enforce_eager, unified_flag):
     from vllm_omni.diffusion.models.ltx2 import ltx2_audio_runtime
 
     (tmp_path / "model_index.json").write_text(json.dumps({"model_version": "2.5"}))
@@ -466,10 +467,19 @@ def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatc
         revision=None,
         dtype=torch.bfloat16,
         enforce_eager=enforce_eager,
+        diffusion_use_graph=unified_flag,
+        diffusion_kv_mode=None,
+        diffusion_kv_cache_dtype=None,
+        diffusion_attention_schedule=None,
+        diffusion_kv_cache_skip_step_indices=None,
+        diffusion_attention_config=None,
+        diffusion_graph_release_after_denoise=False,
         parallel_config=SimpleNamespace(
             ulysses_mode="strict",
             tensor_parallel_size=1,
             sequence_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
         ),
         cache_backend="none",
         enable_cpu_offload=False,
@@ -478,21 +488,22 @@ def test_ltx_t2a_runtime_owns_configured_audio_graph_runner(tmp_path, monkeypatc
         quantization_config=None,
         lora_path=None,
         enable_diffusion_pipeline_profiler=False,
-        additional_config={"ltx2_audio_cuda_graph": {"enabled": True, "max_entries": 2}},
+        additional_config={"ltx2_audio_cuda_graph": {"enabled": not unified_flag, "max_entries": 2}},
     )
 
     pipe = LTX2TextToAudioPipeline(od_config=od_config)
 
+    assert pipe.supports_dynamic_lora is enforce_eager
     if enforce_eager:
-        assert pipe.audio_graph_runner is None
+        assert pipe._denoise_graph_runner is None
         return
 
     from vllm_omni.diffusion.cuda_graph import GraphedForward
 
-    assert isinstance(pipe.audio_graph_runner, GraphedForward)
-    assert pipe.audio_graph_runner.module.transformer is transformer
-    assert pipe.audio_graph_runner.max_entries == 2
-    assert pipe.audio_graph_runner.device == torch.device("cuda")
+    assert isinstance(pipe._denoise_graph_runner, GraphedForward)
+    assert pipe._denoise_graph_runner.module.transformer is transformer
+    assert pipe._denoise_graph_runner.max_entries == 2
+    assert pipe._denoise_graph_runner.device.type == "cuda"
 
 
 def test_ltx_t2a_transformer_factory_projects_full_config_to_audio_only_model():

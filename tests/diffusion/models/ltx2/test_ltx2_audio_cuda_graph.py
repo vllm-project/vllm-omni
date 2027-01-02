@@ -14,6 +14,7 @@ from vllm.lora.request import LoRARequest
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.graph import release_pipeline_denoise_graphs
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
 from vllm_omni.diffusion.models.ltx2.ltx2_audio_cuda_graph import (
     LTX2AudioCUDAGraphConfig,
@@ -69,9 +70,11 @@ def _audio_graph_worker(graph_runner, *, with_lora_manager=True):
     worker.od_config = SimpleNamespace(diffusion_flashinfer_autotune=False)
     worker.model_runner = Mock(spec=DiffusionModelRunner)
     worker.model_runner.pipeline = nn.Module()
-    worker.model_runner.pipeline.audio_graph_runner = graph_runner
+    worker.model_runner.pipeline.supports_dynamic_lora = graph_runner is None
     worker.model_runner.execute_model.return_value = DiffusionOutput(output=None)
-    worker.lora_manager = Mock(spec=DiffusionLoRAManager) if with_lora_manager else None
+    worker.lora_manager = (
+        Mock(spec=DiffusionLoRAManager, pipeline=worker.model_runner.pipeline) if with_lora_manager else None
+    )
     return worker
 
 
@@ -94,11 +97,16 @@ def test_worker_rejects_audio_graph_lora_before_activation(monkeypatch, graph_en
         monkeypatch.setattr("vllm_omni.diffusion.distributed.parallel_state.get_data_parallel_rank", lambda: 0)
         req = [NewRequestData(request_id=request.request_id, req=request)]
     if graph_enabled:
-        with pytest.raises(ValueError, match="LoRA.*LTX2 audio CUDA Graph"):
+        old_manager = worker.lora_manager
+        worker.init_lora_manager()
+        assert worker.lora_manager is None
+        assert worker.add_lora(request.sampling_params.lora_request) is False
+        with pytest.raises(ValueError, match="Request-level LoRA is unsupported"):
             worker.execute_model(req, worker.od_config)
         worker.model_runner.execute_model.assert_not_called()
-        if worker.lora_manager is not None:
-            worker.lora_manager.set_request_adapters.assert_not_called()
+        if old_manager is not None:
+            old_manager.close.assert_called_once_with()
+            old_manager.set_request_adapters.assert_not_called()
     else:
         worker.execute_model(req, worker.od_config)
         worker.model_runner.execute_model.assert_called_once()
@@ -178,7 +186,7 @@ def test_worker_rejects_same_shape_lora_after_base_graph_warmup():
         assert runner.captures == 1
         worker.lora_manager.set_request_adapters.reset_mock()
         request.sampling_params.lora_request = LoRARequest("audio", 1, "/unused/adapter")
-        with pytest.raises(ValueError, match="LoRA.*LTX2 audio CUDA Graph"):
+        with pytest.raises(ValueError, match="Request-level LoRA is unsupported"):
             worker.execute_model(request, worker.od_config)
         worker.lora_manager.set_request_adapters.assert_not_called()
         assert runner.replays == 1
@@ -196,7 +204,7 @@ def test_audio_pipeline_replays_new_conditioning_and_clears_graph():
     transformer = _TinyAudioTransformer().eval()
     runner = GraphedForward(LTX2AudioGraphForward(transformer), device=torch.device("cuda"))
     eager = SimpleNamespace(transformer=transformer)
-    pipeline = SimpleNamespace(transformer=transformer, audio_graph_runner=runner, device=runner.device)
+    pipeline = SimpleNamespace(transformer=transformer, _denoise_graph_runner=runner, device=runner.device)
     with torch.inference_mode():
         for value in (1, 2):
             inputs = _cuda_inputs(value=value)
@@ -210,8 +218,9 @@ def test_audio_pipeline_replays_new_conditioning_and_clears_graph():
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert runner.captures == 1
         assert runner.replays == 2
-        LTXAudioRuntime.release_captured_graphs(pipeline)
+        release_pipeline_denoise_graphs(pipeline)
         assert runner.num_graphs == 0
+        assert runner._pool is None
         LTXAudioRuntime._run_audio_transformer(pipeline, **inputs)
         assert runner.captures == 2
 
@@ -250,7 +259,7 @@ def test_lazy_compile_runs_before_graph_sync_probe(monkeypatch):
     runner = GraphedForward(LTX2AudioGraphForward(transformer), device=torch.device("cuda"))
     pipeline = SimpleNamespace(
         transformer=transformer,
-        audio_graph_runner=runner,
+        _denoise_graph_runner=runner,
         od_config=SimpleNamespace(diffusion_compile_dynamic=True),
         _audio_cuda_graph_config=LTX2AudioCUDAGraphConfig(enabled=True),
     )
@@ -265,6 +274,7 @@ def test_lazy_compile_runs_before_graph_sync_probe(monkeypatch):
     assert runner.captures == 1
 
 
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_lazy_compile_failure_restores_eager_forward(monkeypatch):
     class Block(nn.Module):
@@ -299,7 +309,7 @@ def test_lazy_compile_failure_restores_eager_forward(monkeypatch):
     runner = GraphedForward(LTX2AudioGraphForward(transformer), device=torch.device("cuda"))
     pipeline = SimpleNamespace(
         transformer=transformer,
-        audio_graph_runner=runner,
+        _denoise_graph_runner=runner,
         od_config=SimpleNamespace(diffusion_compile_dynamic=True),
         _audio_cuda_graph_config=LTX2AudioCUDAGraphConfig(enabled=True),
     )
@@ -326,7 +336,7 @@ def test_audio_graph_capture_failure_keeps_serving_eager(monkeypatch):
     transformer = _TinyAudioTransformer().eval()
     runner = GraphedForward(LTX2AudioGraphForward(transformer), device=torch.device("cuda"))
     eager = SimpleNamespace(transformer=transformer)
-    pipeline = SimpleNamespace(transformer=transformer, audio_graph_runner=runner)
+    pipeline = SimpleNamespace(transformer=transformer, _denoise_graph_runner=runner)
     capture = Mock(side_effect=torch.OutOfMemoryError("injected capture failure"))
     monkeypatch.setattr(runner, "_capture_graph", capture)
 
@@ -341,3 +351,27 @@ def test_audio_graph_capture_failure_keeps_serving_eager(monkeypatch):
     capture.assert_called_once()
     assert not runner.enabled
     assert runner.eager_calls == 2
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_audio_compile_warmup_failure_falls_back(monkeypatch, enabled):
+    transformer = _TinyAudioTransformer().eval()
+    runner = GraphedForward(LTX2AudioGraphForward(transformer), device=torch.device("cuda"), enabled=enabled)
+    runner.module.compile_warmup_pending = True
+    restore = Mock()
+    runner.module.restore_eager = restore
+    clone = Mock(side_effect=torch.OutOfMemoryError("warmup clone failed"))
+    monkeypatch.setattr("vllm_omni.diffusion.models.ltx2.ltx2_audio_runtime.clone_static", clone)
+    inputs = _cuda_inputs()
+    inputs.pop("audio_attention_mask")
+    inputs["audio_static_conditioning"] = None
+    with torch.inference_mode():
+        expected = LTXAudioRuntime._run_audio_transformer(SimpleNamespace(transformer=transformer), **inputs)
+        pipeline = SimpleNamespace(transformer=transformer, _denoise_graph_runner=runner)
+        actual = LTXAudioRuntime._run_audio_transformer(pipeline, **inputs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not runner.enabled
+    assert clone.call_count == restore.call_count == int(enabled)
+    assert runner.eager_calls == 1

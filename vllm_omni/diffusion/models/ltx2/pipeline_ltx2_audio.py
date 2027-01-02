@@ -28,7 +28,7 @@ class LTX2TextToAudioPipeline(LTXAudioRuntime):
 
     def setup_compile(self) -> None:
         """Compile audio blocks without changing iterative BF16 numerics."""
-        if getattr(self, "audio_graph_runner", None) is not None:
+        if getattr(self, "_denoise_graph_runner", None) is not None:
             self.setup_audio_cuda_graph_compile()
             return
         self.transformer.prepare_regional_compile()

@@ -506,6 +506,7 @@ def test_ltx_audio_startup_warmup_runs_with_and_without_graphs(additional_config
     )
     engine.add_req_and_wait_for_response = Mock(return_value=SimpleNamespace(error=None))
     engine.close = Mock()
+    engine.collective_rpc = Mock()
 
     engine.run_startup_warmup()
 
@@ -513,4 +514,5 @@ def test_ltx_audio_startup_warmup_runs_with_and_without_graphs(additional_config
     request = engine.add_req_and_wait_for_response.call_args.args[0]
     assert request.sampling_params.num_frames == 9
     assert request.sampling_params.num_inference_steps == 2
+    engine.collective_rpc.assert_called_once_with(method="synchronize_device")
     engine.close.assert_not_called()

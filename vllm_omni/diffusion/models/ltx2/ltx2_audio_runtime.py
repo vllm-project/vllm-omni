@@ -20,8 +20,12 @@ from transformers import AutoTokenizer
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
-from vllm_omni.diffusion.compile import regionally_compile
-from vllm_omni.diffusion.cuda_graph import GraphedForward, clone_static
+from vllm_omni.diffusion.compile import (
+    capture_regional_forward_state,
+    regionally_compile,
+    restore_regional_forward_state,
+)
+from vllm_omni.diffusion.cuda_graph import clone_static
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -34,6 +38,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     get_classifier_free_guidance_world_size as get_guidance_parallel_world_size,
 )
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import prefetch_subfolders
 from vllm_omni.diffusion.models.interface import (
@@ -274,7 +279,8 @@ class LTXAudioRuntime(
         cache_backend = getattr(od_config, "cache_backend", "none")
         if cache_backend not in (None, "", "none"):
             raise ValueError(f"{type(self).__name__} does not support cache_backend={cache_backend!r}.")
-        use_audio_graph = self._audio_cuda_graph_config.enabled and not od_config.enforce_eager
+        graph_requested = getattr(od_config, "diffusion_use_graph", False) or self._audio_cuda_graph_config.enabled
+        use_audio_graph = graph_requested and not od_config.enforce_eager
         if use_audio_graph:
             self._validate_audio_cuda_graph_support(od_config, get_local_device())
 
@@ -292,16 +298,18 @@ class LTXAudioRuntime(
 
         super().__init__()
         initialize_audio_pipeline_components(self, od_config)
-        self.audio_graph_runner = (
-            GraphedForward(
+        self._denoise_graph_runner = (
+            build_denoise_graph_runner(
+                od_config,
                 LTX2AudioGraphForward(self.transformer),
-                name="LTX2 audio Transformer",
+                "LTX2 audio Transformer",
                 max_entries=self._audio_cuda_graph_config.max_entries,
-                device=self.device,
+                requested=True,
             )
             if use_audio_graph
             else None
         )
+        self.supports_dynamic_lora = self._denoise_graph_runner is None
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=getattr(od_config, "enable_diffusion_pipeline_profiler", False)
         )
@@ -326,15 +334,14 @@ class LTXAudioRuntime(
 
     def setup_audio_cuda_graph_compile(self) -> None:
         """Regionally compile the Transformer with eager-compatible BF16 numerics."""
-        runner = self.audio_graph_runner
+        runner = self._denoise_graph_runner
         if runner is None:
             return
 
+        eager_state = None
         try:
             self.transformer.prepare_regional_compile()
-            # Regional compilation replaces forwards in place, but backend
-            # errors can be deferred until the first invocation of a block.
-            eager_forwards = [(module, module.forward) for module in self.transformer.modules()]
+            eager_state = capture_regional_forward_state(self.transformer)
             self.transformer = regionally_compile(
                 self.transformer,
                 dynamic=self.od_config.diffusion_compile_dynamic,
@@ -345,28 +352,18 @@ class LTXAudioRuntime(
                 },
             )
         except Exception as exc:
+            restore_regional_forward_state(eager_state)
             logger.warning("LTX2 audio compile failed; using eager CUDA Graph: %s", exc)
             return
         finally:
             runner.module.transformer = self.transformer
 
-        def restore_eager() -> None:
-            for module, forward in eager_forwards:
-                module.forward = forward
-
-        runner.module.restore_eager = restore_eager
+        runner.module.restore_eager = lambda: restore_regional_forward_state(eager_state)
         runner.module.compile_warmup_pending = True
         logger.info(
             "LTX2 audio CUDA Graph enabled (compiled, max_entries=%d)",
             self._audio_cuda_graph_config.max_entries,
         )
-
-    def release_captured_graphs(self) -> None:
-        """Synchronously release captured audio graphs while retaining the runner."""
-        if self.audio_graph_runner is not None:
-            if self.audio_graph_runner.num_graphs:
-                torch.accelerator.synchronize(self.device)
-            self.audio_graph_runner.clear()
 
     @property
     def guidance_scale(self):
@@ -717,7 +714,7 @@ class LTXAudioRuntime(
                 "audio_self_attention_blocks": stg_blocks,
             }
         transformer_kwargs = {}
-        runner = getattr(self, "audio_graph_runner", None)
+        runner = getattr(self, "_denoise_graph_runner", None)
         forward = self.transformer if runner is None else runner
         if audio_static_conditioning is not None:
             if runner is None:
@@ -737,11 +734,17 @@ class LTXAudioRuntime(
             attention_kwargs=attention_kwargs,
             **transformer_kwargs,
         )
-        if runner is not None and runner.module.compile_warmup_pending:
+        if runner is not None and runner.enabled and runner.module.compile_warmup_pending:
             # Lazy compilation may synchronize CUDA. Finish it before the
             # graph runner checks the forward for capture-unsafe syncs.
             runner.module.compile_warmup_pending = False
-            runner.module(**clone_static(forward_kwargs))
+            try:
+                runner.module(**clone_static(forward_kwargs))
+            except Exception as exc:
+                if runner.module.restore_eager is not None:
+                    runner.module.restore_eager()
+                    runner.module.restore_eager = None
+                runner.disable(f"audio compile warmup failed: {exc}")
         return forward(**forward_kwargs)
 
     @torch.no_grad()
@@ -771,6 +774,8 @@ class LTXAudioRuntime(
             audio_num_frames=audio_num_frames,
             request_sigmas=request_sigmas,
         )
+        if getattr(self, "_denoise_graph_runner", None) is not None:
+            release_denoise_graphs_after_denoise(self.od_config, self._denoise_graph_runner)
         if inputs.output_type == "latent":
             return DiffusionOutput(output=audio_latents)
         waveform = self._decode_audio_latents(
