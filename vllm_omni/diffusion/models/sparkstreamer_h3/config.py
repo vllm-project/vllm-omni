@@ -138,7 +138,6 @@ _SINGLE_CARD_DEFAULTS: dict[str, Any] = {
     "offload_blocks": 50,
     "offload_mode": "streaming",
     "decode_async": False,
-    "qat_cache_dequant": False,
 }
 
 
@@ -158,7 +157,6 @@ class SparkStreamerConfig:
     qat_pack: str = "0"
     qat_gemm: str = "auto"
     qat_triton: bool = True
-    qat_cache_dequant: bool = True
 
     rola_enabled: bool = False
     rola_enabled_explicit: bool = False
@@ -249,7 +247,6 @@ class SparkStreamerConfig:
             qat_pack=_as_str(cfg.get("sparkstreamer_qat_pack"), default="0").lower(),
             qat_gemm=_as_str(cfg.get("sparkstreamer_qat_gemm"), default="auto").lower() or "auto",
             qat_triton=_as_bool(cfg.get("sparkstreamer_h3_qat_triton"), default=True),
-            qat_cache_dequant=_as_bool(cfg.get("sparkstreamer_qat_cache_dequant"), default=True),
             rola_enabled_explicit=cfg.get("sparkstreamer_rola_enabled") is not None,
             rola_enabled=_as_bool(cfg.get("sparkstreamer_rola_enabled"), default=False),
             rola_rank=_as_int(cfg.get("sparkstreamer_rola_rank"), default=128, name="sparkstreamer_rola_rank"),
