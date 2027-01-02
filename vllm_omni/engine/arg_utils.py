@@ -36,6 +36,7 @@ def is_frontend_only(single_stage_id_filter: int | None) -> bool:
 # Maps model architecture names to their HuggingFace model_type values.
 # Used when auto-injecting hf_overrides for models with missing config.json.
 _ARCH_TO_MODEL_TYPE: dict[str, str] = {
+    "VibeVoiceStreamingForConditionalGenerationInference": "vibevoice_streaming",
     "ChatterboxForConditionalGeneration": "chatterbox",
     "Confucius4TTSS2ADecoder": "confucius4_tts",
     "Confucius4TTSTalkerForConditionalGeneration": "confucius4_tts",
@@ -134,6 +135,11 @@ def _register_omni_hf_configs() -> None:
         logger.warning("Skipping omni HF config registration due to import error: %s", exc)
         return
 
+    try:
+        from vllm_omni.transformers_utils.configs.vibevoice_realtime import VibeVoiceStreamingConfig
+    except ImportError:
+        VibeVoiceStreamingConfig = None
+
     # Register with both transformers AutoConfig and vLLM's config registry
     # so models with empty/missing config.json (e.g. CosyVoice3) can be
     # resolved when model_type is injected via hf_overrides.
@@ -175,6 +181,14 @@ def _register_omni_hf_configs() -> None:
             pass
         if _CONFIG_REGISTRY is not None and model_type not in _CONFIG_REGISTRY:
             _CONFIG_REGISTRY[model_type] = config_cls
+
+    if VibeVoiceStreamingConfig is not None:
+        try:
+            AutoConfig.register("vibevoice_streaming", VibeVoiceStreamingConfig)
+        except ValueError:
+            pass
+        if _CONFIG_REGISTRY is not None and "vibevoice_streaming" not in _CONFIG_REGISTRY:
+            _CONFIG_REGISTRY["vibevoice_streaming"] = VibeVoiceStreamingConfig
 
 
 def register_omni_models_to_vllm():
