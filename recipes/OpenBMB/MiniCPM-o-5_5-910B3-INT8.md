@@ -2,8 +2,9 @@
 
 This [experimental profile](MiniCPM-o-5_5-910B3-INT8.yaml) targets one
 64 GB 910B3 and one audio session. The test covered spoken input and
-streamed text and audio output. We observed an [incomplete reply](#known-limitations)
-on a Mandarin counting prompt.
+streamed text and audio output. On the tested vLLM-Ascend build the
+Thinker [skipped 1–24](#known-limitations) when asked to count from 1 to 30.
+[Check the entire reply](#check-counting-completeness) before deployment.
 
 The Thinker runs at TP1 with 8,192 tokens of context. The recipe allows one
 image per prompt and disables video clips. The duplex camera sends JPEG frames.
@@ -179,10 +180,34 @@ receipt time from the last `response.output_audio.delta` receipt time and
 divide by the duration of the received PCM. Also check the gaps between
 packets: an average RTF below one does not guarantee uninterrupted playback.
 
+## Check counting completeness
+
+Record “请用中文从一数到三十，每个数字都要读出来。” in the same WAV
+format. After a separate warmup session, run this twice in fresh sessions
+with the same recording and reference voice. Use a new output directory
+for each run. Allow 39 seconds of trailing silence and let the Thinker
+decide when to speak without `--final-create-response`.
+
+```bash
+export COUNT_WAV=/path/to/count-1-to-30.wav
+for run in 1 2; do
+  python examples/online_serving/minicpmo/realtime_duplex_demo.py \
+    --url 'ws://127.0.0.1:8099/v1/realtime?duplex=1' --model "$MODEL_PATH" \
+    --input-wav "$COUNT_WAV" --ref-audio "$MODEL_PATH/assets/ref_audio_zh.wav" \
+    --modalities audio,text --temperature 0 --chunk-ms 200 --require-audio \
+    --tail-silence-s 39 --timeout-s 480 --output-dir "/tmp/minicpmo-count-$run"
+done
+```
+
+Check that the transcript includes every number from 1 through 30 in
+order, once each. Listen to `output.wav` for the same sequence. A preamble
+is fine. Starting at 25 fails even if the request succeeds and the audio
+plays without gaps.
+
 ## Known limitations
 
-When asked to count from 1 to 30 in Mandarin, the single-card recipe
-omitted 1–24 in both runs. Before deploying, check that replies fully
+On the original vLLM-Ascend build, the single-card recipe omitted 1–24
+in both Mandarin counting runs. Before deploying, check that replies fully
 answer prompts representative of your workload.
 
 We ran the Thinker alone on Ascend 910B3 NPUs with the same recording,
@@ -203,6 +228,50 @@ TP2 selected `没问题` (no problem) and then counted from 1 to 30. The
 omission occurred before speech synthesis and audio delivery, and persisted
 with decode graphs disabled.
 
-The first measured numerical difference appeared in the unquantized
-linear attention output of layer 0. The underlying cause of the change in
-token ranking remains unresolved.
+The first TP1/TP2 difference we measured was in layer 0 linear attention.
+Splitting its output projection into two BF16 partial sums reproduced most
+of that difference. A separate TP1 comparison changed only MoE fusion:
+the first observed difference was then at the layer 0 MLP output.
+
+### W8A8 MoE rounding on 910B3
+
+In vLLM-Ascend `d1b0a62c8`, the fused W8A8 MoE operator converts the
+normalized SwiGLU activation from FP32 to FP16 before rounding to INT8.
+For example, 64.51 becomes 64.5 and then 64 instead of 65. In a separate
+single-card check, we rebuilt the operator locally to round before
+narrowing. We kept fusion enabled, the original checkpoint, TP1, both
+decode graphs and all 29 Flow graphs.
+
+| Stage 0 path | Count in both warm transcripts | Audio per run | RTF, runs 1 / 2 |
+| --- | --- | ---: | ---: |
+| Original fused operator | 25–30 | 5.52 s | 0.9062 / 0.9027 |
+| Locally corrected fused operator | 1–30 | 20.28 s | 0.9328 / 0.9502 |
+| Original build, fusion disabled for stage 0 | 1–30 | 23.56 s | 0.9586 / 0.9764 |
+
+All six runs had six LISTEN events before SPEAK. The replies differ in
+length, so the RTFs do not isolate kernel speed. The
+[HBM measurements](#device-wide-hbm-usage) used the original operator.
+We did not repeat them with the local fix.
+
+We also repeated the corrected run on vLLM-Omni `e7ab1039e8a3` with
+the unmodified YAML. Both warm transcripts contained 1–30 in order.
+Each run returned 21 packets (20.28 s), with RTFs of 0.9317 and 0.9504.
+A separate cold warmup with 17 seconds of trailing silence returned no
+speech and is excluded. These checks cover one recording and do not
+establish general quality or pronunciation accuracy.
+
+The kernel change is external to this recipe. Using the default YAML
+with the original build still selects the affected fused path. To try the
+fallback on that build, add this block to **stage 0** at the same level
+as `engine_args`, restart the server and repeat the check:
+
+```yaml
+additional_config:
+  ascend_fusion_config:
+    fusion_ops_gmmswigluquant: false
+```
+
+This keeps W8A8 but separates the gate/up matmul from SwiGLU and
+requantization. It can slow prefill. Remove the override when testing a
+rebuilt operator with fusion enabled. Changing the YAML alone does not
+install a corrected kernel.
