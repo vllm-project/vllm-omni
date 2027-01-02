@@ -78,6 +78,20 @@ For each candidate, answer:
 5. What is the smallest validation that would catch a bad simplification?
 6. Is the result net deletion after tests, adapters, migration glue, and documentation are counted?
 
+When a shared feature adds per-model declarations, trace what the runtime
+can already discover. Which required result would change without those
+declarations? For example, a scan for live graph runners returns the same
+empty list for an idle slot and a missing one. If callers need to tell
+them apart, identify where the expected slots are defined. If discovery
+alone meets the contract, show which model edits it can replace.
+
+For new instrumentation, assess three questions separately. What must the
+runtime record? Who needs a supported way to read it? Who needs the runtime
+to interpret the result? If only tests need that decision, show a direct
+assertion or test-local helper that catches the same regression on the
+production path. Preserve supported diagnostics and reject alternatives
+that duplicate dispatch logic or change the state being observed.
+
 Reject or downgrade the candidate when a live consumer exists and removal is actually a feature decision; when an active design contract explains the separation; when the change only moves complexity; or when hardware/model evidence is unavailable for a performance-sensitive claim.
 
 ## Lifecycle and Data-Movement Audits
