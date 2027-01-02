@@ -1780,7 +1780,7 @@ def test_hwr_registration_uses_transport_budget(
     monkeypatch: pytest.MonkeyPatch,
     patched_offload_runtime,
 ):
-    dist_backend_module._ACTIVE_HWR_REGISTRATIONS.clear()
+    dist_backend_module._ACTIVE_MMAP_REGISTRATIONS.clear()
     plan, _, lease = _fake_hwr_plan()
     backend = DistributedLayerwiseOffloadBackend(
         OffloadConfig(
@@ -1814,11 +1814,11 @@ def test_hwr_registration_uses_transport_budget(
 
     assert backend._try_register_hwr_mmap((pinned_source,))  # type: ignore[arg-type]
     assert calls == [(lease.mapped_regions, int(1.5 * 1024**3))]
-    assert dist_backend_module._ACTIVE_HWR_REGISTRATIONS == [(backend._host_registration, lease)]
+    assert dist_backend_module._ACTIVE_MMAP_REGISTRATIONS == [(backend._host_registration, lease)]
 
     backend._release_registered_mmap()
 
-    assert dist_backend_module._ACTIVE_HWR_REGISTRATIONS == []
+    assert dist_backend_module._ACTIVE_MMAP_REGISTRATIONS == []
 
 
 def test_hwr_registration_budget_validation_is_transport_scoped():
@@ -1847,7 +1847,7 @@ def test_unregistration_precedes_lease_close_and_retries_failures(
     monkeypatch: pytest.MonkeyPatch,
     patched_offload_runtime,
 ):
-    dist_backend_module._ACTIVE_HWR_REGISTRATIONS.clear()
+    dist_backend_module._ACTIVE_MMAP_REGISTRATIONS.clear()
     events: list[str] = []
     responses = iter([("busy",), ()])
 
@@ -1878,13 +1878,13 @@ def test_unregistration_precedes_lease_close_and_retries_failures(
         backend.disable()
     assert not lease.closed
     assert backend._host_registration is not None
-    assert dist_backend_module._ACTIVE_HWR_REGISTRATIONS == [(backend._host_registration, lease)]
+    assert dist_backend_module._ACTIVE_MMAP_REGISTRATIONS == [(backend._host_registration, lease)]
 
     backend.disable()
 
     assert lease.closed
     assert backend._host_registration is None
-    assert dist_backend_module._ACTIVE_HWR_REGISTRATIONS == []
+    assert dist_backend_module._ACTIVE_MMAP_REGISTRATIONS == []
     assert events == ["unregister", "unregister", "lease"]
 
 
@@ -1900,7 +1900,7 @@ def test_failed_unregistration_retains_lease_after_backend_is_dropped(
             events.append("unregister")
             return ("busy",)
 
-    dist_backend_module._ACTIVE_HWR_REGISTRATIONS.clear()
+    dist_backend_module._ACTIVE_MMAP_REGISTRATIONS.clear()
     backend = DistributedLayerwiseOffloadBackend(
         OffloadConfig(
             strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
@@ -1925,12 +1925,12 @@ def test_failed_unregistration_retains_lease_after_backend_is_dropped(
     del lease
     gc.collect()
 
-    retained_lease = dist_backend_module._ACTIVE_HWR_REGISTRATIONS[0][1]
-    assert dist_backend_module._ACTIVE_HWR_REGISTRATIONS == [(registration, retained_lease)]
+    retained_lease = dist_backend_module._ACTIVE_MMAP_REGISTRATIONS[0][1]
+    assert dist_backend_module._ACTIVE_MMAP_REGISTRATIONS == [(registration, retained_lease)]
     assert lease_ref() is retained_lease
     assert not retained_lease.closed
 
-    dist_backend_module._ACTIVE_HWR_REGISTRATIONS.clear()
+    dist_backend_module._ACTIVE_MMAP_REGISTRATIONS.clear()
     retained_lease.close()
 
 

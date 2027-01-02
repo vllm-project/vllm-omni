@@ -28,7 +28,7 @@ class _Block(nn.Module):
         return self.bank.clone(), self.bias.clone()
 
 
-def _backend(tmp_path, monkeypatch, budget, *, resident=2, device_type="cuda"):
+def _backend(tmp_path, monkeypatch, budget, *, resident=2, device_type="cuda", contiguous=False):
     patch_offload_runtime(monkeypatch, dlo.current_omni_platform, synchronize=True)
     monkeypatch.setattr(dlo.current_omni_platform, "is_cuda", lambda: device_type == "cuda")
     monkeypatch.setattr(dlo.current_omni_platform, "is_npu", lambda: device_type == "npu")
@@ -42,10 +42,10 @@ def _backend(tmp_path, monkeypatch, budget, *, resident=2, device_type="cuda"):
         return empty(*args, **kwargs)
 
     monkeypatch.setattr(torch, "empty", cpu_empty)
-    return _build_backend(tmp_path, budget, resident, torch.device("cpu"))
+    return _build_backend(tmp_path, budget, resident, torch.device("cpu"), contiguous=contiguous)
 
 
-def _build_backend(tmp_path, budget, resident, device):
+def _build_backend(tmp_path, budget, resident, device, *, contiguous=False):
     pipeline = nn.Module()
     pipeline.transformer = nn.Module()
     pipeline.transformer.blocks = nn.ModuleList(_Block() for _ in range(5))
@@ -62,9 +62,13 @@ def _build_backend(tmp_path, budget, resident, device):
         bank = torch.arange(16, dtype=torch.bfloat16).view(4, 4) + i * 16
         bias = torch.tensor([i + 0.5])
         tensors[prefix + "bank"], tensors[prefix + "bias"] = bank, bias
-        bindings[prefix + "bank"] = TensorBinding(prefix + "bank", path, lambda x: x[2:, ::2])
+
+        def slice_bank(x):
+            return x[2:].view(-1)[:4].view(2, 2) if contiguous else x[2:, ::2]
+
+        bindings[prefix + "bank"] = TensorBinding(prefix + "bank", path, slice_bank)
         bindings[prefix + "bias"] = TensorBinding(prefix + "bias", path)
-        expected.append((bank[2:, ::2], bias))
+        expected.append((slice_bank(bank), bias))
     save_file(tensors, path)
     backend = dlo.DistributedLayerwiseOffloadBackend(
         OffloadConfig(
@@ -196,3 +200,64 @@ def test_cache_only_shutdown_releases_the_prefetched_slot(tmp_path, monkeypatch)
     backend.shutdown()
     assert pipeline._dlo_residency_controller is None
     assert all(not b.bank.numel() and not b.bias.numel() for b in blocks)
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_checkpoint_registration_covers_local_views_and_rolls_back(tmp_path, monkeypatch, pinned):
+    monkeypatch.setenv("VLLM_OMNI_DLO_REGISTER_CHECKPOINT_MMAP", "1")
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: False)
+    events = []
+    registered: set[int] = set()
+    monkeypatch.setattr(dlo, "_ACTIVE_MMAP_REGISTRATIONS", [])
+
+    class Registration:
+        total_bytes = 4096
+        region_count = 1
+
+        def verify_ranges(self, regions):
+            if not pinned:
+                raise dlo.HostRegistrationError("not pinned")
+
+        def close(self):
+            events.append("close")
+            return ()
+
+    def register(regions, **kwargs):
+        registered.update(region.address for region in regions)
+        assert sorted(region.length for region in regions) == [4] * 5 + [8] * 5
+        events.append("register")
+        return Registration()
+
+    monkeypatch.setattr(dlo, "register_host_mappings", register)
+    pipeline, backend, expected = _backend(tmp_path, monkeypatch, 0, contiguous=True)
+    assert events == (["register"] if pinned else ["register", "close"])
+    if pinned:
+        monkeypatch.setattr(
+            dlo.DistributedLayerwiseOffloadHook, "_pack_mmap_sources", lambda *a: pytest.fail("unexpected staging")
+        )
+    for _ in range(2):
+        backend.load_resident_layers()
+        for block, (bank, bias) in zip(pipeline.transformer.blocks, expected, strict=True):
+            values = block()
+            assert torch.equal(values[0], bank) and torch.equal(values[1], bias)
+        backend.offload_resident_layers()
+    if pinned:
+        with monkeypatch.context() as fault:
+            fault.setattr(Registration, "close", lambda self: ("busy",))
+            with pytest.raises(dlo.HostRegistrationCleanupError, match="failed to unregister"):
+                backend.disable()
+        ((_, retained),) = dlo._ACTIVE_MMAP_REGISTRATIONS
+        assert {view.data_ptr() for view in retained} == registered
+    backend.disable()
+    assert not dlo._ACTIVE_MMAP_REGISTRATIONS
+    assert events == ["register", "close"]
+    for block, (bank, _) in zip(pipeline.transformer.blocks, expected, strict=True):
+        assert torch.equal(block.bank, bank)
+
+
+@pytest.mark.parametrize("flag,budget,contiguous", [("1", 0, False), ("0", 0, True), ("1", 54, True)])
+def test_checkpoint_registration_preserves_staging_paths(tmp_path, monkeypatch, flag, budget, contiguous):
+    monkeypatch.setenv("VLLM_OMNI_DLO_REGISTER_CHECKPOINT_MMAP", flag)
+    monkeypatch.setattr(dlo, "register_host_mappings", lambda *a, **kw: pytest.fail("unexpected registration"))
+    _, backend, _ = _backend(tmp_path, monkeypatch, budget, contiguous=contiguous)
+    backend.disable()

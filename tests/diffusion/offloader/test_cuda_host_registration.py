@@ -248,3 +248,20 @@ def test_clean_rollback_remains_recoverable_when_error_state_cannot_be_cleared(
 
     assert not isinstance(error.value, HostRegistrationCleanupError)
     assert runtime.unregistered == [0x1000]
+
+
+def test_verify_slice_checks_both_endpoints_inside_registered_pages(monkeypatch):
+    from vllm.distributed.device_communicators import cuda_wrapper
+
+    addresses = []
+
+    def query(out, address):
+        addresses.append(address)
+        out._obj.type = int(address != 0x10FF)
+        return 0
+
+    monkeypatch.setattr(cuda_wrapper, "CudaRTLibrary", lambda: SimpleNamespace(lib={"cudaPointerGetAttributes": query}))
+    registration = CudaHostRegistration(_FakeRuntime([]), ())
+    with pytest.raises(HostRegistrationError, match="not pinned"):
+        registration.verify_ranges([_region("slice", 0x1080, 128)])
+    assert addresses == [0x1080, 0x10FF]

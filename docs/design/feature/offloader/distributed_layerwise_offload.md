@@ -65,6 +65,20 @@ full model-and-hardware end-to-end test.
 
 ## Design
 
+### Direct transfers from checkpoint mmap on CUDA
+
+Set `VLLM_OMNI_DLO_REGISTER_CHECKPOINT_MMAP=1` to register immutable
+checkpoint pages for rank-local DLO with CPU pinning enabled. By default
+DLO packs streamed blocks into two reusable host buffers. Registration
+moves page faults to setup and locks the selected pages until teardown.
+Each worker registers only the contiguous slices it reads. The host must
+have enough memory for their combined working set.
+
+A pinned block cache takes precedence. Fused, padded or noncontiguous
+sources keep bounded staging. If registration or pinned-pointer validation
+fails, DLO rolls back before staging. If rollback fails, startup fails and
+the worker retains the affected mappings for cleanup.
+
 ### CUDA pinned-memory allocator defaults
 
 When host pinning is enabled on CUDA, DLO adds missing allocator settings for
@@ -186,12 +200,12 @@ Decoding writes into the normal device slot before the ready event is
 recorded. Disable restores the original bits and tensor layout on the host.
 Incompressible BF16 shards and other dtypes keep their regular storage path.
 
-For direct mmap, each process retains immutable safetensors views and uses two
+For direct mmap, each process retains immutable safetensors views and normally uses two
 bounded pinned host staging slots. Processes on the same node that map the same
 files share physical checkpoint pages through the OS page cache. This removes
 the persistent private full-model copy per pure-DP process, but each process
-still packs and transfers every complete block. Sharing is node-local; each
-node has its own page cache.
+still transfers every complete block. [Direct registration](#direct-transfers-from-checkpoint-mmap-on-cuda)
+skips the intermediate host copy. Each node has its own page cache.
 
 When direct mmap preflight fails, the regular model loader remains responsible
 for preparing each rank's weights, including TP-local tensors or HSDP-managed
@@ -392,10 +406,10 @@ rolled-back registration error selects the existing two-slot staging path. A
 partial registration that cannot be rolled back aborts startup because closing
 the lease would unmap memory still owned by the platform.
 
-Direct checkpoint mmap remains unchanged and continues to use staging. It may
-require loader-owned per-block transforms, while the HWR artifact already
-contains final runtime bytes. DLO AllGather never receives an HWR final-layout
-lease and therefore never enters this registration path.
+Checkpoint mmap defaults to staging. If HWR `preferred` mode falls back to
+checkpoint mmap and [direct transfers](#direct-transfers-from-checkpoint-mmap-on-cuda)
+are enabled, the same registration ceiling applies to the rank-local slices.
+DLO AllGather skips registration.
 
 #### Pre-service transaction boundary
 
@@ -494,7 +508,7 @@ failure.
   a mapping still owned by the platform.
 - Registered HWR transport bypasses host staging while preserving output and
   H2D payload; unsupported registration retains the bounded staging path.
-- Compatible checkpoint mmap remains an unchanged benchmark and control path.
+- Checkpoint mmap with registration disabled provides the staging baseline.
 - Prewarm uses one matching producer cohort per TP/SP topology and storage
   domain.
 - Benchmarks compare ordinary loading, cold publication, and warm staging with

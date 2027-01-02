@@ -300,6 +300,22 @@ With direct checkpoint mmap, the loader:
 7. preserves `post_load_weights()` and `validate_loaded_weights()` lifecycle
    hooks.
 
+### Direct checkpoint transfers on CUDA
+
+Set `VLLM_OMNI_DLO_REGISTER_CHECKPOINT_MMAP=1` before worker startup to try
+direct transfers from rank-local checkpoint views. Keep CPU pinning enabled
+and leave the pinned block cache off. This can reduce repeated CPU copies
+at the cost of a longer startup. Leave the variable unset to use bounded
+staging, especially if the host cannot keep the selected pages locked for
+the lifetime of the model.
+
+A nonzero `--dlo-host-registration-limit-gib` requires Host Weight Runtime
+(HWR). If `preferred` mode falls back to checkpoint mmap, that ceiling
+still applies to direct registration. Over-budget workers use staging.
+
+Check each worker log for `checkpoint mmap` and `for direct H2D`. Unsupported
+layouts or failed registrations fall back to staging after successful rollback.
+
 ### One-shot disk-backed components
 
 A component that runs one forward per request and reads each block once may
@@ -472,8 +488,8 @@ that worker's lifetime, so use
 required.
 
 Shutdown drains H2D work, releases hook/source references, unregisters every
-range, and only then closes the HWR lease. AllGather and direct checkpoint mmap
-retain their existing transfer paths.
+range, and only then closes the HWR lease. AllGather skips registration.
+[Checkpoint registration](#direct-checkpoint-transfers-on-cuda) is opt-in.
 
 When HWR is disabled, DLO is disabled, or the DiT uses `allgather`, the loader
 does not resolve HWR sources or construct its store.
