@@ -20,6 +20,7 @@ from tests.diffusion.models.magi2.test_magi2_model import (
     _is_expert_bank,
     _oracle,
     _tiny_config,
+    _write_checkpoint,
 )
 from vllm_omni.diffusion.component_staging import BackingKind, OffloadPlan
 from vllm_omni.diffusion.data import DiffusionParallelConfig, uses_rank_local_dp_concurrency
@@ -69,6 +70,190 @@ def test_online_expert_banks_are_rank_local_and_scale_by_output_row(tmp_path):
         torch.testing.assert_close(scale, expected.abs().amax(-1) / 448)
         torch.testing.assert_close(value.float() * scale[..., None], expected, rtol=0.065, atol=1e-5)
     assert torch.isfinite(model(*_inputs())).all()
+
+
+def _serialized_fp8_config():
+    return _config(quantization_config=build_quant_config({"method": "fp8", "is_checkpoint_fp8_serialized": True}))
+
+
+@pytest.fixture
+def serialized_checkpoint(monkeypatch):
+    return _make_serialized_checkpoint(_tiny_config(), monkeypatch)
+
+
+def _make_serialized_checkpoint(cfg, monkeypatch):
+    online = build_base_transformer(cfg, _config(quantization_config=DiffusionFp8Config())).eval()
+    online.load_weights(_oracle(cfg).state_dict().items())
+    state = online.state_dict()
+    for name in online.expert_weight_names():
+        state[f"{name}_scale"] = online.get_buffer(f"{name}_scale").clone()
+    monkeypatch.setattr(weight_loading.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(weight_loading, "load_fp8_bank", lambda *args: pytest.fail("unexpected online quantization"))
+    return online, state
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("from_directory", [False, True])
+@pytest.mark.parametrize("world_size, rank", [(1, 0), (2, 1), (3, 2)])
+def test_serialized_fp8_experts(tmp_path, monkeypatch, serialized_checkpoint, from_directory, world_size, rank):
+    online, state = serialized_checkpoint
+    config = _serialized_fp8_config()
+    if world_size > 1:
+        monkeypatch.setattr(modeling, "get_magi2_ulysses_group", lambda: Magi2ParallelGroup(None, world_size, rank))
+        config.parallel_config = DiffusionParallelConfig(
+            data_parallel_size=1, ulysses_degree=world_size, ulysses_mode="advanced_uaa"
+        )
+    validate_base_weights(config)
+    model = build_base_transformer(_tiny_config(), config).eval()
+    assert model.config.moe.offline_fp8_rowwise
+    if from_directory:
+        _write_checkpoint(state, str(tmp_path))
+        dense = ((k, v) for k, v in state.items() if not _is_expert_bank(k.removesuffix("_scale")))
+        loaded = model.load_weights(dense, expert_checkpoint_dir=str(tmp_path))
+    else:
+        loaded = model.load_weights(state.items())
+    actual = model.state_dict()
+    assert loaded == set(state) == set(actual)
+    for name in online.expert_weight_names():
+        for key in (name, f"{name}_scale"):
+            value = actual[key]
+            assert value.dtype == state[key].dtype
+            if world_size == 3:
+                fill = 1e-12 / 448 if key.endswith("_scale") else 0
+                assert torch.equal(value.float(), torch.full_like(value.float(), fill))
+            else:
+                expected = state[key].chunk(world_size)[rank]
+                assert torch.equal(value.view(torch.uint8), expected.view(torch.uint8)), key
+    if world_size == 1:
+        inputs = _inputs()
+        assert torch.equal(model(*inputs), online(*inputs))
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("from_directory", [False, True])
+def test_serialized_fp8_partially_padded_rank(tmp_path, monkeypatch, from_directory):
+    cfg = _tiny_config()
+    cfg = replace(cfg, moe=replace(cfg.moe, num_heads=16, split_merge_intermediate_size=128))
+    online, state = _make_serialized_checkpoint(cfg, monkeypatch)
+    for i, name in enumerate(online.expert_weight_names(), 1):
+        scale = state[f"{name}_scale"]
+        scale.copy_(i + torch.arange(scale.numel()).view_as(scale) / scale.numel())
+
+    monkeypatch.setattr(modeling, "get_magi2_ulysses_group", lambda: Magi2ParallelGroup(None, 3, 2))
+    config = _serialized_fp8_config()
+    config.parallel_config = DiffusionParallelConfig(
+        data_parallel_size=1, ulysses_degree=3, ulysses_mode="advanced_uaa"
+    )
+    model = build_base_transformer(cfg, config).eval()
+
+    def load():
+        if from_directory:
+            _write_checkpoint(state, str(tmp_path))
+            dense = ((k, v) for k, v in state.items() if not _is_expert_bank(k.removesuffix("_scale")))
+            return model.load_weights(dense, expert_checkpoint_dir=str(tmp_path))
+        return model.load_weights(state.items())
+
+    assert load() == set(state)
+    actual = model.state_dict()
+    real_heads, padded_heads = 4, 2
+    real_rows = real_heads * cfg.moe.num_experts
+    padded_rows = padded_heads * cfg.moe.num_experts
+    for name in online.expert_weight_names():
+        for key in (name, f"{name}_scale"):
+            source = state[key]
+            fill = 1e-12 / 448 if key.endswith("_scale") else 0
+            expected = source.new_full((real_rows + padded_rows, *source.shape[1:]), fill)
+            expected[:real_rows].copy_(source[-real_rows:])
+            assert torch.equal(actual[key].view(torch.uint8), expected.view(torch.uint8)), key
+
+    state[f"{online.expert_weight_names()[0]}_scale"][-1, -1] = 0
+    with pytest.raises(ValueError, match="finite and positive"):
+        load()
+
+
+def test_serialized_fp8_requires_cuda(monkeypatch):
+    monkeypatch.setattr(weight_loading.current_omni_platform, "is_cuda", lambda: False)
+    with pytest.raises(ValueError, match="CUDA"):
+        validate_base_weights(_serialized_fp8_config())
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"weight_block_size": [128, 128]},
+        {"activation_scheme": "static"},
+        {"ignored_layers": ["block"]},
+        {"store_dtype": "float16"},
+    ],
+)
+def test_serialized_fp8_rejects_overrides(monkeypatch, options):
+    monkeypatch.setattr(weight_loading.current_omni_platform, "is_cuda", lambda: True)
+    spec = {"method": "fp8", "is_checkpoint_fp8_serialized": True, **options}
+    with pytest.raises(ValueError, match="row-wise FP8"):
+        validate_base_weights(_config(quantization_config=build_quant_config(spec)))
+
+
+def test_serialized_fp8_scope_and_format_guards(monkeypatch):
+    spec = {"method": "fp8", "is_checkpoint_fp8_serialized": True}
+    with pytest.raises(ValueError, match="only targets"):
+        validate_base_weights(_config(quantization_config=build_quant_config({"text_encoder": spec})))
+    with pytest.raises(ValueError, match="single expert format"):
+        replace(_tiny_config().moe, online_fp8=True, offline_fp8_rowwise=True)
+    with pytest.raises(ValueError, match="single expert format"):
+        replace(_tiny_config().moe, npu_precision_mode="mxfp8", offline_fp8_rowwise=True)
+    platform = SimpleNamespace(is_musa=lambda: True, is_cuda=lambda: False)
+    monkeypatch.setattr(weight_loading, "current_omni_platform", platform)
+    block = build_quant_config({**spec, "weight_block_size": [128, 128]})
+    assert weight_loading._quantization_mode(block) == (None, "fp8")
+    with pytest.raises(ValueError, match="CUDA"):
+        validate_base_weights(_serialized_fp8_config())
+
+
+def test_serialized_fp8_rejects_alternate_scale_format(monkeypatch):
+    monkeypatch.setattr(weight_loading.current_omni_platform, "is_cuda", lambda: True)
+    config = _serialized_fp8_config()
+    config.quantization_config.scale_fmt = "ue8m0"
+    with pytest.raises(ValueError, match="row-wise FP8"):
+        validate_base_weights(config)
+
+
+def test_serialized_fp8_checkpoint_index(tmp_path, serialized_checkpoint):
+    online, state = serialized_checkpoint
+    spec = {"transformer": {"method": "fp8", "is_checkpoint_fp8_serialized": True}}
+    config = _config(quantization_config=build_quant_config(spec))
+    assert Magi2VideoPipeline.supports_cpu_load_with_online_quantization(
+        config.quantization_config, torch.device("cuda")
+    )
+    model = build_base_transformer(_tiny_config(), config)
+    scale = online.expert_weight_names()[0] + "_scale"
+    _write_checkpoint(state | {scale + "_inv": state[scale].clone()}, str(tmp_path))
+    with pytest.raises(ValueError, match="scale_inv"):
+        model.load_expert_weights(str(tmp_path))
+    del state[scale]
+    _write_checkpoint(state, str(tmp_path))
+    with pytest.raises(KeyError, match="missing"):
+        model.load_expert_weights(str(tmp_path))
+
+
+def test_serialized_fp8_rejects_invalid_experts(serialized_checkpoint):
+    online, state = serialized_checkpoint
+    model = build_base_transformer(_tiny_config(), _serialized_fp8_config())
+    name = online.expert_weight_names()[0]
+    key = f"{name}_scale"
+    with pytest.raises(ValueError, match=name):
+        model.load_weights((state | {name: state[name].bfloat16()}).items())
+    scale = state.pop(key)
+    with pytest.raises(ValueError, match="missing"):
+        model.load_weights(state.items())
+    invalid = [scale[:, :-1], scale.bfloat16()]
+    for value in (0, -1, torch.nan, torch.inf):
+        bad = scale.clone()
+        bad[-1, -1] = value
+        invalid.append(bad)
+    for bad in invalid:
+        state[key] = bad
+        with pytest.raises(ValueError, match="scale"):
+            model.load_weights(state.items())
 
 
 @pytest.mark.parametrize("world_size, rank", [(2, 1), (3, 2), (6, 5)])
@@ -398,8 +583,6 @@ def test_distributed_weight_placement_and_merged_projections(tmp_path):
 
 
 def test_online_fp8_rank_local_offload_keeps_expert_scales():
-    from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadHook
-
     config = _config(
         quantization_config=DiffusionFp8Config(), enable_distributed_layerwise_offload=True, dlo_use_allgather=False
     )
@@ -409,16 +592,24 @@ def test_online_fp8_rank_local_offload_keeps_expert_scales():
     )
     model = build_base_transformer(_tiny_config(), config)
     model.load_weights(_oracle().state_dict().items())
+    _check_fp8_offload(model)
+
+
+def _check_fp8_offload(model):
+    from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadHook
+
     block = model.block.layers[1]
     params, buffers = dict(block.named_parameters()), dict(block.named_buffers())
     shards, metadata = DistributedLayerwiseOffloadHook._shard_and_pin(params, buffers, 1, 0, False)
     tensors = {**params, **buffers}
     assert torch.float8_e4m3fn in shards
     assert "mlp.moe_mlp.W_gate_up_scale" in buffers
+    assert "mlp.moe_mlp.W_down_scale" in buffers
     for dtype, items in metadata.items():
         for item in items:
             restored = shards[dtype].as_strided(item["shape"], item["stride"], item["offset"])
-            assert torch.equal(restored.float(), tensors[item["name"]].float())
+            expected = tensors[item["name"]]
+            assert torch.equal(restored.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
 
 @pytest.mark.parametrize("serialized_fp8", [False, True])
@@ -428,6 +619,33 @@ def test_online_experts_require_ordinary_loader_even_with_matching_fp8_keys(tmp_
     directory = tmp_path / "base"
     directory.mkdir()
     _checkpoint_dir(model if serialized_fp8 else _oracle(), str(directory))
+    _check_mmap_fallback(tmp_path, model)
+    if serialized_fp8:
+        with pytest.raises(ValueError, match="BF16 checkpoint rows"):
+            model.load_expert_weights(str(directory))
+
+
+def test_serialized_fp8_offload_uses_ordinary_loader(tmp_path, monkeypatch, serialized_checkpoint):
+    _, state = serialized_checkpoint
+    config = _serialized_fp8_config()
+    monkeypatch.setattr(modeling, "get_magi2_ulysses_group", lambda: Magi2ParallelGroup(None, 2, 1))
+    config.parallel_config = DiffusionParallelConfig(data_parallel_size=1, ulysses_degree=2)
+    config.enable_distributed_layerwise_offload = True
+    config.dlo_use_allgather = False
+    validate_base_weights(config)
+    model = build_base_transformer(_tiny_config(), config).eval().requires_grad_(False)
+    directory = tmp_path / "base"
+    directory.mkdir()
+    _write_checkpoint(state, str(directory))
+    _check_mmap_fallback(tmp_path, model, "serialized FP8 expert scales")
+    dense = ((k, v) for k, v in state.items() if not _is_expert_bank(k.removesuffix("_scale")))
+    model.load_weights(dense, expert_checkpoint_dir=str(directory))
+    for name in model.expert_weight_names():
+        assert torch.equal(model.state_dict()[name].view(torch.uint8), state[name].chunk(2)[1].view(torch.uint8))
+    _check_fp8_offload(model)
+
+
+def _check_mmap_fallback(tmp_path, model, reason="online FP8 requires loader-generated expert scales"):
     source = SimpleNamespace(model_or_path=str(tmp_path), subfolder="base", revision=None, prefix="transformer.")
     result = build_checkpoint_mmap_plan(
         _pipeline(model),
@@ -439,7 +657,4 @@ def test_online_experts_require_ordinary_loader_even_with_matching_fp8_keys(tmp_
         online_quantization=False,
     )
     assert result.plan is None
-    assert "expert scales" in result.fallback_reason
-    if serialized_fp8:
-        with pytest.raises(ValueError, match="BF16 checkpoint rows"):
-            model.load_expert_weights(str(directory))
+    assert reason in result.fallback_reason

@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 import vllm_omni.diffusion.models.magi2.modeling as modeling_module
-from tests.diffusion.models.magi2.test_magi2_model import _initialize, _inputs, _tiny_config
+from tests.diffusion.models.magi2.test_magi2_model import _initialize, _inputs, _oracle, _tiny_config, _write_checkpoint
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.models.magi2.configuration import Magi2MoEConfig
 from vllm_omni.diffusion.models.magi2.layers.cuda import mhc_kernels, row_kernels
 from vllm_omni.diffusion.models.magi2.layers.cuda import moe_kernels as kernels
@@ -23,7 +26,8 @@ from vllm_omni.diffusion.models.magi2.modeling import (
     swiglu7,
 )
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
-from vllm_omni.diffusion.models.magi2.weight_loading import load_fp8_bank
+from vllm_omni.diffusion.models.magi2.weight_loading import build_base_transformer, load_fp8_bank
+from vllm_omni.quantization import build_quant_config
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -105,10 +109,16 @@ def test_routed_kernels_are_at_least_as_accurate_as_the_expert_loop(tokens):
 
 
 @hardware_test(res=_CUDA, num_cards=1)
-def test_native_fp8_experts_use_dequantized_weights(monkeypatch):
+@pytest.mark.parametrize("serialized", [False, True])
+def test_native_fp8_experts_use_dequantized_weights(monkeypatch, serialized):
     moe, x = _moe(), _heads(137)
     config = Magi2MoEConfig(
-        num_heads=_HEADS, num_experts=_EXPERTS, top_k=_TOP_K, expert_intermediate_size=_D_EXPERT, online_fp8=True
+        num_heads=_HEADS,
+        num_experts=_EXPERTS,
+        top_k=_TOP_K,
+        expert_intermediate_size=_D_EXPERT,
+        online_fp8=not serialized,
+        offline_fp8_rowwise=serialized,
     )
     quantized = Magi2MultiHeadMoE(_HEADS * _D_HEAD, config, ep_group=moe.ep_group).cuda().eval()
     with torch.inference_mode():
@@ -180,6 +190,39 @@ def test_native_fp8_experts_use_dequantized_weights(monkeypatch):
             max_intermediate_bytes=37 * bytes_per_token,
         )
         assert torch.equal(fused, chunked)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@torch.no_grad()
+def test_serialized_fp8_round_trip_on_cuda(tmp_path, monkeypatch):
+    def build(serialized):
+        quant = build_quant_config({"method": "fp8", "is_checkpoint_fp8_serialized": serialized})
+        config = SimpleNamespace(
+            quantization_config=quant, parallel_config=DiffusionParallelConfig(data_parallel_size=1)
+        )
+        return build_base_transformer(_tiny_config(), config).to("cuda").eval()
+
+    online = build(False)
+    state = _oracle().state_dict()
+    online.load_weights(state.items())
+    banks = {}
+    for name in online.expert_weight_names():
+        banks[name] = online.get_parameter(name).cpu()
+        banks[f"{name}_scale"] = online.get_buffer(f"{name}_scale").cpu()
+    _write_checkpoint(banks, str(tmp_path))
+
+    direct = build(True)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.weight_loading.load_fp8_bank",
+        lambda *args: pytest.fail("unexpected online quantization"),
+    )
+    dense = ((key, value) for key, value in state.items() if key not in banks)
+    direct.load_weights(dense, expert_checkpoint_dir=str(tmp_path))
+    for name, tensor in banks.items():
+        assert torch.equal(direct.state_dict()[name].cpu().view(torch.uint8), tensor.view(torch.uint8)), name
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+    inputs = tuple(x.to("cuda") if isinstance(x, torch.Tensor) else x for x in _inputs())
+    assert torch.equal(direct(*inputs), online(*inputs))
 
 
 @hardware_test(res=_CUDA, num_cards=1)

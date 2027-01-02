@@ -38,8 +38,17 @@ class Magi2MoEConfig:
     chunk_rows: int = 250_000
     offline_fp8_block128: bool = False
     npu_precision_mode: str | None = None
+    offline_fp8_rowwise: bool = False
 
     def __post_init__(self) -> None:
+        if self.offline_fp8_rowwise and (
+            self.online_fp8
+            or self.online_mxfp8
+            or self.offline_fp8_block128
+            or self.stage_experts_on_cpu
+            or self.npu_precision_mode is not None
+        ):
+            raise ValueError("MAGI-2 serialized row-wise FP8 requires a single expert format")
         if self.npu_precision_mode is not None:
             if self.npu_precision_mode not in ("mxfp8", "mxfp4_mxfp8"):
                 raise ValueError(f"Unknown MAGI-2 NPU MX mode {self.npu_precision_mode!r}")

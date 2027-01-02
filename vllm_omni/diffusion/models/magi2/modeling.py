@@ -81,7 +81,8 @@ CHECKPOINT_INDEX_FILE = "model.safetensors.index.json"
 # Routed expert banks, head-major ``[num_heads * num_experts, ...]`` in the checkpoint.
 EXPERT_WEIGHT_NAMES = ("W_gate_up", "W_down")
 EXPERT_SCALE_NAMES = ("W_gate_up_scale_inv", "W_down_scale_inv")
-EXPERT_BANK_NAMES = EXPERT_WEIGHT_NAMES + EXPERT_SCALE_NAMES
+_ROW_SCALE_NAMES = ("W_gate_up_scale", "W_down_scale")
+EXPERT_BANK_NAMES = EXPERT_WEIGHT_NAMES + EXPERT_SCALE_NAMES + _ROW_SCALE_NAMES
 _ROUTER_ROW_NAMES = ("router.weight", "router.expert_bias")
 
 
@@ -908,10 +909,11 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router.weight = nn.Parameter(torch.empty(self.router_rows, self.d_head, dtype=torch.float32))
         self.router.register_buffer("expert_bias", torch.zeros(self.router_rows, dtype=torch.float32))
         self.online_fp8 = config.online_fp8
+        self.rowwise_fp8 = config.online_fp8 or config.offline_fp8_rowwise
         self.npu_precision_mode = config.npu_precision_mode
         dtype = (
             torch.float8_e4m3fn
-            if (self.online_fp8 or config.online_mxfp8 or config.offline_fp8_block128)
+            if (self.rowwise_fp8 or config.online_mxfp8 or config.offline_fp8_block128)
             else torch.bfloat16
         )
         device = "cpu" if config.stage_experts_on_cpu else None
@@ -921,10 +923,12 @@ class Magi2MultiHeadMoE(nn.Module):
             torch.empty(local_experts, 2 * self.d_expert, self.d_head, dtype=dtype, device=device)
         )
         self.W_down = nn.Parameter(torch.empty(local_experts, self.d_head, self.d_expert, dtype=dtype, device=device))
-        if self.online_fp8:
+        if self.rowwise_fp8:
             for key in EXPERT_WEIGHT_NAMES:
                 shape = getattr(self, key).shape[:-1]
-                self.register_buffer(f"{key}_scale", torch.empty(shape, dtype=torch.float32), persistent=False)
+                self.register_buffer(
+                    f"{key}_scale", torch.empty(shape, dtype=torch.float32), persistent=config.offline_fp8_rowwise
+                )
         elif config.online_mxfp8:
             for key in EXPERT_WEIGHT_NAMES:
                 experts, outputs, inputs = getattr(self, key).shape
@@ -959,10 +963,11 @@ class Magi2MultiHeadMoE(nn.Module):
             raise ValueError(f"MAGI-2 expected {expected} global expert rows, got shape {tuple(shape)}")
 
     @staticmethod
-    def fit_rows(rows: torch.Tensor, size: int) -> torch.Tensor:
+    def fit_rows(rows: torch.Tensor, size: int, local_name: str = "") -> torch.Tensor:
         """Only pad virtual heads, after validating the full source row count."""
         if rows.shape[0] < size:
-            padded = rows.new_zeros(size, *rows.shape[1:])
+            fill = 1e-12 / torch.finfo(torch.float8_e4m3fn).max if local_name in _ROW_SCALE_NAMES else 0
+            padded = rows.new_full((size, *rows.shape[1:]), fill)
             padded[: rows.shape[0]].copy_(rows)
             return padded
         return rows
@@ -1081,13 +1086,13 @@ class Magi2MultiHeadMoE(nn.Module):
 
         They reorder the FP32 sums (and round fewer intermediates), so the
         result is not bit-identical to the loop. Deterministic mode
-        keeps the loop, whose arithmetic is the reference's. Online FP8 scales
+        keeps the loop, whose arithmetic is the reference's. Row-wise FP8 scales
         the minimum token threshold down by ``8 * local_heads`` because the
         reference loop dequantizes each active expert individually in Python.
         """
 
         min_tokens = _ROUTED_KERNEL_MIN_TOKENS
-        if self.online_fp8:
+        if self.rowwise_fp8:
             min_tokens = max(1, min_tokens // (8 * max(1, self.local_heads)))
         if (
             not _optimized_kernels_enabled(x)
@@ -1159,8 +1164,7 @@ class Magi2MultiHeadMoE(nn.Module):
         return routed_experts(self._xpu_moe, x, *self._route(x), self.num_experts, True)
 
     def _use_npu_experts(self, x: torch.Tensor) -> bool:
-        # Online FP8 needs the per-row scales applied by _expert_weights.
-        return not (self.online_fp8 or self.online_mxfp8) and _use_npu_kernels(x) and self.supports_npu_experts()
+        return not (self.rowwise_fp8 or self.online_mxfp8) and _use_npu_kernels(x) and self.supports_npu_experts()
 
     def forward(
         self, x: torch.Tensor, split_sizes: list[int] | None = None, *, video_rows: int | None = None
@@ -1681,7 +1685,7 @@ class Magi2Transformer(nn.Module):
             moe, local = owner
             moe.check_global_rows(tensor.shape)
             first, last = moe.checkpoint_rows(local)
-            return moe.fit_rows(tensor[first:last], target.shape[0])
+            return moe.fit_rows(tensor[first:last], target.shape[0], local)
         transform = getattr(target, "checkpoint_weight_transform", None)
         return transform(tensor) if transform is not None else tensor
 
@@ -1689,11 +1693,7 @@ class Magi2Transformer(nn.Module):
     def _copy_checked(self, name: str, tensor: torch.Tensor, target: torch.Tensor) -> None:
         if target.dtype == torch.float8_e4m3fn:
             owner = self._moe_owner(name)
-            if (
-                owner is not None
-                and owner[1] in EXPERT_WEIGHT_NAMES
-                and (owner[0].online_mxfp8 or hasattr(owner[0], "W_gate_up_scale"))
-            ):
+            if owner is not None and owner[1] in EXPERT_WEIGHT_NAMES and (owner[0].online_mxfp8 or owner[0].online_fp8):
                 from .weight_loading import load_fp8_bank, load_mxfp8_bank
 
                 load = load_mxfp8_bank if owner[0].online_mxfp8 else load_fp8_bank
@@ -1711,6 +1711,8 @@ class Magi2Transformer(nn.Module):
                 f"MAGI-2 weight {name!r}: checkpoint {tuple(tensor.shape)} {tensor.dtype}, "
                 f"model {tuple(target.shape)} {target.dtype}"
             )
+        if name.rpartition(".")[2] in _ROW_SCALE_NAMES and not (torch.isfinite(tensor) & (tensor > 0)).all():
+            raise ValueError(f"MAGI-2 expert scale {name!r} must be finite and positive")
         loader = getattr(target, "weight_loader", None)
         if loader is not None:
             loader(target, tensor)
@@ -1739,6 +1741,10 @@ class Magi2Transformer(nn.Module):
             with open(index_path) as handle:
                 weight_map = json.load(handle)["weight_map"]
 
+        if self.config.moe.offline_fp8_rowwise and any(
+            name.rpartition(".")[2] in EXPERT_SCALE_NAMES for name in weight_map
+        ):
+            raise ValueError("MAGI-2 row-wise FP8 expects *_scale, not block *_scale_inv tensors")
         targets = self.state_dict(keep_vars=True)
         skipped = set(skip)
         names = [name for name in self.expert_weight_names() if name not in skipped]
@@ -1761,7 +1767,7 @@ class Magi2Transformer(nn.Module):
                         continue
                     source = handle.get_slice(name)
                     moe.check_global_rows(source.get_shape())
-                    rows = moe.fit_rows(source[first:last], target.shape[0])
+                    rows = moe.fit_rows(source[first:last], target.shape[0], local)
                     self._copy_checked(name, rows, target)
         return set(names)
 

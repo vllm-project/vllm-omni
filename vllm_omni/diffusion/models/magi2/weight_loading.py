@@ -77,26 +77,31 @@ def _resolve_npu_mixed_mx(config: ComponentQuantizationConfig) -> str:
     return "mxfp4_mxfp8"
 
 
-def _online_experts(config: object | None) -> str | None:
-    """Resolve online quantization from a BF16 checkpoint."""
-    if config is None:
-        return None
-    precision = _flashinfer_quantization(config)
-    if precision is not None:
-        return precision
+def _transformer_quant_config(config: object | None) -> object | None:
+    """Resolve the transformer config, rejecting component maps that change the expert-only scope."""
     from vllm_omni.quantization.component_config import ComponentQuantizationConfig
-    from vllm_omni.quantization.fp8_config import DiffusionFp8Config
-    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
     if isinstance(config, ComponentQuantizationConfig):
-        if "transformer.shared_experts" in config.component_configs and current_omni_platform.is_npu():
-            return _resolve_npu_mixed_mx(config)
         if config.default_config is not None or any(
             name.startswith("transformer.") or (value is not None and name != "transformer")
             for name, value in config.component_configs.items()
         ):
             raise ValueError("MAGI-2 quantization only targets transformer routed experts")
         config = config.resolve("transformer")
+    return config
+
+
+def _online_experts(config: object | None) -> str | None:
+    """Resolve only routed-expert quantization from a BF16 checkpoint."""
+    if config is None:
+        return None
+    precision = _flashinfer_quantization(config)
+    if precision is not None:
+        return precision
+    from vllm_omni.quantization.fp8_config import DiffusionFp8Config
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    config = _transformer_quant_config(config)
     if isinstance(config, DiffusionMXFP8Config):
         if not (current_omni_platform.is_xpu() or current_omni_platform.is_npu()):
             raise ValueError("MAGI-2 online mxfp8 requires XPU or NPU; use online fp8 on other platforms")
@@ -121,14 +126,41 @@ def offline_fp8_block128_enabled(config: object | None) -> bool:
 
 
 def _offline_experts(config: object | None) -> str | None:
-    """Resolve the MUSA-only serialized offline contract."""
-    if not offline_fp8_block128_enabled(config):
+    """Return the serialized expert format or None. Reject unsupported row-wise FP8 settings."""
+    if offline_fp8_block128_enabled(config):
+        return "fp8"
+    transformer = _transformer_quant_config(config)
+    if not getattr(transformer, "is_checkpoint_fp8_serialized", False):
         return None
-    return "fp8"
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    if type(transformer) is not Fp8Config:
+        return None
+    if not current_omni_platform.is_cuda():
+        raise ValueError("MAGI-2 serialized row-wise FP8 requires CUDA")
+    if (
+        transformer.weight_block_size is not None
+        or transformer.ignored_layers
+        or transformer.activation_scheme != "dynamic"
+        or transformer.store_dtype is not None
+        or getattr(transformer, "scale_fmt", None) is not None
+    ):
+        raise ValueError(
+            "MAGI-2 row-wise FP8 does not support block sizes, ignored layers or dtype/activation overrides"
+        )
+    return "fp8_rowwise"
 
 
 def _quantization_mode(config: object | None) -> tuple[str | None, str | None]:
-    """Resolve online first, then the MUSA-only serialized offline contract."""
+    """Resolve online conversion or the platform-specific serialized expert format."""
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+    if (
+        isinstance(config, ComponentQuantizationConfig)
+        and "transformer.shared_experts" in config.component_configs
+        and current_omni_platform.is_npu()
+    ):
+        return _resolve_npu_mixed_mx(config), None
     try:
         return _online_experts(config), None
     except ValueError:
@@ -336,8 +368,8 @@ class Magi2WeightsMixin:
 
     @staticmethod
     def supports_cpu_load_with_online_quantization(quant_config: object, device: torch.device) -> bool:
-        online, _ = _quantization_mode(quant_config)
-        return online is not None
+        online, offline = _quantization_mode(quant_config)
+        return online is not None or offline == "fp8_rowwise"
 
     def _validate_diffusion_lora_load(self) -> None:
         config = getattr(self, "od_config", None)
@@ -376,6 +408,9 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
         logger.info(
             "MAGI-2 online FP8: routed W_gate_up and W_down only; E4M3 weights, FP32 row scales, BF16 activations"
         )
+    elif offline == "fp8_rowwise":
+        config = replace(config, moe=replace(config.moe, offline_fp8_rowwise=True))
+        logger.info("MAGI-2 loading E4M3 routed experts and FP32 row scales directly from the checkpoint")
     elif offline == "fp8":
         from .layers.musa.offline_fp8 import configure_offline_fp8_config
 
