@@ -15,11 +15,15 @@ import types
 
 import pytest
 import torch
+from einops import repeat
 
+import vllm_omni.diffusion.layers.rope as rope
 from vllm_omni.diffusion.layers.rope import (
     RotaryEmbedding,
     RotaryEmbeddingWan,
+    apply_rotary_emb_torch,
     apply_rotary_emb_torch_npu,
+    rotate_half,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -198,11 +202,11 @@ class TestRotaryEmbeddingNativeShapeRegression:
         rope_gptj: RotaryEmbedding,
     ) -> None:
         """Output must be finite for both RoPE styles."""
-        for rope in (rope_neox, rope_gptj):
+        for rope_layer in (rope_neox, rope_gptj):
             x, cos, sin = _make_inputs(batch=2, seq_len=32, num_heads=4, head_dim=64)
-            output = rope.forward_native(x, cos, sin)
-            assert not torch.isnan(output).any(), f"NaN in {rope}"
-            assert not torch.isinf(output).any(), f"Inf in {rope}"
+            output = rope_layer.forward_native(x, cos, sin)
+            assert not torch.isnan(output).any(), f"NaN in {rope_layer}"
+            assert not torch.isinf(output).any(), f"Inf in {rope_layer}"
 
     def test_output_contiguous(self, rope_neox: RotaryEmbedding) -> None:
         """Output should be contiguous."""
@@ -433,3 +437,158 @@ def test_torch_npu_rope_rejects_non_broadcastable_batch_axis(monkeypatch: pytest
 
     with pytest.raises(ValueError, match="leading axis 3"):
         apply_rotary_emb_torch_npu(x, cos, sin, interleaved=False, half_head_dim=True)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("batch,seq,heads,dim,rotary", [(1, 128, 8, 64, 64), (3, 7, 2, 12, 12), (2, 5, 3, 16, 8)])
+def test_cpu_rope_matches_repeat(monkeypatch: pytest.MonkeyPatch, interleaved, batch, seq, heads, dim, rotary):
+    rng = torch.Generator().manual_seed(13180)
+    x = torch.randn(batch, seq, heads, dim, generator=rng)
+    cos, sin = torch.randn(2, seq, rotary // 2, generator=rng)
+    pattern = "s d -> s 1 (d 2)" if interleaved else "s d -> s 1 (2 d)"
+    part = x[..., :rotary]
+    rotated = part * repeat(cos, pattern) + rotate_half(part, interleaved) * repeat(sin, pattern)
+    expected = torch.cat((rotated, x[..., rotary:]), dim=-1)
+
+    calls = 0
+    original_repeat = rope.repeat
+
+    def tracked_repeat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_repeat(*args, **kwargs)
+
+    monkeypatch.setattr(rope, "repeat", tracked_repeat)
+    actual = apply_rotary_emb_torch(x, cos, sin, interleaved)
+
+    assert torch.equal(actual, expected)
+    assert calls == (2 if seq == 0 or rotary != dim else 0)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize(
+    "batch,seq,heads,dim,rotary",
+    [
+        (1, 1, 1, 32, 32),
+        (2, 7, 8, 64, 64),
+        (4, 32, 16, 80, 80),
+        (1, 512, 8, 96, 96),
+        (2, 1024, 8, 128, 128),
+        (1, 2048, 8, 64, 64),
+        (2, 16, 4, 64, 32),
+        (1, 0, 4, 64, 64),
+    ],
+)
+def test_cpu_rope_extended_shapes_match_repeat(
+    monkeypatch: pytest.MonkeyPatch, interleaved: bool, batch: int, seq: int, heads: int, dim: int, rotary: int
+) -> None:
+    rng = torch.Generator().manual_seed(13180)
+    x = torch.randn(batch, seq, heads, dim, generator=rng)
+    cos, sin = torch.randn(2, seq, rotary // 2, generator=rng)
+    x_orig, cos_orig, sin_orig = x.clone(), cos.clone(), sin.clone()
+
+    pattern = "s d -> s 1 (d 2)" if interleaved else "s d -> s 1 (2 d)"
+    part = x[..., :rotary]
+    rotated = part * repeat(cos, pattern) + rotate_half(part, interleaved) * repeat(sin, pattern)
+    expected = torch.cat((rotated, x[..., rotary:]), dim=-1)
+
+    calls = 0
+    original_repeat = rope.repeat
+
+    def tracked_repeat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_repeat(*args, **kwargs)
+
+    monkeypatch.setattr(rope, "repeat", tracked_repeat)
+    actual = apply_rotary_emb_torch(x, cos, sin, interleaved)
+
+    assert torch.equal(actual, expected)
+    assert calls == (2 if seq == 0 or rotary != dim else 0)
+    assert actual.shape == x.shape
+    assert actual.dtype == x.dtype
+    assert actual.is_contiguous()
+    assert torch.equal(x, x_orig)
+    assert torch.equal(cos, cos_orig)
+    assert torch.equal(sin, sin_orig)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_cpu_rope_special_values_match_repeat(interleaved: bool) -> None:
+    vals = torch.tensor(
+        [0.0, -0.0, 1.0, -1.0, float("inf"), float("-inf"), float("nan"), 1e-40, -1e-40, 3.4e38, -3.4e38],
+        dtype=torch.float32,
+    )
+    a_grid, b_grid = torch.meshgrid(vals, vals, indexing="ij")
+    a_flat, b_flat = a_grid.reshape(-1), b_grid.reshape(-1)
+    seq = a_flat.numel() * a_flat.numel()
+    x = (
+        torch.stack([a_flat.repeat_interleave(len(a_flat)), b_flat.repeat_interleave(len(a_flat))], dim=-1)
+        .reshape(1, seq, 1, 2)
+        .contiguous()
+    )
+    cos = a_flat.repeat(len(a_flat)).reshape(seq, 1).contiguous()
+    sin = b_flat.repeat(len(a_flat)).reshape(seq, 1).contiguous()
+
+    pattern = "s d -> s 1 (d 2)" if interleaved else "s d -> s 1 (2 d)"
+    expected = x * repeat(cos, pattern) + rotate_half(x, interleaved) * repeat(sin, pattern)
+    actual = apply_rotary_emb_torch(x, cos, sin, interleaved)
+
+    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    non_nan = ~torch.isnan(expected)
+    assert torch.equal(actual[non_nan], expected[non_nan])
+    assert torch.equal(torch.signbit(actual[non_nan]), torch.signbit(expected[non_nan]))
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("case", ["grad", "non_contig", "fp16", "bf16", "odd_offset", "odd_singleton_stride"])
+def test_cpu_rope_fallbacks_exercise_repeat(monkeypatch: pytest.MonkeyPatch, interleaved: bool, case: str) -> None:
+    rng = torch.Generator().manual_seed(13180)
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16 if case == "bf16" else torch.float32
+    x = torch.randn(2, 8, 4, 32, generator=rng, dtype=dtype)
+    cos, sin = torch.randn(2, 8, 16, generator=rng, dtype=dtype)
+    if case == "grad":
+        x.requires_grad_(True)
+    elif case == "non_contig":
+        x = x.transpose(1, 2).contiguous().transpose(1, 2)
+    elif case == "odd_offset":
+        x = torch.empty(x.numel() + 1, dtype=x.dtype)[1:].view_as(x)
+        x.normal_(generator=rng)
+    elif case == "odd_singleton_stride":
+        x = torch.empty_strided((2, 8, 1, 32), (256, 32, 33, 1), dtype=x.dtype)
+        x.normal_(generator=rng)
+
+    calls = 0
+    original_repeat = rope.repeat
+
+    def tracked_repeat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_repeat(*args, **kwargs)
+
+    monkeypatch.setattr(rope, "repeat", tracked_repeat)
+    out = apply_rotary_emb_torch(x, cos, sin, interleaved)
+
+    assert calls == (0 if case.startswith("odd_") and not interleaved else 2)
+    assert out.shape == x.shape
+    assert out.dtype == dtype
+    if case == "grad":
+        out.sum().backward()
+        assert x.grad is not None and x.grad.shape == x.shape
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_cpu_rope_forward_mode_ad(interleaved: bool) -> None:
+    x = torch.randn(1, 3, 2, 8, dtype=torch.float32)
+    tangent = torch.randn_like(x)
+    cos, sin = torch.randn(2, 3, 4, dtype=torch.float32)
+
+    def apply(x_value: torch.Tensor) -> torch.Tensor:
+        return apply_rotary_emb_torch(x_value, cos, sin, interleaved)
+
+    actual, actual_tangent = torch.func.jvp(apply, (x,), (tangent,))
+    pattern = "s d -> s 1 (d 2)" if interleaved else "s d -> s 1 (2 d)"
+    expected = x * repeat(cos, pattern) + rotate_half(x, interleaved) * repeat(sin, pattern)
+    expected_tangent = tangent * repeat(cos, pattern) + rotate_half(tangent, interleaved) * repeat(sin, pattern)
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual_tangent, expected_tangent)

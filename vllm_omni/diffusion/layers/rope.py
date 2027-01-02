@@ -30,6 +30,54 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
     """
     ro_dim = cos.shape[-1] * 2
     assert ro_dim <= x.shape[-1]
+    if (
+        x.device.type == "cpu"
+        and cos.device.type == "cpu"
+        and sin.device.type == "cpu"
+        and x.dtype == torch.float32
+        and cos.dtype == torch.float32
+        and sin.dtype == torch.float32
+        and not x.requires_grad
+        and not cos.requires_grad
+        and not sin.requires_grad
+        and torch.autograd.forward_ad.unpack_dual(x).tangent is None
+        and torch.autograd.forward_ad.unpack_dual(cos).tangent is None
+        and torch.autograd.forward_ad.unpack_dual(sin).tangent is None
+        and x.dim() == 4
+        and cos.dim() == 2
+        and sin.dim() == 2
+        and cos.shape == sin.shape
+        and cos.shape[0] == x.shape[1]
+        and ro_dim == x.shape[-1]
+        and x.numel() > 0
+        and x.is_contiguous()
+        and cos.is_contiguous()
+        and sin.is_contiguous()
+        and (
+            not interleaved
+            or (
+                x.storage_offset() % 2 == 0
+                and cos.storage_offset() % 2 == 0
+                and sin.storage_offset() % 2 == 0
+                and all(st % 2 == 0 for st in x.stride()[:-1])
+            )
+        )
+    ):
+        if not interleaved:
+            # Broadcast over both heads and halves without expanding the tables.
+            halves = x.unflatten(-1, (2, cos.shape[-1]))
+            rotated = torch.empty_like(halves)
+            rotated[..., 0, :].copy_(halves[..., 1, :]).neg_()
+            rotated[..., 1, :].copy_(halves[..., 0, :])
+            rotated.mul_(sin[:, None, None, :])
+            rotated.add_(halves * cos[:, None, None, :])
+            return rotated.flatten(-2)
+        out = torch.empty_like(x)
+        x_c = torch.view_as_complex(x.view(*x.shape[:-1], cos.shape[-1], 2))
+        o_c = torch.view_as_complex(out.view(*out.shape[:-1], cos.shape[-1], 2))
+        cs = torch.complex(cos.unsqueeze(-2), sin.unsqueeze(-2))
+        torch.mul(x_c, cs, out=o_c)
+        return out
     cos = repeat(cos, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
     sin = repeat(sin, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
     return torch.cat(
