@@ -58,7 +58,7 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
 )
 from vllm_omni.model_extras import get_video_generation_defaults, should_preserve_reference_image_size
 from vllm_omni.model_extras.cosmos3_lidar import lidar_output_requested, serialize_lidar_output
-from vllm_omni.model_extras.registry import has_request_video_generation_defaults
+from vllm_omni.model_extras.registry import has_fixed_video_generation_defaults, has_request_video_generation_defaults
 from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
 from vllm_omni.outputs.output_metadata import (
     DiffusionMetadataMapping,
@@ -286,13 +286,21 @@ class OmniOpenAIServingVideo:
             return {"enable_borrowed_frames": True}
         return {}
 
+    def _fixed_video_stage_class(self) -> str | None:
+        """Use the output stage when the frontend cannot identify the pipeline."""
+        for stage in self.stage_configs or getattr(self._engine_client, "stage_configs", None) or ():
+            if get_stage_type(stage) == "diffusion" and is_video_generation_pipeline([stage]):
+                arch = _stage_diffusion_model_class_name(stage)
+                return arch if has_fixed_video_generation_defaults(arch) else None
+        return None
+
     def _resolve_video_generation_defaults(
         self,
         request: VideoGenerationRequest,
     ) -> VideoGenerationDefaults | None:
         """Resolve defaults owned by the active diffusion pipeline."""
         od_config = self._resolve_diffusion_od_config()
-        model_class_name = None if od_config is None else getattr(od_config, "model_class_name", None)
+        model_class_name = _config_value(od_config, "model_class_name") or self._fixed_video_stage_class()
         try:
             return get_video_generation_defaults(
                 model_class_name,
@@ -326,6 +334,14 @@ class OmniOpenAIServingVideo:
                     )
             except (TypeError, ValueError, OverflowError) as exc:
                 raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+        model_class_name = _config_value(od_config, "model_class_name") or self._fixed_video_stage_class()
+        if has_fixed_video_generation_defaults(model_class_name):
+            try:
+                defaults = get_video_generation_defaults(model_class_name, request.extra_params)
+            except (TypeError, ValueError):
+                defaults = None
+            if defaults is not None:
+                return request.resolve_video_params(default_fps=defaults.fps, default_num_frames=defaults.num_frames)
         uses_model_fps = any(item.uses_model_fps_for_video_duration for item in metadata)
         return request.resolve_video_params(default_fps=None if uses_model_fps else DEFAULT_FPS)
 
@@ -373,7 +389,7 @@ class OmniOpenAIServingVideo:
         model = model or self.model_name
         revision = getattr(od_config, "revision", None) if od_config is not None else None
         return should_preserve_reference_image_size(
-            model_class_name,
+            model_class_name or self._fixed_video_stage_class(),
             model=None if model is None else str(model),
             revision=revision,
         )

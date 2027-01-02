@@ -295,6 +295,7 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "extra_body_params": MAGI2_EXTRA_BODY_PARAMS,
         "extra_output_params": MAGI2_EXTRA_OUTPUT_PARAMS,
         "video_generation_defaults_builder": get_magi2_video_generation_defaults,
+        "fixed_duration": True,
         "reference_image_size_resolver": magi2_preserves_reference_image_size,
     },
     "Magi2VideoPipeline": {
@@ -504,6 +505,12 @@ def get_extra_body_params(model_class_name: str | None) -> frozenset[str]:
 def get_extra_output_params(model_class_name: str | None) -> frozenset[str]:
     spec = _get_spec(model_class_name)
     return spec.get("extra_output_params", frozenset()) if spec is not None else frozenset()
+
+
+def has_fixed_video_generation_defaults(model_class_name: str | None) -> bool:
+    """Whether a pipeline declares fixed-duration video defaults."""
+    spec = _get_spec(model_class_name)
+    return bool(spec and spec.get("fixed_duration", False))
 
 
 def has_request_video_generation_defaults(model_class_name: str | None) -> bool:

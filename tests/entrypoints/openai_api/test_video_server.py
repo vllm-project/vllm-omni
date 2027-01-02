@@ -1447,6 +1447,130 @@ def test_r1_http_rejects_video_upload_as_image(endpoint, test_client, mocker):
     assert engine.captured_prompt is None
 
 
+@pytest.fixture(params=["runtime", "stage"])
+def preview_engine(test_client, request):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    if request.param == "stage":
+        from vllm_omni.config.config_factory import StageConfigFactory
+
+        engine.model_class_name = None
+        config = StageConfigFactory.create_typed_default_diffusion("local-model", {"model_class_name": "Magi2Pipeline"})
+        engine.stage_configs = list(config.stage_configs)
+        test_client.app.state.stage_configs = engine.stage_configs
+    else:
+        engine.model_class_name = "Magi2Pipeline"
+    return engine
+
+
+@pytest.mark.parametrize(
+    "fields,expected_fps",
+    [
+        ({}, 12.5),
+        ({"seconds": "10"}, 12.5),
+        ({"num_frames": "125", "fps": "12.5"}, 12.5),
+        ({"fps": "15"}, 15),
+        ({"seconds": "10", "fps": "15"}, 15),
+    ],
+)
+def test_magi2_preview_job_timing(test_client, preview_engine, mocker: MockerFixture, fields, expected_fps):
+    engine = preview_engine
+    original = engine.generate
+    ready, finish = threading.Event(), threading.Event()
+
+    async def hold_video(prompt, request_id, sampling_params_list):
+        async for result in original(prompt, request_id, sampling_params_list):
+            if result.multimodal_output.get("video"):
+                ready.set()
+                if not await asyncio.to_thread(finish.wait, 10):
+                    raise TimeoutError("Test did not release preview job")
+                result.multimodal_output["video"] = [np.zeros((125, 16, 16, 3), dtype=np.uint8)]
+            yield result
+
+    mocker.patch.object(engine, "generate", new=hold_video)
+    _mock_encode_video_bytes(mocker)
+    try:
+        response = test_client.post("/v1/videos", data={"prompt": "A fox", **fields})
+        assert response.status_code == 200, response.text
+        queued = response.json()
+        assert queued["status"] == "queued"
+        assert ready.wait(timeout=5)
+        active = _wait_for_status(test_client, queued["id"], "in_progress", timeout_s=3)
+    finally:
+        finish.set()
+    done = _wait_for_status(test_client, queued["id"], "completed")
+    params = engine.captured_sampling_params_list[0]
+    assert (params.num_frames, params.fps, params.frame_rate) == (125, expected_fps, expected_fps)
+    assert (params.width, params.height, params.num_inference_steps) == (896, 512, 100)
+    for payload in (queued, active, done):
+        assert (payload["num_frames"], payload["fps"]) == (params.num_frames, params.fps)
+        assert payload["seconds"] == fields.get("seconds", "4")
+    duration = 125 / expected_fps
+    for payload in (queued, active):
+        assert payload["duration_s"] == pytest.approx(float(fields.get("seconds", duration)))
+    assert done["duration_s"] == pytest.approx(duration)
+
+
+def test_magi2_preview_invalid_seconds_remains_async(test_client, preview_engine):
+    engine = preview_engine
+    response = test_client.post("/v1/videos", data={"prompt": "A fox", "seconds": "5"})
+    assert response.status_code == 200, response.text
+    queued = response.json()
+    assert queued["status"] == "queued"
+    failed = _wait_for_status(test_client, queued["id"], "failed")
+    for payload in (queued, failed):
+        assert (payload["num_frames"], payload["fps"]) == (125, 12.5)
+        assert (payload["seconds"], payload["duration_s"]) == ("5", 5.0)
+    assert test_client.get(f"/v1/videos/{queued['id']}").status_code == 400
+    assert int(failed["error"]["code"]) == 400
+    assert "10-second" in failed["error"]["message"]
+    assert engine.captured_sampling_params_list is None
+
+
+@pytest.mark.parametrize(
+    "runtime,stage,final",
+    [
+        ("WanPipeline", "Magi2Pipeline", True),
+        (None, "Kandinsky6TI2VAPipeline", True),
+        (None, "Magi2Pipeline", False),
+    ],
+)
+def test_fixed_stage_defaults_are_scoped(test_client, runtime, stage, final):
+    handler = test_client.app.state.openai_serving_video
+    engine = handler._engine_client
+    engine.model_class_name = runtime
+    engine.stage_configs[0].model_arch = stage
+    engine.stage_configs[0].final_output = final
+    handler.set_stage_configs_if_missing(engine.stage_configs)
+    request = VideoGenerationRequest(prompt="A fox", seconds="3")
+    queued = handler.resolve_video_params(request)
+    assert (queued.num_frames, queued.fps) == (72, 24)
+    assert handler._resolve_video_generation_defaults(request) is None
+
+
+def test_queued_video_skips_nonfixed_defaults(test_client, mocker: MockerFixture, monkeypatch):
+    from vllm_omni.model_extras import registry
+
+    spec = registry._EXTRA_SPECS["Kandinsky6TI2VAPipeline"]
+    builder = mocker.Mock(side_effect=AssertionError("Unexpected model defaults lookup"))
+    monkeypatch.setitem(spec, "video_generation_defaults_builder", builder)
+    handler = test_client.app.state.openai_serving_video
+    handler._engine_client.model_class_name = "Kandinsky6TI2VAPipeline"
+    queued = handler.resolve_video_params(VideoGenerationRequest(prompt="A fox", seconds="3"))
+    builder.assert_not_called()
+    assert (queued.num_frames, queued.fps) == (72, 24)
+
+
+def test_magi2_preview_invalid_resolution_remains_async(test_client):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2Pipeline"
+    response = test_client.post("/v1/videos", data={"prompt": "A fox", "extra_params": '{"resolution": "bad"}'})
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "queued"
+    failed = _wait_for_status(test_client, response.json()["id"], "failed")
+    assert int(failed["error"]["code"]) == 400
+    assert engine.captured_sampling_params_list is None
+
+
 def test_magi2_serving_applies_native_defaults_and_rejects_explicit_frame_mismatch():
     engine = FakeAsyncOmni()
     engine.model_class_name = "Magi2Pipeline"
@@ -1580,10 +1704,11 @@ def test_magi2_rejects_invalid_or_conflicting_video_fields(test_client, endpoint
     assert engine.captured_prompt is None
 
 
-def test_magi2_stage_only_keeps_reference_size():
+@pytest.mark.parametrize("arch", ["Magi2VideoPipeline", "Magi2Pipeline"])
+def test_magi2_stage_only_keeps_reference_size(arch):
     engine = FakeAsyncOmni()
     engine.model_class_name = None
-    engine.stage_configs[0].model_arch = "Magi2VideoPipeline"
+    engine.stage_configs[0].model_arch = arch
     handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="local-model", stage_configs=engine.stage_configs)
     try:
         request = VideoGenerationRequest(prompt="A forest", extra_params={"resolution": "540p"})
