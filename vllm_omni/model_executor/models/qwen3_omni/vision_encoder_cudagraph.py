@@ -172,7 +172,7 @@ class Qwen3OmniVisionEncoderCudaGraphMixin:
         return self.visual(inputs["pixel_values"], None, encoder_metadata=inputs)
 
     def encoder_eager_forward(self, mm_kwargs: dict[str, Any], path: str = "default") -> torch.Tensor:
-        return self.visual(mm_kwargs["pixel_values"], self._image_grid(mm_kwargs))
+        return self._encode_image_pixels(mm_kwargs["pixel_values"], self._image_grid(mm_kwargs))
 
     def postprocess_encoder_output(
         self,
