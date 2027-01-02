@@ -13,6 +13,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
 
@@ -336,6 +337,13 @@ class RefinerAttention(nn.Module):
         self.local_heads = heads // cp_size
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
         self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.refiner")
+        self._laser_attention = None
+        if avatar and current_omni_platform.is_npu():
+            config = get_current_diffusion_config_or_none()
+            if config is not None and (config.model_config or {}).get("enable_refiner_laser_attention") is True:
+                from vllm_omni.platforms.npu.models.vidu_s3 import get_refiner_laser_attention
+
+                self._laser_attention = get_refiner_laser_attention(config)
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -361,6 +369,9 @@ class RefinerAttention(nn.Module):
 
     def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         """Attention over ``[batch, heads, tokens, head_dim]``, returning ``[tokens, heads, batch, head_dim]``."""
+        if self._laser_attention is not None:
+            out = self._laser_attention(q, k, v, scale=q.shape[-1] ** -0.5)
+            return out.permute(2, 1, 0, 3)
         return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):

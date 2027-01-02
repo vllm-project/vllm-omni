@@ -139,6 +139,25 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
+## Optional LaserAttention for single-device Avatar Mini on Ascend A2
+
+Set `enable_refiner_laser_attention` to `true` to use stock MindIE-SD
+LaserAttention in the refiner. It defaults to `false`. MindIE-SD converts
+V to FP16 internally, so compare generated video with matching inputs
+and seed before deploying.
+
+```yaml
+model_config:
+  model_variant: avatar-mini
+  enable_refiner_laser_attention: true
+```
+
+Keep conditioning on CPU or the same 910B. When enabled, the refiner
+passes its unmasked attention calls directly to MindIE-SD in manual mode.
+MindIE-SD handles shape selection and fallback. Leave `MINDIE_SD_FA_TYPE`
+unset to avoid overriding the requested operator. Other stages keep their
+normal attention backend.
+
 ## Avatar Mini VAE on Ascend A2
 
 For Vidu S3 Avatar Mini, set `model_config.enable_vae_fast_path` to

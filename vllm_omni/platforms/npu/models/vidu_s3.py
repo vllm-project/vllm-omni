@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
 
@@ -40,6 +41,44 @@ def _is_910b(device: torch.device) -> bool:
     import torch_npu
 
     return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
+
+
+def get_refiner_laser_attention(config: OmniDiffusionConfig) -> Callable[..., Tensor] | None:
+    """Resolve stock MindIE-SD attention for single-device Avatar Mini on Ascend A2."""
+    cfg = config.model_config or {}
+    if cfg.get("model_variant") != "avatar-mini" or config.parallel_config.world_size != 1:
+        return None
+
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+    from vllm_omni.diffusion.models.vidu_s3.utils import same_device
+
+    device = get_local_device()
+    if not _is_910b(device):
+        return None
+    for name in ("text_encoder_device", "dac_device"):
+        target = torch.device(cfg.get(name) or device)
+        if target.type != "cpu" and not same_device(target, device):
+            return None
+
+    try:
+        from mindiesd.layers.flash_attn import attention_forward
+    except ImportError:
+        logger.warning_once("Vidu LaserAttention requires MindIE-SD. Keeping the default attention backend.")
+        return None
+
+    def laser_attention(q: Tensor, k: Tensor, v: Tensor, *, scale: float) -> Tensor:
+        return attention_forward(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            head_first=True,
+            scale=scale,
+            opt_mode="manual",
+            op_type="ascend_laser_attention",
+            layout="BNSD",
+        )
+
+    return laser_attention
 
 
 _RUNTIME_ENTRYPOINTS = (
