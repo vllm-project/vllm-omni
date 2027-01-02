@@ -1,0 +1,16 @@
+[package]
+name = "rust-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vllm-omni-rs"
+path = "src/main.rs"
+
+[features]
+python-hooks = ["rust-omni/python-hooks"]
+
+[dependencies]
+rust-omni.workspace = true

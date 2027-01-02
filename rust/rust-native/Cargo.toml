@@ -1,0 +1,12 @@
+[package]
+name = "rust-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+python-hooks = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { workspace = true, optional = true, features = ["auto-initialize"] }
