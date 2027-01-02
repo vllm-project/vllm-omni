@@ -46,7 +46,7 @@ def test_explicit_kernels_hub_selection_does_not_fallback(monkeypatch: pytest.Mo
     # Explicit FA/Sage selections must not initialize the unrelated cuDNN runtime.
     monkeypatch.setattr(torch.backends.cudnn, "version", lambda: pytest.fail("Unexpected cuDNN initialization"))
 
-    pytest.importorskip("vllm.platforms.cuda")
+    pytest.importorskip("vllm.platforms.cuda", exc_type=ImportError)
     from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
 
     # Temporarily hide/remove kernels module if present
@@ -93,7 +93,7 @@ def test_explicit_kernels_hub_variant_miss_does_not_fallback(monkeypatch: pytest
 
     from vllm_omni.diffusion.envs import PACKAGES_CHECKER
 
-    pytest.importorskip("vllm.platforms.cuda")
+    pytest.importorskip("vllm.platforms.cuda", exc_type=ImportError)
     from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
 
     monkeypatch.setattr(
@@ -127,7 +127,7 @@ def test_explicit_kernels_hub_preflight_uses_v2_when_v1_misses(monkeypatch: pyte
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
     from vllm_omni.diffusion.envs import PACKAGES_CHECKER
 
-    pytest.importorskip("vllm.platforms.cuda")
+    pytest.importorskip("vllm.platforms.cuda", exc_type=ImportError)
     from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
 
     monkeypatch.setattr(
@@ -164,7 +164,7 @@ def test_explicit_flash_attention_unavailable_does_not_fallback(monkeypatch: pyt
 
     from vllm_omni.diffusion.envs import PACKAGES_CHECKER
 
-    pytest.importorskip("vllm.platforms.cuda")
+    pytest.importorskip("vllm.platforms.cuda", exc_type=ImportError)
     from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
 
     monkeypatch.setattr(
@@ -195,7 +195,7 @@ def test_explicit_sage_attention_unsupported_arch_does_not_reach_kernel(monkeypa
 
     from vllm_omni.diffusion.envs import PACKAGES_CHECKER
 
-    pytest.importorskip("vllm.platforms.cuda")
+    pytest.importorskip("vllm.platforms.cuda", exc_type=ImportError)
     from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
 
     monkeypatch.setattr(

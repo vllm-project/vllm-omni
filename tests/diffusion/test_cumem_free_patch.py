@@ -13,7 +13,7 @@ from vllm.device_allocator import AllocationData
 
 import vllm_omni.patch as omni_patch
 
-cumem_module = pytest.importorskip("vllm.device_allocator.cumem")
+cumem_module = pytest.importorskip("vllm.device_allocator.cumem", exc_type=ImportError)
 CuMemAllocator = cumem_module.CuMemAllocator
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]

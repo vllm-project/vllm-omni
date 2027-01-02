@@ -67,7 +67,7 @@ def test_unsupported_graph_keeps_eager_batching(mocker, async_allocator):
         graph_name = "UnavailableGraph"
 
     if async_allocator:
-        pytest.importorskip("vllm.platforms.cuda")
+        pytest.importorskip("vllm.platforms.cuda", exc_type=ImportError)
         from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
 
         class AsyncBackend(CudaVaeTileBackend):
