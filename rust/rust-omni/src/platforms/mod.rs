@@ -58,6 +58,7 @@ pub enum Capability {
     IpcEvent = 1 << 4,
     HostRegister = 1 << 5,
     ReadOnlyHost = 1 << 6,
+    Graph = 1 << 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

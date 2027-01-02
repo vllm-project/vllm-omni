@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-use std::ffi::{CStr, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_int, c_uint, c_ulonglong, c_void};
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
@@ -14,6 +14,7 @@ use super::{
 };
 
 mod copy;
+mod graph;
 mod ipc;
 mod memory;
 mod pinned;
@@ -22,6 +23,8 @@ mod stream;
 
 #[cfg(test)]
 mod copy_tests;
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod ipc_tests;
 #[cfg(test)]
@@ -32,6 +35,7 @@ mod stream_tests;
 mod tests;
 
 pub use copy::CopySpan;
+pub use graph::GraphExec;
 pub use ipc::{EventHandle, IpcBuffer, Mapping, MemHandle, ProducerEvent, ReaderEvent};
 pub use memory::DeviceBuffer;
 pub use pinned::{Direction, HostMode, Registration};
@@ -245,11 +249,48 @@ impl PinnedApi {
     }
 }
 
+pub(super) struct GraphApi {
+    pub(super) stream_begin_capture: unsafe extern "C" fn(Handle, c_int) -> c_int,
+    pub(super) stream_end_capture: unsafe extern "C" fn(Handle, *mut Handle) -> c_int,
+    pub(super) graph_instantiate: unsafe extern "C" fn(*mut Handle, Handle, c_ulonglong) -> c_int,
+    pub(super) graph_destroy: unsafe extern "C" fn(Handle) -> c_int,
+    pub(super) graph_launch: unsafe extern "C" fn(Handle, Handle) -> c_int,
+    pub(super) graph_exec_destroy: unsafe extern "C" fn(Handle) -> c_int,
+}
+
+impl GraphApi {
+    fn load(rt: &Library) -> Result<Self, LibMissing> {
+        unsafe {
+            Ok(Self {
+                stream_begin_capture: rt
+                    .load_fn(c"cudaStreamBeginCapture")
+                    .map_err(LibMissing::from_err)?,
+                stream_end_capture: rt
+                    .load_fn(c"cudaStreamEndCapture")
+                    .map_err(LibMissing::from_err)?,
+                graph_instantiate: rt
+                    .load_fn(c"cudaGraphInstantiateWithFlags")
+                    .map_err(LibMissing::from_err)?,
+                graph_destroy: rt
+                    .load_fn(c"cudaGraphDestroy")
+                    .map_err(LibMissing::from_err)?,
+                graph_launch: rt
+                    .load_fn(c"cudaGraphLaunch")
+                    .map_err(LibMissing::from_err)?,
+                graph_exec_destroy: rt
+                    .load_fn(c"cudaGraphExecDestroy")
+                    .map_err(LibMissing::from_err)?,
+            })
+        }
+    }
+}
+
 pub(super) struct OptionalApis {
     pub(super) d2d: Result<D2dApi, LibMissing>,
     pub(super) ipc_mem: Result<IpcMemApi, LibMissing>,
     pub(super) ipc_event: Result<IpcEventApi, LibMissing>,
     pub(super) pinned: Result<PinnedApi, LibMissing>,
+    pub(super) graph: Result<GraphApi, LibMissing>,
 }
 
 pub(super) struct CudaRuntime {
@@ -259,6 +300,7 @@ pub(super) struct CudaRuntime {
     pub(super) ipc_mem: Result<IpcMemApi, LibMissing>,
     pub(super) ipc_event: Result<IpcEventApi, LibMissing>,
     pub(super) pinned: Result<PinnedApi, LibMissing>,
+    pub(super) graph: Result<GraphApi, LibMissing>,
     read_only_host: Vec<bool>,
     poisoned: AtomicBool,
     pub(super) _libs: Option<(Library, Library)>,
@@ -302,6 +344,7 @@ impl CudaRuntime {
             ipc_mem: opt.ipc_mem,
             ipc_event: opt.ipc_event,
             pinned: opt.pinned,
+            graph: opt.graph,
             read_only_host,
             poisoned: AtomicBool::new(false),
             _libs: libs,
@@ -319,6 +362,9 @@ impl CudaRuntime {
     }
     pub(super) fn pinned(&self) -> DeviceResult<&PinnedApi> {
         self.pinned.as_ref().map_err(LibMissing::to_error)
+    }
+    pub(super) fn graph(&self) -> DeviceResult<&GraphApi> {
+        self.graph.as_ref().map_err(LibMissing::to_error)
     }
     pub(super) fn supports_read_only_host(&self, ord: c_int) -> bool {
         usize::try_from(ord)
@@ -394,6 +440,7 @@ impl CudaBackend {
             ipc_mem: IpcMemApi::load(&rt_lib),
             ipc_event: IpcEventApi::load(&rt_lib),
             pinned: PinnedApi::load(&rt_lib),
+            graph: GraphApi::load(&rt_lib),
         };
         let rt = CudaRuntime::from_api(api, opt, Some((rt_lib, drv_lib)))?;
         Ok(Self {
@@ -553,6 +600,9 @@ impl DeviceBackend for CudaBackend {
         }
         if self.rt.ipc_event.is_ok() {
             caps = caps.with(Capability::IpcEvent);
+        }
+        if self.rt.graph.is_ok() {
+            caps = caps.with(Capability::Graph);
         }
         Ok(caps)
     }

@@ -3,13 +3,13 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::scope::DeviceScope;
 use super::{
-    CoreApi, CudaBackend, CudaRuntime, D2dApi, EventHandle, Handle, IpcEventApi, IpcMemApi,
-    MemHandle, OptionalApis, PinnedApi,
+    CoreApi, CudaBackend, CudaRuntime, D2dApi, EventHandle, GraphApi, Handle, IpcEventApi,
+    IpcMemApi, MemHandle, OptionalApis, PinnedApi,
 };
 use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
 
@@ -17,9 +17,16 @@ use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
 pub(super) enum Call {
     GetDev,
     SetDev(c_int),
+    SyncStream,
     DelStream,
     DelEvent,
     LastErr,
+    BeginCap(c_int),
+    EndCap,
+    InstGraph,
+    DelGraph,
+    LaunchGraph,
+    DelExec,
 }
 
 #[derive(Default)]
@@ -51,6 +58,13 @@ pub(super) struct FakeState {
     pub(super) host_unreg_rcs: VecDeque<c_int>,
     pub(super) host_regs: Vec<(usize, usize, c_uint)>,
     pub(super) host_unregs: Vec<usize>,
+    pub(super) sync_rc: c_int,
+    pub(super) begin_cap_rc: c_int,
+    pub(super) end_cap_rc: c_int,
+    pub(super) end_cap_null: bool,
+    pub(super) inst_rc: c_int,
+    pub(super) launch_rc: c_int,
+    pub(super) del_exec_rc: c_int,
 }
 
 thread_local! {
@@ -124,6 +138,12 @@ unsafe extern "C" fn del<const EV: bool>(_: Handle) -> c_int {
         s.destroy_rc
     })
 }
+unsafe extern "C" fn sync_st(_: Handle) -> c_int {
+    with_fake(|s| {
+        s.calls.push(Call::SyncStream);
+        s.sync_rc
+    })
+}
 unsafe extern "C" fn rec(_: Handle, _: Handle) -> c_int {
     with_fake(|s| s.record_rc)
 }
@@ -148,7 +168,7 @@ pub(super) fn fake_core_api() -> CoreApi {
         last_error: last_err,
         stream_create: alloc_h,
         stream_destroy: del::<false>,
-        stream_synchronize: ok1,
+        stream_synchronize: sync_st,
         stream_wait: ok3,
         event_create: alloc_h,
         event_destroy: del::<true>,
@@ -302,12 +322,72 @@ pub(super) fn fake_pinned_api() -> PinnedApi {
     }
 }
 
+pub(super) fn fake_graph_api() -> GraphApi {
+    unsafe extern "C" fn begin_cap(_: Handle, mode: c_int) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::BeginCap(mode));
+            s.begin_cap_rc
+        })
+    }
+    unsafe extern "C" fn end_cap(_: Handle, out: *mut Handle) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::EndCap);
+            let h = if s.end_cap_null || s.end_cap_rc != 0 {
+                std::ptr::null_mut()
+            } else {
+                s.next_handle += 16;
+                s.next_handle as Handle
+            };
+            unsafe { out.write(h) };
+            s.end_cap_rc
+        })
+    }
+    unsafe extern "C" fn inst(out: *mut Handle, _: Handle, _: c_ulonglong) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::InstGraph);
+            if s.inst_rc != 0 {
+                return s.inst_rc;
+            }
+            s.next_handle += 16;
+            unsafe { out.write(s.next_handle as Handle) };
+            0
+        })
+    }
+    unsafe extern "C" fn del_g(_: Handle) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::DelGraph);
+            0
+        })
+    }
+    unsafe extern "C" fn launch(_: Handle, _: Handle) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::LaunchGraph);
+            s.launch_rc
+        })
+    }
+    unsafe extern "C" fn del_exec(_: Handle) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::DelExec);
+            s.del_exec_rc
+        })
+    }
+    GraphApi {
+        stream_begin_capture: begin_cap,
+        stream_end_capture: end_cap,
+        graph_instantiate: inst,
+        graph_destroy: del_g,
+        graph_launch: launch,
+        graph_exec_destroy: del_exec,
+    }
+}
+
 pub(super) fn fake_optional_apis() -> OptionalApis {
     OptionalApis {
         d2d: Ok(fake_d2d_api()),
         ipc_mem: Ok(fake_ipc_mem_api()),
         ipc_event: Ok(fake_ipc_event_api()),
         pinned: Ok(fake_pinned_api()),
+        graph: Ok(fake_graph_api()),
     }
 }
 

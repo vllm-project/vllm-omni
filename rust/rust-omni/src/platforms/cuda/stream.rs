@@ -7,6 +7,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
 use super::copy::{self, CopySpan};
+use super::graph::GraphExec;
 use super::scope::DeviceScope;
 use super::{CUDA_ERROR_NOT_READY, CudaRuntime, Handle};
 use crate::platforms::memory::DeviceSlice;
@@ -120,6 +121,21 @@ impl<'a> StreamRef<'a> {
         copy::copy_d2d(*self, dst, spans)
     }
 
+    /// Submit a native CUDA runtime call targeting this stream's raw `cudaStream_t`.
+    ///
+    /// # Safety
+    /// `f` must only enqueue asynchronous work on the given stream and return its `cudaError_t`.
+    pub unsafe fn submit_native(
+        &self,
+        op: &'static str,
+        f: impl FnOnce(*mut c_void) -> i32,
+    ) -> DeviceResult<()> {
+        DeviceScope::run(self.rt, self.device, false, || {
+            let rc = f(self.raw.as_ptr());
+            self.rt.check_rt(op, rc)
+        })
+    }
+
     pub fn wait(self, event: &CudaEvent) -> DeviceResult<()> {
         if !Arc::ptr_eq(self.rt, &event.inner.rt) {
             return Err(DeviceError::ForeignRuntime);
@@ -155,6 +171,25 @@ impl CudaStream {
     pub fn as_ref(&self) -> StreamRef<'_> {
         StreamRef::borrowed(&self.0.rt, self.0.device, self.0.raw)
     }
+    pub(super) fn disarm(&mut self) {
+        self.0.armed = false;
+    }
+
+    /// Capture work submitted on this dedicated stream into an executable CUDA graph.
+    ///
+    /// The stream is consumed and exclusively owned by the returned [`GraphExec`];
+    /// on failure, the stream is destroyed and never returned to the caller.
+    ///
+    /// # Safety
+    /// Captured buffers, workspaces, and native library state must stay valid until
+    /// [`GraphExec::close`] completes.
+    pub unsafe fn capture(
+        self,
+        f: impl FnOnce(StreamRef<'_>) -> DeviceResult<()>,
+    ) -> DeviceResult<GraphExec> {
+        unsafe { GraphExec::capture(self, f) }
+    }
+
     pub fn close(self) -> DeviceResult<()> {
         self.0.close()
     }
