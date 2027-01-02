@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # Copyright 2025 Xiaomi Corporation.
 """
 CUDA Graph wrapper for MiMo Audio Tokenizer decoder.
@@ -16,6 +19,8 @@ from __future__ import annotations
 import torch
 from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
+
+from vllm_omni.platforms import current_omni_platform
 
 from .modeling_audio_tokenizer import StreamingCache, StreamingConfig, TransformerVocos
 
@@ -187,13 +192,15 @@ class CUDAGraphMiMoDecoderWrapper:
         torch.accelerator.synchronize(device)
 
         graph = CUDAGraph()
-        with torch.no_grad():
-            with torch.cuda.graph(graph):
-                static_output = self.tokenizer.decode_fixed(
-                    static_codes,
-                    size,
-                    vocoder_attn_mask=mask,
-                )
+        with (
+            torch.no_grad(),
+            current_omni_platform.guarded_graph_capture(graph),
+        ):
+            static_output = self.tokenizer.decode_fixed(
+                static_codes,
+                size,
+                vocoder_attn_mask=mask,
+            )
 
         self.graphs[key] = graph
         self.static_code_inputs[key] = static_codes

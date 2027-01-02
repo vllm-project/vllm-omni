@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """GLM-TTS DiT wrapper: LLM_GENERATION-compatible flow-matching + vocoder."""
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from vllm_omni.model_executor.models.glm_tts.vocoder import (
     mel_to_audio,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -1249,9 +1250,11 @@ class CUDAGraphGLMTTSDiTWrapper:
         torch.accelerator.synchronize(device)
 
         graph = CUDAGraph()
-        with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
-                self._run_static(size)
+        with (
+            torch.no_grad(),
+            current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()),
+        ):
+            self._run_static(size)
         self.graphs[size] = graph
 
     def sample(
