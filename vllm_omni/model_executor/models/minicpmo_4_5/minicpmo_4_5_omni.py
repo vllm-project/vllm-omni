@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsMRoPE, SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_prefix
@@ -278,6 +279,7 @@ def _preprocess_duplex_append(
     suffix_token_ids = list(result.get("input_token_ids") or [])
     prompt_len = prompt_len_meta if prompt_len_meta is not None else int(suffix_embeds.shape[0])
 
+    recovered = None
     if (
         token_offset == 0
         and seq is not None
@@ -365,8 +367,28 @@ def _preprocess_duplex_append(
     if sliced is None:
         return _passthrough_preprocess(model, input_ids, input_embeds, {"duplex": update_result})
     req_input_ids, req_embeds = sliced
-    if getattr(model, "_emits_downstream_latent", True):
-        update_result["duplex_prompt_token_ids"] = prompt.materialize_token_ids()
+    log_input = state.token_log is not None and get_tensor_model_parallel_rank() == 0
+    emit_latent = getattr(model, "_emits_downstream_latent", True)
+    if emit_latent or log_input:
+        prompt_ids = prompt.materialize_token_ids()
+        if emit_latent:
+            update_result["duplex_prompt_token_ids"] = prompt_ids
+        if log_input:
+            input_turn = optional_int(duplex.get("turn_id"))
+            if input_turn is None:
+                input_turn = optional_int(getattr(duplex.get("fence"), "turn_id", None))
+            helper.log_input_tokens(
+                state,
+                result,
+                request_id=req_id,
+                epoch=prefill_kwargs["epoch"],
+                seq=seq,
+                force_listen=bool(prefill_kwargs.get("force_listen")),
+                turn=input_turn,
+                token_ids=prompt_ids[token_offset:],
+                window_replaced=bool(result.get("stage0_window_replaced")) or recovered is not None,
+                force_log=recovered is not None,
+            )
     return req_input_ids, req_embeds, {"duplex": update_result}
 
 
