@@ -4,16 +4,18 @@
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from safetensors.torch import save_file
+from vllm.config.weight_transfer import WeightTransferConfig
 
 import vllm_omni.diffusion.models.magi2.modeling as modeling
 import vllm_omni.diffusion.models.magi2.weight_loading as weight_loading
+import vllm_omni.diffusion.worker.diffusion_worker as diffusion_worker
 from tests.diffusion.models.magi2.test_magi2_model import (
     _checkpoint_dir,
     _inputs,
@@ -22,14 +24,19 @@ from tests.diffusion.models.magi2.test_magi2_model import (
     _tiny_config,
 )
 from vllm_omni.diffusion.component_staging import BackingKind, OffloadPlan
-from vllm_omni.diffusion.data import DiffusionParallelConfig, uses_rank_local_dp_concurrency
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniSleepTask, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
 from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_mmap_plan
+from vllm_omni.diffusion.model_loader.weight_reload import prepare_model_for_weight_reload
+from vllm_omni.diffusion.models.magi2.lora import Magi2MergedProjection
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup, get_magi2_replica_group
-from vllm_omni.diffusion.models.magi2.pipeline import Magi2VideoPipeline
+from vllm_omni.diffusion.models.magi2.pipeline import Magi2VideoPipeline, _Magi2StagedComponent
 from vllm_omni.diffusion.models.magi2.weight_loading import build_base_transformer, validate_base_weights
+from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.lora.capability import resolve_merged_lora_spec
 from vllm_omni.lora.request import TensorLoRARequest
+from vllm_omni.lora.weight_transfer import MergedLoRAIPCUpdateInfo, MergedLoRAIPCWeightTransferEngine
 from vllm_omni.quantization import build_quant_config
 from vllm_omni.quantization.fp8_config import DiffusionFp8Config
 
@@ -443,3 +450,410 @@ def test_online_experts_require_ordinary_loader_even_with_matching_fp8_keys(tmp_
     if serialized_fp8:
         with pytest.raises(ValueError, match="BF16 checkpoint rows"):
             model.load_expert_weights(str(directory))
+
+
+def _reload_od_config(**kwargs):
+    kwargs.setdefault("parallel_config", DiffusionParallelConfig(data_parallel_size=1))
+    kwargs.setdefault("quantization_config", None)
+    kwargs.setdefault("lora_application", "merged")
+    kwargs.setdefault("weight_transfer_config", {"backend": "omni_lora_ipc"})
+    kwargs.setdefault("cache_backend", "none")
+    kwargs.setdefault("enable_cpu_offload", False)
+    kwargs.setdefault("enable_layerwise_offload", False)
+    kwargs.setdefault("enable_distributed_layerwise_offload", False)
+    return SimpleNamespace(**kwargs)
+
+
+def test_weight_reload_preparation_and_guards(monkeypatch):
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    assert Magi2VideoPipeline.supports_weight_reload is True
+    assert Magi2VideoPipeline.supports_dense_weight_reload is False
+    od_config = _reload_od_config()
+    validate_base_weights(od_config)
+    model = build_base_transformer(_tiny_config(), od_config).eval()
+    pipeline = _pipeline(model)
+    pipeline.od_config = od_config
+    staged_modules = ("text_encoder", "image_vae", "video_decoder", "audio_vae")
+    for attr in staged_modules:
+        setattr(pipeline, attr, _Magi2StagedComponent(nn.Linear(4, 4, bias=False), "cuda:0", pin_memory=False))
+
+    recorded = []
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.model_loader.weight_reload.record_metadata_for_reloading",
+        lambda m: recorded.append(m),
+    )
+    prepare_model_for_weight_reload(pipeline, od_config, torch.device("meta"))
+    assert pipeline._omni_weight_reload_prepared is True
+    assert recorded == []
+    spec = resolve_merged_lora_spec(pipeline, stage="diffusion", require_protocol=True)
+    assert spec.components == ("transformer",)
+    for attr in staged_modules:
+        staged = getattr(pipeline, attr)
+        for param in staged.module.parameters():
+            assert param.device.type == "cpu"
+
+    for backend in ("ipc", "nccl"):
+        bad_cfg = _reload_od_config(lora_application="runtime", weight_transfer_config={"backend": backend})
+        with pytest.raises(ValueError, match="omni_lora_ipc"):
+            validate_base_weights(bad_cfg)
+        with pytest.raises(ValueError, match="adapter-only weight reloading"):
+            prepare_model_for_weight_reload(pipeline, bad_cfg, torch.device("cpu"))
+
+    with pytest.raises(ValueError, match="cache_backend"):
+        validate_base_weights(_reload_od_config(cache_backend="cache_dit"))
+    with pytest.raises(ValueError, match="cache_backend"):
+        prepare_model_for_weight_reload(pipeline, _reload_od_config(cache_backend="cache_dit"), torch.device("cpu"))
+    with pytest.raises(ValueError, match="unquantized"):
+        prepare_model_for_weight_reload(
+            pipeline, _reload_od_config(quantization_config=DiffusionFp8Config()), torch.device("cpu")
+        )
+    with pytest.raises(ValueError, match="HSDP"):
+        prepare_model_for_weight_reload(
+            pipeline,
+            _reload_od_config(parallel_config=DiffusionParallelConfig(data_parallel_size=1, use_hsdp=True)),
+            torch.device("cpu"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("lora_application", "weight_transfer_config"),
+    [
+        ("merged", {"backend": "ipc"}),
+        ("merged", {"backend": "nccl"}),
+        ("merged", {}),
+        ("merged", WeightTransferConfig(backend="ipc")),
+        ("merged", WeightTransferConfig(backend="nccl")),
+        ("runtime", {"backend": "omni_lora_ipc"}),
+        ("startup-merge", {"backend": "omni_lora_ipc"}),
+        ("runtime", WeightTransferConfig(backend="omni_lora_ipc")),
+        ("startup-merge", WeightTransferConfig(backend="omni_lora_ipc")),
+    ],
+)
+def test_adapter_only_weight_reload_rejects_half_invalid_configs(monkeypatch, lora_application, weight_transfer_config):
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    od_config = _reload_od_config(
+        lora_application=lora_application,
+        weight_transfer_config=weight_transfer_config,
+    )
+    model = build_base_transformer(_tiny_config(), _reload_od_config(lora_application="merged")).eval()
+    pipeline = _pipeline(model)
+    pipeline.od_config = od_config
+
+    with pytest.raises(ValueError):
+        validate_base_weights(od_config)
+    with pytest.raises(ValueError):
+        prepare_model_for_weight_reload(pipeline, od_config, torch.device("cpu"))
+    assert not getattr(pipeline, "_omni_weight_reload_prepared", False)
+
+    worker = object.__new__(DiffusionWorker)
+    worker.weight_transfer_engine = None
+    worker.lora_manager = None
+    worker.device = torch.device("cpu")
+    worker.od_config = od_config
+    wt_obj = (
+        weight_transfer_config
+        if isinstance(weight_transfer_config, WeightTransferConfig)
+        else WeightTransferConfig(backend=weight_transfer_config.get("backend", "ipc"))
+    )
+    worker.vllm_config = SimpleNamespace(
+        weight_transfer_config=wt_obj,
+        parallel_config=None,
+        model_config=None,
+        lora_config=None,
+    )
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.init_lora_manager = MagicMock()
+    with pytest.raises(RuntimeError, match="no weight-reload metadata"):
+        worker._init_weight_transfer_engine()
+    assert worker.weight_transfer_engine is None
+
+
+@pytest.mark.parametrize(
+    "weight_transfer_config",
+    [
+        {"backend": "omni_lora_ipc"},
+        WeightTransferConfig(backend="omni_lora_ipc"),
+    ],
+)
+def test_adapter_only_weight_reload_accepts_omni_lora_ipc_with_merged_lora(monkeypatch, weight_transfer_config):
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    od_config = _reload_od_config(
+        lora_application="merged",
+        weight_transfer_config=weight_transfer_config,
+    )
+    validate_base_weights(od_config)
+    model = build_base_transformer(_tiny_config(), od_config).eval()
+    pipeline = _pipeline(model)
+    pipeline.od_config = od_config
+
+    recorded = []
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.model_loader.weight_reload.record_metadata_for_reloading",
+        lambda m: recorded.append(m),
+    )
+    prepare_model_for_weight_reload(pipeline, od_config, torch.device("cpu"))
+    assert pipeline._omni_weight_reload_prepared is True
+    assert recorded == []
+
+
+@pytest.mark.parametrize("stub_kind", ["namespace", "module"])
+def test_load_weights_on_stubs_without_initial_weights_flag_reaches_dlo_guard(stub_kind):
+    plan = OffloadPlan(retain_resident_storage=True)
+    controller = SimpleNamespace(has_resident_layers=True)
+    if stub_kind == "namespace":
+        stub = SimpleNamespace(_offload_plan=plan, _dlo_residency_controller=controller)
+    else:
+        stub = nn.Module()
+        stub._offload_plan = plan
+        stub._dlo_residency_controller = controller
+    with pytest.raises(RuntimeError, match="Disable DLO"):
+        Magi2VideoPipeline.load_weights(stub, ())
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3, True])
+def test_magi2_sleep_only_allows_level1_and_xpu_encoder_swap_guard(tmp_path, monkeypatch, level):
+    (tmp_path / "base").mkdir()
+    (tmp_path / "base" / "model.safetensors.index.json").write_text("{}")
+    (tmp_path / "turbo_vae").mkdir()
+    (tmp_path / "turbo_vae" / "model.safetensors").write_bytes(b"")
+
+    class _CustomMagiSubclass(Magi2VideoPipeline):
+        pass
+
+    stage_cfgs = [
+        SimpleNamespace(
+            diffusion_config=SimpleNamespace(
+                model_class_name="Magi2VideoPipeline",
+                additional_config={},
+                custom_pipeline_args={},
+            )
+        ),
+        SimpleNamespace(
+            model_config=SimpleNamespace(model_arch="Magi2VideoPipeline", model=None),
+            diffusion_config=SimpleNamespace(
+                model_class_name=None,
+                additional_config={},
+                custom_pipeline_args={},
+            ),
+        ),
+        SimpleNamespace(
+            model_config=SimpleNamespace(model_arch=None, model=str(tmp_path)),
+            diffusion_config=SimpleNamespace(
+                model_class_name=None,
+                additional_config={},
+                custom_pipeline_args={},
+            ),
+        ),
+        SimpleNamespace(
+            diffusion_config=SimpleNamespace(
+                model_class_name="FluxPipeline",
+                additional_config={},
+                custom_pipeline_args={"pipeline_class": "vllm_omni.diffusion.models.magi2.pipeline.Magi2VideoPipeline"},
+            )
+        ),
+        SimpleNamespace(
+            diffusion_config=SimpleNamespace(
+                model_class_name="FluxPipeline",
+                additional_config={},
+                custom_pipeline_args={"pipeline_class": _CustomMagiSubclass},
+            )
+        ),
+    ]
+    for stage_cfg in stage_cfgs:
+        if not isinstance(level, bool) and level == 1:
+            validate_diffusion_stage_sleep(stage_cfg, level=level)
+        else:
+            with pytest.raises(ValueError, match="sleep\\(level="):
+                validate_diffusion_stage_sleep(stage_cfg, level=level)
+
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    od_config = _reload_od_config(enable_sleep_mode=True)
+    model = build_base_transformer(_tiny_config(), od_config).eval()
+    pipeline = _pipeline(model)
+    pipeline.od_config = od_config
+    pipeline._keep_encoder = False
+    pipeline._hsdp_dp = False
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline.current_omni_platform",
+        SimpleNamespace(is_xpu=lambda: True),
+    )
+    assert pipeline._make_room_for_encoder() is None
+
+    fake_alloc = MagicMock()
+    fake_alloc.get_current_usage.return_value = 1024
+    fake_platform = SimpleNamespace(
+        get_free_memory=lambda *a, **k: 10**9,
+        empty_cache=lambda: None,
+        synchronize=lambda: None,
+        get_device_total_memory=lambda *a, **k: 2 * 10**9,
+        get_device_name=lambda: "FakeGPU",
+    )
+    monkeypatch.setattr(diffusion_worker, "_get_mem_allocator_instance", lambda: fake_alloc)
+    monkeypatch.setattr(diffusion_worker, "current_omni_platform", fake_platform)
+    monkeypatch.setattr(diffusion_worker, "_all_gather_rank_values", lambda val: [val])
+
+    worker = object.__new__(DiffusionWorker)
+    worker.rank = 0
+    worker.stage_id = 0
+    worker.device = torch.device("cpu")
+    worker.od_config = od_config
+    worker.model_runner = SimpleNamespace(
+        pipeline=pipeline,
+        offload_backend=None,
+        _kv_receive_progress=None,
+        release_captured_graphs=lambda: None,
+    )
+    if not isinstance(level, bool) and level == 1:
+        ack = worker.handle_sleep_task(OmniSleepTask(task_id="sleep-1", level=1))
+        assert ack is not None
+        assert ack.status == "SUCCESS"
+        fake_alloc.sleep.assert_called_once_with(offload_tags=("weights",))
+        assert worker._sleep_discarded_weights is False
+    else:
+        with pytest.raises(ValueError):
+            worker._sleep(level=level)
+        fake_alloc.sleep.assert_not_called()
+
+        ack = worker.handle_sleep_task(OmniSleepTask(task_id=f"sleep-{level}", level=level))
+        assert ack is not None
+        assert ack.status == "ERROR"
+        fake_alloc.sleep.assert_not_called()
+        assert worker._sleep_discarded_weights is False
+
+
+@pytest.mark.parametrize(
+    ("lora_application", "with_wte"),
+    [("merged", True), ("merged", False), ("runtime", False)],
+)
+@torch.no_grad()
+def test_post_init_dense_weight_reload_fails_closed(tmp_path, monkeypatch, lora_application, with_wte):
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    oracle = _oracle()
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    _checkpoint_dir(oracle, str(base_dir))
+    od_config = _reload_od_config(
+        lora_application=lora_application,
+        weight_transfer_config={"backend": "omni_lora_ipc"} if with_wte else None,
+    )
+    validate_base_weights(od_config)
+    model = build_base_transformer(_tiny_config(), od_config).eval()
+    pipeline = _pipeline(model)
+    pipeline.od_config = od_config
+    pipeline.checkpoint_root = str(tmp_path)
+    pipeline._parallel_group = Magi2ParallelGroup(None, 1, 0)
+    if with_wte:
+        prepare_model_for_weight_reload(pipeline, od_config, torch.device("cpu"))
+
+    state = oracle.state_dict()
+    dense = [(f"transformer.{key}", value) for key, value in state.items() if not _is_expert_bank(key)]
+
+    with pytest.raises(ValueError, match="Unexpected MAGI-2 checkpoint key"):
+        pipeline.load_weights([("unexpected.weight", torch.zeros(1))])
+    assert pipeline._initial_weights_loaded is False
+
+    loaded = pipeline.load_weights(dense)
+    assert loaded == {f"transformer.{key}" for key in state}
+    assert pipeline._initial_weights_loaded is True
+
+    with pytest.raises(NotImplementedError, match="post-init dense weight reload"):
+        pipeline.load_weights(dense)
+
+
+@torch.no_grad()
+def test_merged_lora_two_adapter_swap_and_dense_wte_rejection_preserve_policy(monkeypatch):
+    monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
+    monkeypatch.setattr("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    oracle = _oracle()
+    od_config = _reload_od_config()
+    validate_base_weights(od_config)
+    model = build_base_transformer(_tiny_config(), od_config).eval()
+    model.load_weights(oracle.state_dict().items())
+    pipeline = _pipeline(model)
+    pipeline.od_config = od_config
+    prepare_model_for_weight_reload(pipeline, od_config, torch.device("cpu"))
+
+    merged_targets = [
+        (name, layer) for name, layer in model.named_modules() if isinstance(layer, Magi2MergedProjection)
+    ]
+    assert merged_targets
+    target_suffixes = sorted({name.rsplit(".", 1)[-1] for name, _ in merged_targets})
+    base_dense = {name: layer.weight.clone() for name, layer in merged_targets}
+    expert_snapshot = {key: value.clone() for key, value in model.state_dict().items() if _is_expert_bank(key)}
+    fp32_snapshot = {
+        key: value.clone()
+        for key, value in model.state_dict().items()
+        if value.dtype == torch.float32 and not _is_expert_bank(key)
+    }
+    assert expert_snapshot
+    assert fp32_snapshot
+
+    inputs = _inputs()
+    reference = oracle(*inputs)
+    assert torch.equal(model(*inputs), reference)
+
+    def _make_adapter(seed: int, rank: int, alpha: int):
+        gen = torch.Generator().manual_seed(seed)
+        tensors = {}
+        expected = {}
+        scale = float(alpha) / float(rank)
+        for name, weight in base_dense.items():
+            a = torch.randn(rank, weight.shape[1], generator=gen, dtype=torch.float32) * 0.1
+            b = torch.randn(weight.shape[0], rank, generator=gen, dtype=torch.float32) * 0.1
+            tensors[f"base_model.model.transformer.{name}.lora_A.weight"] = a
+            tensors[f"base_model.model.transformer.{name}.lora_B.weight"] = b
+            expected[name] = (weight.float() + scale * (b @ a)).bfloat16()
+        peft_cfg = {"r": rank, "lora_alpha": alpha, "target_modules": target_suffixes}
+        return tensors, expected, peft_cfg
+
+    default_tensors, default_expected, default_peft = _make_adapter(seed=11, rank=2, alpha=4)
+    old_tensors, old_expected, old_peft = _make_adapter(seed=29, rank=2, alpha=2)
+
+    manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.bfloat16, lora_application="merged")
+    manager.merge_adapter(
+        TensorLoRARequest("default", 1, "tensor", lora_tensors=default_tensors, peft_config=default_peft)
+    )
+    assert len(manager._merged_bank._base) == len(merged_targets)
+    assert all(tensor.device.type == "cpu" for tensor in manager._merged_bank._base.values())
+    for name, layer in merged_targets:
+        assert torch.equal(layer.weight, default_expected[name]), name
+    default_out = model(*inputs)
+    assert not torch.equal(default_out, reference)
+
+    engine = object.__new__(MergedLoRAIPCWeightTransferEngine)
+    engine.model = pipeline
+    engine.lora_manager = manager
+    engine.start_weight_update()
+    dense_chunk = MergedLoRAIPCUpdateInfo(names=[], dtype_names=[], shapes=[], ipc_handles=[], peft_config=None)
+    with pytest.raises(NotImplementedError, match="post-init dense weight reload"):
+        engine.receive_weights(dense_chunk)
+    assert engine._kind is None
+    assert 1 in manager.list_adapters()
+    assert len(manager._merged_bank._base) == len(merged_targets)
+    for name, layer in merged_targets:
+        assert torch.equal(layer.weight, default_expected[name]), name
+    assert torch.equal(model(*inputs), default_out)
+
+    for key, expected in expert_snapshot.items():
+        assert torch.equal(model.state_dict()[key], expected), key
+    for key, expected in fp32_snapshot.items():
+        assert torch.equal(model.state_dict()[key], expected), key
+
+    manager.merge_adapter(TensorLoRARequest("old", 2, "tensor", lora_tensors=old_tensors, peft_config=old_peft))
+    assert all(tensor.device.type == "cpu" for tensor in manager._merged_bank._base.values())
+    for name, layer in merged_targets:
+        assert torch.equal(layer.weight, old_expected[name]), name
+    old_out = model(*inputs)
+    assert not torch.equal(old_out, default_out)
+    assert not torch.equal(old_out, reference)
+
+    for key, expected in expert_snapshot.items():
+        assert torch.equal(model.state_dict()[key], expected), key
+    for key, expected in fp32_snapshot.items():
+        assert torch.equal(model.state_dict()[key], expected), key
+
+    assert manager.remove_adapter(2)
+    for name, layer in merged_targets:
+        assert torch.equal(layer.weight, base_dense[name]), name
+    assert torch.equal(model(*inputs), reference)

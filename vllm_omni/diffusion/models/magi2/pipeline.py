@@ -477,6 +477,8 @@ class Magi2VideoPipeline(
     """
 
     supports_step_execution: ClassVar[bool] = True
+    supports_weight_reload: ClassVar[bool] = True
+    supports_dense_weight_reload: ClassVar[bool] = False
     denoise_step_updates_state: ClassVar[bool] = True
     supports_request_cancellation: ClassVar[bool] = True
     supports_step_cancellation: ClassVar[bool] = True
@@ -493,6 +495,7 @@ class Magi2VideoPipeline(
     _moe_precision: str | None = None
     _flashinfer_packed: bool = False
     _npu_mx_packed: bool = False
+    _initial_weights_loaded: bool = False
     _offload_plan: OffloadPlan = OffloadPlan(
         on_demand_component_paths=frozenset({"text_encoder", "image_vae", "video_decoder", "audio_vae"}),
         block_attrs={"transformer": ("block",)},
@@ -576,10 +579,11 @@ class Magi2VideoPipeline(
         large_device_memory = current_omni_platform.is_cuda() and current_omni_platform.get_device_total_memory(
             torch.accelerator.current_device_index()
         ) >= (200 << 30)
+        keep_default = large_device_memory and not getattr(od_config, "enable_sleep_mode", False)
         keep_encoder_arg = _pipeline_arg(od_config, "magi2_keep_encoder", None)
         keep_codecs_arg = _pipeline_arg(od_config, "magi2_keep_codecs", None)
-        self._keep_encoder = large_device_memory if keep_encoder_arg is None else _env_flag(keep_encoder_arg)
-        self._keep_codecs = large_device_memory if keep_codecs_arg is None else _env_flag(keep_codecs_arg)
+        self._keep_encoder = keep_default if keep_encoder_arg is None else _env_flag(keep_encoder_arg)
+        self._keep_codecs = keep_default if keep_codecs_arg is None else _env_flag(keep_codecs_arg)
         from .attention_parallel import agree_enabled
 
         self._tile_turbo_decode = (
@@ -737,6 +741,13 @@ class Magi2VideoPipeline(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the dense tensors from ``weights`` and this rank's expert rows from the checkpoint directory."""
 
+        if getattr(self, "_initial_weights_loaded", False) and (
+            getattr(self, "_omni_weight_reload_prepared", False) or getattr(self, "od_config", None) is not None
+        ):
+            raise NotImplementedError(
+                "MAGI-2 does not support post-init dense weight reload; "
+                "use adapter-only merged LoRA updates (omni_lora_ipc)."
+            )
         plan = self._offload_plan
         controller = getattr(self, "_dlo_residency_controller", None)
         if controller is not None and (plan.retain_resident_storage or plan.mmap_cache_bytes):
@@ -770,6 +781,7 @@ class Magi2VideoPipeline(
             npu_moe_quant.finalize_mhmoe_weights(self.transformer)
             npu_linear_quant.finalize_mx_projections(self.transformer)
             self._npu_mx_packed = True
+        self._initial_weights_loaded = True
         logger.info(
             "MAGI-2 rank %d loaded %d transformer tensors in %.1f s",
             self._parallel_group.rank,
@@ -799,7 +811,13 @@ class Magi2VideoPipeline(
 
     def _make_room_for_encoder(self) -> PinnedModuleStager | None:
         """Move just enough trailing DiT layers to the host when the encoder does not fit beside them."""
-        if not current_omni_platform.is_xpu() or self._keep_encoder or self._hsdp_dp:
+        if (
+            not current_omni_platform.is_xpu()
+            or self._keep_encoder
+            or self._hsdp_dp
+            or getattr(self.od_config, "lora_application", "runtime") == "merged"
+            or getattr(self.od_config, "weight_transfer_config", None) is not None
+        ):
             return None
         placement = execution_offload_facts(self.od_config)
         if placement.enabled:

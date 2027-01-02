@@ -187,6 +187,16 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
         raise ValueError("MAGI-2 accepts dense PEFT adapters only with lora_application=merged")
     if lora == "merged" and (quantized or hsdp or placement.enabled):
         raise ValueError("MAGI-2 merged LoRA requires resident, unquantized weights without HSDP")
+    wt_cfg = getattr(od_config, "weight_transfer_config", None)
+    if wt_cfg is not None:
+        wt_backend = wt_cfg.get("backend") if isinstance(wt_cfg, dict) else getattr(wt_cfg, "backend", None)
+        if wt_backend != "omni_lora_ipc" or lora != "merged":
+            raise ValueError(
+                "MAGI-2 weight reloading requires weight_transfer_config backend='omni_lora_ipc' "
+                "with lora_application='merged'"
+            )
+        if getattr(od_config, "cache_backend", None) not in (None, "none"):
+            raise ValueError("MAGI-2 weight reloading requires cache_backend='none'")
     if hsdp:
         if tp != 1 or placement.enabled:
             raise ValueError("MAGI-2 HSDP requires TP1 without offload")

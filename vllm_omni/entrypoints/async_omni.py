@@ -1682,7 +1682,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         for stage_id in diffusion_stage_ids:
-            validate_diffusion_stage_sleep(self.engine.stage_configs[stage_id])
+            validate_diffusion_stage_sleep(self.engine.stage_configs[stage_id], level=level)
 
         # Block admission before any sleep RPC so generate() waits on
         # _pause_cond during the drain/offload window. Wait until generate()

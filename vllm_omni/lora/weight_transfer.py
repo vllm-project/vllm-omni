@@ -334,6 +334,11 @@ class MergedLoRAIPCWeightTransferEngine(IPCWeightTransferEngine):
         if update_info.update_id is not None and self._update_id != update_info.update_id:
             raise MergedLoRAUpdateIDMismatchError("Weight-update chunk update_id does not match the active session")
         kind = "dense" if update_info.peft_config is None else "adapter"
+        if kind == "dense" and getattr(self.model, "supports_dense_weight_reload", True) is False:
+            raise NotImplementedError(
+                f"{type(self.model).__name__} does not support post-init dense weight reload; "
+                "use adapter-only merged LoRA updates (omni_lora_ipc)."
+            )
         if self._kind is None:
             self._kind = kind
             self._peft_config = update_info.peft_config

@@ -262,10 +262,40 @@ def validate_host_weight_runtime_options(*, mode: object, root: object) -> None:
         raise ValueError("enabled Host Weight Runtime requires host_weight_runtime_root")
 
 
+def _resolve_sleep_pipeline_cls(
+    model_class_name: str | None,
+    custom_pipeline_args: Mapping[str, Any] | None,
+) -> type | None:
+    """Resolve the configured diffusion pipeline class without instantiating it."""
+    pipeline_ref = (custom_pipeline_args or {}).get("pipeline_class")
+    if pipeline_ref is not None and pipeline_ref != "":
+        from vllm_omni.diffusion.utils.pipeline_utils import (
+            CustomPipelineConfigError,
+            resolve_custom_pipeline_cls,
+        )
+
+        try:
+            return resolve_custom_pipeline_cls(custom_pipeline_args)
+        except CustomPipelineConfigError:
+            return None
+    if isinstance(model_class_name, type):
+        return model_class_name
+    if isinstance(model_class_name, str) and model_class_name:
+        from vllm_omni.diffusion.registry import DiffusionModelRegistry
+
+        try:
+            return DiffusionModelRegistry._try_load_model_cls(model_class_name)
+        except Exception:
+            return None
+    return None
+
+
 def validate_diffusion_sleep(
     model_class_name: str | None,
     additional_config: Mapping[str, Any],
     custom_pipeline_args: Mapping[str, Any] | None = None,
+    *,
+    level: int | None = None,
 ) -> None:
     """Reject sleep when retained DiT weights live outside the sleep allocator."""
     # Some stage configs leave pipeline selection to the worker at load time.
@@ -280,6 +310,24 @@ def validate_diffusion_sleep(
         and (custom_pipeline_args or {}).get(key, additional_config.get(key)) is True
     ):
         raise ValueError("magi2_dlo_retain_resident is incompatible with sleep mode")
+    if level is not None and (isinstance(level, bool) or level != 1):
+        pipeline_cls = _resolve_sleep_pipeline_cls(model_class_name, custom_pipeline_args)
+        if pipeline_cls is not None:
+            if getattr(pipeline_cls, "supports_dense_weight_reload", True) is False:
+                raise ValueError(
+                    f"{pipeline_cls.__name__} does not support sleep(level={level}) because its base weights "
+                    "cannot be dense-reloaded; use sleep(level=1)."
+                )
+            return
+        pipeline_ref = (custom_pipeline_args or {}).get("pipeline_class")
+        fallback_name = (
+            pipeline_ref.rsplit(".", 1)[-1] if isinstance(pipeline_ref, str) and pipeline_ref else model_class_name
+        )
+        if fallback_name == "Magi2VideoPipeline":
+            raise ValueError(
+                f"Magi2VideoPipeline does not support sleep(level={level}) because its base weights "
+                "cannot be dense-reloaded; use sleep(level=1)."
+            )
 
 
 def validate_dlo_host_registration_options(
