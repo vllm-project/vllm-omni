@@ -3,6 +3,7 @@
 
 import pytest
 
+from tests.helpers.device import DIST_BACKEND
 from vllm_omni.diffusion.models.sana_video import transformer_sana_video
 
 
@@ -28,6 +29,7 @@ def _distributed_group():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend=DIST_BACKEND,
     )
     try:
         initialize_model_parallel()

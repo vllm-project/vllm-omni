@@ -29,7 +29,6 @@ from collections import defaultdict
 from contextlib import ExitStack
 
 import pytest
-from vllm.device_allocator.cumem import CuMemAllocator
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import is_diffusion_request_started_output
@@ -211,6 +210,8 @@ async def test_inline_sleep_engine_shutdown_allows_process_reuse():
             await engine.wake_up()
         finally:
             engine.shutdown()
+
+        from vllm.device_allocator.cumem import CuMemAllocator
 
         allocator = CuMemAllocator.get_instance()
         assert allocator.get_current_usage() == 0

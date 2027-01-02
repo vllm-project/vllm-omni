@@ -258,7 +258,7 @@ def _prepare_quant_buffers(
     else:
         padded_m = 0
         scales = torch.empty((m, groups), device=device, dtype=torch.float32)
-    block_k = max(32, triton.next_power_of_2(group_size))
+    block_k = max(32, 1 if group_size <= 1 else 1 << (group_size - 1).bit_length())
     return quantized, scales, groups, padded_m, block_k
 
 
@@ -336,7 +336,7 @@ def _int8_tile(
                 return 128, 256, 32, 16, 1
             return 64, 256, 32, 8, 1
         return 16, 128 if n >= 128 else 64, 64, 4, 1
-    block_k = max(32, triton.next_power_of_2(group_size))
+    block_k = max(32, 1 if group_size <= 1 else 1 << (group_size - 1).bit_length())
     capability = cuda_capability(device)
     if capability == (8, 9) and group_size in (64, 128):
         if min(m, n) < 128:

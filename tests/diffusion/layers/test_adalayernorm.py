@@ -6,6 +6,8 @@ import pytest
 import torch
 from vllm.utils.network_utils import get_file_store_init_method
 
+from tests.helpers.device import DIST_BACKEND
+
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
@@ -25,6 +27,7 @@ def _init_distributed():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend=DIST_BACKEND,
     )
     try:
         initialize_model_parallel()

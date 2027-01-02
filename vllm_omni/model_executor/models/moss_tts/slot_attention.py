@@ -18,12 +18,13 @@ not recover entries overwritten by later tokens of the same input chunk.
 
 import torch
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from .triton_launch import cuda_pdl_launch_kwargs
 
-_gdc_launch = tl.extra.cuda.gdc_launch_dependents
-_gdc_wait = tl.extra.cuda.gdc_wait
+_cuda_extra = getattr(getattr(tl, "extra", None), "cuda", None) if HAS_TRITON else None
+_gdc_launch = getattr(_cuda_extra, "gdc_launch_dependents", None)
+_gdc_wait = getattr(_cuda_extra, "gdc_wait", None)
 
 # Hopper+ supports programmatic dependent launch. The kernel waits for its
 # predecessor before any global access and lets its successor launch at once; results are unchanged.
