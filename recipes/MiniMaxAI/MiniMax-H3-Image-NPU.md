@@ -451,6 +451,27 @@ Historical measurement on `quay.io/ascend/vllm-omni:v0.33.0rc1`; not re-measured
 
 ## Supported optimizations
 
+### Optional fused output projection on four Ascend 910B3 devices
+
+With resident BF16 output projection weights, set
+`--num-gpus 4 --tensor-parallel-size 1 --usp 4`
+and add `"npu_h3_fused_output": true` to the existing `--additional-config` JSON.
+Omitting this option keeps the default reverse exchange and output projection.
+
+This path prepares the local output weight layout once and combines the
+reverse Ulysses exchange with the bias-free output projection using
+`torch_npu.npu_all_to_all_matmul` at 1,108, 1,652 or 4,192 local rows.
+It requires the fused operator and internal weight preparation. Quantized
+DiT weights, LoRA, offload and sleep mode are outside this path.
+Use strict Ulysses with the default transport (`auto` or `nccl` on NPU).
+Explicit `copy_engine` and advanced UAA retain the ordinary exchange.
+Configure projection modules and hooks identically on all ranks.
+Positive `--ulysses-overlap-chunks` takes precedence so the chunked
+self-check compares unprojected attention outputs. It does not change
+packed attention dispatch or the input exchange.
+
+### Configuration summary
+
 | Optimization | Enabling configuration |
 | --- | --- |
 | DiT USP parallel | `--num-gpus N --usp N` |
