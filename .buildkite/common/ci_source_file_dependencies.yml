@@ -1506,10 +1506,17 @@ source_file_dependencies:
     - *minicpmo_functional_runtime
     - tests/e2e/offline_inference/test_minicpmo_5_5.py
     - tests/e2e/online_serving/test_minicpmo_5_5.py
+    - vllm_omni/deploy/minicpmo_5_5_a2.yaml
 
   omni_minicpmo_5_5_npu_function:
     - *minicpmo_5_5_function_common
     - *minicpmo_5_5_ascend
+
+  omni_minicpmo_5_5_npu_platforms:
+    - *minicpmo_5_5
+    - *minicpmo_5_5_ascend
+    - tests/platforms/npu/test_minicpmo_5_5_code2wav.py
+    - tests/platforms/npu/test_minicpmo_5_5_model_state.py
 
   omni_minicpmo_5_5_duplex_function: &minicpmo_5_5_duplex_common
     - *minicpmo_5_5

@@ -6,9 +6,10 @@ meta:
   description: >-
     Serve MiniCPM-o 5.5 on two NVIDIA GPUs for realtime conversations or
     turn-based speech. Try experimental audio duplex on two Ascend 910B2
-    NPUs or one Ascend 950DT with an NPU port of StepAudio2.
+    NPUs or one Ascend 950DT with an NPU port of StepAudio2, or turn-based
+    speech on four Ascend 910B3 NPUs.
   date_added: "2026-12-23"
-  date_updated: "2026-12-30"
+  date_updated: "2026-12-31"
   tasks: [omni]
   related_recipes:
     - openbmb/MiniCPM-o-4_5
@@ -29,7 +30,7 @@ meta:
     gb200: *cuda_profiles
     b300: *cuda_profiles
     gb300: *cuda_profiles
-    ascend_910b: [ascend_910b2]
+    ascend_910b: [ascend_910b2, ascend_910b3_turn]
     ascend_950dt: [ascend_950dt]
 
 model:
@@ -141,6 +142,31 @@ variants:
                 --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
               mkdir -p openbmb
               ln -sT "$MODEL_PATH" openbmb/MiniCPM-o-5_5
+  ascend_910b3_turn:
+    label: "4× 910B3 turn (TP2)"
+    precision: bf16
+    vram_minimum_gb: 256
+    supported_hardware: [ascend_910b]
+    description: >-
+      Turn-based chat and TTS on four 64 GiB 910B3 NPUs. The Thinker uses
+      TP2 on NPUs 0 and 1, the Talker uses NPU 2, and two Code2Wav
+      replicas use NPUs 2 and 3.
+    extra_env:
+      VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: "turn"
+    extra_args: ["--deploy-config", "vllm_omni/deploy/minicpmo_5_5_a2.yaml"]
+    hardware_overrides:
+      npu:
+        install:
+          docker: false
+          pip:
+            note: >-
+              Install this checkout for NPU from the repository root on top of
+              vLLM 0.36.0 and vLLM-Ascend. See the 910B3 recipe for the tested
+              versions.
+            command: |
+              git clone https://github.com/vllm-project/vllm-omni.git
+              cd vllm-omni
+              VLLM_OMNI_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
   ascend_950dt:
     label: "1× 950DT (TP1)"
     precision: bf16

@@ -1,0 +1,25 @@
+base_config: minicpmo_5_5.yaml
+
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        enforce_eager: false
+        compilation_config: &a2_decode_graph
+          mode: 0
+          custom_ops: [all]
+          cudagraph_mode: FULL_DECODE_ONLY
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16]
+      - stage_id: 1
+        devices: '2'
+        enforce_eager: false
+        compilation_config: *a2_decode_graph
+      - stage_id: 2
+        devices: '2,3'
+        num_replicas: 2
+        additional_config:
+          generation_min_batch_size: auto
+          generation_max_wait_ms: 8
+          replica_routing_policy: reference
+          code2wav_enable_npu_graph: true
+          cfm_graph_batch_buckets: [1, 2, 4, 8]

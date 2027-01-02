@@ -21,6 +21,7 @@ from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModel
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.omni,
+    *hardware_marks(res={"npu": "A2"}, num_cards=1),
     *hardware_marks(res={"npu": "A3"}, num_cards=1),
 ]
 

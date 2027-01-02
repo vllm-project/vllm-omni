@@ -917,12 +917,19 @@ def test_minicpmo_5_5_dependencies_are_job_local(platform, pipeline_path):
     assert all("/opt/minicpmo-5-5" not in cmd for step in steps for cmd in _step_commands(step))
     for step in steps:
         if step.get("label") in jobs:
-            assert step["mirror_hardwares"] == "a3_npu_2"
+            expected = {
+                "ready-minicpmo-5-5-platforms-a2": "a2b3_npu_1",
+                "nightly-omni-minicpmo-5-5-a2": "a2b3_npu_4",
+            }.get(str(step.get("key", "")), "a3_npu_2")
+            assert step["mirror_hardwares"] == expected
             assert not step.get("skip")
     if pipeline_path.endswith("test-npu-ready.yml"):
         for name in ("code2wav", "model_state"):
             path = f"tests/platforms/npu/test_minicpmo_5_5_{name}.py"
-            assert [s["key"] for s in steps if path in "\n".join(_step_commands(s))] == ["ready-platforms-test"]
+            assert [s["key"] for s in steps if path in "\n".join(_step_commands(s))] == [
+                "ready-platforms-test",
+                "ready-minicpmo-5-5-platforms-a2",
+            ]
 
 
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:

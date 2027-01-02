@@ -188,6 +188,7 @@ the local URL printed in the terminal.
 | [`OpenBMB/MiniCPM-o-5_5-H100.md`](./OpenBMB/MiniCPM-o-5_5-H100.md) | Realtime duplex with text or speech output | 2x NVIDIA H100 80GB |
 | [`OpenBMB/MiniCPM-o-5_5-A100.md`](./OpenBMB/MiniCPM-o-5_5-A100.md) | Realtime duplex with text or speech output | 2x NVIDIA A100 80GB |
 | [`OpenBMB/MiniCPM-o-5_5-910B2.md`](./OpenBMB/MiniCPM-o-5_5-910B2.md) | Realtime duplex with text and speech output | 2x Ascend 910B2 |
+| [`OpenBMB/MiniCPM-o-5_5-910B3.md`](./OpenBMB/MiniCPM-o-5_5-910B3.md) | Turn-based chat with text and speech output | 4x Ascend 910B3 |
 | [`OpenBMB/MiniCPM-o-5_5-950DT.md`](./OpenBMB/MiniCPM-o-5_5-950DT.md) | Realtime duplex with text and speech output | 1x Ascend 950DT |
 | [`OpenBMB/MiniCPM-o-5_5-RTX-PRO-6000.md`](./OpenBMB/MiniCPM-o-5_5-RTX-PRO-6000.md) | Realtime duplex with text and speech output | 1x NVIDIA RTX PRO 6000 96GB |
 | [`OpenBMB/VoxCPM2.md`](./OpenBMB/VoxCPM2.md) | Online + offline TTS with native AR pipeline (48 kHz, 30+ languages) | 1x RTX 4090 24GB / 1x Ascend 910B3 64GB |

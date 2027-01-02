@@ -78,6 +78,32 @@ def test_npu_turn_deployment(monkeypatch, checkpoint_factory):
         assert not args.get("additional_config")
 
 
+def test_npu_a2_turn_deployment(monkeypatch, checkpoint_factory):
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "turn")
+    path = get_deploy_config_path("minicpmo_5_5_a2.yaml")
+    pipeline = checkpoint_factory.get_pipeline_config("checkpoint", True, path)
+    assert pipeline.model_type == "minicpmo_5_5_turn"
+    stages = merge_pipeline_deploy(pipeline, load_deploy_config(path))
+    assert [stage.yaml_runtime["devices"] for stage in stages] == ["0,1", "2", "2,3"]
+    assert [stage.yaml_runtime.get("num_replicas", 1) for stage in stages] == [1, 1, 2]
+    thinker, talker, vocoder = (stage.yaml_engine_args for stage in stages)
+    assert thinker["tensor_parallel_size"] == 2
+    for args in (thinker, talker):
+        assert args["enforce_eager"] is False
+        assert args["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
+        assert args["compilation_config"]["cudagraph_capture_sizes"] == [1, 2, 4, 8, 16]
+    assert vocoder["enforce_eager"]
+    assert vocoder["compilation_config"]["cudagraph_mode"] == "NONE"
+    assert vocoder["additional_config"] == {
+        "generation_min_batch_size": "auto",
+        "generation_max_wait_ms": 8,
+        "replica_routing_policy": "reference",
+        "code2wav_enable_npu_graph": True,
+        "cfm_graph_batch_buckets": [1, 2, 4, 8],
+    }
+
+
 def test_npu_thinker_duplex_deployment(monkeypatch, checkpoint_factory):
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "thinker")

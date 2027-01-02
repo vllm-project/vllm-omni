@@ -42,6 +42,20 @@ steps:
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
+      - label: "MiniCPM-o 5.5 NPU platform tests - A2"
+        key: ready-minicpmo-5-5-platforms-a2
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_1
+        timeout_in_minutes: 15
+        source_file_dependencies: [omni_minicpmo_5_5_npu_platforms, ci_npu]
+        commands:
+          - >-
+            pytest -s -v
+            tests/platforms/npu/test_minicpmo_5_5_code2wav.py
+            tests/platforms/npu/test_minicpmo_5_5_model_state.py
+            -m 'core_model and npu and A2 and cards_1'
+            --run-level 'core_model'
+
       - label: "MOSS codec cache commit - A2"
         key: ready-moss-codec-cache-commit-a2
         depends_on: image-build-a2
