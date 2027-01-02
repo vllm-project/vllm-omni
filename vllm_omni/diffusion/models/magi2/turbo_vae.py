@@ -147,6 +147,36 @@ def turbo_unpatchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
     return x.view(batch, channels, frames, height * patch_size, width * patch_size)
 
 
+_NPU_RMS_NORM_WORKSPACE_BYTES = 256 << 20
+
+
+def _rms_norm_frame_chunk(x: torch.Tensor, eps: float, activation: nn.Module | None) -> torch.Tensor | None:
+    cap = _NPU_RMS_NORM_WORKSPACE_BYTES
+    if x.ndim != 5 or x.shape[0] * x.shape[2] <= 1 or cap <= 0:
+        return None
+    frame_workspace_bytes = x.shape[1] * x.shape[3] * x.shape[4] * 8 + x.shape[3] * x.shape[4] * 4
+    if frame_workspace_bytes <= 0 or x.shape[0] * x.shape[2] * frame_workspace_bytes <= cap:
+        return None
+    t_step = max(1, cap // frame_workspace_bytes)
+    out = torch.empty_like(x)
+    for batch in range(x.shape[0]):
+        for start in range(0, x.shape[2], t_step):
+            stop = min(x.shape[2], start + t_step)
+            part = x[batch : batch + 1, :, start:stop].to(torch.float32, copy=True)
+            sq = part.pow(2)
+            inv = torch.rsqrt(sq.mean(1, keepdim=True) + eps)
+            del sq
+            part.mul_(inv)
+            del inv
+            y = part.to(x.dtype)
+            del part
+            if activation is not None:
+                y = activation(y)
+            out[batch : batch + 1, :, start:stop].copy_(y)
+            del y
+    return out
+
+
 class _RMSNorm(nn.Module):
     def __init__(self, eps: float = 1e-8) -> None:
         super().__init__()
@@ -167,6 +197,9 @@ class _RMSNorm(nn.Module):
             result = try_rmsnorm_activation(x, self.eps, activation)
             if result is not None:
                 return result
+            chunked = _rms_norm_frame_chunk(x, self.eps, activation)
+            if chunked is not None:
+                return chunked
 
         variance = x.float().pow(2).mean(1, keepdim=True)
         y = (x * torch.rsqrt(variance + self.eps)).to(x.dtype)
@@ -249,6 +282,17 @@ class _ResNetBlock3d(nn.Module):
 
 class _WanUpsample(nn.Upsample):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.device.type == "npu"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and self.mode in ("nearest", "nearest-exact")
+            and x.dtype in (torch.bfloat16, torch.float16)
+        ):
+            from vllm_omni.platforms.npu import is_a5
+
+            if is_a5(x.device):
+                return super().forward(x)
         return super().forward(x.float()).type_as(x)
 
 
