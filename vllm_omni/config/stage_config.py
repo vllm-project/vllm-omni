@@ -635,6 +635,11 @@ class PipelineConfig:
     diffusers_class_name: str | None = None
     diffusers_class_aliases: tuple[str, ...] = ()
     endpoint_restrictions: tuple[EndpointRestriction, ...] = ()
+    # ``module:function`` of a pipeline that serves ``/v1/realtime`` itself.
+    # Serving calls it once at startup with the chat serving object; it checks
+    # the deployment and returns the connection class the route then uses.
+    # None serves the generic realtime handler.
+    realtime_handler: str | None = None
     # Dotted path of the model's ``DuplexModelPlugin``. Online serving uses
     # DuplexOmni only when the deploy configuration selects session_mode: duplex.
     duplex_plugin: str | None = None

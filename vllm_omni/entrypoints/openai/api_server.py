@@ -8,6 +8,7 @@ and route bodies that have not yet moved to endpoint-owned modules."""
 import asyncio
 import copy
 import dataclasses
+import importlib
 import json
 import multiprocessing
 import multiprocessing.forkserver as forkserver
@@ -1170,6 +1171,21 @@ class _UnsupportedAnthropicMessages:
         return self._unsupported()
 
 
+def _pipeline_realtime_handler(chat: Any) -> Any | None:
+    """The /v1/realtime connection class of a pipeline that serves the route itself (PipelineConfig.realtime_handler),
+    chosen once at startup: the pipeline's factory checks the deployment there and may stop the server. None for
+    every other pipeline, of whose models nothing is imported."""
+    engine_client = getattr(chat, "engine_client", None)
+    pipeline = getattr(getattr(engine_client, "engine", None), "pipeline_config", None) or getattr(
+        engine_client, "pipeline_config", None
+    )
+    path = getattr(pipeline, "realtime_handler", None)
+    if not path:
+        return None
+    module, _, name = path.partition(":")
+    return getattr(importlib.import_module(module), name)(chat)
+
+
 async def omni_init_app_state(
     engine_client: EngineClient,
     state: State,
@@ -1615,6 +1631,8 @@ async def omni_init_app_state(
         )
         if has_ming3_chat and state.openai_serving_chat is not None:
             state.openai_serving_chat._ming3_speech_service = state.openai_serving_speech
+
+    state.pipeline_realtime_handler = _pipeline_realtime_handler(state.openai_serving_chat)
 
     # Warm up speech pipeline (CUDA Graph capture, torch.compile) so the first
     # real user request is fast instead of paying a 100s compilation tax.
@@ -2253,6 +2271,11 @@ async def realtime_websocket(websocket: WebSocket):
         from vllm_omni.entrypoints.openai.ming3_realtime import Ming3RealtimeConnection
 
         await Ming3RealtimeConnection(websocket, chat).handle_connection()
+        return
+
+    pipeline_handler = getattr(websocket.app.state, "pipeline_realtime_handler", None)
+    if chat is not None and pipeline_handler is not None:
+        await pipeline_handler(websocket, chat).handle_connection()
         return
 
     realtime_handler = getattr(websocket.app.state, "openai_realtime_handler", None)
