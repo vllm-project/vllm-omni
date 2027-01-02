@@ -899,8 +899,10 @@ class OmniServeCommand(CLISubcommand):
                 "Transport for the strict Ulysses all-to-all. 'auto' (default) uses the copy engine when the "
                 "Ulysses group is on one node with CUDA peer access between all GPUs, otherwise 'nccl'. "
                 "'copy_engine' uses CUDA copy engines on CUDA and TorchNPU on NPU. Only strict Ulysses layouts are "
-                "eligible. NPU currently requires --enforce-eager, pure Ulysses over all ranks in one HCCS domain, "
-                "TorchNPU NPUSHMEM and Triton-Ascend, with libshmem.so on LD_LIBRARY_PATH."
+                "eligible. NPU currently requires --enforce-eager, single-stream execution, and full-WORLD or "
+                "strictly ascending constant-stride Ulysses subgroups (ring_degree=1, pipeline_parallel_size=1, "
+                "data_parallel_size=1) in one HCCS domain with TorchNPU NPUSHMEM, Triton-Ascend, and cann-shmem or "
+                "libshmem.so on LD_LIBRARY_PATH; initial workspace allocation and teardown are lockstep across WORLD."
             ),
         )
         omni_config_group.add_argument(

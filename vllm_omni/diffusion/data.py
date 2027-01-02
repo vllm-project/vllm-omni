@@ -412,8 +412,10 @@ class DiffusionParallelConfig:
     """Transport for the strict Ulysses all-to-all: ``"auto"``, ``"nccl"`` or ``"copy_engine"``.
 
     On CUDA, ``"copy_engine"`` uses CE (copy engines) on a single node whose GPUs have CUDA peer access (NVLink or PCIe
-    P2P). On NPU it selects the eager, pure Ulysses implementation over WORLD in one HCCS domain, using TorchNPU's
-    NPUSHMEM allocator, Triton-Ascend and a symmetric-memory runtime; ``"auto"`` keeps NPU on its default exchange.
+    P2P). On NPU it selects the eager Triton/SHMEM implementation over full-WORLD or strictly ascending constant-stride
+    Ulysses subgroups (``CFG × Ulysses``, ``TP × Ulysses``, and ``Ulysses × AllGather-KV`` with ``ring_degree = 1``,
+    ``pipeline_parallel_size = 1``, and ``data_parallel_size = 1``) within one HCCS domain, using TorchNPU's NPUSHMEM
+    allocator, Triton-Ascend and a symmetric-memory runtime; ``"auto"`` keeps NPU on its default exchange.
 
     ``"auto"`` uses the copy engine when the Ulysses group is on one node with CUDA peer access between every pair of
     ranks and torch symmetric memory, and NCCL otherwise (and always with CUDA-graphed denoising).

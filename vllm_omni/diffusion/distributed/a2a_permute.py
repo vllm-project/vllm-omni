@@ -127,6 +127,8 @@ def validate_a2a_permute_config(
     ulysses_degree: int | None = None,
     ring_degree: int | None = None,
     allgather_degree: int | None = None,
+    pipeline_parallel_size: int | None = None,
+    data_parallel_size: int | None = None,
     scatter_idx: int | None = None,
     gather_idx: int | None = None,
 ) -> None:
@@ -142,15 +144,25 @@ def validate_a2a_permute_config(
         raise ValueError(
             "NPU ulysses_a2a_backend='copy_engine' currently requires enforce_eager=True (--enforce-eager)"
         )
+    if pipeline_parallel_size is not None and pipeline_parallel_size != 1:
+        raise ValueError(
+            "NPU ulysses_a2a_backend='copy_engine' requires pipeline_parallel_size = 1 "
+            "(NPUSHMEM symmetric allocation is WORLD-collective across stages)"
+        )
+    if data_parallel_size is not None and data_parallel_size != 1:
+        raise ValueError(
+            "NPU ulysses_a2a_backend='copy_engine' requires data_parallel_size = 1 "
+            "(NPUSHMEM symmetric allocation is WORLD-collective across replicas)"
+        )
     if (
         (ulysses_mode is not None and ulysses_mode != "strict")
         or (ulysses_degree is not None and ulysses_degree <= 1)
         or (ring_degree is not None and ring_degree != 1)
-        or (allgather_degree is not None and allgather_degree != 1)
+        or (allgather_degree is not None and allgather_degree < 1)
     ):
         raise ValueError(
-            "NPU ulysses_a2a_backend='copy_engine' requires strict, pure Ulysses with "
-            "ulysses_mode='strict', ulysses_degree > 1, ring_degree = 1 and allgather_degree = 1"
+            "NPU ulysses_a2a_backend='copy_engine' requires strict Ulysses without Ring "
+            "(ulysses_mode='strict', ulysses_degree > 1, ring_degree = 1, allgather_degree >= 1)"
         )
     if (scatter_idx is not None and scatter_idx != 2) or (gather_idx is not None and gather_idx != 1):
         raise ValueError("NPU ulysses_a2a_backend='copy_engine' requires scatter_idx=2, gather_idx=1")
