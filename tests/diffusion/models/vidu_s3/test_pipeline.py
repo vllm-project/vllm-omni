@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import wave
+import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1949,6 +1950,35 @@ def test_cuda_graph_clone_preserves_namedtuple_and_accepts_callable():
 
     graphed = GraphedForward(lambda *, x: x + 1, device=torch.device("cpu"))
     assert graphed.enabled is False
+
+
+def test_avatar_caption_kv_lifetime_on_prompt_change():
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import KV, ViduS3DenseBackbone
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarBackboneRequest
+
+    model = ViduS3DenseBackbone.__new__(ViduS3DenseBackbone)
+    torch.nn.Module.__init__(model)
+    model.device, model.dtype = torch.device("cpu"), torch.float32
+    model.c_embed = SimpleNamespace(y_proj=SimpleNamespace(in_features=4), y_embedding=torch.empty(8, 4))
+    model.prompt = torch.ones(3, 4)
+    model.caption_kv = (KV(torch.ones(3, 4), torch.ones(3, 4)),)
+    model._avatar_cond_cap_ref = model.caption_kv
+    old_key = weakref.ref(model.caption_kv[0].key)
+
+    request = ViduS3AvatarBackboneRequest()
+    caption, cached = model._prepare_avatar_caption(request, prefill=False)
+    assert caption is model.prompt and cached is model.caption_kv
+    del cached
+
+    with pytest.raises(ValueError, match="Mini prompt"):
+        model._prepare_avatar_caption(replace(request, prompt=torch.ones(2, 5)), prefill=False)
+    assert model.caption_kv[0].key is old_key()
+
+    prompt = torch.zeros(2, 4)
+    caption, cached = model._prepare_avatar_caption(replace(request, prompt=prompt), prefill=False)
+    assert torch.equal(caption, prompt) and not cached
+    assert model._avatar_cond_cap_ref is None
+    assert old_key() is None
 
 
 def test_avatar_attention_replicated_audio_and_static_kv_match_dynamic(tmp_path, monkeypatch):

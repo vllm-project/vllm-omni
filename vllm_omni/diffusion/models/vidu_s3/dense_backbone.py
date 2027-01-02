@@ -259,8 +259,7 @@ class ViduS3DenseBackbone(nn.Module):
                 raise RuntimeError("Mini Avatar requires a prefill before decode")
             chunk, frames, cache = self.chunk_index, BODY_FRAMES, self.cache
 
-        caption_kv = self.caption_kv if request.prompt is None else None
-        caption = self.prepare_caption(request, prefill)
+        caption, caption_kv = self._prepare_avatar_caption(request, prefill)
         dac, audio = self.prepare_audio(request, chunk)
         if len(request.references) > 3:
             raise ValueError("Mini accepts at most three references")
@@ -806,6 +805,15 @@ class ViduS3DenseBackbone(nn.Module):
         self.caption_kv: tuple[KV, ...] = ()
         self._avatar_cond_cap_ref = None
         self._active_prepared_kv = None
+
+    def _prepare_avatar_caption(
+        self, request: ViduS3AvatarBackboneRequest, prefill: bool
+    ) -> tuple[Tensor, tuple[KV, ...]]:
+        caption = self.prepare_caption(request, prefill)
+        if request.prompt is not None:
+            self.caption_kv = ()
+            self._avatar_cond_cap_ref = None
+        return caption, self.caption_kv
 
     def prepare_caption(
         self,
