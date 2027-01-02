@@ -53,7 +53,7 @@ opt_in_features: []
 variants:
   default:
     precision: bf16
-    vram_minimum_gb: 32
+    vram_minimum_gb: 48
     description: "MOSS-TTS 8B (MossTTSDelay) — flagship production TTS (reference run on 1x H100 80 GB)"
 
 compatible_strategies: []
@@ -89,9 +89,10 @@ guide: |
 
   ## Prerequisites
 
-  - **Hardware**: a single CUDA GPU. Reference run: 1x H100 80 GB — ~18 GB for
-    the 8B talker + ~8 GB for the codec decoder on the same device
-    (`gpu_memory_utilization: 0.85` in `moss_tts.yaml`).
+  - **Hardware**: a single CUDA GPU. Reference run: 1x H100 80 GB. GPU
+    memory on an A100 80 GB: ~44 GB at the peak, during startup. While serving,
+    ~22 GB for the 8B talker, ~7 GB for the codec decoder and ~8 GB for the
+    API server with the reference encoder.
   - **vLLM-Omni** targeting vLLM >= 0.22.
 
   ## Installation

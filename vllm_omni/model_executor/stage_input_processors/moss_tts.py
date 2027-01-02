@@ -115,123 +115,45 @@ def talker2codec(
 # ---------------------------------------------------------------------------
 
 
+def _delay_new_frames(snapshot: torch.Tensor | np.ndarray, start: int) -> np.ndarray:
+    """De-delay the audio frames from ``start`` on that the talker has completed.
+
+    Codebook ``q`` of frame ``t`` is sampled at row ``t + q``, so a frame is
+    complete once the talker has emitted ``n_vq - 1`` more rows.
+    """
+    rows = _raw_frames_np(snapshot[start:])
+    n_vq = rows.shape[1]
+    count = max(0, rows.shape[0] - n_vq + 1)
+    codebooks = np.arange(n_vq)
+    return rows[np.arange(count)[:, None] + codebooks, codebooks]
+
+
 def talker2codec_delay_async_chunk(
     transfer_manager: Any,
     multimodal_output: dict[str, Any] | None,
     request: Any,
     is_finished: bool = False,
 ) -> OmniPayloadStruct | None:
-    """Emit delay-patterned accumulated audio codes to Stage 1.
+    """Async processor for the delay-pattern MOSS-TTS variants.
 
-    State is maintained in ``transfer_manager`` keyed by request ID.
-    A chunk is forwarded to Stage 1 when either:
-      (a) ``is_finished`` is True (flush all remaining codes), or
-      (b) the accumulated frame count reaches ``chunk_frames`` (default 25).
-
-    Returns a dict compatible with the Stage-1 input format, or None to
-    signal "not enough data yet — wait for more frames".
+    Stage 0 emits every row sampled so far, shaped ``[T, n_vq]``. Newly
+    completed frames are de-delayed once, frames that are entirely padding
+    (text rows and gaps between audio segments) are dropped, and the rest is
+    chunked exactly like the raw Local/Realtime codec rows.
     """
-    req_id: str = str(getattr(request, "request_id", id(request)))
-    pooling_output = multimodal_output
+    req_id = _raw_request_id(request)
+    _init_raw_chunk_state(transfer_manager)
+    saved = transfer_manager.request_payload.setdefault(req_id, {})
+    pending_frames = transfer_manager.code_prompt_token_ids[req_id]
 
-    # Initialise per-request accumulation state
-    if not hasattr(transfer_manager, "_moss_tts_state"):
-        transfer_manager._moss_tts_state = {}
-    state = transfer_manager._moss_tts_state
+    snapshot = _raw_new_frames(multimodal_output)
+    if snapshot is not None:
+        done = saved.get("delay_frames", 0)
+        frames = _delay_new_frames(snapshot, done)
+        saved["delay_frames"] = done + frames.shape[0]
+        pending_frames.extend(frames[(frames != _MOSS_AUDIO_PAD_CODE).any(axis=1)])
 
-    if req_id not in state:
-        state[req_id] = {
-            "accumulated": None,  # (T_acc, NQ) tensor or None
-            "total_emitted": 0,
-        }
-    req_state = state[req_id]
-
-    # Extract new codes from this chunk. The talker emits the full per-request
-    # ``audio_codes["accumulated"]`` snapshot every step, so we only append the
-    # *new* tail rows (otherwise we'd duplicate history quadratically).
-    # ``pooling_output`` carries the unflattened OmniPayload at the top level
-    # (``codes.audio``), matching the qwen3_tts pattern.
-    if pooling_output is not None:
-        codes_dict = pooling_output.get("codes", {}) or {}
-        snapshot = codes_dict.get("audio")
-        if isinstance(snapshot, torch.Tensor) and snapshot.numel() > 0:
-            snapshot_cpu = snapshot.cpu()
-            prev_t = 0 if req_state["accumulated"] is None else int(req_state["accumulated"].shape[0])
-            new_rows = snapshot_cpu[prev_t:]
-            if new_rows.numel() > 0:
-                if req_state["accumulated"] is None:
-                    req_state["accumulated"] = new_rows
-                else:
-                    req_state["accumulated"] = torch.cat([req_state["accumulated"], new_rows], dim=0)
-
-    acc = req_state["accumulated"]
-    if acc is None or acc.numel() == 0:
-        if is_finished:
-            del state[req_id]
-        return None
-
-    # The MOSS audio tokenizer's causal decoder doesn't yet have left-context
-    # plumbing in this port, and a streaming chunk of 25 frames trips an
-    # internal patched-pretransform reshape on the first chunk. Until we wire
-    # left-context properly, accumulate all codes and emit only on finish.
-    chunk_frames: int = 1 << 30
-    left_context: int = 0
-
-    t_acc = int(acc.shape[0])
-    should_emit = is_finished or (t_acc - req_state["total_emitted"] >= chunk_frames)
-
-    if not should_emit:
-        return None
-
-    # Determine the slice to emit
-    emit_start = max(0, req_state["total_emitted"] - left_context)
-    chunk_codes = acc[emit_start:]  # (T_chunk, NQ)
-    req_state["total_emitted"] = t_acc
-
-    if is_finished:
-        del state[req_id]
-
-    # Mirror upstream ``MossTTSDelayProcessor._parse_audio_codes``: the delay
-    # talker samples codes in a delay pattern (a row is emitted every step, but
-    # only the slot ``i == arange < audio_lengths`` carries a real code; the
-    # rest is ``audio_pad_code``). Before sending to the codec we must
-    #   1. de-delay   ``(T+nq-1, nq)`` → ``(T, nq)``
-    #   2. drop rows that are entirely pad (separators between audio segments,
-    #      and the leading text-mode rows that precede the first audio_start).
-    chunk_codes_long = chunk_codes.to(torch.long).cpu().contiguous()  # (T_chunk, NQ)
-    nq = int(chunk_codes_long.shape[1])
-    t_chunk = int(chunk_codes_long.shape[0])
-    audio_pad_code = 1024  # MOSS-TTS audio_pad_code; same value across variants.
-
-    if t_chunk > nq:
-        de_delayed = chunk_codes_long.new_zeros((t_chunk - nq + 1, nq))
-        for i in range(nq):
-            de_delayed[:, i] = chunk_codes_long[i : i + de_delayed.shape[0], i]
-    else:
-        de_delayed = chunk_codes_long.new_zeros((0, nq))
-
-    if de_delayed.shape[0] > 0:
-        is_pad = (de_delayed == audio_pad_code).all(dim=1)
-        non_pad = ~is_pad
-        if bool(non_pad.any()):
-            de_delayed = de_delayed[non_pad]
-        else:
-            de_delayed = de_delayed.new_zeros((0, nq))
-
-    if de_delayed.shape[0] == 0:
-        # Nothing left after filtering — emit silence sentinel so the codec
-        # request still completes cleanly.
-        codec_flat: list[int] = []
-    else:
-        codec_flat = de_delayed.transpose(0, 1).contiguous().reshape(-1).tolist()
-
-    return OmniPayloadStruct(
-        codes=CodesStruct(audio=codec_flat),
-        meta=MetaStruct(
-            left_context_size=left_context,
-            finished=torch.tensor(bool(is_finished), dtype=torch.bool),
-        ),
-    )
+    return _raw_emit_chunk(transfer_manager, req_id, pending_frames, is_finished, _raw_chunk_config(transfer_manager))
 
 
 def _raw_request_id(request: Any) -> str:

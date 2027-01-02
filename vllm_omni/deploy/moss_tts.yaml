@@ -13,6 +13,7 @@ connectors:
       connector_get_max_wait_first_chunk: 3000
       connector_get_max_wait: 300
       codec_chunk_frames: 25
+      codec_chunk_ramp: [4, 8, 16, 25]
       codec_left_context_frames: 0
       decode_cudagraph_capture_sizes: [4, 8, 16, 25, 32, 50, 64, 100, 128, 200, 256]
 
@@ -20,6 +21,7 @@ stages:
   - stage_id: 0
     max_num_seqs: 4
     gpu_memory_utilization: 0.85
+    kv_cache_memory_bytes: 3221225472
     enable_prefix_caching: false
     async_scheduling: true
     max_num_batched_tokens: 4096
@@ -37,7 +39,7 @@ stages:
       stop_token_ids: [151645]  # <|im_end|> — terminates the talker AR loop
 
   - stage_id: 1
-    max_num_seqs: 1
+    max_num_seqs: 4
     gpu_memory_utilization: 0.12
     enforce_eager: false
     enable_prefix_caching: false
