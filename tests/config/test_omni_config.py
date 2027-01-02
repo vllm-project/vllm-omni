@@ -3926,8 +3926,10 @@ def test_structured_diffusion_stage_rejects_explicit_shared_engine_field(field_n
 
 
 def test_mps_is_explicit_only_in_experimental_single_gpu_profile():
-    assert not load_deploy_config(_DEPLOY_DIR / "qwen3_tts.yaml").cuda_mps
-    deploy = load_deploy_config(_DEPLOY_DIR / "qwen3_tts_high_concurrency_single_gpu.yaml")
+    assert not _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "qwen3_tts.yaml"), platform="cuda").cuda_mps
+    deploy = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "qwen3_tts_high_concurrency_single_gpu.yaml"), platform="cuda"
+    )
     assert deploy.cuda_mps
     pipeline = _resolve_pipeline_or_skip("qwen3_tts")
     stages = merge_pipeline_deploy(pipeline, deploy)

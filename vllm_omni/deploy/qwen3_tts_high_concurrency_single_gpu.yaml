@@ -2,7 +2,7 @@
 # Optimizations: frame-local predictor KV, fused sampling, time-major codec
 # convolutions, eager residual prediction and first-frame delivery; B1-B8 codec
 # graphs, FULL Talker graphs and 128 Talker slots. Floating-point results differ:
-# validate audio quality for your workload. Ordinary profiles do not enable MPS.
+# validate audio quality for your workload.
 # cuda_mps starts one private NVIDIA MPS daemon shared by this pipeline's stages
 # and stops it after they exit. An existing CUDA_MPS_PIPE_DIRECTORY is reused
 # without taking ownership. Requires nvidia-cuda-mps-control on PATH.
