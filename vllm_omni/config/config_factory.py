@@ -286,6 +286,10 @@ class StageConfigFactory:
             trust_remote_code=trust_remote_code,
             revision=revision,
         )
+        # The published Soprano checkpoint declares plain Qwen3 metadata.
+        # Match only its exact repo ID, never an arbitrary Qwen3 path or alias.
+        if model_type == "qwen3" and model == "ekwek/Soprano-1.1-80M":
+            return "soprano"
         if model_type == "vla" and _looks_like_dreamzero(model, revision=revision):
             model_type = "dreamzero"
         return model_type

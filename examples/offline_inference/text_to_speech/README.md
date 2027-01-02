@@ -30,7 +30,7 @@ list of supported architectures across all modalities, see
 | Miso TTS | `MisoLabs/MisoTTS` | 2 (talker + Mimi) | — (speaker id) | ✓ | multi-speaker ids | 24 kHz |
 | OmniVoice | `k2-fsa/OmniVoice` | 2 (gen + dec) | ✓ | — | voice design, language hint | 24 kHz |
 | Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-{CustomVoice,VoiceDesign,Base}` | 2 (talker + code2wav) | ✓ (Base) | ✓ | 3 task variants | 24 kHz |
-| Soprano-1.1-80M | `ekwek/Soprano-1.1-80M` | 2 (native AR + decoder) | — | ✓ (online) | English fixed voice, eager FP32; explicit deploy | 32 kHz |
+| Soprano-1.1-80M | `ekwek/Soprano-1.1-80M` | 2 (native AR + decoder) | — | ✓ (online) | English fixed voice, eager FP32; explicit deploy for local copies | 32 kHz |
 | VibeVoice-1.5B | `vibevoice/VibeVoice-1.5B-hf` | 1 (LLM_AR, eager) | ✓ (optional) | — | requires the retired V1 runner | 24 kHz |
 | VoxCPM2 | `openbmb/VoxCPM2` | single (native AR) | ✓ | ✓ (online) | continuation | 48 kHz |
 | IndexTTS-2 | `IndexTeam/IndexTTS-2` | 2 (AR talker + S2Mel DiT + BigVGAN) | ✓ (required) | — | emotion control (`--emo-audio`, `--emo-text`, `--emo-vector`) | 22.05 kHz |

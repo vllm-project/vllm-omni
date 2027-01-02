@@ -770,6 +770,35 @@ class TestPipelineDiscovery:
         assert p.hf_architectures == ("SomeCollidingArch",)
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["default", "explicit-streaming"])
+def test_soprano_checkpoint_deploy_selection(streaming):
+    # Soprano uses unmodified Qwen3 metadata, not a dedicated HF architecture.
+    config = PretrainedConfig(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
+    deploy = get_deploy_config_path("soprano_streaming.yaml") if streaming else None
+    with (
+        patch.object(StageConfigFactory, "get_hf_config", return_value=config),
+        patch.object(config_factory_module, "get_hf_file_to_dict", return_value=None),
+    ):
+        resolved = resolve_omni_config(
+            "ekwek/Soprano-1.1-80M",
+            trust_remote_code=False,
+            deploy_config_path=deploy,
+            cli_overrides={},
+            stage_overrides=None,
+            strategy_config_path=None,
+        )
+        assert StageConfigFactory.get_pipeline_config("other/Soprano-1.1-80M", False) is None
+
+    assert resolved.pipeline_config is OMNI_PIPELINES["soprano"]
+    assert Path(resolved.config_path).name == ("soprano_streaming.yaml" if streaming else "soprano.yaml")
+    assert [stage.model_arch for stage in resolved.pipeline_config.stages] == [
+        "SopranoForCausalLM",
+        "SopranoDecoderForGeneration",
+    ]
+    assert resolved.stage_by_id(0).connector_config.async_chunk is streaming
+    assert resolved.stage_by_id(0).scheduler_config.max_num_seqs == 1
+
+
 class TestModelIndexDiscovery:
     """A shared HF model type must not hide a specific Diffusers pipeline."""
 

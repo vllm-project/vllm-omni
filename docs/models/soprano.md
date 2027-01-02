@@ -14,10 +14,11 @@ Shared entrypoints are documented in the [offline TTS hub](../user_guide/example
 
 ## Production contracts
 
-- The unmodified checkpoint has ordinary Qwen3 metadata. Explicit
-  `--deploy-config vllm_omni/deploy/soprano.yaml` selects complete WAV;
-  `soprano_streaming.yaml` adds async PCM/WAV and SSE. The served model alias
-  names the API endpoint model; it does not identify the pipeline.
+- The exact model ID `ekwek/Soprano-1.1-80M` selects `soprano.yaml` for
+  complete WAV by default. For a local copy, pass the profile explicitly
+  because the checkpoint reports ordinary Qwen3 metadata. For streaming,
+  select `soprano_streaming.yaml` explicitly. The served model alias does
+  not select a pipeline.
 - Set `TRITON_F32_DEFAULT=ieee` before Python starts. Both packaged profiles
   use eager FP32, Model Runner V2, one sequence per stage on GPU0, a 64 MiB AR KV
   cache, no CUDA graph pool, no prefix caching and no chunked prefill.

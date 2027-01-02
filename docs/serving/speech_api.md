@@ -8,7 +8,7 @@ vLLM-Omni provides an OpenAI-compatible API for text-to-speech (TTS) generation.
 - **Voxtral TTS** (`mistralai/Voxtral-4B-TTS-2603`) -- AR + FlowMatching TTS with preset voices. Output: 24 kHz.
 - **CosyVoice3** (`FunAudioLLM/Fun-CosyVoice3-0.5B-2512`) -- 2-stage talker + flow-matching code2wav. Voice cloning via `ref_audio` + `ref_text` (no presets). Output: 24 kHz.
 - **Gepard-1.0** (`nineninesix/gepard-1.0`) -- single-stage native-AR TTS with a 22.05 kHz NanoCodec. Zero-shot default voice only.
-- **Soprano-1.1-80M** (`ekwek/Soprano-1.1-80M`) -- native eager FP32, English, one fixed voice, 32 kHz mono. Requires an explicit Soprano deploy pipeline; see [Soprano](#soprano-11-80m).
+- **Soprano-1.1-80M** (`ekwek/Soprano-1.1-80M`) -- native eager FP32, English, one fixed voice, 32 kHz mono. See [Soprano](#soprano-11-80m).
 
 See the [Supported Models](#supported-models) section below for the full list, including OmniVoice, VoxCPM2, MOSS-TTS-Nano, and Breeze-TTS-2.
 
@@ -1129,10 +1129,11 @@ The bundled config also sets `initial_codec_chunk_frames: 1`. This emits only th
 
 Use the [RTX 4090 Laptop recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ekwek/Soprano-1.1-80M-RTX4090-Laptop.md)
 for pinned weights, hardware, shared runner commands and qualification limits.
-`soprano.yaml` provides complete WAV; `soprano_streaming.yaml` adds incremental
-PCM/WAV bytes and SSE. Both require explicit `--deploy-config`; the checkpoint's
-ordinary Qwen3 architecture does not identify a speech pipeline. The JSON `model`
-must match `--served-model-name` when that alias is set.
+Set `TRITON_F32_DEFAULT=ieee` before launch. The exact model ID
+`ekwek/Soprano-1.1-80M` defaults to `soprano.yaml` for complete WAV.
+Use `--deploy-config vllm_omni/deploy/soprano_streaming.yaml` for incremental
+PCM/WAV bytes and SSE. For local copies select either profile explicitly.
+The JSON `model` must match `--served-model-name` when that alias is set.
 
 | Request field | Soprano contract |
 | --- | --- |

@@ -70,11 +70,11 @@ profiles, qualification scope and concurrency limitations.
 
 ## Common Quick Start
 
-Soprano requires explicit `--deploy-config` selection: see the
+For Soprano streaming or local copies, pass `--deploy-config`. See the
 [RTX 4090 Laptop recipe](../../../recipes/ekwek/Soprano-1.1-80M-RTX4090-Laptop.md#online-wav-raw-pcm-and-sse)
 for the validated shared server, WAV/PCM/SSE, playback and benchmark commands.
-Set the request `model` to the `--served-model-name` alias. The checkpoint's
-ordinary Qwen3 metadata does not automatically select a speech pipeline.
+Set the request `model` to the `--served-model-name` alias. The exact model ID
+`ekwek/Soprano-1.1-80M` defaults to complete WAV.
 
 Launch the server with the desired port. For multi-stage models, tune each
 stage's memory budget in the deploy YAML or via `--stage-overrides`.

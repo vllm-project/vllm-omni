@@ -23,9 +23,10 @@
 | Complete profile | `soprano.yaml`: two eager FP32 stages on GPU0, TP1, `max_num_seqs: 1` per stage |
 | Streaming profile | `soprano_streaming.yaml`: same topology, async handoff, default chunk size 4 |
 
-The original checkpoint identifies as ordinary Qwen3. **Always pass the explicit
-deploy YAML**; a checkpoint path or `--served-model-name soprano` alone does not
-select the Soprano pipeline. Do not edit `config.json` to imitate another model.
+The exact ID `ekwek/Soprano-1.1-80M` defaults to `soprano.yaml` in both
+`Omni` and `vllm serve --omni`. The local snapshot below needs an explicit
+profile because its metadata identifies only Qwen3. Use the streaming YAML
+explicitly for PCM/SSE. Do not edit `config.json` or rely on a served alias.
 
 ## References and attribution
 

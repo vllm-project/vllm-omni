@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Explicit-only Soprano pipeline: native AR -> continuous H -> FP32 audio."""
+"""Soprano pipeline: native AR -> continuous H -> FP32 audio."""
 
 from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType, StagePipelineConfig
 
