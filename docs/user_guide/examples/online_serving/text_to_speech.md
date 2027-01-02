@@ -873,6 +873,20 @@ python qwen3_tts/gradio_fastrtc_demo.py --api-base http://localhost:8000
 
 `qwen3_tts/batch_speech_client.py` issues many concurrent requests for throughput measurement.
 
+### INT8 speculative decoding
+
+`qwen3_tts_int8` is an opt-in Stage 0 Marlin W8A16 self-drafter for two-stage CUDA SM80+ deployments (`BF16` target weights, `FLASH_ATTN`, `async_scheduling: true`, `enable_prefix_caching: false`, and `VLLM_BATCH_INVARIANT=1`). The INT8 drafter proposes one 16-codebook frame and the BF16 Talker verifies all 16 codebooks with the request's seeded sampling stream, committing up to two frames per forward while preserving seeded output parity; pass an explicit `seed` in the request payload (unseeded or logprobs requests stay on single-step decoding).
+
+```bash
+VLLM_BATCH_INVARIANT=1 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni --port 8091 \
+    --deploy-config vllm_omni/deploy/qwen3_tts_int8.yaml
+
+curl -X POST http://localhost:8091/v1/audio/speech \
+    -H "Content-Type: application/json" \
+    -d '{"input":"Hello from speculative Qwen3-TTS.","voice":"vivian","seed":42}' \
+    --output spec_vivian.wav
+```
+
 ### Notes
 
 - Base voice cloning has uniproc-vs-mp tradeoffs depending on per-request reference audio cost; see the executor-backend section above.

@@ -34,12 +34,17 @@ def _pre_kernel(
     step_ptr,  # [n, H]
     last_ptr,  # int64 [n] out
     layer0_ptr,  # int64 [n] out
+    last_override_ptr,
     H: tl.constexpr,
     BH: tl.constexpr,
+    HAS_LAST_OVERRIDE: tl.constexpr,
 ):
     b = tl.program_id(0)
     row = tl.load(meta_ptr + b)
-    last = tl.load(qsl_ptr + row + 1).to(tl.int64) - 1
+    if HAS_LAST_OVERRIDE:
+        last = tl.load(last_override_ptr + b).to(tl.int64)
+    else:
+        last = tl.load(qsl_ptr + row + 1).to(tl.int64) - 1
     l0 = tl.load(sampled_ptr + row * s_stride).to(tl.int64)
     tl.store(ids_ptr + b, l0.to(ids_ptr.dtype.element_ty))
     tl.store(last_ptr + b, last)
@@ -122,13 +127,14 @@ def _post_kernel(
         tl.store(fa_ptr + last, scheduled.to(fa_ptr.dtype.element_ty))
 
 
-def eager_pre(meta, n, qsl, sampled, hidden, emb_w, ids, emb, mtp_hidden, step):
+def eager_pre(meta, n, qsl, sampled, hidden, emb_w, ids, emb, mtp_hidden, step, last_override=None):
     last = torch.empty(n, dtype=torch.long, device=hidden.device)
     layer0 = torch.empty(n, dtype=torch.long, device=hidden.device)
     H = hidden.shape[-1]
     _pre_kernel[(n,)](
         meta, n, qsl, sampled, sampled.stride(0), hidden, emb_w, ids, emb, mtp_hidden, step, last, layer0,
-        H=H, BH=min(1024, triton.next_power_of_2(H)),
+        last_override if last_override is not None else last,
+        H=H, BH=min(1024, triton.next_power_of_2(H)), HAS_LAST_OVERRIDE=last_override is not None,
     )  # fmt: skip
     return last, layer0
 

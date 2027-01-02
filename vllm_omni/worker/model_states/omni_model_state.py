@@ -127,6 +127,7 @@ class OmniModelState(DefaultModelState):
     _supports_prefill_token_mask = False
     _forward_metadata_names: frozenset[str] | None = None
     _preprocess_error: tuple[torch.Tensor, dict[str, str]] | None = None
+    audio_speculator: Any = None
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> RequestLifecycleUpdate | None:
         """Translate model-specific scheduling metadata without accessing the runner."""
@@ -248,6 +249,11 @@ class OmniModelState(DefaultModelState):
             model.eager_frames_active = True
             logger.info("Eager Talker-MTP frames enabled")
 
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: Any) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.audio_speculator is not None:
+            self.audio_speculator.bind_kv_cache(kv_cache_config, block_tables)
+
     def set_first_audio_sink(self, sink: Any) -> None:
         self._mtp_state.set_first_audio_sink(sink)
 
@@ -272,10 +278,19 @@ class OmniModelState(DefaultModelState):
         mtp_batch_descriptor_dispatcher: Callable[[int], Any] | None = None,
     ) -> None:
         if self._has_mtp and multimodal_outputs:
+            tokens_for_mtp = sampled_token_ids
+            if self.audio_speculator is not None:
+                handled = self.audio_speculator.consume_post_sample(
+                    self._mtp_state,
+                    input_batch,
+                    multimodal_outputs,
+                )
+                if handled:
+                    tokens_for_mtp = sampled_token_ids.reshape(input_batch.num_reqs, -1)[:, :1]
             self._mtp_state.post_sample(
                 input_batch,
                 text_hidden,
-                sampled_token_ids,
+                tokens_for_mtp,
                 multimodal_outputs,
                 mtp_batch_descriptor_dispatcher,
             )
@@ -404,6 +419,8 @@ class OmniModelState(DefaultModelState):
             return
         req_id = self.intermediate_buffer.buffers[req_index].get("req_id")
         if req_id is not None:
+            if self.audio_speculator is not None:
+                self.audio_speculator.release_request(req_id)
             self._mtp_state.release_request(req_id, req_index)
         self.intermediate_buffer.remove_request(req_index)
 
@@ -754,7 +771,10 @@ class OmniModelState(DefaultModelState):
             # preprocessing; otherwise decode reuses embeddings left by the
             # previous step at the same static address.
             num_active_tokens = int(getattr(input_batch, "num_tokens", input_ids.shape[0]))
-            token_embeds = self.model.embed_input_ids(input_ids[:num_active_tokens])
+            active_ids = input_ids[:num_active_tokens]
+            if getattr(input_batch, "num_draft_tokens", 0) > 0:
+                active_ids = active_ids.clamp_min(0)
+            token_embeds = self.model.embed_input_ids(active_ids)
             embeds[:num_active_tokens].copy_(token_embeds)
 
         gpu_keys: set[str] = getattr(self.model, "gpu_resident_buffer_keys", set())
@@ -763,20 +783,45 @@ class OmniModelState(DefaultModelState):
 
         req_indices = np.asarray(input_batch.idx_mapping_np[: input_batch.num_reqs]).tolist()
         self._stage_batched_preprocess_inputs(req_indices, embeds.device)
+        spec_handled_rows: set[int] = set()
+        if self.audio_speculator is not None and getattr(input_batch, "num_draft_tokens", 0) > 0:
+            spec_handled_rows = self.audio_speculator.prepare_inputs(
+                self,
+                input_batch,
+                input_ids,
+                embeds,
+                req_states,
+                mtp_batch_descriptor_dispatcher,
+            )
 
         preprocess_entries: list[tuple[int, int, int, int, dict[str, Any], bool]] = []
         settled = self._mtp_state.settled if self._has_mtp else None
         settled_rows: list[tuple[int, int, int, str]] = []
         replay_rows: list[tuple[int, int, str, bool]] = []
+        replay_last_tokens: list[int] = []
         # Declared identity decode has no per-row updates or hook work.
         skip_decode_rows = self._decode_preprocess_is_identity and not self._has_mtp
-        is_prefilling_np = getattr(input_batch, "is_prefilling_np", None) if skip_decode_rows else None
+        has_draft_tokens = getattr(input_batch, "num_draft_tokens", 0) > 0
+        drafts_per_req = (
+            getattr(input_batch, "num_draft_tokens_per_req", None)
+            if self.audio_speculator is not None and has_draft_tokens
+            else None
+        )
+        batch_prefill_flags = getattr(input_batch, "is_prefilling_np", None)
+        is_prefilling_np = batch_prefill_flags if skip_decode_rows else None
         rows: Iterable[tuple[int, int]] = enumerate(req_indices)
-        if settled is not None and is_prefilling_np is None and not self._mtp_state.has_pending_replay():
+        if (
+            settled is not None
+            and is_prefilling_np is None
+            and not self._mtp_state.has_pending_replay()
+            and not has_draft_tokens
+        ):
             split = self._split_settled_rows(input_batch, req_indices, settled)
             if split is not None:
                 settled_rows, rows = split
         for i, req_idx in rows:
+            if i in spec_handled_rows:
+                continue
             if is_prefilling_np is not None and not is_prefilling_np[i]:
                 continue
             buf = self.intermediate_buffer.buffers[req_idx]
@@ -784,22 +829,28 @@ class OmniModelState(DefaultModelState):
                 continue
             start = int(input_batch.query_start_loc_np[i])
             n_tok = int(input_batch.num_scheduled_tokens[i])
+            n_eff = n_tok
+            if drafts_per_req is not None and not (batch_prefill_flags is not None and bool(batch_prefill_flags[i])):
+                n_eff = max(1, n_tok - int(drafts_per_req[i]))
+            has_stream_decoder = getattr(self.model, "stream_decoder", None) is not None
             if (
                 self._has_mtp
-                # Only the Qwen3-TTS Talker has an in-Talker streaming codec.
-                and getattr(self.model, "stream_decoder", None) is not None
+                and (has_stream_decoder or self.audio_speculator is not None)
                 and self._mtp_state.replay_inputs(
                     buf["req_id"],
                     req_idx,
                     int(input_batch.num_computed_tokens_np[i]),
-                    input_ids[start : start + n_tok],
-                    embeds[start : start + n_tok],
+                    input_ids[start : start + n_eff],
+                    embeds[start : start + n_eff],
                 )
             ):
-                if input_batch.num_computed_prefill_tokens_np[i] + n_tok >= input_batch.prefill_len_np[i]:
+                if input_batch.num_computed_prefill_tokens_np[i] + n_eff >= input_batch.prefill_len_np[i]:
                     replay_rows.append((i, req_idx, buf["req_id"], True))
+                    replay_last_tokens.append(start + n_eff - 1)
+                    if not has_stream_decoder:
+                        self._mtp_state._restore_audio.pop(buf["req_id"], None)
                 continue
-            if settled is not None and n_tok == 1 and settled[req_idx] == buf["req_id"]:
+            if settled is not None and n_eff == 1 and settled[req_idx] == buf["req_id"]:
                 settled_rows.append((i, req_idx, start, buf["req_id"]))
                 continue
             if is_warmup_request(buf["req_id"]):
@@ -834,24 +885,36 @@ class OmniModelState(DefaultModelState):
             is_prefill = (
                 int(num_computed_tokens) < int(prompt_len)
                 if prompt_len is not None and num_computed_tokens is not None
-                else n_tok > 1
+                else n_eff > 1
             )
-            preprocess_entries.append((i, req_idx, start, n_tok, info, is_prefill))
+            preprocess_entries.append((i, req_idx, start, n_eff, info, is_prefill))
 
         if self._has_mtp:
+            kept_preprocess = [
+                (i, req_idx, start, n_eff, info, is_prefill)
+                for i, req_idx, start, n_eff, info, is_prefill in preprocess_entries
+                if not is_prefill
+                or int(info.get("_omni_num_computed_tokens", 0)) + n_eff >= int(info.get("_omni_prompt_len", 0))
+            ]
+            frame_entries = (
+                [
+                    (i, req_idx, str(info["req_id"]), is_prefill)
+                    for i, req_idx, _s, _n, info, is_prefill in kept_preprocess
+                ]
+                + [(i, req_idx, str(req_id), False) for i, req_idx, _start, req_id in settled_rows]
+                + replay_rows
+            )
+            frame_last_tokens = (
+                [start + n_eff - 1 for _i, _req_idx, start, n_eff, _info, _p in kept_preprocess]
+                + [start for _i, _req_idx, start, _req_id in settled_rows]
+                + replay_last_tokens
+                if drafts_per_req is not None
+                else None
+            )
             # Rows whose sample is kept this step: decode, or the final prefill chunk.
             self._mtp_state.recorded = (
                 input_batch,
-                FrameBatch(
-                    [
-                        (i, req_idx, str(info["req_id"]), is_prefill)
-                        for i, req_idx, _start, n_tok, info, is_prefill in preprocess_entries
-                        if not is_prefill
-                        or int(info.get("_omni_num_computed_tokens", 0)) + n_tok >= int(info.get("_omni_prompt_len", 0))
-                    ]
-                    + [(i, req_idx, str(req_id), False) for i, req_idx, _start, req_id in settled_rows]
-                    + replay_rows
-                ),
+                FrameBatch(frame_entries, last_tokens=frame_last_tokens),
                 input_ids,
             )
 
@@ -1022,7 +1085,7 @@ class OmniModelState(DefaultModelState):
             )
 
         if self._has_mtp:
-            self._mtp_state.record_inputs(input_batch, embeds)
+            self._mtp_state.record_inputs(input_batch, embeds, spec_handled_rows=spec_handled_rows)
 
     @staticmethod
     def _sample_keep_mask(input_batch: InputBatch) -> np.ndarray:

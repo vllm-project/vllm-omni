@@ -773,6 +773,7 @@ Select one of these deployment profiles:
 | `qwen3_tts_high_concurrency_b4.yaml` | V2 | B1, B2, B3, B4 | Experimental throughput / buffered playback |
 | `qwen3_tts_high_concurrency_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
 | `qwen3_tts_high_concurrency.yaml` | V2 (default) | Existing defaults | Original high-concurrency tuning |
+| `qwen3_tts_int8.yaml` | V2 | B1 | Opt-in two-stage Marlin W8A16 Talker self-drafting on CUDA SM80+ (`VLLM_BATCH_INVARIANT=1`; requires request `seed`) |
 | `qwen3_tts_fused_single_gpu.yaml` | V2 | N/A (in-Talker decoder) | Opt-in single-stage CUDA pipeline on one GPU |
 
 Use `qwen3_tts.yaml` for the default V2 deployment on CUDA, ROCm, NPU and XPU.

@@ -1259,12 +1259,20 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             )
         return buf[:rows]
 
+    def _uses_int8_speculator(self) -> bool:
+        spec_cfg = getattr(getattr(self, "vllm_config", None), "speculative_config", None)
+        if spec_cfg is None:
+            return False
+        from vllm_omni.model_executor.models.qwen3_tts.spec_config import QWEN3_TTS_SPEC_METHOD
+
+        return getattr(spec_cfg, "method", None) == QWEN3_TTS_SPEC_METHOD
+
     def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, None] | None:
         """Sample the Talker's codec row in one kernel (see :mod:`talker_sampler`)."""
         from vllm_omni.model_executor.models.qwen3_tts.talker_sampler import Qwen3TTSTalkerSampler
 
         wrapped = Qwen3TTSTalkerSampler(sampler, self)
-        return (wrapped, None) if wrapped.enabled else None
+        return (wrapped, None) if (wrapped.enabled or self._uses_int8_speculator()) else None
 
     def postprocess(self, hidden_states: torch.Tensor, **_: Any) -> dict[str, Any]:
         # Keep the last token hidden for the next decode step's code predictor.
