@@ -4,11 +4,12 @@
 import copy
 import math
 import pprint
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, TypeAlias, TypeVar, cast
 
 import msgspec
+import numpy as np
 import torch
 from typing_extensions import NotRequired, TypedDict
 from vllm.inputs import EmbedsPrompt, PromptType, TextPrompt, TokensPrompt
@@ -470,7 +471,19 @@ class OmniDiffusionSamplingParams:
             known = set(cls.__dataclass_fields__)
             mapped = {k: extra.pop(k) for k in list(extra) if k in known}
             if extra:
-                mapped["extra_args"] = extra
+                existing_extra = mapped.get("extra_args")
+                if existing_extra is None:
+                    mapped["extra_args"] = extra
+                elif isinstance(existing_extra, Mapping):
+                    for key, value in extra.items():
+                        if key in existing_extra and not _extra_args_values_equal(existing_extra[key], value):
+                            raise ValueError(f"conflicting {key!r} values in extra_args")
+                    mapped["extra_args"] = {**existing_extra, **extra}
+                else:
+                    raise TypeError(
+                        "extra_args must be a mapping when merging additional unknown extra_args, "
+                        f"got {type(existing_extra).__name__!r}."
+                    )
             seed = getattr(params, "seed", None)
             if seed is not None:
                 mapped.setdefault("seed", seed)
@@ -494,6 +507,100 @@ class OmniDiffusionSamplingParams:
         elif lora_request is not None and not isinstance(lora_request, LoRARequest):
             params["lora_request"] = msgspec.convert(lora_request, LoRARequest)
         return cls(**params)
+
+
+def _mapping_contains_matching_key(mapping: Mapping[Any, Any], key: Any) -> bool:
+    """Check whether ``mapping`` contains ``key`` without conflating bool and numeric keys."""
+    if key not in mapping:
+        return False
+    if isinstance(key, (str, bytes, type(None), torch.Tensor, np.ndarray)):
+        return True
+    try:
+        matches_bool = key in (True, False)
+    except Exception:
+        return True
+    if not matches_bool:
+        return True
+    key_is_bool = isinstance(key, bool)
+    for candidate in mapping:
+        if isinstance(candidate, (torch.Tensor, np.ndarray)):
+            continue
+        try:
+            is_equal = bool(candidate == key)
+        except Exception:
+            continue
+        if is_equal and isinstance(candidate, bool) == key_is_bool:
+            return True
+    return False
+
+
+def _extra_args_values_equal(existing_val: Any, value: Any) -> bool:
+    """Compare duplicate ``extra_args`` values safely without evaluating tensors/arrays as bool."""
+    if isinstance(existing_val, bool) != isinstance(value, bool):
+        return False
+    if existing_val is value:
+        return True
+    existing_is_tensor = isinstance(existing_val, torch.Tensor)
+    value_is_tensor = isinstance(value, torch.Tensor)
+    if existing_is_tensor or value_is_tensor:
+        if not (existing_is_tensor and value_is_tensor):
+            return False
+        if (
+            existing_val.is_nested
+            or value.is_nested
+            or existing_val.is_meta
+            or value.is_meta
+            or existing_val.layout != torch.strided
+            or value.layout != torch.strided
+            or existing_val.shape != value.shape
+            or existing_val.dtype != value.dtype
+            or existing_val.device != value.device
+        ):
+            return False
+        return bool(torch.equal(existing_val, value))
+    existing_is_array = isinstance(existing_val, np.ndarray)
+    value_is_array = isinstance(value, np.ndarray)
+    if existing_is_array or value_is_array:
+        if not (existing_is_array and value_is_array):
+            return False
+        if existing_val.shape != value.shape or existing_val.dtype != value.dtype:
+            return False
+        return bool(np.array_equal(existing_val, value))
+    existing_is_mapping = isinstance(existing_val, Mapping)
+    value_is_mapping = isinstance(value, Mapping)
+    if existing_is_mapping or value_is_mapping:
+        if not (existing_is_mapping and value_is_mapping):
+            return False
+        if len(existing_val) != len(value):
+            return False
+        for key, existing_item in existing_val.items():
+            if not _mapping_contains_matching_key(value, key):
+                return False
+            if not _extra_args_values_equal(existing_item, value[key]):
+                return False
+        return True
+    existing_is_list = isinstance(existing_val, list)
+    value_is_list = isinstance(value, list)
+    if existing_is_list or value_is_list:
+        if not (existing_is_list and value_is_list):
+            return False
+        if len(existing_val) != len(value):
+            return False
+        return all(_extra_args_values_equal(a, b) for a, b in zip(existing_val, value))
+    existing_is_tuple = isinstance(existing_val, tuple)
+    value_is_tuple = isinstance(value, tuple)
+    if existing_is_tuple or value_is_tuple:
+        if not (existing_is_tuple and value_is_tuple):
+            return False
+        existing_is_namedtuple = hasattr(existing_val, "_fields")
+        if existing_is_namedtuple != hasattr(value, "_fields"):
+            return False
+        if existing_is_namedtuple and type(existing_val) is not type(value):
+            return False
+        if len(existing_val) != len(value):
+            return False
+        return all(_extra_args_values_equal(a, b) for a, b in zip(existing_val, value))
+    return bool(existing_val == value)
 
 
 # Request schedule fields that extra_args may carry, with the parser for each.
