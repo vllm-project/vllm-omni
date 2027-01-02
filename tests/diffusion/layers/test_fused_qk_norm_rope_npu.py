@@ -215,6 +215,9 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
         return outputs
 
     monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    # The production guard also requires NPU tensors (issue #12971); the CPU
+    # tensors here only stand in for real NPU ones.
+    monkeypatch.setattr(fused, "_eagle_device_supported", lambda qkv: True)
     monkeypatch.setattr(fused, "fused_qk_norm_rope", Mock(side_effect=AssertionError("unexpected fallback")))
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
 
@@ -232,6 +235,11 @@ def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> N
     qkv, q_weight, k_weight, rope_table = _packed_inputs()
     q, k, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
     monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: is_npu)
+    if is_npu:
+        # The production device guard would short-circuit the import before
+        # the missing-Eagle ImportError path is hit; the CPU tensors here only
+        # stand in for real NPU ones.
+        monkeypatch.setattr(fused, "_eagle_device_supported", lambda qkv: True)
     eagle = Mock(side_effect=AssertionError("unexpected Eagle invocation"))
     module = None if is_npu else types.SimpleNamespace(eagle_split_norm_rope_concat=eagle)
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", module)
@@ -246,6 +254,32 @@ def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> N
     assert q_raw.data_ptr() == qkv.data_ptr()
     torch.testing.assert_close(q_raw, q, atol=0, rtol=0)
     torch.testing.assert_close(k_raw, k, atol=0, rtol=0)
+
+
+@pytest.mark.cpu
+def test_packed_qkv_cpu_tensors_fall_back_on_npu_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #12971: CPU tensors must reach the torch fallback even on an NPU host.
+
+    The Eagle op only registers a PrivateUse1 kernel, so routing CPU tensors
+    into it on an NPU host raised NotImplementedError.
+    """
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    qkv, q_weight, k_weight, rope_table = _packed_inputs()
+    q, k, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
+
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    eagle = Mock(side_effect=AssertionError("unexpected Eagle invocation"))
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
+
+    q_out, k_out, v_out, q_raw, k_raw = _run_packed(qkv, q_weight, k_weight, rope_table)
+
+    expected_q, expected_k = _reference(q, k, q_weight, k_weight, rope_table)
+    torch.testing.assert_close(q_out, expected_q, atol=0, rtol=0)
+    torch.testing.assert_close(k_out, expected_k, atol=0, rtol=0)
+    torch.testing.assert_close(v_out, v, atol=0, rtol=0)
+    assert q_raw is not None and k_raw is not None
+    assert q_raw.data_ptr() == qkv.data_ptr()
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
