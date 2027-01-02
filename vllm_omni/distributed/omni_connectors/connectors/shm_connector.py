@@ -118,6 +118,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._wake_closed = False
         self._visibility_path: str | None = None
         self._visibility_error: str | None = None
+        self._peer_visibility_files: dict[int, str] = {}
         self._publish_visibility()
         self._atomic_dir: str | None = None
         self._scope_fd: int | None = None
@@ -215,12 +216,22 @@ class SharedMemoryConnector(OmniConnectorBase):
             return True
         if own < 0:
             return True
+        cached_path = self._peer_visibility_files.get(stage)
+        if cached_path is not None and os.path.exists(cached_path):
+            return True
+        directory = self._visibility_directory()
         try:
-            names = os.listdir(self._visibility_directory())
+            names = os.listdir(directory)
         except FileNotFoundError:
+            self._peer_visibility_files.pop(stage, None)
             return False
         prefix = f"{stage}_"
-        return any(name.startswith(prefix) for name in names)
+        for name in names:
+            if name.startswith(prefix):
+                self._peer_visibility_files[stage] = f"{directory}/{name}"
+                return True
+        self._peer_visibility_files.pop(stage, None)
+        return False
 
     def _drop_visibility(self) -> None:
         path = self._visibility_path

@@ -93,17 +93,29 @@ class OmniMsgpackEncoder:
             "RequestOutput, and standard Python types (dict, list, str, int, float, bool, None, bytes)."
         )
 
+    _DTYPE_STR_CACHE: dict[torch.dtype, str] = {}
+
     def _encode_tensor(self, tensor: torch.Tensor) -> dict[str, Any]:
         """Encode torch.Tensor to dict."""
         # Flatten: a contiguous tensor can still have a non-unit last stride
         # beside a size-1 dimension, which view(uint8) rejects. This also
         # covers 0-d tensors; decode restores the shape.
-        t = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+        t = tensor.detach() if tensor.requires_grad else tensor
+        if t.device.type != "cpu":
+            t = t.cpu()
+        if not t.is_contiguous():
+            t = t.contiguous()
+        if t.ndim != 1:
+            t = t.reshape(-1)
+        dtype_str = self._DTYPE_STR_CACHE.get(tensor.dtype)
+        if dtype_str is None:
+            dtype_str = str(tensor.dtype).removeprefix("torch.")
+            self._DTYPE_STR_CACHE[tensor.dtype] = dtype_str
         return {
             _TENSOR_MARKER: True,
-            "dtype": str(tensor.dtype).removeprefix("torch."),
+            "dtype": dtype_str,
             "shape": list(tensor.shape),
-            "data": memoryview(t.numpy()),
+            "data": memoryview(t.view(torch.uint8).numpy()),
         }
 
     def _encode_ndarray(self, arr: np.ndarray) -> dict[str, Any]:

@@ -127,9 +127,9 @@ def _extract_last_frame(multimodal_output: OmniPayload | dict[str, Any]) -> torc
         frame = audio_codes[-1]
         if frame.numel() == 0:
             return None
-        return frame.to(torch.long).reshape(-1)
+        return frame if frame.dtype == torch.long else frame.to(torch.long)
     if audio_codes.ndim == 1:
-        return audio_codes.to(torch.long).reshape(-1)
+        return audio_codes if audio_codes.dtype == torch.long else audio_codes.to(torch.long)
     raise ValueError(f"Invalid audio_codes shape for Qwen3-TTS async_chunk: {tuple(audio_codes.shape)}")
 
 
@@ -155,7 +155,15 @@ def _should_append_async_frame(
 
 
 def _append_tensor_frame(transfer_manager: Any, request_id: str, frame: torch.Tensor) -> None:
-    transfer_manager.code_prompt_token_ids[request_id].append(frame.detach().to(torch.long).reshape(-1).contiguous())
+    if frame.requires_grad:
+        frame = frame.detach()
+    if frame.dtype != torch.long:
+        frame = frame.to(torch.long)
+    if frame.ndim != 1:
+        frame = frame.reshape(-1)
+    if not frame.is_contiguous():
+        frame = frame.contiguous()
+    transfer_manager.code_prompt_token_ids[request_id].append(frame)
 
 
 def _stamp_finish_on_next_stop(meta: MetaStruct, request: object, *, finished: bool) -> None:
@@ -179,6 +187,60 @@ def _empty_finished_async_chunk(request_id: str, request: object) -> OmniPayload
         codes=CodesStruct(audio=torch.empty(0, dtype=torch.long)),
         meta=meta,
     )
+
+
+def _defer_frame(manager: Any, request_id: str, payload: dict[str, Any]) -> bool:
+    """Keep interior non-emitting decode frames locally without unflatten_payload."""
+    if payload.get("codes.ref") is not None:
+        return False
+    first_audio = payload.get("meta.first_audio")
+    if isinstance(first_audio, torch.Tensor):
+        if first_audio.numel() > 0 and bool(first_audio.any().item()):
+            return False
+    elif first_audio:
+        return False
+    chunk_index = manager.ramp_chunk_count.get(request_id, 0)
+    if chunk_index <= 0:
+        return False
+    cached_cfg = getattr(manager, "_qwen3_tts_async_cfg", None)
+    if cached_cfg is None:
+        return False
+    chunk_size, _, _, _, ramp, (adaptive_enabled, *_) = cached_cfg
+    if ramp is None or adaptive_enabled:
+        return False
+    frame_valid = payload.get("meta.codec_frame_valid")
+    if isinstance(frame_valid, torch.Tensor):
+        n = frame_valid.numel()
+        if n == 0:
+            return False
+        valid = bool(frame_valid.item()) if n == 1 else bool(frame_valid.reshape(-1)[-1].item())
+    elif frame_valid is not None:
+        valid = bool(frame_valid)
+    else:
+        return False
+    if not valid:
+        return True
+    audio_codes = payload.get("codes.audio")
+    if not isinstance(audio_codes, torch.Tensor) or audio_codes.numel() == 0:
+        return False
+    if audio_codes.ndim == 2:
+        frame = audio_codes[-1]
+    elif audio_codes.ndim == 1:
+        frame = audio_codes
+    else:
+        return False
+    if frame.numel() == 0:
+        return False
+    frames = manager.code_prompt_token_ids[request_id]
+    emit, _ = compute_ramp_emit(len(frames) + 1, chunk_index, ramp, chunk_size, False)
+    if emit:
+        return False
+    if frame.dtype != torch.long:
+        frame = frame.to(torch.long)
+    if not frame.is_contiguous():
+        frame = frame.contiguous()
+    frames.append(frame.detach() if frame.requires_grad else frame)
+    return True
 
 
 def talker2code2wav_async_chunk(
@@ -205,31 +267,42 @@ def talker2code2wav_async_chunk(
     elif not finished:
         return None
 
-    connector = getattr(transfer_manager, "connector", None)
-    raw_cfg = getattr(connector, "config", {}) or {}
-    cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
-    chunk_size = int(cfg.get("codec_chunk_frames", 25))
-    left_context_size_config = int(cfg.get("codec_left_context_frames", 25))
-    configured_initial_chunk_size = int(cfg.get("initial_codec_chunk_frames") or 0)
-    ref_code_context_frames = int(cfg.get("ref_code_context_frames") or left_context_size_config)
-
-    # Ramp: parse once per transfer_manager (config is static for the adapter's
-    # lifetime). When active, ramp replaces IC/steady entirely — skip dynamic IC.
-    if not hasattr(transfer_manager, "_ramp_parsed"):
-        transfer_manager._ramp_parsed = parse_chunk_ramp(cfg, steady=chunk_size)
-    ramp = transfer_manager._ramp_parsed
-
-    # Adaptive: parse once per transfer_manager.
-    # Takes precedence over fixed ramp when both are configured.
-    if not hasattr(transfer_manager, "_adaptive_parsed"):
-        transfer_manager._adaptive_parsed = parse_adaptive_config(cfg)
+    cached_cfg = getattr(transfer_manager, "_qwen3_tts_async_cfg", None)
+    if cached_cfg is None:
+        connector = getattr(transfer_manager, "connector", None)
+        raw_cfg = getattr(connector, "config", {}) or {}
+        cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
+        chunk_size = int(cfg.get("codec_chunk_frames", 25))
+        left_context_size_config = int(cfg.get("codec_left_context_frames", 25))
+        configured_initial_chunk_size = int(cfg.get("initial_codec_chunk_frames") or 0)
+        ref_code_context_frames = int(cfg.get("ref_code_context_frames") or left_context_size_config)
+        ramp = parse_chunk_ramp(cfg, steady=chunk_size)
+        transfer_manager._ramp_parsed = ramp
+        adaptive_parsed = parse_adaptive_config(cfg)
+        transfer_manager._adaptive_parsed = adaptive_parsed
+        cached_cfg = (
+            chunk_size,
+            left_context_size_config,
+            configured_initial_chunk_size,
+            ref_code_context_frames,
+            ramp,
+            adaptive_parsed,
+        )
+        transfer_manager._qwen3_tts_async_cfg = cached_cfg
     (
-        adaptive_enabled,
-        adaptive_min,
-        adaptive_margin,
-        adaptive_divisor,
-        adaptive_delta_min,
-    ) = transfer_manager._adaptive_parsed
+        chunk_size,
+        left_context_size_config,
+        configured_initial_chunk_size,
+        ref_code_context_frames,
+        ramp,
+        (
+            adaptive_enabled,
+            adaptive_min,
+            adaptive_margin,
+            adaptive_divisor,
+            adaptive_delta_min,
+        ),
+    ) = cached_cfg
 
     # Per-request override takes priority over dynamic IC.
     fixed_initial_chunk_size = configured_initial_chunk_size > 0
@@ -497,6 +570,9 @@ def talker2code2wav_async_chunk(
         speaker=extract_speaker_from_request(request),
         language=extract_language_from_request(request),
     )
+
+
+setattr(talker2code2wav_async_chunk, "_defer_frame", _defer_frame)
 
 
 def _copy_async_chunk_tensors_to_cpu(
