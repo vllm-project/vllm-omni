@@ -298,6 +298,7 @@ def test_validate_native_topology_allows_1_2_4_8_workers_under_magi_cpu_offload(
             _validate_native_topology(stub)  # type: ignore[arg-type]
 
     monkeypatch.setenv("MAGI2_MAGI_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(current_omni_platform, "supports_torch_inductor", lambda: True)
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.magi2.pipeline_magi2.ensure_magi2_compiler_available",
         lambda _settings: None,
@@ -310,6 +311,7 @@ def test_validate_native_topology_rejects_invalid_combinations_under_magi_cpu_of
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("MAGI2_MAGI_CPU_OFFLOAD", "1")
+    monkeypatch.setattr(current_omni_platform, "supports_torch_inductor", lambda: True)
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.magi2.pipeline_magi2.ensure_magi2_compiler_available",
         lambda _settings: None,

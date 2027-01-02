@@ -16,6 +16,8 @@ AMD_TEMPLATE = REPO_ROOT / ".buildkite/amd/test-template-amd-omni.j2"
 AMD_BUILD_SCRIPT = REPO_ROOT / ".buildkite/amd/scripts/build-ci-image.sh"
 CUDA_RELEASE_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.cuda"
 CUDA_CI_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.ci"
+CPU_CI_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.ci.cpu"
+CPU_CI_DOCKERIGNORE = REPO_ROOT / "docker/Dockerfile.ci.cpu.dockerignore"
 ROCM_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.rocm"
 ROCM_DOCKERIGNORE = REPO_ROOT / "docker/Dockerfile.rocm.dockerignore"
 XPU_DOCKERFILE = REPO_ROOT / "docker/Dockerfile.xpu"
@@ -353,6 +355,19 @@ def test_xpu_pipeline_and_dockerfile_track_cuda_vllm_release() -> None:
 
     assert intel_env["VLLM_VERSION"] == _docker_arg(XPU_DOCKERFILE, "VLLM_VERSION") == f"v{cuda_version}"
     assert intel_env["VLLM_COMMIT"] == _docker_arg(XPU_DOCKERFILE, "VLLM_COMMIT") == cuda_commit
+
+
+def test_cpu_ci_dockerfile_tracks_cuda_vllm_release() -> None:
+    assert _docker_arg(CPU_CI_DOCKERFILE, "VLLM_VERSION") == _docker_arg(CUDA_CI_DOCKERFILE, "VLLM_VERSION")
+    assert _docker_arg(CPU_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT") == _docker_arg(
+        CUDA_CI_DOCKERFILE, "VLLM_PRECOMPILED_WHEEL_COMMIT"
+    )
+    patterns = {
+        line.strip()
+        for line in CPU_CI_DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    assert ".git" in patterns
 
 
 def test_rocm_dockerfile_contains_vllm_api_canary() -> None:

@@ -63,7 +63,7 @@ def _render(changed_files: list[str]) -> str:
 @pytest.mark.parametrize(
     ("bootstrap", "body", "expected", "image_key"),
     [
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple · Diffusion", "Simple · Diffusion", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple · Diffusion", "Simple · Diffusion", "image-build-cpu"),
         (
             CUDA_BOOTSTRAP_STEPS,
             "/ci-cuda Diffusion · Distributed Test · Single-GPU",
@@ -153,7 +153,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         (
             CUDA_BOOTSTRAP_STEPS,
             "/ci-cuda Simple · Diffusion | merge/Distributed Test",
-            ["image-build", "Simple · Diffusion", "Distributed Test"],
+            ["image-build-cpu", "image-build", "Simple · Diffusion", "Distributed Test"],
         ),
         (
             NPU_BOOTSTRAP_STEPS,
@@ -177,8 +177,7 @@ def test_comment_selects_multiple_jobs(monkeypatch, bootstrap, body, expected):
     (upload,) = uploads
     steps = yaml.safe_load(upload)["steps"]
     assert [step.get("key") or step["label"].removesuffix(" · Shard %N/%t") for step in steps] == expected
-    image_count = 2 if bootstrap == NPU_BOOTSTRAP_STEPS else 1
-    assert [step["depends_on"] for step in steps[image_count:]] == [expected[index % image_count] for index in range(2)]
+    assert [step["depends_on"] for step in steps[2:]] == expected[:2]
 
 
 def _comment_upload(
@@ -493,7 +492,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
         assert upload != "regular bootstrap"
         steps = yaml.safe_load(upload)["steps"]
         expected = (
-            ["image-build", "Simple · Diffusion", "Diffusion · Cache Test"]
+            ["image-build-cpu", "image-build", "Simple · Diffusion", "Diffusion · Cache Test"]
             if platform == "cuda"
             else ["image-build-a3", "image-build-a2", "ready-platforms-test", "ready-npu-ipc-weight-sharing"]
         )
@@ -1203,7 +1202,7 @@ def test_mirror_hardwares_cpu_expands_docker_without_cuda_runtime_setup(
     assert "mirror_hardwares" not in step
     assert step["agents"] == {"queue": "medium_cpu_queue_premerge"}
     docker = step["plugins"][0]["docker#v5.2.0"]
-    assert docker["image"].endswith("$BUILDKITE_COMMIT")
+    assert docker["image"].endswith("$BUILDKITE_COMMIT-cpu")
     assert "VLLM_OMNI_PLATFORM=cpu" in docker["environment"]
 
 

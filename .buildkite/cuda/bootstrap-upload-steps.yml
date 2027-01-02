@@ -8,9 +8,22 @@ steps:
     agents:
       queue: "medium_cpu_queue_premerge"
 
+  - label: ":docker: Build CPU image"
+    key: image-build-cpu
+    env:
+      DOCKERFILE: "docker/Dockerfile.ci.cpu"
+      IMAGE_TAG_SUFFIX: "-cpu"
+      CACHE_TAG_PREFIX: "deps-cache-cpu"
+    commands:
+      - "bash .buildkite/cuda/scripts/build-ci-image.sh"
+    agents:
+      queue: "medium_cpu_queue_premerge"
+
   # L2 Test — PR ready label (diff-aware) or release-line+WEEKLY=1 (--e2e, full E2E group)
   - label: "Upload Ready Pipeline"
-    depends_on: image-build
+    depends_on:
+      - image-build
+      - image-build-cpu
     key: upload-ready-pipeline
     commands:
       - |

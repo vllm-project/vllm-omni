@@ -1,0 +1,81 @@
+# Lightweight CPU-only CI image for running GPU-less `Simple Test` suites on
+# CPU runners without pulling the full CUDA toolchain image.
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=770a0d5eab903ce8c34f7fd24334cb190dabae94
+ARG VLLM_VERSION=0.36.0
+ARG UBUNTU_BASE_IMAGE=ubuntu:24.04
+
+FROM ${UBUNTU_BASE_IMAGE} AS deps
+
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT
+ARG VLLM_VERSION
+# Keep APP_DIR outside /workspace so Buildkite workspace mounts cannot shadow
+# the editable install target (#5364).
+ARG APP_DIR=/opt/vllm-omni
+WORKDIR ${APP_DIR}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV VLLM_OMNI_TARGET_DEVICE=cpu
+ENV VLLM_OMNI_VERSION_OVERRIDE=0.0.0
+
+# System dependencies: Python 3.12 (Ubuntu 24.04 glibc 2.39 matches vLLM's
+# manylinux_2_39 CPU wheel), audio/media libs, NUMA support, and C/C++ compiler
+# for torch/triton JIT.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        espeak-ng \
+        ffmpeg \
+        g++ \
+        gcc \
+        git \
+        jq \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        libnuma1 \
+        libsndfile1 \
+        numactl \
+        python3 \
+        python3-dev \
+        python3-pip && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* && \
+    ln -sf /usr/bin/python3 /usr/bin/python && \
+    python3 -m pip install --break-system-packages --no-cache-dir uv
+
+# Placeholder package tree so editable install registers APP_DIR while keeping
+# this layer cacheable across source-only edits.
+RUN mkdir -p vllm_omni && touch vllm_omni/__init__.py
+
+COPY pyproject.toml setup.py ./
+COPY requirements/ requirements/
+
+# Install the pinned vLLM CPU wheel, matching CPU PyTorch wheels, and dev/test
+# dependencies. PyTorch's CPU index is primary so torch/torchvision/torchaudio/
+# torchcodec resolve to +cpu builds instead of pulling CUDA runtime libraries.
+RUN uv pip install --system --break-system-packages --no-cache \
+    --index-strategy unsafe-first-match \
+    --index-url "https://download.pytorch.org/whl/cpu" \
+    --extra-index-url "https://pypi.org/simple" \
+    --extra-index-url "https://wheels.vllm.ai/${VLLM_PRECOMPILED_WHEEL_COMMIT}/cpu" \
+    "vllm==${VLLM_VERSION}+cpu" \
+    -e ".[dev]"
+
+# Verify pinned vLLM CPU build, CPU-only PyTorch, and absence of NVIDIA CUDA wheels.
+RUN python3 -c "import importlib.metadata as m, torch; \
+from vllm._version import __commit_id__, __version__; \
+commit = (__commit_id__ or '').removeprefix('g'); \
+assert len(commit) >= 8 and '${VLLM_PRECOMPILED_WHEEL_COMMIT}'.startswith(commit), __commit_id__; \
+assert __version__ == '${VLLM_VERSION}+cpu', __version__; \
+assert torch.__version__.endswith('+cpu') and torch.version.cuda is None, torch.__version__; \
+nvidia = sorted(d.metadata['Name'] for d in m.distributions() if (d.metadata['Name'] or '').startswith('nvidia-')); \
+assert not nvidia, f'unexpected NVIDIA CUDA packages in CPU image: {nvidia}'"
+
+# The final stage copies only the working tree on top of the cached deps image.
+FROM deps
+ARG APP_DIR=/opt/vllm-omni
+WORKDIR ${APP_DIR}
+
+COPY --link . .
+
+ENTRYPOINT []
