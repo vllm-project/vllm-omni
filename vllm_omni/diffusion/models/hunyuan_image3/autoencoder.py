@@ -510,6 +510,9 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         dec = torch.cat(result_rows, dim=-2)
         return dec
 
+    def _decode_tiled_image(self, z: Tensor) -> Tensor:
+        return self.spatial_tiled_decode(z)
+
     def temporal_tiled_decode(self, z: torch.Tensor):
         """temporal tailing for frames"""
         B, C, T, H, W = z.shape
@@ -598,6 +601,8 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
             if self.use_spatial_tiling and (
                 z.shape[-1] > self.tile_latent_min_size or z.shape[-2] > self.tile_latent_min_size
             ):
+                if z.shape[2] == 1:
+                    return self._decode_tiled_image(z)
                 return self.spatial_tiled_decode(z)
             return self.decoder(z)
 

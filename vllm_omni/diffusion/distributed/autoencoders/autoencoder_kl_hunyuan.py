@@ -140,5 +140,13 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
     def spatial_tiled_encode(self, x: torch.Tensor):
         return self.execute_tiled_encode(x, super().spatial_tiled_encode)
 
+    def _decode_tiled_image(self, z: torch.Tensor) -> torch.Tensor:
+        return self._execute_image_tiles(
+            z,
+            "decode",
+            super().spatial_tiled_decode,
+            tile_output_slice=(slice(None), slice(None), slice(-1, None)),
+        )
+
     def spatial_tiled_decode(self, z: torch.Tensor):
         return self.execute_tiled_decode(z, super().spatial_tiled_decode)
