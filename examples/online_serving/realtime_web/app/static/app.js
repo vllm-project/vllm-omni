@@ -22,6 +22,12 @@
   const eventCount = document.getElementById('eventCount');
   const runtimeDetail = document.getElementById('runtimeDetail');
   const clearLogButton = document.getElementById('clearLogButton');
+  const audioMode = document.getElementById('audioMode');
+  const wireInput = document.getElementById('wireInput');
+  const wireOutput = document.getElementById('wireOutput');
+  const telephone = window.OmniTelephoneAudio;
+  const showWireAudio = !config.profile || config.profile === 'minicpm-native';
+  document.getElementById('wireAudio').hidden = !showWireAudio;
 
   const INPUT_RATE = 16000;
   const OUTPUT_RATE = 24000;
@@ -97,6 +103,10 @@
   let muted = false;
   // Input samples sent this session; locates the server's open model unit.
   let inputSamplesSent = 0;
+  let telephoneCodec = null;
+  let telephoneCapture = null;
+  let wireInputBytes = 0;
+  let wireOutputBytes = 0;
   let assistantActive = false;
   let captureRate = INPUT_RATE;
   let cameraStream = null;
@@ -114,6 +124,7 @@
   let pttUploadedInput = false;
   const cameraCanvas = document.createElement('canvas');
   let playbackRate = OUTPUT_RATE;
+  const phonePlayback = new Map();
   let pendingCapture = [];
   let currentResponseId = null;
   let responseHasAudio = false;
@@ -446,6 +457,34 @@
     return bytes;
   }
 
+  function resetWireAudio() {
+    wireInputBytes = 0;
+    wireOutputBytes = 0;
+    wireInput.textContent = 'Waiting for microphone audio';
+    wireOutput.textContent = 'Waiting for reply audio';
+  }
+
+  function wireAudioLabel(format, rate, bytes) {
+    const codec = telephone.codecOf(format);
+    const name = codec === 'g711_alaw' ? 'G.711 A-law (PCMA)'
+      : codec === 'g711_ulaw' ? 'G.711 μ-law (PCMU)'
+        : format ? String(format).toUpperCase() : 'Format unspecified';
+    const frequency = rate > 0 ? `${rate / 1000} kHz` : 'Sample rate unspecified';
+    return `${name} · ${frequency} · ${bytes.toLocaleString()} B`;
+  }
+
+  function verifyTelephoneSession(session) {
+    if (!telephoneCodec) return;
+    for (const direction of ['input', 'output']) {
+      const audio = session?.audio?.[direction];
+      const format = audio?.format;
+      const rate = Number(format?.rate ?? audio?.sample_rate_hz);
+      if (telephone.codecOf(format?.type ?? format) !== telephoneCodec || rate !== telephone.rate) {
+        throw new Error(`Server did not confirm 8 kHz ${telephoneCodec} ${direction} audio`);
+      }
+    }
+  }
+
   function resampleInt16(input, sourceRate, targetRate) {
     if (sourceRate === targetRate) return input;
     const ratio = sourceRate / targetRate;
@@ -465,7 +504,17 @@
     if (!encoded) return null;
     const bytes = base64ToBytes(encoded);
     const format = String(event.format || event.audio_format || 'pcm16').toLowerCase();
-    const sourceRate = Number(event.sample_rate_hz || event.sample_rate || OUTPUT_RATE);
+    const reportedRate = Number(event.sample_rate_hz ?? event.sample_rate ?? 0);
+    const sourceRate = reportedRate || OUTPUT_RATE;
+    if (showWireAudio) {
+      wireOutputBytes += bytes.byteLength;
+      wireOutput.textContent = wireAudioLabel(event.format || event.audio_format, reportedRate, wireOutputBytes);
+    }
+    const receivedCodec = telephone.codecOf(format);
+    if (telephoneCodec && (receivedCodec !== telephoneCodec || reportedRate !== telephone.rate)) {
+      throw new Error('Reply audio does not match the negotiated 8 kHz G.711 format');
+    }
+    if (receivedCodec) return { pcm: telephone.decode(bytes, receivedCodec), sourceRate: reportedRate || telephone.rate };
     if (format.includes('f32')) {
       const floats = new Float32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 4));
       const pcm = new Int16Array(floats.length);
@@ -529,6 +578,7 @@
 
   function suppressLocalPlayback() {
     // Hold-to-talk cuts the speaker only. The in-flight response stays on the server.
+    phonePlayback.delete(currentResponseId);
     if (currentResponseId) suppressedPlaybackId = currentResponseId;
     if (playbackNode) playbackNode.port.postMessage({ type: 'clear' });
     playbackComplete = true;
@@ -613,9 +663,10 @@
       offset += chunk.length;
     }
     pendingCapture = [];
-    let pcm = length ? resampleInt16(merged, captureRate, profile.inputSampleRate || INPUT_RATE) : merged;
+    let pcm = telephoneCapture ? telephoneCapture.process(merged)
+      : length ? resampleInt16(merged, captureRate, profile.inputSampleRate || INPUT_RATE) : merged;
     if (padToUnit && profile.inputUnitSamples) {
-      const unit = profile.inputUnitSamples;
+      const unit = telephoneCodec ? telephone.rate : profile.inputUnitSamples;
       const padded = new Int16Array(pcm.length + ((unit - ((inputSamplesSent + pcm.length) % unit)) % unit));
       padded.set(pcm);
       pcm = padded;
@@ -628,10 +679,15 @@
     }
     const frame = cameraPendingFrame || (profile.stickyCamera ? cameraLastFrame : null);
     cameraPendingFrame = null;
-    const appendEvent = profile.pushToTalk
-      ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
-      : profile.append(int16ToBase64(pcm), frame);
+    const wireBytes = telephoneCodec ? telephone.encode(pcm, telephoneCodec)
+      : new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    const appendEvent = profile.append(window.OmniRealtimeProfiles.bytesToBase64(wireBytes), frame,
+      telephoneCodec ? { telephoneCodec } : profile.pushToTalk ? { isSpeech: true } : undefined);
     socket.send(JSON.stringify(appendEvent));
+    if (showWireAudio) {
+      wireInputBytes += wireBytes.byteLength;
+      wireInput.textContent = wireAudioLabel(appendEvent.format, appendEvent.sample_rate_hz, wireInputBytes);
+    }
     if (profile.pushToTalk) pttUploadedInput = true;
     else if (appendEvent.is_speech !== false && appendEvent.audio) pendingVadInput = true;
   }
@@ -724,10 +780,27 @@
     setModel(profile.halfDuplex ? 'Thinking' : 'Speaking');
   }
 
+  function resamplePhonePlayback(input, responseId) {
+    // Match a single conversion of the entire response. The first output
+    // frame of a new packet can still refer to the previous packet's last sample.
+    const { samples, frames, last } = phonePlayback.get(responseId) || { samples: 0, frames: 0 };
+    const totalSamples = samples + input.length;
+    const totalFrames = Math.floor(totalSamples * playbackRate / telephone.rate);
+    const output = new Int16Array(totalFrames - frames);
+    for (let i = 0; i < output.length; i += 1) {
+      const source = Math.floor((frames + i) * telephone.rate / playbackRate) - samples;
+      output[i] = source < 0 ? last : input[source];
+    }
+    phonePlayback.set(responseId, { samples: totalSamples, frames: totalFrames, last: input[input.length - 1] });
+    return output;
+  }
+
   function feedPlayback(decoded, responseId) {
     if (playbackSuppressed(responseId || currentResponseId)) return;
     if (!decoded || !decoded.pcm || decoded.pcm.length === 0 || !playbackNode) return;
-    const pcm = resampleInt16(decoded.pcm, decoded.sourceRate, playbackRate);
+    const pcm = telephoneCodec && decoded.sourceRate === telephone.rate && playbackRate > telephone.rate
+      ? resamplePhonePlayback(decoded.pcm, responseId)
+      : resampleInt16(decoded.pcm, decoded.sourceRate, playbackRate);
     responseHasAudio = true;
     playbackComplete = false;
     assistantActive = true;
@@ -743,6 +816,7 @@
   }
 
   function requestPlaybackDrain(responseId) {
+    phonePlayback.delete(responseId || currentResponseId);
     if (!responseHasAudio) { playbackComplete = true; finishResponseIfReady(); return; }
     if (!playbackNode) return;
     playbackNode.port.postMessage({ type: 'drain', responseId: responseId || currentResponseId });
@@ -871,6 +945,7 @@
           userVadActive = true;
           visionFollowQueue = [];
         }
+        phonePlayback.delete(responseId || currentResponseId);
         if (responseId) interruptedResponses.add(responseId);
         // A late cancellation belongs to its own response, not the newer one
         // currently playing. Speech-start events interrupt the local playback.
@@ -994,7 +1069,13 @@
   }
 
   async function openPlayback() {
-    playbackContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: OUTPUT_RATE });
+    const Context = window.AudioContext || window.webkitAudioContext;
+    try {
+      playbackContext = new Context({ sampleRate: telephoneCodec ? telephone.rate : OUTPUT_RATE });
+    } catch (error) {
+      if (!telephoneCodec) throw error;
+      playbackContext = new Context();
+    }
     playbackRate = playbackContext.sampleRate;
     await playbackContext.audioWorklet.addModule(staticAssetUrl('static/playback_worklet.js'));
     playbackNode = new AudioWorkletNode(playbackContext, 'fullduplex-pcm-playback');
@@ -1032,6 +1113,7 @@
       captureContext = new (window.AudioContext || window.webkitAudioContext)();
     }
     captureRate = captureContext.sampleRate;
+    if (telephoneCodec) telephoneCapture = new telephone.CaptureResampler(captureRate);
     await captureContext.audioWorklet.addModule(staticAssetUrl('static/pcm_worklet.js'));
     const source = captureContext.createMediaStreamSource(mediaStream);
     captureNode = new AudioWorkletNode(captureContext, 'fullduplex-pcm-capture');
@@ -1086,7 +1168,9 @@
       };
       current.onopen = () => {
         const instructions = systemPromptInput.value.trim();
-        for (const event of profile.initialMessages(config, instructions)) current.send(JSON.stringify(event));
+        for (const event of profile.initialMessages(config, instructions, telephoneCodec)) {
+          current.send(JSON.stringify(event));
+        }
         appendLog(`websocket open  ${url}`);
       };
       current.onmessage = (message) => {
@@ -1112,6 +1196,12 @@
           return;
         }
         if (event.type === profile.readyEvent && !settled) {
+          try {
+            verifyTelephoneSession(event.session);
+          } catch (error) {
+            rejectOnce(error.message);
+            return;
+          }
           clearTimeout(timer);
           settled = true;
           connectionReady = true;
@@ -1150,8 +1240,11 @@
   }
 
   async function startSession() {
-    if (running) return;
+    if (running || stopping) return;
     callButton.disabled = true;
+    audioMode.disabled = true;
+    telephoneCodec = showWireAudio ? telephone.codecOf(audioMode.value) : null;
+    resetWireAudio();
     setConnection('Connecting', 'connecting');
     runtimeDetail.textContent = profile.videoOnly ? 'Connecting to the server' : 'Requesting microphone access';
     try {
@@ -1366,6 +1459,9 @@
     if (playbackContext) await playbackContext.close().catch(() => {});
     captureContext = null;
     captureNode = null;
+    telephoneCapture = null;
+    phonePlayback.clear();
+    telephoneCodec = null;
     playbackContext = null;
     playbackNode = null;
     currentResponseId = null;
@@ -1382,6 +1478,7 @@
     setConnection('Offline', 'offline');
     setModel('Idle');
     setPlayback('Idle');
+    audioMode.disabled = false;
     if (runtimeDetail.textContent.startsWith('Playback committed')) return;
     if (!runtimeDetail.textContent.startsWith('start failed')) runtimeDetail.textContent = 'No active connection';
   }
@@ -1396,11 +1493,13 @@
     muted = !muted;
     if (muted) profile.onMute?.();
     pendingCapture = [];
+    if (muted) telephoneCapture?.reset();
     muteButton.textContent = muted ? 'Unmute' : 'Mute';
     muteButton.classList.toggle('is-active', muted);
     appendLog(muted ? 'microphone muted' : 'microphone unmuted');
   }
 
+  audioMode.addEventListener('change', resetWireAudio);
   callButton.addEventListener('click', () => {
     if (running) stopSession();
     else startSession();

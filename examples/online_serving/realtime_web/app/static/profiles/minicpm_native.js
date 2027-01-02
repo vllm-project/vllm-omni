@@ -27,15 +27,22 @@
       url.searchParams.set('autostart', '0');
       return url.toString();
     },
-    initialMessages(config, instructions) {
+    initialMessages(config, instructions, telephoneCodec) {
       const session = { modalities: ['audio', 'text'], voice: 'default',
         extra_body: { auto_response: true } };
       if (config.refAudio) session.ref_audio = config.refAudio;
       if (instructions) session.instructions = instructions;
+      if (telephoneCodec) {
+        const format = { type: `audio/${telephoneCodec}`, rate: 8000 };
+        session.audio = { input: { format }, output: { format } };
+      }
       return [{ type: 'session.update', session }];
     },
-    append(audio, frame) {
-      const event = { type: 'input_audio_buffer.append', audio, format: 'pcm16', sample_rate_hz: 16000 };
+    append(audio, frame, { telephoneCodec } = {}) {
+      const event = {
+        type: 'input_audio_buffer.append', audio,
+        format: telephoneCodec || 'pcm16', sample_rate_hz: telephoneCodec ? 8000 : 16000,
+      };
       if (frame) event.video_frames = [frame];
       return event;
     },

@@ -32,7 +32,7 @@ def test_page_exposes_focused_call_conversation_and_log_surfaces():
 def test_shared_shell_delegates_wire_contract_to_profiles():
     source = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
     assert "profile.url(config, window.location.href)" in source
-    assert "profile.initialMessages(config, instructions)" in source
+    assert "profile.initialMessages(config, instructions, telephoneCodec)" in source
     assert "profile.append(" in source
     assert "profile.mapEvent(event)" in source
     assert "native_duplex" not in source

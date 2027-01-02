@@ -200,14 +200,23 @@ function shell(profileName, turnMode = 'manual', options = {}) {
       this.readyState = 1; this.sent = []; sockets.push(this);
       queueMicrotask(() => {
         this.onopen?.();
-        if (!options.silent) this.onmessage?.({ data: JSON.stringify(options.error || { type: 'session.updated' }) });
+        if (!options.silent) {
+          this.onmessage?.({ data: JSON.stringify(options.error || {
+            type: 'session.updated', session: options.acceptedSession,
+          }) });
+        }
       });
     }
     send(value) { this.sent.push(JSON.parse(value)); }
     close() { this.readyState = 3; this.onclose?.({ code: 1000 }); }
   }
   class AudioContext {
-    constructor(options) { this.sampleRate = options.sampleRate; this.audioWorklet = { addModule: async () => {} }; this.destination = {}; }
+    constructor(config) {
+      if (options.fallbackRate && config?.sampleRate === 8000) throw new Error('Unsupported sample rate');
+      this.sampleRate = config?.sampleRate ?? options.fallbackRate;
+      this.audioWorklet = { addModule: async () => {} };
+      this.destination = {};
+    }
     createMediaStreamSource() { return { connect() {} }; }
     createGain() { return { gain: {}, connect() {} }; }
     decodeAudioData(bytes) { return options.decodeAudioData(bytes); }
@@ -222,7 +231,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
         let Playback;
         const node = this;
         const worker = vm.createContext({
-          sampleRate: 24000,
+          sampleRate: _context.sampleRate,
           AudioWorkletProcessor: class {
             constructor() { this.port = { postMessage: message => queueMicrotask(() => node.port.onmessage?.({ data: message })) }; }
           },
@@ -254,11 +263,13 @@ function shell(profileName, turnMode = 'manual', options = {}) {
   for (const name of ['common', 'minicpm_native', 'qwen3_turn', 'aura_ptt', 'joyai_turn', 'personaplex_native']) {
     vm.runInContext(fs.readFileSync(path.join(root, `profiles/${name}.js`), 'utf8'), ctx);
   }
+  vm.runInContext(fs.readFileSync(path.join(root, 'telephone_audio.js'), 'utf8'), ctx);
   // Expose closure controls only in the test VM; production has no test API.
   const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8').replace(/\}\)\(\);\s*$/, `
     globalThis.testUI = { startSession, stopSession, handleEvent, playbackDrained,
       microphoneUploadEnabled, flushCapture, setPttHeld, toggleMute, startCamera, stopCamera,
       awaitQueue: () => audioChain,
+      pendingPhoneReplies: () => [...phonePlayback.keys()],
       capture(samples = [100, 200]) { pendingCapture.push(new Int16Array(samples)); },
       pendingCaptureLength() { return pendingCapture.length; },
       setPendingFrame(frame) { cameraPendingFrame = frame; if (profile.stickyCamera) cameraLastFrame = frame; },
@@ -665,6 +676,11 @@ test('MiniCPM retains microphone upload while speaking and acknowledges speaker 
   await app.ui.startSession();
   assert.equal(app.elements.get('pttButton').hidden, true);
   assert.equal(app.elements.get('sendTurnButton').hidden, true);
+  assert.equal(app.sockets[0].sent[0].session.audio, undefined);
+  app.ui.capture();
+  app.ui.flushCapture();
+  assert.equal(app.sockets[0].sent.at(-1).format, 'pcm16');
+  assert.equal(app.sockets[0].sent.at(-1).sample_rate_hz, 16000);
   await app.ui.handleEvent({ type: 'response.speak', response_id: 'native-r1' });
   assert.equal(app.ui.microphoneUploadEnabled(), true);
   await app.ui.handleEvent({ type: 'response.output_audio.delta', delta: 'AAAAAA==', response_id: 'native-r1' });
@@ -674,6 +690,113 @@ test('MiniCPM retains microphone upload while speaking and acknowledges speaker 
   await app.ui.stopSession({ terminal: false });
   await app.echo();
   assert.equal(app.ui.state().running, false);
+});
+
+for (const [codec, name, silence, decoded] of [
+  ['g711_alaw', 'A-law', 0xd5, 8],
+  ['g711_ulaw', 'μ-law', 0xff, 0],
+]) {
+  test(`MiniCPM preserves ${name} playback and ACK across 44.1 kHz fallback packets`, async () => {
+    const format = { type: `audio/${codec}`, rate: 8000 };
+    const audio = { input: { format }, output: { format } };
+    const app = shell('minicpm-native', 'vad', { acceptedSession: { audio }, fallbackRate: 44100, realPlayback: true });
+    app.elements.get('audioMode').value = codec;
+    await app.ui.startSession();
+    const node = app.nodes.find(n => n.name === 'fullduplex-pcm-playback');
+    const bytes = Buffer.from(Array.from({ length: 48700 }, (_, i) => i % 256));
+    async function play(id, sizes) {
+      const start = node.sent.length;
+      let offset = 0;
+      for (let i = 0; offset < bytes.length; i += 1) {
+        const chunk = bytes.subarray(offset, offset + sizes[i % sizes.length]);
+        await app.ui.handleEvent(audioChunk(id, {
+          format: codec, sample_rate_hz: 8000, delta: chunk.toString('base64'),
+        }));
+        offset += chunk.length;
+      }
+      await app.ui.handleEvent({ type: 'response.output_audio.done', response_id: id });
+      const samples = node.sent.slice(start).filter(m => m.type === 'audio').map(m => Buffer.from(m.pcm.buffer));
+      for (let i = 0; i < 2100; i += 1) renderPlayback(node.player);
+      await Promise.resolve();
+      const ack = app.sockets[0].sent.filter(m => m.type === 'playback.ack' && m.response_id === id).at(-1);
+      assert.equal(ack?.played_ms, 6087);
+      return Buffer.concat(samples);
+    }
+    const packet = id => audioChunk(id, { format: codec, sample_rate_hz: 8000, delta: 'AQID' });
+    await app.ui.handleEvent(packet('old'));
+    await app.ui.handleEvent(packet('new'));
+    await app.ui.handleEvent({}, { kind: 'interrupt', responseId: 'old' });
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), ['new']);
+    await app.ui.handleEvent(packet('old'));
+    await app.ui.handleEvent({}, { kind: 'interrupt', responseId: 'new' });
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), []);
+
+    const whole = await play('whole', [bytes.length]);
+    assert.equal(whole.length / 2, 268458);
+    assert.ok(whole.equals(await play('fixed', [487])));
+    assert.ok(whole.equals(await play('variable', [1, 37, 221, 487, 91])));
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), []);
+    await app.ui.handleEvent(packet('unfinished'));
+    await app.ui.stopSession({ terminal: false });
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), []);
+  });
+
+  test(`MiniCPM negotiates, sends and plays 8 kHz ${name}`, async () => {
+    const format = { type: `audio/${codec}`, rate: 8000 };
+    const audio = { input: { format }, output: { format } };
+    const app = shell('minicpm-native', 'manual', { acceptedSession: { audio } });
+    const mode = app.elements.get('audioMode');
+    mode.value = codec;
+    await app.ui.startSession();
+    assert.equal(mode.disabled, true);
+    assert.deepEqual(app.sockets[0].sent[0].session.audio, audio);
+
+    app.ui.capture(Array(3200).fill(0));
+    app.ui.flushCapture();
+    const sent = app.sockets[0].sent.at(-1);
+    assert.equal(sent.format, codec);
+    assert.equal(sent.sample_rate_hz, 8000);
+    assert.deepEqual(Buffer.from(sent.audio, 'base64'), Buffer.alloc(1600, silence));
+    assert.match(app.elements.get('wireInput').textContent, /8 kHz/);
+    assert.equal(app.elements.get('wireOutput').textContent, 'Waiting for reply audio');
+
+    await app.ui.handleEvent({ type: 'response.output_audio.delta', response_id: 'phone-r1',
+      format: codec, sample_rate_hz: 8000, delta: Buffer.alloc(4, silence).toString('base64') });
+    const player = app.nodes.find(node => node.name === 'fullduplex-pcm-playback');
+    assert.deepEqual(Array.from(player.sent.at(-1).pcm), Array(4).fill(decoded));
+    assert.match(app.elements.get('wireOutput').textContent, /8 kHz · 4 B/);
+    await assert.rejects(app.ui.handleEvent({ type: 'response.output_audio.delta', response_id: 'phone-r1',
+      format: codec, sample_rate_hz: 24000, delta: 'AAAA' }), /negotiated 8 kHz/);
+    await app.ui.stopSession({ terminal: false });
+    assert.equal(mode.disabled, false);
+  });
+}
+
+test('MiniCPM refuses a phone session when the server returns PCM settings', async () => {
+  const format = { type: 'audio/pcm', rate: 24000 };
+  const app = shell('minicpm-native', 'manual', { acceptedSession: { audio: { output: { format } } } });
+  app.elements.get('audioMode').value = 'g711_alaw';
+  await app.ui.startSession();
+  assert.equal(app.ui.state().running, false);
+  assert.match(app.elements.get('runtimeDetail').textContent, /did not confirm 8 kHz/);
+  assert.equal(app.elements.get('audioMode').disabled, false);
+});
+
+test('phone resampling produces the same samples across capture boundaries', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(root, 'telephone_audio.js'), 'utf8'), ctx);
+  const Resampler = ctx.OmniTelephoneAudio.CaptureResampler;
+  for (const rate of [16000, 44100, 48000]) {
+    const pcm = Int16Array.from({ length: rate }, (_, i) => Math.round(12000 * Math.sin(i / 15)));
+    const whole = new Resampler(rate).process(pcm);
+    const streaming = new Resampler(rate);
+    const split = [];
+    for (let offset = 0; offset < pcm.length; offset += 487) {
+      split.push(...streaming.process(pcm.subarray(offset, offset + 487)));
+    }
+    assert.equal(whole.length, 8000);
+    assert.deepEqual(split, Array.from(whole));
+  }
 });
 
 test('VAD handshake errors remain visible after resource cleanup', async () => {
