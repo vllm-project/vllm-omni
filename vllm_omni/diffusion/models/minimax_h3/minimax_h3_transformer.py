@@ -29,6 +29,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.diffusion import envs as diffusion_envs
 from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
@@ -101,6 +102,66 @@ class MiniMaxH3AdalnStep:
 # packing, and ``_run_packed_attention`` re-checks it per forward; a name-only
 # gate would let FLASH_ATTN's NPU/XPU code paths through even though those
 # variants would silently attend across request boundaries.
+
+
+_ACL_FORMAT_FRACTAL_NZ = 29
+_FRACTAL_NZ_ENV_VAR = "VLLM_OMNI_MINIMAX_H3_FRACTAL_NZ"
+_FRACTAL_NZ_WEIGHT_SUFFIXES = (".qkv_proj.weight", ".fc1.weight", ".fc2.weight")
+_FRACTAL_NZ_EXCLUDED_SUBSTRINGS = (".out_proj.", ".o_proj.")
+
+
+def convert_minimax_h3_dit_weights_to_npu_fractal_nz(model: nn.Module, *, strict: bool = False) -> int:
+    """Cast eligible 2D BF16 DiT projection weights to lossless Ascend FRACTAL_NZ.
+
+    Converts only contiguous NPU ``torch.bfloat16`` 2D weights for ``qkv_proj``,
+    ``fc1``, and ``fc2`` (excluding ``out_proj`` / ``o_proj``). Callers should
+    set ``ATB_MATMUL_SHUFFLE_K_ENABLE=0`` when enabling this layout. When
+    ``strict=True``, raises ``ValueError`` if any eligible weight is not yet on
+    an NPU (for example under CPU or layerwise offload). Returns the number of
+    converted parameters, or ``0`` if ``torch_npu`` is unavailable.
+    """
+    non_npu_eligible = 0
+    eligible_npu: list[nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not name.endswith(_FRACTAL_NZ_WEIGHT_SUFFIXES):
+            continue
+        if any(excluded in name for excluded in _FRACTAL_NZ_EXCLUDED_SUBSTRINGS):
+            continue
+        if param.ndim != 2 or param.dtype != _BF16_DTYPE:
+            continue
+        if param.device.type != "npu":
+            non_npu_eligible += 1
+            continue
+        eligible_npu.append(param)
+
+    if strict and non_npu_eligible > 0:
+        raise ValueError(
+            f"{_FRACTAL_NZ_ENV_VAR}=1 requires resident NPU DiT weights during post_load_weights(), "
+            f"but found {non_npu_eligible} eligible BF16 projection weight(s) off-NPU "
+            "(CPU or layerwise offload is unsupported with this flag)."
+        )
+
+    try:
+        import torch_npu
+    except ImportError as exc:
+        if strict:
+            raise RuntimeError(
+                f"{_FRACTAL_NZ_ENV_VAR}=1 requires torch_npu.npu_format_cast, which is unavailable in this runtime."
+            ) from exc
+        return 0
+    format_cast = getattr(torch_npu, "npu_format_cast", None)
+    if format_cast is None:
+        if strict:
+            raise RuntimeError(
+                f"{_FRACTAL_NZ_ENV_VAR}=1 requires torch_npu.npu_format_cast, which is unavailable in this runtime."
+            )
+        return 0
+
+    converted = 0
+    for param in eligible_npu:
+        param.data = format_cast(param.data.contiguous(), _ACL_FORMAT_FRACTAL_NZ)
+        converted += 1
+    return converted
 
 
 def _supports_reference_kv_compaction(blocks: nn.ModuleList) -> bool:
@@ -1352,6 +1413,13 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, buffer in self.named_buffers():
             if name in MINIMAX_H3_FP32_BUFFER_NAMES and buffer.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {buffer.dtype}.")
+        if diffusion_envs.VLLM_OMNI_MINIMAX_H3_FRACTAL_NZ and current_omni_platform.is_npu():
+            converted = convert_minimax_h3_dit_weights_to_npu_fractal_nz(self, strict=True)
+            logger.info(
+                "Converted %d MiniMax-H3 DiT weights to BF16 FRACTAL_NZ (format=%d).",
+                converted,
+                _ACL_FORMAT_FRACTAL_NZ,
+            )
 
     def validate_restored_host_weights(self) -> None:
         """Validate mixed-precision invariants after lease-backed restore."""
@@ -2253,4 +2321,5 @@ __all__ = [
     "MINIMAX_H3_FP32_PARAM_NAMES",
     "MiniMaxH3DiTModel",
     "_reorder_grouped_qkv_to_qkv",
+    "convert_minimax_h3_dit_weights_to_npu_fractal_nz",
 ]
