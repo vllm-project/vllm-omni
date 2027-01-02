@@ -87,7 +87,7 @@ Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
 | `audio_noise_mask` | file | null | MiniMax H3 or MAGI-2 audio mask in UTF-8 JSON. `0` preserves and `1` regenerates a token |
 | `width` | integer | model default | Output video width |
 | `height` | integer | model default | Output video height |
-| `num_frames` | integer | 1 | Number of generated frames |
+| `num_frames` | integer | Model default | Number of generated frames. Wan T2V uses 81 when omitted and honors an explicit 1. |
 | `fps` | number | model default | Output frames per second. MAGI-2 supports 25 and 12.5. |
 | `num_inference_steps` | integer | model default | Number of diffusion steps |
 | `guidance_scale` | number | null | CFG guidance scale for the low-noise stage |
@@ -105,6 +105,12 @@ Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
 | `frame_interpolation_model_path` | string | null | Local path or Hugging Face repo for the interpolation model |
 | `lora` | string | null | JSON-encoded LoRA configuration object |
 | `extra_params` | string | null | JSON-encoded object for additional model-specific parameters |
+
+Single-frame support depends on the pipeline. Wan T2V honors an explicit
+`num_frames=1`. Some pipelines, including Sana Video, ABot-World, LingBot-Video,
+Vidu S3 and full MAGI-2, can treat a sampling value of `1` as unspecified.
+For example, full MAGI-2 defaults to 10 seconds when called directly with
+`num_frames=1` and no duration. The HTTP API applies its own duration planning.
 
 ### Create Response
 

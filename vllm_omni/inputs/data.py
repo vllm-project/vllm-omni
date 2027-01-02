@@ -27,7 +27,7 @@ from vllm_omni.lora.request import LoRARequest
 DIFFUSION_QUALITY_LEVELS: tuple[str, ...] = ("lossless", "high")
 
 
-class OmniTextPrompt(TextPrompt):
+class OmniTextPrompt(TextPrompt, total=False):  # type: ignore[call-arg]
     """Text prompt with optional embeddings and stage payloads.
 
     Extends TextPrompt to support prompt embeddings and additional
@@ -40,17 +40,17 @@ class OmniTextPrompt(TextPrompt):
         model_intermediate_buffer: Optional runner-owned stage payload.
     """
 
-    negative_prompt: NotRequired[str]
+    negative_prompt: str
     # Using modalities field to differentiate between different tasks for the same pipeline
     # for example Cosmos3OmniDiffusersPipeline handles t2i and t2v in the same pipeline.
-    modalities: NotRequired[list[str]]
-    prompt_embeds: NotRequired[torch.Tensor]
-    negative_prompt_embeds: NotRequired[torch.Tensor]
-    additional_information: NotRequired[dict[str, Any]]
-    model_intermediate_buffer: NotRequired[dict[str, Any]]
+    modalities: list[str]
+    prompt_embeds: torch.Tensor
+    negative_prompt_embeds: torch.Tensor
+    additional_information: dict[str, Any]
+    model_intermediate_buffer: dict[str, Any]
 
 
-class OmniInteractionEvent(OmniTextPrompt, total=False):
+class OmniInteractionEvent(OmniTextPrompt, total=False):  # type: ignore[call-arg]
     """Prompt-event payload for mid-stream interactions."""
 
     pass
@@ -68,7 +68,7 @@ class OmniInteractionPrompt(TypedDict):
     received_at: NotRequired[float]  # Internal engine-clock ingress stamp; never trusted from clients.
 
 
-class OmniTokensPrompt(TokensPrompt):
+class OmniTokensPrompt(TokensPrompt, total=False):  # type: ignore[call-arg]
     """Tokens prompt with optional embeddings and stage payloads.
 
     Extends TokensPrompt to support prompt embeddings and additional
@@ -81,18 +81,18 @@ class OmniTokensPrompt(TokensPrompt):
         model_intermediate_buffer: Optional runner-owned stage payload.
     """
 
-    negative_prompt: NotRequired[str]
-    prompt_embeds: NotRequired[torch.Tensor]
-    negative_prompt_embeds: NotRequired[list[torch.Tensor] | None]
+    negative_prompt: str
+    prompt_embeds: torch.Tensor
+    negative_prompt_embeds: list[torch.Tensor] | None
     """The embeddings of the prompt."""
 
     # New: optional additional information dictionary
     # Values may be torch.Tensor or list
-    additional_information: NotRequired[dict[str, Any]]
-    model_intermediate_buffer: NotRequired[dict[str, Any]]
+    additional_information: dict[str, Any]
+    model_intermediate_buffer: dict[str, Any]
 
 
-class OmniTokenInputs(TokensInput):
+class OmniTokenInputs(TokensInput, total=False):  # type: ignore[call-arg]
     """Token inputs with optional embeddings and stage payloads.
 
     Extends TokensInput to support prompt embeddings and additional
@@ -107,17 +107,17 @@ class OmniTokenInputs(TokensInput):
     """
 
     # New: optional prompt embeddings aligned with token ids
-    negative_prompt: NotRequired[str]
-    prompt_embeds: NotRequired[torch.Tensor]
-    negative_prompt_embeds: NotRequired[list[torch.Tensor] | None]
+    negative_prompt: str
+    prompt_embeds: torch.Tensor
+    negative_prompt_embeds: list[torch.Tensor] | None
 
     # New: optional additional information dictionary
     # Values may be torch.Tensor or list
-    additional_information: NotRequired[dict[str, Any]]
-    model_intermediate_buffer: NotRequired[dict[str, Any]]
+    additional_information: dict[str, Any]
+    model_intermediate_buffer: dict[str, Any]
 
 
-class OmniEmbedsPrompt(EmbedsPrompt):
+class OmniEmbedsPrompt(EmbedsPrompt, total=False):  # type: ignore[call-arg]
     """Embeddings prompt with optional stage payloads.
 
     Extends EmbedsPrompt to support additional information payloads
@@ -131,13 +131,13 @@ class OmniEmbedsPrompt(EmbedsPrompt):
     """
 
     # New: optional prompt embeddings aligned with token ids
-    prompt_embeds: NotRequired[torch.Tensor]
-    negative_prompt_embeds: NotRequired[list[torch.Tensor] | None]
+    prompt_embeds: torch.Tensor
+    negative_prompt_embeds: list[torch.Tensor] | None
 
     # New: optional additional information dictionary
     # Values may be torch.Tensor or list
-    additional_information: NotRequired[dict[str, Any]]
-    model_intermediate_buffer: NotRequired[dict[str, Any]]
+    additional_information: dict[str, Any]
+    model_intermediate_buffer: dict[str, Any]
 
 
 class OmniCustomPrompt(TypedDict, total=False):
@@ -272,7 +272,7 @@ class OmniDiffusionSamplingParams:
     # Latent dimensions
     height_latents: list[int] | int | None = None
     width_latents: list[int] | int | None = None
-    num_frames: int = 1  # Default for image models
+    num_frames: int | None = None
     num_frames_round_down: bool = False  # Whether to round down num_frames if it's not divisible by num_gpus
 
     # Original dimensions (before VAE scaling)

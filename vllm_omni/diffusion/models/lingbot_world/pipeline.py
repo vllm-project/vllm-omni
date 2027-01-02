@@ -1203,17 +1203,19 @@ class LingBotWorldCausalDMDPipeline(
                 f"scheduler indices {list(LINGBOT_DMD_TIMESTEP_INDICES)}, got {num_inference_steps}."
             )
 
+        temporal_factor = self.vae_scale_factor_temporal
+        block_frames = int(self.transformer.config.num_frames_per_block)
         num_frames = getattr(sampling, "num_frames", None)
+        if num_frames is None:
+            num_frames = (block_frames - 1) * temporal_factor + 1
         if isinstance(num_frames, bool) or not isinstance(num_frames, int) or num_frames <= 0:
             raise ValueError(f"num_frames must be a positive integer, got {num_frames!r}.")
-        temporal_factor = self.vae_scale_factor_temporal
         if (num_frames - 1) % temporal_factor:
             raise ValueError(
                 "num_frames must satisfy the causal Wan VAE geometry "
                 f"(num_frames - 1) divisible by {temporal_factor}, got {num_frames}."
             )
         num_latent_frames = (num_frames - 1) // temporal_factor + 1
-        block_frames = int(self.transformer.config.num_frames_per_block)
         if num_latent_frames % block_frames:
             raise ValueError(
                 "num_frames must map to a whole number of configured three-frame latent blocks; "

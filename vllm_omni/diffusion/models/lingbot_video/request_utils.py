@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -398,8 +398,6 @@ def normalize_lingbot_request(
     )
     explicit_num_frames = model_num_frames
     if explicit_num_frames is None and sampling.num_frames not in (None, 1):
-        # ``sampling.num_frames`` defaults to 1 (the image-model sentinel).
-        # Treat any other value as an explicit request; ``1`` means "omitted".
         explicit_num_frames = sampling.num_frames
 
     if mode is LingBotGenerationMode.T2I:
