@@ -14,6 +14,7 @@ from vllm.v1.utils import get_engine_client_zmq_addr
 from vllm_omni.distributed.omni_coordinator import (
     OmniCoordClientForStage,
     OmniCoordinator,
+    ReplicaInfo,
     ReplicaStatus,
 )
 
@@ -150,6 +151,51 @@ def test_omni_coordinator_wait_for_shutdown_unblocks_on_close(coord_env: _CoordE
     coordinator.close()
     waiter.join(timeout=1.0)
     assert not waiter.is_alive()
+
+
+def test_omni_coordinator_heartbeat_without_queue_length_preserves_last_value(coord_env: _CoordEnv):
+    coordinator = coord_env.coordinator(heartbeat_timeout=1000.0)
+    input_addr = "tcp://stage:missing-queue-length"
+    now = time.time()
+    coordinator._replicas[input_addr] = ReplicaInfo(
+        input_addr=input_addr,
+        output_addr="tcp://stage:missing-queue-length-out",
+        stage_id=0,
+        status=ReplicaStatus.UP,
+        queue_length=5,
+        last_heartbeat=now,
+        registered_at=now,
+    )
+
+    event = coordinator._parse_replica_event(
+        {
+            "input_addr": input_addr,
+            "output_addr": "tcp://stage:missing-queue-length-out",
+            "stage_id": 0,
+            "event_type": "heartbeat",
+            "status": ReplicaStatus.UP.value,
+        }
+    )
+    assert event is not None
+    assert event.queue_length is None
+
+    coordinator._handle_event(event)
+
+    assert coordinator._replicas[input_addr].queue_length == 5
+
+    new_input_addr = "tcp://stage:missing-registration-queue-length"
+    registration = coordinator._parse_replica_event(
+        {
+            "input_addr": new_input_addr,
+            "output_addr": "tcp://stage:missing-registration-queue-length-out",
+            "stage_id": 0,
+            "event_type": "update",
+            "status": ReplicaStatus.UP.value,
+        }
+    )
+    assert registration is not None
+    coordinator._handle_event(registration)
+    assert coordinator._replicas[new_input_addr].queue_length == 0
 
 
 def test_omni_coordinator_pub_coalescing_on_rapid_queue_updates(coord_env: _CoordEnv):

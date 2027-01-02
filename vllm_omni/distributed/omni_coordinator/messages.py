@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ class ReplicaEvent:
     stage_id: int  # Stage ID
     event_type: str  # "update" | "heartbeat"
     status: ReplicaStatus  # Current status
-    queue_length: int  # Current queue length
+    queue_length: int | None  # Current queue length, if provided
 
 
 @dataclass

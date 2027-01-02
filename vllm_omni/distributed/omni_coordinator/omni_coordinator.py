@@ -219,7 +219,7 @@ class OmniCoordinator:
                 stage_id=int(data["stage_id"]),
                 event_type=str(data["event_type"]),
                 status=ReplicaStatus(data.get("status")),
-                queue_length=int(data.get("queue_length", 0)),
+                queue_length=data.get("queue_length"),
             )
         except (KeyError, ValueError, TypeError):
             return None
@@ -375,7 +375,7 @@ class OmniCoordinator:
             output_addr=event.output_addr,
             stage_id=stage_id,
             status=event.status,
-            queue_length=event.queue_length,
+            queue_length=event.queue_length if event.queue_length is not None else 0,
             last_heartbeat=now,
             registered_at=now,
         )
