@@ -9,13 +9,79 @@ dependencies (CUDA/ROCm/CPU/XPU/NPU/MUSA/SAIL) without requiring extras like `[c
 """
 
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from setuptools import setup
+from setuptools import Command, Extension, setup
+from setuptools.command.build import build
+from setuptools.command.build_ext import build_ext
 from setuptools_scm import get_version
+
+NPU = Path("vllm_omni/platforms/npu")
+ROOT = Path(__file__).resolve().parent
+
+
+class BuildNPU(build):
+    sub_commands = [("build_npu_sources", None), *build.sub_commands]
+
+
+class BuildNPUSources(Command):
+    editable_mode = False
+
+    def initialize_options(self):
+        self.build_lib = None
+
+    def finalize_options(self):
+        self.set_undefined_options("build", ("build_lib", "build_lib"))
+
+    def run(self):
+        base = ROOT if self.editable_mode else Path(self.build_lib).resolve()
+        self.catlass_root = base / NPU / "third_party/catlass"
+        prepare = runpy.run_path(str(ROOT / NPU / "third_party/prepare.py"))
+        prepare["prepare_catlass"](self.catlass_root)
+
+
+def _monokernel_builder():
+    return runpy.run_path(str(ROOT / NPU / "monokernel/build.py"))
+
+
+def monokernel_extensions(device: str | None = None) -> list[Extension]:
+    requested = os.getenv("VLLM_OMNI_BUILD_MONOKERNELS", "").strip()
+    if not requested:
+        return []
+    builder = _monokernel_builder()
+    available = builder["TARGETS"]
+    targets = dict.fromkeys(item.strip() for item in requested.split(","))
+    for name in targets:
+        if name not in available:
+            raise ValueError(f"Unknown MonoKernel {name!r}. Available targets: {', '.join(available)}")
+    if (device or detect_target_device()) != "npu":
+        raise ValueError("CATLASS MonoKernels require VLLM_OMNI_TARGET_DEVICE=npu")
+    arch = builder["resolve_arch"]()
+    return [Extension(available[name].format(arch=arch), sources=[]) for name in targets]
+
+
+class BuildMonoKernels(build_ext):
+    """Use build_ext for platform wheel tags and editable installs of ctypes libraries."""
+
+    def get_ext_filename(self, fullname: str) -> str:
+        return os.path.join(*fullname.split(".")) + ".so"
+
+    def build_extension(self, ext: Extension) -> None:
+        self.run_command("build_npu_sources")
+        output = None if self.editable_mode else Path(self.get_ext_fullpath(ext.name)).resolve()
+        sources = self.get_finalized_command("build_npu_sources")
+        _monokernel_builder()["build_monokernel"](ext.name, output, catlass_root=sources.catlass_root)
+
+    def copy_extensions_to_source(self) -> None:
+        if self.editable_mode:
+            return
+        for ext in self.extensions:
+            Path(self.get_ext_fullpath(ext.name)).parent.mkdir(parents=True, exist_ok=True)
+        super().copy_extensions_to_source()
 
 
 def uninstall_onnxruntime() -> None:
@@ -129,7 +195,7 @@ def detect_target_device() -> str:
         return "cuda"
 
 
-def get_vllm_omni_version() -> str:
+def get_vllm_omni_version(device: str | None = None) -> str:
     """
     Get the vLLM-Omni version with device-specific suffix.
 
@@ -164,7 +230,7 @@ def get_vllm_omni_version() -> str:
         sep = "+" if "+" not in version else "."
 
         # Append device-specific suffix
-        device = detect_target_device()
+        device = device or detect_target_device()
 
         if device not in ("cuda", "rocm", "npu", "xpu", "musa", "cpu", "sail"):
             raise RuntimeError(f"Unknown target device: {device}")
@@ -217,14 +283,14 @@ def load_requirements(file_path: Path) -> list[str]:
     return requirements
 
 
-def get_install_requires() -> list[str]:
+def get_install_requires(device: str | None = None) -> list[str]:
     """
     Get the list of dependencies based on detected platform.
 
     Returns:
         List of requirement strings for the detected platform
     """
-    device = detect_target_device()
+    device = device or detect_target_device()
     requirements_dir = Path(__file__).parent / "requirements"
     requirements_file = requirements_dir / f"{device}.txt"
 
@@ -241,10 +307,22 @@ def get_install_requires() -> list[str]:
 
 if __name__ == "__main__":
     # Get platform-specific dependencies
-    install_requires = get_install_requires()
+    device = detect_target_device()
+    install_requires = get_install_requires(device)
+    extensions = monokernel_extensions(device)
+    commands = {}
+    options = {}
+    if device == "npu":
+        commands.update(build=BuildNPU, build_npu_sources=BuildNPUSources)
+        options["build"] = {"build_base": "build/npu"}
+    if extensions:
+        commands["build_ext"] = BuildMonoKernels
 
     # Setup configuration
     setup(
-        version=get_vllm_omni_version(),
+        version=get_vllm_omni_version(device),
         install_requires=install_requires,
+        ext_modules=extensions,
+        cmdclass=commands,
+        options=options,
     )

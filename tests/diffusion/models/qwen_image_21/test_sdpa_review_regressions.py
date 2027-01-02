@@ -10,7 +10,7 @@ from vllm_omni.diffusion.attention.backends import sdpa
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
-from vllm_omni.diffusion.models.qwen_image_21 import npu_attention
+from vllm_omni.diffusion.models.qwen_image_21.npu import attention as npu_attention
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 

@@ -290,6 +290,7 @@ tmp_test
 
 # Auto-generated version file (created by setuptools_scm during build)
 vllm_omni/_version.py
+/vllm_omni/platforms/npu/third_party/catlass/
 # output files
 *.wav
 # Vendored test reference audio (small, intentionally checked in)

@@ -411,6 +411,13 @@ class OmniServeCommand(CLISubcommand):
             title="OmniConfig", description="Configuration for vLLM-Omni multi-stage and diffusion models."
         )
 
+        if "--monokernel" not in serve_parser._option_string_actions:
+            omni_config_group.add_argument(
+                "--monokernel",
+                action="store_true",
+                default=False,
+                help="Enable the model's specialized MonoKernel inference path.",
+            )
         omni_config_group.add_argument(
             "--omni",
             action="store_true",

@@ -763,6 +763,7 @@ class StageDeployConfig:
     attention_backend: str | None = None
     moe_backend: str | None = None
     linear_backend: str | None = None
+    monokernel: bool | None = None
 
     # Generic execution, scheduling, and KV/cache behavior.
     enforce_eager: bool | None = None

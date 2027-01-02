@@ -8,6 +8,7 @@ import copy
 import math
 import weakref
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -54,13 +55,30 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, si
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
 from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
-from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class QwenImage21BlockContext:
+    modulation: torch.Tensor
+    freqs: torch.Tensor
+    target_token_mask: torch.Tensor | None
+    attn_metadata: AttentionMetadata | None
+    kv_cache: list[dict[str, dict[str, torch.Tensor]]] | None
+    cache_branch: str
+    cache_write_len: int | None
+    geometry: dict | None
+    is_decode: bool
+    has_padding: bool
+    sp_active: bool
+    sp_prefix_len: int
+    sp_prefix_sharded: bool
 
 
 class QwenImage21KVCache(list[dict[str, dict[str, torch.Tensor]]]):
@@ -390,7 +408,7 @@ class QwenImage21SwiGLUFeedForward(nn.Module):
         ):
             # Both projections own their outputs. Preserve the BF16 rounding
             # between SiLU and multiplication, including in the fused path.
-            from vllm_omni.diffusion.models.qwen_image_21.npu_fused_ops import can_fuse_swiglu, swiglu_inplace
+            from vllm_omni.diffusion.models.qwen_image_21.npu.fused_ops import can_fuse_swiglu, swiglu_inplace
 
             if can_fuse_swiglu(hidden_states):
                 return self.out(swiglu_inplace(self.gate_layer(hidden_states), self.proj(hidden_states)))
@@ -595,13 +613,19 @@ class QwenImage21Attention(nn.Module):
             prefix=f"{prefix}.to_out.0",
         )
 
+        impl_overrides = None
+        if quant_config is None and current_omni_platform.is_npu():
+            from vllm_omni.diffusion.models.qwen_image_21.npu.attention import QwenImage21SDPAImpl
+
+            impl_overrides = {"SDPA": QwenImage21SDPAImpl}
+
         self.attn = Attention(
             num_heads=self.num_heads,
             head_size=dim_head,
             softmax_scale=1.0 / (dim_head**0.5),
             causal=False,
             num_kv_heads=self.num_kv_heads,
-            impl_overrides={"SDPA": QwenImage21SDPAImpl} if quant_config is None else None,
+            impl_overrides=impl_overrides,
         )
         # Ring SP prefill (_ring_prefill) attends the replicated prefix rows locally: the same backend
         # selection, never sharded. No weights; built only when ring is active.
@@ -612,7 +636,7 @@ class QwenImage21Attention(nn.Module):
                 softmax_scale=1.0 / (dim_head**0.5),
                 causal=False,
                 num_kv_heads=self.num_kv_heads,
-                impl_overrides={"SDPA": QwenImage21SDPAImpl} if quant_config is None else None,
+                impl_overrides=impl_overrides,
                 skip_sequence_parallel=True,
             )
             if getattr(self.attn, "use_ring", False)
@@ -675,6 +699,26 @@ class QwenImage21Attention(nn.Module):
             ),
         )
         return torch.cat([prefix_output, target_output], dim=1)
+
+    def ulysses_prefill(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        metadata: AttentionMetadata | None,
+        prefix_len: int,
+        *,
+        prefix_sharded: bool = False,
+    ) -> torch.Tensor:
+        """Attend over local [prefix, target shard] QKV using per-layer metadata."""
+        if metadata is None:
+            metadata = AttentionMetadata()
+        metadata.joint_query = query[:, :prefix_len]
+        metadata.joint_key = key[:, :prefix_len]
+        metadata.joint_value = value[:, :prefix_len]
+        metadata.joint_strategy = "front"
+        metadata.joint_sharded = prefix_sharded
+        return self.attn(query[:, prefix_len:], key[:, prefix_len:], value[:, prefix_len:], metadata)
 
     def forward(
         self,
@@ -777,18 +821,8 @@ class QwenImage21Attention(nn.Module):
         if sp_prefix_len > 0 and self.prefix_attn is not None and block_causal:
             attn_output = self._ring_prefill(query, key, value, metadata, sp_prefix_len)
         elif sp_prefix_len > 0:
-            # Ulysses joint attention: the prefix joins as front tensors, so the full sequence is only
-            # assembled after the all-to-all. It is replicated across SP ranks normally; when the model
-            # sharded it, each rank holds its own rows and the joint tensors take the all-to-all too.
-            if metadata is None:
-                metadata = AttentionMetadata()
-            metadata.joint_query = query[:, :sp_prefix_len]
-            metadata.joint_key = key[:, :sp_prefix_len]
-            metadata.joint_value = value[:, :sp_prefix_len]
-            metadata.joint_strategy = "front"
-            metadata.joint_sharded = sp_prefix_sharded
-            attn_output = self.attn(
-                query[:, sp_prefix_len:], key[:, sp_prefix_len:], value[:, sp_prefix_len:], metadata
+            attn_output = self.ulysses_prefill(
+                query, key, value, metadata, sp_prefix_len, prefix_sharded=sp_prefix_sharded
             )
         elif cached_key is not None:
             if query.device.type == "xpu":
@@ -1275,8 +1309,6 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         # Ascend does not torch.compile this transformer. CUDA graph capture
         # also refuses non-CUDA devices, so a default graph manager still
         # executes eagerly on NPU. NZ eligibility uses this fact directly.
-        from vllm_omni.platforms import current_omni_platform
-
         self._nz_runs_eager = current_omni_platform.is_npu() and not current_omni_platform.supports_torch_inductor()
         self._decode_graph_manager = (
             QwenImage21DecodeGraphManager(
@@ -1750,63 +1782,24 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                     attn_metadata = AttentionMetadata()
                 attn_metadata.joint_valid_len = full_prefix_len
 
-        prepared_modulation = None
-        pointwise_validated = False
-        if (
-            joint_hidden_states.device.type in {"cuda", "npu", "musa"}
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-        ):
-            # Successful graph replay returned above; prefill and graph fallback
-            # still use this eager block loop and can share modulation.
-            # The model shares one modulation across all blocks. Materialize
-            # its token selection/scale/tanh once per step, using the same ops.
-            scale1, gate1, scale2, gate2 = modulation.chunk(4, dim=-1)
-            decode_broadcast = (
-                joint_hidden_states.device.type in ("npu", "musa")
-                and joint_hidden_states.dtype == torch.bfloat16
-                and batch_size == 1
-                and is_decode
-                and not sp_active
-            )
-            if decode_broadcast:
-                scale1, gate1, scale2, gate2 = (value[:-1].unsqueeze(1) for value in (scale1, gate1, scale2, gate2))
-                prepared_modulation = (1 + scale1, gate1.tanh(), 1 + scale2, gate2.tanh())
-            else:
-                prepared_modulation = (
-                    1 + _select_modulation_rows(scale1, local_mask),
-                    _select_modulation_rows(gate1, local_mask).tanh(),
-                    1 + _select_modulation_rows(scale2, local_mask),
-                    _select_modulation_rows(gate2, local_mask).tanh(),
-                )
-            if getattr(self, "_pointwise_contract_allowed", False):
-                # Native unquantized linear/norm operations preserve dtype,
-                # device and dense row layout. Validate the shared gates once
-                # per step, instead of repeating it at every pointwise call.
-                pointwise_validated = pointwise_eligible(
-                    joint_hidden_states, prepared_modulation[1], prepared_modulation[3]
-                )
-        # Hand each block its own layer's cache. Only the cache-dit wrapper, which collapses the stack into one
-        # cached unit, gets the full per-layer list and lets every real block select its layer. Under regional
-        # torch.compile a block that indexes the list reads its int `_layer_index`, so Dynamo specializes one graph
-        # per layer and hits its recompile limit (8), leaving the later blocks eager.
-        per_block_cache = kv_cache is not None and not self._cache_dit_wrapped_blocks()
-        for index, block in enumerate(self.transformer_blocks):
-            joint_hidden_states = block(
-                hidden_states=joint_hidden_states,
+        joint_hidden_states = self._run_blocks(
+            joint_hidden_states,
+            QwenImage21BlockContext(
                 modulation=modulation,
                 freqs=freqs,
                 target_token_mask=local_mask,
                 attn_metadata=attn_metadata,
-                sp_prefix_len=sp_prefix_len,
-                sp_decode=sp_active and is_decode,
-                sp_prefix_sharded=sp_prefix_sharded,
-                kv_cache=kv_cache[index] if per_block_cache else kv_cache,
+                kv_cache=kv_cache,
                 cache_branch=cache_branch,
                 cache_write_len=cache_write_len,
-                prepared_modulation=prepared_modulation,
-                _pointwise_validated=pointwise_validated,
-            )
+                geometry=geometry,
+                is_decode=is_decode,
+                has_padding=has_padding,
+                sp_active=sp_active,
+                sp_prefix_len=sp_prefix_len,
+                sp_prefix_sharded=sp_prefix_sharded,
+            ),
+        )
 
         if sp_prefix_sharded and kv_cache is not None:
             # Decode reads the replicated prefix cache on every rank; rebuild it from this
@@ -1847,6 +1840,56 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             return (output,)
 
         return Transformer2DModelOutput(sample=output)
+
+    def _run_blocks(self, joint_hidden_states: torch.Tensor, ctx: QwenImage21BlockContext) -> torch.Tensor:
+        """Share eager modulation and pass a layer-local cache to each native block."""
+        prepared_modulation = None
+        pointwise_validated = False
+        if (
+            joint_hidden_states.device.type in {"cuda", "npu", "musa"}
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            scale1, gate1, scale2, gate2 = ctx.modulation.chunk(4, dim=-1)
+            decode_broadcast = (
+                joint_hidden_states.device.type in ("npu", "musa")
+                and joint_hidden_states.dtype == torch.bfloat16
+                and joint_hidden_states.shape[0] == 1
+                and ctx.is_decode
+                and not ctx.sp_active
+            )
+            if decode_broadcast:
+                scale1, gate1, scale2, gate2 = (value[:-1].unsqueeze(1) for value in (scale1, gate1, scale2, gate2))
+                prepared_modulation = (1 + scale1, gate1.tanh(), 1 + scale2, gate2.tanh())
+            else:
+                prepared_modulation = (
+                    1 + _select_modulation_rows(scale1, ctx.target_token_mask),
+                    _select_modulation_rows(gate1, ctx.target_token_mask).tanh(),
+                    1 + _select_modulation_rows(scale2, ctx.target_token_mask),
+                    _select_modulation_rows(gate2, ctx.target_token_mask).tanh(),
+                )
+            if getattr(self, "_pointwise_contract_allowed", False):
+                pointwise_validated = pointwise_eligible(
+                    joint_hidden_states, prepared_modulation[1], prepared_modulation[3]
+                )
+        layer_caches = None if ctx.kv_cache is None or self._cache_dit_wrapped_blocks() else ctx.kv_cache
+        for index, block in enumerate(self.transformer_blocks):
+            joint_hidden_states = block(
+                hidden_states=joint_hidden_states,
+                modulation=ctx.modulation,
+                freqs=ctx.freqs,
+                target_token_mask=ctx.target_token_mask,
+                attn_metadata=ctx.attn_metadata,
+                sp_prefix_len=ctx.sp_prefix_len,
+                sp_decode=ctx.sp_active and ctx.is_decode,
+                sp_prefix_sharded=ctx.sp_prefix_sharded,
+                kv_cache=layer_caches[index] if layer_caches is not None else ctx.kv_cache,
+                cache_branch=ctx.cache_branch,
+                cache_write_len=ctx.cache_write_len,
+                prepared_modulation=prepared_modulation,
+                _pointwise_validated=pointwise_validated,
+            )
+        return joint_hidden_states
 
     def _decode_graph_forward(self, entry) -> torch.Tensor:
         """The exact decode-step computation, captured into a CUDA graph.

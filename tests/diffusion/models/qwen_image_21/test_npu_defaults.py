@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 from torch import nn
@@ -9,10 +11,28 @@ from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
-from vllm_omni.diffusion.models.qwen_image_21 import npu_attention
+from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer as transformer
+from vllm_omni.diffusion.models.qwen_image_21.npu import attention as npu_attention
 from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Transformer2DModel
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize("is_npu,quantized", [(False, False), (True, False), (True, True)])
+def test_sdpa_override_for_joint_and_ring_prefix(monkeypatch, is_npu, quantized):
+    monkeypatch.setattr(transformer.current_omni_platform, "is_npu", lambda: is_npu)
+    monkeypatch.setattr(transformer, "QKVParallelLinear", Mock(return_value=Mock(num_heads=2, num_kv_heads=2)))
+    monkeypatch.setattr(transformer, "RowParallelLinear", Mock())
+    attention = Mock(return_value=Mock(use_ring=True))
+    monkeypatch.setattr(transformer, "Attention", attention)
+
+    transformer.QwenImage21Attention(dim=16, heads=2, dim_head=8, quant_config=Mock() if quantized else None)
+
+    joint, prefix = attention.call_args_list
+    expected = {"SDPA": npu_attention.QwenImage21SDPAImpl} if is_npu and not quantized else None
+    assert joint.kwargs["impl_overrides"] == expected
+    assert prefix.kwargs["impl_overrides"] == expected
+    assert prefix.kwargs["skip_sequence_parallel"] is True
 
 
 @pytest.mark.parametrize(

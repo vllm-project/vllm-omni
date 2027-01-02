@@ -206,6 +206,52 @@ The decoder keeps its original PyTorch path when the operator cannot be
 imported, on other devices, with gradients enabled and during `torch.compile`
 tracing. Errors from the operator propagate.
 
+## Qwen-Image-2.1 prefill and decode on Ascend
+
+The [NPU installation guide](../../../getting_started/installation/npu.md)
+describes how to enable the BF16 `catlass` plan with
+`--monokernel --enforce-eager`. The pipeline chooses a Transformer
+class before constructing the model. With MonoKernel disabled, it uses
+`QwenImage21Transformer2DModel` directly and skips plan discovery.
+
+The pipeline chooses which component to optimize. At the original construction
+site, pass the component's native class and the model package to
+`resolve_monokernel_cls`. Instantiate the returned class with the original
+arguments. The same helper can resolve a decoder or another model component
+whose plan accepts those arguments.
+
+When enabled, the resolver uses `current_omni_platform.get_platform_name()`
+to import `<model_package>.<platform>.monokernel`. Each platform registers
+lazy class loaders in `PLANS` and sets `DEFAULT_PLAN` for an omitted name
+or `auto`. Only the selected loader runs. To add a platform, put its registry
+and implementations in the model's matching platform directory.
+
+For Qwen-Image-2.1, `npu/monokernel/catlass/transformer.py` defines
+`CatlassTransformer`, which inherits the native modules, weight names,
+SP hooks and forward method. Checkpoint parameters are filtered against
+the native constructor so a subclass can forward them through `**kwargs`.
+
+During CATLASS initialization, workers load a prebuilt library or build the
+selected target from local sources in a shared cache. Sequence-parallel
+workers check readiness together. An incompatible Ascend 910B grid or
+missing 2201 entry point fails initialization.
+
+The subclass overrides `_run_blocks` and handles packed weight lifetime.
+Its private executor selects a callable for each forward pass. On one device
+or with strict Ulysses and a replicated prefix, eligible prefill runs
+CATLASS projections and MLPs around the model's block-causal attention.
+It publishes the per-layer prefix KV after all blocks finish. Ulysses
+exchanges target rows and gathers prefix heads as in native prefill.
+An ineligible step calls `super()._run_blocks`. The regular loop
+passes each block its own cache. Cache-DiT
+still receives the full list. Passing one cache per native block avoids
+specializing a regional compile graph for every layer index.
+
+Single-device split decode submits pre-attention,
+FlashAttention and post-attention in order on one stream. Request geometry
+owns RoPE, metadata and workspace. The model drops packed weights on
+reload, level 2 sleep or detection of dynamic LoRA wrappers.
+
 ## Weight reloading
 
 Pipelines that support live RL weight updates opt in with
