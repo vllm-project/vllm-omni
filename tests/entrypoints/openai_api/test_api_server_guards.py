@@ -2329,6 +2329,34 @@ def test_diffusion_audio_tasks_distinguish_speech_and_sound(model_class, expecte
     assert _derive_supported_tasks(config.stage_configs) == (expected_task,)
 
 
+@pytest.mark.asyncio
+async def test_completions_request_text_only(multistage_handler, mocker, monkeypatch):
+    class MultimodalEngine(_FakeEngineClient):
+        output_modalities = ["text", None, "audio"]
+        generate = mocker.Mock()
+
+    monkeypatch.setattr(api_server, "AsyncOmni", MultimodalEngine)
+    engine = MultimodalEngine(
+        stage_configs=[object(), object(), object()],
+        vllm_config=SimpleNamespace(
+            lora_config=None,
+            model_config=SimpleNamespace(),
+            parallel_config=SimpleNamespace(_api_process_rank=0),
+        ),
+    )
+    state = State()
+    await api_server.omni_init_app_state(engine, state, _minimal_args())
+
+    completion_client = state.openai_serving_completion.args[0]
+    params = object()
+    result = completion_client.generate("hello", params, "cmpl-1", priority=2)
+    engine.generate.assert_called_once_with("hello", params, "cmpl-1", priority=2, output_modalities=["text"])
+    assert result is engine.generate.return_value
+    assert completion_client.renderer is engine.renderer
+    assert state.openai_serving_chat.kwargs["engine_client"] is engine
+    assert engine.output_modalities == ["text", None, "audio"]
+
+
 def test_flux_does_not_initialize_speech_handler(diffusion_handler):
     model = "black-forest-labs/FLUX.2-klein-4B"
     config = StageConfigFactory.create_typed_default_diffusion(model, {"model_class_name": "Flux2KleinPipeline"})
