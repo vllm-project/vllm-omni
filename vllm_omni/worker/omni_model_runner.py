@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
     from vllm_omni.outputs import OmniModelRunnerOutput
     from vllm_omni.worker.native_output_worker import NativeOutputWorker
+    from vllm_omni.worker.talker_cuda_graph import MixedTalkerStep
 
 logger = init_logger(__name__)
 
@@ -946,15 +947,43 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     marked.append(info)
             extra["model_intermediate_buffer"] = marked
             extra["runtime_additional_information"] = marked
+        logits_idx = getattr(input_batch, "logits_indices", None)
+        if getattr(input_batch, "num_draft_tokens", 0) and prefilling is not None and any(prefilling):
+            logits_idx = input_batch.query_start_loc[1 : num_reqs + 1] - 1
+            logits_idx[num_reqs - int(prefilling[:num_reqs].sum()) :] -= self._kstep_frames - 1
         cast(SupportsMRv2MultiFrameDecode, self.model).prepare_kstep_inputs(
             extra,
             num_reqs=num_reqs,
             prefilling=prefilling,
             seed_ids=model_inputs.get("input_ids"),
             ib_ids=getattr(input_batch, "input_ids", None),
-            logits_idx=getattr(input_batch, "logits_indices", None),
+            logits_idx=logits_idx,
         )
         return extra
+
+    def _run_mixed_talker_step(
+        self, model_inputs: dict[str, Any], extra: dict[str, Any], step: MixedTalkerStep
+    ) -> OmniOutput:
+        """Run real prompt prefixes, then generate the first K frames with their peers."""
+        from vllm.forward_context import get_forward_context, override_forward_context
+
+        prefix, blocks = step.contexts(get_forward_context())
+        with override_forward_context(prefix):
+            hidden = self.model(
+                input_ids=None,
+                positions=step.prefixes(model_inputs["positions"]),
+                inputs_embeds=step.prefixes(model_inputs["inputs_embeds"]),
+                seq_token_counts=step.prefix_lengths,
+            )
+        inputs = dict(model_inputs, seq_token_counts=[1] * len(step.spans))
+        for name in ("positions", "inputs_embeds", "input_ids"):
+            if inputs.get(name) is not None:
+                inputs[name] = step.blocks(inputs[name])
+        frames = step.frames
+        compact = [(i * frames, (i + 1) * frames) for i in range(len(step.spans))]
+        with override_forward_context(blocks):
+            output = self._run_kstep_model_forward(inputs, frames, dict(extra, request_token_spans=compact))
+        return output._replace(text_hidden_states=step.restore_hidden(hidden, output.text_hidden_states))
 
     def _run_kstep_model_forward(
         self,
@@ -1128,9 +1157,16 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     else:
                         runner_assisted_request = None
 
+        mixed_step = None
         if not dummy_run:
             assert batch_req_state is not None
             input_batch = self.prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
+            preprocess_batch = input_batch
+            if self._kstep_frames > 1 and input_batch.has_prefill and input_batch.num_draft_tokens:
+                from vllm_omni.worker.talker_cuda_graph import MixedTalkerStep
+
+                mixed_step = MixedTalkerStep.from_batch(input_batch, self._kstep_frames)
+                preprocess_batch = mixed_step.preprocess_batch(input_batch, self.model.kstep_continue_token_id)
             if runner_assisted_request is not None:
                 # Preserve the uniform decode bound. Mixed graphs instead
                 # need a stable varlen launch layout across packed layouts.
@@ -1232,7 +1268,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # updated values from the same tensor address.
         if not dummy_run:
             self.model_state.run_preprocess(
-                input_batch,
+                preprocess_batch if mixed_step is not None else input_batch,
                 model_inputs,
                 self.req_states,
                 self._dispatch_mtp_batch_descriptor,
@@ -1252,7 +1288,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 cast(SupportsMRv2MultiFrameDecode, self.model).flush_cuda_kstep_feedback()
                 kstep_extra = self._build_kstep_model_kwargs_extra(model_inputs, input_batch)
             if kstep_extra and scheduler_output.scheduled_spec_decode_tokens:
-                kstep_frames = talker_multiframe.applies(self.model, kstep_extra)
+                if mixed_step is not None:
+                    rows = mixed_step.decode_rows
+                    decode = {key: value[:rows] if value is not None else None for key, value in kstep_extra.items()}
+                    kstep_frames = talker_multiframe.applies(self.model, decode)
+                else:
+                    kstep_frames = talker_multiframe.applies(self.model, kstep_extra)
                 if kstep_frames != expected_frames:
                     raise RuntimeError(
                         f"MiniCPM-o scheduled {expected_frames}-frame Talker drafts "
@@ -1318,7 +1359,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     is_padding=input_batch.is_padding,
                 ):
                     self.kv_connector.pre_forward(scheduler_output)
-                    if kstep_frames > 1:
+                    model_output: Any
+                    if mixed_step is not None:
+                        model_output = self._run_mixed_talker_step(model_inputs, kstep_extra, mixed_step)
+                    elif kstep_frames > 1:
                         model_output = self._run_kstep_model_forward(model_inputs, kstep_frames, kstep_extra)
                     elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
                         assert self.cudagraph_manager is not None

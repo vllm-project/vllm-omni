@@ -1328,6 +1328,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         self.vllm_config = vllm_config
         self._enforce_eager = vllm_config.model_config.enforce_eager
         self._native_backbone_graphs = None
+        self._prompt_graphs = None
         if (
             not self._enforce_eager
             and getattr(config, "duplex_talker_backbone_graph", False) is True
@@ -1336,6 +1337,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             from .duplex.talker_backbone import NativeTalkerGraphs
 
             self._native_backbone_graphs = NativeTalkerGraphs(vllm_config.scheduler_config.max_num_seqs)
+            if (
+                getattr(vllm_config.model_config, "session_mode", None) == "duplex"
+                and getattr(vllm_config.model_config, "use_v2_model_runner", False)
+                and (vllm_config.additional_config or {}).get("talker_prefill_graphs") is True
+            ):
+                from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import PrefillGraphs
+
+                self._prompt_graphs = PrefillGraphs(vllm_config.model_config.max_model_len, talker=True)
             logger.info(
                 "MiniCPM-o Talker backbone CUDA graph cache allows up to %d bound views (max_num_seqs=%d)",
                 self._native_backbone_graphs.max_buckets,
@@ -2610,6 +2619,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if end <= start or index >= len(infos):
                 continue
             info = infos[index]
+            if isinstance(info, dict) and info.get("_omni_is_prefill"):
+                info["_omni_is_prefill"] = False
+                continue
             state = info.get("audio_state") if isinstance(info, dict) else None
             if not isinstance(state, dict):
                 continue
@@ -4193,6 +4205,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             output = backbone.forward(self.tts_model, positions, inputs_embeds)
             if output is not None:
                 return output
+        graphs = getattr(self, "_prompt_graphs", None)
+        if graphs is not None and intermediate_tensors is None and inputs_embeds is not None:
+            counts = kwargs.get("seq_token_counts")
+            if counts and max(counts) > 1:
+                output = graphs.run(self.tts_model, inputs_embeds, positions, counts)
+                if output is not None:
+                    return output
         return self.tts_model(
             input_ids=input_ids,
             positions=positions,

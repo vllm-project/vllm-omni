@@ -135,6 +135,87 @@ def test_prefill_eligibility_requires_known_layout_and_stateless_metadata(prefil
         assert not _eligible_prefill([replace(flash, rswa_window=64), gdn], 48)
 
 
+def test_talker_prefill_uses_bounded_flash_layouts_only(prefill_metadata):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import _eligible_prefill
+
+    flash, gdn = prefill_metadata
+    assert _eligible_prefill([flash], 48, (24, 24), talker=True)
+    assert not _eligible_prefill([flash, gdn], 48, (24, 24), talker=True)
+    assert not _eligible_prefill([replace(flash, causal=False)], 48, (24, 24), talker=True)
+    mixed = replace(flash, num_actual_tokens=5, max_query_len=4, query_start_loc=torch.tensor([0, 1, 5]))
+    assert _eligible_prefill([mixed], 5, (1, 4), talker=True)
+    assert not _eligible_prefill([mixed], 5, (2, 3), talker=True)
+    assert not _eligible_prefill([mixed], 5, (2, 4), talker=True)
+
+
+@pytest.mark.parametrize(("rows", "width", "allowed"), [(1, 64, True), (1, 65, False), (8, 3, True), (9, 3, False)])
+def test_talker_prefill_replay_bounds(prefill_metadata, rows, width, allowed):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import _eligible_prefill
+
+    flash, _ = prefill_metadata
+    tokens = rows * width
+    group = replace(
+        flash,
+        num_actual_tokens=tokens,
+        max_query_len=width,
+        query_start_loc=torch.arange(rows + 1) * width,
+        seq_lens=flash.seq_lens[:1].expand(rows),
+        block_table=flash.block_table[:1].expand(rows, -1),
+        slot_mapping=torch.arange(tokens),
+    )
+    assert _eligible_prefill([group], tokens, (width,) * rows, talker=True) is allowed
+
+
+def test_talker_prefill_refreshes_inputs_and_keys_on_kv_storage(prefill_metadata, monkeypatch, mocker):
+    from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import PrefillGraphs
+
+    flash, _ = prefill_metadata
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    graphs = PrefillGraphs(4096, talker=True)
+    run = mocker.patch.object(graphs.graphs, "run", return_value=(torch.empty(48, 4),))
+    layer = SimpleNamespace(kv_cache=None)
+
+    def model(*, input_ids, positions, intermediate_tensors, inputs_embeds):
+        assert intermediate_tensors is None
+        ctx = get_forward_context()
+        metadata = ctx.attn_metadata["tts"]
+        assert ctx.slot_mapping["tts"] is metadata.slot_mapping
+        assert metadata.scheduler_metadata is None
+        assert metadata.seq_lens.tolist() == [547, 1244]
+        assert metadata.block_table.eq(10).all()
+        assert metadata.slot_mapping.tolist() == list(range(10, 58))
+        return positions[:, None] + inputs_embeds
+
+    def invoke(offset):
+        meta = replace(
+            flash,
+            seq_lens=flash.seq_lens + offset,
+            block_table=torch.full_like(flash.block_table, offset),
+            slot_mapping=flash.slot_mapping + offset,
+        )
+        ctx = ForwardContext(
+            no_compile_layers={"tts": layer}, attn_metadata={"tts": meta}, slot_mapping={"tts": meta.slot_mapping}
+        )
+        with override_forward_context(ctx):
+            return graphs.run(model, torch.full((48, 4), offset), torch.arange(48) + offset, [24, 24])
+
+    assert invoke(0) is None
+    run.assert_not_called()
+    layer.kv_cache = torch.zeros(4, 1, 16, 8)
+    invoke(0)
+    invoke(10)
+    layer.kv_cache = layer.kv_cache.clone()
+    invoke(10)
+    first, updated, rebound = run.call_args_list
+    assert first.args[0] == updated.args[0]
+    assert first.args[0] != rebound.args[0]
+    (out,) = first.args[1](*updated.args[2:])
+    torch.testing.assert_close(out, (torch.arange(48)[:, None] + 20).expand(48, 4))
+
+
 def test_prefill_key_distinguishes_aliased_padding(prefill_metadata, monkeypatch, mocker):
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex import prefill
 

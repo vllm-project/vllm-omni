@@ -3171,6 +3171,27 @@ remaining transcript for delivery once. The speech bridge uses the fast
 tokenizer's incremental decoder across spoken units so a UTF-8 sequence
 can span two units. Each request and turn starts with fresh decoder state.
 
+The [optional mixed Talker policy](../serving/realtime_duplex_api.md#experimental-mixed-talker-prefill)
+keeps a full decode step when complete prompts can join it. The scheduler
+checks capacity before admission and checks the admitted rows and drafts
+again before it advances token counts. A prompt with P remaining inputs
+reserves P + K - 1 positions. The last K - 1 are feedback slots, not
+extra prompt tokens or a promise to emit K codes.
+
+The worker runs the first P - 1 inputs with causal attention. The last
+condition embedding starts the K-frame loop alongside the existing
+decoders, even if the request has a codec history from an earlier unit.
+Subsequent frames use the newly sampled codes. The two passes use disjoint
+KV slots and separate attention metadata. The worker restores request
+order before handing the output to the usual stop and cancellation paths.
+The connector still forwards only fresh codes.
+
+The short prompt graph cache is independent of the mixed policy. It
+reuses a layout only with the same KV storage and refreshes positions,
+slot mappings and block addresses for each call. During initial backbone
+graph capture, the decoder can update its input in place. Warmup, capture
+and the first live replay must start with the same embeddings and KV.
+
 The MiniCPM and generic presets in `barge_in_client.py` write audio to files.
 The client reserves the first response before sending the interruption
 and updates the acknowledgement if additional audio arrives. It sets

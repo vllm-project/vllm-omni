@@ -12,14 +12,21 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from ..graphs import UnitGraphs
 
 
-def _eligible_prefill(groups, tokens, lengths=()):
+def _eligible_prefill(groups, tokens, lengths=(), *, talker=False):
     flash = next((g for g in groups if isinstance(g, FlashAttentionMetadata)), None)
     if flash is None or not 1 < flash.max_query_len <= 256:
         return False
     batch = flash.seq_lens.numel()
     if not 1 <= batch <= 8:
         return False
-    if batch * flash.max_query_len != tokens:
+    if talker:
+        if any(getattr(g, "use_cascade", False) or getattr(g, "local_attn_metadata", None) is not None for g in groups):
+            return False
+        if tokens > 64 or not lengths or len(lengths) != batch or min(lengths) < 1:
+            return False
+        if sum(lengths) != tokens or max(lengths) != flash.max_query_len:
+            return False
+    elif batch * flash.max_query_len != tokens:
         if len(lengths) != batch or min(lengths) <= 1 or sum(lengths) != tokens or max(lengths) != flash.max_query_len:
             return False
     has_gdn = False
@@ -58,15 +65,16 @@ def _eligible_prefill(groups, tokens, lengths=()):
                 return False
         else:
             return False
-    return has_gdn
+    return not has_gdn if talker else has_gdn
 
 
 class PrefillGraphs:
     """Specialize to a batch layout, never to a request, context length, or cache slot."""
 
-    def __init__(self, max_model_len):
+    def __init__(self, max_model_len, *, talker=False):
+        self.talker = talker
         self.max_model_len = max_model_len
-        self.graphs = UnitGraphs("hybrid prefill", 24)
+        self.graphs = UnitGraphs("Talker prefill" if talker else "hybrid prefill", 24)
 
     def run(self, model, embeds, positions, seq_token_counts=None):
         if embeds is None or not embeds.is_cuda or len(embeds) <= 1 or torch.cuda.is_current_stream_capturing():
@@ -83,7 +91,7 @@ class PrefillGraphs:
             return None
         groups = list({id(g): g for g in meta.values()}.values())
         lengths = tuple(seq_token_counts) if seq_token_counts is not None else ()
-        if not _eligible_prefill(groups, len(embeds), lengths):
+        if not _eligible_prefill(groups, len(embeds), lengths, talker=self.talker):
             return None
         if not lengths:
             flash = next(g for g in groups if isinstance(g, FlashAttentionMetadata))
@@ -112,6 +120,12 @@ class PrefillGraphs:
         bindings = tuple(tuple(b.items()) for b in binding)
         key = (lengths, tuple(layout.items()), tuple(slot_ids.items()), pad_id, bindings)
 
+        if self.talker:
+            caches = [getattr(ctx.no_compile_layers.get(name), "kv_cache", None) for name in meta]
+            if not all(isinstance(cache, torch.Tensor) and cache.is_cuda for cache in caches):
+                return None
+            key += (tuple(cache.data_ptr() for cache in caches),)
+
         def forward(x, pos, *args):
             static = []
             for group, indices in zip(groups, binding, strict=True):
@@ -135,6 +149,8 @@ class PrefillGraphs:
                 is_padding=args[pad_id] if pad_id is not None else None,
             )
             with override_forward_context(current):
+                if self.talker:
+                    return (model(input_ids=None, positions=pos, intermediate_tensors=None, inputs_embeds=x),)
                 return (model(input_ids=None, positions=pos, inputs_embeds=x),)
 
         return self.graphs.run(key, forward, embeds, positions, *(t for _, t in buffers.values()))[0]

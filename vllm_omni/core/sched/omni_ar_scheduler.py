@@ -46,6 +46,7 @@ from vllm_omni.core.sched.streaming_session import (
     try_native_downstream_prompt_update,
     try_window_policy_update,
 )
+from vllm_omni.core.sched.talker_kstep_stats import TalkerKStepStats
 from vllm_omni.core.sched.utils import (
     free_kv_blocks_in_physical_order,
 )
@@ -200,8 +201,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     max_num_active_reqs: int
     max_num_running_reqs: int
     max_num_scheduled_tokens: int
+    num_lookahead_tokens: int
     prefill_capacity_bound: bool
 
+    _talker_kstep_stats: TalkerKStepStats | None = None
+    _talker_mixed_prefill: bool = False
+    _talker_mixed_plan: tuple[dict[str, int], set[str]] | None = None
     _dtps: DTPSScheduler | None = None
     _pd_rotator: LocalPDRotator | None = None
     input_ready: Callable[[str, dict[str, Any]], bool] | None = None
@@ -357,9 +362,45 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
+        if "talker_kstep_stats_interval" in extra and self._talker_kstep_armed():
+            interval = extra["talker_kstep_stats_interval"]
+            if type(interval) is not int or interval < 0:
+                raise ValueError("talker_kstep_stats_interval must be a positive integer or 0 to disable")
+            if interval > 0:
+                self._talker_kstep_stats = TalkerKStepStats(interval)
         self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
+        mixed = extra.get("talker_mixed_prefill", False)
+        if not isinstance(mixed, bool):
+            raise ValueError("talker_mixed_prefill must be a boolean")
+        self._talker_mixed_prefill = mixed and self._supports_talker_mixed_prefill()
+
+    def _supports_talker_mixed_prefill(self) -> bool:
+        """Only the local FlashAttention worker can split the booked KV layout."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        config = self.vllm_config
+        model = config.model_config
+        parallel = config.parallel_config
+        return (
+            self._talker_kstep_armed()
+            and getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
+            and getattr(model, "session_mode", None) == "duplex"
+            and model.use_v2_model_runner
+            and config.device_config.device_type == "cuda"
+            and config.attention_config.backend == AttentionBackendEnum.FLASH_ATTN
+            and not config.attention_config.backend_per_kind
+            and not config.scheduler_config.async_scheduling
+            and not parallel.use_ubatching
+            and parallel.tensor_parallel_size == 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not self._talker_refill_coalesce
+            and self._prefill_admission_min_batch <= 1
+            and not self._generation_coalescing_enabled()
+        )
 
     def add_request(self, request: Request) -> None:
         if request.request_id in getattr(self, "_overflowed_streaming_requests", ()):
@@ -698,6 +739,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._prefill_admission_min_running,
             )
 
+    def _generation_coalescing_enabled(self) -> bool:
+        return getattr(self, "_generation_max_wait_s", 0.0) > 0 and self._generation_min_batch_size > 1
+
     def _generation_coalescing_incompatibility(self, extra: Mapping[str, Any]) -> str | None:
         if self._prefill_admission_min_batch > 1:
             return "generation coalescing and ar_prefill_admission_* cannot be enabled together"
@@ -724,7 +768,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 target = 1
             extra = {**extra, "generation_min_batch_size": target}
         super()._init_generation_coalescing(extra)
-        if self._generation_min_batch_size > 1 and self._generation_max_wait_s:
+        if self._generation_coalescing_enabled():
             reason = self._generation_coalescing_incompatibility(extra)
             if reason:
                 raise ValueError(reason)
@@ -756,9 +800,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _should_defer_ar_generation(self, ready_ids: set[str]) -> bool:
         """Bound batch waiting without restarting the deadline as inputs arrive."""
-        max_wait = getattr(self, "_generation_max_wait_s", 0.0)
-        target = getattr(self, "_generation_min_batch_size", 1)
-        if not max_wait or target <= 1 or self._pause_state != PauseState.UNPAUSED:
+        if not self._generation_coalescing_enabled() or self._pause_state != PauseState.UNPAUSED:
             self._generation_batch_deadline = None
             return False
         if not ready_ids or self._generation_batch_ready(ready_ids):
@@ -766,7 +808,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return False
         now = time.monotonic()
         if self._generation_batch_deadline is None:
-            self._generation_batch_deadline = now + max_wait
+            self._generation_batch_deadline = now + self._generation_max_wait_s
         if now >= self._generation_batch_deadline:
             self._generation_batch_deadline = None
             return False
@@ -789,6 +831,77 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return False
         oldest = min(request.arrival_time for request in self.waiting)
         return time.time() - oldest < max_wait_s
+
+    def _plan_talker_mixed_prefill(self) -> tuple[dict[str, int], set[str]] | None:
+        """Allow a uniform decode prefix only if all ready prompts can finish this step."""
+        if (
+            not self.running
+            or not (self.kv_holding_waiting or self.waiting)
+            or self.vllm_config.cache_config.enable_prefix_caching
+            or self.async_kv_waiting
+            or self._pause_state != PauseState.UNPAUSED
+            or self.dynamic_sd_lookup is not None
+            or self.prefill_hold is not None
+            or self.connector is not None
+            or self.lora_config is not None
+        ):
+            return None
+
+        width = self.num_spec_tokens + 1
+        for req in self.running:
+            if (
+                not req.resumable
+                or req.num_computed_tokens < req.num_prompt_tokens
+                or req.num_tokens - req.num_computed_tokens != 1
+                or req.num_tokens != req.num_prompt_tokens + req.num_output_tokens
+                or req.num_in_flight_tokens
+                or req.num_stale_output_tokens
+                or req.next_decode_eligible_step > self.current_step + 1
+                or len(req.spec_token_ids) != self.num_spec_tokens
+                or req.num_tokens + width > self.max_model_len
+                or (req.max_tokens is not None and req.num_output_tokens + width > req.max_tokens)
+            ):
+                return None
+
+        decode = {r.request_id for r in self.running}
+        widths = dict.fromkeys(decode, width)
+        for req in (*self.kv_holding_waiting, *self.waiting):
+            if req.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+                continue
+            if (
+                req.status != RequestStatus.WAITING
+                or not req.resumable
+                or req.num_computed_tokens >= req.num_prompt_tokens - 1
+                or req.num_tokens != req.num_prompt_tokens
+                or req.num_tokens + width > self.max_model_len
+                or (req.max_tokens is not None and req.num_output_tokens + width > req.max_tokens)
+                or req.num_in_flight_tokens
+                or req.num_stale_output_tokens
+            ):
+                return None
+            widths[req.request_id] = req.num_prompt_tokens - req.num_computed_tokens
+        if len(widths) == len(decode) or len(widths) + self.num_waiting_for_streaming_input > self.max_num_active_reqs:
+            return None
+
+        budget = self.max_num_scheduled_tokens
+        if self.pp_microbatch_cap is not None:
+            budget = self.pp_microbatch_cap.apply(budget)
+        spec = self.vllm_config.speculative_config
+        draft_slots = spec.max_num_new_slots_for_drafting if spec else 0
+        config = self.scheduler_config
+        total = sum(widths.values()) + (len(widths) - len(decode)) * self.num_spec_tokens
+        if (
+            total > budget
+            or total + len(widths) * draft_slots > config.max_num_batched_tokens
+            or (config.enable_chunked_prefill and 0 < config.long_prefill_token_threshold < max(widths.values()))
+        ):
+            return None
+        cache = self.kv_cache_manager
+        extra = max(0, self.num_spec_tokens - self.num_lookahead_tokens)
+        needed = sum(LocalPDRotator._blocks_needed(self, self.requests[rid], n + extra) for rid, n in widths.items())
+        if needed + cache.watermark_blocks > cache.block_pool.get_num_free_blocks():
+            return None
+        return widths, decode
 
     def _should_coalesce_talker_refill(self) -> bool:
         """Give a near-full K-step batch one decode step to free more slots."""
@@ -1096,7 +1209,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             else:
                 widths.add(delta)
         uneven = len(widths) > 1
+        stats = getattr(self, "_talker_kstep_stats", None)
+        if stats is not None and starved_req_ids:
+            stats.context_limited.update(starved_req_ids)
         if not prefill_pending and not uneven:
+            return
+        if prefill_pending and getattr(self, "_talker_mixed_plan", None) is not None:
             return
         # A request too close to max_model_len to carry the padded width
         # schedules a single row next to the neighbours' 1+num_spec. Do NOT
@@ -1130,6 +1248,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         for req in self.running:
             if req.spec_token_ids:
                 req.spec_token_ids = []
+                if stats is not None:
+                    if prefill_pending:
+                        stats.cleared[req.request_id] = "prefill_pending"
+                    elif starved_req_ids:
+                        stats.cleared[req.request_id] = "context_limit"
+                    else:
+                        stats.cleared[req.request_id] = "span_mismatch"
 
     def _uses_duplex_verifier(self) -> bool:
         config = getattr(self, "vllm_config", None)
@@ -1189,8 +1314,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     scheduler_output.num_scheduled_tokens[req_id] -= len(drafts)
                     scheduler_output.total_num_scheduled_tokens -= len(drafts)
                 scheduler_output.scheduled_spec_decode_tokens.clear()
-        self._enforce_kstep_span_uniformity(scheduler_output)
+        rewrite = self._enforce_kstep_span_uniformity(scheduler_output)
         self._trim_minicpmo45_terminal_drafts(scheduler_output)
+        if self._talker_kstep_stats is not None:
+            self._talker_kstep_stats.record(scheduler_output, self.requests, rewrite)
         if self._window_policy is not None:
             self._window_policy.before_book(self.requests, scheduler_output)
         super()._update_after_schedule(scheduler_output)
@@ -1583,12 +1710,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._drop_aborted_queued_requests()
         self._resync_streaming_input_counter()
         blocked_text_requests = self._find_text_input_waits()
-        coalescing_enabled = bool(getattr(self, "_generation_max_wait_s", 0.0) and self._generation_min_batch_size > 1)
-        # Talker K-frame guard: a step whose decode spans would be uneven
-        # (mixed prefill+decode rows, or a first-step decode joining a
-        # steady-state K-step request) must not carry the K-step drafts --
-        # the multi-frame loop requires uniform decode spans and the runner
-        # refuses the rest.
+        coalescing_enabled = self._generation_coalescing_enabled()
+        if self._talker_kstep_stats is not None:
+            self._talker_kstep_stats.reset_guard()
         prefill_admission_deferred = self._should_defer_waiting_admission()
         coalesce_talker_refill = self._should_coalesce_talker_refill()
         if coalesce_talker_refill:
@@ -1633,7 +1757,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     defer_generation = self._should_defer_ar_generation(self._get_ar_coalescing_ready_request_ids())
                 if defer_generation:
                     self.max_num_scheduled_tokens = 0
+            self._talker_mixed_plan = None
             if not defer_generation:
+                if self._talker_mixed_prefill and not throttle_prefills and not step.deferred:
+                    self._talker_mixed_plan = self._plan_talker_mixed_prefill()
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
             phase_guard = (
                 self._pd_rotator.step(self, throttle_prefills)
@@ -1642,8 +1769,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and not (step.solo or step.drain or step.deferred)
                 else nullcontext()
             )
-            with phase_guard:
-                scheduler_output = super().schedule(throttle_prefills)
+            lookahead = None
+            if self._talker_mixed_plan is not None:
+                lookahead = self.num_lookahead_tokens
+                self.num_lookahead_tokens = max(lookahead, self.num_spec_tokens)
+            try:
+                with phase_guard:
+                    scheduler_output = super().schedule(throttle_prefills)
+            finally:
+                if lookahead is not None:
+                    self.num_lookahead_tokens = lookahead
             if self.flush_encoder_inputs is not None:
                 self.flush_encoder_inputs()
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
