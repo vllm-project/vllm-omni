@@ -4437,3 +4437,47 @@ def test_mmap_staging_survives_partial_thread_start(monkeypatch):
     dst = torch.full_like(src, -1)
     dist_backend_module._copy_mmap_tensor(dst, src)
     assert len(calls) == 1 and torch.equal(dst, src)
+
+
+@pytest.mark.parametrize(("cpus", "lanes"), [(4, 1), (16, 4), (96, 12)])
+@torch.inference_mode()
+def test_npu_mmap_staging_bits(monkeypatch, cpus, lanes):
+    backend = dist_backend_module
+    monkeypatch.setattr(backend.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(backend.os, "sched_getaffinity", lambda _: range(cpus), raising=False)
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 1)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    src = torch.arange((4 << 20) + 3, dtype=torch.int32).short().view(torch.bfloat16)
+    out = torch.zeros(src.numel() + 2, dtype=src.dtype)
+    dst = out[1:-1]
+    monkeypatch.delenv("VLLM_OMNI_NPU_DLO_PARALLEL_COPY", raising=False)
+    assert backend._npu_mmap_copy_lanes(dst, src) == 0
+    monkeypatch.setenv("VLLM_OMNI_NPU_DLO_PARALLEL_COPY", "1")
+    assert backend._npu_mmap_copy_lanes(dst, src) == lanes
+    backend._copy_mmap_tensor(dst, src)
+    assert torch.equal(dst.view(torch.int16), src.view(torch.int16))
+    assert not out[0] and not out[-1]
+    assert backend._npu_mmap_copy_lanes(out[:-2], dst) == 0
+    assert backend._npu_mmap_copy_lanes(dst[:32], src[:32]) == 0
+    assert backend._npu_mmap_copy_lanes(dst, src.view(torch.int16)) == 0
+    assert backend._npu_mmap_copy_lanes(dst, dst[:-1]) == 0
+    assert backend._npu_mmap_copy_lanes(dst, torch.empty(2 * src.numel(), dtype=src.dtype)[::2]) == 0
+    monkeypatch.setattr(backend.current_omni_platform, "is_npu", lambda: False)
+    assert backend._npu_mmap_copy_lanes(dst, src) == 0
+
+
+@pytest.mark.parametrize(
+    ("enabled", "npu", "extra", "expected"),
+    [(False, True, 0, False), (True, False, 0, False), (True, True, 0, True), (True, True, 1, False)],
+)
+def test_npu_mmap_staging_pin_budget(monkeypatch, enabled, npu, extra, expected):
+    monkeypatch.setenv("VLLM_OMNI_NPU_DLO_PIN_STAGING", str(int(enabled)))
+    monkeypatch.setattr(dist_backend_module.current_omni_platform, "is_npu", lambda: npu)
+    monkeypatch.setattr(dist_backend_module, "_dtype_size", lambda dtype: dtype.itemsize)
+    allocate = Mock()
+    monkeypatch.setattr(torch, "empty", allocate)
+    hook = Mock(pin_memory=False, metadata={torch.bfloat16: [{"numel": (2 << 30) + extra}]})
+    DistributedLayerwiseOffloadBackend._allocate_shared_cpu_staging_buffers([hook])
+    assert [call.kwargs["pin_memory"] for call in allocate.call_args_list] == [expected, expected]
+    assert not hook.pin_memory

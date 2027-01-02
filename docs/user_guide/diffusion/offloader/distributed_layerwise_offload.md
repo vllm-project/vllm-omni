@@ -300,6 +300,22 @@ With direct checkpoint mmap, the loader:
 7. preserves `post_load_weights()` and `validate_loaded_weights()` lifecycle
    hooks.
 
+### Ascend host staging
+
+For rank-local mmap on NPU, set either variable to `1` before starting
+workers. Both are off by default. Registered direct H2D bypasses staging.
+
+- `VLLM_OMNI_NPU_DLO_PARALLEL_COPY` enables byte copies for contiguous
+  CPU BF16 views of at least 8 MiB when PyTorch uses one intra-op thread.
+  The caller shares up to 12 lanes with helper threads. The limit uses
+  CPU affinity divided by world size. Check CPU contention across ranks.
+- `VLLM_OMNI_NPU_DLO_PIN_STAGING` requests pinned memory for the two
+  shared slots even when `pin_cpu_memory` is false. The override applies
+  only when their combined payload fits in 8 GiB per allocation pair.
+  For larger pairs the slots remain pageable. Budget pinned RAM across
+  workers and components. Allocation errors propagate. Disable the
+  override if the host cannot pin the requested memory.
+
 ### One-shot disk-backed components
 
 A component that runs one forward per request and reads each block once may

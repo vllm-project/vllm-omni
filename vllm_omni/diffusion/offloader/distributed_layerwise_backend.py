@@ -18,6 +18,7 @@ This module implements the RFC-1 "Distributed Layerwise Offload" mechanism that:
 
 from __future__ import annotations
 
+import ctypes
 import os
 import threading
 import time
@@ -35,6 +36,7 @@ from torch import nn
 from vllm.distributed.parallel_state import get_tp_group, model_parallel_is_initialized
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.model_loader.host_weight_plan import (
@@ -103,16 +105,56 @@ def _host_copy_lanes(nbytes: int) -> int:
     return max(1, min(4, cpus // ranks, nbytes // (128 << 20)))
 
 
+def _npu_mmap_copy_lanes(dst: torch.Tensor, src: torch.Tensor) -> int:
+    """Use raw bytes only for disjoint, flat BF16 storage owned by DLO."""
+    if (
+        src.layout != torch.strided
+        or src.nbytes < (8 << 20)
+        or not envs.VLLM_OMNI_NPU_DLO_PARALLEL_COPY
+        or not current_omni_platform.is_npu()
+        or src.ndim != 1
+        or src.shape != dst.shape
+        or torch.get_num_threads() != 1
+    ):
+        return 0
+    for tensor in (src, dst):
+        if (
+            tensor.device.type != "cpu"
+            or tensor.dtype != torch.bfloat16
+            or tensor.layout != torch.strided
+            or not tensor.is_contiguous()
+            or tensor.requires_grad
+            or tensor.is_neg()
+        ):
+            return 0
+    if not src.data_ptr() or not dst.data_ptr() or abs(src.data_ptr() - dst.data_ptr()) < src.nbytes:
+        return 0
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return 0
+    ranks = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    return min(12, cpus // ranks)
+
+
 def _copy_mmap_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
     """Join all disjoint CPU writes before handing the pinned slot to H2D."""
-    lanes = _host_copy_lanes(src.nbytes)
-    if lanes == 1 or src.device.type != "cpu" or dst.device.type != "cpu" or not dst.is_pinned():
+    byte_lanes = _npu_mmap_copy_lanes(dst, src)
+    lanes = byte_lanes or _host_copy_lanes(src.nbytes)
+    if not byte_lanes and (lanes == 1 or src.device.type != "cpu" or dst.device.type != "cpu" or not dst.is_pinned()):
         dst.copy_(src)
         return
 
     @torch.inference_mode()
     def copy_slice(target: torch.Tensor, value: torch.Tensor) -> None:
-        target.copy_(value)
+        if byte_lanes:
+            ctypes.memmove(target.data_ptr(), value.data_ptr(), value.nbytes)
+        else:
+            target.copy_(value)
+
+    if lanes == 1:
+        copy_slice(dst, src)
+        return
 
     targets, values = dst.chunk(lanes), src.chunk(lanes)
     futures = []
@@ -2951,6 +2993,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     max_sizes[dtype] = max(max_sizes.get(dtype, 0), total)
 
         pin_memory = hooks[0].pin_memory if hooks else bool(resident_group and resident_group.pin_memory)
+        if not pin_memory and envs.VLLM_OMNI_NPU_DLO_PIN_STAGING and current_omni_platform.is_npu():
+            payload = 2 * sum(n * _dtype_size(dtype) for dtype, n in max_sizes.items())
+            if payload <= (8 << 30):
+                pin_memory = True
+            else:
+                logger.warning_once("NPU DLO staging exceeds 8 GiB per rank, keeping pageable slots")
         shared_staging: list[dict[torch.dtype, torch.Tensor] | None] = [None, None]
         for slot in range(2):
             buffers: dict[torch.dtype, torch.Tensor] = {}
