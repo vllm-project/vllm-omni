@@ -190,11 +190,12 @@ def test_npu_qk_norm_rope_ignores_installed_mindiesd(monkeypatch: pytest.MonkeyP
     torch.testing.assert_close(actual_k, expected_k, atol=0, rtol=0)
 
 
-@pytest.mark.cpu
+@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Eagle branch is dispatch-bound to NPU tensors, so exercise it on device."""
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
 
-    qkv, expected_q_weight, expected_k_weight, rope_table = _packed_inputs()
+    qkv, expected_q_weight, expected_k_weight, rope_table = _packed_inputs("npu")
     packed = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM))
     q, k, v = packed.split(_HEAD_COUNTS, dim=1)
     outputs = (q.neg(), k.neg(), v.clone())
@@ -225,16 +226,14 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("is_npu", [True, False], ids=["npu-without-eagle", "non-npu-with-eagle"])
-def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> None:
+def test_packed_qkv_skips_eagle_off_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
 
     qkv, q_weight, k_weight, rope_table = _packed_inputs()
     q, k, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
-    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: is_npu)
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: False)
     eagle = Mock(side_effect=AssertionError("unexpected Eagle invocation"))
-    module = None if is_npu else types.SimpleNamespace(eagle_split_norm_rope_concat=eagle)
-    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", module)
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
 
     q_out, k_out, v_out, q_raw, k_raw = _run_packed(qkv, q_weight, k_weight, rope_table)
 
@@ -246,6 +245,54 @@ def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> N
     assert q_raw.data_ptr() == qkv.data_ptr()
     torch.testing.assert_close(q_raw, q, atol=0, rtol=0)
     torch.testing.assert_close(k_raw, k, atol=0, rtol=0)
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_packed_qkv_npu_tensor_without_mindiesd_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An NPU tensor must survive a missing MindIE-SD instead of raising ImportError."""
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    qkv, q_weight, k_weight, rope_table = _packed_inputs("npu")
+    q, k, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", None)
+
+    q_out, k_out, v_out, q_raw, k_raw = _run_packed(qkv, q_weight, k_weight, rope_table)
+
+    assert q_raw is not None and k_raw is not None
+    assert q_raw.data_ptr() == qkv.data_ptr()
+    expected_q, expected_k = _reference(q, k, q_weight, k_weight, rope_table)
+    torch.testing.assert_close(q_out, expected_q, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(k_out, expected_k, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(v_out, v, atol=0, rtol=0)
+
+
+@pytest.mark.cpu
+def test_packed_qkv_cpu_tensors_skip_eagle_on_npu_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An NPU platform must not send CPU tensors to the MindIE-SD Eagle op.
+
+    Eagle only registers a PrivateUse1 kernel, so a platform-level check breaks
+    CPU-tensor callers (CPU tests, reference paths) when the process runs on an
+    NPU host and MindIE-SD is installed.
+    """
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    qkv, q_weight, k_weight, rope_table = _packed_inputs("cpu")
+    q, k, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
+    assert qkv.device.type == "cpu"
+    eagle = Mock(side_effect=AssertionError("Eagle must not receive CPU tensors"))
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
+
+    q_out, k_out, v_out, q_raw, k_raw = _run_packed(qkv, q_weight, k_weight, rope_table)
+
+    eagle.assert_not_called()
+    expected_q, expected_k = _reference(q, k, q_weight, k_weight, rope_table)
+    torch.testing.assert_close(q_out, expected_q, atol=0, rtol=0)
+    torch.testing.assert_close(k_out, expected_k, atol=0, rtol=0)
+    torch.testing.assert_close(v_out, v, atol=0, rtol=0)
+    assert q_raw is not None and k_raw is not None
+    assert q_raw.data_ptr() == qkv.data_ptr()
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
