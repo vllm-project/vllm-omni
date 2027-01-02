@@ -62,7 +62,7 @@ def client(tmp_path, monkeypatch):
         await asyncio.sleep(0.01)
         await context.mark_started()
         return api_server._image_json_response(
-            api_server._build_image_generation_response(
+            await api_server._build_image_generation_response(
                 images=[Image.new("RGB", (8, 8))] * request.n,
                 request=request,
                 stage_durations=None,
