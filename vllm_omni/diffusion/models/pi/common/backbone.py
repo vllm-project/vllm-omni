@@ -150,6 +150,7 @@ def embed_multimodal_prefix(
     *,
     paligemma: nn.Module,
     expected_num_views: int | None = None,
+    openpi_bf16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compose ordered camera and language embeddings into one prefix.
 
@@ -184,7 +185,12 @@ def embed_multimodal_prefix(
         embeddings.append(image_embedding)
         padding_masks.append(image_mask[:, None].expand(batch_size, num_image_tokens))
 
-    language_embedding = embed_language_tokens(paligemma, lang_tokens)
+    if openpi_bf16:
+        # OpenPI scales by sqrt(width) before rounding, not a BF16 scale buffer.
+        tokens = paligemma.model.language_model.embed_tokens
+        language_embedding = torch.nn.functional.embedding(lang_tokens, tokens.weight) * math.sqrt(tokens.embedding_dim)
+    else:
+        language_embedding = embed_language_tokens(paligemma, lang_tokens)
     embeddings.append(language_embedding)
     padding_masks.append(lang_masks)
 

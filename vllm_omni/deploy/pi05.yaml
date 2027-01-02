@@ -5,9 +5,8 @@
 pipeline: pi05
 async_chunk: false
 distributed_executor_backend: mp
-# float32 or bfloat16. bfloat16 is faster and halves memory at a numerical cost;
-# read "Choosing a dtype" in the recipe before switching.
-dtype: float32
+# Mixed BF16 by default. Set float32 for full-precision inference.
+dtype: bfloat16
 
 stages:
   - stage_id: 0

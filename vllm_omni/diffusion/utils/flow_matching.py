@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import math
 
@@ -55,3 +55,26 @@ class SinusoidalPositionalEncoding(nn.Module):
         freqs = timesteps.unsqueeze(-1) * exponent.exp()  # (B, T, half_dim)
         enc = torch.cat([torch.sin(freqs), torch.cos(freqs)], dim=-1)  # (B, T, embedding_dim)
         return enc
+
+
+def flow_sde_step(
+    data: torch.Tensor,
+    noise: torch.Tensor,
+    sigma: torch.Tensor,
+    eps: torch.Tensor,
+    *,
+    t: float,
+    t_next: float,
+    return_logprob: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Sample from predicted endpoints in noise-time coordinates (1 = noise, 0 = data)."""
+    delta = t - t_next
+    mean = data * (1.0 - t_next) + noise * (t_next - sigma.square() * delta / (2.0 * t))
+    std = math.sqrt(delta) * sigma
+    sample = mean + eps * std
+    if not return_logprob:
+        return sample, None
+    deterministic = std == 0
+    safe_std = torch.where(deterministic, 1.0, std)
+    logprob = -torch.log(safe_std) - 0.5 * math.log(2.0 * math.pi) - 0.5 * ((sample - mean) / safe_std) ** 2
+    return sample, torch.where(deterministic, 0.0, logprob)

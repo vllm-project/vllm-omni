@@ -173,6 +173,7 @@ def _reject(message: str) -> ARDiffusionRequestRejectedError:
 class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
     """Cosmos3-Nano-Sim-Auto rollout on the AR-Diffusion paged ring or the dense oracle ring."""
 
+    policy_rollout_inputs = None
     dummy_run_num_frames: ClassVar[int] = 0
     _transformer_cls_override: ClassVar[type[Cosmos3NanoSimAutoTransformer]] = Cosmos3NanoSimAutoTransformer
     _MAIN_BRANCH = "main"

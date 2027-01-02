@@ -417,6 +417,7 @@ def _validate_multiview_cache_backend(od_config: OmniDiffusionConfig) -> None:
 class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
     """Joint camera/LiDAR and camera-only generation with checkpoint-owned view layouts."""
 
+    policy_rollout_inputs = None
     attention_strategy_components = ()
 
     # The generic engine warmup has no per-camera WSM inputs and uses image

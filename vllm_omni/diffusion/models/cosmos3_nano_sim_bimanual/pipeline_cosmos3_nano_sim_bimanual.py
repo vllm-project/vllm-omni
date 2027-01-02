@@ -207,6 +207,7 @@ def get_cosmos3_nano_sim_bimanual_pre_process_func(od_config: OmniDiffusionConfi
 class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
     """Cosmos3-Nano-Sim-Bimanual inference with persistent dense GEN K/V."""
 
+    policy_rollout_inputs = None
     attention_strategy_components = ()
 
     # The generic 512x512 one-step warmup is incompatible with this model's
