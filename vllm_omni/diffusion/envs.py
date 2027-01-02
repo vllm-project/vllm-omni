@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     MASTER_PORT: int | None = None
     CUDA_HOME: str | None = None
     LOCAL_RANK: int = 0
+    VLLM_OMNI_EVICT_SHARD_CACHE: bool = False
     VLLM_OMNI_NPU_DLO_PARALLEL_COPY: bool = False
     VLLM_OMNI_NPU_DLO_PIN_STAGING: bool = False
     VLLM_OMNI_PACKED_QKV: bool = False
@@ -34,6 +35,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # local rank of the process in the distributed setting, used to determine
     # the GPU device id
     "LOCAL_RANK": lambda: int(os.environ.get("LOCAL_RANK", "0")),
+    "VLLM_OMNI_EVICT_SHARD_CACHE": lambda: os.environ.get("VLLM_OMNI_EVICT_SHARD_CACHE", "0").lower() in ("1", "true"),
     "VLLM_OMNI_NPU_DLO_PARALLEL_COPY": lambda: os.environ.get("VLLM_OMNI_NPU_DLO_PARALLEL_COPY") == "1",
     "VLLM_OMNI_NPU_DLO_PIN_STAGING": lambda: os.environ.get("VLLM_OMNI_NPU_DLO_PIN_STAGING") == "1",
     # Opt-in portable packed QKV/O exchanges for strict Ulysses. Read

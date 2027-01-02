@@ -1,4 +1,5 @@
 profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,duplex}
+turn_speculative_method: ${oc.env:VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD,ngram}
 session_mode: ${modes.${profile}.session_mode}
 pipeline: ${modes.${profile}.pipeline}
 cuda_mps: ${modes.${profile}.cuda_mps}
@@ -72,6 +73,24 @@ transport_defaults: &transport
   connector_get_sleep_s: 0.01
   connector_get_max_wait_first_chunk: 3000
   connector_get_max_wait: 300
+
+turn_speculative_configs:
+  none: null
+  ngram:
+    method: ngram
+    num_speculative_tokens: 15
+    prompt_lookup_min: 1
+    prompt_lookup_max: 4
+  dspark: &turn_dspark_spec
+    method: dspark
+    model: ${oc.env:VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL,openbmb/MiniCPM-o-5_5-VL-only-DSpark}
+    num_speculative_tokens: 15
+    enable_adaptive_verification: false
+
+turn_npu_speculative_configs:
+  none: null
+  ngram: null
+  dspark: *turn_dspark_spec
 
 modes:
   duplex:
@@ -229,7 +248,8 @@ modes:
             extra:
               codec_first_chunk_frames: 50
         stages:
-          - stage_id: 0
+          - &turn_npu_thinker
+            stage_id: 0
             devices: '0,1'
             tensor_parallel_size: 2
             max_num_seqs: 16
@@ -240,7 +260,7 @@ modes:
             enable_flashinfer_autotune: false
             skip_mm_profiling: true
             enforce_eager: true
-            speculative_config: null
+            speculative_config: ${turn_npu_speculative_configs.${turn_speculative_method}}
             compilation_config: &npu_eager
               mode: 0
               cudagraph_mode: NONE
@@ -266,7 +286,8 @@ modes:
             compilation_config: *npu_eager
             additional_config: {}
     stages:
-      - <<: *thinker
+      - &turn_thinker
+        <<: *thinker
         max_num_seqs: 64
         max_model_len: 4096
         gpu_memory_utilization: 0.93
@@ -286,11 +307,7 @@ modes:
           max_tokens: 512
           repetition_penalty: 1.0
           detokenize: true
-        speculative_config:
-          method: ngram
-          num_speculative_tokens: 15
-          prompt_lookup_min: 1
-          prompt_lookup_max: 4
+        speculative_config: ${turn_speculative_configs.${turn_speculative_method}}
       - <<: *talker
         hf_overrides:
           rope_parameters:
@@ -327,6 +344,21 @@ modes:
         gpu_memory_utilization: 0.4
         devices: '1,1'
         num_replicas: 2
+
+  thinker_turn:
+    session_mode: turn
+    pipeline: minicpmo_5_5_turn_thinker_only
+    cuda_mps: false
+    async_chunk: false
+    max_sessions: 64
+    collect_stats: false
+    connectors: null
+    platforms:
+      npu:
+        stages:
+          - *turn_npu_thinker
+    stages:
+      - *turn_thinker
 
   thinker: &thinker_only
     session_mode: duplex

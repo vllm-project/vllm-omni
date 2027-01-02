@@ -15,6 +15,7 @@ import mmap
 import os
 import shutil
 import sys
+import threading
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -51,6 +52,20 @@ _failed_shm_copies: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Stream]] =
 # Sentinel so compute-then-assign packing can tell "field not packed" apart from
 # "field packed to None".
 _UNSET = object()
+
+_PINNED_HOST_TLS = threading.local()
+_MAX_PINNED_HOST_CACHE_BYTES = 256 * 1024 * 1024
+
+
+def _reuse_pinned_d2h_enabled() -> bool:
+    """Return whether thread-local pinned D2H staging buffer reuse is opted in."""
+    return os.environ.get("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "0") == "1"
+
+
+def release_pinned_d2h_buffer() -> None:
+    """Release the calling thread's cached pinned D2H staging buffer, if any."""
+    if hasattr(_PINNED_HOST_TLS, "buffer"):
+        delattr(_PINNED_HOST_TLS, "buffer")
 
 
 class LingBotRingRGB(np.ndarray):
@@ -347,15 +362,43 @@ def _unlink_shm_handles(handles: list[dict[str, Any]]) -> None:
             pass
 
 
+def _is_pinned_host_oom(exc: RuntimeError) -> bool:
+    """Return True when *exc* indicates pinned host allocation exhaustion."""
+    message = str(exc)
+    return "MallocHost" in message or "out of memory" in message.lower()
+
+
 def _allocate_d2h_buffer(tensor: torch.Tensor) -> torch.Tensor:
+    """Allocate a host staging buffer for a non-blocking accelerator D2H copy.
+
+    When ``PIN_MEMORY`` is True and ``VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H=1``,
+    payloads with ``0 < nbytes <= _MAX_PINNED_HOST_CACHE_BYTES`` reuse a single
+    thread-local pinned byte buffer, releasing any smaller cached buffer before
+    growing so peak pinned memory stays bounded to one allocation. Callers must
+    synchronize ``d2h_stream`` and finish consuming the returned view before
+    calling ``_allocate_d2h_buffer`` again on the same thread. On pinned host
+    OOM, any cached buffer on the calling thread is released and a pageable
+    buffer is returned instead.
+    """
+    nbytes = tensor.numel() * tensor.element_size()
+    reuse_pinned = PIN_MEMORY and _reuse_pinned_d2h_enabled() and 0 < nbytes <= _MAX_PINNED_HOST_CACHE_BYTES
+    if reuse_pinned:
+        cached: torch.Tensor | None = getattr(_PINNED_HOST_TLS, "buffer", None)
+        if cached is not None and cached.numel() >= nbytes:
+            return cached[:nbytes].view(tensor.dtype).view(tensor.shape)
+        cached = None
+        release_pinned_d2h_buffer()
     try:
+        if reuse_pinned:
+            new_buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=True)
+            view = new_buf.view(tensor.dtype).view(tensor.shape)
+            _PINNED_HOST_TLS.buffer = new_buf
+            return view
         return torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=PIN_MEMORY)
     except RuntimeError as exc:
-        # Ascend can run out of free pages for pinned host allocations.
-        # A pageable buffer can still carry the same data.
-        message = str(exc)
-        if "MallocHost" not in message and "out of memory" not in message.lower():
+        if not _is_pinned_host_oom(exc):
             raise
+        release_pinned_d2h_buffer()
         logger.warning_once(
             "Pinned host buffer unavailable for shape=%s dtype=%s; copying through pageable memory.",
             tuple(tensor.shape),
