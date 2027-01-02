@@ -289,6 +289,470 @@ def test_condition_kv_cache_restores_each_phase_from_device_or_host(host_quantiz
         assert cache.offloaded and (cache._ring is None) == (host_quantization == "none")
 
 
+def _hybrid_cache(layers=5, host_layers=2, rows=5, heads=2, dim=4, overlap_d2d=False):
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+
+    cache = R1ConditionKVCache(
+        phases=4,
+        num_layers=layers,
+        capacity_rows=8,
+        heads=heads,
+        head_dim=dim,
+        dtype=torch.bfloat16,
+        device="cpu",
+        host_quantization="none",
+        host_layers=host_layers,
+        overlap_d2d=overlap_d2d,
+    )
+    return cache, _ConditionStaging(layers, rows, heads, dim)
+
+
+def _fill_staging(staging, generator):
+    written = [
+        tuple(torch.randn(target.shape, generator=generator).to(torch.bfloat16) for target in view)
+        for view in staging.views
+    ]
+    for view, values in zip(staging.views, written):
+        for target, value in zip(view, values):
+            target.copy_(value)
+    return written
+
+
+def _assert_restores(cache, staging, phase, want) -> None:
+    for view in staging.views:
+        for target in view:
+            target.zero_()
+    cache.restore("s", phase, staging)
+    for layer, values in enumerate(want):
+        cache.wait_layer(layer)
+        for got, value in zip(staging.views[layer], values):
+            assert torch.equal(got, value)
+
+
+def test_condition_kv_cache_splits_layers_between_device_and_host() -> None:
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+
+    cache, staging = _hybrid_cache()
+    shape = dict(phases=4, num_layers=5, capacity_rows=8, heads=2, head_dim=4, dtype=torch.bfloat16)
+    layer_bytes = 4 * 2 * 8 * 2 * 4 * 2
+    assert R1ConditionKVCache.device_bytes(**shape, host_quantization="none", host_layers=2) == 3 * layer_bytes
+    assert R1ConditionKVCache.device_bytes(**shape, host_quantization="none") == 0
+    assert R1ConditionKVCache.device_bytes(**shape) == 5 * layer_bytes
+    assert all(tensor is None for tensor in (cache._storage, cache._resident))
+    assert cache.claim("s", 5)
+    assert cache._resident is not None and cache._storage is not None
+    assert cache._resident.shape == (4, 3, 2, 8, 2, 4) and cache._storage.shape == (4, 2, 2, 8, 2, 4)
+    assert cache._ring is None and cache._scales is None and cache.offloaded
+    assert cache._resident.nbytes == 3 * layer_bytes and cache._storage.nbytes == 2 * layer_bytes
+
+    generator = torch.Generator().manual_seed(0)
+    phases = []
+    for phase in range(4):
+        phases.append(_fill_staging(staging, generator))
+        assert not cache.ready("s", phase)
+        cache.store("s", phase, staging)
+    for phase in (3, 0, 2, 1):
+        _assert_restores(cache, staging, phase, phases[phase])
+    assert torch.equal(cache._resident[1, 2, 0, :5], phases[1][2][0])
+    assert torch.equal(cache._storage[1, 0, 1, :5], phases[1][3][1])
+
+    phases[2] = _fill_staging(staging, generator)
+    cache.store("s", 2, staging)
+    for phase in range(4):
+        _assert_restores(cache, staging, phase, phases[phase])
+
+    resident, storage = cache._resident, cache._storage
+    cache.release("s")
+    assert not cache.owns("s") and not any(cache.ready("s", phase) for phase in range(4))
+    with pytest.raises(RuntimeError, match="not stored"):
+        cache.restore("s", 0, staging)
+    with pytest.raises(RuntimeError, match="not held"):
+        cache.store("s", 0, staging)
+    assert cache.claim("s", 5) and not cache.ready("s", 0)
+    assert cache._resident is resident and cache._storage is storage
+    assert not cache.claim("large", 9) and not cache.owns("s")
+
+
+@pytest.mark.parametrize(
+    ("host_layers", "host_quantization", "match"),
+    [
+        (0, "none", "between 1 and 4"),
+        (5, "none", "between 1 and 4"),
+        (-1, "none", "between 1 and 4"),
+        (True, "none", "integer"),
+        (2.0, "none", "integer"),
+        ("2", "none", "integer"),
+        (2, None, "lossless"),
+        (2, "fp8", "lossless"),
+        (2, "int8", "lossless"),
+    ],
+)
+def test_condition_kv_cache_rejects_bad_layer_splits(host_layers, host_quantization, match) -> None:
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+
+    shape = dict(
+        phases=4,
+        num_layers=5,
+        capacity_rows=8,
+        heads=2,
+        head_dim=4,
+        dtype=torch.bfloat16,
+        host_quantization=host_quantization,
+        host_layers=host_layers,
+    )
+    with pytest.raises(ValueError, match=match):
+        R1ConditionKVCache(**shape, device="cpu")
+    with pytest.raises(ValueError, match=match):
+        R1ConditionKVCache.device_bytes(**shape)
+
+
+def test_condition_kv_cache_split_restore_issues_host_layers_first(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.taomate_r1 import condition_kv
+
+    cache, staging = _hybrid_cache()
+    assert cache.claim("s", 5)
+    written = _fill_staging(staging, torch.Generator().manual_seed(1))
+    log: list[tuple] = []
+
+    class _Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_event(self, event):
+            log.append((self.name, "wait", event.stream))
+
+        def synchronize(self):
+            log.append((self.name, "sync"))
+
+    class _Event:
+        def record(self, stream):
+            self.stream = stream.name
+
+    compute, copy = _Stream("compute"), _Stream("copy")
+    active = [compute]
+
+    @contextmanager
+    def use(stream):
+        active.append(stream)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(
+        condition_kv,
+        "current_omni_platform",
+        SimpleNamespace(Event=_Event, stream=use, current_stream=lambda: active[-1]),
+    )
+    cache._copy_stream = copy
+    for name in ("_store_layers", "_restore_layer"):
+        method = getattr(cache, name)
+
+        def logged(*args, _name=name, _method=method):
+            log.append((active[-1].name, _name, *args[1:-1]))
+            return _method(*args)
+
+        monkeypatch.setattr(cache, name, logged)
+
+    cache.store("s", 0, staging)
+    assert log == [("copy", "wait", "compute"), ("copy", "_store_layers"), ("compute", "wait", "copy")]
+    log.clear()
+    for view in staging.views:
+        for target in view:
+            target.zero_()
+    cache.restore("s", 0, staging)
+    assert log == [
+        ("copy", "wait", "compute"),
+        ("copy", "_restore_layer", 3),
+        ("copy", "_restore_layer", 4),
+        ("compute", "_restore_layer", 0),
+        ("compute", "_restore_layer", 1),
+        ("compute", "_restore_layer", 2),
+    ]
+    log.clear()
+    for layer in range(5):
+        cache.wait_layer(layer)
+    assert log == [("compute", "wait", "copy")] * 2
+    for view, values in zip(staging.views, written):
+        assert torch.equal(view[0], values[0]) and torch.equal(view[1], values[1])
+    log.clear()
+    cache.release("s")
+    assert log == [("copy", "sync")]
+    cache.wait_layer(4)
+    assert log == [("copy", "sync")]
+
+
+def _recording_streams(monkeypatch, cache, log):
+    """Fake compute/copy/D2D streams on ``cache``; the tensors stay on the CPU."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.taomate_r1 import condition_kv
+
+    class _Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_event(self, event):
+            log.append((self.name, "wait", event.stream))
+
+        def synchronize(self):
+            log.append((self.name, "sync"))
+
+    class _Event:
+        def record(self, stream):
+            self.stream = stream.name
+
+    active = [_Stream("compute")]
+
+    @contextmanager
+    def use(stream):
+        active.append(stream)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(
+        condition_kv,
+        "current_omni_platform",
+        SimpleNamespace(Event=_Event, stream=use, current_stream=lambda: active[-1]),
+    )
+    cache._copy_stream = _Stream("copy")
+    cache._d2d_stream = _Stream("d2d")
+    restore_layer = cache._restore_layer
+
+    def logged(phase, layer, segmented):
+        log.append((active[-1].name, "restore", layer))
+        return restore_layer(phase, layer, segmented)
+
+    monkeypatch.setattr(cache, "_restore_layer", logged)
+
+
+def _zero_staging(staging) -> None:
+    for view in staging.views:
+        for target in view:
+            target.zero_()
+
+
+def _assert_staged(staging, written) -> None:
+    for view, values in zip(staging.views, written):
+        assert torch.equal(view[0], values[0]) and torch.equal(view[1], values[1])
+
+
+def test_condition_kv_cache_overlap_d2d_restores_resident_layers_on_a_second_stream(monkeypatch) -> None:
+    cache, staging = _hybrid_cache(overlap_d2d=True)
+    assert cache.overlap_d2d and cache.claim("s", 5)
+    written = _fill_staging(staging, torch.Generator().manual_seed(2))
+    log: list[tuple] = []
+    _recording_streams(monkeypatch, cache, log)
+
+    cache.store("s", 0, staging)
+    assert log == [("copy", "wait", "compute"), ("compute", "wait", "copy")]
+    log.clear()
+    _zero_staging(staging)
+    cache.restore("s", 0, staging)
+    assert log == [
+        ("copy", "wait", "compute"),
+        ("d2d", "wait", "compute"),
+        ("copy", "restore", 3),
+        ("copy", "restore", 4),
+        ("d2d", "restore", 0),
+        ("d2d", "restore", 1),
+        ("d2d", "restore", 2),
+    ]
+    log.clear()
+    for layer in range(5):
+        cache.wait_layer(layer)
+    assert log == [("compute", "wait", "d2d")] * 3 + [("compute", "wait", "copy")] * 2
+    _assert_staged(staging, written)
+    log.clear()
+    cache.release("s")
+    assert log == [("copy", "sync"), ("d2d", "sync")]
+    log.clear()
+
+    cache.overlap_d2d = False
+    assert cache.claim("s", 5)
+    cache.store("s", 0, staging)
+    log.clear()
+    _zero_staging(staging)
+    cache.restore("s", 0, staging)
+    assert log == [
+        ("copy", "wait", "compute"),
+        ("copy", "restore", 3),
+        ("copy", "restore", 4),
+        ("compute", "restore", 0),
+        ("compute", "restore", 1),
+        ("compute", "restore", 2),
+    ]
+    log.clear()
+    for layer in range(5):
+        cache.wait_layer(layer)
+    assert log == [("compute", "wait", "copy")] * 2
+    _assert_staged(staging, written)
+    log.clear()
+    assert cache.claim("next", 5)
+    assert log == [("copy", "sync"), ("d2d", "sync")]
+
+
+@pytest.mark.parametrize("failing_layer", [3, 1])
+def test_condition_kv_cache_overlap_d2d_drains_both_streams_when_a_restore_fails(monkeypatch, failing_layer) -> None:
+    cache, staging = _hybrid_cache(overlap_d2d=True)
+    assert cache.claim("s", 5)
+    written = _fill_staging(staging, torch.Generator().manual_seed(3))
+    log: list[tuple] = []
+    _recording_streams(monkeypatch, cache, log)
+    cache.store("s", 0, staging)
+    cache.restore("s", 0, staging)
+    assert cache._layer_ready is not None
+    restore_layer = cache._restore_layer
+    fail = [True]
+
+    def failing(phase, layer, segmented):
+        if layer == failing_layer and fail[0]:
+            raise KeyboardInterrupt
+        return restore_layer(phase, layer, segmented)
+
+    monkeypatch.setattr(cache, "_restore_layer", failing)
+    log.clear()
+    with pytest.raises(KeyboardInterrupt):
+        cache.restore("s", 0, staging)
+    assert log[-2:] == [("copy", "sync"), ("d2d", "sync")]
+    assert cache._layer_ready is None
+    log.clear()
+    cache.wait_layer(0)
+    assert log == []
+
+    fail[0] = False
+    _zero_staging(staging)
+    cache.restore("s", 0, staging)
+    _assert_staged(staging, written)
+
+
+def test_condition_kv_cache_overlap_d2d_needs_a_split_and_keeps_the_cpu_path() -> None:
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+
+    shape = dict(phases=4, num_layers=5, capacity_rows=8, heads=2, head_dim=4, dtype=torch.bfloat16)
+    for host_quantization in (None, "none", "fp8"):
+        with pytest.raises(ValueError, match="overlap_d2d needs host_layers"):
+            R1ConditionKVCache(**shape, device="cpu", host_quantization=host_quantization, overlap_d2d=True)
+    split = dict(shape, host_quantization="none", host_layers=2)
+    assert R1ConditionKVCache.device_bytes(**split, overlap_d2d=True) == R1ConditionKVCache.device_bytes(**split)
+    assert not R1ConditionKVCache(**split, device="cpu").overlap_d2d
+
+    cache, staging = _hybrid_cache(overlap_d2d=True)
+    assert cache.claim("s", 5)
+    assert cache._copy_stream is None and cache._d2d_stream is None
+    generator = torch.Generator().manual_seed(4)
+    phases = []
+    for phase in range(4):
+        phases.append(_fill_staging(staging, generator))
+        cache.store("s", phase, staging)
+    for phase in (2, 0, 3, 1):
+        _assert_restores(cache, staging, phase, phases[phase])
+    assert cache._layer_ready is None
+
+
+@pytest.mark.parametrize("overlap_d2d", [False, True])
+def test_condition_kv_cache_creates_the_d2d_stream_only_when_enabled(monkeypatch, overlap_d2d) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_r1 import condition_kv
+
+    cache = condition_kv.R1ConditionKVCache(
+        phases=1,
+        num_layers=2,
+        capacity_rows=8,
+        heads=1,
+        head_dim=2,
+        dtype=torch.float32,
+        device="cuda",
+        host_quantization="none",
+        host_layers=1,
+        overlap_d2d=overlap_d2d,
+    )
+    empty = torch.empty
+    monkeypatch.setattr(
+        condition_kv, "torch", SimpleNamespace(empty=lambda shape, *, dtype, **kwargs: empty(shape, dtype=dtype))
+    )
+    monkeypatch.setattr(condition_kv, "_register_host_memory", Mock())
+    monkeypatch.setattr(condition_kv, "_unregister_host_memory", Mock())
+    copy, d2d = Mock(), Mock()
+    stream = Mock(side_effect=[copy, d2d])
+    monkeypatch.setattr(condition_kv, "current_omni_platform", SimpleNamespace(Stream=stream))
+    assert cache.claim("s", 4)
+    assert cache._copy_stream is copy
+    assert cache._d2d_stream is (d2d if overlap_d2d else None)
+    assert stream.call_count == 1 + overlap_d2d
+    cache.release("s")
+    copy.synchronize.assert_called_once_with()
+    assert d2d.synchronize.call_count == int(overlap_d2d)
+
+
+def test_condition_kv_overlap_d2d_config_requires_host_layers() -> None:
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.taomate_r1.condition_kv import R1ConditionKVCache
+    from vllm_omni.diffusion.models.taomate_r1.pipeline import condition_kv_overlap_d2d
+
+    assert condition_kv_overlap_d2d(False, None) is False
+    assert condition_kv_overlap_d2d(False, 16) is False
+    assert condition_kv_overlap_d2d(True, 16) is True
+    with pytest.raises(ValueError, match="requires taomate_r1_condition_kv_host_layers"):
+        condition_kv_overlap_d2d(True, None)
+
+    pipeline = _r1_pipeline(
+        transformer=SimpleNamespace(arch=SimpleNamespace(num_layers=5, attention_head_dim=4), streaming_local_heads=2),
+        _r1_condition_tokens=8,
+        _r1_condition_kv_enabled=True,
+        _r1_condition_kv_host="none",
+        _r1_condition_kv_host_layers=2,
+    )
+    shape = pipeline._condition_kv_shape()
+    assert shape["overlap_d2d"] is False
+    assert not R1ConditionKVCache(**shape, device="cpu").overlap_d2d
+    pipeline._r1_condition_kv_overlap_d2d = True
+    shape = pipeline._condition_kv_shape()
+    assert R1ConditionKVCache(**shape, device="cpu").overlap_d2d
+    assert pipeline._condition_kv_bytes() == R1ConditionKVCache.device_bytes(**dict(shape, overlap_d2d=False))
+
+
+def test_condition_kv_host_layers_config_requires_the_lossless_host_cache() -> None:
+    from vllm_omni.diffusion.models.taomate_r1.pipeline import condition_kv_host_layers
+
+    assert condition_kv_host_layers(None, False, None) is None
+    assert condition_kv_host_layers(None, True, "fp8") is None
+    assert condition_kv_host_layers(16, True, "none") == 16
+    for value in (0, -3, True, 16.0, "16", [16]):
+        with pytest.raises(ValueError, match="positive integer"):
+            condition_kv_host_layers(value, True, "none")
+    for enabled, host in ((False, "none"), (True, None), (True, "fp8"), (True, "int8")):
+        with pytest.raises(ValueError, match="kv_host_quantization"):
+            condition_kv_host_layers(16, enabled, host)
+
+
+def test_r1_usp2_experiment_deploy_opts_into_the_split_cache() -> None:
+    from vllm_omni.config.stage_config import load_deploy_config
+    from vllm_omni.diffusion.models.taomate_r1.pipeline import (
+        condition_kv_host_layers,
+        condition_kv_host_quantization,
+    )
+
+    deploy = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy" / "taomate_r1_usp2_realtime.yaml"
+    stage = load_deploy_config(deploy).stages[0]
+    model_config = stage.engine_extras["model_config"]
+    assert model_config["taomate_r1_condition_kv_cache"] is True
+    assert model_config["taomate_r1_condition_tokens"] == 16640
+    assert model_config["taomate_r1_fa3"] is True and model_config["taomate_r1_pack_qkv"] is True
+    assert model_config["taomate_h3_vae_stack_tiling"] is False and model_config["taomate_h3_decode_overlap"] is True
+    assert "taomate_r1_reference_short_edge" not in model_config
+    host = condition_kv_host_quantization(True, stage.kv_offload_config)
+    assert host == "none"
+    assert condition_kv_host_layers(model_config["taomate_r1_condition_kv_host_layers"], True, host) == 16
+
+
 @pytest.mark.parametrize("mode", ["realtime", "full_request"])
 def test_r1_deploy_cache_is_opt_in(mode: str) -> None:
     from vllm_omni.config.stage_config import load_deploy_config
@@ -668,6 +1132,29 @@ def test_condition_kv_allocation_failure_aborts_all_ranks_and_retries(monkeypatc
     assert not pipeline._r1_condition_kv.owns("test")
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_direct_output_exchange_must_match_on_every_rank(monkeypatch, enabled) -> None:
+    from unittest.mock import Mock
+
+    pool = _segmented_state(capacity=64).segmented("main").cache
+    pipeline = _r1_pipeline(_r1_direct_output_exchange=enabled)
+    vote = Mock(side_effect=bool)
+    monkeypatch.setattr(pool, "_agree_staging_allocation", vote)
+    pipeline._agree_direct_output_exchange(pool)
+    assert [call.args for call in vote.call_args_list] == [(enabled,), (not enabled,)]
+
+    vote = Mock(return_value=False)
+    monkeypatch.setattr(pool, "_agree_staging_allocation", vote)
+    with pytest.raises(RuntimeError, match="disagree on taomate_r1_direct_output_exchange"):
+        pipeline._agree_direct_output_exchange(pool)
+    assert vote.call_count == 2
+
+    vote = Mock(side_effect=bool)
+    monkeypatch.setattr(pool, "_agree_staging_allocation", vote)
+    _r1_pipeline()._agree_direct_output_exchange(pool)
+    assert [call.args for call in vote.call_args_list] == [(False,), (True,)]
+
+
 def test_default_condition_staging_covers_two_release_references() -> None:
     from vllm_omni.diffusion.models.taomate_r1.conditioning import default_condition_tokens
 
@@ -714,6 +1201,8 @@ class _FakeTransformer(nn.Module):
         self.calls: list[tuple[str, str, int]] = []
         # Condition K the media-only forwards found staged (each full forward writes its call index).
         self.staged: list[float] = []
+        self.attention_flags: set[tuple[bool, bool]] = set()
+        self.direct_flags: set[tuple[bool, bool, bool]] = set()
 
     def plan_local_embed(self, **_kwargs):
         return None
@@ -721,6 +1210,8 @@ class _FakeTransformer(nn.Module):
     def forward(self, **kwargs):
         context = _STREAM_CONTEXT.get()
         assert context is not None
+        self.attention_flags.add((context.use_fa3, context.pack_qkv))
+        self.direct_flags.add((context.condition_staged, context.direct_fa3_output, context.direct_output_exchange))
         bank = self.pipeline.diffusion_lora_active_bank()
         session = next(iter(self.pipeline._r1_sessions.values()))
         img_pos = kwargs["img_pos_info"]["position_ids"]
@@ -809,6 +1300,14 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, cond
         _tm_output_rank=True,
         _r1_dump_latents_dir=tmp_path / "dump",
     )
+    if condition_kv_cache != "off":
+        pipeline._r1_fa3 = True
+    direct_fa3_output = condition_kv_cache == "device"
+    direct_output_exchange = condition_kv_cache == "host_fp8"
+    if direct_fa3_output:
+        pipeline._r1_direct_fa3_output = True
+    if direct_output_exchange:
+        pipeline._r1_direct_output_exchange = True
     transformer = _FakeTransformer(pipeline)
     pipeline.transformer = transformer
     manager = _RecordingManager(pipeline)
@@ -899,6 +1398,11 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, cond
         + [("warm", "noisy")] * 3
     )
     assert set(manager.selected) == {"cold", "warm"}
+    assert transformer.attention_flags == {(condition_kv_cache != "off", False)}
+    want_direct = {(False, direct_fa3_output, False)}
+    if condition_kv_cache != "off":
+        want_direct.add((True, direct_fa3_output, direct_output_exchange))
+    assert transformer.direct_flags == want_direct
     if condition_kv_cache != "off":
         # Chunk 1 (calls 4-7) stores the warm phases; chunk 2's student steps restore phases 0-2.
         assert transformer.staged == [4.0, 5.0, 6.0]

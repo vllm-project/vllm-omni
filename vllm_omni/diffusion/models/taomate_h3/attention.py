@@ -25,6 +25,11 @@ output projection. Attention runs as dense FlashAttention-3 (``fa3_fwd_interface
 or ``flash_attn_interface``) on CUDA. On Ascend, BF16 and FP16 rows go through the
 shared ``Attention`` layer as one unpadded packed document, so the platform-selected
 backend owns the kernel. SDPA covers the remaining devices and dtypes.
+
+``StreamContext.use_fa3`` opts one forward into vLLM's bundled varlen
+FlashAttention-3 (explicit ``fa_version=3``) for CUDA BF16 rows on SM90; each
+dense call then runs as one unpadded document with separate query and key/value
+lengths. Wherever that kernel is not available the default path above runs.
 """
 
 from __future__ import annotations
@@ -35,9 +40,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
+from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
@@ -47,10 +54,14 @@ from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMax
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
+from .qkv_pack import exchange_packed_output, exchange_packed_qkv, try_pack_qkv
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.npu.sp_input_exchange import InputExchange
     from vllm_omni.diffusion.models.minimax_h3.reference_isolation import MiniMaxH3ReferenceIsolation
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
+
+logger = init_logger(__name__)
 
 
 class StreamMode(str, Enum):
@@ -79,6 +90,10 @@ class StreamContext:
     # Called with the layer index before a staged-condition layer reads its
     # condition rows, e.g. to wait for an asynchronous host-to-device restore.
     before_condition_read: Callable[[int], None] | None = None
+    pack_qkv: bool = False
+    use_fa3: bool = False
+    direct_fa3_output: bool = False
+    direct_output_exchange: bool = False
 
 
 _STREAM_CONTEXT: ContextVar[StreamContext | None] = ContextVar("taomate_h3_stream_context", default=None)
@@ -135,6 +150,80 @@ def _document_bounds(rows: int, device: torch.device) -> torch.Tensor:
     return torch.tensor([0, rows], dtype=torch.int32, device=device)
 
 
+@lru_cache(maxsize=16)
+def _stream_fa3(device: torch.device, dtype: torch.dtype) -> Callable[..., torch.Tensor] | None:
+    """vLLM's bundled varlen dispatcher when FA3 can serve ``dtype`` rows on ``device``.
+
+    Resolved (and, when unavailable, logged) once per device and dtype; only
+    reached for forwards that set ``StreamContext.use_fa3``.
+    """
+    if device.type != "cuda" or dtype != torch.bfloat16:
+        return None
+    from vllm_omni.diffusion.attention.backends.utils import fa
+
+    major, minor = torch.cuda.get_device_capability(device)
+    if major != 9:
+        logger.warning(
+            "TaoMate-H3 streaming FA3 was requested, but %s is SM%d%d, not SM90; using the default attention path",
+            device,
+            major,
+            minor,
+        )
+        return None
+    try:
+        fa.resolve_vllm_flash_attn_version(3)
+    except (ImportError, RuntimeError) as error:
+        logger.warning(
+            "TaoMate-H3 streaming FA3 was requested, but vLLM's bundled FlashAttention-3 is unavailable on %s "
+            "(%s); using the default attention path",
+            device,
+            error,
+        )
+        return None
+    varlen_func = fa._vllm_flash_attn_varlen()
+    if varlen_func is None:
+        logger.warning(
+            "TaoMate-H3 streaming FA3 was requested, but vLLM's varlen FlashAttention dispatcher is missing; "
+            "using the default attention path"
+        )
+        return None
+    logger.info("TaoMate-H3 streaming attention uses vLLM's bundled varlen FlashAttention-3 on %s", device)
+    return varlen_func
+
+
+@torch.compiler.disable
+def _log_pack_qkv_path(staged: bool, packed: bool, world_size: int) -> None:
+    """Record which Q/K/V exchange an opt-in forward used; one line per distinct outcome.
+
+    Called from layer 0 only. The arguments are low-cardinality on purpose:
+    ``info_once`` deduplicates on the message and its arguments.
+    """
+    logger.info_once(
+        "TaoMate-H3 qkv-pack path, %s forward, Ulysses %d: %s",
+        "staged-condition (media-only)" if staged else "full-document",
+        world_size,
+        "direct packed exchange" if packed else "fallback to the stacked all-to-all",
+    )
+
+
+@lru_cache(maxsize=16)
+def _fa3_supports_output_buffer(fa3_varlen_func: Callable[..., torch.Tensor]) -> bool:
+    try:
+        return "out" in signature(fa3_varlen_func).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@torch.compiler.disable
+def _log_output_exchange_path(staged: bool, direct: bool, world_size: int) -> None:
+    logger.info_once(
+        "TaoMate-H3 output exchange path, %s forward, Ulysses %d: %s",
+        "staged-condition (media-only)" if staged else "full-document",
+        world_size,
+        "direct sequence-order exchange" if direct else "legacy reverse all-to-all",
+    )
+
+
 def _platform_dense_attention(
     attention: Callable[..., torch.Tensor],
     query: torch.Tensor,
@@ -168,10 +257,31 @@ def _dense_attention(
     scale: float,
     flash_attn_func,
     platform_attention: Attention | None = None,
+    fa3_varlen_func: Callable[..., torch.Tensor] | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Non-causal dense attention over ``[rows, heads, head_dim]`` tensors."""
+    """Non-causal dense attention over ``[rows, heads, head_dim]`` tensors.
+
+    ``fa3_varlen_func`` is the result of ``_stream_fa3`` for these rows; it has
+    already been checked against their device and dtype.
+    """
     if platform_attention is not None and query.device.type == "npu" and query.dtype in (torch.bfloat16, torch.float16):
         return _platform_dense_attention(platform_attention, query, key, value)
+    if fa3_varlen_func is not None:
+        query_rows, kv_rows = query.shape[0], key.shape[0]
+        return fa3_varlen_func(
+            q=query,
+            k=key,
+            v=value,
+            cu_seqlens_q=_document_bounds(query_rows, query.device),
+            cu_seqlens_k=_document_bounds(kv_rows, key.device),
+            max_seqlen_q=query_rows,
+            max_seqlen_k=kv_rows,
+            softmax_scale=scale,
+            causal=False,
+            fa_version=3,
+            **({"out": out} if out is not None else {}),
+        )
     if flash_attn_func is not None and query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
         output = flash_attn_func(
             query.unsqueeze(0),
@@ -279,16 +389,40 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
         if self.ulysses_world_size > 1:
             # One fused sequence->head all-to-all for q/k/v:
             # (1, S/N, 3, H, D) -> (1, S, 3, H/N, D).
-            stacked = all_to_all_5D(
-                torch.stack((q, k, v), dim=1).unsqueeze(0),
-                scatter_idx=3,
-                gather_idx=1,
-                group=self.ulysses_group,
-            )
+            packed = None
+            if context.pack_qkv:
+                packed = try_pack_qkv(q, k, v, self.ulysses_world_size)
+                if self.layer_index == 0:
+                    _log_pack_qkv_path(context.condition_staged, packed is not None, self.ulysses_world_size)
+            if packed is None:
+                stacked = all_to_all_5D(
+                    torch.stack((q, k, v), dim=1).unsqueeze(0),
+                    scatter_idx=3,
+                    gather_idx=1,
+                    group=self.ulysses_group,
+                )
+            else:
+                stacked = exchange_packed_qkv(packed, self.ulysses_group)
             q, k, v = stacked[0].unbind(1)
         out = self._streaming_attention(q, k, v, context)
         if self.ulysses_world_size > 1:
-            out = SeqAllToAll4D.apply(self.ulysses_group, out.unsqueeze(0), 1, 2, False)[0]
+            direct_exchange = (
+                context.direct_output_exchange
+                and context.condition_staged
+                and self.ulysses_world_size in (2, 4)
+                and context.seq_len == total * self.ulysses_world_size
+                and self.num_heads == self.total_num_heads
+                and self.num_heads % self.ulysses_world_size == 0
+                and x.dtype == torch.bfloat16
+                and x.device.type == "cuda"
+                and current_omni_platform.is_cuda()
+            )
+            if context.direct_output_exchange and self.layer_index == 0:
+                _log_output_exchange_path(context.condition_staged, direct_exchange, self.ulysses_world_size)
+            if direct_exchange:
+                out = exchange_packed_output(out, self.ulysses_world_size, self.ulysses_group)
+            else:
+                out = SeqAllToAll4D.apply(self.ulysses_group, out.unsqueeze(0), 1, 2, False)[0]
         out = out.reshape(total, self.num_heads * self.head_dim)
         out, _ = self.out_proj(out)
         return out
@@ -309,8 +443,9 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             )
         scale = float(self.softmax_scale)
         assert self.layer_index is not None
+        fa3_varlen_func = _stream_fa3(q.device, q.dtype) if context.use_fa3 else None
         if context.condition_staged:
-            return self._staged_condition_attention(q, k, v, context, scale)
+            return self._staged_condition_attention(q, k, v, context, scale, fa3_varlen_func)
         condition_rows = context.condition_rows
         media_rows = context.media_rows
         c_span, m_span = context.condition_span, context.media_span
@@ -329,6 +464,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             scale=scale,
             flash_attn_func=self._flash_attn_func,
             platform_attention=self.platform_attention,
+            fa3_varlen_func=fa3_varlen_func,
         )
         if m_span is not None:
             q_media = q[m_span[0] : m_span[0] + m_span[1]]
@@ -349,6 +485,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             scale=scale,
             flash_attn_func=self._flash_attn_func,
             platform_attention=self.platform_attention,
+            fa3_varlen_func=fa3_varlen_func,
         )
         out = torch.zeros_like(q)
         if c_span is not None:
@@ -371,6 +508,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
         v: torch.Tensor,
         context: StreamContext,
         scale: float,
+        fa3_varlen_func: Callable[..., torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Media rows over ``[history | media | staged condition]``; the document has no condition rows."""
         assert self.layer_index is not None
@@ -387,6 +525,17 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
         if context.before_condition_read is not None:
             context.before_condition_read(self.layer_index)
         keys, values = context.cache.assemble(self.layer_index, None, None, k_media, v_media)
+        media_count = q_media.shape[0]
+        prefix_layout = m_span is not None and m_span[0] == 0
+        output = q.new_empty(q.shape) if context.direct_fa3_output and prefix_layout else None
+        destination = None
+        if output is not None and fa3_varlen_func is not None and _fa3_supports_output_buffer(fa3_varlen_func):
+            destination = output[:media_count]
+        if context.direct_fa3_output and self.layer_index == 0:
+            logger.info_once(
+                "TaoMate-H3 staged attention output path: %s",
+                "FA3 direct output" if destination is not None else "copy attention output",
+            )
         media_out = _dense_attention(
             q_media,
             keys,
@@ -394,16 +543,23 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             scale=scale,
             flash_attn_func=self._flash_attn_func,
             platform_attention=self.platform_attention,
+            fa3_varlen_func=fa3_varlen_func,
+            out=destination,
         )
-        # Alignment-padding rows stay zero.
-        out = torch.zeros_like(q)
-        if m_span is not None:
-            out[m_span[0] : m_span[0] + m_span[1]] = media_out
+        if output is not None:
+            if destination is None:
+                output[:media_count].copy_(media_out)
+            if media_count < output.shape[0]:
+                output[media_count:].zero_()
         else:
-            out.index_copy_(0, media_rows, media_out)
+            output = torch.zeros_like(q)
+            if m_span is not None:
+                output[m_span[0] : m_span[0] + m_span[1]] = media_out
+            else:
+                output.index_copy_(0, media_rows, media_out)
         if context.mode is StreamMode.CLEAN_COMMIT:
             context.cache.stage(self.layer_index)
-        return out
+        return output
 
 
 __all__ = [

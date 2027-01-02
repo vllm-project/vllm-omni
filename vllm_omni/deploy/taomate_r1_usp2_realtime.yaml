@@ -1,0 +1,62 @@
+pipeline: taomate_r1
+async_chunk: false
+distributed_executor_backend: mp
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    devices: "0,1"
+    max_num_seqs: 1
+    enforce_eager: true
+    model_class_name: TaoMateR1Pipeline
+    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    step_execution: true
+    streaming_output: true
+    parallel_config:
+      tensor_parallel_size: 1
+      sequence_parallel_size: 2
+      ulysses_degree: 2
+      ring_degree: 1
+      text_encoder_tp_size: 2
+      vae_patch_parallel_size: 2
+      vae_parallel_mode: tile
+    default_sampling_params:
+      num_inference_steps: 3
+      output_type: np
+      num_frames: 240
+      seed: 42
+      fps: 24
+    quantization:
+      transformer:
+        method: fp8_per_channel
+        ignore:
+          - "*patch_proj*"
+          - "*condition_proj*"
+          - "*time_embedder*"
+          - "*token_refiner*"
+          - "*final_layer*"
+          - "*adaln_proj*"
+      text_encoder: null
+    diffusion_offload_config:
+      mode: layer
+      components: [text_encoder]
+    kv_offload_config:
+      mode: "on"
+      kv_host_quantization: none
+    model_config:
+      taomate_r1_width: 480
+      taomate_r1_height: 864
+      taomate_r1_condition_kv_cache: true
+      taomate_r1_condition_tokens: 16640
+      taomate_r1_condition_kv_host_layers: 16
+      taomate_r1_fa3: true
+      taomate_r1_pack_qkv: true
+      taomate_r1_condition_kv_overlap_d2d: true
+      taomate_r1_direct_fa3_output: true
+      taomate_r1_direct_output_exchange: true
+      taomate_h3_decode_overlap: true
+      taomate_h3_vae_decoder_tile_overlap_min: 32
+      taomate_h3_vae_stack_tiling: false
+      ar_diffusion_kv_config:
+        gpu_memory_fraction: 0.02
+        warmup_cudagraph: true
