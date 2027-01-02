@@ -35,6 +35,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMWhisperEncoder,
     MultiModalProjector,
 )
+from vllm_omni.utils.device_copy import index_to_device
 
 from .duplex.canvas import Canvas, apply_canvas_positions
 from .duplex.sampling import SpokenHistory, UnitSampler, must_end_spoken
@@ -367,27 +368,33 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             return super()._sample_minicpmo45_native_duplex_stage0(logits, sampling_metadata, duplex_rows=duplex_rows)
         ids = self._minicpmo45_native_duplex_token_ids()
         terminators = self._minicpmo45_chunk_terminator_token_ids(ids)
-        tokens = []
-        for row, scores in enumerate(logits):
+        tokens: list[int] = [-1] * len(logits)
+        pending_rows: list[int] = []
+        pending_meta: list[tuple[object, list[int]]] = []
+        for row in range(len(logits)):
             state = self._minicpmo45_duplex_state_for_row(row)
             generated = sampling_metadata.output_token_ids[row]
             last = next((t for t in reversed(generated) if isinstance(t, int) and t >= 0), None)
             closed = last == self.slot_decoder.non_spoken_end if state.tools_enabled else last in terminators
             if closed:
-                tokens.append(last)
-                continue
-            token = self._sample_unit(scores, sampling_metadata, row)
-            if not state.tools_enabled:
-                self._record_minicpmo45_duplex_terminator(row, token, ids)
+                tokens[row] = last
             else:
-                state.pending_terminator_token = token if token == self.slot_decoder.non_spoken_end else None
-                if self.slot_decoder.spoken_end not in generated:
-                    if token == self.unit_sampler.turn_eos:
-                        state.current_turn_ended = True
-                    elif token == self.unit_sampler.speak:
-                        state.current_turn_ended = False
-            tokens.append(token)
-        sampled = torch.tensor(tokens, dtype=torch.int32, device=logits.device)
+                pending_rows.append(row)
+                pending_meta.append((state, generated))
+        if pending_rows:
+            pending_tokens = self._sample_unit_rows(logits, sampling_metadata, pending_rows)
+            for row, (state, generated), token in zip(pending_rows, pending_meta, pending_tokens, strict=True):
+                if not state.tools_enabled:
+                    self._record_minicpmo45_duplex_terminator(row, token, ids)
+                else:
+                    state.pending_terminator_token = token if token == self.slot_decoder.non_spoken_end else None
+                    if self.slot_decoder.spoken_end not in generated:
+                        if token == self.unit_sampler.turn_eos:
+                            state.current_turn_ended = True
+                        elif token == self.unit_sampler.speak:
+                            state.current_turn_ended = False
+                tokens[row] = token
+        sampled = index_to_device(tokens, logits.device, torch.int32)
         return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
 
     def _minicpmo45_duplex_row_params(self, sampling_metadata, num_rows):
@@ -400,7 +407,56 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return None
 
     def _sample_minicpmo45_native_duplex_rows(self, logits, sampling_metadata, *, row_idxs, token_ids, row_params):
-        return [self._sample_unit(logits[i], sampling_metadata, i) for i in row_idxs]
+        return self._sample_unit_rows(logits, sampling_metadata, row_idxs)
+
+    def _fixed_unit_decision(self, state, row: int) -> int | None:
+        payload = self._minicpmo45_duplex_payload_for_row(row) or {}
+        sampler = self.unit_sampler
+        if payload.get("force_listen"):
+            return sampler.listen
+        if not state.current_turn_ended:
+            return sampler.speak
+        if (
+            payload.get("is_speech") is False
+            and not state.tools_enabled
+            and not state.options.allow_proactive_speech
+            and not state.pending_speech_context
+            and not payload.get("open_assistant_turn")
+        ):
+            return sampler.listen
+        return None
+
+    def _sample_unit_rows(self, logits, metadata, row_idxs) -> list[int]:
+        resolved: dict[int, int] = {}
+        binary_rows: list[int] = []
+        binary_states = []
+        serial_rows: list[int] = []
+        for row in row_idxs:
+            generated = metadata.output_token_ids[row]
+            if not generated:
+                state = self._minicpmo45_duplex_state_for_row(row)
+                fixed = self._fixed_unit_decision(state, row)
+                if fixed is not None:
+                    resolved[row] = fixed
+                    continue
+                if state.options.ls_decision_mode == "binary":
+                    if not hasattr(state, "decision_history"):
+                        state.decision_history = []
+                    binary_rows.append(row)
+                    binary_states.append(state)
+                    continue
+            serial_rows.append(row)
+        if binary_rows:
+            probs = self.unit_sampler.binary_probabilities(logits, binary_rows)
+            for row, state, prob in zip(binary_rows, binary_states, probs, strict=True):
+                try:
+                    resolved[row] = self.unit_sampler.resolve_binary(prob, state.options)
+                except FloatingPointError as exc:
+                    logger.warning("MiniCPM-o duplex row %d: %s", row, exc)
+                    resolved[row] = self.unit_sampler.listen
+        for row in serial_rows:
+            resolved[row] = self._sample_unit(logits[row], metadata, row)
+        return [resolved[row] for row in row_idxs]
 
     def _sample_unit(self, logits, metadata, row: int) -> int:
         try:
@@ -424,19 +480,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         generated = metadata.output_token_ids[row]
         generator = metadata.generators.get(row)
         if not generated:
-            payload = self._minicpmo45_duplex_payload_for_row(row) or {}
-            if payload.get("force_listen"):
-                return sampler.listen
-            if not state.current_turn_ended:
-                return sampler.speak
-            if (
-                payload.get("is_speech") is False
-                and not state.tools_enabled
-                and not options.allow_proactive_speech
-                and not state.pending_speech_context
-                and not payload.get("open_assistant_turn")
-            ):
-                return sampler.listen
+            fixed = self._fixed_unit_decision(state, row)
+            if fixed is not None:
+                return fixed
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
