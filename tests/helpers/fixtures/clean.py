@@ -3,11 +3,13 @@
 
 """Cleanup fixtures for process-global test state.
 
-Torch dtype/device restoration is autouse. GPU memory, the pipeline registry,
-and the speaker cache stay opt-in.
+Torch dtype/device restoration and GC unfreezing are autouse. GPU memory, the
+pipeline registry, and the speaker cache stay opt-in.
 """
 
 from __future__ import annotations
+
+import gc
 
 import pytest
 
@@ -32,6 +34,13 @@ def restore_torch_default_dtype_and_device():
     finally:
         torch.set_default_dtype(default_dtype)
         torch.set_default_device(default_device)
+
+
+@pytest.fixture(autouse=True)
+def unfreeze_gc():
+    """Unfreeze the GC heap after every test, because worker startup freezes it."""
+    yield
+    gc.unfreeze()
 
 
 @pytest.fixture

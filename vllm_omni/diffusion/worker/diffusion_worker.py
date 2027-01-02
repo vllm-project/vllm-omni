@@ -34,6 +34,7 @@ from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import configure_logging, init_logger
 from vllm.profiler.wrapper import CudaProfilerWrapper, WorkerProfiler
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.mem_utils import GiB_bytes, MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.system_utils import decorate_logs, set_process_title
@@ -179,6 +180,20 @@ def _cleanup_after_execution_error(exc: Exception) -> None:
         current_omni_platform.empty_cache()
     except Exception:
         logger.warning("Failed to release device memory after an execution error", exc_info=True)
+
+
+@contextmanager
+def _freeze_gc_during_startup() -> Iterator[None]:
+    """Freeze the GC heap for a startup phase and unfreeze it on exit.
+
+    An inline diffusion worker shares its process with the engine, so the heap
+    must not stay frozen after startup.
+    """
+    freeze_gc_heap()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 def _all_gather_rank_values(value: Any) -> list[Any]:
@@ -497,6 +512,7 @@ class DiffusionWorker:
 
         return control_runner(self.model_runner, operation, messages)
 
+    @_freeze_gc_during_startup()
     def __init__(
         self,
         local_rank: int,
@@ -991,10 +1007,13 @@ class DiffusionWorker:
                 )
                 return int(override)
 
-            with memory_profiling(
-                self.init_snapshot,
-                weights_memory=self.model_runner.model_memory_usage,
-            ) as profile_result:
+            with (
+                _freeze_gc_during_startup(),
+                memory_profiling(
+                    self.init_snapshot,
+                    weights_memory=self.model_runner.model_memory_usage,
+                ) as profile_result,
+            ):
                 self.model_runner.profile_run(profile_requests)
 
             current_omni_platform.empty_cache()
