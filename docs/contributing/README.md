@@ -86,6 +86,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-added-large-files` | Files over 4096 KiB | runs |
 | `check-security` | Private key material via the upstream `detect-private-key` hook | runs |
 | `ruff-bugbear` | B006 and B023 in pre-commit tools, Buildkite scripts, and platform modules | runs |
+| `ruff-explicit-checks` | Flags new blanket `# noqa` and `# type: ignore` comments and broad exception assertions (PGH004, PGH003, B017). Specify the rule, type error code, or expected exception. | runs |
 | `check-code-style` | Boolean expressions used as context managers in Python | runs |
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import ast
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -371,6 +372,60 @@ def test_git_baseline_skips_unchanged_and_compares_renames(tmp_path, monkeypatch
     new_path.write_text(source + "import pickle\n", encoding="utf-8")
     assert git_baseline.check_new_findings([new_path.name], detect) == 1
     assert capsys.readouterr().out == f"{new_path.name}:12: unexpected import\n"
+
+
+@pytest.mark.skipif(shutil.which("ruff") is None, reason="requires the Ruff pre-commit environment")
+def test_ruff_baseline_checks_only_new_findings(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "PRE_COMMIT_FROM_REF", "PRE_COMMIT_TO_REF"):
+        monkeypatch.delenv(name, raising=False)
+    path = Path("example.py")
+    old = "old = value  # type: ignore\n"
+    path.write_text(old, encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "add", path.name], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "Base",
+        ],
+        check=True,
+    )
+    hook = [
+        sys.executable,
+        str(REPO_ROOT / "tools/pre_commit/check_ruff_baseline.py"),
+        "--select",
+        "PGH003,PGH004,B017",
+        path.name,
+    ]
+    allowed = (
+        "import pytest\n"
+        "a = value  # type: ignore[assignment]\n"
+        "b = value  # noqa: F821\n"
+        "with pytest.raises(ValueError):\n    run()\n"
+    )
+    path.write_text(allowed + old, encoding="utf-8")
+    subprocess.run(hook, check=True)
+    added = "new = value  # type: ignore\nother = value  # noqa\nwith pytest.raises(Exception):\n    run()\n"
+    path.write_text(allowed + old + added, encoding="utf-8")
+    result = subprocess.run(hook, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert result.stdout.count("PGH003") == 1
+    assert "PGH004" in result.stdout
+    assert "B017" in result.stdout
+
+    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1")
+    path.write_text(old, encoding="utf-8")
+    audit = subprocess.run(hook, capture_output=True, text=True)
+    assert audit.returncode == 1
+    assert "PGH003" in audit.stdout
 
 
 def test_cuda_buildkite_preset_card_limit():

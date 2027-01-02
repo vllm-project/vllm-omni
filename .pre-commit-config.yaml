@@ -42,6 +42,12 @@ repos:
       name: Ruff (mutable defaults and loop captures)
       args: [--output-format, github, --select, "B006,B023"]
       files: ^(tools/pre_commit/|\.buildkite/common/scripts/|vllm_omni/platforms/)
+    - id: ruff-check
+      alias: ruff-explicit-checks
+      name: Ruff (new blanket suppressions and broad exception assertions)
+      entry: python tools/pre_commit/check_ruff_baseline.py
+      args: [--select, "PGH003,PGH004,B017"]
+      types_or: [python, pyi]
     - id: ruff-format
 
   - repo: https://github.com/crate-ci/typos
