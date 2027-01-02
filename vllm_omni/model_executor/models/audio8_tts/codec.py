@@ -25,6 +25,8 @@ from torch import Tensor
 from torch.nn.utils import weight_norm as legacy_weight_norm
 from torch.nn.utils.parametrizations import weight_norm
 
+from vllm_omni.model_executor.models.common.snake_triton_kernel import fused_snake_channel
+
 # The codec's own transformer blocks always use base 10000, independent of the
 # 1e6 rope_base of the DualAR language model.
 _CODEC_ROPE_BASE = 10000.0
@@ -287,10 +289,7 @@ class ArkttsSnake1d(nn.Module):
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, x: Tensor) -> Tensor:
-        shape = x.shape
-        x = x.reshape(shape[0], shape[1], -1)
-        x = x + (self.alpha + 1e-9).reciprocal() * torch.sin(self.alpha * x).pow(2)
-        return x.reshape(shape)
+        return fused_snake_channel(x, self.alpha)
 
 
 class ArkttsResidualUnit(nn.Module):

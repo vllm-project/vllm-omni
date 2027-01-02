@@ -23,6 +23,11 @@ from torch.nn import functional as F
 from torch.nn.utils.parametrizations import weight_norm
 from torch.nn.utils.parametrize import remove_parametrizations
 
+from vllm_omni.model_executor.models.common.snake_triton_kernel import (
+    fused_snake_channel,
+    fused_snake_last_dim,
+)
+
 
 def istft_center_true(
     x: Tensor,
@@ -69,7 +74,9 @@ class SnakeBeta2d(nn.Module):
         self.beta = nn.Parameter(torch.zeros(*param_shape), requires_grad=alpha_trainable)
 
     def forward(self, x: Tensor) -> Tensor:
-        shape = (1, 1, 1, -1) if self.shared else (1, -1, 1, -1)
+        if self.shared:
+            return fused_snake_last_dim(x, self.alpha, self.beta, logscale=self.alpha_logscale, eps=self.eps)
+        shape = (1, -1, 1, -1)
         a = self.alpha.view(shape)
         b = self.beta.view(shape)
         if self.alpha_logscale:
@@ -96,14 +103,7 @@ class SnakeBeta1d(nn.Module):
         self.no_div_by_zero = 1e-9
 
     def forward(self, x: Tensor) -> Tensor:
-        alpha = self.alpha.view(1, -1, 1)
-        beta = self.beta.view(1, -1, 1)
-        if self.alpha_logscale:
-            alpha, beta = torch.exp(alpha), torch.exp(beta)
-        y = x * alpha
-        torch.sin(y, out=y)
-        y.mul_(y).mul_(1.0 / (beta + self.no_div_by_zero)).add_(x)
-        return y
+        return fused_snake_channel(x, self.alpha, self.beta, logscale=self.alpha_logscale, eps=self.no_div_by_zero)
 
 
 class _FoldedSnake(nn.Module):
@@ -116,10 +116,9 @@ class _FoldedSnake(nn.Module):
         self.shape = (1, -1, 1) if isinstance(snake, SnakeBeta1d) else (1, 1, 1, -1)
 
     def forward(self, x: Tensor) -> Tensor:
-        alpha = self.alpha.view(self.shape)
-        inverse_beta = self.inverse_beta.view(self.shape)
-        y = torch.sin(x * alpha)
-        return x + (y * y) * inverse_beta
+        if self.shape == (1, -1, 1):
+            return fused_snake_channel(x, self.alpha, self.inverse_beta, is_inverse_beta=True)
+        return fused_snake_last_dim(x, self.alpha, self.inverse_beta, is_inverse_beta=True)
 
 
 def _make_act(act_fn: str, out_channels: int, num_freq_bins: int | None) -> nn.Module:
