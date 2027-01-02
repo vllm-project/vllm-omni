@@ -52,7 +52,6 @@ class HeadlessHealthServer:
                 self.wfile.write(body)
 
             def log_message(self, format: str, *args: object) -> None:
-                # Kubernetes probes should not produce one log per request.
                 pass
 
         self._server = ThreadingHTTPServer((host, port), Handler)
@@ -97,7 +96,6 @@ class HeadlessHealthServer:
                 "replica_ids": list(self._replicas),
                 "deployment_id": self._deployment_id,
             }
-        # Each HTTP request owns its socket. ZMQ sockets cannot cross threads.
         with zmq.Context() as ctx, ctx.socket(zmq.DEALER) as sock:
             sock.linger = 0
             try:

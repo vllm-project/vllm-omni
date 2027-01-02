@@ -26,6 +26,7 @@ from vllm_omni.distributed.omni_coordinator import (
 )
 from vllm_omni.distributed.omni_coordinator.messages import ReplicaStatus
 from vllm_omni.distributed.omni_coordinator.omni_coord_client_for_hub import OmniCoordClientForHub
+from vllm_omni.distributed.omni_coordinator.omni_coordinator import PUBLISH_MIN_INTERVAL_S
 from vllm_omni.engine.messages import ErrorMessage, OutputQueueWriter
 from vllm_omni.engine.stage_client import StagePoolClient
 from vllm_omni.engine.stage_pool import StagePool
@@ -102,7 +103,8 @@ class MembershipController:
                 and self._watcher_task is not None
                 and not self._watcher_task.done()
                 and self._hub is not None
-                and time() - self._hub.get_replica_list().timestamp <= self._heartbeat_timeout
+                and time() - self._hub.get_replica_list().timestamp
+                <= max(self._heartbeat_timeout, 2 * PUBLISH_MIN_INTERVAL_S)
                 and pool is not None
                 and bool(replica_ids)
                 and set(replica_ids).issubset(pool.serviceable_replica_ids())

@@ -14,6 +14,7 @@ import zmq
 from .messages import ReplicaEvent, ReplicaInfo, ReplicaList, ReplicaStatus
 
 logger = logging.getLogger(__name__)
+PUBLISH_MIN_INTERVAL_S = 0.1
 
 
 class OmniCoordinator:
@@ -62,7 +63,7 @@ class OmniCoordinator:
         self._lock = threading.Lock()
         self._pub_lock = threading.Lock()
 
-        self._publish_min_interval: float = 0.1  # seconds
+        self._publish_min_interval = PUBLISH_MIN_INTERVAL_S
         self._pending_broadcast: bool = False
         self._pending_lock = threading.Lock()
 
@@ -218,7 +219,7 @@ class OmniCoordinator:
                 stage_id=int(data["stage_id"]),
                 event_type=str(data["event_type"]),
                 status=ReplicaStatus(data.get("status")),
-                queue_length=data.get("queue_length"),
+                queue_length=int(data.get("queue_length", 0)),
             )
         except (KeyError, ValueError, TypeError):
             return None
@@ -261,7 +262,7 @@ class OmniCoordinator:
         that happened before their SUB connected) catch up within at most
         ``heartbeat_interval`` seconds.
         """
-        heartbeat_interval = max(1.0, min(self._heartbeat_timeout / 2.0, 5.0))
+        heartbeat_interval = max(self._publish_min_interval, min(self._heartbeat_timeout / 2.0, 5.0))
         loop_interval = self._publish_min_interval
 
         last_heartbeat_check = 0.0

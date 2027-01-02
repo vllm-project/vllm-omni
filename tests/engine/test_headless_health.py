@@ -133,14 +133,12 @@ async def test_readiness_follows_head_attachment_and_membership(existing_replica
             )
             await wait_until(entered_factory.is_set)
             await wait_until(lambda: len(controller._hub.get_replicas_for_stage(0).replicas) == 1 + existing_replica)
-            # UP on the coordinator and a healthy old replica cannot make the new worker ready.
             assert pool.serviceable_replica_ids() == ({0} if existing_replica else set())
             assert await asyncio.to_thread(health, server) == (503, {"ready": False})
             allow_attachment.set()
             await wait_until(lambda: response.replica_id in pool.serviceable_replica_ids())
             assert await asyncio.to_thread(health, server) == (200, {"ready": True})
             assert response.replica_id in [await pool.pick(f"req-{i}") for i in range(4)]
-            # Loss of this worker must revoke readiness even if another replica remains UP.
             clients[-1].close()
             clients.pop()
             await wait_until(lambda: response.replica_id not in pool.serviceable_replica_ids())
@@ -258,6 +256,27 @@ async def test_head_readiness_rejects_stale_state_and_stopped_loop(monkeypatch, 
     assert await asyncio.to_thread(controller.are_replicas_ready, 0, [2]) is False
 
 
+@pytest.mark.asyncio
+async def test_subsecond_timeout_tracks_coordinator_keepalives(monkeypatch):
+    coordinator = OmniCoordinator("tcp://127.0.0.1:0", "tcp://127.0.0.1:0", heartbeat_timeout=0.5)
+    pool = StagePool(0, [None])
+    monkeypatch.setattr(pool, "serviceable_replica_ids", lambda: {0})
+    controller = MembershipController(
+        [pool], coordinator.pub_zmq_addr, RoundRobinBalancer, lambda *_: None, heartbeat_timeout=0.5
+    )
+    controller.start()
+    try:
+        await wait_until(lambda: controller._hub.get_replica_list().timestamp > 0)
+        for _ in range(12):
+            assert await asyncio.to_thread(controller.are_replicas_ready, 0, [0]) is True
+            await asyncio.sleep(0.1)
+    finally:
+        await controller.drain_tasks()
+        controller.shutdown()
+        await asyncio.gather(controller._watcher_task, return_exceptions=True)
+        coordinator.close()
+
+
 def test_head_readiness_timeout_does_not_read_pool_from_registration_thread():
     loop = asyncio.new_event_loop()
     entered = threading.Event()
@@ -274,7 +293,6 @@ def test_head_readiness_timeout_does_not_read_pool_from_registration_thread():
         assert entered.wait(1)
         controller = object.__new__(MembershipController)
         controller._loop = loop
-        # No pools or hub exist. A timed-out callback must be cancelled before it runs.
         assert controller.are_replicas_ready(0, [0]) is False
     finally:
         release.set()
