@@ -1154,11 +1154,20 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         if prefix_hidden_mask is not None:
             hidden = hidden * prefix_hidden_mask
         caches.update({"ref_hidden": hidden[:, :, :prefix_frames]})
-        caches.update({"suffix_quantized": hidden[:, :, prefix_frames:]})
+        suffix_quantized = hidden[:, :, prefix_frames:]
 
         hidden = self.pre_conv(hidden).transpose(1, 2)
         caches.update({"ref_conv": hidden[:, :prefix_frames, :]})
-        caches.update({"suffix_conv": hidden[:, prefix_frames:, :]})
+        suffix_conv = hidden[:, prefix_frames:, :]
+        suffix_frames = int(suffix_quantized.shape[-1])
+        retained_quantized, retained_conv = self._retain_suffix_history(
+            suffix_quantized,
+            suffix_conv,
+            suffix_frames,
+        )
+        caches.update({"suffix_quantized": retained_quantized})
+        caches.update({"suffix_conv": retained_conv})
+        caches["suffix_frames"] = suffix_frames
 
         if hidden.shape[1] < prefix_frames:
             raise ValueError(
@@ -1227,11 +1236,17 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         hidden = self.quantizer.decode(codes)
         caches["decoder_prefix_frames"] = 0
         caches["ref_hidden"] = hidden[:, :, :0]
-        caches["suffix_quantized"] = hidden
+        suffix_quantized = hidden
 
         hidden = self.pre_conv(hidden).transpose(1, 2)
         caches["ref_conv"] = hidden[:, :0, :]
-        caches["suffix_conv"] = hidden
+        retained_quantized, retained_conv = self._retain_suffix_history(
+            suffix_quantized,
+            hidden,
+            int(codes.shape[-1]),
+        )
+        caches["suffix_quantized"] = retained_quantized
+        caches["suffix_conv"] = retained_conv
 
         empty_prefix_cache = caches.get("past_key_values")
         if empty_prefix_cache is None:
@@ -1272,7 +1287,6 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ref_hidden = caches["ref_hidden"]
         conv_context = torch.cat([ref_hidden, old_quantized], dim=-1)[:, :, -_CONV_CONTEXT_FRAME:]
-        suffix_cache_length = int(self.config.sliding_window)
 
         new_quantized = self.quantizer.decode(new_codes)
         new_conv_input = torch.cat([conv_context, new_quantized], dim=-1)
@@ -1290,8 +1304,12 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         else:
             suffix_conv = torch.cat([old_conv, new_conv], dim=1)
 
-        next_quantized = torch.cat([old_quantized, new_quantized], dim=-1)[:, :, -suffix_cache_length:]
-        next_conv = suffix_conv[:, -(suffix_cache_length - _CONV_CONTEXT_FRAME) :, :]
+        next_quantized = torch.cat([old_quantized, new_quantized], dim=-1)
+        next_quantized, next_conv = self._retain_suffix_history(
+            next_quantized,
+            suffix_conv,
+            int(next_quantized.shape[-1]),
+        )
 
         hidden = torch.cat([caches["ref_conv"], suffix_conv], dim=1)
         hidden = hidden.transpose(1, 2).contiguous().transpose(1, 2)
@@ -1309,9 +1327,28 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         wav = wav[..., -new_frames * self.total_upsample :].clamp(min=-1, max=1)
         return wav, next_quantized, next_conv
 
+    def _retain_suffix_history(
+        self,
+        quantized: torch.Tensor,
+        conv: torch.Tensor,
+        total_suffix_frames: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        suffix_cache_length = int(self.config.sliding_window)
+        if total_suffix_frames >= suffix_cache_length:
+            return (
+                quantized[:, :, -suffix_cache_length:],
+                conv[:, -(suffix_cache_length - _CONV_CONTEXT_FRAME) :, :],
+            )
+        return quantized, conv
+
     def _is_suffix_cache_rolling(self, previous_suffix_frames: int, cached_frames: int) -> bool:
         suffix_cache_length = int(self.config.sliding_window)
         return previous_suffix_frames >= suffix_cache_length and cached_frames == suffix_cache_length
+
+    def _max_incremental_chunk_frames(self) -> int:
+        codec_chunk_frames = int(getattr(self, "_incremental_chunk_frames", 25))
+        chunk_ramp = getattr(self, "_incremental_chunk_ramp", ()) or ()
+        return max((codec_chunk_frames, *(int(size) for size in chunk_ramp)))
 
     def decode_suffix(self, new_codes, caches, prefix_frames):
         previous_suffix_frames = int(caches.get("suffix_frames", caches["suffix_quantized"].shape[-1]))
@@ -1320,7 +1357,7 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         rolling = self._is_suffix_cache_rolling(previous_suffix_frames, cached_frames)
         retained_frames = suffix_cache_length if rolling else previous_suffix_frames
         new_frames = int(new_codes.shape[-1])
-        max_new_frames = int(getattr(self, "_incremental_chunk_frames", 25))
+        max_new_frames = self._max_incremental_chunk_frames()
         if not 0 < new_frames <= max_new_frames:
             raise ValueError(
                 f"Qwen3-TTS incremental decode expected 1..{max_new_frames} new frames, got new_frames={new_frames}"
@@ -1392,22 +1429,23 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             )
 
         # Original implementation (eager mode)
+        if caches is not None and not caches.get("_is_dummy_run", False):
+            is_first_stateful_chunk = "suffix_quantized" not in caches
+            wav_chunk = self(codes, caches)
+            if is_first_stateful_chunk:
+                logical_prefix_frames = int(caches["prefix_frames"])
+                suffix_frames = codes.shape[-1] - logical_prefix_frames
+                wav_chunk = wav_chunk[..., -suffix_frames * self.total_upsample :]
+            return wav_chunk
+
         wavs = []
         start_index = 0
         while start_index < codes.shape[-1]:
             end_index = min(start_index + chunk_size, codes.shape[-1])
             context_size = left_context_size if start_index - left_context_size > 0 else start_index
             codes_chunk = codes[..., start_index - context_size : end_index]
-            is_first_stateful_chunk = caches is not None and "suffix_quantized" not in caches
             wav_chunk = self(codes_chunk, caches)
-            if caches is not None:
-                if is_first_stateful_chunk:
-                    logical_prefix_frames = int(caches["prefix_frames"])
-                    suffix_frames = codes_chunk.shape[-1] - logical_prefix_frames
-                    wav_chunk = wav_chunk[..., -suffix_frames * self.total_upsample :]
-                wavs.append(wav_chunk)
-            else:
-                wavs.append(wav_chunk[..., context_size * self.total_upsample :])
+            wavs.append(wav_chunk[..., context_size * self.total_upsample :])
             start_index = end_index
         output = torch.cat(wavs, dim=-1)
         return output
@@ -1477,7 +1515,11 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
                 )
             )
             new_frames = int(codes.shape[-1])
-            if target is None or not 0 < new_frames <= codec_chunk_frames:
+            expected_new_frames = 0 if target is None else (codec_chunk_frames if rolling else target - previous)
+            allow_short_padded = bool(cache.get("_is_terminal", False))
+            if target is None or not (
+                0 < new_frames <= expected_new_frames if allow_short_padded else 0 < new_frames == expected_new_frames
+            ):
                 groups.setdefault(("eager", 0), []).append(index)
             else:
                 groups.setdefault((f"suffix:{mode}", target), []).append(index)
