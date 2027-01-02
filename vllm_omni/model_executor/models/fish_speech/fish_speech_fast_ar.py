@@ -19,7 +19,7 @@ Optimisations:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -558,12 +558,14 @@ class FishSpeechFastAR(nn.Module):
         top_p: float = 0.9,
         seed: int | None = None,
         generator: torch.Generator | None = None,
+        generators: Sequence[torch.Generator | None] | None = None,
     ) -> torch.Tensor:
         """Predict residual codebook codes 0..num_codebooks-1 autoregressively.
 
         Args:
             slow_ar_hidden: [B, hidden_size] last hidden state from Slow AR.
             semantic_token_id: [B] or [B, 1] sampled semantic token IDs (in vocab space).
+            generators: one generator per row, for the fused Fast AR only.
 
         Returns:
             all_codes: [B, num_codebooks] codes for codebooks 0..num_codebooks-1.
@@ -596,7 +598,7 @@ class FishSpeechFastAR(nn.Module):
                     temperature=temperature,
                     top_k=top_k,
                     top_p=top_p,
-                    generator=generator,
+                    generator=generator if generators is None else generators,
                 )
 
         all_codes = torch.empty(bsz, num_cb, dtype=torch.long, device=device)

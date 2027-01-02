@@ -110,15 +110,20 @@ def test_draws_follow_the_exact_probabilities(fast_ar, top_k, top_p):
     assert torch.equal(next_rows, fused.embed[codes[:, 1]])
 
 
-@torch.inference_mode()
-def test_talker_mtp_returns_and_embeds_the_fused_codes(fast_ar):
-    """Called as the runner calls it for Fish: every sampling value is None, so 0.8 / 30 / 0.9 applies."""
+def _talker(fast_ar):
     model = object.__new__(FishSpeechSlowARForConditionalGeneration)
     nn.Module.__init__(model)
     model._semantic_begin_id, model._semantic_end_id = 1000, 5095
     model._codebook_size, model._num_codebooks = 4096, 10
     model.codebook_embeddings = nn.Embedding(10 * 4096, 96, device=DEV, dtype=torch.bfloat16)
     model.fast_ar = fast_ar
+    return model
+
+
+@torch.inference_mode()
+def test_talker_mtp_returns_and_embeds_the_fused_codes(fast_ar):
+    """Called as the runner calls it for Fish: every sampling value is None, so 0.8 / 30 / 0.9 applies."""
+    model = _talker(fast_ar)
     hid, sem, _ = _inputs(MAX_BATCH, seed=41)
     embeds = _inputs(MAX_BATCH, seed=42)[0]
     token_ids = sem + 1000
@@ -164,3 +169,24 @@ def test_captured_graph_uses_reloaded_weights(fast_ar):
     after = captured.clone()
     torch.testing.assert_close(after, fused_logits(fused, *inputs), rtol=0, atol=1e-3)
     assert float((after.float() - before.float()).abs().mean()) > 0.1
+
+
+def test_seeded_batch_invariance(fast_ar, monkeypatch):
+    """A seed gives the same codes alone, at any place of a batch, beside an unseeded row and when others left."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    model = _talker(fast_ar)
+    assert model.mtp_accepts_per_row_generators
+    everyone = list(range(MAX_BATCH))
+    together, alone = ([torch.Generator(device=DEV).manual_seed(seed) for seed in everyone] for _ in range(2))
+
+    def predict(rows, seed, **noise):
+        hid, sem, _ = _inputs(MAX_BATCH, seed=seed)
+        hid = hid[rows]
+        return model.talker_mtp(sem[rows] + 1000, hid, hid, hid, **noise)[1]
+
+    for seed, rows in enumerate((everyone, everyone[::-1], [3, 5], [5, 3])):
+        batch = predict(rows, seed, generators=[together[row] for row in rows])
+        assert torch.equal(batch, torch.cat([predict([row], seed, generator=alone[row]) for row in rows]))
+    assert torch.equal(predict([3], 4, generator=together[3]), predict([3], 4, generator=alone[3]))
+    mixed = predict([9, 3], 5, generators=[None, together[3]])
+    assert torch.equal(mixed[1:], predict([3], 5, generator=alone[3]))

@@ -15,10 +15,12 @@ default) means the original code runs unchanged.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import torch
 import torch.nn.functional as F
+from vllm import envs
+from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 from vllm.triton_utils import tl, triton
 
 
@@ -265,6 +267,17 @@ def _check_logits(logits: torch.Tensor, temperature: float) -> None:
     torch._assert_async(torch.isfinite(peak).all(), "probability tensor contains either `inf`, `nan` or element < 0")
 
 
+def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return linear_batch_invariant(x, weight) if envs.VLLM_BATCH_INVARIANT else F.linear(x, weight)
+
+
+def _add_linear_(x: torch.Tensor, update: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Add the projected ``update`` to ``x`` in place. vLLM's batch invariant mode does not cover ``addmm_``."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return x.add_(linear_batch_invariant(update, weight))
+    return x.addmm_(update, weight.t())
+
+
 class FusedFastAR:
     """Execution object built from a loaded ``FishSpeechFastAR``.
 
@@ -337,7 +350,7 @@ class FusedFastAR:
     def _attend(self, x: torch.Tensor, li: int, B: int, nq: int, first: int) -> torch.Tensor:
         """One attention block, updating the residual stream ``x`` in place."""
         L = self.layers[li]
-        qkv = F.linear(x, L["qkv"])
+        qkv = _linear(x, L["qkv"])
         att = torch.empty(x.shape[0], self.heads * self.head_dim, device=x.device, dtype=x.dtype)
         _fast_attn_kernel[(B, self.heads, nq)](
             qkv,
@@ -360,21 +373,19 @@ class FusedFastAR:
             HBLK=self.hid_blk,
             num_warps=1,
         )
-        x.addmm_(att, L["o"].t())
-        return x
+        return _add_linear_(x, att, L["o"])
 
     def _mlp(self, x: torch.Tensor, li: int) -> torch.Tensor:
         """SiLU-gated MLP, updating the residual stream ``x`` in place."""
         L = self.layers[li]
-        gu = F.linear(x, L["gu"])
+        gu = _linear(x, L["gu"])
         rows = x.shape[0]
         inter = gu.shape[1] // 2
         act = torch.empty(rows, inter, device=x.device, dtype=x.dtype)
         _silu_mul_rms_kernel[(rows, triton.cdiv(inter, 1024))](
             gu, x, x.stride(0), act, self.eps, N=inter, BN=1024, HID=self.hidden, HBLK=self.hid_blk
         )
-        x.addmm_(act, L["down"].t())
-        return x
+        return _add_linear_(x, act, L["down"])
 
     def _pass(self, x: torch.Tensor, B: int, nq: int, first: int) -> torch.Tensor:
         """Run every layer on ``nq`` rows per user (user-major), writing cache slots from ``first`` on."""
@@ -388,7 +399,7 @@ class FusedFastAR:
         _rms_rows_kernel[(h.shape[0],)](
             h, h.stride(0), self.norm_w, hf, self.eps, HID=self.hidden, HBLK=self.hid_blk, num_warps=4
         )
-        return F.linear(hf, self.head_w)
+        return _linear(hf, self.head_w)
 
     def _first_rows(self, slow_ar_hidden: torch.Tensor, semantic_code: torch.Tensor) -> torch.Tensor:
         """The two input rows of each user: the Slow AR hidden state, then the semantic code."""
@@ -442,20 +453,24 @@ class FusedFastAR:
         temperature: float,
         top_k: int,
         top_p: float,
-        generator: torch.Generator | None,
+        generator: torch.Generator | Sequence[torch.Generator | None] | None,
     ) -> torch.Tensor:
-        """Predict the codes [B, groups] of one frame; ``semantic_code`` (a codebook index) is code 0."""
+        """Predict the codes [B, groups] of one frame; ``semantic_code`` (a codebook index) is code 0.
+
+        ``generator`` draws the noise of the whole batch. A list has one per row, so that the noise of a request
+        does not depend on its batch.
+        """
         batch = int(slow_ar_hidden.shape[0])
         codes = torch.empty(batch, self.groups, device=self.device, dtype=torch.long)
         codes[:, 0] = semantic_code
-        uniforms = torch.rand(
-            batch,
-            self.groups - 1,
-            self.RESIDUAL_CODEBOOK_SIZE,
-            device=self.device,
-            dtype=torch.float32,
-            generator=generator,
+        uniforms = torch.empty(
+            batch, self.groups - 1, self.RESIDUAL_CODEBOOK_SIZE, device=self.device, dtype=torch.float32
         )
+        if isinstance(generator, Sequence):
+            for row, gen in zip(uniforms, generator, strict=True):
+                row.uniform_(generator=gen)
+        else:
+            uniforms.uniform_(generator=generator)
         step_logits = []
         x = self._first_rows(slow_ar_hidden, semantic_code)
         h = self._pass(x, batch, 2, 0).reshape(batch, 2, self.hidden)[:, 1]
