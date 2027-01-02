@@ -7,10 +7,13 @@ import socket
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import httpx
 import janus
+import msgspec
+import pybase64 as base64
 import pytest
 import uvicorn
 from fastapi import FastAPI, Request
@@ -33,12 +36,25 @@ from tests.engine.test_orchestrator import (
     _sampling_params,
 )
 from tests.helpers.stage_metadata import make_stage_metadata, stage_metadata_for_client
+from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder
 from vllm_omni.engine import OmniEngineCoreOutput
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
-from vllm_omni.engine.messages import ErrorMessage, StageSubmissionMessage
-from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState
+from vllm_omni.engine.messages import (
+    EngineQueueMessage,
+    ErrorMessage,
+    NextStageInputMessage,
+    OutputMessage,
+    StageSubmissionMessage,
+)
+from vllm_omni.engine.orchestrator import (
+    Orchestrator,
+    OrchestratorRequestState,
+    build_engine_core_request_from_tokens,
+)
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.engine.stage_runtime import StageRuntimeInfo
+from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai.serving_run import ServingRun, encode_payload
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -400,6 +416,106 @@ async def test_streaming_update_carries_explicit_parent(resumable):
     finally:
         engine.request_queue.close()
         await engine.request_queue.wait_closed()
+
+
+def _next_stage_input(receiver_stage_id: int, num_stages: int) -> NextStageInputMessage:
+    return NextStageInputMessage(
+        request_id="run",
+        source_stage_id=receiver_stage_id - 1,
+        receiver_stage_id=receiver_stage_id,
+        requests=[build_engine_core_request_from_tokens("earlier-call", {"prompt_token_ids": [7]}, _sampling_params())],
+        submit_kwargs=None,
+        stage_output=None,
+        prompt={"prompt": "private"},
+        sampling_params_list=[_sampling_params() for _ in range(num_stages)],
+    )
+
+
+def test_stage_input_omits_unset_trace_headers():
+    """Ensure a stage server that predates trace_headers can still decode an untraced stage input."""
+    payload = OmniMsgpackDecoder().decode(base64.b64decode(encode_payload(_next_stage_input(1, num_stages=2))))
+    assert "trace_headers" not in payload
+
+
+@pytest.mark.asyncio
+async def test_downstream_run_call_uses_its_http_trace(recording):
+    from tests.entrypoints.test_async_omni import get_async_omni_instance
+
+    _, exporter = recording
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    omni = get_async_omni_instance()
+    omni._idle_timeout_s = None
+    omni.engine = object.__new__(AsyncOmniEngine)
+    omni.engine.request_queue = janus.Queue()
+    omni.engine.stage_configs = [SimpleNamespace(stage_type="llm")] * 2
+    app = FastAPI()
+    app.include_router(api_server.router)
+    app.state.run_serving = ServingRun(omni)
+    FastAPIInstrumentor.instrument_app(app, tracer_provider=provider, exclude_spans=["send", "receive"])
+    stale_headers = {"traceparent": f"00-{'ab' * 16}-{'cd' * 8}-01"}
+    stage_input = msgspec.structs.replace(_next_stage_input(1, num_stages=2), trace_headers=stale_headers)
+
+    async def answer_call() -> NextStageInputMessage:
+        message = await omni.engine.request_queue.async_q.get()
+        output = _build_request_output(message.request_id, finished=True)
+        omni.request_states[message.request_id].queue.put_nowait(
+            OutputMessage(request_id=message.request_id, stage_id=1, engine_outputs=output, finished=True)
+        )
+        return message
+
+    try:
+        transport = httpx.ASGITransport(TraceContextMiddleware(app))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with anyio.fail_after(10):
+                response, message = await asyncio.gather(
+                    client.post(
+                        "/v1/run", json={"stage_id": 1, "stage_input": encode_payload(stage_input)}, headers=HEADERS
+                    ),
+                    answer_call(),
+                )
+    finally:
+        await omni.engine.request_queue.aclose()
+        provider.shutdown()
+    assert response.status_code == 200
+    (server_span,) = exporter.get_finished_spans()
+    _, trace_id, span_id, _ = message.trace_headers["traceparent"].split("-")
+    assert trace_id == HEADERS["traceparent"].split("-")[1]
+    assert span_id == f"{server_span.context.span_id:016x}"
+    assert message.trace_headers["tracestate"] == HEADERS["tracestate"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receiver_stage_id", [1, 2], ids=["yields", "final"])
+async def test_downstream_run_stage_is_traced(recording, receiver_stage_id):
+    tracer, exporter = recording
+    clients = [
+        FakeStageClient(final_output=stage_id == 2, next_inputs=[{"prompt_token_ids": [7]}]) for stage_id in range(3)
+    ]
+    output_queue: asyncio.Queue[EngineQueueMessage] = asyncio.Queue()
+    orch = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=output_queue,
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=_build_stage_pools([[client] for client in clients]),
+        stage_metadata=[stage_metadata_for_client(stage_id, client) for stage_id, client in enumerate(clients)],
+        tracer=tracer,
+    )
+    stage_input = _next_stage_input(receiver_stage_id, num_stages=3)
+    await orch._handle_next_stage_input(msgspec.structs.replace(stage_input, trace_headers=HEADERS))
+    await orch._handle_processed_outputs(receiver_stage_id, 0, [_build_request_output("run", finished=True)])
+
+    response = [output_queue.get_nowait() for _ in range(output_queue.qsize())][-1]
+    assert isinstance(response, OutputMessage if receiver_stage_id == 2 else NextStageInputMessage)
+    assert not orch.request_states
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    assert set(spans) == {"omni.pipeline", "omni.stage"}
+    pipeline, stage = spans["omni.pipeline"], spans["omni.stage"]
+    assert pipeline.context.trace_id == int(HEADERS["traceparent"].split("-")[1], 16)
+    assert pipeline.parent.span_id == int(HEADERS["traceparent"].split("-")[2], 16)
+    assert pipeline.attributes["omni.request.outcome"] == "success"
+    assert stage.parent.span_id == pipeline.context.span_id
+    assert stage.attributes["omni.stage.id"] == receiver_stage_id
 
 
 @pytest.mark.asyncio

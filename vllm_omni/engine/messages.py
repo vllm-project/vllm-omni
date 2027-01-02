@@ -141,7 +141,7 @@ class OutputMessage(EngineQueueMessage, kw_only=True):
     stage_submit_ts: float | None = None
 
 
-class NextStageInputMessage(EngineQueueMessage, kw_only=True):
+class NextStageInputMessage(EngineQueueMessage, kw_only=True, omit_defaults=True):
     """Input for the next stage, to support external routing.
 
     NOTE: This encapsulates everything needed to submit to the receiver
@@ -161,6 +161,7 @@ class NextStageInputMessage(EngineQueueMessage, kw_only=True):
     # Currently, sampling params are set by the stage 0 call & carried to every later call
     sampling_params_list: list[OmniSamplingParams]
     requested_replica_id: int | None = None
+    trace_headers: dict[str, str] | None = None
 
     def ensure_valid(self, stage_types: Sequence[str | None]) -> None:
         """Raise ValueError if this input can't be submitted to its receiver stage correctly.
