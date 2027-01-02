@@ -56,6 +56,11 @@ def test_mixed_language_encoder_matches_serial_in_both_orders():
     assert model([short, long], [7, 12]) == serial
     assert model([long, short], [12, 7]) == serial[::-1]
 
+    skewed = [short, long.repeat(30, 1), long, short]
+    languages = [7, 3, 12, 11]
+    expected = [model([row], [lang])[0] for row, lang in zip(skewed, languages, strict=True)]
+    assert model(skewed, languages) == expected
+
 
 def test_silence_keeps_its_slot_and_ctc_repeats_reset_at_row_boundaries():
     model = Mock(return_value=[[FIRST_TAG_ID, 4, 4, 0, 4], [4, 5, 5, FIRST_TAG_ID + 1]])

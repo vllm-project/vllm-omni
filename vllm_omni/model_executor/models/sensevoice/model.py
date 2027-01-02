@@ -120,6 +120,22 @@ class _SenseVoiceSmall(nn.Module):
         self.ctc = nn.ModuleDict({"ctc_lo": nn.Linear(512, VOCAB_SIZE)})
 
     def forward(self, features: list[torch.Tensor], languages: list[int]) -> list[list[int]]:
+        lengths = [len(row) for row in features]
+        longest = max(lengths)
+        padded = len(features) * longest
+        if padded - sum(lengths) >= 1024:
+            order = sorted(range(len(features)), key=lengths.__getitem__)
+            saving, cut = max(((longest - lengths[i]) * k, k) for k, i in enumerate(order, 1))
+            if saving >= 1024 and saving * 3 >= padded:
+                result: list[list[int]] = [[] for _ in features]
+                for group in (order[:cut], order[cut:]):
+                    rows = self._encode([features[i] for i in group], [languages[i] for i in group])
+                    for i, row in zip(group, rows, strict=True):
+                        result[i] = row
+                return result
+        return self._encode(features, languages)
+
+    def _encode(self, features: list[torch.Tensor], languages: list[int]) -> list[list[int]]:
         device = self.embed.weight.device
         queries = torch.tensor([[lang, 1, 2, 14] for lang in languages], device=device)
         frames = pad_sequence(features, batch_first=True).to(device)
