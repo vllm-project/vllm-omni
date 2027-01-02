@@ -355,6 +355,7 @@ markers = [
     "MI300: [hardware-resource] [rocm] Tests that require MI300 GPU (AMD/ROCm)",
     "B60: [hardware-resource] [xpu] Tests that require Intel Arc Pro B60 XPU",
     "B70: [hardware-resource] [xpu] Tests that require Intel Arc Pro B70 XPU",
+    "Xe3P: [hardware-resource] [xpu] Tests that require Intel Xe3P (CRI) XPU",
     "S5000: [hardware-resource] [musa] Tests that require S5000 GPU (Moore Threads/MUSA)",
     "A2: [hardware-resource] [npu] Tests that require A2 NPU",
     "A3: [hardware-resource] [npu] Tests that require A3 NPU",

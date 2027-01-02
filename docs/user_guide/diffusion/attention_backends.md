@@ -19,6 +19,7 @@ For the internal selector, registry, and platform contract, see
 | Use FlashInfer trtllm-gen FMHA, Skip-Softmax, or TRTLLM SAGE quantization | [TRTLLM Attention](attention_backends/trtllm.md) |
 | Install and use SageAttention 2.2 or SageAttention3 | [SageAttention](attention_backends/sage.md) |
 | Use INT8 SPARGE top-k sparse attention on Intel XPU | [SPARGE Attention](attention_backends/sparge.md) |
+| Use DeepKLOX BSA for shared block-sparse attention on Intel Xe3P | [DeepKLOX BSA](attention_backends/bsa_xpu.md) |
 | Match training or rollout kernels loaded from Hugging Face | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | Use RainFusion block-sparse video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
 | Run MiniMax-H3 BF16 or FP8 sparse-linear attention on Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
@@ -39,6 +40,7 @@ For the internal selector, registry, and platform contract, see
 | `SAGE_ATTN` | Quantized | SageAttention 2.2 INT8 attention | [SageAttention](attention_backends/sage.md#sage_attn) |
 | `SAGE_ATTN_3` | Quantized | SageAttention3 on Blackwell | [SageAttention](attention_backends/sage.md#sage_attn_3) |
 | `SPARGE_ATTN` | Block sparse + quantized | INT8 Q/K SPARGE top-k attention on Intel XPU | [SPARGE Attention](attention_backends/sparge.md) |
+| `BSA_ATTN` | Block sparse | DeepKLOX FP8 Q64 or BF16 Q128 execution of the shared block selection on Intel Xe3P | [DeepKLOX BSA](attention_backends/bsa_xpu.md) |
 | `FLASH_ATTN_HUB` | Hub kernel | FlashAttention 2 from Hugging Face `kernels` | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | `FLASH_ATTN_3_HUB` | Hub kernel | FlashAttention 3 from Hugging Face `kernels` on Hopper or newer | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | `RAINFUSION_ATTN` | Block sparse | MindIE-SD RainFusion video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
