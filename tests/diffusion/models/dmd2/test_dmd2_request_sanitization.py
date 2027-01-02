@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,7 +12,11 @@ from vllm_omni.diffusion.models.ltx2.pipeline_ltx2 import (
     LTX2T2VDMD2Pipeline,
 )
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImageDMD2Pipeline, QwenImagePipeline
-from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline, WanT2VDMD2Pipeline
+from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
+    Wan22Pipeline,
+    WanT2VDMD2Pipeline,
+    resolve_wan_guidance_scales,
+)
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_i2v import Wan22I2VPipeline, WanI2VDMD2Pipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest, OmniDiffusionSamplingParams
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -64,6 +68,27 @@ def pipeline(request):
     return _make_pipeline(request.param)
 
 
+def test_forward_reaches_base_pipeline_with_dmd2_values(pipeline):
+    """autospec makes the mocked base forward reject arguments the real one does not accept."""
+    req = _make_request(num_inference_steps=40, guidance_scale=5.0)
+
+    with patch.object(_DMD2_BASE[type(pipeline)], "forward", autospec=True) as base_forward:
+        pipeline.forward(DiffusionRequestBatch([req]))
+
+    base_forward.assert_called_once()
+    assert req.sampling_params.num_inference_steps == pipeline.dmd2_config.num_inference_steps
+    assert req.sampling_params.guidance_scale == pipeline.dmd2_config.guidance_scale
+
+
+@pytest.mark.parametrize("requested", [None, 5.0])
+def test_wan_does_not_fall_back_to_its_cfg_default(requested):
+    pipeline = _make_pipeline(WanT2VDMD2Pipeline)
+    req = _make_request(guidance_scale=requested, guidance_scale_2=requested)
+    pipeline._sanitize_dmd2_request(req)
+
+    assert resolve_wan_guidance_scales(req.sampling_params, default_guidance_scale=4.0) == (1.0, 1.0)
+
+
 # ---------------------------------------------------------------------------
 # num_inference_steps
 # ---------------------------------------------------------------------------
@@ -90,7 +115,7 @@ def test_guidance_scale_forced_to_one(pipeline):
     req = _make_request(guidance_scale=5.0, guidance_scale_provided=True)
     pipeline._sanitize_dmd2_request(req)
     assert req.sampling_params.guidance_scale == pipeline.dmd2_config.guidance_scale
-    assert req.sampling_params.guidance_scale_provided is False
+    assert req.sampling_params.guidance_scale_provided is True
 
 
 def test_guidance_scale_already_correct(pipeline):
@@ -99,11 +124,12 @@ def test_guidance_scale_already_correct(pipeline):
     assert req.sampling_params.guidance_scale == pipeline.dmd2_config.guidance_scale
 
 
-def test_guidance_scale_provided_flag_cleared(pipeline):
-    """guidance_scale_provided=True must be cleared even if scale is already dmd2_guidance_scale."""
-    req = _make_request(guidance_scale=pipeline.dmd2_config.guidance_scale, guidance_scale_provided=True)
+def test_guidance_scale_marked_provided_when_omitted(pipeline):
+    """Base pipelines use their own CFG default when guidance_scale_provided is False."""
+    req = _make_request()
     pipeline._sanitize_dmd2_request(req)
-    assert req.sampling_params.guidance_scale_provided is False
+    assert req.sampling_params.guidance_scale == pipeline.dmd2_config.guidance_scale
+    assert req.sampling_params.guidance_scale_provided is True
 
 
 def test_guidance_scale_2_cleared(pipeline):
@@ -172,7 +198,7 @@ def test_request_batch_sanitizes_each_request(pipeline):
     for request in requests:
         assert request.sampling_params.num_inference_steps == pipeline.dmd2_config.num_inference_steps
         assert request.sampling_params.guidance_scale == pipeline.dmd2_config.guidance_scale
-        assert request.sampling_params.guidance_scale_provided is False
+        assert request.sampling_params.guidance_scale_provided is True
         assert request.sampling_params.do_classifier_free_guidance is False
         assert request.sampling_params.is_cfg_negative is False
         assert "negative_prompt" not in request.prompt
@@ -221,7 +247,7 @@ def test_clean_request_no_changes(pipeline):
     )
     pipeline._sanitize_dmd2_request(req)
     assert req.sampling_params.guidance_scale == pipeline.dmd2_config.guidance_scale
-    assert req.sampling_params.guidance_scale_provided is False
+    assert req.sampling_params.guidance_scale_provided is True
     assert req.sampling_params.guidance_scale_2 is None
     assert req.sampling_params.true_cfg_scale is None
     assert req.sampling_params.do_classifier_free_guidance is False
