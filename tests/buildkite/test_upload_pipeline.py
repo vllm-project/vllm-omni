@@ -763,8 +763,8 @@ def test_ready_declaration_rejects_mismatched_webhook_head(monkeypatch):
 
 @pytest.mark.parametrize("pytest_exit", [0, 1, 124])
 def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_path, monkeypatch, pytest_exit):
-    doc = yaml.safe_load(CUDA_READY_YAML.read_text())
-    label = "Omni · MiniCPM-o 4.5 Duplex E2E Test"
+    doc = yaml.safe_load(Path(".buildkite/cuda/test-merge.yml").read_text(encoding="utf-8"))
+    label = "Omni · MiniCPM-o 4.5 Duplex Test"
     step = next(step for step in _leaf_steps(doc["steps"]) if step.get("label") == label)
     # Build 19334 runs the workload under /bin/sh. Exercise that entrypoint,
     # without starting a real server or loading model weights.
@@ -792,8 +792,8 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     )
     assert result.returncode == pytest_exit, result.stderr
     args = json.loads(calls_path.read_text())
-    assert "tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py" in args
-    assert args[args.index("-m") + 1] == "(core_model or advanced_model) and cuda"
+    assert "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py" in args
+    assert args[args.index("-m") + 1] == "advanced_model and cuda"
     assert "pytest-stdout" in result.stdout
     assert "pytest-stderr" in result.stderr
 

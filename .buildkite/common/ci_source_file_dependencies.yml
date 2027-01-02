@@ -1379,6 +1379,10 @@ source_file_dependencies:
     - *personaplex
     - tests/model_executor/models/personaplex/test_temporal_streaming_hoist.py
 
+  omni_minicpmo_4_5_tiny:
+    - tests/model_tests/conftest.py
+    - tests/model_tests/omni/
+
   omni_minicpmo_4_5_function: &omni_minicpmo_4_5_function
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
@@ -1459,9 +1463,7 @@ source_file_dependencies:
     - *minicpmo_4_5_duplex
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py
-    - tests/e2e/online_serving/test_minicpmo_4_5_window.py
     - tests/e2e/online_serving/helpers/minicpmo_window_e2e.py
-    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py
     - tests/e2e/online_serving/test_minicpmo_duplex_recognition_contract.py
     - tests/e2e/online_serving/helpers/minicpmo_duplex_recognition.py
     - examples/online_serving/minicpmo/realtime_duplex_demo.py
@@ -1498,7 +1500,6 @@ source_file_dependencies:
   omni_minicpmo_4_5_duplex_concurrency:
     - vllm_omni/worker/
     - vllm_omni/outputs/
-    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
     - tests/worker/
 
   omni_minicpmo_5_5_function: &minicpmo_5_5_function_common

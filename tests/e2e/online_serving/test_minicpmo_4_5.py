@@ -73,6 +73,12 @@ test_params = [
         OmniServerParams(
             model=_MODEL,
             stage_config_path=_CI_DEPLOY,
+            core_model_deploy_config=modify_stage_config(
+                _CI_DEPLOY,
+                updates={"stages": {0: {"enforce_eager": True}, 1: {"enforce_eager": True}}},
+            )
+            if current_platform.is_cuda()
+            else None,
             use_stage_cli=False,
             server_args=[
                 "--trust-remote-code",
@@ -389,7 +395,9 @@ def test_mix_to_text_audio_001(omni_server, openai_client) -> None:
         "extra_body": _TTS_EXTRA_BODY,
     }
 
-    openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
+    responses = openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
+    if current_platform.is_cuda():
+        assert all(response.text_content and response.audio_bytes for response in responses)
 
 
 @pytest.mark.omni
@@ -460,15 +468,17 @@ def test_text_to_audio_long_form_001(omni_server, openai_client) -> None:
     openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
-text_to_text_params = [
-    pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model]) for p in test_params
-] + [
-    p if current_platform.is_cuda() else pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model])
-    for p in turn_test_params
-]
+text_to_text_params = (
+    test_params
+    if current_platform.is_cuda()
+    else [
+        pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.core_model])
+        for p in test_params + turn_test_params
+    ]
+)
 
 
-@pytest.mark.core_model
+@pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", text_to_text_params, indirect=True)

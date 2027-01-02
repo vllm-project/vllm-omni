@@ -211,6 +211,7 @@ class OmniServerParams(NamedTuple):
     init_timeout: int | None = None
     stage_init_timeout: int | None = None  # None: fixture supplies default (600 s)
     startup_timeout: int = SERVER_STARTUP_TIMEOUT_S
+    core_model_deploy_config: str | None = None
 
 
 class AsyncOmniParams(NamedTuple):
@@ -1504,7 +1505,10 @@ def iter_omni_server(
             model = resolve_tiny_model_path(model)
         port = params.port
         server_args = list(params.server_args or [])
-        stage_config_path = stage_config_path_for_run_level(params.stage_config_path, run_level)
+        if run_level == "core_model" and params.core_model_deploy_config is not None:
+            stage_config_path = params.core_model_deploy_config
+        else:
+            stage_config_path = stage_config_path_for_run_level(params.stage_config_path, run_level)
         if model != original_model:
             server_args = [*server_args, "--served-model-name", original_model]
         if params.use_omni:

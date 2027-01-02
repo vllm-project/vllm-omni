@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
+import hashlib
+import importlib.util
 import json
+import uuid
+import warnings
 import wave
 from pathlib import Path
 from typing import TypedDict
@@ -17,6 +22,8 @@ import regex as re
 import websockets
 
 from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import (
+    DUPLEX_SERVER,
+    MODEL,
     SERVER_PARAMS,
     demo_args,
     duplex_camera_frames,
@@ -26,20 +33,28 @@ from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import (
     validated_input_wav,
     validated_wav,
 )
+from tests.e2e.online_serving.helpers.minicpmo_duplex_recognition import evaluate_session, load_manifest, unpack_inputs
 from tests.e2e.online_serving.helpers.minicpmo_realtime_duplex_scenarios import (
+    DemoState,
     _read_wav_pcm16,
     _ref_audio_data_url,
     _send_pcm16,
+    _write_wav,
     run_demo,
 )
+from tests.e2e.online_serving.helpers.minicpmo_window_e2e import run_window_turn
 from tests.e2e.online_serving.run_minicpmo_realtime_duplex_multi_session import (
     run_multi_session,
 )
 from tests.helpers.mark import hardware_test
+from tests.helpers.runtime import OmniServerParams
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.clients.duplex import build_realtime_url, metric_mean
 from vllm_omni.clients.video_stacking import concat_frames_b64
 
 pytestmark = pytest.mark.omni
+
+_CONCURRENCY_SERVER_PARAMS = [pytest.param(DUPLEX_SERVER, id="real-weights")]
 
 
 def _assert_positive_int(value: object) -> None:
@@ -942,3 +957,490 @@ def test_duplex_two_sessions_resume_and_takeover(omni_server, tmp_path: Path) ->
     for session in result["sessions"]:
         _assert_request_metrics(session["request_metrics"], expected_count=1)
         _assert_session_metrics(session["session_metrics"], expected_count=1)
+
+
+def _assert_complete(result, *, require_audio=False):
+    assert result["created"] == 1
+    assert result["committed"] > 0
+    assert result["done"] > 0
+    assert result["closed"] == 1
+    assert result["errors"] == []
+    if require_audio:
+        assert result["audio_bytes"] > 0
+
+
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("mode,reference", [("basic", False), ("context", False), ("context", True)])
+def test_window_rebuild_and_next_session(omni_server, mode, reference):
+    for _ in range(2):
+        result = asyncio.run(
+            run_window_turn(
+                url=realtime_url(omni_server),
+                model=omni_server.model,
+                input_wav=validated_input_wav(),
+                mode=mode,
+                ref_audio=resolve_ref_audio() if reference else None,
+            )
+        )
+        _assert_complete(result, require_audio=reference)
+
+
+@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.full_model
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("mode,camera", [("basic", False), ("context", False), ("context", True)])
+def test_window_continuous_input(omni_server, tmp_path, mode, camera):
+    frames = duplex_camera_frames(seconds=4, cache_dir=tmp_path / "camera") if camera else None
+    result = asyncio.run(
+        run_window_turn(
+            url=realtime_url(omni_server),
+            model=omni_server.model,
+            input_wav=validated_input_wav(),
+            mode=mode,
+            repeats=24,
+            ref_audio=resolve_ref_audio(),
+            video_frames=frames,
+        )
+    )
+    _assert_complete(result, require_audio=True)
+    assert isinstance(result["input_seconds"], (int, float)) and result["input_seconds"] > 120
+    if camera:
+        assert isinstance(result["frames_sent"], int) and result["frames_sent"] >= 120
+
+
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.advanced_model
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("mode", ["off", "basic", "context"])
+def test_window_buffered_flush(omni_server, mode):
+    result = asyncio.run(
+        run_window_turn(
+            url=realtime_url(omni_server),
+            model=omni_server.model,
+            input_wav=validated_input_wav(),
+            mode=mode,
+            ref_audio=resolve_ref_audio(),
+            buffered_flush=True,
+        )
+    )
+    _assert_complete(result, require_audio=True)
+
+
+@pytest.mark.advanced_model
+@pytest.mark.skip(
+    reason=(
+        "Intermittent long-video scene-coverage failures (including the final scene); "
+        "tracked in https://github.com/vllm-project/vllm-omni/issues/10417"
+    )
+)
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_long_video_scene_recognition(omni_server, tmp_path: Path, monkeypatch) -> None:
+    manifest = load_manifest()
+    wav, frames = unpack_inputs(tmp_path / "input")
+    reference = resolve_ref_audio()
+    assert hashlib.sha256(reference.read_bytes()).hexdigest() == manifest["reference_audio_sha256"], (
+        "Reference voice differs from the validated fixture; do not silently compare another conditioning input."
+    )
+    repo = Path(__file__).resolve().parents[3]
+    spec = importlib.util.spec_from_file_location(
+        "minicpmo_recognition_demo", repo / "examples/online_serving/minicpmo/realtime_duplex_demo.py"
+    )
+    assert spec is not None and spec.loader is not None
+    demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo)
+    monkeypatch.setattr(demo, "_resolve_duplex_av_inputs", lambda **kwargs: (str(wav), frames, [None] * len(frames)))
+    attempts_root = repo / "tests/e2e/online_serving/results/minicpmo_duplex_recognition" / uuid.uuid4().hex
+    args = argparse.Namespace(
+        output_dir=str(attempts_root / "attempt_0"),
+        input_wav=str(wav),
+        input_video=None,
+        video_fps=1,
+        frame_max_side=0,
+        stack_frames=1,
+        url=realtime_url(omni_server),
+        model=omni_server.model,
+        ref_audio=str(reference),
+        temperature=0.0,
+        instructions=manifest["instructions"],
+        sliding_window_mode="off",
+        basic_window_high_tokens=8000,
+        basic_window_low_tokens=6000,
+        context_max_units=24,
+        context_previous_max_tokens=500,
+        timeout_s=90,
+        chunk_ms=200,
+        no_realtime_pacing=False,
+        tail_silence_s=8.2,
+        final_create_response=True,
+        post_commit_replay_seconds=15.0,
+        require_audio=True,
+    )
+    for attempt in range(2):
+        attempt_dir = attempts_root / f"attempt_{attempt}"
+        args.output_dir = str(attempt_dir)
+        result = asyncio.run(demo.run_demo(args))
+        events = [json.loads(line) for line in (attempt_dir / "events.jsonl").read_text().splitlines()]
+        report = evaluate_session(
+            result["transcript"],
+            events,
+            manifest["scenes"],
+            forced_response_windows=result["post_commit"]["forced_response_windows"],
+        )
+        report["fixture_archive_sha256"] = manifest["archive_sha256"]
+        report["reference_audio_sha256"] = manifest["reference_audio_sha256"]
+        report["scope"] = "12 scene descriptions plus response completion; not all-question accuracy or token parity"
+        report["post_commit"] = result["post_commit"]
+        report["attempt"] = attempt
+        if attempt > 0:
+            report["retry_reason"] = (
+                "coverage-only failure on the previous attempt (see the "
+                "attempt_0 recognition.json for the retained first pass)"
+            )
+        (attempt_dir / "recognition.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        assert result["ok"], result
+        assert result["video_frames_sent"] == 180, result
+        assert result["post_commit"]["input_had_residual_model_unit"] is True, result
+        if report["passed"]:
+            break
+        if attempt == 0 and not report["protocol_errors"]:
+            warnings.warn(f"duplex scene coverage failed once, retrying: {report}")
+            continue
+        assert report["passed"], report
+    if report["passed"] and report["attempt"] > 0:
+        first_pass = json.loads((attempts_root / "attempt_0" / "recognition.json").read_text(encoding="utf-8"))
+        assert (attempts_root / "attempt_0" / "events.jsonl").exists()
+        assert first_pass["passed"] is False and not first_pass["protocol_errors"], first_pass
+
+
+async def _run_interrupted_recall(
+    *,
+    url: str,
+    model: str,
+    cancel: str,
+    secret: str,
+    event_path: Path,
+    interruptions: int = 1,
+    text_only: bool = False,
+    check_clear: bool = False,
+):
+    """Send the follow-up immediately after cancel, without playback ACKs or filler inputs."""
+    state = DemoState()
+    events = state.events
+    commands = []
+    try:
+        async with websockets.connect(build_realtime_url(url, model, autostart=False), max_size=None) as ws:
+
+            async def send(event):
+                commands.append({"after_received_events": len(events), **event})
+                await ws.send(json.dumps(event))
+
+            async def receive_until(predicate, *, timeout=60):
+                async def receive():
+                    while True:
+                        event = json.loads(await ws.recv())
+                        event.pop("resume_token", None)
+                        state.add(event)
+                        assert event.get("type") != "error", event
+                        if predicate(event):
+                            return event
+
+                return await asyncio.wait_for(receive(), timeout=timeout)
+
+            await send(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "model": model,
+                        "modalities": ["text"] if text_only else ["text", "audio"],
+                        "temperature": 0.0,
+                        "extra_body": {"auto_response": True, "force_listen_count": 0},
+                        "turn_detection": None,
+                        "overlap_policy": "listen_only",
+                        "playback_commit_policy": "ack_only",
+                    },
+                }
+            )
+            await receive_until(lambda e: e.get("type") == "session.updated")
+            remember = f"Remember the secret word {secret}. Do not say it unless asked."
+            question = "What is the secret word I asked you to remember? Say only that word."
+            if text_only:
+                remember = f"Remember my secret word {secret}. Do not say it unless asked."
+                question = "What was my secret word? Say only that word in English."
+            await send(
+                {
+                    "type": "input.text.append",
+                    "text": remember,
+                    "force_listen": True,
+                }
+            )
+            audio_types = {"response.output_audio.delta", "response.audio.delta"}
+            count_prompt = "Count slowly out loud from one to fifty in English. Say each number. Start now."
+            if text_only:
+                count_prompt = (
+                    "Count slowly from one to one thousand, spelling out every number in English, "
+                    "one at a time. Start now."
+                )
+            for index in range(interruptions):
+                await send(
+                    {
+                        "type": "input.text.append",
+                        "text": count_prompt,
+                    }
+                )
+                if text_only:
+                    output = await receive_until(
+                        lambda e: e.get("type") == "response.output_text.delta"
+                        and ("five" in e["delta"].casefold() or e["delta"].strip() == "5"),
+                        timeout=120,
+                    )
+                else:
+                    output = await receive_until(lambda e: e.get("type") in audio_types and e.get("delta"))
+                old_id = output["response_id"]
+                assert not any(
+                    e.get("type") == "response.done" and e.get("response", {}).get("id") == old_id for e in events
+                ), "The counting response must still be active when interrupted"
+                await send({"type": cancel, "response_id": old_id})
+                if index == interruptions - 1:
+                    await send(
+                        {
+                            "type": "input.text.append",
+                            "text": question,
+                        }
+                    )
+                cancelled = await receive_until(
+                    lambda e: e.get("type") == "response.done" and e.get("response", {}).get("id") == old_id
+                )
+                assert cancelled["response"]["status"] == "cancelled", cancelled
+                if index < interruptions - 1:
+                    await asyncio.sleep(0.2)
+            boundary = len(events)
+            done = await receive_until(
+                lambda e: e.get("type") == "response.done" and e.get("response", {}).get("id") != old_id
+            )
+            tail = events[boundary:]
+            transcript_types = {
+                "response.output_audio_transcript.delta",
+                "response.audio_transcript.delta",
+                "response.output_text.delta",
+            }
+            new_id = done["response"]["id"]
+            transcript = "".join(
+                e.get("delta", "") for e in tail if e.get("type") in transcript_types and e.get("response_id") == new_id
+            )
+            packets = [e for e in tail if e.get("type") in audio_types and e.get("delta")]
+            if check_clear:
+                samples = 0
+                for packet, pcm in zip(packets, state.response_audio_deltas[new_id], strict=True):
+                    samples += len(pcm) // 2
+                    sent_ms = packet["metadata"]["playback"]["sent_ms"]
+                    assert abs(samples * 1000 / packet["sample_rate_hz"] - sent_ms) <= 1, packet["metadata"]
+                played_ms = done["response"]["metadata"]["playback"]["sent_ms"]
+                await send({"type": "playback.ack", "response_id": new_id, "played_ms": played_ms})
+                await receive_until(lambda e: e["type"] == "playback.acknowledged")
+                await send({"type": "output_audio_buffer.clear"})
+                await receive_until(lambda e: e["type"] == "output_audio_buffer.cleared")
+                await send({"type": "input_audio_buffer.append", "audio": base64.b64encode(bytes(32000)).decode()})
+                await send({"type": "output_audio_buffer.clear"})
+                await receive_until(lambda e: e["type"] == "output_audio_buffer.cleared")
+            await send({"type": "session.close"})
+            await receive_until(lambda e: e.get("type") == "session.closed")
+            if check_clear:
+                assert sum(e["type"] == "output_audio_buffer.cleared" for e in events) == 2
+            assert state.stale_audio_delta_count() == 0, "Received audio for a cancelled response"
+            assert done["response"]["status"] == "completed", done
+            if text_only:
+                assert not packets, tail
+                assert all(e["response_id"] == new_id for e in tail if e["type"] == "response.output_text.delta"), tail
+            else:
+                assert packets and all(e["response_id"] == new_id for e in packets), tail
+            return transcript
+    finally:
+        event_path.write_text(json.dumps(events, ensure_ascii=False, indent=2))
+        event_path.with_suffix(".commands.json").write_text(json.dumps(commands, ensure_ascii=False, indent=2))
+        transcripts = [
+            f"{e['response_id']}  {e.get('transcript', e.get('text', ''))}"
+            for e in events
+            if e["type"] in {"response.output_audio_transcript.done", "response.output_text.done"}
+        ]
+        event_path.with_suffix(".txt").write_text("\n".join(transcripts) + "\n")
+        for response_id, chunks in state.response_audio_deltas.items():
+            _write_wav(
+                event_path.with_name(f"{response_id}.wav"), b"".join(chunks), sample_rate_hz=state.output_sample_rate_hz
+            )
+
+
+def _recalls_own_secret(transcript: str, secret: str, session_secrets: tuple[str, ...]) -> bool:
+    words = set("".join(c if c.isalnum() else " " for c in transcript.casefold()).split())
+    counting_words = (
+        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+        "fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty".split()
+    )
+    return (
+        words.intersection(session_secrets) == {secret}
+        and words.isdisjoint(counting_words)
+        and not any(word.isdigit() for word in words)
+    )
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", _CONCURRENCY_SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize("sessions", [1, 4])
+def test_duplex_overlapping_turns(omni_server, tmp_path: Path, sessions: int):
+    args = multi_session_args(
+        omni_server=omni_server,
+        input_wav=validated_input_wav(),
+        ref_audio=resolve_ref_audio(),
+        output_dir=tmp_path / f"concurrency_{sessions}",
+        response_required=True,
+    )
+    args.sessions = sessions
+    args.turns = 2
+    args.turn_duration_ms = [0] * args.turns
+    args.allow_extra_responses = True
+    args.synchronized_start = True
+    args.disconnect_session_index = None
+    args.takeover_session_index = None
+    result = asyncio.run(run_multi_session(args))
+    assert result["ok"] is True, json.dumps(result, ensure_ascii=False, indent=2)
+    assert result["session_count"] == sessions
+    assert result["identity_isolation_ok"] is True
+    assert not result["failures"]
+    session_results = result["sessions"]
+    assert isinstance(session_results, list), result
+    for session in session_results:
+        assert session["audio_delta_count"] > 0, session
+        assert session["done_count"] >= args.turns, session
+        assert session["turn_outcomes"] == ["speak"] * args.turns, session
+        assert session["error_count"] == 0, session
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", _CONCURRENCY_SERVER_PARAMS, indirect=True)
+def test_duplex_new_session_during_long_response(omni_server):
+    ref_audio = resolve_ref_audio()
+
+    async def speak(text, delay):
+        await asyncio.sleep(delay)
+        return await _run_seeded_text_to_audio(
+            url=realtime_url(omni_server),
+            model=omni_server.model,
+            ref_audio=ref_audio,
+            text=text,
+            silence_seconds=30.0,
+        )
+
+    async def overlap():
+        return await asyncio.gather(
+            speak("What is the capital of China? Answer in about 40 words.", 0),
+            speak("What is the capital of France? Answer in one short sentence.", 2),
+        )
+
+    first, second = asyncio.run(overlap())
+    for result in (first, second):
+        assert "response.done" in result["event_types"], result
+        assert result["audio_bytes"] > 0, result
+        assert str(result["transcript"]).strip(), result
+    assert first["audio_bytes"] > 96_000, first
+    assert str(first["transcript"]).strip() != str(second["transcript"]).strip()
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", _CONCURRENCY_SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    "cancel,sessions,interruptions",
+    [
+        ("response.cancel", 1, 1),
+        ("response.cancel", 2, 1),
+        ("response.cancel", 1, 2),
+    ],
+)
+def test_duplex_immediate_recall_after_interrupt(
+    omni_server, tmp_path: Path, cancel: str, sessions: int, interruptions: int
+):
+    secrets = ("robin", "squirrel")[:sessions]
+
+    async def recall():
+        return await asyncio.gather(
+            *(
+                _run_interrupted_recall(
+                    url=realtime_url(omni_server),
+                    model=omni_server.model,
+                    cancel=cancel,
+                    secret=secret,
+                    event_path=tmp_path / f"{secret}.json",
+                    interruptions=interruptions,
+                    check_clear=sessions == 1 and interruptions == 1,
+                )
+                for secret in secrets
+            )
+        )
+
+    for secret, transcript in zip(secrets, asyncio.run(recall()), strict=True):
+        assert _recalls_own_secret(transcript, secret, secrets), (secret, transcript)
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", _CONCURRENCY_SERVER_PARAMS, indirect=True)
+def test_duplex_server_answers_image_chat_from_the_image(omni_server, openai_client):
+    """The duplex Thinker also serves /v1/chat/completions: its image features must reach the prompt."""
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (224, 224), (255, 0, 0)).save(buffer, format="JPEG")
+    image_url = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    request_config = {
+        "model": omni_server.model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                    {"type": "text", "text": "What color is this image? Answer with one word."},
+                ],
+            }
+        ],
+        "stream": True,
+        "modalities": ["text"],
+        "key_words": {"text": ["red"]},
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+    }
+    openai_client.send_omni_request(request_config)
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize(
+    "omni_server",
+    [
+        OmniServerParams(
+            model=MODEL,
+            stage_config_path=get_deploy_config_path("minicpmo_4_5_duplex_thinker_only.yaml"),
+            use_stage_cli=False,
+            server_args=["--trust-remote-code"],
+        )
+    ],
+    indirect=True,
+)
+def test_thinker_only_recall_after_interrupted_continuation(omni_server, tmp_path: Path):
+    transcript = asyncio.run(
+        _run_interrupted_recall(
+            url=realtime_url(omni_server),
+            model=omni_server.model,
+            cancel="response.cancel",
+            secret="robin",
+            event_path=tmp_path / "robin.json",
+            text_only=True,
+        )
+    )
+    assert _recalls_own_secret(transcript, "robin", ("robin",)), transcript

@@ -13,6 +13,9 @@ import pytest
 from filelock import FileLock, ReadWriteLock, Timeout
 
 from tests.model_tests.diffusion.model_settings import DIFFUSION_TEST_SETTINGS
+from tests.model_tests.omni.model_settings import OMNI_TEST_SETTINGS
+
+_MODEL_SETTINGS = {**DIFFUSION_TEST_SETTINGS, **OMNI_TEST_SETTINGS}
 
 
 @pytest.fixture(scope="session")
@@ -25,7 +28,10 @@ def tiny_model_paths(request, run_level, tmp_path_factory):
     NOTE: this is session scoped to avoid churn in tiny model creation,
     but will ensure all the tiny models you need are created for the selected tests
     before it starts to execute them."""
-    base_path = tmp_path_factory.getbasetemp().parent / "tiny_models"
+    root = tmp_path_factory.getbasetemp()
+    if hasattr(request.config, "workerinput"):
+        root = root.parent
+    base_path = root / f"tiny_models_{run_level}"
     use_lock = ReadWriteLock(base_path.with_suffix(".use.lock"))
     build_lock = ReadWriteLock(base_path.with_suffix(".build.lock"))
     data_file = base_path.with_suffix(".json")
@@ -43,10 +49,10 @@ def tiny_model_paths(request, run_level, tmp_path_factory):
                     if not hasattr(item, "callspec"):
                         continue
                     model_name = item.callspec.params.get("model_name")
-                    if model_name is None or model_name not in DIFFUSION_TEST_SETTINGS:
+                    if model_name is None or model_name not in _MODEL_SETTINGS:
                         continue
                     if model_name not in model_paths:
-                        settings = DIFFUSION_TEST_SETTINGS[model_name]
+                        settings = _MODEL_SETTINGS[model_name]
                         if run_level == "core_model":
                             print(f"Calling tiny model builder for: {model_name}")
                             path = settings.builder()
@@ -64,8 +70,7 @@ def tiny_model_paths(request, run_level, tmp_path_factory):
         yield model_paths
 
     with use_lock.write_lock():
-        if built_paths:
-            data_file.unlink(missing_ok=True)
+        data_file.unlink(missing_ok=True)
         for path in built_paths:
             print(f"Removing tiny model: {path}")
             rmtree(path, ignore_errors=True)

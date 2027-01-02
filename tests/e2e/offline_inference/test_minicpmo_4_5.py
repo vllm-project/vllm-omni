@@ -10,17 +10,18 @@ import os
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 import pytest
+from vllm.platforms import current_platform
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.stage_config import get_deploy_config_path
 
-models = ["openbmb/MiniCPM-o-4_5"]
-
-_CI_DEPLOY = get_deploy_config_path("minicpmo_4_5.yaml")
-
-
-test_params = [(model, _CI_DEPLOY, {"trust_remote_code": True}) for model in models]
+test_params = [
+    pytest.param(
+        ("openbmb/MiniCPM-o-4_5", get_deploy_config_path("minicpmo_4_5.yaml"), {"trust_remote_code": True}),
+        marks=[] if current_platform.is_cuda() else [pytest.mark.core_model],
+    )
+]
 
 
 def get_question(prompt_type: str = "text") -> str:
@@ -31,7 +32,6 @@ def get_question(prompt_type: str = "text") -> str:
     return prompts.get(prompt_type, prompts["text"])
 
 
-@pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
@@ -42,7 +42,6 @@ def test_text_to_text(omni_runner, omni_runner_handler) -> None:
     omni_runner_handler.send_omni_request(request_config)
 
 
-@pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
