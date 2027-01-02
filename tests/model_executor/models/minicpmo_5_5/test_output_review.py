@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models
 
+from tests.engine.duplex.test_session_runner import _fake_encode_audio, close_harness, open_harness
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex import plugin as minicpm45_plugin
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import unpack_handoff_tensor
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import ToolProtocol, ToolStream
@@ -248,3 +251,184 @@ def test_manual_tool_call_after_prefix_listen(plugin):
     (event,) = plane.project_output(snapshot(prefix + LISTEN + prefix))
     assert event["is_listen"]
     assert not plane.streams["r"].unit_finals
+
+
+def _stage2_waveform(turn_id: int, epoch: int = 0) -> SimpleNamespace:
+    mm = {
+        "audio": np.zeros(240, dtype=np.float32),
+        "sr": 24000,
+        "meta": {
+            "duplex_turn_id": turn_id,
+            "duplex_epoch": epoch,
+            "tts_is_last_chunk": np.array([True]),
+        },
+    }
+    return SimpleNamespace(
+        request_id="r",
+        stage_id=2,
+        finished=False,
+        outputs=[SimpleNamespace(text="", token_ids=[], multimodal_output=mm)],
+        multimodal_output=mm,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modalities", [("audio", "text"), ("text",)], ids=["audio_text", "text_only"])
+@pytest.mark.parametrize("unit_final", [False, True], ids=["streaming_append", "final_append"])
+@pytest.mark.parametrize(
+    ("unit_tokens", "expected_model_listen"),
+    [([1, 5, 6, 7], True), ([2, 3, 5, 6, 7], False)],
+    ids=["model_listen", "empty_spoken_slot"],
+)
+async def test_future_turn_non_terminal_listen_keeps_active_response_and_drains_stage2_audio(
+    monkeypatch, plugin, modalities, unit_final, unit_tokens, expected_model_listen
+):
+    async def fake_ref_audio(model_config, prompt_names=()):
+        del model_config, prompt_names
+        return np.zeros(160, dtype=np.float32), 16000
+
+    monkeypatch.setattr(minicpm45_plugin, "resolve_default_ref_audio", fake_ref_audio)
+    plugin.data_plane._encode_audio = _fake_encode_audio
+    seen: list[dict[str, object]] = []
+    project_output = plugin.data_plane.project_output
+
+    def capture(output, *, context=None):
+        items = list(project_output(output, context=context))
+        if getattr(output, "stage_id", None) == 0:
+            seen.extend(items)
+        return iter(items)
+
+    monkeypatch.setattr(plugin.data_plane, "project_output", capture)
+    h = await open_harness(
+        plugin=plugin,
+        stage_count=3,
+        modalities=modalities,
+        auto_response=True,
+        model="openbmb/MiniCPM-o-5_5",
+    )
+    try:
+        recorded_listen_turns: list[int | None] = []
+        record_unit_listened = h.runner.model._record_unit_listened
+
+        def capture_listened(model_result, *, model_turn_id):
+            recorded_listen_turns.append(model_turn_id)
+            return record_unit_listened(model_result, model_turn_id=model_turn_id)
+
+        monkeypatch.setattr(h.runner.model, "_record_unit_listened", capture_listened)
+        h.session.complete_model_turn(2)
+        response_id = h.session.begin_response(turn_id=3)
+        h.session.bind_request("r")
+        plugin.data_plane.streams["r"].unit_finals.append(unit_final)
+        h.deliver(
+            snapshot(unit_tokens),
+            stage_id=0,
+            segment_finished=True,
+            segment_token_ids=(unit_tokens[-1],),
+            model_turn_id=4,
+        )
+        events = await h.settle()
+
+        assert not plugin.data_plane.streams["r"].unit_finals
+        assert len(seen) == 1
+        assert seen[0]["is_listen"] and not seen[0]["end_of_turn"]
+        assert seen[0]["model_listen"] is expected_model_listen
+        assert "model_turn_id" not in seen[0]
+        assert recorded_listen_turns == [4]
+        assert not [event for event in events if event.type in {"response.done", "response.listen"}]
+        assert h.session.active_response_id == response_id
+        assert h.session.active_response_turn_id == 3
+
+        post_listen_context = plugin.data_plane_context(
+            epoch=h.session.epoch,
+            turn_id=h.session.turn_id,
+            active_response_turn_id=h.session.active_response_turn_id,
+            active_response_id=h.session.active_response_id,
+            auto_responds=True,
+            response_format="wav",
+            speed=None,
+            modalities=modalities,
+        )
+        (chunk,) = plugin.data_plane.project_output(
+            _stage2_waveform(turn_id=3, epoch=h.session.epoch), context=post_listen_context
+        )
+        assert chunk["audio_data"] == "wav-240"
+        assert chunk["model_turn_id"] == 3
+        assert (
+            list(
+                plugin.data_plane.project_output(
+                    _stage2_waveform(turn_id=2, epoch=h.session.epoch), context=post_listen_context
+                )
+            )
+            == []
+        )
+
+        next_epoch = plugin.data_plane_context(
+            epoch=h.session.epoch + 1,
+            turn_id=h.session.turn_id,
+            active_response_turn_id=h.session.active_response_turn_id,
+            active_response_id=h.session.active_response_id,
+            auto_responds=True,
+            response_format="wav",
+            speed=None,
+            modalities=modalities,
+        )
+        assert (
+            list(
+                plugin.data_plane.project_output(_stage2_waveform(turn_id=3, epoch=h.session.epoch), context=next_epoch)
+            )
+            == []
+        )
+    finally:
+        await close_harness(h)
+
+
+def test_future_turn_tool_call_keeps_model_turn_id_while_listen_omits_it(plugin):
+    context = DuplexDataPlaneContext(
+        turn_id=3,
+        active_response_turn_id=3,
+        active_response_id="r",
+        model_turn_id=4,
+        auto_responds=True,
+        modalities=("audio", "text"),
+    )
+    call, listen = plugin.data_plane.project_output(snapshot(LISTEN), context=context)
+    assert call["function_call"]["name"] == "lookup"
+    assert call["model_turn_id"] == 4
+    assert listen["model_listen"] and not listen["end_of_turn"]
+    assert "model_turn_id" not in listen
+
+
+@pytest.mark.parametrize(
+    ("thinker_only", "auto_responds", "turn_id", "active_response_id", "active_turn", "model_turn", "expected_turn"),
+    [
+        (True, True, 3, "r", 3, 4, 4),
+        (False, False, 3, "r", 3, 4, 4),
+        (False, True, 3, None, 3, 4, 4),
+        (False, True, 3, "r", None, 4, 4),
+        (False, True, 5, "r", 3, None, 3),
+        (False, True, 4, "r", 4, 4, 4),
+    ],
+    ids=[
+        "thinker_only",
+        "manual_response",
+        "missing_active_response_id",
+        "missing_active_response_turn_id",
+        "missing_model_turn_id",
+        "same_turn",
+    ],
+)
+def test_non_draining_non_terminal_listen_preserves_model_turn_id(
+    plugin, thinker_only, auto_responds, turn_id, active_response_id, active_turn, model_turn, expected_turn
+):
+    plugin.data_plane.thinker_only = thinker_only
+    context = DuplexDataPlaneContext(
+        turn_id=turn_id,
+        active_response_turn_id=active_turn,
+        active_response_id=active_response_id,
+        model_turn_id=model_turn,
+        auto_responds=auto_responds,
+        modalities=("audio", "text"),
+    )
+    (listen,) = plugin.data_plane.project_output(snapshot([1, 5, 6, 7]), context=context)
+    assert listen["is_listen"] and listen["model_listen"]
+    assert listen["model_turn_id"] == expected_turn
