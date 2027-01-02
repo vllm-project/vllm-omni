@@ -13,13 +13,14 @@ import sys
 import time
 import wave
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.serve import TaskType
 
 from tests.benchmarks.patch.test_patch import MockResponse, create_sse_chunk
+from vllm_omni.benchmarks.data_modules.sovbench_o_dataset import SOVBenchOSampleRequest, _parse_session
 from vllm_omni.benchmarks.patch import patch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
@@ -285,17 +286,123 @@ def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
 
     monkeypatch.setattr(patch, "datetime", Clock)
     monkeypatch.setattr(patch, "_evaluate_omniinteract_batch", evaluate)
-    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-window", request_func)
+    saved = _run_text_benchmark(
+        monkeypatch, request_func, [SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1)]
+    )
+    assert saved["benchmark_end_time"] == measured_end.isoformat()
+    assert Clock.current > measured_end
+
+
+@pytest.mark.parametrize(
+    ("outputs", "expected"),
+    [
+        ([(True, 100, 0), (True, 1000, None), (True, 900, 720)], 0.72),
+        ([(True, 100, 0)], 0.0),
+        ([(True, 100, None)], None),
+        ([(True, 100, 0), (False, 1000, 1000), (True, 900, 720)], 0.72),
+        ([(True, 100, 50), (True, 0, 7)], 0.5),
+        ([(False, 100, 80), (True, -1, 7)], None),
+    ],
+)
+def test_prefix_cache_hit_rate_in_benchmark_result(monkeypatch, outputs, expected):
+    async def request_func(request_func_input, session, pbar=None):
+        success, prompt_len, cached_tokens = outputs[int(request_func_input.request_id)]
+        return patch.MixRequestFuncOutput(
+            success=success,
+            prompt_len=prompt_len,
+            cached_tokens=cached_tokens,
+            output_tokens=1,
+            start_time=time.perf_counter(),
+            ttft=0.01,
+            latency=0.02,
+        )
+
+    requests = [
+        SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1, request_id=str(i)) for i in range(len(outputs))
+    ]
+    saved = _run_text_benchmark(monkeypatch, request_func, requests)
+    assert saved["request_cached_tokens"] == [cached for _, _, cached in outputs]
+    assert saved["prefix_cache_hit_rate"] == expected
+
+
+@pytest.mark.parametrize(
+    ("prompt_usage", "later_usage", "input_len", "expected"),
+    [
+        ({"prompt_tokens": 0}, {}, 2, 0.5),
+        ({}, {}, 2, 0.5),
+        ({"prompt_tokens": 0}, {"prompt_tokens": 20}, 20, 57 / 120),
+    ],
+)
+def test_streamed_prefix_cache_hit_rate_excludes_client_estimates(
+    monkeypatch, prompt_usage, later_usage, input_len, expected
+):
+    def response(*updates):
+        chunks = [create_sse_chunk({"modality": "text", "choices": [{"delta": {"content": "ok"}}]})]
+        chunks.extend(create_sse_chunk({"choices": [], "usage": usage}) for usage in updates if usage)
+        return MockResponse(200, [*chunks, b"data: [DONE]\n\n"])
+
+    session = Mock()
+    session.post.side_effect = [
+        response({"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 50}}),
+        response({**prompt_usage, "prompt_tokens_details": {"cached_tokens": 7}}, later_usage),
+    ]
+
+    async def request_func(request_func_input, **kwargs):
+        return await patch.async_request_openai_chat_omni_completions(request_func_input, session)
+
+    requests = [SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1) for _ in range(2)]
+    saved = _run_text_benchmark(monkeypatch, request_func, requests)
+    assert saved["completed"] == 2
+    assert saved["input_lens"] == [100, input_len]
+    assert saved["total_input_tokens"] == 100 + input_len
+    assert saved["request_cached_tokens"] == [50, 7]
+    assert saved["prefix_cache_hit_rate"] == expected
+
+
+@pytest.mark.parametrize(
+    ("first_cached", "second_cached", "second_success", "expected"),
+    [
+        (0, 150, True, 0.5),
+        (None, 150, True, 0.75),
+        (0, None, True, 0.0),
+        (None, None, True, None),
+        (0, 150, False, None),
+    ],
+)
+def test_sovbench_o_prefix_cache_hit_rate(monkeypatch, first_cached, second_cached, second_success, expected):
+    turns = [
+        patch.MixRequestFuncOutput(success=True, prompt_len=100, cached_tokens=first_cached, generated_text="A"),
+        patch.MixRequestFuncOutput(
+            success=second_success, prompt_len=200, cached_tokens=second_cached, generated_text="A"
+        ),
+    ]
+    monkeypatch.setattr(patch, "async_request_openai_chat_omni_completions", AsyncMock(side_effect=turns))
+    messages = [
+        {"role": "user", "content": "<video>Choose.\n\nChoices:\n(A). one\n(B). two"},
+        {"role": "assistant", "content": "A"},
+    ]
+    session = _parse_session({"messages": messages * 2, "entry_metadata": [{"correct_indices": [0, 0]}]}, session_id=0)
+    assert session is not None
+    sample = SOVBenchOSampleRequest(prompt="session", prompt_len=7, expected_output_len=2, sovbench_session=session)
+    saved = _run_text_benchmark(monkeypatch, patch.async_request_sovbench_o_completions, [sample])
+    assert saved["input_lens"] == [300]
+    assert saved["total_input_tokens"] == (300 if second_success else 0)
+    assert saved["request_cached_tokens"] == [None]
+    assert saved["prefix_cache_hit_rate"] == expected
+
+
+def _run_text_benchmark(monkeypatch, request_func, input_requests):
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-text", request_func)
     result = asyncio.run(
         patch.benchmark(
             task_type=TaskType.GENERATION,
-            endpoint_type="test-window",
+            endpoint_type="test-text",
             api_url="http://unused/v1/chat/completions",
             base_url="http://unused",
             model_id="test-model",
             model_name="test-model",
             tokenizer=None,
-            input_requests=[SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1)],
+            input_requests=input_requests,
             logprobs=None,
             request_rate=float("inf"),
             burstiness=1.0,
@@ -313,9 +420,7 @@ def test_benchmark_end_time_precedes_postprocessing(monkeypatch):
             ready_check_timeout_sec=0,
         )
     )
-    saved = json.loads(json.dumps(result))
-    assert saved["benchmark_end_time"] == measured_end.isoformat()
-    assert Clock.current > measured_end
+    return json.loads(json.dumps(result, allow_nan=False))
 
 
 @pytest.mark.parametrize("selected_metrics", [["ttft", "tpot", "itl", "audio_icl"], []])

@@ -1567,6 +1567,7 @@ window.addEventListener("load", () => {{
   const omniNumeric = new Set([
     "num_prompts", "burstiness", "max_concurrency", "duration", "completed", "failed",
     "request_throughput", "output_throughput", "total_token_throughput",
+    "prefix_cache_hit_rate",
     "mean_ttft_ms", "median_ttft_ms", "p99_ttft_ms",
     "mean_tpot_ms", "median_tpot_ms", "p99_tpot_ms",
     "mean_itl_ms", "median_itl_ms", "p99_itl_ms",
@@ -1804,6 +1805,7 @@ def generate_html_report(input_dir: str, diffusion_input_dir: str, output_file: 
         "request_throughput",
         "output_throughput",
         "total_token_throughput",
+        "prefix_cache_hit_rate",
         "mean_ttft_ms",
         "p99_ttft_ms",
         "mean_e2el_ms",

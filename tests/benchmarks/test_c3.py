@@ -103,6 +103,8 @@ class _StubTurnOutput:
     itl: list[float] = field(default_factory=list)
     text_latency: float = 0.0
     prompt_len: int = 0
+    cached_tokens: int | None = None
+    prefix_cache_totals: tuple[int, int] | None = None
     output_tokens: int = 0
     audio_ttfp: float = 0.0
     audio_duration: float = 0.0
@@ -720,6 +722,7 @@ async def test_c3_serving_multiturn_dialogue_metrics_asr_fallback_and_post_timin
                 ttft=0.1,
                 itl=[0.05, 0.05],
                 prompt_len=20,
+                cached_tokens=10,
                 output_tokens=5,
                 audio_ttfp=0.15,
                 audio_duration=0.1,
@@ -737,6 +740,7 @@ async def test_c3_serving_multiturn_dialogue_metrics_asr_fallback_and_post_timin
             ttft=0.05 * turn_no,
             itl=[0.02, 0.03],
             prompt_len=15,
+            cached_tokens=0 if turn_no == 1 else 12,
             output_tokens=6,
         )
 
@@ -756,10 +760,12 @@ async def test_c3_serving_multiturn_dialogue_metrics_asr_fallback_and_post_timin
     assert three_turn[3] == {"role": "assistant", "content": "Transcribed FLAC turn 2"}
     assert asr_payloads and "Content-Type: audio/flac" in asr_payloads[0]
     assert outputs[0].audio_rtf == pytest.approx(0.35 / 0.1)
+    assert outputs[0].prefix_cache_totals == (10, 20)
 
     mt_out = outputs[2]
     assert mt_out.success and mt_out.ttft == pytest.approx(0.05) and mt_out.latency == pytest.approx(0.8)
     assert (mt_out.prompt_len, mt_out.output_tokens, len(mt_out.itl)) == (60, 16, 5)
+    assert mt_out.prefix_cache_totals == (12, 30)
     assert summary["status"] == "incomplete" and summary["pending_judgments"] == 1
     assert all(
         (out_dir / fn).is_file()

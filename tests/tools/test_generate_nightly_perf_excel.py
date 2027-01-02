@@ -29,7 +29,8 @@ def _cell_value_by_header(ws, header_name: str, row_idx: int = 2):
     return ws.cell(row=row_idx, column=col_idx).value
 
 
-def test_generate_excel_report_with_perf_templates(tmp_path: Path):
+@pytest.mark.parametrize("cache_rate", [0.72, 0.0, None])
+def test_generate_excel_report_with_perf_templates(tmp_path: Path, cache_rate):
     module = _load_excel_module()
     repo_root = Path(__file__).resolve().parents[2]
     perf_scripts_dir = repo_root / "tests" / "dfx" / "perf" / "scripts"
@@ -38,6 +39,8 @@ def test_generate_excel_report_with_perf_templates(tmp_path: Path):
 
     omni_record = json.loads(omni_template_path.read_text(encoding="utf-8"))
     omni_record["branch"] = "release/v0.30.0"
+    if cache_rate is not None:
+        omni_record["prefix_cache_hit_rate"] = cache_rate
     diffusion_records = [
         {
             "branch": "release/v0.30.0",
@@ -84,6 +87,7 @@ def test_generate_excel_report_with_perf_templates(tmp_path: Path):
     assert "branch" not in [c.value for c in wb["diffusion_raw"][1]]
     assert _cell_value_by_header(ws_omni_summary, "commit_sha") == "test_commit_sha"
     assert _cell_value_by_header(ws_omni_summary, "build_id") == "test_build_id"
+    assert _cell_value_by_header(ws_omni_summary, "prefix_cache_hit_rate") == cache_rate
 
     ws_diff_summary = wb["diffusion_summary"]
     assert _cell_value_by_header(ws_diff_summary, "endpoint") == "/v1/videos"

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import importlib.util
 import json
 import sys
@@ -12,6 +15,7 @@ def _load_html_module():
     repo_root = Path(__file__).resolve().parents[2]
     module_path = repo_root / "tools" / "nightly" / "generate_nightly_perf_html.py"
     spec = importlib.util.spec_from_file_location("generate_nightly_perf_html", module_path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -26,6 +30,7 @@ def test_generate_html_report_with_perf_templates(tmp_path: Path):
     omni_template_path = perf_scripts_dir / "result_omni_template.json"
 
     omni_record = json.loads(omni_template_path.read_text(encoding="utf-8"))
+    omni_record["prefix_cache_hit_rate"] = 0.0
     diffusion_records = [
         {
             "endpoint": "/v1/videos",
@@ -56,4 +61,7 @@ def test_generate_html_report_with_perf_templates(tmp_path: Path):
     assert "Omni records <strong>1</strong>" in html
     assert f"Diffusion records <strong>{len(diffusion_records)}</strong>" in html
     assert "const DIFF_DATA =" in html
+    columns = json.loads(html.split("const OMNI_COLUMNS = ", 1)[1].split(";", 1)[0])
+    assert "prefix_cache_hit_rate" in columns
+    assert '"prefix_cache_hit_rate": 0.0' in html
     assert '"endpoint": "/v1/videos"' in html

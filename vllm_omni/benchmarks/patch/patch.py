@@ -127,6 +127,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
 from vllm_omni.benchmarks.http_utils import build_image_generation_payload
+from vllm_omni.benchmarks.metrics.prefix_cache import prefix_cache_totals
 from vllm_omni.benchmarks.omniinteract import (
     VIDEO_FPS,
     OmniInteractBenchmarkConfig,
@@ -1354,6 +1355,7 @@ class MixRequestFuncOutput(RequestFuncOutput):
     finish_reason: str | None = None
     #: Assembled audio container bytes captured when ``request_func_input.capture_output_audio`` is set.
     output_audio_bytes: bytes | None = None
+    prefix_cache_totals: tuple[int, int] | None = None
 
 
 _IMAGE_EDITS_EXTRA_BODY_FORM_FIELDS = (
@@ -2362,7 +2364,6 @@ async def async_request_openai_chat_omni_completions(
     _update_headers_common(headers, request_func_input)
 
     output = MixRequestFuncOutput()
-    output.prompt_len = request_func_input.prompt_len
     max_retries = 3
     retry_delay = 0.1
     st = time.perf_counter()
@@ -2378,6 +2379,7 @@ async def async_request_openai_chat_omni_completions(
         packet_times: list[float] = []
         packet_sizes: list[int] = []
         output.audio_stream_details = None
+        output.prompt_len = 0
         output.cached_tokens = None
         wav_audio_params: tuple[int, int, int] | None = None
         streaming_wav = False
@@ -2751,6 +2753,10 @@ async def async_request_openai_chat_omni_completions(
             logger.error(f"ERROR: send request failed, reason is: {output.error}")
             break
 
+    if not output.prompt_len:
+        output.prefix_cache_totals = (0, 0)
+        output.prompt_len = request_func_input.prompt_len
+
     if pbar:
         pbar.update(1)
     return output
@@ -2800,7 +2806,7 @@ async def async_request_sovbench_o_completions(
         finish_reasons.append(turn_output.finish_reason or "")
         sovbench.turn_finish_reasons = finish_reasons
 
-    output = RequestFuncOutput()
+    output = MixRequestFuncOutput()
     # Per-turn prompt_len carries the server's usage.prompt_tokens (set by
     # the omni chat request function); sum them like output_tokens instead of
     # the sample-level placeholder, which is the first session's first stem.
@@ -2811,6 +2817,7 @@ async def async_request_sovbench_o_completions(
     output.success = bool(turn_outputs) and all(t.success for t in turn_outputs)
     output.error = next((t.error for t in turn_outputs if not t.success), "")
     output.latency = time.perf_counter() - started
+    output.prefix_cache_totals = prefix_cache_totals(turn_outputs)
     if turn_outputs:
         output.ttft = turn_outputs[0].ttft
     sovbench.turn_predictions = predictions
@@ -5338,6 +5345,8 @@ async def benchmark(
     result["benchmark_end_time"] = benchmark_end_time
     result.update(profile_status)
     result["request_cached_tokens"] = [getattr(output, "cached_tokens", None) for output in outputs]
+    total_cached_tokens, reported_prompt_tokens = prefix_cache_totals(outputs)
+    result["prefix_cache_hit_rate"] = total_cached_tokens / reported_prompt_tokens if reported_prompt_tokens else None
     result["request_latencies_s"] = [output.latency for output in outputs]
     result["request_audio_ttfp_s"] = [measured_audio_ttfp(output) for output in outputs]
     result["timed_out_requests"] = sum(bool(getattr(output, "timed_out", False)) for output in outputs)

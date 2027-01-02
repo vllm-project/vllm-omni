@@ -105,6 +105,20 @@ Specify to save benchmark results to a json file
   clocks and timezones must agree. Older result files without `benchmark_end_time`
   cannot establish a sampling window from `date` alone.
 
+  `prefix_cache_hit_rate` is the fraction of prompt tokens served from the
+  prefix cache. It divides the sum of cached tokens by the sum of prompt
+  lengths. Both sums include only measured requests whose successful
+  attempt reports a positive `prompt_tokens` value and a `cached_tokens`
+  count. Client estimates can still contribute to throughput. A reported
+  zero counts as a miss. If no requests qualify, the result is `null` and
+  the nightly summary leaves the cell blank. `request_cached_tokens` keeps
+  the raw values for all requests in order.
+
+  For `sovbench-o` and `c3`, both sums use qualifying turns from successful sessions.
+  The session prompt length for throughput still includes all turns.
+  `request_cached_tokens` keeps one `null` per session because the server
+  reports usage per turn.
+
 - `--omni-isolate-prefix-cache`
   Give the measured chat/completions requests a fresh, shared `cache_salt`
   for each benchmark invocation. Ready checks and individual warmup requests
