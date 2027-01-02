@@ -1611,3 +1611,56 @@ def test_npu_kv_warning_uses_completed_capture(mocker, loaded_target_classes, ca
     predictor._setup_compile()
     predictor._setup_compile()
     assert warn.call_count == int(warns)
+
+
+@pytest.mark.parametrize("return_proj_buf", [True, False], ids=["return_proj_buf", "no_proj_buf"])
+def test_eager_ar_loop_writes_final_projection_slot_only_with_return_proj_buf(
+    mocker: MockerFixture, loaded_target_classes, return_proj_buf: bool
+) -> None:
+    """The eager AR loop writes the final projection slot proj_buf[:, num_groups]
+    only when return_proj_buf is set, since its consumer sums proj_buf[:, 1:, :]."""
+    common = sys.modules["vllm_omni.model_executor.models.common.qwen3_code_predictor"]
+    mocker.patch.object(common.current_omni_platform, "is_npu", return_value=False)
+    mocker.patch.object(common.current_omni_platform, "is_cuda", return_value=False)
+    mocker.patch.object(common.CodePredictorWrapper, "_stage_connector_extra_config", return_value={})
+
+    cp_config, _ = _make_tiny_config(loaded_target_classes)
+    num_groups = int(cp_config.num_code_groups)
+    torch.manual_seed(0)
+    predictor = common.CodePredictorWrapper(
+        vllm_config=_make_vllm_config(mocker),
+        cp_config=cp_config,
+        wrapper_config=common.CodePredictorWrapperConfig(return_proj_buf=return_proj_buf),
+    )
+    predictor.set_sampling_params(do_sample=False)
+    predictor._model_dtype = torch.float32
+    predictor._codec_embeds_list = list(predictor.model.codec_embedding)
+    predictor._bucket_sizes = [1]
+    mocker.patch.object(predictor, "_setup_compile")
+    logits_mock = mocker.patch.object(
+        predictor, "_predict_step_logits", return_value=torch.ones(1, cp_config.vocab_size)
+    )
+
+    layer0_code = torch.zeros(1, dtype=torch.long)
+    layer0_embed = torch.ones(1, cp_config.hidden_size)
+    last_talker_hidden = torch.ones(1, cp_config.hidden_size)
+    result = predictor(layer0_code, layer0_embed, last_talker_hidden, do_sample=False)
+
+    assert logits_mock.call_count == num_groups - 1
+    if return_proj_buf:
+        all_codes, proj_buf = result
+        assert tuple(all_codes.shape) == (1, num_groups, 1)
+        assert tuple(proj_buf.shape) == (1, num_groups + 1, cp_config.hidden_size)
+        buf = proj_buf
+    else:
+        all_codes = result
+        assert tuple(all_codes.shape) == (1, num_groups)
+        buf = predictor._proj_buf
+
+    for step in range(1, num_groups - 1):
+        assert buf[0, step + 1, :].abs().sum() > 0, f"step {step} projection missing"
+    last_slot = buf[0, num_groups, :]
+    if return_proj_buf:
+        assert last_slot.abs().sum() > 0, "final projection slot must be written"
+    else:
+        assert last_slot.abs().sum() == 0, "final projection slot must stay zero"
