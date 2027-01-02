@@ -76,6 +76,7 @@ def _flat_codec_name(name: str) -> str:
 @pytest.fixture
 def reference_codec(mocker):
     """A Breeze reference encoder, a random flat checkpoint and the codec that produced it."""
+    mocker.patch.object(torch.accelerator, "empty_cache")
     config = Qwen3TTSTokenizerV2Config(
         encoder_config=dict(
             hidden_size=16,
@@ -158,6 +159,41 @@ def test_short_reference_reuses_the_warmup_compile_and_keeps_its_codes(reference
     assert torch.equal(single[0], expected[0])
     for codes, reference in zip(pair, expected, strict=True):
         assert torch.equal(codes, reference)
+
+
+@pytest.fixture
+def batch_invariant_cudnn():
+    """Set the cuDNN precisions the way vLLM's init_batch_invariance() does."""
+    cudnn = torch.backends.cudnn
+    previous = cudnn.enabled, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision
+    cudnn.enabled, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision = True, "ieee", "ieee"
+    yield
+    cudnn.enabled, cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision = previous
+
+
+def test_reference_encoder_runs_without_cudnn_in_batch_invariant_mode(reference_codec, batch_invariant_cudnn) -> None:
+    breeze = reference_codec[0]
+    cudnn_enabled = []
+
+    def encode(*args):
+        cudnn_enabled.append(torch.backends.cudnn.enabled)
+        return breeze._encode_impl(*args)
+
+    breeze._compiled_encode = encode
+    with torch.no_grad():
+        breeze.warmup(1)
+        breeze(torch.zeros(1920), 1)
+    assert cudnn_enabled == [False, False]
+    assert torch.backends.cudnn.enabled
+    assert torch.backends.cudnn.conv.fp32_precision == torch.backends.cudnn.rnn.fp32_precision == "ieee"
+
+
+def test_reference_encoder_restores_cudnn_after_a_failed_encode(reference_codec, batch_invariant_cudnn, mocker) -> None:
+    breeze = reference_codec[0]
+    breeze._compiled_encode = mocker.Mock(side_effect=RuntimeError("encode failed"))
+    with pytest.raises(RuntimeError, match="encode failed"):
+        breeze(torch.zeros(1920), 1)
+    assert torch.backends.cudnn.enabled
 
 
 @pytest.mark.parametrize(
