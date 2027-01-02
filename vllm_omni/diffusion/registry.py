@@ -464,6 +464,11 @@ _DIFFUSION_MODELS = {
         "pipeline_kyutai_aura",
         "KyutaiAuraPipeline",
     ),
+    "SenseNovaRealitaPipeline": (
+        "sensenova_realita",
+        "pipeline_sensenova_realita",
+        "SenseNovaRealitaPipeline",
+    ),
     "OmniVoicePipeline": (
         "omnivoice",
         "pipeline_omnivoice",
@@ -607,6 +612,7 @@ _NO_CACHE_ACCELERATION = {
     "Praxis1Pipeline",
     # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
     "KyutaiAuraPipeline",
+    "SenseNovaRealitaPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
     "NextStep11Pipeline",
     "AnimaPipeline",
@@ -939,6 +945,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Magi2Pipeline": "get_magi2_post_process_func",
     "Magi2VideoPipeline": "get_magi2_video_post_process_func",
     "KyutaiAuraPipeline": "get_kyutai_aura_post_process_func",
+    "SenseNovaRealitaPipeline": "get_sensenova_realita_post_process_func",
     "SeedVR2Pipeline": "get_seedvr2_post_process_func",
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
     "SenseNovaU1Pipeline": "get_sensenova_u1_post_process_func",
