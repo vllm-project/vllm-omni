@@ -45,7 +45,22 @@ def decode_stage_input(data: str, stage_types: Sequence[str]) -> NextStageInputM
 
     The codec returns structs and dataclasses as plain containers, which we rebuild based on stage type.
     """
-    stage_input = NextStageInputMessage(**OmniMsgpackDecoder().decode(base64.b64decode(data)))
+    decoded = OmniMsgpackDecoder().decode(base64.b64decode(data))
+    if not isinstance(decoded, dict):
+        raise ValueError("stage_input must decode to a map")
+    # The map comes from the caller, so reject fields the message does not have and
+    # wrong types here: the constructor raises TypeError for both, which would otherwise
+    # surface as a 500 from /v1/run instead of a 400.
+    if any(not isinstance(key, str) for key in decoded):
+        raise ValueError("stage_input keys must be strings")
+    unexpected = sorted(set(decoded) - set(NextStageInputMessage.__struct_fields__))
+    if unexpected:
+        raise ValueError(f"stage_input has unexpected fields: {', '.join(unexpected)}")
+    _validate_stage_input_fields(decoded, stage_types)
+    try:
+        stage_input = NextStageInputMessage(**decoded)
+    except TypeError as exc:
+        raise ValueError(f"stage_input does not match NextStageInputMessage: {exc}") from exc
     stage_input.check_stage_ids(len(stage_types))
     if stage_types[stage_input.receiver_stage_id] != "diffusion":
         stage_input.requests = [msgspec.convert(request, OmniEngineCoreRequest) for request in stage_input.requests]
@@ -54,6 +69,28 @@ def decode_stage_input(data: str, stage_types: Sequence[str]) -> NextStageInputM
         for params, stage_type in zip(stage_input.sampling_params_list, stage_types, strict=True)
     ]
     return stage_input
+
+
+def _validate_stage_input_fields(decoded: dict[str, Any], stage_types: Sequence[str]) -> None:
+    """Raise ValueError for the NextStageInputMessage fields that serving uses with wrong types."""
+    receiver_stage_id = decoded.get("receiver_stage_id")
+    if not isinstance(receiver_stage_id, int) or isinstance(receiver_stage_id, bool):
+        raise ValueError(f"stage_input receiver_stage_id must be an int, got {receiver_stage_id!r}")
+    requests = decoded.get("requests")
+    if not isinstance(requests, list) or not all(
+        isinstance(request, (dict, list, OmniEngineCoreRequest)) for request in requests
+    ):
+        raise ValueError("stage_input requests must be a list of request maps or OmniEngineCoreRequest")
+    sampling_params_list = decoded.get("sampling_params_list")
+    if (
+        not isinstance(sampling_params_list, list)
+        or not all(isinstance(params, dict) for params in sampling_params_list)
+        or len(sampling_params_list) != len(stage_types)
+    ):
+        raise ValueError(
+            f"stage_input sampling_params_list must be a list of {len(stage_types)} dicts, "
+            f"got {sampling_params_list!r}"
+        )
 
 
 def _decode_sampling_params(params: dict[str, Any], stage_type: str) -> OmniSamplingParams:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -271,3 +272,131 @@ def test_run_route_serves_calls_when_enabled_by_env(monkeypatch: pytest.MonkeyPa
     response = client.post("/v1/run", json={"stage_input": _PROMPT})
 
     assert response.status_code == 200
+
+
+def test_stage_input_non_map_returns_400():
+    """A valid MessagePack payload that is not a map must return HTTP 400, not HTTP 500."""
+    client = _run_client()
+    for payload in ([], 42):
+        encoded = base64.standard_b64encode(msgspec.msgpack.encode(payload)).decode("ascii")
+        response = client.post("/v1/run", json={"stage_id": 1, "stage_input": encoded})
+        assert response.status_code == 400, response.json()
+        assert "stage_input must decode to a map" in response.json().get("detail", "")
+
+
+def test_stage_input_map_round_trips_with_test_client():
+    """A valid map stage_input is still accepted by the run endpoint through ServingRun."""
+    stage_input = _next_stage_input()
+    response = _run_client().post(
+        "/v1/run",
+        json={"stage_id": stage_input.receiver_stage_id, "stage_input": encode_payload(stage_input)},
+    )
+    assert response.status_code == 200, response.json()
+
+def test_stage_input_unknown_field_or_wrong_type_returns_400():
+    """A map with an unknown field or a wrongly typed field must return HTTP 400, not HTTP 500."""
+    stage_input = _next_stage_input()
+    decoded = msgspec.msgpack.decode(base64.standard_b64decode(encode_payload(stage_input)))
+    assert isinstance(decoded, dict)
+    for bad in ({**decoded, "unexpected_field": 1}, {**decoded, "requests": None}):
+        encoded = base64.standard_b64encode(msgspec.msgpack.encode(bad)).decode("ascii")
+        response = _run_client().post(
+            "/v1/run", json={"stage_id": stage_input.receiver_stage_id, "stage_input": encoded}
+        )
+        assert response.status_code == 400, response.json()
+    # The unmodified map still works, so the check rejects only bad input.
+    ok = _run_client().post(
+        "/v1/run", json={"stage_id": stage_input.receiver_stage_id, "stage_input": encode_payload(stage_input)}
+    )
+    assert ok.status_code == 200, ok.json()
+
+def _raw_decoded_stage_input() -> dict:
+    """Return the decoded MessagePack map for a valid stage input."""
+    stage_input = _next_stage_input()
+    decoded = msgspec.msgpack.decode(base64.standard_b64decode(encode_payload(stage_input)))
+    assert isinstance(decoded, dict)
+    return decoded
+
+
+def _encode_map(mapping: dict) -> str:
+    return base64.standard_b64encode(msgspec.msgpack.encode(mapping)).decode("ascii")
+
+
+def test_decode_stage_input_rejects_integer_keys():
+    """A map with integer keys must raise ValueError, not TypeError."""
+    encoded = _encode_map({1: "x", 2: "y"})
+    with pytest.raises(ValueError, match="stage_input keys must be strings"):
+        decode_stage_input(encoded, ("llm", "llm"))
+
+
+def test_decode_stage_input_rejects_mixed_keys():
+    """A map with string and integer keys must raise ValueError, not TypeError."""
+    encoded = _encode_map({**_raw_decoded_stage_input(), 1: "x"})
+    with pytest.raises(ValueError, match="stage_input keys must be strings"):
+        decode_stage_input(encoded, ("llm", "llm"))
+
+
+def test_decode_stage_input_rejects_requests_none():
+    """A map with requests set to None must raise ValueError naming requests."""
+    encoded = _encode_map({**_raw_decoded_stage_input(), "requests": None})
+    with pytest.raises(ValueError, match="requests"):
+        decode_stage_input(encoded, ("llm", "llm"))
+
+
+def test_decode_stage_input_rejects_bad_receiver_stage_id_type():
+    """A receiver_stage_id that is not a strict int must raise ValueError naming the field."""
+    for receiver_stage_id in (True, "1"):
+        encoded = _encode_map({**_raw_decoded_stage_input(), "receiver_stage_id": receiver_stage_id})
+        with pytest.raises(ValueError, match="receiver_stage_id"):
+            decode_stage_input(encoded, ("llm", "llm"))
+
+
+def test_decode_stage_input_rejects_bad_sampling_params_list():
+    """sampling_params_list must be a list of dicts with one entry per stage."""
+    decoded = _raw_decoded_stage_input()
+    for sampling_params_list in ("not-a-list", [{}], [None, {}]):
+        encoded = _encode_map({**decoded, "sampling_params_list": sampling_params_list})
+        with pytest.raises(ValueError, match="sampling_params_list"):
+            decode_stage_input(encoded, ("llm", "llm"))
+
+
+def test_decode_stage_input_accepts_valid_map():
+    """A valid map still decodes through the field checks."""
+    decoded = decode_stage_input(encode_payload(_next_stage_input()), ("llm", "llm"))
+    assert decoded.receiver_stage_id == 1
+    assert decoded.requests == []
+
+
+def test_stage_input_integer_keys_returns_400():
+    """A map with integer keys must return HTTP 400, not HTTP 500."""
+    response = _run_client().post("/v1/run", json={"stage_id": 1, "stage_input": _encode_map({1: "x", 2: "y"})})
+    assert response.status_code == 400, response.json()
+    assert "stage_input keys must be strings" in response.json().get("detail", "")
+
+
+def test_stage_input_mixed_keys_returns_400():
+    """A map with string and integer keys must return HTTP 400, not HTTP 500."""
+    encoded = _encode_map({**_raw_decoded_stage_input(), 1: "x"})
+    response = _run_client().post("/v1/run", json={"stage_id": 1, "stage_input": encoded})
+    assert response.status_code == 400, response.json()
+    assert "stage_input keys must be strings" in response.json().get("detail", "")
+
+
+def test_stage_input_requests_none_returns_400():
+    """A map with requests set to None must return HTTP 400, not HTTP 500."""
+    encoded = _encode_map({**_raw_decoded_stage_input(), "requests": None})
+    response = _run_client().post("/v1/run", json={"stage_id": 1, "stage_input": encoded})
+    assert response.status_code == 400, response.json()
+    assert "requests" in response.json().get("detail", "")
+
+
+def test_stage_input_valid_map_reaches_downstream_engine():
+    """A valid map still returns HTTP 200 and reaches the downstream engine."""
+    stage_input = _next_stage_input()
+    engine_client = _engine_client()
+    response = _run_client(engine_client).post(
+        "/v1/run",
+        json={"stage_id": stage_input.receiver_stage_id, "stage_input": encode_payload(stage_input)},
+    )
+    assert response.status_code == 200, response.json()
+    engine_client.run_downstream_stage.assert_awaited_once()
