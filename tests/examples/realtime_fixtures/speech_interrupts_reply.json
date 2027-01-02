@@ -1,0 +1,41 @@
+{
+  "description": "The user speaks while a reply plays. Playback stops, only the audio that was heard is acknowledged, and the microphone stays open.",
+  "profile": "qwen3-turn",
+  "turn_mode": "vad",
+  "sample_rate_hz": 24000,
+  "variants": [
+    { "name": "response.done has not arrived", "events": [] },
+    {
+      "name": "response.done arrived before speech started",
+      "events": [
+        { "type": "response.output_audio.done", "response_id": "old" },
+        { "type": "response.done", "response": { "id": "old", "status": "completed" } }
+      ]
+    }
+  ],
+  "steps": [
+    { "do": "receive", "event": { "type": "response.created", "response": { "id": "old" } } },
+    { "do": "receive_audio", "response_id": "old", "frames": 24000 },
+    { "do": "render", "frames": 256 },
+    { "do": "receive_variant_events" },
+    {
+      "do": "expect",
+      "rendered_frames": 256,
+      "queued_frames": 23744,
+      "acknowledged": [],
+      "microphone_open": true
+    },
+    {
+      "do": "receive",
+      "event": { "type": "input_audio_buffer.speech_started", "item_id": "next", "audio_start_ms": 1000 }
+    },
+    { "do": "render_silence", "frames": 128 },
+    {
+      "do": "expect",
+      "rendered_frames": 256,
+      "queued_frames": 0,
+      "acknowledged": [{ "response_id": "old", "played_ms": 11 }],
+      "microphone_open": true
+    }
+  ]
+}
