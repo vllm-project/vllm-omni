@@ -1648,6 +1648,7 @@ def build_vllm_config(
             stage_config.stage_id,
         )
         filtered_engine_args_dict["mm_processor_cache_type"] = "lru"
+        filtered_engine_args_dict.pop("mm_shm_cache_max_object_size_mb", None)
 
     # _to_dict serializes dataclass fields (e.g. StructuredOutputsConfig) into
     # plain dicts.  When OmniEngineArgs is instantiated with the dict, these

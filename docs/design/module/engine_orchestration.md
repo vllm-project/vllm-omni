@@ -185,7 +185,8 @@ resource cleanup remains owned by upstream vLLM.
 
 `mm_processor_cache_type: shm` is not supported. Workers attach to the shared
 memory while the engines start, before any input processor creates it.
-`build_vllm_config` therefore uses `lru` and logs a warning.
+`build_vllm_config` therefore uses `lru`, drops
+`mm_shm_cache_max_object_size_mb`, and logs a warning.
 
 `tests/engine/test_stage0_multimodal_cache.py` exercises startup selection,
 repeated media across independent receivers, eviction, and late joins.
