@@ -285,7 +285,6 @@ def test_unsupported_mrv2_sampling_is_rejected_before_queue_and_does_not_poison_
 
 def test_build_add_request_message_preserves_additional_information(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.default_sampling_params_list = [params]
     engine.stage_metadata = [StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm")]
@@ -328,7 +327,6 @@ def test_build_add_request_message_preserves_kv_hints_after_omni_payload_upgrade
     from vllm.v1.kv_hints import KvHintsEnvelope
 
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.default_sampling_params_list = [params]
     engine.stage_metadata = [StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm")]
@@ -357,7 +355,6 @@ def test_build_add_request_message_preserves_kv_hints_after_omni_payload_upgrade
 
 def test_build_add_request_message_injects_global_id_before_prompt_transform(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.default_sampling_params_list = [params]
     engine.stage_metadata = [StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm")]
@@ -506,7 +503,6 @@ def test_build_add_request_message_applies_pd_sampling_intent_before_prefill(moc
 
 def test_build_add_request_message_preserves_model_intermediate_buffer(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.default_sampling_params_list = [params]
     engine.stage_metadata = [StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm")]
@@ -577,7 +573,6 @@ def test_cfg_companion_suppresses_payload_but_forces_kv_transfer(mocker: MockerF
 
 def test_build_add_request_message_with_resumable_streaming(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.default_sampling_params_list = [params]
     engine.stage_metadata = [StageRuntimeInfo(final_output=False, final_output_type=None, stage_type="llm")]
@@ -753,7 +748,6 @@ def test_run_request_entry_stage_returns_payload_only_for_a_full_payload_next_st
 
 def test_build_add_request_message_scopes_mm_uuids_to_selected_stage0_replica(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.model = "test-model"
     engine.default_sampling_params_list = [params]
@@ -846,7 +840,6 @@ def test_invalid_explicit_replica_rejected_before_multimodal_preprocess(
 
 def _two_replica_engine_recording_uuids(mocker: MockerFixture) -> tuple[AsyncOmniEngine, list[str]]:
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.model = "test-model"
     engine.default_sampling_params_list = [params]
@@ -981,7 +974,6 @@ def test_async_mm_uuid_wrapper_preserves_stage0_hash_config(mocker: MockerFixtur
 @pytest.mark.asyncio
 async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_replica(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.model = "test-model"
     engine.default_sampling_params_list = [params]
@@ -1037,7 +1029,6 @@ async def test_build_add_request_message_scopes_mm_uuids_to_distributed_stage0_r
 
 def test_build_add_request_message_skips_distributed_mm_scope_when_no_replica(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.model = "test-model"
     engine.default_sampling_params_list = [params]
@@ -1093,7 +1084,6 @@ def test_stage_pool_is_distributed_falls_back_to_hub():
 
 def test_build_add_request_message_releases_preselected_replica_on_preprocess_error(mocker: MockerFixture):
     engine = object.__new__(AsyncOmniEngine)
-    engine._pd_pair = None
     params = SamplingParams(max_tokens=8)
     engine.model = "test-model"
     engine.default_sampling_params_list = [params]

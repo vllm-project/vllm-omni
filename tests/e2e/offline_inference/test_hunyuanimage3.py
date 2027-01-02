@@ -38,7 +38,7 @@ MODEL_NAME = os.environ.get("HUNYUAN_IMAGE3_MODEL", "tencent/HunyuanImage-3.0-In
 LOCAL_CLIP_PATH = "openai/clip-vit-base-patch32"
 _PRODUCTION_DEPLOY_CONFIG_PATH = get_deploy_config_path("hunyuan_image_3_moe.yaml")
 # Keep the production Mooncake connector, but use its TCP transport for this
-# single-host test. The shared server's RDMA device is not usable reliably;
+# single-host test.  The shared server's RDMA device is not usable reliably;
 # TCP still exercises the Mooncake AR→DiT data plane without changing deploy
 # semantics in production.
 DEPLOY_CONFIG_PATH = modify_stage_config(

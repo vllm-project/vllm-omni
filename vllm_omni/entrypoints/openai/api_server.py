@@ -2661,6 +2661,7 @@ async def _generate_images(
                 extra_body["return_stage_metrics"] = request.return_stage_metrics
             for extra_key, extra_value in (request.model_extra or {}).items():
                 extra_body.setdefault(extra_key, extra_value)
+
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=request.prompt,
                 extra_body=extra_body,

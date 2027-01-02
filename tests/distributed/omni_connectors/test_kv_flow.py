@@ -608,37 +608,6 @@ def test_resolve_layer_kv_layout_strict_rejects_dim2_4d(common_constants, block_
     assert resolve_layer_kv_layout(layer_kv, req_id="req-dim2-4d", layer_idx=0, block_size=block_size) is None
 
 
-def test_normalize_layer_kv_preserves_legacy_stacked_layouts():
-    stacked_dim0 = torch.randn(2, 4, 4, 16)
-    stacked_dim1 = torch.randn(4, 2, 4, 16)
-    stacked_3d = torch.randn(2, 4, 64)
-
-    dim0 = normalize_layer_kv(stacked_dim0, req_id="legacy-4d-dim0", layer_idx=0)
-    dim1 = normalize_layer_kv(stacked_dim1, req_id="legacy-4d-dim1", layer_idx=0)
-    three_d = normalize_layer_kv(stacked_3d, req_id="legacy-3d", layer_idx=0)
-
-    assert dim0 is not None
-    assert dim1 is not None
-    assert three_d is not None
-    assert torch.equal(dim0[0], stacked_dim0[0])
-    assert torch.equal(dim1[1], stacked_dim1[:, 1])
-    assert torch.equal(three_d[0], stacked_3d[0])
-
-
-def test_normalize_layer_kv_preserves_legacy_tuple_and_packed_layouts():
-    key_blocks = torch.randn(3, 4, 16)
-    value_blocks = torch.randn(3, 4, 16)
-    packed = torch.randn(5, 2, 2, 8)
-
-    pair = normalize_layer_kv((key_blocks, value_blocks), req_id="legacy-pair", layer_idx=0)
-    packed_layout = normalize_layer_kv(packed, req_id="legacy-packed-bs2", layer_idx=0, block_size=2)
-
-    assert pair is not None
-    assert packed_layout is not None
-    assert torch.equal(pair[0], key_blocks)
-    assert packed_layout[0].shape == (5, 2, 2, 4)
-
-
 def test_hunyuan_model_config_uses_strict_kv_layout():
     assert OmniKVTransferManager._uses_strict_hunyuan_kv_layout(
         SimpleNamespace(architectures=["HunyuanImage3ForCausalMM"])

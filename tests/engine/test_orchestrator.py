@@ -729,10 +729,7 @@ async def test_run_two_stage_llm(orchestrator_factory) -> None:
             request_id="req-llm",
             prompt=request,
             original_prompt={"prompt": "hello"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -1179,10 +1176,7 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
             request_id="req-bypass",
             prompt=raw_prompt,
             original_prompt=raw_prompt,
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
             entry_stage_id=1,
             lora_request=lora,
@@ -1190,7 +1184,7 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
 
         await _wait_for(lambda: len(stage1.add_request_calls) == 1)
         assert processed_prompts == [(raw_prompt, lora)]
-        assert list(stage1.add_request_calls[0][0].prompt_token_ids) == [4, 5, 6]
+        assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
         stage1.push_engine_core_outputs(_engine_core_outputs("stage1-raw", 1.0))
 
         output_msg = await _get_output_message(orchestrator_fixture)
@@ -1224,7 +1218,7 @@ async def test_async_chunk_prewarms_after_the_entry_stage(orchestrator_factory) 
         )
 
         await _wait_for(lambda: len(stage2.add_request_calls) == 1)
-        assert list(stage1.add_request_calls[0][0].prompt_token_ids) == [4, 5, 6]
+        assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
         assert all(token_id == 0 for token_id in stage2.add_request_calls[0][0].prompt_token_ids)
         assert stage0.add_request_calls == []
     finally:
@@ -1909,10 +1903,7 @@ async def test_run_async_chunk(orchestrator_factory) -> None:
             request_id="req-async",
             prompt=request,
             original_prompt={"prompt": "hello async"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -1959,10 +1950,7 @@ async def test_async_chunk_raw_terminal_without_processed_output_finishes_reques
             request_id=request.request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -2020,10 +2008,7 @@ async def test_async_chunk_data_then_raw_terminal_finishes_once(orchestrator_fac
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -2077,10 +2062,7 @@ async def test_async_chunk_processed_terminal_and_raw_terminal_finishes_once(orc
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -2127,10 +2109,7 @@ async def test_async_chunk_raw_terminal_error_preserved_and_finishes_once(orches
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -2234,10 +2213,7 @@ async def test_async_chunk_raw_terminal_length_keeps_empty_fallback(orchestrator
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -2281,10 +2257,7 @@ async def test_async_chunk_non_final_stage_error_fails_request(orchestrator_fact
             request_id=request_id,
             prompt=request,
             original_prompt={"prompt": "stream audio"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
 
@@ -2341,10 +2314,7 @@ async def test_run_abort(orchestrator_factory) -> None:
             request_id="req-abort",
             prompt=request,
             original_prompt={"prompt": "cancel me"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stages[0].add_request_calls) == 1)
@@ -2384,10 +2354,7 @@ async def test_run_abort_emits_result_when_rpc_id_set(orchestrator_factory) -> N
             request_id="req-ack",
             prompt=request,
             original_prompt={"prompt": "cancel with ack"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stages[0].add_request_calls) == 1)
@@ -2518,10 +2485,7 @@ async def test_multi_replica_round_robin_distribution(orchestrator_factory) -> N
             request_id="req-0",
             prompt=SimpleNamespace(request_id="req-0", prompt_token_ids=[1, 2]),
             original_prompt={"prompt": "hello 0"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stage0_r0.add_request_calls) == 1)
@@ -2533,10 +2497,7 @@ async def test_multi_replica_round_robin_distribution(orchestrator_factory) -> N
             request_id="req-1",
             prompt=SimpleNamespace(request_id="req-1", prompt_token_ids=[5, 6]),
             original_prompt={"prompt": "hello 1"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stage0_r1.add_request_calls) == 1)
@@ -2584,10 +2545,7 @@ async def test_multi_replica_abort_broadcasts_to_all_replicas(orchestrator_facto
             request_id="req-abort-mr",
             prompt=SimpleNamespace(request_id="req-abort-mr", prompt_token_ids=[1]),
             original_prompt={"prompt": "cancel"},
-            sampling_params_list=[
-                _sampling_params(),
-                SamplingParams(max_tokens=4, temperature=0, extra_args={"pd_resume_from_prefill": True}),
-            ],
+            sampling_params_list=[_sampling_params(), _sampling_params()],
             final_stage_id=1,
         )
         await _wait_for(lambda: len(stage0_r0.add_request_calls) == 1)

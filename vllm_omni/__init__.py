@@ -27,16 +27,19 @@ import os
 # patch chain runs when a Mooncake deployment advertises its bootstrap port,
 # so PD workers on the Ascend NPU map the store .so with a still-clean symbol
 # table. Optional dependency / other platforms: mooncake is not touched.
-try:
-    from vllm_omni.platforms import current_omni_platform
+# Check the bootstrap-port marker first so ordinary imports avoid resolving
+# the platform (and running its detection probes) at import time.
+if os.environ.get("VLLM_MOONCAKE_BOOTSTRAP_PORT"):
+    try:
+        from vllm_omni.platforms import current_omni_platform
 
-    if current_omni_platform.is_npu() and os.environ.get("VLLM_MOONCAKE_BOOTSTRAP_PORT"):
-        import mooncake  # noqa: F401
-        import mooncake.store  # noqa: F401
-        from mooncake.store import MooncakeDistributedStore, ReplicateConfig  # noqa: F401
-except (ImportError, OSError):
-    # Mooncake is optional; non-PD NPU deployments can still import vllm_omni.
-    pass
+        if current_omni_platform.is_npu():
+            import mooncake  # noqa: F401
+            import mooncake.store  # noqa: F401
+            from mooncake.store import MooncakeDistributedStore, ReplicateConfig  # noqa: F401
+    except (ImportError, OSError):
+        # Mooncake is optional; non-PD NPU deployments can still import vllm_omni.
+        pass
 
 from .version import __version__, __version_tuple__  # isort:skip # noqa: F401
 
