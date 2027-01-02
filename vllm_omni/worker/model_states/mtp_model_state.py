@@ -85,7 +85,10 @@ class SuspendedAudio:
 
 
 class MTPState:
-    """Current-step MTP and following-input state for ``has_talker_mtp`` models."""
+    """Current-step MTP and following-input state for ``has_talker_mtp`` models.
+
+    ``owner`` is a weak proxy, so an ``MTPState`` must not outlive its model state.
+    """
 
     def __init__(self, owner: OmniModelState) -> None:
         self.owner = owner
