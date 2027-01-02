@@ -2798,6 +2798,7 @@ class DuplexSessionRunner:
                     accepted(submit_time)
 
             attempt.on_append_accepted = _accepted_by_runtime
+            attempt.clock_unit_seq = clock_unit.seq
         task = asyncio.create_task(attempt.run_in_wire_order(self.tasks.append_tail))
         task.add_done_callback(attempt.release_on_failure)
         if clock_unit is not None:

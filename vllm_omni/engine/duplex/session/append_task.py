@@ -83,6 +83,8 @@ class AppendAttempt:
     weight_sync_refused: bool = False
     item_capacity_refusals: int = 0
     on_item_refusal: Callable[[AppendAttempt], None] | None = None
+    # Keep the original clock identity across queueing and retries.
+    clock_unit_seq: int | None = None
 
     @property
     def item_retry_pending(self) -> bool:
@@ -258,6 +260,7 @@ class AppendAttempt:
                 input_audio_parts=self.input_audio_parts,
                 on_append_accepted=self.on_append_accepted,
                 on_append_prepared=self.on_append_prepared,
+                clock_unit_seq=self.clock_unit_seq,
             )
             if append_ok:
                 model_state.context_locked = True
