@@ -128,7 +128,7 @@ class MiniMaxH3DenoiseBranch:
         self.audio_x_base = torch.zeros(1, seq_len, MINIMAX_H3_AUDIO_ROW_WIDTH, dtype=torch.float32, device=device)
         self.text_pos_dev = packed["text_pos"].view(-1).to(torch.long).to(device)
         self.token_tags_dev = token_tags.view(-1).to(torch.long).to(device)
-        self.img_position_ids_dev = packed["img_position_ids"].to(device)
+        self.img_position_ids_dev = packed["img_position_ids"].to(torch.float32).to(device)
         self.text_embeddings_dev = text_embeddings.to(device)
         self.static_kwargs: dict[str, Any] = {
             "img_position_ids": self.img_position_ids_dev[None],
