@@ -1861,49 +1861,43 @@ def test_vidu_s3_npu_uses_shared_attention_and_accepts_attention_config(tmp_path
     assert pipe.od_config.diffusion_attention_config is not None
 
 
-def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
+@pytest.mark.parametrize("variant", ["mini", "pro"])
+@pytest.mark.parametrize("step_execution", [False, True], ids=["offline", "ar-step"])
+def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch, variant, step_execution):
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.config import get_current_diffusion_config
     from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
     from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, dense_refiner, moe_backbone
-    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
-    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
 
-    od_config = OmniDiffusionConfig(
-        model=str(tmp_path),
-        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
-    )
-    pipe = object.__new__(ViduS3Pipeline)
-    pipe.od_config = od_config
-    pipe.variant = "mini"
-    pipe.task = "avatar"
-    pipe.device = torch.device("cpu")
-    pipe.backbone_quant_config = None
-    pipe.refiner_quant_config = None
-    pipe.stage_residency = "auto"
-    pipe.expert_int8_weights = False
-    pipe.fp8_linear = "off"
-    pipe.sm90_int8_kernel = False
-    pipe.avatar_cuda_graph = False
-    pipe.refiner_cuda_graph = False
-    pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
+    parallel = DiffusionParallelConfig(tensor_parallel_size=4 if variant == "pro" else 1)
+    od_config = _config_for(tmp_path, f"avatar-{variant}", parallel)
+    od_config.diffusion_attention_config = AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA"))
+    od_config.step_execution = od_config.streaming_output = step_execution
+    if step_execution:
+        od_config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform())
+    pipe = ViduS3Pipeline(od_config=od_config)
 
-    seen: list[object] = []
+    seen: list[tuple[str, object]] = []
 
     class _FakeBackbone:
-        def __init__(self, *, gemm_backend, **_kwargs):
-            assert gemm_backend == "bf16"
-            seen.append(get_current_diffusion_config())
+        def __init__(self, *, gemm_backend, offline, **_kwargs):
+            assert gemm_backend == "int8"
+            assert offline is (not step_execution)
+            seen.append(("dense", get_current_diffusion_config()))
 
     class _FakeRefiner:
-        def __init__(self, *, gemm_backend, **_kwargs):
+        def __init__(self, *, gemm_backend, offline, **_kwargs):
             assert gemm_backend == "int8"
-            seen.append(get_current_diffusion_config())
+            assert offline is (not step_execution)
+            seen.append(("refiner", get_current_diffusion_config()))
 
     class _FakeMoEBackbone:
-        def __init__(self, **_kwargs):
-            seen.append(get_current_diffusion_config())
+        def __init__(self, **kwargs):
+            assert "offline" not in kwargs
+            seen.append(("moe", get_current_diffusion_config()))
 
     fake_group = SimpleNamespace(world_size=1, device_group=None)
     monkeypatch.setattr(
@@ -1920,11 +1914,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
 
     pipe.load_backbone()
     pipe.load_refiner()
-    pipe.variant = "pro"
-    pipe.moe_parallel_mode = "tp"
-    pipe.moe_backend = "native"
-    pipe.load_backbone()
-    assert seen == [od_config, od_config, od_config]
+    assert seen == [("moe" if variant == "pro" else "dense", od_config), ("refiner", od_config)]
 
 
 def test_cuda_graph_clone_preserves_namedtuple_and_accepts_callable():
@@ -2836,15 +2826,29 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
     assert default_pipe.sm90_int8_kernel is False
 
 
-def test_dac_dilated_cpu_conv_matches_reference():
-    from vllm_omni.diffusion.models.vidu_s3.conditioning import ResidualUnit
+@pytest.mark.parametrize("arch", ["aarch64", "x86_64"])
+def test_dac_dilated_cpu_conv_matches_reference(monkeypatch, arch):
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
 
-    layer = ResidualUnit(128, dilation=9).block[1].eval()
-    x = torch.randn(1, 128, 8000, generator=torch.Generator().manual_seed(42))
+    monkeypatch.setattr(conditioning.platform, "machine", lambda: arch)
+    native = torch.ops.aten.slow_conv_dilated2d.default
+    native_calls = []
+
+    def record_native(*args):
+        native_calls.append(torch.backends.mkldnn.enabled)
+        return native(*args)
+
+    monkeypatch.setattr(torch.ops.aten.slow_conv_dilated2d, "default", record_native)
+    layer = conditioning.ResidualUnit(128, dilation=9).block[1].eval()
+    length = 8000 if arch == "aarch64" else 128
+    x = torch.randn(1, 128, length, generator=torch.Generator().manual_seed(42))
     with torch.inference_mode():
-        actual = layer(x)
+        with torch.backends.mkldnn.flags(enabled=True):
+            actual = layer(x)
+            assert torch.backends.mkldnn.enabled
         with torch.backends.mkldnn.flags(enabled=False):
             expected = torch.nn.functional.conv1d(x, layer.weight, layer.bias, padding=27, dilation=9)
+    assert native_calls == ([True] if arch == "aarch64" else [])
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
 
@@ -2863,6 +2867,8 @@ class _AudioVAEDouble(torch.nn.Module):
 
 @pytest.fixture
 def avatar_audio_pipeline(tmp_path, monkeypatch):
+    fake_npu = SimpleNamespace(get_device_name=lambda device: "Ascend950DT")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=fake_npu))
     pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
     target_device = _DeviceDouble("musa", 1)
     pipeline.device = target_device
@@ -3343,13 +3349,38 @@ def test_resolve_avatar_dac_device(monkeypatch, gen_type, gen_idx, te_type, te_i
     assert resolved == want
 
 
-@pytest.mark.parametrize(
-    ("device_name", "expects_native"),
-    [("Ascend910B4", True), ("Ascend910B2", True), ("Ascend950DT", False), ("Ascend910_9391", False)],
-)
-def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
-    import sys
+def test_is_a3_resolves_only_the_selected_npu(monkeypatch):
+    from vllm_omni.platforms.npu import is_a3
 
+    devices = {0: "Ascend910B4", 1: " Ascend910C ", 2: "Ascend950DT"}
+    torch_npu = SimpleNamespace(npu=SimpleNamespace(current_device=lambda: 1, get_device_name=devices.__getitem__))
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+
+    assert is_a3(_DeviceDouble("npu"))
+    assert not is_a3(_DeviceDouble("npu", 0))
+    assert not is_a3(_DeviceDouble("npu", 2))
+    assert not is_a3(torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    ("device_name", "offline", "native_available", "expects_native", "expects_g16"),
+    [
+        ("Ascend910B4", False, True, True, True),
+        ("Ascend910B2", False, True, True, True),
+        ("Ascend950DT", True, True, False, False),
+        ("Ascend910_9381", True, True, False, False),
+        ("Ascend910_9382", True, True, True, False),
+        ("Ascend910_9391", True, True, False, False),
+        ("Ascend910_9392", True, True, False, False),
+        (" ASCEND910C ", True, True, False, False),
+        ("Ascend910_9382", False, True, False, False),
+        ("Ascend910_9382", True, False, False, False),
+    ],
+)
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_npu_int8_dispatch(
+    tmp_path, monkeypatch, device_name, offline, native_available, expects_native, expects_g16, group_size
+):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
     from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
@@ -3358,6 +3389,7 @@ def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
 
     def _native(flat, w, s, *, antiquant_group_size):
         called.append("native")
+        assert antiquant_group_size == group_size
         assert w.is_contiguous() and s.is_contiguous() and s.dtype == torch.bfloat16
         return torch.zeros(flat.shape[0], w.shape[-1], dtype=torch.bfloat16)
 
@@ -3367,22 +3399,24 @@ def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
 
     fake_torch_npu = SimpleNamespace(
         npu=SimpleNamespace(get_device_name=lambda d: device_name),
-        npu_weight_quant_batchmatmul=_native,
+        npu_weight_quant_batchmatmul=_native if native_available else None,
     )
     monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
     monkeypatch.setattr(gemm, "int8_linear", _fallback)
 
     container = torch.nn.Module()
-    layer = Int8Linear(128, 64, group_size=64, bias=False)
-    ineligible = Int8Linear(128, 16, group_size=64, bias=False)
+    layer = Int8Linear(128, 64, group_size=group_size, bias=False)
+    ineligible = Int8Linear(128, 16, group_size=group_size, bias=False)
     container.add_module("eligible", layer)
     container.add_module("ineligible", ineligible)
 
+    weight, weight_scale = layer.weight, layer.weight_scale
     before_bytes = sum(t.nbytes for t in layer.buffers())
-    npu_vidu_s3.prepare_native_int8_weights(container, _DeviceDouble("npu", 0))
+    device = _DeviceDouble("npu", 0)
+    gemm.prepare_quantized_weights(container, device, offline=offline)
     if expects_native:
         assert layer._native_weight_t is not None and layer._native_weight_t.shape == (128, 64)
-        assert layer._native_weight_scale is not None and layer._native_weight_scale.shape == (2, 64)
+        assert layer._native_weight_scale is not None and layer._native_weight_scale.shape == (128 // group_size, 64)
         assert layer.weight is None and layer.weight_scale is None
         assert sum(t.nbytes for t in layer.buffers()) < before_bytes
         layer.to("cpu")
@@ -3390,6 +3424,7 @@ def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
         assert layer(torch.zeros((0, 128), dtype=torch.bfloat16)).shape == (0, 64)
     else:
         assert layer._native_weight_t is None and layer._native_weight_scale is None
+        assert layer.weight is weight and layer.weight_scale is weight_scale
     assert ineligible._native_weight_scale is None
 
     layer(torch.zeros((2, 128), dtype=torch.bfloat16))
@@ -3400,11 +3435,78 @@ def test_npu_int8_dispatch(tmp_path, monkeypatch, device_name, expects_native):
     cache_dir = tmp_path / "ascend_g16"
     cache_dir.mkdir()
     (cache_dir / "manifest.json").write_text('{"schema": 0, "source_index_sha256": ""}')
-    if expects_native:
+    if expects_g16:
         with pytest.raises(ValueError, match="Vidu G16 cache"):
-            npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
+            npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=device)
     else:
-        npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=_DeviceDouble("npu", 0))
+        npu_vidu_s3.load_native_w4_cache(layer, ckpt, tp_rank=0, tp_size=1, device=device)
+
+
+@pytest.mark.parametrize("placement", ["explicit_cpu", "load_oom", "encode_oom"])
+def test_avatar_dac_preserves_one_dnn_setting_after_fallback(avatar_audio_pipeline, monkeypatch, placement):
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
+
+    pipeline, _ = avatar_audio_pipeline
+    bound, split = _DeviceDouble("npu", 0), _DeviceDouble("npu", 1)
+    cpu = torch.device("cpu")
+    pipeline.device = bound
+    pipeline.text_encoder_device = cpu
+    pipeline.dac_device = cpu if placement == "explicit_cpu" else split
+    monkeypatch.setattr(conditioning, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
+
+    loads = []
+    encodes = []
+    fail_cpu = True
+
+    class Encoder:
+        proj_out = SimpleNamespace(weight=torch.zeros(1))
+
+        def __call__(self, audio):
+            device = pipeline.audio_vae.device
+            encodes.append((device, torch.backends.mkldnn.enabled))
+            if device == split:
+                raise torch.OutOfMemoryError("split-device DAC encode")
+            if fail_cpu:
+                raise RuntimeError("CPU DAC failed")
+            return audio.new_zeros((1, 128, audio.shape[-1] // 960))
+
+    def load(path, device):
+        loads.append(device)
+        if placement == "load_oom" and device == split:
+            raise torch.OutOfMemoryError("split-device DAC load")
+        dac = _AudioVAEDouble(device)
+        dac.encoder = Encoder()
+        dac.io_channels = 2
+        dac.downsampling_ratio = 960
+        dac.norm_latents = False
+        dac.encode = lambda wave: conditioning.DacAudioVAE.encode(dac, wave)
+        return dac
+
+    monkeypatch.setattr(pipeline_vidu_s3, "DacAudioVAE", load)
+    pipeline._load_avatar_audio()
+    assert loads == {"explicit_cpu": [cpu], "load_oom": [split, cpu], "encode_oom": [split]}[placement]
+    pipeline.device = cpu
+    pipeline.speech_encoder = lambda wave: wave.new_zeros((1, 33, 768))
+    expected_cpu = (cpu, True)
+    with torch.backends.mkldnn.flags(enabled=True):
+        with pytest.raises(RuntimeError, match="CPU DAC failed"):
+            pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
+        assert torch.backends.mkldnn.enabled is True
+        assert encodes == ([(split, True)] if placement == "encode_oom" else []) + [expected_cpu]
+        assert pipeline.audio_vae.device == cpu
+
+        fail_cpu = False
+        fresh = torch.ones(1, 2, 24_000)
+        assert pipeline.conditioning.get(
+            "audio", lambda: (0.5, "fresh"), lambda: pipeline._encode_avatar_audio(fresh, 0.5)
+        ).shape == (1, 832, 33)
+        assert encodes[-2:] == [expected_cpu, expected_cpu]
+        assert torch.backends.mkldnn.enabled is True
+    with torch.backends.mkldnn.flags(enabled=False):
+        assert pipeline._encode_avatar_audio(fresh, 0.5).shape == (1, 832, 33)
+        assert encodes[-2:] == [(cpu, False), (cpu, False)]
+        assert torch.backends.mkldnn.enabled is False
+    assert pipeline.audio_vae.moves == ([cpu] if placement == "encode_oom" else [])
 
 
 @pytest.mark.parametrize(("free", "stage"), [(0, False), (None, False), (100 + 8 + 3, False), (100 + 8 + 4, True)])

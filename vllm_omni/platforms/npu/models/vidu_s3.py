@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from vllm.logger import init_logger
 
-from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
+from vllm_omni.platforms.npu import get_npu_device_name, is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
@@ -580,9 +580,14 @@ def shuffle_weighted_sum_fused(
     output.copy_(unpermuted)
 
 
-def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
-    """Pretranspose eligible groupwise INT8 layers for 910B weight-quantized matmul."""
-    if not _is_910b(device):
+def prepare_native_int8_weights(model: nn.Module, device: torch.device, *, offline: bool = False) -> None:
+    """Pack native weights where the Vidu kernel has been qualified."""
+    name = get_npu_device_name(device)
+    if not (name.startswith("ascend910b") or (offline and name == "ascend910_9382")):
+        return
+    import torch_npu
+
+    if not callable(getattr(torch_npu, "npu_weight_quant_batchmatmul", None)):
         return
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 

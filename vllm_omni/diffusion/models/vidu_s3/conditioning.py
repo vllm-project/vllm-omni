@@ -25,7 +25,7 @@ import platform
 import shutil
 import subprocess
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -525,9 +525,21 @@ class Snake1d(nn.Module):
 
 
 class _ExplicitPadConv1d(nn.Conv1d):
+    """Work around incorrect dilation-9 CPU convolution results on ARM64."""
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type != "cpu":
             return super().forward(x)
+        if x.dtype == torch.float32 and self.groups == 1 and torch.backends.mkldnn.enabled:
+            return torch.ops.aten.slow_conv_dilated2d.default(
+                x.unsqueeze(-2),
+                self.weight.unsqueeze(-2),
+                (1, self.kernel_size[0]),
+                self.bias,
+                (1, self.stride[0]),
+                (0, self.padding[0]),
+                (1, self.dilation[0]),
+            ).squeeze(-2)
         pad = self.padding[0]
         return F.conv1d(F.pad(x, (pad, pad)), self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
 
@@ -675,14 +687,13 @@ class DacAudioVAE(nn.Module):
             raise ValueError(f"audio must be [C, L] or [B, C, L], got {tuple(audio.shape)}")
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
-        native_convolutions = (
-            torch.backends.cudnn.flags(
-                enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
-            )
-            if current_omni_platform is not None and current_omni_platform.is_rocm()
-            else nullcontext()
-        )
-        with native_convolutions:
+        with ExitStack() as backend:
+            if current_omni_platform is not None and current_omni_platform.is_rocm():
+                backend.enter_context(
+                    torch.backends.cudnn.flags(
+                        enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
+                    )
+                )
             latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
         if self.norm_latents:
             latents = (latents - self.latents_mean.view(1, -1, 1)) / self.latents_std.view(1, -1, 1)
