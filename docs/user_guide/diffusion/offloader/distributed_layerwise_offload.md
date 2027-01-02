@@ -344,12 +344,18 @@ the storage once the block has been served. Under the default Linux overcommit
 policy an untouched reservation carries no resident pages, so enable-time host
 RSS follows the staging ring rather than the fused runtime set.
 
-For a DiT using `allgather` with a group larger than one, each process copies
-only its persistent shard and then releases the source mapping. For a DiT using
-`rank-local`, each process keeps the mapping open and packs complete blocks
-through two bounded pinned staging slots. Processes mapping the same files on
-one node share the immutable pages; rank-local transfer still performs a
-complete-block H2D copy in each process.
+For a DiT using `allgather` with a group larger than one, `pin_memory=true`
+copies each process's persistent shard and releases the source mapping, whereas
+`pin_memory=false` releases the loader file-handle cache after `enable()` while
+retaining read-only checkpoint mmap views in precompiled hook copy plans to
+repack one local block shard at a time through two bounded unpinned host staging
+slots (trading per-prefetch host repacking, pre-collective peer readiness
+checks, and synchronous host-to-device copies for lower private host memory).
+For a DiT using `rank-local`, each
+process keeps the mapping open and packs complete blocks through two bounded
+pinned staging slots. Processes mapping the same files on one node share the
+immutable pages; rank-local transfer still performs a complete-block H2D copy in
+each process.
 
 When the effective DLO group size is one, `weight_transfer="allgather"` does not
 perform a collective and uses the same rank-local transfer behavior.
