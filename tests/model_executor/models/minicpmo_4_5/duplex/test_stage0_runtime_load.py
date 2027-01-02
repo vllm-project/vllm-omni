@@ -68,7 +68,7 @@ def test_init_builds_duplex_runtime_only_for_duplex_thinker(
     ("additional_config", "mrv2", "supported", "enabled"),
     [
         ({}, True, True, False),
-        ({"duplex_dedicated_preparation": True}, True, True, True),
+        ({"duplex_dedicated_preparation": True, "_minicpmo_colocated_npu_duplex": False}, True, True, True),
         ({"duplex_dedicated_preparation": True}, False, True, False),
         ({"duplex_dedicated_preparation": True}, True, False, False),
     ],
@@ -92,6 +92,16 @@ def test_dedicated_npu_duplex_preparation(monkeypatch, additional_config, mrv2, 
     )
     model = MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
     assert model._colocated_npu_duplex is enabled
+    assert model.prepare_duplex_audio_before_kv_sizing() == 0
+    if enabled:
+        config.additional_config = {
+            model_config.COLOCATED_NPU_DUPLEX_PLACEMENT_KEY: model_config.MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU,
+        }
+        config.model_config.enable_whisper_paged_kv = False
+        disabled = MiniCPMO45OmniForConditionalGeneration(vllm_config=config)
+        assert disabled._colocated_npu_duplex and disabled.prepare_duplex_audio_before_kv_sizing() == 0
+        config.model_config.enable_whisper_paged_kv = True
+        assert MiniCPMO45OmniForConditionalGeneration(vllm_config=config)._whisper_paged_kv
     config.additional_config = {"duplex_dedicated_preparation": 1}
     with pytest.raises(ValueError, match="duplex_dedicated_preparation"):
         MiniCPMO45OmniForConditionalGeneration(vllm_config=config)

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -44,6 +46,11 @@ class FlashInferExperts(nn.Module):
         down = bank.W_down.detach().to(device)
         router = bank.router.weight.detach()[rows].view(bank.local_heads, bank.num_experts, bank.d_head)
         packed = prepare(gate.mT, up.mT, down.mT, router.to(device), quantization=precision)
+        self.protected = None
+        if precision == "nvfp4" and os.getenv("MAGI2_NVFP4_PROTECT_NONVIDEO", "0") == "1":
+            from .protected_nvfp4 import ProtectedExperts
+
+            self.protected = ProtectedExperts(gate, up, down)
         self.packed = packed
         self.top_k = bank.top_k
         self.route_scale = bank.route_scale
@@ -61,5 +68,27 @@ class FlashInferExperts(nn.Module):
         self.packed = replace(self.packed, router3=self.router3, experts=experts)
         return applied
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        video_rows: int | None = None,
+        route: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> torch.Tensor:
+        if self.protected is not None:
+            if type(video_rows) is not int or not 0 <= video_rows <= len(x):
+                raise ValueError("Mixed MAGI-2 NVFP4 requires a valid global video prefix length")
+            if video_rows < len(x):
+                if route is None:
+                    raise ValueError("Mixed MAGI-2 NVFP4 requires the local router for non-video rows")
+                tail = x[video_rows:].contiguous()
+                other = self.protected(tail, *route(tail))
+                if not video_rows:
+                    return other
+                video = self._run(
+                    x[:video_rows].contiguous(), self.packed, self.bias, top_k=self.top_k, route_scale=self.route_scale
+                )
+                return torch.cat((video, other), dim=0)
+            if not video_rows:
+                return torch.empty_like(x)
         return self._run(x.contiguous(), self.packed, self.bias, top_k=self.top_k, route_scale=self.route_scale)
