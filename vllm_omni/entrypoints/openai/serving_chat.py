@@ -3338,7 +3338,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 try:
                     tool_calls = TypeAdapter(list[FunctionDefinition]).validate_json(content or "")
                 except ValidationError:
-                    if not self._is_audio_only_tool_request(request):
+                    if output.finish_reason != "length" and not self._is_audio_only_tool_request(request):
                         raise
                 tool_call_ids = []
                 for tool_call in tool_calls:

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import jinja2
 import pytest
+from pydantic import ValidationError
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     ExtractedToolCallInformation,
@@ -631,6 +632,62 @@ async def test_forced_tool_choice_routes_qwen3_omni_hermes_format_via_tool_parse
     assert call["names"] == ["get_weather"]
     assert call["arguments"] == '{"city": "Paris"}'
     assert _finish_reasons(chunks) == [finish_reason]
+
+
+@pytest.mark.parametrize(("engine_finish", "complete_finish"), [("stop", "tool_calls"), ("length", "length")])
+def test_nonstreaming_required_tool_choice_isolates_truncated_choice(mocker, engine_finish, complete_finish):
+    serving = build_serving_chat(enable_auto_tools=False)
+    request = _request(n=2)
+    request.stream = False
+    result = make_text_omni_output(
+        text='[{"name":"get_weather","parameters":{"city":"Paris"}}]', finish_reason=engine_finish
+    )
+    truncated = make_text_omni_output(
+        text='[{"name":"get_time","parameters":{"city":"Ro', index=1, finish_reason="length"
+    )
+    result.outputs.extend(truncated.outputs)
+
+    choices, usage, *_ = serving._create_text_choice(request, result, mocker.Mock(), [], "assistant")
+
+    complete, partial = choices
+    assert (complete.index, complete.finish_reason) == (0, complete_finish)
+    (call,) = complete.message.tool_calls
+    assert call.function.name == "get_weather"
+    assert call.function.arguments == '{"city": "Paris"}'
+    assert (partial.index, partial.finish_reason) == (1, "length")
+    assert not partial.message.tool_calls
+    assert usage.completion_tokens == sum(len(output.token_ids) for output in result.outputs)
+
+
+def test_nonstreaming_required_tool_choice_preserves_reasoning_only(mocker):
+    serving = build_serving_chat(enable_auto_tools=False)
+    request = _request()
+    request.stream = False
+    result = make_text_omni_output(text="<think>Checking", finish_reason="length")
+    parser = mocker.Mock()
+    parser.extract_reasoning.return_value = ("Checking", None)
+
+    choices, *_ = serving._create_text_choice(request, result, mocker.Mock(), [], "assistant", parser)
+
+    (choice,) = choices
+    assert choice.finish_reason == "length"
+    assert choice.message.reasoning == "Checking"
+    assert not choice.message.tool_calls
+
+
+@pytest.mark.parametrize("text", ["not json", "<think>Checking"])
+def test_nonstreaming_required_tool_choice_rejects_invalid_normal_stop(mocker, text):
+    serving = build_serving_chat(enable_auto_tools=False)
+    request = _request()
+    request.stream = False
+    result = make_text_omni_output(text=text, finish_reason="stop")
+    parser = None
+    if text == "<think>Checking":
+        parser = mocker.Mock()
+        parser.extract_reasoning.return_value = ("Checking", None)
+
+    with pytest.raises(ValidationError):
+        serving._create_text_choice(request, result, mocker.Mock(), [], "assistant", parser)
 
 
 @pytest.mark.parametrize(
