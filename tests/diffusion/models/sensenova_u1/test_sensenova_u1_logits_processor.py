@@ -48,6 +48,7 @@ def test_logits_processor_head_dtype_under_diffusion_shim():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend="gloo",
     )
     try:
         initialize_model_parallel()

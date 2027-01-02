@@ -42,6 +42,7 @@ def _vae() -> MiniMaxH3VideoVAE:
     vae = object.__new__(MiniMaxH3VideoVAE)
     nn.Module.__init__(vae)  # bare instance: enable Module attribute assignment
     vae._device_target = torch.device("cpu")
+    vae._pin_memory = False
     vae.remote = _FakeRemote()
     vae.model = vae.remote.model
     vae._stager = None
@@ -265,6 +266,7 @@ def test_missing_checkpoint_structure_falls_back_to_whole_stager():
     vae = object.__new__(MiniMaxH3VideoVAE)
     nn.Module.__init__(vae)
     vae._device_target = torch.device("cpu")
+    vae._pin_memory = False
 
     class BareRemote(nn.Module):
         def __init__(self):

@@ -165,7 +165,7 @@ def test_thinker_history_copies_only_new_ids_and_resets_at_condition_change():
 @pytest.mark.cpu
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_thinker_histories_and_rng_follow_requests_across_reorder_and_slot_reuse(device):
-    if device == "cuda" and not DEVICE_MODULE.is_available():
+    if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     request_ids = [f"request-{slot}" for slot in range(4)]
     tokens = torch.arange(32, device=device).reshape(4, 8)
@@ -217,7 +217,7 @@ def test_thinker_histories_and_rng_follow_requests_across_reorder_and_slot_reuse
 @pytest.mark.cpu
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_thinker_decode_reuses_deferred_samples_without_device_ledger_reads(device):
-    if device == "cuda" and not DEVICE_MODULE.is_available():
+    if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
 
     class NoLedgerReads:

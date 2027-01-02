@@ -28,6 +28,7 @@ def _distributed_group():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend="gloo",
     )
     try:
         initialize_model_parallel()

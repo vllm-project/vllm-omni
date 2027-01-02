@@ -48,6 +48,7 @@ def _init_distributed():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend="gloo",
     )
     try:
         initialize_model_parallel()
@@ -74,6 +75,7 @@ def test_distributed_fixture_uses_file_rendezvous(mocker: MockerFixture):
             rank=0,
             local_rank=0,
             distributed_init_method="file:///tmp/glm-image-rendezvous",
+            backend="gloo",
         )
         initialize_model_parallel.assert_called_once_with()
     finally:
