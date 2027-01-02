@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -689,6 +689,10 @@ class MiniMaxH3Attention(nn.Module):
 
 
 class MiniMaxH3MLP(nn.Module):
+    """SwiGLU MLP with an optional full FFN callable for prepared image blocks."""
+
+    fused_ffn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor | None] | None = None
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -720,6 +724,10 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused_ffn is not None and not torch.compiler.is_compiling() and self._can_bypass_projections():
+            out = self.fused_ffn(x, self.fc1.weight, self.fc2.weight)
+            if out is not None:
+                return out
         if self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
@@ -727,6 +735,22 @@ class MiniMaxH3MLP(nn.Module):
             hidden = self.act_fn(hidden)
         out, _ = self.fc2(hidden)
         return out
+
+    def _can_bypass_projections(self) -> bool:
+        """Check both projections at call time to account for runtime LoRA wrapping."""
+        if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
+            return False
+        if isinstance(self.act_fn, nn.Module) and (self.act_fn._forward_hooks or self.act_fn._forward_pre_hooks):
+            return False
+        return all(
+            not isinstance(layer, BaseLayerWithLoRA)
+            and type(getattr(layer, "quant_method", None)) is UnquantizedLinearMethod
+            and not layer._forward_hooks
+            and not layer._forward_pre_hooks
+            and layer.bias is None
+            and layer.tp_size == 1
+            for layer in (self.fc1, self.fc2)
+        )
 
     def _fuse_fc1_swiglu(self, x: torch.Tensor) -> bool:
         fc1 = self.fc1

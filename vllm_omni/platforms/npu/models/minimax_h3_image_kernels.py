@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ascend DiT kernels and weight preparation for MiniMax-H3-Image."""
 
+from collections.abc import Callable
+from functools import cache
+
 import torch
 from torch import nn
 from vllm.logger import init_logger
@@ -81,6 +84,25 @@ def _internal_format_enabled() -> bool | None:
     return None
 
 
+@cache
+def _mindiesd_ffn() -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor | None] | None:
+    """Let the optional MindIE SD kernel decline without running its generic fallback."""
+    try:
+        from mindiesd.layers import try_eagle_swiglu_ffn
+    except ImportError:
+        return None
+
+    def run(x: torch.Tensor, up: torch.Tensor, down: torch.Tensor) -> torch.Tensor | None:
+        """Return None before a generic MindIE SD fallback could change SiLU rounding."""
+        if x.ndim < 2 or not x.is_contiguous():
+            return None
+        flat = x.flatten(0, -2)
+        out = try_eagle_swiglu_ffn(flat, up, down)
+        return None if out is None else out.view_as(x)
+
+    return run
+
+
 @torch.no_grad()
 def prepare_image_dit_weights(blocks: nn.ModuleList) -> None:
     """Convert only resident, unwrapped BF16 projection weights to FRACTAL_NZ."""
@@ -94,6 +116,7 @@ def prepare_image_dit_weights(blocks: nn.ModuleList) -> None:
         torch.npu.config.allow_internal_format = True
     try:
         for block in blocks:
+            block.mlp.fused_ffn = _mindiesd_ffn()
             for projection in (block.attn.qkv_proj, block.mlp.fc1, block.mlp.fc2):
                 if hasattr(projection, "base_layer"):
                     continue
