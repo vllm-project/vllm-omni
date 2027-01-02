@@ -41,6 +41,17 @@ vLLM-Omni provides two quantization methods with different scale structures:
     `mul_scale` is available. Loading an offline checkpoint with the online
     method (or vice versa) will produce incorrect results or shape errors.
 
+## Grouped MXFP4 on Ascend
+
+Grouped layers use `mxfp4` for W4A4. With floating weights, Omni
+quantizes each local BF16 or FP16 shard at load time. For offline
+loading, set `is_checkpoint_mxfp4_serialized=true` and provide packed
+uint8 weights with their uint8 E8M0 scales. C7, Smooth scales and
+step/layer fallback are unsupported for grouped layers. A fallback list
+that names only ordinary linear layers leaves other groups in W4A4.
+See [grouped weight preparation](../../design/feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
+for the W4A4 and W8A8 storage contracts.
+
 ## Explicit fake-quantization reference
 
 For a merged BF16 H3 transformer, `mxfp4_fake` offers explicit
