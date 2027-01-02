@@ -217,6 +217,7 @@ def test_get_quant_method_unsupported_platform_raises(mocker: MockerFixture, mon
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
 
     with pytest.raises(NotImplementedError):
         config.get_quant_method(layer, "blocks.0.attn1.to_q")
@@ -558,3 +559,181 @@ class TestOffloadAfterQuant:
         method.process_weights_after_loading.assert_called_once_with(layer)
         assert layer._already_called_process_weights_after_loading
         assert moved_to == []
+
+
+class TestROCmMXFP8Dispatch:
+    """CPU unit tests for AMD ROCm MXFP8 config dispatch and GCN arch guards."""
+
+    @staticmethod
+    def _mock_rocm_platform(
+        monkeypatch: pytest.MonkeyPatch,
+        gcn_arch: str = "gfx950:sramecc+:xnack-",
+        vllm_is_rocm: bool = True,
+    ) -> None:
+        from types import SimpleNamespace
+
+        import vllm_omni.quantization.mxfp8_rocm as mxfp8_rocm
+
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+        monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+        monkeypatch.setattr(mxfp8_rocm, "current_platform", SimpleNamespace(is_rocm=lambda: vllm_is_rocm))
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda *args, **kwargs: SimpleNamespace(gcnArchName=gcn_arch),
+        )
+
+    @pytest.mark.parametrize("gcn_arch", ["gfx950", "gfx950:sramecc+:xnack-"])
+    def test_get_quant_method_online_linear_rocm_gfx950(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, gcn_arch: str
+    ):
+        import vllm_omni.quantization.mxfp8_rocm as mxfp8_rocm
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, VllmMxfp8OnlineLinearMethod
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch=gcn_arch)
+        super_init = mocker.patch.object(VllmMxfp8OnlineLinearMethod, "__init__", return_value=None)
+
+        layer = mocker.Mock(spec=LinearBase)
+        method = DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False).get_quant_method(
+            layer, "blocks.0.attn1.to_q"
+        )
+        assert isinstance(method, mxfp8_rocm.ROCmMxfp8OnlineLinearMethod)
+        super_init.assert_called_once_with()
+
+    @pytest.mark.parametrize("gcn_arch", ["gfx950", "gfx950:sramecc+:xnack-"])
+    def test_get_quant_method_online_moe_rocm_gfx950(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, gcn_arch: str
+    ):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        import vllm_omni.quantization.mxfp8_rocm as mxfp8_rocm
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, VllmMxfp8OnlineMoEMethod
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch=gcn_arch)
+        super_init = mocker.patch.object(VllmMxfp8OnlineMoEMethod, "__init__", return_value=None)
+
+        layer = mocker.Mock(spec=RoutedExperts)
+        layer.moe_config = object()
+        method = DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False).get_quant_method(
+            layer, "model.layers.0.mlp.experts"
+        )
+        assert isinstance(method, mxfp8_rocm.ROCmMxfp8OnlineMoEMethod)
+        super_init.assert_called_once_with(moe=layer.moe_config)
+
+    @pytest.mark.parametrize(
+        "gcn_arch",
+        [
+            "gfx942:sramecc+:xnack-",
+            "gfx1100",
+            "gfx1200",
+            "gfx9500",
+            "",
+        ],
+    )
+    def test_get_quant_method_online_linear_rocm_rejects_unsupported_arch(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, gcn_arch: str
+    ):
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, VllmMxfp8OnlineLinearMethod
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch=gcn_arch)
+        super_init = mocker.patch.object(VllmMxfp8OnlineLinearMethod, "__init__", return_value=None)
+
+        layer = mocker.Mock(spec=LinearBase)
+        with pytest.raises(NotImplementedError, match="gfx950"):
+            DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False).get_quant_method(layer, "blocks.0.attn1.to_q")
+        super_init.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "gcn_arch",
+        [
+            "gfx942:sramecc+:xnack-",
+            "gfx1100",
+            "gfx1200",
+            "gfx9500",
+            "",
+        ],
+    )
+    def test_get_quant_method_online_moe_rocm_rejects_unsupported_arch(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, gcn_arch: str
+    ):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config, VllmMxfp8OnlineMoEMethod
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch=gcn_arch)
+        super_init = mocker.patch.object(VllmMxfp8OnlineMoEMethod, "__init__", return_value=None)
+
+        layer = mocker.Mock(spec=RoutedExperts)
+        layer.moe_config = object()
+        with pytest.raises(NotImplementedError, match="gfx950"):
+            DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False).get_quant_method(
+                layer, "model.layers.0.mlp.experts"
+            )
+        super_init.assert_not_called()
+
+    def test_get_quant_method_offline_linear_rocm_raises(self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch="gfx950:sramecc+:xnack-")
+
+        layer = mocker.Mock(spec=LinearBase)
+        with pytest.raises(NotImplementedError, match="Native MXFP8 offline mode is not supported on ROCm"):
+            DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=True).get_quant_method(layer, "blocks.0.attn1.to_q")
+
+    def test_get_quant_method_offline_moe_rocm_raises(self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch="gfx950:sramecc+:xnack-")
+
+        layer = mocker.Mock(spec=RoutedExperts)
+        layer.moe_config = object()
+        with pytest.raises(NotImplementedError, match="Native MXFP8 offline mode is not supported on ROCm"):
+            DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=True).get_quant_method(
+                layer, "model.layers.0.mlp.experts"
+            )
+
+    def test_get_quant_method_ignored_layers_rocm_return_unquantized(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts, UnquantizedFusedMoEMethod
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch="gfx942:sramecc+:xnack-")
+        cfg = DiffusionMXFP8Config(
+            is_checkpoint_mxfp8_serialized=False,
+            ignored_layers=["proj_out", "model.layers.0.mlp.experts"],
+        )
+
+        linear_layer = mocker.Mock(spec=LinearBase)
+        assert isinstance(cfg.get_quant_method(linear_layer, "proj_out"), UnquantizedLinearMethod)
+
+        moe_layer = mocker.Mock(spec=RoutedExperts)
+        moe_layer.moe_config = object()
+        mocker.patch.object(UnquantizedFusedMoEMethod, "__init__", return_value=None)
+        assert isinstance(cfg.get_quant_method(moe_layer, "model.layers.0.mlp.experts"), UnquantizedFusedMoEMethod)
+
+    def test_rocm_mxfp8_guard_rejects_non_rocm_vllm_platform(
+        self, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    ):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+        self._mock_rocm_platform(monkeypatch, gcn_arch="gfx950:sramecc+:xnack-", vllm_is_rocm=False)
+        cfg = DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=False)
+
+        linear_layer = mocker.Mock(spec=LinearBase)
+        with pytest.raises(NotImplementedError, match="gfx950"):
+            cfg.get_quant_method(linear_layer, "blocks.0.attn1.to_q")
+
+        moe_layer = mocker.Mock(spec=RoutedExperts)
+        moe_layer.moe_config = object()
+        with pytest.raises(NotImplementedError, match="gfx950"):
+            cfg.get_quant_method(moe_layer, "model.layers.0.mlp.experts")

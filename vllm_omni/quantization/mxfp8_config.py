@@ -133,6 +133,9 @@ class DiffusionMXFP8Config(QuantizationConfig):
         "Use AutoRound MXFP8 checkpoints (quant_method='auto-round', data_type='mx_fp') instead, "
         "or use online MXFP8 mode without is_checkpoint_mxfp8_serialized."
     )
+    _ROCM_OFFLINE_UNSUPPORTED = (
+        "Native MXFP8 offline mode is not supported on ROCm. Use a BF16/FP16 checkpoint with online MXFP8 quantization."
+    )
 
     def _skips_layer(self, prefix: str) -> bool:
         return is_layer_skipped(
@@ -167,9 +170,15 @@ class DiffusionMXFP8Config(QuantizationConfig):
                 from .mxfp8_cuda import CUDAMxfp8OnlineLinearMethod
 
                 return CUDAMxfp8OnlineLinearMethod()
+            if current_omni_platform.is_rocm():
+                if self.is_checkpoint_mxfp8_serialized:
+                    raise NotImplementedError(self._ROCM_OFFLINE_UNSUPPORTED)
+                from .mxfp8_rocm import ROCmMxfp8OnlineLinearMethod
+
+                return ROCmMxfp8OnlineLinearMethod()
             raise NotImplementedError(
                 "DiffusionMXFP8Config (W8A8 MXFP8) is currently only supported "
-                "on CUDA (Blackwell/Rubin), NPU (Ascend) and XPU (Intel) platforms."
+                "on CUDA (Blackwell/Rubin), ROCm (CDNA4), NPU (Ascend) and XPU (Intel) platforms."
             )
         if isinstance(layer, RoutedExperts):
             if self._skips_layer(prefix):
@@ -183,6 +192,12 @@ class DiffusionMXFP8Config(QuantizationConfig):
                     raise NotImplementedError(self._XPU_OFFLINE_UNSUPPORTED)
                 # vLLM's online MoE methods take the FusedMoEConfig as keyword-only `moe`.
                 return VllmMxfp8OnlineMoEMethod(moe=layer.moe_config)
+            if current_omni_platform.is_rocm():
+                if self.is_checkpoint_mxfp8_serialized:
+                    raise NotImplementedError(self._ROCM_OFFLINE_UNSUPPORTED)
+                from .mxfp8_rocm import ROCmMxfp8OnlineMoEMethod
+
+                return ROCmMxfp8OnlineMoEMethod(moe=layer.moe_config)
             if current_omni_platform.is_npu() and not self.is_checkpoint_mxfp8_serialized:
                 from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
 
