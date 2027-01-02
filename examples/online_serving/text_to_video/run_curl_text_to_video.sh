@@ -59,5 +59,17 @@ while true; do
   esac
 done
 
-curl -sS -L "${BASE_URL}/v1/videos/${video_id}/content" -o "${OUTPUT_PATH}"
+if [ -d "${OUTPUT_PATH}" ]; then
+  echo "Output path is a directory: ${OUTPUT_PATH}" >&2
+  exit 1
+fi
+tmp_video="$(mktemp -- "${OUTPUT_PATH}.XXXXXX")"
+trap 'rm -f -- "${tmp_video}"' EXIT
+http_status="$(curl -fsSL "${BASE_URL}/v1/videos/${video_id}/content" -o "${tmp_video}" -w '%{http_code}')"
+if [ "${http_status}" != "200" ] || [ ! -s "${tmp_video}" ]; then
+  echo "Video download failed (HTTP ${http_status} or empty response)" >&2
+  exit 1
+fi
+mv -f -- "${tmp_video}" "${OUTPUT_PATH}"
+trap - EXIT
 echo "Saved video to ${OUTPUT_PATH}"
