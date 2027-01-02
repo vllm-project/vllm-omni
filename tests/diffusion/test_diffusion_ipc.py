@@ -11,6 +11,7 @@ import signal
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from multiprocessing import shared_memory
 from multiprocessing.connection import Connection
@@ -995,3 +996,141 @@ def test_d2h_uses_pinned_buffer_when_available(monkeypatch):
     restored = _tensor_from_shm(handle)
     assert restored.dtype == x.dtype
     assert torch.equal(restored, x)
+
+
+@pytest.fixture
+def clean_pinned_d2h_state():
+    diffusion_ipc.release_pinned_d2h_buffer()
+    try:
+        yield
+    finally:
+        diffusion_ipc.release_pinned_d2h_buffer()
+
+
+def test_reuse_pinned_d2h_reuses_grows_and_releases_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_pinned_d2h_state: None,
+) -> None:
+    attempts, stream = _drive_d2h(monkeypatch)
+
+    t0 = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    h0a = _tensor_to_shm(_DeviceTensorDouble(t0), stream, created=[])
+    h0b = _tensor_to_shm(_DeviceTensorDouble(t0 + 1.0), stream, created=[])
+    assert attempts == [True, True]
+    assert not hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer")
+    torch.testing.assert_close(_tensor_from_shm(h0a), t0)
+    torch.testing.assert_close(_tensor_from_shm(h0b), t0 + 1.0)
+
+    attempts.clear()
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "1")
+    t1 = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    t2 = torch.arange(12, dtype=torch.float32).reshape(3, 4) + 100.0
+    t_uint8 = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+    t_strided = torch.arange(24, dtype=torch.float32).reshape(4, 6)[:, ::2]
+    assert not t_strided.is_contiguous()
+
+    h1 = _tensor_to_shm(_DeviceTensorDouble(t1), stream, created=[])
+    h2 = _tensor_to_shm(_DeviceTensorDouble(t2), stream, created=[])
+    h_uint8 = _tensor_to_shm(_DeviceTensorDouble(t_uint8), stream, created=[])
+    h_strided = _tensor_to_shm(_DeviceTensorDouble(t_strided), stream, created=[])
+    assert attempts == [True]
+    assert hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer")
+    torch.testing.assert_close(_tensor_from_shm(h1), t1)
+    torch.testing.assert_close(_tensor_from_shm(h2), t2)
+    assert torch.equal(_tensor_from_shm(h_uint8), t_uint8)
+    torch.testing.assert_close(_tensor_from_shm(h_strided), t_strided)
+
+    previous_buf_ref = weakref.ref(diffusion_ipc._PINNED_HOST_TLS.buffer)
+    previous_released_before_grow: list[bool] = []
+    wrapped_empty = torch.empty
+
+    def spy_empty(shape, dtype=None, pin_memory=False, **kwargs):
+        previous_released_before_grow.append(
+            not hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer") and previous_buf_ref() is None
+        )
+        return wrapped_empty(shape, dtype=dtype, pin_memory=pin_memory, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", spy_empty)
+    t3 = torch.arange(48, dtype=torch.float32).reshape(8, 6) + 200.0
+    h3 = _tensor_to_shm(_DeviceTensorDouble(t3), stream, created=[])
+    assert previous_released_before_grow == [True]
+    assert attempts == [True, True]
+    assert diffusion_ipc._PINNED_HOST_TLS.buffer.numel() == t3.numel() * t3.element_size()
+    torch.testing.assert_close(_tensor_from_shm(h3), t3)
+
+    diffusion_ipc.release_pinned_d2h_buffer()
+    assert not hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer")
+    h4 = _tensor_to_shm(_DeviceTensorDouble(t1), stream, created=[])
+    assert attempts == [True, True, True]
+    torch.testing.assert_close(_tensor_from_shm(h4), t1)
+
+
+def test_reuse_pinned_d2h_bfloat16_bit_exact(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_pinned_d2h_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "1")
+    attempts, stream = _drive_d2h(monkeypatch)
+
+    special = torch.tensor([0x7FC1, 0xFFA5, 0x7F81, 0x7FC0, 0xFF80, 0x0001], dtype=torch.int32).to(torch.uint16)
+    bits1 = special.repeat(4).reshape(4, 6)
+    bits2 = torch.flip(bits1, dims=[1]).contiguous()
+
+    h1 = _tensor_to_shm(_DeviceTensorDouble(bits1.view(torch.bfloat16)), stream, created=[])
+    h2 = _tensor_to_shm(_DeviceTensorDouble(bits2.view(torch.bfloat16)), stream, created=[])
+    assert attempts == [True]
+
+    r1 = _tensor_from_shm(h1)
+    r2 = _tensor_from_shm(h2)
+    assert r1.dtype == torch.bfloat16
+    assert r2.dtype == torch.bfloat16
+    assert torch.equal(r1.view(torch.uint16), bits1)
+    assert torch.equal(r2.view(torch.uint16), bits2)
+
+
+def test_reuse_pinned_d2h_bypasses_above_cap_and_empty_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_pinned_d2h_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "1")
+    monkeypatch.setattr(diffusion_ipc, "_MAX_PINNED_HOST_CACHE_BYTES", 32)
+    attempts, stream = _drive_d2h(monkeypatch)
+
+    oversized = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    h_big = _tensor_to_shm(_DeviceTensorDouble(oversized), stream, created=[])
+    assert attempts == [True]
+    assert not hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer")
+    torch.testing.assert_close(_tensor_from_shm(h_big), oversized)
+
+    small = torch.arange(4, dtype=torch.float32)
+    h_small = _tensor_to_shm(_DeviceTensorDouble(small), stream, created=[])
+    cached_buf = diffusion_ipc._PINNED_HOST_TLS.buffer
+    torch.testing.assert_close(_tensor_from_shm(h_small), small)
+
+    zero_tensor = torch.zeros((0, 4), dtype=torch.float32)
+    with stream:
+        zero_buf = diffusion_ipc._allocate_d2h_buffer(zero_tensor)
+    assert zero_buf.shape == (0, 4)
+    assert diffusion_ipc._PINNED_HOST_TLS.buffer is cached_buf
+
+
+@pytest.mark.parametrize("oversized_trigger", [False, True])
+def test_reuse_pinned_d2h_falls_back_to_pageable_on_oom(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_pinned_d2h_state: None,
+    oversized_trigger: bool,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H", "1")
+    monkeypatch.setattr(diffusion_ipc, "_MAX_PINNED_HOST_CACHE_BYTES", 32)
+    diffusion_ipc._PINNED_HOST_TLS.buffer = torch.empty((16,), dtype=torch.uint8)
+    attempts, stream = _drive_d2h(
+        monkeypatch,
+        pin_error=RuntimeError("aclrtMallocHostWithCfg failed: MallocHost out of memory"),
+    )
+
+    numel = 12 if oversized_trigger else 8
+    payload = torch.arange(numel, dtype=torch.float32)
+    h_oom = _tensor_to_shm(_DeviceTensorDouble(payload), stream, created=[])
+    assert attempts == [True, False]
+    assert not hasattr(diffusion_ipc._PINNED_HOST_TLS, "buffer")
+    torch.testing.assert_close(_tensor_from_shm(h_oom), payload)

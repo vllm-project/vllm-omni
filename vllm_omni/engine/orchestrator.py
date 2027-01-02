@@ -1196,6 +1196,14 @@ class OrchestratorBase:
             logger.debug("[Orchestrator] _orchestration_output_handler cancelled")
             return
 
+    def _is_late_output(self, output: OmniEngineCoreOutput) -> bool:
+        """Check if the output is from a stale turn so that we know how to handle it in
+        turn-based metric reporting, e.g., watermarking.
+
+        This is always false for nonduplex models.
+        """
+        return False
+
     async def _process_llm_stage_outputs(
         self,
         stage_id: int,
@@ -1356,6 +1364,7 @@ class OrchestratorBase:
             replica_id,
             raw_outputs,
             iteration_stats=iteration_stats,
+            late_output=self._is_late_output,
         )
         if pool.clients[replica_id] is not source:
             return []
