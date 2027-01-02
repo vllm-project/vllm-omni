@@ -736,6 +736,14 @@ is reported in `unit_timing_errors` when present. A SPEAK receipt covers audio a
 than one unit period. `units_completed` includes late receipts. Only
 `units_on_time` counts units that met the deadline. For example, one on-time
 unit, one late unit and one missing unit give two completions and two misses.
+
+The session and run reports split receipts by position in each clip.
+`first_units_on_time`, `first_units_late` and `first_units_missing` count the
+first expected unit of each nonempty clip. The corresponding
+`subsequent_units_*` fields count the remaining units. The six counts sum to
+`units_expected`. Duplicate receipts and drain silence add no units. A resumed
+run omits the aggregate split if older sessions lack these counts.
+
 `sessions_failed` counts failed sessions with a recorded unit budget.
 Even if only the final drain fails, all units of that session count as misses
 and its lags are excluded from percentiles. Check setup failures separately.

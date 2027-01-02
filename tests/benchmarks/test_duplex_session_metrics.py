@@ -242,6 +242,12 @@ def test_native_unit_deadlines_pool_units_and_ignore_drain_padding():
         "units_completed": 2,
         "units_on_time": 1,
         "units_missed": 2,
+        "first_units_on_time": 1,
+        "first_units_late": 0,
+        "first_units_missing": 0,
+        "subsequent_units_on_time": 0,
+        "subsequent_units_late": 1,
+        "subsequent_units_missing": 1,
         "sessions_failed": 0,
     }
     failed = collect_unit_metrics(collector, expected=1, period_ms=1000, success=False)
@@ -253,7 +259,77 @@ def test_native_unit_deadlines_pool_units_and_ignore_drain_padding():
     assert summary["units_completed"] == 2
     assert summary["units_on_time"] == 1
     assert summary["units_on_time"] + summary["units_missed"] == summary["units_expected"]
+    assert summary["first_units_on_time"] == summary["first_units_missing"] == 1
+    assert summary["subsequent_units_late"] == summary["subsequent_units_missing"] == 1
     assert "unit_lag_s" not in duplex_stream_metrics([{}])
+
+
+@pytest.mark.parametrize("clock", ["input", "wall"])
+@pytest.mark.parametrize("missing_first", [True, False])
+def test_unit_deadlines_group_by_expected_position(clock, missing_first):
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics
+
+    collector = EventCollector()
+    for i in range(4):
+        collector.note_client_append({"event_id": str(i), "sent_at_s": 10.0 + i})
+
+    # Both traces produce identical lag lists. Unit 4 is drain silence.
+    present = 2 if missing_first else 1
+    for number, lag in [(present, 0.25), (present, 0.5), (3, 1.25), (4, 0.5)]:
+        if clock == "wall":
+            event = {"type": "input_audio_buffer.unit_done", "audio_end_us": number * 1_000_000, "decision": "listen"}
+        else:
+            event = {"type": "input_audio_buffer.processed", "units": [{"end_ms": number * 1000, "decision": "listen"}]}
+        collector.add(event, received_at_s=9.0 + number + lag)
+
+    row = collect_unit_metrics(
+        collector,
+        expected=3,
+        period_ms=1000,
+        success=True,
+        packet_ms=1000 if clock == "wall" else None,
+        clip_end_us=3_000_000 if clock == "wall" else None,
+    )
+    assert row["unit_lags_s"] == [0.25, 1.25]
+    for metrics in (row, duplex_stream_metrics([row])):
+        assert metrics["units_expected"] == 3
+        assert metrics["units_completed"] == metrics["units_missed"] == 2
+        assert metrics["first_units_missing"] == int(missing_first)
+        assert metrics["first_units_on_time"] == int(not missing_first)
+        assert metrics["first_units_late"] == 0
+        assert metrics["subsequent_units_on_time"] == int(missing_first)
+        assert metrics["subsequent_units_late"] == 1
+        assert metrics["subsequent_units_missing"] == int(not missing_first)
+
+
+def test_unit_deadlines_count_a_late_first_receipt_and_an_exact_deadline():
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics
+
+    collector = EventCollector()
+    for i in range(2):
+        collector.note_client_append({"event_id": str(i), "sent_at_s": 10.0 + i})
+    collector.add(
+        {"type": "input_audio_buffer.processed", "units": [{"end_ms": t, "decision": "listen"} for t in (1000, 2000)]},
+        received_at_s=12.0,
+    )
+    row = collect_unit_metrics(collector, expected=2, period_ms=1000, success=True)
+    assert row["first_units_late"] == row["subsequent_units_on_time"] == 1
+    assert row["units_missed"] == 1
+
+
+def test_unit_deadlines_pool_failed_and_empty_sessions():
+    from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics, failed_unit_metrics
+
+    summary = duplex_stream_metrics([failed_unit_metrics(0), failed_unit_metrics(3), {}])
+    assert summary["first_units_missing"] == 1
+    assert summary["subsequent_units_missing"] == 2
+    assert summary["units_expected"] == summary["units_missed"] == 3
+
+    # A resumed run can include older rows without unit positions.
+    legacy = {"units_expected": 1, "unit_lags_s": [0.25], "units_missed": 0}
+    mixed = duplex_stream_metrics([legacy, failed_unit_metrics(2)])
+    assert mixed["units_expected"] == 3
+    assert "first_units_missing" not in mixed
 
 
 def test_union_ns_counts_overlap_once() -> None:
@@ -579,6 +655,7 @@ def test_wall_clock_drain_cannot_complete_discarded_clip_tail(packet_ms):
     )
     assert row["units_completed"] == 2
     assert "unit_timing_errors" not in row
+    assert row["subsequent_units_missing"] == 1
     assert duplex_stream_metrics([row])["unit_miss_rate"] == 1 / 3
 
 
@@ -595,4 +672,5 @@ def test_wall_clock_bad_receipt_cannot_be_replaced_by_duplicate_or_drain():
         collector, expected=1, period_ms=1000, packet_ms=1000, clip_end_us=1_000_000, success=True
     )
     assert row["units_missed"] == 1
+    assert row["first_units_missing"] == 1
     assert duplex_stream_metrics([row])["unit_timing_errors"] == 1
