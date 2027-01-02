@@ -12,6 +12,8 @@ to support new models.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -86,7 +88,7 @@ class TeaCacheHook(ModelHook):
         self.config = config
         self.rescale_func = np.poly1d(config.coefficients)
         self.state_manager = StateManager(TeaCacheState)
-        self.extractor_fn = None
+        self.extractor_fn: Callable[..., Any] | None = None
         self._forward_cnt = 0
 
     def initialize_hook(self, module: torch.nn.Module) -> torch.nn.Module:
@@ -136,6 +138,7 @@ class TeaCacheHook(ModelHook):
         """
         # Get model-specific context from extractor
         # The extractor encapsulates ALL model-specific logic
+        assert self.extractor_fn is not None, "initialize_hook() must run before new_forward()"
         ctx = self.extractor_fn(module, *args, **kwargs)
 
         # ============================================================================
@@ -262,7 +265,7 @@ class TeaCacheHook(ModelHook):
             True to compute full transformer, False to reuse cached residual
         """
         # First timestep: always compute
-        if state.cnt == 0:
+        if state.cnt < max(1, self.config.warmup_steps):
             state.accumulated_rel_l1_distance = 0.0
             return True
 
@@ -279,8 +282,18 @@ class TeaCacheHook(ModelHook):
         mean_diff, mean_prev = _average_l1_stats_across_sp(mean_diff, mean_prev)
         rel_distance = (mean_diff / (mean_prev + 1e-8)).item()
 
-        # Apply model-specific polynomial rescaling
+        # Calibrated profiles must not extrapolate beyond their measured range.
+        limit = self.config.max_input_distance
+        if not math.isfinite(rel_distance) or (limit is not None and rel_distance > limit):
+            state.accumulated_rel_l1_distance = 0.0
+            return True
+
         rescaled_distance = float(self.rescale_func(rel_distance))
+        if not math.isfinite(rescaled_distance):
+            state.accumulated_rel_l1_distance = 0.0
+            return True
+        if self.config.clamp_negative_prediction:
+            rescaled_distance = max(0.0, rescaled_distance)
         state.accumulated_rel_l1_distance += abs(rescaled_distance)
 
         # Decision: below threshold = cache, above = compute
