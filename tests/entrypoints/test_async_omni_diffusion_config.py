@@ -793,6 +793,8 @@ def test_serve_cli_accepts_request_batch_max_wait_ms():
             "--omni",
             "--request-batch-max-wait-ms",
             "250",
+            "--request-batch-lookahead",
+            "3",
         ]
     )
 
@@ -801,6 +803,7 @@ def test_serve_cli_accepts_request_batch_max_wait_ms():
 
     assert args.request_batch_max_wait_ms == 250.0
     assert stage_cfg["engine_args"]["request_batch_max_wait_ms"] == 250.0
+    assert stage_cfg["engine_args"]["request_batch_lookahead"] == 3
 
 
 @pytest.mark.parametrize("bad_wait", ["nan", "inf", "-inf", "-1"])

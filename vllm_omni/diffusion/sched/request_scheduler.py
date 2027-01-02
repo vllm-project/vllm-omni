@@ -147,6 +147,27 @@ class RequestScheduler(BaseScheduler):
         state.requires_single_request = requires_single_request
         return state
 
+    def _get_waiting_lookahead(self) -> int:
+        config = self.od_config
+        assert config is not None
+        lookahead = config.request_batch_lookahead
+        if not lookahead:
+            return 0
+        parallel = getattr(config, "parallel_config", None)
+        kv_config = config.omni_kv_config or {}
+        if (
+            self._current_sampling_params_key() is None
+            or getattr(parallel, "data_parallel_size", 1) not in (None, 1)
+            or getattr(parallel, "hsdp_replicate_size", 1) > 1
+            or self._diffusion_kv_manager is not None
+            or self._prefetch_enabled
+            or self._native_prefetch_enabled
+            or kv_config.get("need_recv_cache")
+            or kv_config.get("need_send_cache")
+        ):
+            return 0
+        return lookahead
+
     def _can_schedule_waiting(self, state: SchedulerRequestState) -> bool:
         if not super()._can_schedule_waiting(state):
             return False
