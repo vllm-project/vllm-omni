@@ -78,18 +78,30 @@ def _hf_placeholder(config, grid_thw, audio_len, second_per_grid) -> list[int]:
         video_processor=merge_size,
     )
     hf_processor.get_chunked_index = Qwen2_5OmniProcessor.get_chunked_index.__get__(hf_processor)
-    [text] = Qwen2_5OmniProcessor.replace_multimodal_special_tokens(
-        hf_processor,
-        ["<|vision_bos|><|VIDEO|><|vision_eos|>"],
-        audio_lengths=iter([audio_len]),
-        image_grid_thw=iter([]),
-        video_grid_thw=iter([torch.tensor(grid_thw)]),
-        video_second_per_grid=iter([second_per_grid]),
-        use_audio_in_video=True,
-        position_id_per_seconds=config.position_id_per_seconds,
-        seconds_per_chunk=config.seconds_per_chunk,
-    )
-    return [token_ids[token] for token in text.replace("|>", "|>\n").split()][1:-1]
+    if hasattr(Qwen2_5OmniProcessor, "replace_video_with_audio_token"):
+        text = Qwen2_5OmniProcessor.replace_video_with_audio_token(
+            hf_processor,
+            video_inputs={"video_grid_thw": [torch.tensor(grid_thw)], "video_second_per_grid": [second_per_grid]},
+            video_idx=0,
+            audio_inputs={"num_audio_tokens": [audio_len]},
+            audio_idx=0,
+            position_id_per_seconds=config.position_id_per_seconds,
+            seconds_per_chunk=config.seconds_per_chunk,
+        )
+    else:
+        [prompt] = Qwen2_5OmniProcessor.replace_multimodal_special_tokens(
+            hf_processor,
+            ["<|vision_bos|><|VIDEO|><|vision_eos|>"],
+            audio_lengths=iter([audio_len]),
+            image_grid_thw=iter([]),
+            video_grid_thw=iter([torch.tensor(grid_thw)]),
+            video_second_per_grid=iter([second_per_grid]),
+            use_audio_in_video=True,
+            position_id_per_seconds=config.position_id_per_seconds,
+            seconds_per_chunk=config.seconds_per_chunk,
+        )
+        text = prompt.removeprefix(hf_processor.vision_bos_token).removesuffix(hf_processor.vision_eos_token)
+    return [token_ids[token] for token in text.replace("|>", "|>\n").split()]
 
 
 def _video_data(config, grid_thw, audio_len, second_per_grid):
