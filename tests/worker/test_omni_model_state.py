@@ -2238,7 +2238,7 @@ def test_run_postprocess_excludes_rejected_draft_rows(batched: bool, use_gpu_qsl
 
     seen_slices: list[torch.Tensor] = []
     if batched:
-        state.model.postprocess_batch_mrv2 = lambda *, hidden_states, last_token_indices: (
+        state.model.postprocess_batch = lambda *, hidden_states, last_token_indices: (
             ("hidden_states", "last"),
             OwnedBatchTensor(hidden_states.index_select(0, last_token_indices)),
         )
@@ -2277,8 +2277,6 @@ def test_compacted_speculative_decode_skips_span_read_when_model_opts_out(mocker
     _fill_buffers(state, "r0", "r1")
     cosy = object.__new__(CosyVoice3Model)
     torch.nn.Module.__init__(cosy)
-    cosy._mrv2_step_conditioning = None
-    cosy.make_omni_output_mrv2 = None  # type: ignore[attr-defined]
     cosy.requires_request_sample_eligibility = False  # type: ignore[attr-defined]
     cosy.postprocess_requires_multimodal_outputs = False  # type: ignore[attr-defined]
     state.model = cosy
@@ -2392,7 +2390,7 @@ def test_run_preprocess_uses_redistributed_spans_for_reads_and_writes(mocker, pa
 
     state.model.preprocess = preprocess
     if batched:
-        state.model.preprocess_decode_batch_mrv2 = MagicMock(side_effect=decode_batch)
+        state.model.preprocess_decode_rows = MagicMock(side_effect=decode_batch)
     spans = mocker.spy(state, "_request_token_spans")
     state.run_preprocess(batch, inputs, SimpleNamespace(prompt_len=np.array([4, 8])))
     for rid, rows in (("r0", slice(0, 1)), ("r1", slice(1, 4))):
@@ -2402,7 +2400,7 @@ def test_run_preprocess_uses_redistributed_spans_for_reads_and_writes(mocker, pa
     torch.testing.assert_close(inputs["inputs_embeds"], embeds + changes[:, None])
     spans.assert_called_once_with(batch)
     if batched:
-        state.model.preprocess_decode_batch_mrv2.assert_called_once()
+        state.model.preprocess_decode_rows.assert_called_once()
 
 
 @pytest.mark.parametrize("identity", [False, True])

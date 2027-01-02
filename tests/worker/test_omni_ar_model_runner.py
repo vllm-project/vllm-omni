@@ -3080,7 +3080,9 @@ def test_speculative_full_payload_token_ranges_use_pre_step_gpu_progress(monkeyp
     ],
 )
 @pytest.mark.cpu
+@pytest.mark.parametrize("hook_name", ["postprocess_batch", "postprocess_batch_mrv2"])
 def test_defers_postprocess_to_sample_boundary_matrix(
+    hook_name: str,
     num_spec_steps: int,
     has_batch_pp: bool,
     explicit_flag: bool | None,
@@ -3101,10 +3103,11 @@ def test_defers_postprocess_to_sample_boundary_matrix(
     runner = object.__new__(OmniARModelRunner)
     runner.num_speculative_steps = num_spec_steps
     runner.model = SimpleNamespace(
-        postprocess_batch_mrv2=(lambda **_kw: None) if has_batch_pp else None,
         postprocess_requires_multimodal_outputs=requires_mm,
         postprocess_after_spec_sample=explicit_flag,
     )
+    if has_batch_pp:
+        setattr(runner.model, hook_name, lambda **_kw: None)
     state_cls = _CustomModelState if custom_state else OmniModelState
     runner.model_state = object.__new__(state_cls)
     runner.model_state.has_postprocess = True
@@ -3245,7 +3248,7 @@ def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monk
             return h
 
         @staticmethod
-        def postprocess_batch_mrv2(*, hidden_states, last_token_indices):
+        def postprocess_batch(*, hidden_states, last_token_indices):
             writes.append(last_token_indices.tolist())
             return ("hidden_states", "last"), OwnedBatchTensor(hidden_states.index_select(0, last_token_indices))
 

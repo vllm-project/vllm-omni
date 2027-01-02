@@ -757,7 +757,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         explicit = getattr(self.model, "postprocess_after_spec_sample", None)
         if explicit is not None:
             return bool(explicit)
-        return callable(getattr(self.model, "postprocess_batch_mrv2", None))
+        return callable(get_model_capability(self.model, "postprocess_batch"))
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
