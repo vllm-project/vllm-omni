@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from typing import Any
 
@@ -49,7 +49,10 @@ class LTX2VaeExecutor(DistributedVaeExecutor):
 
         assigned = self._balance_tasks(tiletask_list, pp_size)
         local_tasks = assigned[self.rank] if self.rank < pp_size else []
-        local_results = [(t.tile_id, operator.exec(t)) for t in local_tasks]
+        exec_one = operator.exec
+        if exec_one is None:
+            raise ValueError("Native tiling requires a tile callback")
+        local_results = [(t.tile_id, exec_one(t)) for t in local_tasks]
 
         output_dtype = grid_spec.output_dtype if grid_spec.output_dtype is not None else z.dtype
         max_local_tile_count = max(len(tasks) for tasks in assigned)
@@ -66,7 +69,7 @@ class LTX2VaeExecutor(DistributedVaeExecutor):
             result = torch.empty(0, device=z.device)
         else:
             coord_tensor_map = self._unpack_tiles_with_known_metadata(tile_gather, assigned, tile_output_shapes)
-            result = operator.merge(coord_tensor_map, grid_spec)
+            result = self._own_storage(operator.merge(coord_tensor_map, grid_spec))
 
         if broadcast_result:
             result = self._sync_final_result(result, z.ndim, z.device, output_dtype)
@@ -95,7 +98,7 @@ class DistributedAutoencoderKLLTX2Video(AutoencoderKLLTX2Video, DistributedVaeMi
         sample_num_frames = (num_frames - 1) * self.temporal_compression_ratio + 1
         output_channels = int(getattr(getattr(self, "config", None), "out_channels", 3))
 
-        tiletask_list = []
+        tiletask_list: list[TileTask] = []
         tile_output_shapes = {}
         for i in range(0, height, tile_latent_stride_height):
             for j in range(0, width, tile_latent_stride_width):

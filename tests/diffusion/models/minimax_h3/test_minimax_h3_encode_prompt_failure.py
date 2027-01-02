@@ -66,7 +66,7 @@ _RENDEZVOUS_TIMEOUT = timedelta(seconds=180)
 _WATCHDOG_SECONDS = 600
 
 
-def _encode_prompt_worker(rank, rendezvous, backend, encoder_tp_size, failing_rank):
+def _encode_prompt_worker(rank, rendezvous, backend, encoder_tp_size, failing_rank, delayed):
     """Drive ``encode_prompt`` on two ranks, with and without a failing encoder."""
     torch.set_num_threads(1)
     device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
@@ -108,9 +108,27 @@ def _encode_prompt_worker(rank, rendezvous, backend, encoder_tp_size, failing_ra
             video_timestamps=None,
         )
 
-        def encode_text(ids, kwargs):
+        encoded = False
+
+        def fail_if_selected():
+            assert encoded
             if rank == failing_rank:
                 raise RuntimeError(_ENCODER_FAILURE)
+
+        def unexpected_broadcast(*args, **kwargs):
+            pytest.fail("output broadcast reached before publishing the delayed error")
+
+        if delayed:
+            model.device = SimpleNamespace(type="npu")
+            stream = SimpleNamespace(synchronize=fail_if_selected)
+            module.current_omni_platform = SimpleNamespace(current_stream=lambda: stream)
+            module._broadcast_tensor = unexpected_broadcast
+
+        def encode_text(ids, kwargs):
+            nonlocal encoded
+            encoded = True
+            if not delayed:
+                fail_if_selected()
             return torch.ones(3, 5120, device=device, dtype=torch.bfloat16)
 
         model._encode_text_hidden = encode_text
@@ -143,10 +161,10 @@ def _encode_prompt_worker(rank, rendezvous, backend, encoder_tp_size, failing_ra
         dist.destroy_process_group()
 
 
-def _run_encode_prompt(tmp_path, backend, encoder_tp_size=1, failing_rank=0):
+def _run_encode_prompt(tmp_path, backend, encoder_tp_size=1, failing_rank=0, delayed=False):
     context = mp.spawn(
         _encode_prompt_worker,
-        args=(str(tmp_path / "rendezvous"), backend, encoder_tp_size, failing_rank),
+        args=(str(tmp_path / "rendezvous"), backend, encoder_tp_size, failing_rank, delayed),
         nprocs=2,
         join=False,
     )
@@ -160,6 +178,12 @@ def _run_encode_prompt(tmp_path, backend, encoder_tp_size=1, failing_rank=0):
             if process.is_alive():
                 process.terminate()
             process.join(timeout=5)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("tp_size,failing_rank", [(1, 0), (2, 1)])
+def test_delayed_encoder_failure_precedes_output_broadcast(tmp_path, tp_size, failing_rank):
+    _run_encode_prompt(tmp_path, "gloo", encoder_tp_size=tp_size, failing_rank=failing_rank, delayed=True)
 
 
 @pytest.mark.cpu

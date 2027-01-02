@@ -23,6 +23,18 @@ if TYPE_CHECKING:
 from vllm_omni.inputs.data import OmniSamplingParams
 from vllm_omni.outputs.output_metadata import FinalOutputModalityType
 
+WEIGHT_TRANSFER_RPC_METHODS = frozenset(
+    {
+        "init_weight_transfer_engine",
+        "start_weight_update",
+        "start_weight_update_with_id",
+        "update_weights",
+        "finish_weight_update",
+        "finish_weight_update_with_id",
+        "abort_weight_update",
+    }
+)
+
 
 class StageClient(Protocol):
     """Shared metadata and lifecycle surface for all stage clients.
@@ -78,6 +90,10 @@ class StagePoolClient(StageClient, Protocol):
 
 class StagePoolLLMClient(StagePoolClient, Protocol):
     """Pool-facing API for LLM-style stages."""
+
+    core_engines: list[bytes]
+
+    async def call_utility_all_async(self, method: str, *args: Any) -> list[Any]: ...
 
     async def add_request_async(self, request: EngineCoreRequest) -> None: ...
 

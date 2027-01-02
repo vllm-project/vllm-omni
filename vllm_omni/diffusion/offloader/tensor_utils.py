@@ -16,7 +16,16 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.distributed.tensor import DTensor
+
+from vllm_omni.diffusion.module_residency import (
+    dtype_size as dtype_size,
+)
+from vllm_omni.diffusion.module_residency import (
+    is_dtensor as is_dtensor,
+)
+from vllm_omni.diffusion.module_residency import (
+    set_tensor_storage as set_tensor_storage,
+)
 
 _PACKED_FP4_DTYPES = frozenset({torch.float4_e2m1fn_x2})
 
@@ -108,11 +117,6 @@ class OffloadTensorInventory:
         )
 
 
-def dtype_size(dtype: torch.dtype) -> int:
-    """Return element size in bytes for a torch.dtype."""
-    return torch.empty(1, dtype=dtype).element_size()
-
-
 def zeros_for_storage(
     numel: int,
     dtype: torch.dtype,
@@ -200,19 +204,6 @@ def tensor_storage_metadata(spec: TensorStorageSpec, offset: int, *, include_dev
     if include_device:
         metadata["device"] = spec.value.device
     return metadata
-
-
-def is_dtensor(t: torch.Tensor) -> bool:
-    """Check if tensor is a DTensor."""
-    return isinstance(t, DTensor)
-
-
-def set_tensor_storage(target: torch.Tensor, value: torch.Tensor) -> None:
-    """Replace target's underlying storage with value (zero-copy)."""
-    if is_dtensor(target):
-        target._local_tensor = value
-    else:
-        target.data = value
 
 
 def make_offload_placeholder(tensor: torch.Tensor) -> torch.Tensor:

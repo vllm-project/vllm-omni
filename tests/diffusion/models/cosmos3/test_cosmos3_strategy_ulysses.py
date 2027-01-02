@@ -14,9 +14,9 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_test
 
-pytestmark = [pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.core_model]
+pytestmark = [pytest.mark.diffusion, pytest.mark.parallel]
 
 
 def _cpu_group(rank, monkeypatch):
@@ -57,7 +57,6 @@ def _worker(rank, device_type, offload_mode, init_method):
 
     from tests.diffusion.models.cosmos3.test_cosmos3_transformer import _tiny_cosmos3_config
     from tests.helpers.attention_strategy import configure_strategy_test, move_strategy_inputs
-    from vllm_omni.diffusion.attention import layer as layer_mod
     from vllm_omni.diffusion.config import set_current_diffusion_config
     from vllm_omni.diffusion.data import DiffusionParallelConfig
     from vllm_omni.diffusion.distributed import parallel_state
@@ -83,9 +82,7 @@ def _worker(rank, device_type, offload_mode, init_method):
             )
             _cpu_group(rank, patch)
         try:
-            factory = layer_mod.build_parallel_attention_strategy
-            common, steps = configure_strategy_test(patch, device_type, "cosmos3.gen")
-            patch.setattr(layer_mod, "build_parallel_attention_strategy", factory)
+            common, steps = configure_strategy_test(patch, device_type, "cosmos3.gen", parallel=True)
             patch.setattr(cosmos, "get_tensor_model_parallel_world_size", lambda: 1)
             model_config = _tiny_cosmos3_config(num_hidden_layers=2, hidden_size=16, num_attention_heads=4)
             if device_type == "cuda":
@@ -282,20 +279,19 @@ def _worker(rank, device_type, offload_mode, init_method):
                 dist.destroy_process_group()
 
 
-@pytest.mark.parametrize(
-    ("device_type", "offload_mode"),
-    [
-        pytest.param("cpu", "none", marks=pytest.mark.cpu),
-        pytest.param("cuda", "none", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-        pytest.param("cuda", "model", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-        pytest.param("cuda", "layerwise", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
-    ],
-)
-def test_strategy_ulysses_two_rank_parity(tmp_path, device_type, offload_mode):
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_strategy_ulysses_two_rank_parity_cpu(tmp_path):
+    torch.multiprocessing.spawn(_worker, args=("cpu", "none", f"file://{tmp_path / 'rendezvous'}"), nprocs=2)
+
+
+@pytest.mark.local_model
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.parametrize("offload_mode", ["none", "model", "layerwise"])
+def test_strategy_ulysses_two_rank_parity(tmp_path, offload_mode):
     from vllm_omni.platforms import current_omni_platform
 
-    if device_type == "cuda" and current_omni_platform.get_device_count() < 2:
-        pytest.skip("Requires two Hopper GPUs for real NCCL and FA4 sparse attention")
-    torch.multiprocessing.spawn(
-        _worker, args=(device_type, offload_mode, f"file://{tmp_path / 'rendezvous'}"), nprocs=2
-    )
+    if current_omni_platform.get_device_count() < 2 or current_omni_platform.get_device_capability(0) != (9, 0):
+        pytest.skip("Requires two Hopper GPUs for NCCL and FA4 sparse attention")
+    pytest.importorskip("flash_attn.cute")
+    torch.multiprocessing.spawn(_worker, args=("cuda", offload_mode, f"file://{tmp_path / 'rendezvous'}"), nprocs=2)

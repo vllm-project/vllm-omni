@@ -20,6 +20,7 @@ import janus
 import msgspec
 import pytest
 import torch
+from prometheus_client import REGISTRY
 from pytest_mock import MockerFixture
 from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput, RequestError, RequestOutput
@@ -67,10 +68,13 @@ from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
+from vllm_omni.metrics import OmniPrometheusMetrics
+from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
-from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
+from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase, Watermarker
+from vllm_omni.watermarking.metrics import WatermarkStatus
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -1384,13 +1388,34 @@ class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
         raise NotImplementedError("detection is not exercised in these tests")
 
 
-def _audio_stage_pool(client: FakeStageClient, *, output_processor: FakeOutputProcessor | None = None) -> StagePool:
+class _FailingAudioWatermarker(_OffsetAudioWatermarker):
+    """A fake watermarker whose backend fails while fail is set."""
+
+    def __init__(self, fail: bool = True) -> None:
+        super().__init__()
+        self.fail = fail
+
+    def _watermark_audio(self, data: AudioTensor, state: None) -> AudioTensor:
+        if self.fail:
+            raise RuntimeError("watermarking failed")
+        return super()._watermark_audio(data, state)
+
+
+def _audio_stage_pool(
+    client: FakeStageClient,
+    *,
+    output_processor: FakeOutputProcessor | MultimodalOutputProcessor | None = None,
+    watermarker: Watermarker | None = None,
+    strict: bool = True,
+    prom_metrics: OmniPrometheusMetrics | None = None,
+) -> StagePool:
     return StagePool(
         0,
         client,
         output_processor=output_processor,
-        watermarkers={"audio": _OffsetAudioWatermarker()},
-        strict_watermarking=True,
+        watermarkers={"audio": watermarker or _OffsetAudioWatermarker()},
+        strict_watermarking=strict,
+        prom_metrics=prom_metrics,
     )
 
 
@@ -1405,6 +1430,71 @@ def _diffusion_audio_output(request_id: str, sample_rate: int | None) -> OmniReq
         multimodal_output={"audio": torch.zeros(1, 1, 8), "audio_sample_rate": sample_rate},
         final_output_type="audio",
     )
+
+
+async def _llm_audio_pool_with_request(
+    watermarker: Watermarker,
+    *,
+    strict: bool = True,
+    req_id: str,
+    prom_metrics: OmniPrometheusMetrics | None = None,
+) -> StagePool:
+    """Build an LLM audio stage pool with the real output processor, and submit a request to it."""
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False)
+    pool = _audio_stage_pool(
+        _audio_stage_client("llm"),
+        output_processor=processor,
+        watermarker=watermarker,
+        strict=strict,
+        prom_metrics=prom_metrics,
+    )
+    params = SamplingParams(detokenize=False)
+    request = _processed_request(req_id, params)
+    request.external_req_id = req_id
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, request)
+    return pool
+
+
+def _llm_audio_chunk(*, req_id: str, finished: bool) -> OmniEngineCoreOutputs:
+    """Build one audio chunk of a request, which may or may not be the last one."""
+    output = OmniEngineCoreOutput(
+        request_id=req_id,
+        new_token_ids=[1],
+        multimodal_output={"model_outputs": torch.zeros(8), "sr": 24_000},
+        finish_reason=FinishReason.STOP if finished else None,
+    )
+    return OmniEngineCoreOutputs(outputs=[output], timestamp=1.0)
+
+
+def _watermark_counts(model_name: str) -> dict[str, float]:
+    """Get the non-zero audio watermark request counts for a model, by status."""
+    counts = {}
+    for status in WatermarkStatus:
+        labels = {"model_name": model_name, "modality": "audio", "status": status.value}
+        if count := REGISTRY.get_sample_value(metric_defs.WATERMARK_REQUESTS + "_total", labels):
+            counts[status.value] = count
+    return counts
+
+
+async def _start_failing_stream(
+    model_name: str,
+    prom_metrics: OmniPrometheusMetrics,
+    watermarker: _FailingAudioWatermarker,
+    *,
+    strict: bool,
+    req_id: str,
+) -> StagePool:
+    pool = await _llm_audio_pool_with_request(watermarker, strict=strict, req_id=req_id, prom_metrics=prom_metrics)
+
+    # The first chunk is watermarked, and nothing is counted before the request ends
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    assert _watermark_counts(model_name) == {}
+
+    # The second chunk fails. Note that the error output ends the request if strict is True
+    watermarker.fail = True
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    return pool
 
 
 @pytest.mark.asyncio
@@ -1466,6 +1556,284 @@ async def test_strict_watermark_failure_is_request_scoped(orchestrator_factory) 
         assert orchestrator_fixture.thread.is_alive()
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("watermarker_cls", "watermarking", "inc_status"),
+    [
+        (_OffsetAudioWatermarker, None, "watermarked"),
+        (_FailingAudioWatermarker, None, "skipped"),
+        (_OffsetAudioWatermarker, False, "not_watermarked"),
+    ],
+)
+async def test_finished_request_watermark_status_is_counted(
+    orchestrator_factory,
+    request: pytest.FixtureRequest,
+    watermarker_cls: type[Watermarker],
+    watermarking: bool | None,
+    inc_status: str,
+) -> None:
+    """Ensure a finished request is counted by whether its output was watermarked."""
+    # We use this tests's ID as model name to ensure Prometheus metrics don't pollute other tests
+    model_name = request.node.nodeid
+    stage0 = _audio_stage_client("diffusion")
+    pool = _audio_stage_pool(
+        stage0, watermarker=watermarker_cls(), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    orchestrator_fixture = orchestrator_factory([stage0], stage_pools=[pool])
+    req_id = "wm-req"
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id=req_id,
+            prompt={"prompt": "a drum loop"},
+            original_prompt={"prompt": "a drum loop"},
+            sampling_params_list=[OmniDiffusionSamplingParams(watermarking=watermarking)],
+            final_stage_id=0,
+        )
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+        stage0.push_diffusion_output(_diffusion_audio_output(req_id, sample_rate=16_000))
+
+        orchestrator_fixture.output_sync_q.get(timeout=2.0)
+        # Ensure that Audio watermarking metrics are incremented for the correct status
+        assert _watermark_counts(model_name) == {inc_status: 1}
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_diffusion_engine_error_is_counted_as_no_media(request: pytest.FixtureRequest) -> None:
+    """Ensure a diffusion engine error is counted as no media, since it has no output to watermark."""
+    model_name = request.node.nodeid
+    req_id = "error-req"
+    pool = _audio_stage_pool(
+        _audio_stage_client("diffusion"), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    params = OmniDiffusionSamplingParams()
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
+
+    error_output = OmniRequestOutput.from_error(req_id, "This request failed!")
+    await pool.process_diffusion_output(error_output)
+
+    assert _watermark_counts(model_name) == {"no_media": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio", [None, []], ids=["no audio", "empty audio"])
+async def test_diffusion_output_without_audio_is_counted_as_no_media(
+    request: pytest.FixtureRequest, audio: list | None
+) -> None:
+    """Ensure a finished request without audio to watermark is labeled as no_media."""
+    model_name = request.node.nodeid
+    req_id = "no-media-req"
+    pool = _audio_stage_pool(
+        _audio_stage_client("diffusion"), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    params = OmniDiffusionSamplingParams()
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
+
+    # Get a valid audio output, and patch the parametrized bad value over it
+    output = _diffusion_audio_output(req_id, sample_rate=16_000)
+    output.multimodal_output["audio"] = audio
+    await pool.process_diffusion_output(output)
+
+    assert _watermark_counts(model_name) == {"no_media": 1}
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_strict_watermark_increments_skipped(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Ensure a stream whose watermarking fails midway is counted once, as skipped, when it ends."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    watermarker = _FailingAudioWatermarker(fail=False)
+    await _start_failing_stream(model_name, prom_metrics, watermarker, strict=True, req_id=req_id)
+    assert _watermark_counts(model_name) == {"skipped": 1}
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_non_strict_watermark_increments_skipped(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Ensure a stream whose watermarking fails midway is counted once, as skipped, when it ends."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    watermarker = _FailingAudioWatermarker(fail=False)
+    pool = await _start_failing_stream(model_name, prom_metrics, watermarker, strict=False, req_id=req_id)
+
+    # Since the request is not finished, we have no counts yet
+    assert _watermark_counts(model_name) == {}
+    watermarker.fail = False
+    # Even though the final chunk was successful, this is a skip because of earlier failures
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=True))
+    assert _watermark_counts(model_name) == {"skipped": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("audio_chunks", "counts"),
+    [
+        pytest.param(1, {"watermarked": 1}, id="audio then empty chunk"),
+        pytest.param(0, {"no_media": 1}, id="only empty chunk"),
+    ],
+)
+async def test_stream_ending_with_empty_chunk_is_counted_by_its_audio(
+    request: pytest.FixtureRequest, audio_chunks: int, counts: dict[str, float]
+) -> None:
+    """Ensure a stream ending with an empty chunk is counted by whether any of its chunks had audio."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    pool = await _llm_audio_pool_with_request(_OffsetAudioWatermarker(), req_id=req_id, prom_metrics=prom_metrics)
+    for _ in range(audio_chunks):
+        await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+
+    final_chunk = _llm_audio_chunk(req_id=req_id, finished=True)
+    final_chunk.outputs[0].multimodal_output["model_outputs"] = []
+    await pool.process_llm_raw_outputs(0, final_chunk)
+    assert _watermark_counts(model_name) == counts
+
+
+@pytest.mark.asyncio
+async def test_request_aborted_during_watermarking_is_not_counted(request: pytest.FixtureRequest) -> None:
+    """Ensure a request aborted while its output is being watermarked isn't counted as finished."""
+    model_name = request.node.nodeid
+    watermark_started = threading.Event()
+    release_watermark = threading.Event()
+    # Timeout is just to make sure this test doesn't hang the CI if it fails
+    timeout_sec = 5
+    req_id = "abort-req"
+
+    def watermark_output(_request_id, samples, _metadata):
+        # Runs in the watermark worker thread, and blocks until the test releases it
+        watermark_started.set()
+        release_watermark.wait(timeout=timeout_sec)
+        return samples
+
+    watermarker = MagicMock()
+    watermarker.watermark_output.side_effect = watermark_output
+    pool = await _llm_audio_pool_with_request(
+        watermarker, req_id=req_id, prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    processing = asyncio.create_task(pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False)))
+    # Wait until processing is paused mid-watermark, holding the watermark lock, with the req still in the processor
+    assert await asyncio.to_thread(watermark_started.wait, timeout_sec)
+
+    # The abort drops the req from the output processor, but blocks on the watermark lock
+    aborting = asyncio.create_task(pool.abort_requests([req_id]))
+    await _wait_for(lambda: req_id not in pool.output_processor.request_states)
+
+    # Release and ensure the req isn't counted in watermarking metrics due to abort
+    release_watermark.set()
+    await asyncio.gather(processing, aborting)
+    assert _watermark_counts(model_name) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("watermark_failed", "late_counts"),
+    [
+        pytest.param(False, {}),
+        pytest.param(True, {"skipped": 1}),
+    ],
+)
+async def test_output_that_becomes_late_counts_only_watermark_failures(
+    watermark_failed: bool, late_counts: dict[str, int], request: pytest.FixtureRequest
+) -> None:
+    """Check lateness after the watermark worker completes."""
+    model_name = request.node.nodeid
+    req_id = "resumable-req"
+    became_late = threading.Event()
+
+    def watermark_output(_request_id, samples, _metadata):
+        # Runs in the watermark worker thread
+        became_late.set()
+        if watermark_failed:
+            raise ValueError("watermark failed")
+        return samples
+
+    watermarker = MagicMock()
+    watermarker.watermark_output.side_effect = watermark_output
+    pool = await _llm_audio_pool_with_request(
+        watermarker, strict=False, req_id=req_id, prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+
+    await pool.process_llm_raw_outputs(
+        0, _llm_audio_chunk(req_id=req_id, finished=False), late_output=lambda _output: became_late.is_set()
+    )
+    assert _watermark_counts(model_name) == late_counts
+
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == late_counts | {"no_media": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("watermark_failed", "count_all_statuses", "first_period_counts"),
+    [
+        pytest.param(True, True, {"skipped": 1}, id="completed-failure"),
+        pytest.param(True, False, {"skipped": 1}, id="cancelled-failure"),
+        pytest.param(False, False, {}, id="cancelled-success"),
+    ],
+)
+async def test_watermark_period_is_counted_by_its_own_chunks(
+    request: pytest.FixtureRequest,
+    watermark_failed: bool,
+    count_all_statuses: bool,
+    first_period_counts: dict[str, float],
+) -> None:
+    """Count failures even when a long-running request's reply is cancelled."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "resumable-req"
+    watermarker = _FailingAudioWatermarker(fail=watermark_failed)
+    pool = await _llm_audio_pool_with_request(watermarker, strict=False, req_id=req_id, prom_metrics=prom_metrics)
+
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    pool.end_watermark_period([req_id], count_all_statuses=count_all_statuses)
+    assert _watermark_counts(model_name) == first_period_counts
+
+    # Run a successful watermarking and ensure the previous fail count doesn't carry forward too
+    watermarker.fail = False
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == first_period_counts | {"watermarked": 1}
+
+    # A period without output (e.g., a response without audio) doesn't carry forward the previous success either
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == first_period_counts | {"watermarked": 1, "no_media": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "finished", "counts"),
+    [
+        pytest.param(False, True, {"watermarked": 1}),
+        pytest.param(True, False, {"skipped": 1}),
+    ],
+)
+async def test_ended_request_is_not_counted_again_at_watermark_period_end(
+    request: pytest.FixtureRequest, strict: bool, finished: bool, counts: dict[str, float]
+) -> None:
+    """Ensure a request that ended, by finishing or failing strict watermarking, isn't counted again at its period end."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "resumable-req"
+    # Watermarking only fails with strict set here, which ends the request
+    pool = await _llm_audio_pool_with_request(
+        _FailingAudioWatermarker(fail=strict), strict=strict, req_id=req_id, prom_metrics=prom_metrics
+    )
+
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=finished))
+    assert _watermark_counts(model_name) == counts
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == counts
 
 
 @pytest.mark.asyncio
@@ -3579,6 +3947,50 @@ def test_disabled_stage_metrics_preserve_native_usage_and_finish_reason(mocker) 
     assert metrics.stage_stats.total_token == 191
 
 
+def test_stage_metrics_count_prompt_tokens_at_entry_stage(mocker) -> None:
+    processor = mocker.Mock(spec=MultimodalOutputProcessor)
+    processor.pop_native_text_metrics.return_value = {}
+    pool = StagePool(1, [FakeStageClient(stage_type="llm", final_output=True)], output_processor=processor)
+    pool.collect_stage_metrics = False
+    output = OmniRequestOutput(
+        request_id="req-entry-stage",
+        prompt_token_ids=[1, 2],
+        outputs=[
+            CompletionOutput(
+                index=0, text="", token_ids=[3, 4], cumulative_logprob=None, logprobs=None, finish_reason="length"
+            ),
+        ],
+    )
+
+    metrics = pool.build_stage_metrics([output], submit_ts=1.0, request_timestamp=1.0, replica_id=0, entry_stage_id=1)
+
+    assert metrics.num_tokens_in == 2
+    assert metrics.finish_reason == "length"
+
+
+def test_attach_finished_stage_metrics_forwards_entry_stage_id(mocker) -> None:
+    orchestrator = Orchestrator.__new__(Orchestrator)
+    pool = mocker.Mock()
+    built = SimpleNamespace(scheduler_queue_wait_ms=None)
+    pool.build_stage_metrics.return_value = built
+    orchestrator.stage_pools = [None, pool]
+    orchestrator.collect_stage_metrics = False
+    req_state = SimpleNamespace(
+        stage_submit_ts={1: 1.0},
+        stage_submit_perf={},
+        request_timestamp=1.0,
+        sampling_params_list=[None, None],
+        entry_stage_id=1,
+        pipeline_timings={},
+        dispatch_batches={},
+    )
+
+    result = orchestrator._attach_finished_stage_metrics(1, 0, object(), req_state)
+
+    assert result is built
+    assert pool.build_stage_metrics.call_args.kwargs["entry_stage_id"] == 1
+
+
 def test_build_stage_metrics_subtracts_scheduler_queue_wait(mocker) -> None:
     processor = mocker.Mock(spec=MultimodalOutputProcessor)
     processor.pop_native_text_metrics.return_value = {}
@@ -5305,29 +5717,32 @@ def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("resumable", "model_type", "method", "final_stage_id", "async_chunk", "runner", "accepted"),
+    ("resumable", "capable", "method", "final_stage_id", "async_chunk", "runner", "prefix_cache", "accepted"),
     [
-        (True, "qwen3_omni_moe", "dflash", 1, False, "v1", False),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v1", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-scheduler", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-mixed", False),
-        (True, "qwen3_omni_moe", "dflash", 0, False, "v1", True),
-        (False, "qwen3_omni_moe", "dflash", 1, False, "v1", True),
-        (True, "qwen3_omni_moe", None, 1, False, "v1", True),
-        (True, "qwen3_omni_moe", "mtp", 1, False, "v1", True),
-        (True, "other_model", "dflash", 1, False, "v1", True),
+        (True, True, "dflash", 1, False, "orchestrator", False, False),
+        (True, True, "dflash", 1, True, "native", False, True),
+        (True, True, "dflash", 1, True, "native", True, False),
+        (True, True, "dflash", 1, True, "duplex", False, False),
+        (True, True, "dflash", 1, True, "async-scheduling", False, False),
+        (True, True, "dflash", 1, True, "no-receiver", False, False),
+        (True, True, "dflash", 1, True, "undeclared-receiver", False, False),
+        (True, True, "dflash", 0, False, "orchestrator", True, True),
+        (False, True, "dflash", 1, False, "orchestrator", False, True),
+        (True, True, None, 1, False, "orchestrator", False, True),
+        (True, True, "mtp", 1, False, "orchestrator", False, True),
+        (True, False, "dflash", 1, False, "orchestrator", False, True),
     ],
 )
-async def test_qwen3_omni_dflash_resumable_admission(
+async def test_dflash_resumable_speech_admission(
     mocker,
     tmp_path,
     resumable: bool,
-    model_type: str,
+    capable: bool,
     method: str | None,
     final_stage_id: int,
     async_chunk: bool,
     runner: str,
+    prefix_cache: bool,
     accepted: bool,
 ) -> None:
     artifact_dir = tmp_path / "request-artifacts"
@@ -5337,16 +5752,22 @@ async def test_qwen3_omni_dflash_resumable_admission(
         FakeStageClient(),
         stage_vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type=model_type),
-                use_v2_model_runner=runner.startswith("v2"),
-                supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
+                supports_resumable_speech=capable,
+                session_mode="duplex" if runner == "duplex" else "turn",
+                supports_native_mrv2_data_plane=runner != "orchestrator",
                 async_chunk=async_chunk,
             ),
+            scheduler_config=SimpleNamespace(async_scheduling=runner == "async-scheduling"),
+            cache_config=SimpleNamespace(enable_prefix_caching=prefix_cache),
             speculative_config=SimpleNamespace(method=method) if method else None,
         ),
     )
-    downstream_config = (
-        SimpleNamespace(model_config=pool.stage_vllm_config.model_config) if runner == "v2-native" else None
+    downstream_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            supports_resumable_speech=capable and runner != "undeclared-receiver",
+            supports_native_mrv2_data_plane=runner != "orchestrator",
+            async_chunk=async_chunk,
+        )
     )
     output_queue: asyncio.Queue = asyncio.Queue()
     pools = [pool, StagePool(1, FakeStageClient(), stage_vllm_config=downstream_config)]
@@ -5359,6 +5780,8 @@ async def test_qwen3_omni_dflash_resumable_admission(
         async_chunk=async_chunk,
     )
     mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", new_callable=mocker.AsyncMock)
+    if runner == "no-receiver":
+        mocker.patch.object(orchestrator, "_stage_receives_async_chunks", return_value=False)
     dispatch = mocker.patch.object(pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
     await orchestrator._handle_add_request(
         StageSubmissionMessage(
@@ -5386,7 +5809,7 @@ async def test_qwen3_omni_dflash_resumable_admission(
         error = output_queue.get_nowait()
         assert isinstance(error, ErrorMessage)
         assert error.status_code == 400 and error.fatal is False
-        assert "streaming (resumable) input is not supported with Qwen3-Omni DFlash" in error.error
+        assert "streaming (resumable) input is not supported with DFlash" in error.error
         assert "req" not in orchestrator.request_states
         assert pool.get_bound_replica_id("req") is None
         assert not artifact_dir.exists()

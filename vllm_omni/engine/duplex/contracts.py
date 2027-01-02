@@ -155,6 +155,9 @@ class DuplexStagePort(ABC):
     def reject_session(self, reason: str) -> None:
         """Observe admission rejection when the stage port enables placement."""
 
+    def response_done(self, session_id: str, response_status: str | None) -> None:
+        """Observe a session's response ending with `response_status`, after its `response.done` is delivered."""
+
     @property
     @abstractmethod
     def stage_count(self) -> int: ...
@@ -342,6 +345,8 @@ __all__ = [
     "DuplexStageRequestContext",
     "DuplexStageSubmission",
     "DuplexStageSubmissionResult",
+    "DuplexToolCall",
+    "DuplexToolExchange",
     "duplex_data_plane_request_info",
     "duplex_ephemeral_stage_request_id",
     "duplex_turn_id_from_request_id",
@@ -352,6 +357,25 @@ __all__ = [
     "duplex_same_turn_request_ids",
     "duplex_session_id_from_request_id",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class DuplexToolCall:
+    """A function invocation as issued, including its original JSON arguments."""
+
+    call_id: str
+    name: str
+    arguments: str
+    response_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DuplexToolExchange:
+    """One call and its result, carried through response preparation and commit."""
+
+    call: DuplexToolCall
+    output: str
+    source_id: int | None = None
 
 
 class ToolCallAbandonReason(str, Enum):

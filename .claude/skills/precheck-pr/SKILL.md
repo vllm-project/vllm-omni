@@ -1,11 +1,13 @@
 ---
 name: precheck-pr
-description: Check a vLLM-Omni contribution's intent, diff, and evidence before submission. Use before implementation or PR submission, including independent pre-review for AI-authored changes. Reports to the contributor.
+description: Help vLLM-Omni contributors check intent before implementation, validate a branch before submission, or decide when to request review or re-review. Includes independent pre-review for AI-authored changes.
 ---
 
 # PR Pre-Check
 
-Self-review your branch before creating a PR against `vllm-project/vllm-omni`. Two modes: **quick** catches showstoppers, **full** does a thorough maintainer-grade review. Never posts to GitHub; the report is for the contributor's terminal only.
+Self-review your branch or your own PR against `vllm-project/vllm-omni`.
+Report locally to the contributor. For an independent review of someone
+else's change, use [review-pr](../review-pr/SKILL.md).
 
 ## Contributor intent gate
 
@@ -31,13 +33,11 @@ for any missing or materially ambiguous answers and wait before implementing
 or submitting the contribution. Read-only investigation may continue to make
 the questions concrete.
 
-Before submission, verify that the PR description answers all four required
-questions in the [PR template](../../../.github/PULL_REQUEST_TEMPLATE.md),
-or provides public-safe references to the human's explicit answers. Blank
-sections, unchanged placeholders, and agent-written guesses do not satisfy
-the gate. Missing or ambiguous answers block submission and readiness for
-review; ask the human and wait. This is a contributor workflow requirement,
-not a claim that GitHub or CI mechanically enforces the template.
+Before submission, verify that the human contributor has explicitly answered
+all four required questions to the self-review agent, and that the agent has
+recorded the answers and their source in the self-review report. Missing or
+ambiguous answers and agent-written guesses do not satisfy the gate and block
+submission and readiness for review; ask the human and wait.
 
 Once the answers are clear, ask whether achieving the outcome actually needs
 a PR. Prefer an existing capability, configuration change, documentation or
@@ -57,6 +57,10 @@ Keep the answers and their source in the self-review report. Do not copy
 private task conversations into a public issue or PR; share an intent summary
 only within the audience and information-sharing scope the human authorized.
 
+The PR description follows the [PR template](../../../.github/PULL_REQUEST_TEMPLATE.md):
+Purpose, Design, and End-to-end evidence for human readers, and revision,
+validation, AI pre-review, and follow-up details under Details for agents.
+
 ## Mode Selection
 
 | Mode | When | Time |
@@ -64,60 +68,66 @@ only within the audience and information-sharing scope the human authorized.
 | **Quick** | About to push, final sanity check | ~3 min |
 | **Full** | Ready for review, want maintainer-level scan | ~10 min |
 
-Default to quick if unsure. Run full before marking a PR "ready for review."
+Use **full** before marking a PR ready or when the author asks whether
+to request review or re-review. Otherwise default to **quick**.
 
 ## Workflow
 
 ### Step 1: Pin the target and candidate
 
-Set `TARGET_BRANCH` to the PR's target in vllm-project/vllm-omni. Use
-the same target SHA, comparison merge base, and
-candidate head for all precheck steps. If the merge base is unavailable
-in a shallow checkout, fetch enough history to resolve it.
+Record `LOCAL_HEAD_SHA=$(git rev-parse HEAD)`. Select the comparison by task.
+
+- **Before opening a PR**, set `TARGET_BRANCH` to the intended upstream
+  branch (usually `main`) and `HEAD_SHA=$LOCAL_HEAD_SHA`. Skip PR lookup.
+- **Only for an existing PR**, set `PR_NUMBER` and run
+  `gh pr view "$PR_NUMBER" --repo vllm-project/vllm-omni --json baseRefName,headRefOid,title`.
+  Use `baseRefName` as `TARGET_BRANCH` and record `headRefOid` as `PUBLISHED_HEAD_SHA`.
+  - For an outgoing push, use `HEAD_SHA=$LOCAL_HEAD_SHA`.
+  - For review or re-review, use `HEAD_SHA=$PUBLISHED_HEAD_SHA`. If absent
+    locally, fetch `refs/pull/<number>/head` from upstream and verify that
+    `git rev-parse FETCH_HEAD` matches GitHub before fetching the target.
 
 ```bash
-TARGET_BRANCH=main
 git fetch --no-tags https://github.com/vllm-project/vllm-omni.git "$TARGET_BRANCH" &&
 TARGET_SHA=$(git rev-parse FETCH_HEAD) &&
-HEAD_SHA=$(git rev-parse HEAD) &&
 BASE_SHA=$(git merge-base "$TARGET_SHA" "$HEAD_SHA") &&
 git diff --name-only "${BASE_SHA}...${HEAD_SHA}"
 ```
 
+Deepen a shallow checkout if needed. Use this range for every check and
+referenced skill. Read files with `git show "$HEAD_SHA:<path>"` or use a
+clean matching checkout. Match test evidence to that revision. If local
+and published heads differ, label both and keep unpublished work separate.
+
+Before reporting readiness, recheck the target branch and selected head at
+their source. If either moved, refresh the snapshot and affected checks.
+If verification fails, report readiness as unverified and withhold both
+the recommendation and draft. Never substitute local work for a published revision.
+
 ### Step 2: Validate PR Title
 
-Check the most recent commit message (or branch name if no commit yet) against the project convention. Valid prefixes:
-
-| Prefix | Applies to |
-|--------|-----------|
-| `[Bugfix]` | Bug fixes |
-| `[CI/Build]` | Build or CI improvements |
-| `[Doc]` | Documentation changes |
-| `[Model]` | New/improved models (include model name) |
-| `[Frontend]` | Frontend changes (API server, OmniLLM class, etc.) |
-| `[Kernel]` | CUDA/kernel changes |
-| `[Core]` | Core logic changes (OmniProcessor, OmniARScheduler, etc.) |
-| `[Hardware][Vendor]` | Hardware-specific (e.g., `[Hardware][Ascend]`) |
-| `[Misc]` | Other changes (use sparingly) |
-
-✗ if: missing prefix, wrong case (`[bugfix]`), or WIP/Draft in title.
-⚠ if: `[Model]` prefix without the model identifier (e.g., `[Model] Add new model` — should be `[Model] Add <ModelName> ...`).
+Apply the [title checklist](references/checklists.md#all-prs-title-format-check-first)
+to the proposed title for a new PR or the GitHub title for an existing PR.
+Mark a missing title unverified. A commit subject is only a suggestion.
 
 ### Step 3: Categorize the PR
 
 | Diff contains | PR type |
 |---------------|---------|
 | New files under `vllm_omni/model_executor/models/<name>/` | **New Model** |
-| Changes to `vllm_omni/diffusion/` | **Diffusion Model** |
+| Changes to diffusion models, runtime, kernels or effective diffusion settings | **Diffusion Model** |
 | `[Bugfix]` prefix or single-file fix | **Bug Fix** |
-| Perf/benchmark/throughput claims in commit msg or diff | **Performance** |
+| Performance claims in the title, description, commit message or diff | **Performance** |
 | Everything else | **General** |
 
-If multiple rows apply (e.g., a diffusion model is also a new model), union the checklists.
+Combine applicable checklists. A new diffusion model also uses **New Model**.
+An optimization to an existing diffusion path also uses **Performance**.
 
 ### Step 4: Run Checklist
 
-Ask: "Quick mode or full mode?" Then walk the checklist for the detected PR type from [references/checklists.md](references/checklists.md). Each item produces ✓, ✗, or ⚠.
+Use the selected mode to walk the [checklists](references/checklists.md)
+for the detected PR types. Each item produces ✓, ✗, or ⚠.
+For a readiness check, also use the [review readiness questions](references/review-readiness.md).
 
 For [new user-facing performance optimizations](../../../docs/contributing/README.md#new-user-facing-performance-optimizations),
 check the effective default, fallback conditions, opt-in instructions and
@@ -128,11 +138,21 @@ trade-offs where applicable, and the baseline for any reported results.
 Use the candidate head's existing module and feature pages; update an affected
 active contract in the same PR. Check user guides and examples when public
 configuration, defaults, or supported behavior changes. Treat draft invariants
-as review questions, not automatic blockers. In the PR description, summarize
+as review questions, not automatic blockers. In the PR description, put
 before/after behavior, the affected documentation (or why it is unchanged),
-and the supporting regression evidence. Report checks not run explicitly.
+and the supporting regression evidence under Purpose and End-to-end evidence.
+Documentation-only changes may omit End-to-end evidence only when they do
+not introduce or change a user-facing behavior claim. New or changed
+performance and hardware support claims still need evidence, including in
+recipes. Put lint and other validation checks under Details for agents; do not
+present them as end-to-end evidence. Report checks not run explicitly under
+Details for agents.
 
 **Also run the Code-Quality sweep on every PR**, regardless of type or mode: the five diff-scoped checks in [references/code-quality.md](references/code-quality.md) — kwargs fragility, broad-except swallow, `Any`/wrong type hints, hot-path `.clone()`/`deepcopy`, and event-loop blocking — plus the advisory conventions (log level, structured logging, synchronization, cleanup, dependencies, naming) in [checklists.md](references/checklists.md). These count only lines the PR *adds* — the pre-existing backlog across the repo is out of scope.
+
+In both modes, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md)
+on every production diff. For each gap, report the consumer and consequence.
+Block broken contracts and warn on avoidable coupling with safe behavior.
 
 **Also run the Examples-Policy check on every PR** using [references/examples-policy.md](references/examples-policy.md). Inspect only Python paths introduced by the diff. Treat a new model-, checkpoint-, vendor-, or family-specific Python example as blocking; do not report pre-existing example debt.
 
@@ -164,10 +184,14 @@ Rescore if either SHA or any material claim or evidence changes. When no
 subagent is available, keep submission pending and report the blocker.
 This step applies in both modes.
 
-Include the score, reviewed base and head, and material validation gaps in the PR
-description. Existing human review, evidence, and CI requirements apply.
+Include the score, reviewed base and head, and material validation gaps in
+the Details for agents section of the PR description. Existing human review,
+evidence, and CI requirements apply.
 
 ### Step 6: Print Report
+
+For readiness checks with a verified snapshot, lead with the recommendation
+and include a local [author self-review draft](references/review-readiness.md#author-self-review-draft).
 
 ```
 Pre-check report for <branch>
@@ -179,6 +203,7 @@ Pre-check report for <branch>
   ─────────────────  ──────
   PR title format    ✓
   Code quality       ⚠ 1 broad except, 2 Any hints
+  Boundaries         ✗ preset ignores explicit decoder opt-out
   Examples policy    ✗ new model-specific Python example
   Simplification     ⚠ helper duplicates an existing owner
   PR desc integrity  ✓
@@ -188,7 +213,7 @@ Pre-check report for <branch>
   Benchmark          ✗ missing software versions
   Independent review <score and head | pending | human-authored PR>
 
-  Verdict: 1 blocking | 2 warnings | recommend fixing ✗ before PR
+  Verdict: 3 blocking dimensions | 3 dimensions with warnings | fix ✗ before PR
 ```
 
 **Severity:**

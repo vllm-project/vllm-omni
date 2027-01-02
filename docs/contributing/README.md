@@ -19,7 +19,7 @@ source .venv/bin/activate
 vLLM-Omni is quickly evolving, please see the [installation guide](../getting_started/installation/README.md) for details. It's recommended to build from source to provide the latest development environment.
 
 !!! tip
-    This source checkout requires Python 3.11 to 3.14, matching vLLM 0.35. We recommend developing with Python 3.12 to match our CI environment.
+    This source checkout requires Python 3.11 to 3.14, matching vLLM 0.36. We recommend developing with Python 3.12 to match our CI environment.
 
 ### Adding a new model to vLLM-Omni
 
@@ -75,6 +75,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | runs |
 | `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual workflow or `pre-commit run --hook-stage manual mypy-3.12` |
 | `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | runs |
+| `check-runtime` | Checks new eager debug conversions and silent broad exception handlers in `vllm_omni/` | runs |
 | `check-test` | New direct test-case imports and selected module-level process launches | runs |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
 | `shellcheck` | `*.sh` quoting / undefined vars | runs |
@@ -89,6 +90,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
 | `check-buildkite` | Buildkite schema, CUDA step dependencies and hardware limits, and source dependency registry references | runs |
+| `check-environment-variables` | Statically resolvable `os.getenv` / `os.environ` accesses in `vllm_omni/` are classified in `environment_variable_inventory.py`, transitional rows remain referenced, and `PUBLIC_OMNI` variables are documented | runs |
 
 CUDA Ready and Merge jobs must not newly target B200 through a hardware
 preset or inferred pytest markers. Outside AMD's separate pipeline flow, new
@@ -104,6 +106,16 @@ LingBot-World, or MiniCPM. This also applies to explicit paths passed to
 
 `check-mark` requires each test item to select at most one of L4 and H100.
 Use separate pytest parameters when the same test needs coverage on both GPUs.
+
+`check-runtime` flags direct `.item()`, `.cpu()` and `.tolist()` calls in
+debug log arguments, including f-strings. Guard the call with
+`if logger.isEnabledFor(logging.DEBUG):` on the same logger. Passing a
+conversion as a separate formatting argument still evaluates it eagerly.
+
+In `__init__`, `__post_init__`, `from_config`, `validate`, `validate_config`,
+`load_model`, `load_weights` and `forward`, the hook also flags broad
+exception handlers whose only action is `pass`, `continue`, `return` or
+`return None`. Catch a specific exception or make the failure observable.
 
 The API hook also checks new calls at specific shared entry points. Pass
 `trust_remote_code` from the caller in the config factory, construct connectors
@@ -302,7 +314,7 @@ If your coding agent discovers repository skills automatically, ask it to use th
 | Diagnose or optimize diffusion performance | [`diffusion-perf-opt`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/diffusion-perf-opt/SKILL.md) |
 | Upgrade an NPU model runner | [`vllm-omni-npu-model-runner-upgrade`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/vllm-omni-npu-upgrade/SKILL.md) |
 | Add a regression test, choose L1-L4 coverage, or wire Buildkite | [`vllm-omni-test`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/vllm-omni-test/SKILL.md) |
-| Self-check a branch before opening a pull request | [`precheck-pr`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) |
+| Self-check a branch before opening a PR or asking for review | [`precheck-pr`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) |
 | Perform a maintainer or reviewer review of an existing pull request or local branch | [`review-pr`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/review-pr/SKILL.md) |
 
 Use the following workflow when collaborating with a coding agent:
@@ -420,6 +432,15 @@ The skill offers two modes:
 - **Full (~10 min):** thorough maintainer-grade review — dead code scan, copy-paste detection, import hygiene
 
 The precheck covers five PR types: Bug Fix, Performance, New Model, Diffusion Model, and General. Each type has a tailored checklist that validates evidence quality (repro steps, A/B benchmarks, registry entries, etc.). See the [precheck-pr skill](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) for the full checklist.
+
+Before asking a maintainer to review your work, try this prompt in your checkout.
+
+```text
+Use precheck-pr to check whether my branch is ready for review.
+What should I fix or verify first? What needs a maintainer's decision?
+If this PR has prior feedback, check what the current revision addresses.
+Draft a short English self-review for me to verify. Keep it local.
+```
 
 ### Local Test
 

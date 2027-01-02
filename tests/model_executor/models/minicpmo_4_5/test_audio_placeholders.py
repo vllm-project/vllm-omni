@@ -86,7 +86,7 @@ def _processing_info(processor: _FakeProcessor, pool_step: int = POOL_STEP) -> M
     info.ctx = SimpleNamespace(
         tokenizer=tokenizer,
         get_tokenizer=lambda: tokenizer,
-        get_hf_config=lambda: SimpleNamespace(audio_pool_step=pool_step),
+        get_hf_config=lambda: SimpleNamespace(audio_pool_step=pool_step, hidden_size=8),
         get_hf_processor=lambda **kwargs: processor,
     )
     return info
@@ -146,3 +146,55 @@ def test_audio_placeholders_follow_checkpoint_pool_step(
 
 def test_minicpmo_4_5_pool_step_defaults_to_checkpoint_value() -> None:
     assert MiniCPMOConfig().audio_pool_step == 5
+
+
+@pytest.fixture
+def processor_5_5(mocker):
+    pytest.importorskip("vllm.model_executor.models.minicpmo5_5", exc_type=ModuleNotFoundError)
+    from vllm.model_executor.models.minicpmv4_7 import MiniCPMV4_7MultiModalProcessor
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55ProcessingInfo, MiniCPMO55Processor
+
+    mocker.patch.object(MiniCPMV4_7MultiModalProcessor, "_get_prompt_updates", return_value=[])
+    info = object.__new__(MiniCPMO55ProcessingInfo)
+    processor = _FakeProcessor()
+    processor.pool_step = POOL_STEP
+    info.ctx = _processing_info(processor).ctx
+    mocker.patch.object(info, "get_hf_processor", return_value=processor)
+    proc = object.__new__(MiniCPMO55Processor)
+    proc.info = info
+    return proc
+
+
+def test_5_5_audio_embeddings_keep_checkpoint_pooling_and_row_count(processor_5_5) -> None:
+    parser = processor_5_5.info.get_data_parser()
+    items = parser.parse_mm_data({"audio": {"audio_embeds": torch.zeros(1, EMBEDS_PER_SECOND, 8)}})
+    assert items["audio"].modality == "audio"
+    (update,) = processor_5_5._get_prompt_updates(items, {}, {})
+    assert update.content(0).full == "<unk>" * EMBEDS_PER_SECOND
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, "<|audio_start|>" + "<unk>" * 50 + "<|audio_end|>"),
+        ({"chunk_input": False}, "<|audio_start|>" + "<unk>" * 50 + "<|audio_end|>"),
+        ({"chunk_input": True}, ("<|audio_start|>" + "<unk>" * 25 + "<|audio_end|>") * 2),
+        ({"chunk_input": True, "live_duplex_unit": True}, "<unk>" * 50),
+    ],
+    ids=["default", "whole-clip", "per-second", "live"],
+)
+def test_5_5_turn_audio_chunk_boundaries(processor_5_5, mocker, options, expected) -> None:
+    from vllm.multimodal.parse import AudioProcessorItems
+
+    def placeholder(audio_len, *, chunk_input):
+        assert audio_len == 32_000
+        chunks = 2 if chunk_input else 1
+        return ("<|audio_start|>" + "<unk>" * (50 // chunks) + "<|audio_end|>") * chunks
+
+    info = processor_5_5.info
+    mocker.patch.object(info, "get_model_version", return_value=(5, 5))
+    mocker.patch.object(info, "get_audio_placeholder", side_effect=placeholder)
+    items = MultiModalDataItems({"audio": AudioProcessorItems([torch.zeros(32_000)])})
+    (update,) = processor_5_5._get_prompt_updates(items, options, {})
+    assert update.content(0).full == expected
