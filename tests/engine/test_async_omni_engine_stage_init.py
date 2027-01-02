@@ -3338,3 +3338,44 @@ def test_colocated_diffusion_scopes_devices(monkeypatch, fail):
         assert result is client
     assert os.environ[env_var] == "0,1"
     assert not lock.locked()
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+def test_stage_runtime_env_applies_while_building_vllm_config(monkeypatch, mocker, fail):
+    from vllm_omni.config.omni_config import VllmOmniARStageConfig
+    from vllm_omni.engine import stage_runtime as runtime_module
+
+    key = "VLLM_USE_BREAKABLE_CUDAGRAPH"
+    monkeypatch.setenv(key, "0")
+    stages = [
+        VllmOmniARStageConfig(stage_pipeline_config=StagePipelineConfig(stage_id=i, model_stage="ar")) for i in range(2)
+    ]
+    stages[0].runtime_config.env = {key: "1"}
+    stages[1].runtime_config.env = None
+    runtime = StageRuntime(
+        stage_configs=stages,
+        model="dummy-model",
+        config_path="dummy-config",
+        stage_init_timeout=1,
+        async_chunk=False,
+    )
+    mocker.patch.object(runtime_module, "get_stage_connector_spec", return_value={})
+    mocker.patch.object(runtime_module, "resolve_omni_kv_config_for_stage", return_value=(None, None, None))
+    mocker.patch.object(runtime_module, "build_engine_args_dict_from_omni_stage_config", return_value={})
+    observed = []
+
+    def build_config(stage, *_args, **_kwargs):
+        observed.append((stage.stage_id, os.environ.get(key)))
+        if fail:
+            raise RuntimeError("config failed")
+        return None, object
+
+    mocker.patch.object(runtime_module, "build_vllm_config", side_effect=build_config)
+    if fail:
+        with pytest.raises(RuntimeError, match="config failed"):
+            runtime._build_logical_stage_init_plans(None, [1, 1], {})
+        assert observed == [(0, "1")]
+    else:
+        runtime._build_logical_stage_init_plans(None, [1, 1], {})
+        assert observed == [(0, "1"), (1, "0")]
+    assert os.environ[key] == "0"

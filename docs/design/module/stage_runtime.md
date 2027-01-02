@@ -81,7 +81,9 @@ Local EngineCore initialization and multi-API serving use
 `StageRuntime.launch_stage_engines()` as their common launch
 entry. It resolves plans when not supplied by the runtime's device-group
 scheduler, coordinates device locks and environment overlays, starts engines,
-and rolls back resources on startup or attachment failure. Single-API clients
+and rolls back resources on startup or attachment failure. Stage runtime
+environment overrides also apply while building the stage's vLLM configuration
+and are restored after configuration construction. Single-API clients
 attach locally after readiness and take ownership of the engine resources;
 there is no additional API subprocess. Diffusion and remote attachment retain
 their backend-specific initialization.
