@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import random
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from functools import cache
@@ -562,6 +563,10 @@ def _maybe_enable_tf32() -> None:
 class _OmniVoiceCUDAGraphForward:
     """Pre-captures CUDA graphs for predefined sequence-length buckets.
 
+    The owning :class:`OmniVoiceGenerator` stores this wrapper, so ``_gen``
+    is held as a weak reference proxy to break the reference cycle and ensure
+    dropping the generator releases captured CUDA graphs without cyclic GC.
+
     Memory layout: all graphs share a single per-instance pool handle, which
     isolates OmniVoice CUDA memory from other vllm modules.  Sequential replay
     (one step at a time) means pool sharing is safe.
@@ -572,7 +577,7 @@ class _OmniVoiceCUDAGraphForward:
     _LAZY_CAPTURE_ALIGNMENT = 128
 
     def __init__(self, generator: OmniVoiceGenerator, capture_sizes: list[int]) -> None:
-        self._gen = generator
+        self._gen = weakref.proxy(generator)
         self.capture_batch_sizes = self._derive_capture_batch_size()
         self.capture_bucket_sizes_by_batch = self._derive_capture_bucket_sizes(capture_sizes)
         self._graphs: dict[tuple[int, int], dict] = {}
