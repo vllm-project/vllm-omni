@@ -56,12 +56,17 @@ def test_decoder_graph_only_arms_on_declined_native_blocks(native, drain, eligib
     assert (owner.pending is hidden) is (not enforce_eager and fallback)
 
 
-def test_decoder_graph_snapshot_oom_disables_only_the_bound_view(monkeypatch, mocker):
+@pytest.mark.parametrize("snapshot", ["kv", "embeddings"])
+def test_decoder_graph_snapshot_oom_disables_only_the_bound_view(monkeypatch, mocker, snapshot):
     owner = talker_backbone.NativeTalkerGraphs()
     inputs, positions = torch.ones(1, 3), torch.zeros(1)
     context = SimpleNamespace(attn_metadata={})
-    snapshot = mocker.Mock(side_effect=torch.OutOfMemoryError("KV snapshot"))
-    bucket = talker_backbone._BackboneBucket(inputs, context.attn_metadata, SimpleNamespace(snapshot=snapshot))
+    cache = torch.arange(8, dtype=torch.float32).reshape(1, 1, 2, 4)
+    original_inputs, original_cache = inputs.clone(), cache.clone()
+    transaction = talker_backbone.FlashAttentionKVTransaction({"layer": cache}, {"layer": torch.tensor([0])})
+    target, method = (transaction, "snapshot") if snapshot == "kv" else (inputs, "clone")
+    allocation = mocker.patch.object(target, method, side_effect=torch.OutOfMemoryError(snapshot))
+    bucket = talker_backbone._BackboneBucket(inputs, context.attn_metadata, transaction)
     owner.current = bucket
     monkeypatch.setattr(talker_backbone, "get_forward_context", lambda: context)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -70,14 +75,17 @@ def test_decoder_graph_snapshot_oom_disables_only_the_bound_view(monkeypatch, mo
     assert owner.forward(model, positions, inputs) is None
     assert bucket.failed
     assert owner.forward(model, positions, inputs) is None
-    snapshot.assert_called_once_with()
+    allocation.assert_called_once_with()
     model.assert_not_called()
+    torch.testing.assert_close(inputs, original_inputs)
+    torch.testing.assert_close(cache, original_cache)
 
 
 @pytest.mark.parametrize("fail_call", [1, 2], ids=["warmup", "capture"])
 def test_decoder_graph_failure_restores_written_kv_and_preserves_other_views(monkeypatch, mocker, fail_call):
     owner = talker_backbone.NativeTalkerGraphs()
     inputs, positions = torch.ones(1, 3), torch.zeros(1)
+    original_inputs = inputs.clone()
     cache = torch.arange(8, dtype=torch.float32).reshape(1, 1, 2, 4)
     original = cache.clone()
     context = SimpleNamespace(attn_metadata={})
@@ -100,6 +108,8 @@ def test_decoder_graph_failure_restores_written_kv_and_preserves_other_views(mon
         nonlocal calls
         calls += 1
         torch.testing.assert_close(cache, original)
+        torch.testing.assert_close(kwargs["inputs_embeds"], original_inputs)
+        kwargs["inputs_embeds"].add_(1)
         cache[:, :, 0].fill_(42)
         if calls == fail_call:
             raise RuntimeError("injected forward failure")
@@ -108,6 +118,7 @@ def test_decoder_graph_failure_restores_written_kv_and_preserves_other_views(mon
     assert owner.forward(failing_forward, positions, inputs) is None
     assert bucket.failed and calls == fail_call
     torch.testing.assert_close(cache, original)
+    torch.testing.assert_close(inputs, original_inputs)
     assert owner.forward(failing_forward, positions, inputs) is None
     assert calls == fail_call
 

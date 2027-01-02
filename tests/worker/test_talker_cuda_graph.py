@@ -368,6 +368,48 @@ def _check_metadata_groups(device):
     assert begin(True, 4) is shared
 
 
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_talker_first_replay_uses_original_embeddings_after_inplace_warmup():
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionMetadata
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.talker_backbone import NativeTalkerGraphs
+
+    owner = NativeTalkerGraphs()
+    cache = torch.zeros(2, 1, 1, 4, device="cuda")
+    layer = SimpleNamespace(kv_cache=cache, attn_backend=FlashAttentionBackend)
+    slots = torch.arange(2, device="cuda")
+    info = FlashAttentionMetadata(
+        num_actual_tokens=2,
+        max_query_len=1,
+        query_start_loc=torch.arange(3, dtype=torch.int32, device="cuda"),
+        max_seq_len=1,
+        seq_lens=torch.ones(2, dtype=torch.int32, device="cuda"),
+        block_table=slots.int()[:, None],
+        slot_mapping=slots,
+    )
+    context = ForwardContext(
+        no_compile_layers={"layer": layer}, attn_metadata={"layer": info}, slot_mapping={"layer": slots}
+    )
+    inputs = torch.ones(2, 4, device="cuda")
+    positions = torch.zeros(2, device="cuda", dtype=torch.long)
+
+    def decoder(*, inputs_embeds, **kwargs):
+        inputs_embeds.add_(1)
+        cache.view_as(inputs_embeds).add_(inputs_embeds)
+        return inputs_embeds.clone()
+
+    with override_forward_context(context):
+        owner.bind(inputs)
+        for seed in (1, 7):
+            inputs.fill_(seed)
+            cache.zero_()
+            result = owner.forward(decoder, positions, inputs)
+            expected = torch.full_like(inputs, seed + 1)
+            torch.testing.assert_close(result, expected)
+            torch.testing.assert_close(cache.view_as(inputs), expected)
+
+
 @pytest.mark.cpu
 def test_narrow_metadata_group_refresh_and_cache_reuse_cpu():
     _check_metadata_groups("cpu")

@@ -88,15 +88,21 @@ class NativeTalkerGraphs:
 
         try:
             saved = bucket.transaction.snapshot()
+            initial_embeddings = embeddings.clone()
         except torch.OutOfMemoryError:
             bucket.failed = True
-            logger.warning("Insufficient memory for the Talker KV snapshot; using eager execution for this view")
+            logger.warning("Insufficient memory for the Talker snapshot; using eager execution for this view")
             return None
         except ValueError:
             bucket.failed = True
             return None
+
+        def restore(state: dict[str, torch.Tensor]) -> None:
+            embeddings.copy_(initial_embeddings)
+            bucket.transaction.restore(state)
+
         try:
-            graph, output = capture_after_warmup(embeddings.device, backbone, bucket.transaction.restore, saved)
+            graph, output = capture_after_warmup(embeddings.device, backbone, restore, saved)
         except (RuntimeError, ValueError):
             bucket.failed = True
             logger.warning(
@@ -104,7 +110,7 @@ class NativeTalkerGraphs:
             )
             return None
         finally:
-            bucket.transaction.restore(saved)
+            restore(saved)
         bucket.graph, bucket.positions, bucket.output = graph, positions, output
         logger.info("Captured native Talker decoder graph for %d rows", len(positions))
         graph.replay()
