@@ -1,0 +1,7 @@
+base_config: ../../vllm_omni/deploy/minicpmo_5_5.yaml
+
+stages:
+  - stage_id: 0
+    engine_args:
+      hf_overrides:
+        duplex_audio_encoder_cuda_graph_cache_buckets: [250, 500, 750, 900, 950]
