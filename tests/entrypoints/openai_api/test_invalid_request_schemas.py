@@ -250,6 +250,26 @@ def test_schema_omni_sleep_wakeup_invalid_requests(
     _assert_bad_request(response, err_message)
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("size", "0x0"),
+        ("size", "0x720"),
+        ("size", "1280x0"),
+        ("output_size", "1280x0"),
+        ("size", f"{2**63}x720"),
+        ("seconds", str(2**63)),
+        pytest.param("seconds", "1" + "0" * 309, id="seconds-float-overflow"),
+    ],
+)
+def test_schema_rejects_out_of_range_video_fields(client: TestClient, endpoint: str, field: str, value: str) -> None:
+    response = client.post(endpoint, data={"prompt": "a cat", field: value})
+
+    _assert_bad_request(response, (field, "value_error"))
+    assert response.json()["error"]["param"] == f"body.{field}"
+
+
 @pytest.mark.parametrize(
     "form_extra, err_message",
     [

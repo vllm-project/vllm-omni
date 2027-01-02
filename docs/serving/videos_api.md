@@ -61,8 +61,8 @@ Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
 | ----------- | ------ | --------- | ------------- |
 | `prompt` | string | **required** | Text prompt for video generation |
 | `model` | string | server's model | Optional model name |
-| `seconds` | string | null | Requested clip duration in seconds |
-| `size` | string | null | Requested output size in `WIDTHxHEIGHT` format |
+| `seconds` | string | null | Clip duration in whole seconds (positive signed 64-bit integer). When duration and FPS determine the frame count, the result must also fit in a positive signed 64-bit integer. Model-specific limits still apply. |
+| `size` | string | null | Requested output size in `WIDTHxHEIGHT` format. Each dimension must be a positive signed 64-bit integer. |
 | `user` | string | null | Optional user identifier |
 
 #### vLLM-Omni extension fields
@@ -81,7 +81,7 @@ Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
 | `video_reference` | string | null | JSON-encoded reference video payload; do not combine with `input_reference` or `image_reference` |
 | `audio_reference` | string | null | JSON-encoded audio reference for speech-to-video: `{"audio_url": "..."}` — supports HTTP(s) URLs or base64 data URLs |
 | `source_video` | file | null | Source for MiniMax H3 or MAGI-2 latent editing, or H3 IC refinement (`.mp4` or `.mov`, up to 512 MiB) |
-| `output_size` | string | 2560x1440 | [Regenerate IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) delivery dimensions. Use `size` for the input canvas. |
+| `output_size` | string | 2560x1440 | [Regenerate IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) delivery dimensions, with the same format and bounds as `size`. Use `size` for the input canvas. |
 | `source_audio` | file | null | Optional source audio for MiniMax H3 or MAGI-2 latent editing (`.wav` or `.mp3`, up to 512 MiB) |
 | `video_noise_mask` | file | null | MiniMax H3 or MAGI-2 video mask in UTF-8 JSON. `0` preserves and `1` regenerates a token |
 | `audio_noise_mask` | file | null | MiniMax H3 or MAGI-2 audio mask in UTF-8 JSON. `0` preserves and `1` regenerates a token |
