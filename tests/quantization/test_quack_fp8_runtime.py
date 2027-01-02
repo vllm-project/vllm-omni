@@ -17,6 +17,41 @@ from vllm_omni.quantization import quack_fp8
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize(("setting", "expected"), [(None, True), (False, False)])
+def test_diffusion_worker_scopes_quack_autotune(monkeypatch, setting, expected):
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+
+    gemm = Mock()
+    monkeypatch.setattr(quack_fp8, "_gemm_interface", SimpleNamespace(gemm=gemm))
+    a, scale = torch.ones(1, 1), torch.ones(1)
+
+    def run_gemm(*_args, **_kwargs):
+        quack_fp8.quack_scaled_fp8_mm(a, a, scale, scale, torch.float32)
+        return SimpleNamespace(get_request_output=lambda _rid: None)
+
+    od_config = SimpleNamespace(diffusion_quack_autotune=setting)
+    worker = object.__new__(DiffusionWorker)
+    worker.od_config = od_config
+    worker.rank = 0
+    worker.lora_manager = None
+    worker._flashinfer_autotune_on = False
+    worker._step_lora_state = {}
+    worker.model_runner = SimpleNamespace(
+        execute_model=run_gemm,
+        execute_model_batch=run_gemm,
+        execute_stepwise=run_gemm,
+    )
+    sched = SimpleNamespace(finished_req_ids=[], scheduled_new_reqs=[], scheduled_request_ids=[])
+
+    worker.execute_model(SimpleNamespace(), od_config)
+    worker.execute_model_batch(sched, od_config)
+    worker.execute_stepwise(sched)
+
+    assert [call.kwargs["tuned"] for call in gemm.call_args_list] == [expected, expected, expected]
+    quack_fp8.quack_scaled_fp8_mm(a, a, scale, scale, torch.float32)
+    assert gemm.call_args.kwargs["tuned"] is True
+
+
 def test_compile_pool_checks_daemon_at_tuning_time(monkeypatch):
     process = SimpleNamespace(daemon=False)
     compiler_pool = object()
