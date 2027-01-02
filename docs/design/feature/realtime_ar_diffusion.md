@@ -214,8 +214,11 @@ block: the opening pixel frame is followed by four zero pixel frames per later
 latent frame. It retains one current condition block, with separate committed
 and in-flight encoder histories so a failed block cannot overwrite committed
 context. The state reservation includes both encoder histories, derived from
-the encoder's convolution input grids, and the streaming decoder cache. These
-caches are released through the same close/reset hooks. Condition encoding
+the encoder's convolution input grids, and the streaming decoder cache.
+Once two successive encoder histories match exactly, the pipeline reuses the
+fixed condition. Committing that block releases the encoder history. The
+startup budget still covers both histories before convergence. Close and
+reset release any remaining session state. Condition encoding
 currently requires the unpatched, non-tiled Wan encoder path; the existing
 decoder's tiling fallback remains independent. Real-weight GPU parity with a
 full-horizon encode still requires validation because the pointwise posterior
