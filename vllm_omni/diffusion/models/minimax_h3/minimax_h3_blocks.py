@@ -800,6 +800,10 @@ class MiniMaxH3AdalnProj(nn.Module):
             return super()._apply(fn, recurse=recurse)
 
         def keep_on_host(tensor):
+            if not tensor.is_meta and tensor.device.type == "cpu" and tensor.numel() > 0:
+                probe = fn(tensor.new_empty((0,) * tensor.ndim))
+                if not probe.is_meta and probe.device.type != "cpu":
+                    return tensor if probe.dtype == tensor.dtype else tensor.to(dtype=probe.dtype)
             result = fn(tensor)
             return result if result.is_meta else result.cpu()
 
