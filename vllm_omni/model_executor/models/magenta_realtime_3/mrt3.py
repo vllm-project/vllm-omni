@@ -209,7 +209,7 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         graph.replay()
         return outputs
 
-    def create_mrv2_model_state(
+    def create_model_state(
         self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
     ) -> MagentaRT3ModelState:
         from .model_state import MagentaRT3ModelState

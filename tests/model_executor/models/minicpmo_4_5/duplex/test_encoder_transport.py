@@ -239,7 +239,7 @@ def test_on_requests_finished_completes_local_cleanup_when_encoder_release_fails
     model._minicpmo45_duplex_request_sessions = {"req-1": "s1", "req-2": "s2"}
     model._action_capture_producer = Mock()
     model._minicpmo45_force_listen_applied_segments = {("req-1", 0), ("req-keep", 0)}
-    model._mrv2_duplex_sampler = Mock()
+    model._duplex_sampler = Mock()
     model.model = Mock()
 
     model.on_requests_finished(["req-1", "req-2"])
@@ -248,7 +248,7 @@ def test_on_requests_finished_completes_local_cleanup_when_encoder_release_fails
     assert helper.sessions == {}
     model._action_capture_producer.forget_sessions.assert_called_once_with({"s1", "s2"})
     assert model._minicpmo45_force_listen_applied_segments == {("req-keep", 0)}
-    model._mrv2_duplex_sampler.forget_requests.assert_called_once_with(["req-1", "req-2"])
+    model._duplex_sampler.forget_requests.assert_called_once_with(["req-1", "req-2"])
     model.model.on_requests_finished.assert_called_once_with(["req-1", "req-2"])
     assert set(released) == {"s1", "s2"}
 

@@ -235,9 +235,10 @@ def _module_scope_imported_modules(path: Path) -> list[str]:
 
 def test_prefix_cache_package_has_no_module_scope_vllm_import():
     """This package must import without vllm. See the package docstring."""
-    pkg = Path(__file__).resolve().parents[2] / "vllm_omni" / "core" / "prefix_cache"
+    core = Path(__file__).resolve().parents[2] / "vllm_omni" / "core"
+    paths = [*sorted((core / "prefix_cache").glob("*.py")), core / "model_capabilities.py"]
     leaked: list[str] = []
-    for path in sorted(pkg.glob("*.py")):
+    for path in paths:
         for mod in _module_scope_imported_modules(path):
             if mod == "vllm" or mod.startswith("vllm."):
                 leaked.append(f"{path.name}: {mod}")

@@ -12,6 +12,8 @@ from typing import Any, NamedTuple, TypeAlias
 
 import torch
 
+from vllm_omni.core.model_capabilities import get_model_capability
+
 # Four identities (still str/int at runtime, not interchangeable):
 #   TensorName  which cached tensor (hidden / mm), not a prefix hash
 #   ReqId       vLLM request id
@@ -180,6 +182,13 @@ class ModelCachePolicy:
     def skip_immediate_mm(self, key: TensorName) -> bool:
         """Immediate on-device clone must not take hidden or deferred keys from mm."""
         return is_hidden_key(key) or key in self.deferred_keys
+
+    @classmethod
+    def for_stage(cls, model: object) -> "ModelCachePolicy":
+        """Only stages with mergeable, token-aligned outputs can replay them."""
+        if not get_model_capability(model, "supports_prefix_cache_outputs"):
+            return cls(needs_full_hidden_states=False, native_kv_cache_only=True)
+        return cls.from_model(model)
 
     @classmethod
     def from_model(cls, model: Any) -> "ModelCachePolicy":

@@ -129,18 +129,29 @@ def test_required_members_covers_the_protocol():
     assert declared - {"supports_multi_frame_decode"} == set(_REQUIRED_MULTI_FRAME_MEMBERS)
 
 
+def test_kstep_hooks_are_only_required_for_the_kstep_loop():
+    assert supports_multi_frame_decode(_Model())
+    assert supports_multi_frame_decode(_Model(), require_kstep_hooks=False, mrv2=False)
+    with pytest.raises(TypeError, match="prepare_kstep_inputs"):
+        supports_multi_frame_decode(_Model(), require_kstep_hooks=True)
+    with pytest.raises(TypeError, match="prepare_kstep_inputs"):
+        supports_multi_frame_decode(_Model(), mrv2=True)
+    with pytest.raises(ValueError, match="Conflicting values for require_kstep_hooks"):
+        supports_multi_frame_decode(_Model(), require_kstep_hooks=False, mrv2=True)
+    with pytest.raises(ValueError, match="Conflicting values for require_kstep_hooks"):
+        supports_multi_frame_decode(_Model(), require_kstep_hooks=True, mrv2=False)
+
+
 def test_required_mrv2_members_cover_the_protocol():
     from vllm_omni.model_executor.models.interfaces import (
-        _REQUIRED_MRV2_MULTI_FRAME_MEMBERS,
-        SupportsMRv2MultiFrameDecode,
+        _REQUIRED_KSTEP_MEMBERS,
+        SupportsKStepDecode,
     )
 
     declared = {
-        name
-        for name in (*vars(SupportsMRv2MultiFrameDecode), *SupportsMRv2MultiFrameDecode.__annotations__)
-        if not name.startswith("_")
+        name for name in (*vars(SupportsKStepDecode), *SupportsKStepDecode.__annotations__) if not name.startswith("_")
     }
-    assert declared == set(_REQUIRED_MRV2_MULTI_FRAME_MEMBERS)
+    assert declared == set(_REQUIRED_KSTEP_MEMBERS)
 
 
 def test_flag_on_without_members_raises_and_names_them():
@@ -174,4 +185,4 @@ def test_request_key_matches_runner_identity(info, row, expected):
 @pytest.mark.parametrize(("k_frames", "identity"), [(0, True), (1, True), (8, False)])
 def test_mrv2_decode_preprocess_identity(k_frames, identity):
     # K-step rows must re-embed the previous real codec frame, not placeholders.
-    assert _talker(k_frames).mrv2_decode_preprocess_is_identity is identity
+    assert _talker(k_frames).decode_preprocess_is_identity is identity

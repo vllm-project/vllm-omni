@@ -42,7 +42,7 @@ from tests.model_executor.models.chatterbox.helpers import (
 )
 from vllm_omni.core.sched.output import OmniNewRequestData, OmniSchedulerOutput
 from vllm_omni.engine.serialization import serialize_additional_information
-from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxMRv2CFGSampler
+from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxCFGSamplerAdapter
 from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import (
     ChatterboxS3Gen,
     Chunk,
@@ -419,7 +419,7 @@ def test_mrv2_warmup_rows_sample_unpaired_and_masked(runners: Callable[[str], Ru
     reports a real prompt for an unregistered id is refused.
     """
     runner, config = runners("original")
-    sampler = ChatterboxMRv2CFGSampler(runner.sampler.base_sampler, {})
+    sampler = ChatterboxCFGSamplerAdapter(runner.sampler.base_sampler, {})
     vocab = runner.model.model.config.vocab_size
     logits = torch.ones(2, vocab, device="cuda")
     logits[:, START_SPEECH_TOKEN] = 100.0

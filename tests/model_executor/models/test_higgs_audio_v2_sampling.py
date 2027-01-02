@@ -129,7 +129,7 @@ def test_higgs_audio_v2_registers_model_owned_mrv2_sampler(mocker) -> None:
     model = _model()
     base_sampler = mocker.Mock()
 
-    sampler, draft_sampler = model.mrv2_custom_sampler(base_sampler)
+    sampler, draft_sampler = model.create_custom_sampler(base_sampler)
 
     assert isinstance(sampler, HiggsAudioV2Sampler)
     assert sampler.base_sampler is base_sampler
@@ -205,8 +205,8 @@ def test_higgs_audio_v2_mrv2_sample_emits_request_keyed_codec_frame(mocker, nvid
     model = _model()
     model.config = _Config()
     model._audio_state_uses_request_ids = True
-    model._mrv2_req_ids = ["request-a"]
-    model._mrv2_query_start_loc = [0, 1]
+    model._batch_req_ids = ["request-a"]
+    model._batch_query_start_loc = [0, 1]
     model._last_step_input_ids = torch.tensor([4])
     model._last_step_query_start_loc = torch.tensor([0, 1])
     model._last_logits_hidden = torch.ones(1, 2)
@@ -272,7 +272,7 @@ def test_higgs_audio_v2_current_codes_keep_empty_request_rows() -> None:
 
 def test_higgs_audio_v2_mrv2_postprocess_does_not_replay_previous_codes() -> None:
     model = _model()
-    model._mrv2_active = True
+    model._uses_model_state = True
     model._last_audio_codes = torch.tensor([[1, 2]])
 
     assert model.postprocess(torch.zeros(1, 2)) == {}
@@ -285,8 +285,8 @@ def test_higgs_audio_v2_recompute_preemption_fails_closed() -> None:
 def test_higgs_audio_v2_maps_flat_token_positions_to_request_ids() -> None:
     model = _model()
     model._audio_state_uses_request_ids = True
-    model._mrv2_req_ids = ["prefill", "decode"]
-    model._mrv2_query_start_loc = [0, 3, 4]
+    model._batch_req_ids = ["prefill", "decode"]
+    model._batch_query_start_loc = [0, 3, 4]
 
     assert model._audio_state_key_for_position(0) == "prefill"
     assert model._audio_state_key_for_position(2) == "prefill"
@@ -306,8 +306,8 @@ def test_higgs_audio_v2_prepare_runner_inputs_refreshes_compacted_layout() -> No
     )
 
     assert result == (input_ids, positions)
-    assert model._mrv2_req_ids == ["second", "first"]
-    assert model._mrv2_query_start_loc == [0, 1, 5]
+    assert model._batch_req_ids == ["second", "first"]
+    assert model._batch_query_start_loc == [0, 1, 5]
     assert model._audio_state_uses_request_ids is True
 
 
@@ -400,6 +400,33 @@ def test_dense_publication_preserves_multirow_boundaries():
     batch = _CodesBatch(num_reqs=3, cu_num_logits_np=np.array([0, 2, 2, 3]))
     rows = model._current_codes_by_request(batch)["codes"]["audio"]
     assert [r.tolist() for r in rows] == [[[0, 1], [2, 3]], [], [[4, 5]]]
+
+
+@pytest.mark.parametrize(
+    ("flags", "enabled"),
+    [
+        ({}, False),
+        ({"forward_returns_tensor": True}, True),
+        ({"mrv2_forward_returns_tensor": True}, True),
+        ({"forward_returns_tensor": False, "mrv2_forward_returns_tensor": True}, False),
+        ({"forward_returns_tensor": True, "mrv2_forward_returns_tensor": False}, True),
+    ],
+)
+def test_audio_decode_graph_uses_runner_tensor_capability(mocker, flags, enabled):
+    from vllm_omni.worker.omni_model_runner import _needs_capture_tensor_unwrap
+
+    model = _model()
+    model.config = mocker.Mock(hidden_size=2)
+    for name, value in flags.items():
+        setattr(model, name, value)
+    config = mocker.Mock()
+    config.scheduler_config.max_num_seqs = 4
+    mocker.patch.object(OmniModelState, "__init__", return_value=None)
+    mocker.patch.object(OmniModelState, "dtype", torch.float32, create=True)
+
+    state = HiggsAudioV2ModelState(config, model, None, torch.device("cpu"))
+    assert _needs_capture_tensor_unwrap(model) is not enabled
+    assert (state._audio_buffer is not None) is enabled
 
 
 def test_audio_decode_graph_requires_live_audio_feedback(mocker):

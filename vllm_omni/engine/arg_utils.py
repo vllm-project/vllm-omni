@@ -395,8 +395,8 @@ class OmniEngineArgs(EngineArgs):
     supports_running_prefix_cache_reset: bool = True
     recompute_preemption: Literal["allow", "fail"] = "allow"
     use_v2_model_runner: bool = True
-    supports_native_mrv2_data_plane: bool = False
-    supports_duplex_mrv2: bool = False
+    supports_native_data_plane: bool = False
+    supports_duplex: bool = False
     duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
@@ -759,8 +759,8 @@ class OmniEngineArgs(EngineArgs):
             supports_running_prefix_cache_reset=self.supports_running_prefix_cache_reset,
             recompute_preemption=self.recompute_preemption,
             use_v2_model_runner=self.use_v2_model_runner,
-            supports_native_mrv2_data_plane=self.supports_native_mrv2_data_plane,
-            supports_duplex_mrv2=self.supports_duplex_mrv2,
+            supports_native_data_plane=self.supports_native_data_plane,
+            supports_duplex=self.supports_duplex,
             duplex_verifier_method=self.duplex_verifier_method,
             supports_resumable_speech=self.supports_resumable_speech,
             supports_live_sessions=self.supports_live_sessions,

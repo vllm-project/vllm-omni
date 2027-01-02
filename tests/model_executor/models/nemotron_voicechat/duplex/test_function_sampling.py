@@ -334,7 +334,7 @@ def test_finished_request_discards_its_function_policy_and_previous_text():
     assert model._sessions["two"]["function_call_active"] is False
 
 
-def _mrv2_sampler(model, monkeypatch):
+def _duplex_sampler(model, monkeypatch):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
     from vllm_omni.model_executor.models.nemotron_voicechat import nemotron_voicechat_thinker
@@ -384,7 +384,7 @@ def _mrv2_sampler(model, monkeypatch):
     return runner, fallback_calls
 
 
-def _mrv2_frame(model, runner, functions, requests=("one",), *, partial=False):
+def _sample_frame(model, runner, functions, requests=("one",), *, partial=False):
     hidden = torch.nn.functional.one_hot(torch.tensor(functions), num_classes=32).float()
     infos = [{"request_id": name} for name in requests]
     # Match sample_tokens: make_omni_output, then per-request postprocess,
@@ -424,8 +424,8 @@ def test_duplex_sample_reaches_next_frame_fusion(monkeypatch, use_function_head)
     }
     duplex = {"source_input_seq": 1, "runtime_config": runtime}
     model._preprocess_duplex(request_id="one", input_ids=torch.tensor([PAD, PAD]), info={}, duplex=duplex)
-    runner, fallback = _mrv2_sampler(model, monkeypatch)
-    output, _ = _mrv2_frame(model, runner, [7])
+    runner, fallback = _duplex_sampler(model, monkeypatch)
+    output, _ = _sample_frame(model, runner, [7])
     # This continuation raises the exact CI error before V2 registration.
     _, fused, _ = model._preprocess_duplex(
         request_id="one",
@@ -443,9 +443,9 @@ def test_duplex_sample_reaches_next_frame_fusion(monkeypatch, use_function_head)
 
 def test_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatch):
     model = sampler_shell()
-    runner, fallback = _mrv2_sampler(model, monkeypatch)
+    runner, fallback = _duplex_sampler(model, monkeypatch)
     model._sessions["one"].update(forced_function_token=30, forced_function_tokens=[30, 31])
-    output, wire = _mrv2_frame(model, runner, [EOTC, SOTC], ("one", "two"))
+    output, wire = _sample_frame(model, runner, [EOTC, SOTC], ("one", "two"))
     assert output.sampled_token_ids.tolist() == [[PAD], [PAD]]
     assert published_fast_paths(wire, ("one", "two")) == [2, 1]
     assert [int(t) for t in wire.multimodal_outputs["nvc_function_token"]] == [30, SOTC]
@@ -453,7 +453,7 @@ def test_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatc
     assert model._sessions["one"]["forced_function_tokens"] == [31]
     assert model._sessions["two"]["function_call_active"] is True
     model._sessions["one"]["forced_function_token"] = 31
-    output, wire = _mrv2_frame(model, runner, [EOTC, SOTC], ("two", "one"))
+    output, wire = _sample_frame(model, runner, [EOTC, SOTC], ("two", "one"))
     assert output.sampled_token_ids.tolist() == [[TEXT], [PAD]]
     assert published_fast_paths(wire, ("two", "one")) == [0, 2]
     assert [int(t) for t in wire.multimodal_outputs["nvc_function_token"]] == [EOTC, 31]
@@ -464,7 +464,7 @@ def test_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatc
     # sampled text/function state, even though native sampling sees its row.
     session = model._sessions["one"]
     session.update(sampling_frame_eligible=False, forced_function_token=29, forced_function_tokens=[29])
-    output, wire = _mrv2_frame(model, runner, [SOTC], partial=True)
+    output, wire = _sample_frame(model, runner, [SOTC], partial=True)
     assert "nvc_function_token" not in wire.multimodal_outputs
     assert output.num_sampled.tolist() == [0] and output.num_rejected.tolist() == [0]
     assert session["func_token"] == 31 and session["forced_function_tokens"] == [29]
@@ -474,7 +474,7 @@ def test_duplex_function_feedback_stays_on_the_same_request_and_frame(monkeypatc
 
 def test_mrv2_publishes_current_call_boundaries_before_sampling(monkeypatch):
     model = sampler_shell()
-    runner, fallback = _mrv2_sampler(model, monkeypatch)
+    runner, fallback = _duplex_sampler(model, monkeypatch)
     for functions, requests, expected in (
         ([SOTC, 7], ("one", "two"), [1, 0]),
         ([SOTC, 7], ("two", "one"), [1, 1]),
@@ -482,17 +482,17 @@ def test_mrv2_publishes_current_call_boundaries_before_sampling(monkeypatch):
         ([7, EOTC], ("one", "two"), [0, 0]),
         ([7, 7], ("two", "one"), [0, 0]),
     ):
-        _, wire = _mrv2_frame(model, runner, functions, requests)
+        _, wire = _sample_frame(model, runner, functions, requests)
         assert (published_fast_paths(wire, requests) or [0, 0]) == expected
     assert fallback == []
 
 
 def test_mrv2_offline_requests_use_the_stock_sampler_after_duplex_cleanup(monkeypatch):
     model = sampler_shell()
-    runner, fallback = _mrv2_sampler(model, monkeypatch)
+    runner, fallback = _duplex_sampler(model, monkeypatch)
     model.on_requests_finished({"one"})
     model._sessions["one"] = {}  # The same native slot now holds an offline request.
-    output, _ = _mrv2_frame(model, runner, [7])
+    output, _ = _sample_frame(model, runner, [7])
     assert output.sampled_token_ids.tolist() == [[TEXT]]
     assert fallback == [("one",)]
     assert model._duplex_previous_text_tokens == {}
@@ -507,4 +507,4 @@ def test_mrv2_turn_mode_keeps_native_sampler_registration():
     state = object.__new__(OmniModelState)
     state.model = model
     assert state.custom_sampler(object()) is None
-    assert not getattr(model, "_mrv2_duplex_sampling", False)
+    assert not getattr(model, "_duplex_sampling", False)

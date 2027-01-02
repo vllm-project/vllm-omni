@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from vllm_omni.core.prefix_cache.adapter import PrefixCacheDelivery, PrefixCacheSchedulerAdapter
-from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView, check_mrv2_prefix_cache_layout
+from vllm_omni.core.prefix_cache.group_view import BlockLedgerGroupView, check_prefix_cache_layout
 from vllm_omni.core.prefix_cache.interface import HIDDEN_KEY, OmniPrefixCacheUnmatchError, PrefixCacheConfig
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 
@@ -59,7 +59,7 @@ class Harness:
         cfg = PrefixCacheConfig(num_blocks=NUM_BLOCKS, block_size=BLOCK_SIZE)
         self.mgr = OmniPrefixCacheManager(cfg, eager=True)
         self.adapter = PrefixCacheSchedulerAdapter(track_requests=True)
-        self.view = MRv2FullAttentionGroupView(self.adapter, BLOCK_SIZE)
+        self.view = BlockLedgerGroupView(self.adapter, BLOCK_SIZE)
 
     def step(self, rows=(), **sched):
         """Translate, begin, and save one step; each row's hidden equals its slot id."""
@@ -143,7 +143,7 @@ def test_delivery_watermark_trims_overlap_and_replays_gap():
 def test_view_derives_slots_from_ledger_and_batch():
     adapter = PrefixCacheSchedulerAdapter(track_requests=True)
     adapter.translate_step(sched_output(new=[("a", 0, [3, 5]), ("b", 0, [9])], scheduled={"a": 6, "b": 2}))
-    view = MRv2FullAttentionGroupView(adapter, BLOCK_SIZE)
+    view = BlockLedgerGroupView(adapter, BLOCK_SIZE)
     view.bind(input_batch([("b", 1, 2), ("a", 2, 5)]))
     assert view.batch_req_ids() == ["b", "a"]
     slots = view.step_slots_cpu(["b", "a"], {"b": 2, "a": 5})
@@ -153,7 +153,7 @@ def test_view_derives_slots_from_ledger_and_batch():
 def test_view_refuses_disagreeing_or_unbound_state():
     adapter = PrefixCacheSchedulerAdapter(track_requests=True)
     adapter.translate_step(sched_output(new=[("a", 0, [3])], scheduled={"a": 4}))
-    view = MRv2FullAttentionGroupView(adapter, BLOCK_SIZE)
+    view = BlockLedgerGroupView(adapter, BLOCK_SIZE)
     with pytest.raises(OmniPrefixCacheUnmatchError, match="no bound input batch"):
         view.batch_req_ids()
     view.bind(input_batch([("a", 0, 4)]))
@@ -165,11 +165,11 @@ def test_view_refuses_disagreeing_or_unbound_state():
 
 
 def test_mrv2_layout_check():
-    check_mrv2_prefix_cache_layout(block_sizes=[16], block_size=16, dcp_size=1)
+    check_prefix_cache_layout(block_sizes=[16], block_size=16, dcp_size=1)
     with pytest.raises(OmniPrefixCacheUnmatchError, match="decode context parallel"):
-        check_mrv2_prefix_cache_layout(block_sizes=[16], block_size=16, dcp_size=2)
+        check_prefix_cache_layout(block_sizes=[16], block_size=16, dcp_size=2)
     with pytest.raises(OmniPrefixCacheUnmatchError, match="does not match"):
-        check_mrv2_prefix_cache_layout(block_sizes=[32], block_size=16, dcp_size=1)
+        check_prefix_cache_layout(block_sizes=[32], block_size=16, dcp_size=1)
 
 
 def test_miss_steps_need_no_rewrite(harness):

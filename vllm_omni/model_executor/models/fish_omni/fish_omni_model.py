@@ -193,8 +193,6 @@ class FishOmniForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     """Qwen3.5 MoE backbone + Drama 3 codebook tower on Model Runner V2."""
 
     have_multimodal_outputs = True
-    # Every sampled main token is decided inside forward.
-    mrv2_direct_tokens = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -327,7 +325,7 @@ class FishOmniForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     def get_mamba_state_copy_func(cls):
         return Qwen3_5ForCausalLMBase.get_mamba_state_copy_func()
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import create_fish_omni_model_state
 
         return create_fish_omni_model_state(vllm_config, self, encoder_cache, device)

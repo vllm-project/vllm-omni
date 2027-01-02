@@ -271,7 +271,7 @@ def test_decode_batch_reembeds_live_rows_from_last_code():
     input_ids = torch.tensor([0, 0, 5], dtype=torch.long)
     req_infos = [{"request_id": request_id, "audio_state": states[request_id]} for request_id in ("r1", "r2", "r3")]
 
-    _, embeds, _, _, updates = model.preprocess_decode_batch_mrv2(
+    _, embeds, _, _, updates = model.preprocess_decode_rows(
         input_ids=input_ids, input_embeds=torch.zeros(3, 4), req_infos=req_infos
     )
 
@@ -1495,13 +1495,21 @@ def test_turn_prefill_preserves_seed_across_per_row_step(history_source, device,
     logits = torch.zeros(2, _NUM_AUDIO_TOKENS, device=device)
     logits[:, [37, 42, 43, 44]] = logits.new_tensor([10.0, 9.0, 8.0, 7.5])
 
+    hidden = torch.zeros(6, 8, device=device)
+    if device == "cuda":
+        model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="turn"))
+        with torch.no_grad():
+            model.head_code[0].bias.copy_(logits[0])
+
     def mixed(peer):
         kwargs = {
             "model_intermediate_buffer": [{"request_id": peer}, row],
             "request_token_spans": [(0, 5), (5, 6)],
         }
-        assert model._sample_turn_prefill_batch(torch.zeros(6, 8, device=device), logits, kwargs) is not None
-        if device == "cuda":
+        if device == "cpu":
+            assert model._sample_turn_prefill_batch(hidden, logits, kwargs) is not None
+        else:
+            model.make_omni_output(hidden, **kwargs)
             assert model._request_audio_states[peer].get("step", 0) == 0
             assert model.kstep_rows_ready([peer, "r1"])
             model.flush_cuda_kstep_feedback()
@@ -1833,14 +1841,14 @@ def _single_frame_eos(drain: int, previous: list[int], current: list[int]) -> tu
                 )
             ]
         )
-        talker.make_omni_output_mrv2(
+        talker.make_omni_output_from_batch(
             torch.ones(batch.input_ids.numel(), 2),
             input_batch=batch,
             req_states=states,
             model_intermediate_buffer=[info],
         )
-    forced = talker.take_mrv2_forced_eos(batch, states, 1).item()
-    masked = talker._mrv2_masked_eos
+    forced = talker.take_forced_eos(batch, states, 1).item()
+    masked = talker._masked_eos
     return forced, masked is not None and masked[0].item()
 
 

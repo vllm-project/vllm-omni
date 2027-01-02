@@ -165,7 +165,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     requires_raw_input_tokens = True
     preprocess_keeps_mm_inputs = True
     use_async_omni_output = True
-    supports_mrv2_prefix_cache_outputs = False
+    supports_prefix_cache_outputs = False
     supports_encoder_tp_data = True
     _colocated_npu_duplex = False
     talker = None
@@ -251,8 +251,8 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             )
         if early:
             self.early_input_prefetch = helper.prefetch_vision_cpu
-        self.preprocess_batch_mrv2 = self._preprocess_batch_mrv2
-        self.prepare_positions_mrv2 = apply_canvas_positions
+        self.prepare_prefill_batch = self._prepare_prefill_batch
+        self.prepare_input_positions = apply_canvas_positions
         self._minicpmo45_duplex_data_plane_helper = helper
         self._minicpmo45_tokenizer_cache = helper.tokenizer
         if not mc.enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_sampling_graphs", False):

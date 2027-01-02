@@ -22,7 +22,7 @@ from vllm.model_executor.models.gpt2 import GPT2Model
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
-from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxMRv2Sampler
+from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxSampler
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
@@ -219,9 +219,9 @@ class ChatterboxT3ForConditionalGeneration(nn.Module):
         """Embed sampled speech ids. Part of vLLM's text-generation contract."""
         return self.heads.speech_emb(input_ids)
 
-    def mrv2_custom_sampler(self, sampler):
+    def create_custom_sampler(self, sampler):
         """Use upstream sampling without transporting unused hidden states."""
-        return ChatterboxMRv2Sampler(sampler), None
+        return ChatterboxSampler(sampler), None
 
     def preprocess(
         self,
@@ -293,7 +293,7 @@ class ChatterboxT3ForConditionalGeneration(nn.Module):
         """
         return input_ids, self.embed_input_ids(input_ids), [{} for _ in req_infos]
 
-    def preprocess_decode_batch_mrv2(
+    def preprocess_decode_rows(
         self, *, input_ids: torch.Tensor, input_embeds: torch.Tensor, req_infos: list[dict]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[dict]]:
         """A step's decode rows on Model Runner V2, which has already embedded them.

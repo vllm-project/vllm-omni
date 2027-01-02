@@ -108,7 +108,7 @@ from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import LightProjecto
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
+    from vllm.v1.worker.gpu.sample.sampler import Sampler as GPUSampler
 
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
     from vllm_omni.model_executor.models.hunyuan_image3.ar_sampler import HunyuanImage3ARSampler
@@ -2217,7 +2217,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
     #      restrict vocab to ratio tokens only (greedy).
     # ------------------------------------------------------------------
 
-    def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[HunyuanImage3ARSampler, None]:
+    def create_custom_sampler(self, sampler: GPUSampler) -> tuple[HunyuanImage3ARSampler, None]:
         from vllm_omni.model_executor.models.hunyuan_image3.ar_sampler import HunyuanImage3ARSampler
 
         if self.vllm_config.speculative_config is not None:

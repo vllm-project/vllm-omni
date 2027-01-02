@@ -211,9 +211,9 @@ def test_mrv2_rejects_duplicate_sessions_before_commit(thinker, prefill):
     infos = [{"req_id": "same", "duplex": append(i, 1)} for i in range(2)]
     with pytest.raises(ValueError, match="duplicate session"):
         if prefill:
-            thinker.preprocess_batch_mrv2(req_infos=infos, device=DEVICE)
+            thinker.prepare_prefill_batch(req_infos=infos, device=DEVICE)
         else:
-            thinker.preprocess_decode_batch_mrv2(
+            thinker.preprocess_decode_rows(
                 input_ids=torch.zeros(2, dtype=torch.long),
                 input_embeds=torch.zeros(2, thinker._hidden),
                 req_infos=infos,

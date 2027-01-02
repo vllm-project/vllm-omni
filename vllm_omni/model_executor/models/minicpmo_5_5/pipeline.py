@@ -59,8 +59,8 @@ MINICPMO_5_5_THINKER_ONLY_PIPELINE = PipelineConfig(
             owns_tokenizer=True,
             requires_multimodal_data=True,
             engine_output_type="latent",
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             engine_args_validator=validate_minicpmo_5_5_thinker_engine_args,
             sampling_constraints={
                 "detokenize": True,

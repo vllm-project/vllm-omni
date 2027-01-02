@@ -21,6 +21,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 from vllm_omni.config.model import OmniModelConfig
+from vllm_omni.model_executor.models.interfaces import get_model_capability
 
 
 def _omni_state_for(vllm_config, model, encoder_cache, device):
@@ -68,13 +69,11 @@ def init_omni_model_state(
     if factory is not None:
         return factory(vllm_config, encoder_cache, device)
     model_config = getattr(vllm_config, "model_config", None)
-    # get_model_state_cls and create_mrv2_model_state already name the state.
     # Drama 3's factory returns NPUFishOmniModelState on NPU; replacing it with
     # the generic hybrid state drops Ascend attention metadata and the NPU
     # runner refuses to start.
-    owns_state = hasattr(model, "get_model_state_cls") or callable(
-        getattr(type(model), "create_mrv2_model_state", None)
-    )
+    factory = get_model_capability(type(model), "create_model_state")
+    owns_state = hasattr(model, "get_model_state_cls") or callable(factory)
     if (
         isinstance(model_config, OmniModelConfig)
         and getattr(model_config, "is_hybrid", False) is True
@@ -101,11 +100,10 @@ def init_omni_model_state(
         getattr(model, flag, False) is True for flag in ("has_preprocess", "has_postprocess", "have_multimodal_outputs")
     )
     if uses_omni_lifecycle:
-        factory = getattr(type(model), "create_mrv2_model_state", None)
         if callable(factory):
             state = factory(model, vllm_config, encoder_cache, device)
             if not isinstance(state, ModelState):
-                raise TypeError("create_mrv2_model_state must return a ModelState")
+                raise TypeError("create_model_state must return a ModelState")
             return state
         return _omni_state_for(vllm_config, model, encoder_cache, device)
     state = _upstream_init_model_state(vllm_config, model, encoder_cache, device)

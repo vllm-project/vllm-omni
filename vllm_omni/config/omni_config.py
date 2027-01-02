@@ -230,8 +230,8 @@ class _ModelEngineOverrides(TypedDict, total=False):
     active_stream_window: int
     enable_whisper_paged_kv: bool
     use_v2_model_runner: bool
-    supports_native_mrv2_data_plane: bool
-    supports_duplex_mrv2: bool
+    supports_native_data_plane: bool
+    supports_duplex: bool
     duplex_verifier_method: str | None
     supports_resumable_speech: bool
     supports_live_sessions: bool
@@ -692,8 +692,8 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     duplex_max_sessions: int = Field(default=1, ge=1)
     enable_whisper_paged_kv: bool = False
     use_v2_model_runner: bool = True
-    supports_native_mrv2_data_plane: bool = False
-    supports_duplex_mrv2: bool = False
+    supports_native_data_plane: bool = False
+    supports_duplex: bool = False
     duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
@@ -2480,7 +2480,7 @@ def _build_model_config(
             has_downstream_stages=bool(kwargs["has_downstream_stages"]),
         )
     )
-    kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
+    kwargs.setdefault("supports_duplex", topology.supports_duplex)
     if deploy.session_mode == "duplex" and topology.duplex_verifier_method:
         kwargs["duplex_verifier_method"] = topology.duplex_verifier_method
     kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)

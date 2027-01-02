@@ -374,8 +374,8 @@ def test_eagle_mixin_aux_hidden_states_and_runner_contract(monkeypatch: pytest.M
     assert stage.get_language_model().model.aux_hidden_state_layers == DSPARK_AUX_LAYER_IDS
     assert stage._num_aux_hidden_states == 5
     assert stage._returns_aux_hidden_states is True
-    assert stage.mrv2_forward_returns_tensor is False
-    assert stage.mrv2_forward_returns_native_aux is True
+    assert stage.forward_returns_tensor is False
+    assert stage.forward_returns_native_aux is True
 
     hidden_2d = torch.arange(24, dtype=torch.float32).reshape(3, 8)
     aux = [torch.full((3, 8), float(layer_id)) for layer_id in DSPARK_TARGET_LAYER_IDS]
@@ -409,8 +409,8 @@ def test_eagle_mixin_aux_hidden_states_and_runner_contract(monkeypatch: pytest.M
     assert stage.get_language_model().model.aux_hidden_state_layers == ()
     assert stage._num_aux_hidden_states == 0
     assert stage._returns_aux_hidden_states is False
-    assert stage.mrv2_forward_returns_tensor is True
-    assert stage.mrv2_forward_returns_native_aux is False
+    assert stage.forward_returns_tensor is True
+    assert stage.forward_returns_native_aux is False
     assert torch.equal(stage(input_ids=torch.tensor([1, 2, 3]), positions=torch.tensor([0, 1, 2])), torch.zeros((3, 8)))
     assert prefill_graphs.called is True
 
@@ -424,7 +424,7 @@ def test_eagle_mixin_aux_hidden_states_and_runner_contract(monkeypatch: pytest.M
         missing_attr.set_aux_hidden_state_layers(DSPARK_AUX_LAYER_IDS)
 
 
-def _run_mrv2_step_and_split(
+def _run_batch_step_and_split(
     stage: MiniCPMO55OmniForConditionalGeneration,
     req_ids: list[str],
     spans: list[tuple[list[int], list[int], list[list[float]]]],
@@ -440,7 +440,7 @@ def _run_mrv2_step_and_split(
         num_reqs=len(req_ids),
         num_scheduled_tokens=counts,
     )
-    omni_out = stage.make_omni_output_mrv2(
+    omni_out = stage.make_omni_output_from_batch(
         torch.tensor(flat_hidden, dtype=torch.float32),
         input_batch=batch,
         req_states=None,
@@ -468,7 +468,7 @@ def test_turn_llm2tts_mixed_acceptance_and_batch_compaction(monkeypatch: pytest.
     stage = _build_thinker_stage(monkeypatch)
     stage.set_aux_hidden_state_layers(DSPARK_AUX_LAYER_IDS)
 
-    step0 = _run_mrv2_step_and_split(
+    step0 = _run_batch_step_and_split(
         stage,
         ["req-a", "req-b"],
         [
@@ -476,7 +476,7 @@ def test_turn_llm2tts_mixed_acceptance_and_batch_compaction(monkeypatch: pytest.
             ([20, 21, 248100], [0, 1, 2], [[200.0, 200.1], [201.0, 201.1], [202.0, 202.1]]),
         ],
     )
-    step1 = _run_mrv2_step_and_split(
+    step1 = _run_batch_step_and_split(
         stage,
         ["req-a", "req-b"],
         [
@@ -492,7 +492,7 @@ def test_turn_llm2tts_mixed_acceptance_and_batch_compaction(monkeypatch: pytest.
             ),
         ],
     )
-    step2 = _run_mrv2_step_and_split(
+    step2 = _run_batch_step_and_split(
         stage,
         ["req-b"],
         [

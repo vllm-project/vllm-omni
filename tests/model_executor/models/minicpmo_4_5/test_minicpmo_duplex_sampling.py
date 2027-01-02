@@ -68,7 +68,7 @@ def test_mrv2_sampler_preserves_history_seed_counts_and_prefill_eligibility(mock
     device = DEVICE_TYPE
     params = SamplingParams(temperature=0.2, top_k=7, top_p=0.5, seed=13)
     model = SimpleNamespace(
-        _mrv2_sampling_infos={
+        _duplex_sampling_infos={
             "a": {"duplex": {"data_plane": True, "session_id": "session"}, "sampling_params": params}
         },
         prepare_duplex_sampling=mocker.Mock(),
@@ -137,7 +137,7 @@ def test_thinker_history_copies_only_new_ids_and_resets_at_condition_change():
         prompt_len=SimpleNamespace(np=np.array([0, 0, 2])),
         all_token_ids=SimpleNamespace(gpu=Ledger()),
     )
-    model = SimpleNamespace(_mrv2_sampling_infos={})
+    model = SimpleNamespace(_duplex_sampling_infos={})
     sampler = MiniCPMO45DuplexSampler(SimpleNamespace(req_states=states), model)
     row = SimpleNamespace(row_idx=0, request_id="a", seq=1)
     batch = SimpleNamespace(
@@ -174,7 +174,7 @@ def test_thinker_histories_and_rng_follow_requests_across_reorder_and_slot_reuse
         all_token_ids=SimpleNamespace(gpu=tokens),
     )
     infos = {req_id: {"sampling_params": SamplingParams(seed=slot)} for slot, req_id in enumerate(request_ids)}
-    sampler = MiniCPMO45DuplexSampler(SimpleNamespace(req_states=states), SimpleNamespace(_mrv2_sampling_infos=infos))
+    sampler = MiniCPMO45DuplexSampler(SimpleNamespace(req_states=states), SimpleNamespace(_duplex_sampling_infos=infos))
     reference_rng = {
         req_id: torch.Generator(device=device).manual_seed(slot) for slot, req_id in enumerate(request_ids)
     }
@@ -229,7 +229,7 @@ def test_thinker_decode_reuses_deferred_samples_without_device_ledger_reads(devi
         all_token_ids=SimpleNamespace(gpu=NoLedgerReads()),
     )
     infos = {req_id: {"sampling_params": SamplingParams(seed=seed)} for seed, req_id in enumerate(("a", "b"))}
-    sampler = MiniCPMO45DuplexSampler(SimpleNamespace(req_states=states), SimpleNamespace(_mrv2_sampling_infos=infos))
+    sampler = MiniCPMO45DuplexSampler(SimpleNamespace(req_states=states), SimpleNamespace(_duplex_sampling_infos=infos))
     expected: dict[str, list[int]] = {"a": [], "b": []}
     for step in range(8):
         slots = [0, 1] if step % 2 == 0 else [1, 0]
@@ -275,7 +275,7 @@ def test_thinker_policy_reads_logits_in_place_when_every_row_is_duplex(mocker, a
     params = SamplingParams(temperature=0.0)
     infos = {"a": {"duplex": {"data_plane": True, "session_id": "s"}, "sampling_params": params}}
     infos["b"] = dict(infos["a"]) if all_policy_rows else {"sampling_params": params}
-    model = SimpleNamespace(_mrv2_sampling_infos=infos, prepare_duplex_sampling=mocker.Mock(), sample=mocker.Mock())
+    model = SimpleNamespace(_duplex_sampling_infos=infos, prepare_duplex_sampling=mocker.Mock(), sample=mocker.Mock())
     model.sample.return_value = None  # the stock sampler takes over
     states = SimpleNamespace(prompt_len=SimpleNamespace(np=np.array([4, 4])))
     batch = SimpleNamespace(

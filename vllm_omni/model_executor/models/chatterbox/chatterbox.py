@@ -10,7 +10,7 @@ is defined here and delegates.
 already runs the stage's own hook, since the stage is a submodule. Every
 other attribute either model runner probes for (``has_preprocess``,
 ``preprocess``, ``preprocess_decode_batch``,
-``preprocess_decode_batch_mrv2``, ``make_omni_output``,
+``preprocess_decode_rows``, ``make_omni_output``,
 ``omni_pooler_payload_include_hidden``, ``have_multimodal_outputs``,
 ``enable_update_additional_information``, ``requires_request_ids``,
 ``allow_patterns_overrides``, ``on_requests_finished``) resolves on the

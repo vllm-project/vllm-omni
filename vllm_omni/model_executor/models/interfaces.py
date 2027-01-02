@@ -16,9 +16,13 @@ supported surface one name.
 from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
 
+from vllm_omni.core.model_capabilities import get_model_capability
+
 __all__ = [
+    "SupportsKStepDecode",
     "SupportsMRv2MultiFrameDecode",
     "SupportsMultiFrameDecode",
+    "get_model_capability",
     "requires_request_sample_eligibility",
     "supports_multi_frame_decode",
 ]
@@ -46,8 +50,8 @@ class SupportsMultiFrameDecode(Protocol):
     def merge_frame_outputs(self, frame_outputs: list[Any], frame_stop_logits: list[Any]) -> Any: ...
 
 
-class SupportsMRv2MultiFrameDecode(SupportsMultiFrameDecode, Protocol):
-    """Model-owned codec state and inputs for the MRv2 frame loop."""
+class SupportsKStepDecode(SupportsMultiFrameDecode, Protocol):
+    """Model-owned codec state and inputs for the CUDA K-step loop."""
 
     kstep_continue_token_id: int
 
@@ -71,6 +75,9 @@ class SupportsMRv2MultiFrameDecode(SupportsMultiFrameDecode, Protocol):
     def flush_cuda_kstep_feedback(self) -> None: ...
 
 
+SupportsMRv2MultiFrameDecode = SupportsKStepDecode
+
+
 # The members a runner actually calls, spelled out instead of read off the
 # Protocol: ``SupportsMultiFrameDecode.__protocol_attrs__`` is only filled in on
 # Python 3.12+ (typing._get_protocol_attrs sets it when the class is created),
@@ -84,7 +91,7 @@ _REQUIRED_MULTI_FRAME_MEMBERS: tuple[str, ...] = (
     "merge_frame_outputs",
 )
 
-_REQUIRED_MRV2_MULTI_FRAME_MEMBERS: tuple[str, ...] = (
+_REQUIRED_KSTEP_MEMBERS: tuple[str, ...] = (
     "kstep_continue_token_id",
     "kstep_rows_ready",
     "prepare_kstep_inputs",
@@ -97,21 +104,29 @@ def _missing_members(model: Any, names: tuple[str, ...]) -> list[str]:
     return [name for name in names if not hasattr(model, name)]
 
 
-def supports_multi_frame_decode(model: Any, *, mrv2: bool = False) -> bool:
+def supports_multi_frame_decode(
+    model: Any,
+    *,
+    require_kstep_hooks: bool | None = None,
+    mrv2: bool | None = None,
+) -> bool:
     """Whether ``model`` runs the multi-frame loop, verified when it says yes.
 
     Returns False when the flag is off or absent (that is the common case:
     Thinker stages and every model without the loop). When the flag is on but
     a member of the contract is missing, raises TypeError naming what is
     absent -- a dropped forward fails in CI rather than as empty audio on a
-    device. Pass ``mrv2=True`` to check the CUDA MRv2 hooks as well.
+    device. Pass ``require_kstep_hooks=True`` to check the CUDA K-step hooks as well.
     """
+    if require_kstep_hooks is not None and mrv2 is not None and bool(require_kstep_hooks) != bool(mrv2):
+        raise ValueError("Conflicting values for require_kstep_hooks and its deprecated alias mrv2")
+    check_kstep_hooks = bool(require_kstep_hooks) if require_kstep_hooks is not None else bool(mrv2)
     flag = getattr(model, "supports_multi_frame_decode", False)
     if not flag:
         return False
     required = _REQUIRED_MULTI_FRAME_MEMBERS
-    if mrv2:
-        required += _REQUIRED_MRV2_MULTI_FRAME_MEMBERS
+    if check_kstep_hooks:
+        required += _REQUIRED_KSTEP_MEMBERS
     missing = _missing_members(model, required)
     if missing:
         raise TypeError(

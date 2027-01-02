@@ -330,7 +330,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             # every attribute via PretrainedConfig.
             self.config = HiggsAudioV2Config(**hf_config.to_dict())
 
-        self.mrv2_forward_returns_tensor = (
+        self.forward_returns_tensor = (
             current_platform.is_cuda()
             and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and not vllm_config.model_config.enforce_eager
@@ -415,14 +415,14 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
 
         # MRv2 carries persistent audio history by request id, never by the
         # transient row a request occupies in a compacted batch.
-        self._mrv2_req_ids: list[str] = []
-        self._mrv2_query_start_loc: list[int] = []
+        self._batch_req_ids: list[str] = []
+        self._batch_query_start_loc: list[int] = []
         self._audio_state_uses_request_ids = False
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import HiggsAudioV2ModelState
 
-        self._mrv2_active = True
+        self._uses_model_state = True
         return HiggsAudioV2ModelState(vllm_config, self, encoder_cache, device)
 
     def prepare_runner_inputs(
@@ -434,8 +434,8 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Record MRv2's authoritative request order and flat-token spans."""
-        self._mrv2_req_ids = [str(req_id) for req_id in req_ids]
-        self._mrv2_query_start_loc = [int(value) for value in query_start_loc]
+        self._batch_req_ids = [str(req_id) for req_id in req_ids]
+        self._batch_query_start_loc = [int(value) for value in query_start_loc]
         self._audio_state_uses_request_ids = True
         return input_ids, positions
 
@@ -445,12 +445,12 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         return int(row)
 
     def _audio_state_key_for_position(self, position: int) -> int | str:
-        if self._audio_state_uses_request_ids and len(self._mrv2_query_start_loc) == len(self._mrv2_req_ids) + 1:
+        if self._audio_state_uses_request_ids and len(self._batch_query_start_loc) == len(self._batch_req_ids) + 1:
             for row, (start, end) in enumerate(
-                zip(self._mrv2_query_start_loc, self._mrv2_query_start_loc[1:], strict=True)
+                zip(self._batch_query_start_loc, self._batch_query_start_loc[1:], strict=True)
             ):
                 if start <= position < end:
-                    return self._mrv2_req_ids[row]
+                    return self._batch_req_ids[row]
         return int(position)
 
     # ----------------------------------------------------------------- masks
@@ -1247,7 +1247,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
     # text hidden states.
     have_multimodal_outputs: bool = True
 
-    def mrv2_custom_sampler(self, sampler: Sampler) -> tuple[HiggsAudioV2Sampler, None]:
+    def create_custom_sampler(self, sampler: Sampler) -> tuple[HiggsAudioV2Sampler, None]:
         """Preserve Higgs V2 text sampling and delay-pattern code generation."""
         return HiggsAudioV2Sampler(sampler, self), None
 
@@ -1903,7 +1903,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         per-request → codes mapping so batch=4 output came back shifted /
         cross-talked across slots.
         """
-        if getattr(self, "_mrv2_active", False):
+        if getattr(self, "_uses_model_state", False):
             return {}
         _ = multimodal_outputs  # consumed by the runner directly
         codes_full = getattr(self, "_last_audio_codes", None)

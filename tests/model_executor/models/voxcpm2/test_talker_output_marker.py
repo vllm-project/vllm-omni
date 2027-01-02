@@ -103,7 +103,7 @@ def _make_mrv2_talker(monkeypatch):
 
 
 def _materialize_mrv2_audio(talker, request_ids):
-    state = talker._mrv2_model_state
+    state = talker._model_state
     batch = SimpleNamespace(
         num_reqs=len(request_ids),
         idx_mapping_np=np.array([talker._active_states[req_id].slot_index for req_id in request_ids]),

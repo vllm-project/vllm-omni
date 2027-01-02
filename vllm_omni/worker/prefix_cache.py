@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Model Runner V2 binding of the omni prefix cache.
+"""Runner lifecycle and output rewrites for the stage-output prefix cache.
 
-``MRv2PrefixCacheMixin`` owns the cache lifecycle through the runner's
+``StageOutputPrefixCacheMixin`` owns the cache lifecycle through the runner's
 ``load_model`` / ``initialize_kv_cache`` / ``shutdown`` chain. A runner only
 calls ``_prefix_cache_step_begin`` before it retires finished requests, and an
-AR runner ``_prefix_cache_save_mrv2`` after postprocess plus
+AR runner ``_prefix_cache_save_outputs`` after postprocess plus
 ``_prefix_cache_output_finalizer`` for its async output.
 """
 
@@ -18,11 +18,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm_omni.core.prefix_cache import stage_prefix_cache_config
-from vllm_omni.core.prefix_cache.group_view import check_mrv2_prefix_cache_layout
-from vllm_omni.core.prefix_cache.interface import (
-    ModelCachePolicy,
-    OmniPrefixCacheUnmatchError,
-)
+from vllm_omni.core.prefix_cache.group_view import check_prefix_cache_layout
+from vllm_omni.core.prefix_cache.interface import OmniPrefixCacheUnmatchError
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 from vllm_omni.core.prefix_cache.runner_mixin import PrefixCacheRunnerMixin
 
@@ -85,13 +82,13 @@ class PrefixCacheRewrite:
             output.full_payload_prefix_cache_keys = stamped
 
 
-class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
-    """Stage-output prefix cache for Model Runner V2.
+class StageOutputPrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
+    """Cache token-aligned outputs before publishing the stage payload.
 
     MRv2 keeps its block table on the device only, so the adapter records
     each request's block ids from the scheduler output and the view derives
     step slots from them and the bound ``InputBatch``. Models that do not set
-    ``supports_mrv2_prefix_cache_outputs`` reuse native KV alone.
+    ``supports_prefix_cache_outputs`` reuse native KV alone.
     """
 
     _prefix_cache_coalesce_decode = True
@@ -112,14 +109,6 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
             self._shutdown_omni_prefix_cache()
         finally:
             super().shutdown()
-
-    def _snapshot_prefix_cache_model_policy(self, model: Any) -> None:
-        """MTP stages complete frames after sampling and model-owned output
-        snapshots are not mergeable, so only opted-in models cache outputs."""
-        if getattr(model, "supports_mrv2_prefix_cache_outputs", False):
-            super()._snapshot_prefix_cache_model_policy(model)
-        else:
-            self._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False, native_kv_cache_only=True)
 
     def _init_omni_prefix_cache(self, *, is_profiling: bool) -> None:
         # A re-initialized KV cache invalidates every cached slot.
@@ -144,7 +133,7 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
         if mooncake:
             self._omni_cache_policy = replace(self._omni_cache_policy, needs_full_hidden_states=False)
             self._prefix_cache_coalesce_mm_only = True
-        check_mrv2_prefix_cache_layout(
+        check_prefix_cache_layout(
             block_sizes=list(self.block_tables.block_sizes),
             block_size=cfg.block_size,
             dcp_size=int(getattr(self, "dcp_size", 1)),
@@ -162,7 +151,7 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
 
             bind_mooncake_prefix_cache(self)
 
-    def _prefix_cache_save_mrv2(
+    def _prefix_cache_save_outputs(
         self, input_batch: Any, hidden_states: torch.Tensor, multimodal_outputs: dict[str, Any] | None
     ) -> PrefixCacheRewrite | None:
         """Save this step; keep its id only when payloads must be rewritten.
@@ -235,3 +224,6 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
             return output if finalize is None else finalize(output)
 
         return _finalize
+
+
+MRv2PrefixCacheMixin = StageOutputPrefixCacheMixin

@@ -49,7 +49,7 @@ Duplex plugin: `minicpmo_4_5/duplex/plugin.py`.
   test: `test_decode_replays_encoder_graph_in_capture_autocast` in
   `tests/model_executor/models/minicpmo_4_5/test_code2wav_batching.py`.
 - CUDA duplex runs all three stages on MRv2 with `minicpmo_4_5.yaml`. MiniCPM-o stages declare
-  `supports_duplex_mrv2=True`; downstream native-data-plane stages without this
+  `supports_duplex=True`; downstream native-data-plane stages without this
   capability fail duplex MRv2 config validation. Earlier MRv2 performance
   numbers were invalidated; re-measure each mode. TF32 for CFM is opt-in
   (HiFT stays FP32).
