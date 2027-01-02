@@ -256,6 +256,7 @@ class VideoGenerationRequest(BaseModel):
     start_time_seconds: float | None = Field(
         default=None,
         ge=0.0,
+        allow_inf_nan=False,
         description="Start offset for a single MiniMax H3 reference video.",
     )
 
@@ -336,6 +337,7 @@ class VideoGenerationRequest(BaseModel):
     sound_duration: float | None = Field(
         default=None,
         gt=0.0,
+        allow_inf_nan=False,
         description="Duration in seconds for model-generated audio. Defaults to the generated video duration.",
     )
 
@@ -353,6 +355,7 @@ class VideoGenerationRequest(BaseModel):
     frame_interpolation_scale: float = Field(
         default=1.0,
         gt=0.0,
+        allow_inf_nan=False,
         description="RIFE inference scale. Use 0.5 for high-resolution inputs to save memory.",
     )
     frame_interpolation_model_path: str | None = Field(
