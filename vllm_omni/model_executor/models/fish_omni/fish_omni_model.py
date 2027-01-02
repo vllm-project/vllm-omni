@@ -34,6 +34,11 @@ from torch import nn
 from transformers import AutoTokenizer
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -103,6 +108,21 @@ def _full_cudagraph() -> bool:
     if not is_forward_context_available():
         return False
     return get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+
+
+def _sync_tp_hidden_states(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Replicate hidden states from TP rank 0 before stochastic sampling.
+
+    Drama3 samples the semantic token and all codebook tokens on every TP
+    rank.  Small BF16 reduction-order differences can otherwise make ranks
+    draw different frames when temperature is nonzero.  Zeroing nonzero ranks
+    before the existing TP all-reduce turns it into a graph-safe broadcast.
+    """
+    if get_tensor_model_parallel_world_size() <= 1:
+        return hidden_states
+    if get_tensor_model_parallel_rank() != 0:
+        hidden_states = torch.zeros_like(hidden_states)
+    return tensor_model_parallel_all_reduce(hidden_states)
 
 
 class FishOmniBuffers:
@@ -468,6 +488,8 @@ class FishOmniForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         labels = buffers.labels[:num_tokens]
 
         hidden_states = self.model(None, positions, intermediate_tensors, self.backbone_embeddings(frames))
+        if current_platform.device_type == "npu":
+            hidden_states = _sync_tp_hidden_states(hidden_states)
 
         sample_rows = buffers.sample_rows[:num_samples]
         sample_valid = buffers.sample_valid[:num_samples]
