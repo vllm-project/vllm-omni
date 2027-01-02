@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
-from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion import retrieve_timesteps
 
+from vllm_omni.diffusion.models.schedulers.timesteps import retrieve_timesteps
+from vllm_omni.diffusion.models.utils import calculate_shift
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
 from .ltx2_guidance import euler_step_from_velocity
@@ -118,18 +119,6 @@ class LTXDenoiseExecutor:
                 state = step(index, timestep, state)
                 progress_bar.update()
         return state
-
-
-def calculate_shift(
-    image_seq_len: int,
-    base_seq_len: int = 256,
-    max_seq_len: int = 4096,
-    base_shift: float = 0.5,
-    max_shift: float = 1.15,
-) -> float:
-    slope = (max_shift - base_shift) / (max_seq_len - base_seq_len)
-    intercept = base_shift - slope * base_seq_len
-    return image_seq_len * slope + intercept
 
 
 class LTXVideoAudioStepAdapter:
