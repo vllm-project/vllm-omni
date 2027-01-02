@@ -15,6 +15,7 @@ from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechReques
 from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
 from vllm_omni.entrypoints.openai.tts_adapters.breeze_tts_2 import BreezeTTS2Adapter
 from vllm_omni.model_executor.models.breeze_tts_2.prompt import DEFAULT_INSTRUCTION
+from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 REFERENCE = "data:audio/wav;base64,cHVibGljLXRlc3QtZGF0YQ=="
@@ -34,7 +35,11 @@ class EngineStub:
 class ServerStub:
     _tts_executor: Executor | None
     _validate_ref_audio_format: Mock
-    _resolve_ref_audio: AsyncMock
+    _resolve_ref_audio_array: AsyncMock
+    uploaded_speakers: dict[str, dict]
+    _apply_uploaded_speaker: Mock
+    _voice_created_at: Mock
+    _speaker_cache: SpeakerEmbeddingCache
 
 
 @pytest.fixture
@@ -43,7 +48,11 @@ def adapter():
     server = ServerStub(
         _tts_executor=None,
         _validate_ref_audio_format=Mock(return_value=None),
-        _resolve_ref_audio=AsyncMock(return_value=(np.ones(1920, dtype=np.float32), 24000, None)),
+        _resolve_ref_audio_array=AsyncMock(return_value=(np.ones(1920, dtype=np.float32), 24000, "key")),
+        uploaded_speakers={},
+        _apply_uploaded_speaker=Mock(return_value=None),
+        _voice_created_at=Mock(return_value=17),
+        _speaker_cache=SpeakerEmbeddingCache(max_bytes=1 << 20),
     )
     result = BreezeTTS2Adapter(SpeechServingContext(server=server, engine_client=engine))
     result.tokenizer = Mock()
@@ -51,7 +60,7 @@ def adapter():
     return result
 
 
-@pytest.mark.parametrize("voice,tag", [(None, "S0"), ("default", "S0"), ("", "S0"), ("S3", "S3"), ("[S2]", "S2")])
+@pytest.mark.parametrize("voice,tag", [(None, "S0"), ("default", "S0"), ("", "S0"), ("S9", "S9"), ("[S2]", "S2")])
 def test_speaker_tags_reach_the_conditioning_prompt(adapter, voice, tag):
     request = OpenAICreateSpeechRequest(input="Hello.", voice=voice)
     assert adapter.validate(request) is None
@@ -100,7 +109,7 @@ async def test_single_reference_list_is_resolved_once_and_preserved_in_prompt(ad
     )
     assert adapter.validate(request) is None
     prepared = await adapter.build(request, [SamplingParams()], has_inline_ref_audio=True)
-    adapter.ctx.server._resolve_ref_audio.assert_awaited_once_with(REFERENCE)
+    adapter.ctx.server._resolve_ref_audio_array.assert_awaited_once_with(REFERENCE)
     info = prepared.prompt["additional_information"]
     assert bytes(info["breeze_prompt"]["reference_ids"]).decode() == "[S1]Reference words."
     assert info["breeze_prompt"]["reference_frames"] == 1
@@ -136,7 +145,7 @@ def test_unsupported_or_invalid_inputs_fail_before_build(adapter, kwargs, fragme
     request = OpenAICreateSpeechRequest(**{"input": "Hello.", **kwargs})
     error = adapter.validate(request)
     assert error is not None and fragment in error
-    adapter.ctx.server._resolve_ref_audio.assert_not_awaited()
+    adapter.ctx.server._resolve_ref_audio_array.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -193,3 +202,126 @@ def test_filled_context_is_rejected_without_mutating_sampling_defaults(adapter, 
     with pytest.raises(ValueError, match="fills the model context"):
         adapter.apply_sampling_overrides([default], request, {"prompt_token_ids": [0] * prompt_length})
     assert default.max_tokens == 20
+
+
+@pytest.fixture
+def uploaded(adapter):
+    server = adapter.ctx.server
+    server.uploaded_speakers["clara"] = {"ref_text": "Stored words.", "file_path": "clara.safetensors"}
+
+    def apply(request):
+        if request.ref_audio is None:
+            request.ref_audio = REFERENCE
+            request.ref_text = request.ref_text or server.uploaded_speakers["clara"]["ref_text"]
+
+    server._apply_uploaded_speaker.side_effect = apply
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_uploaded_voice_uses_its_recording_and_identity_not_its_name_as_a_tag(uploaded):
+    request = OpenAICreateSpeechRequest(input="New words.", voice="Clara")
+    assert uploaded.validate(request) is None
+    prepared = await uploaded.build(request, [SamplingParams()], has_inline_ref_audio=False)
+    conditioning = prepared.prompt["additional_information"]["breeze_prompt"]
+    assert bytes(conditioning["reference_ids"]).decode() == "[S0]Stored words."
+    assert bytes(conditioning["target_ids"]).decode().startswith("[S0]<ins_bos>")
+    assert (conditioning["voice_name"], conditioning["voice_created_at"]) == ("clara", 17)
+
+
+@pytest.mark.asyncio
+async def test_inline_reference_never_borrows_an_uploaded_identity(uploaded):
+    request = OpenAICreateSpeechRequest(input="Hi.", voice="clara", ref_audio=REFERENCE, ref_text="Other words.")
+    assert uploaded.validate(request) is None
+    prepared = await uploaded.build(request, [SamplingParams()], has_inline_ref_audio=True)
+    assert "voice_name" not in prepared.prompt["additional_information"]["breeze_prompt"]
+
+
+def test_uploaded_voice_without_transcript_is_rejected(uploaded):
+    uploaded.ctx.server.uploaded_speakers["clara"]["ref_text"] = None
+    assert "no transcript" in uploaded.validate(OpenAICreateSpeechRequest(input="Hi.", voice="clara"))
+
+
+@pytest.mark.parametrize("voice", ["af_bella", "Sam", "S", "[clara]", "S10", "[S10]", "[S1", "S1]"])
+def test_unknown_voice_name_is_rejected(adapter, voice):
+    assert "Unknown voice" in adapter.validate(OpenAICreateSpeechRequest(input="Hi.", voice=voice))
+
+
+@pytest.mark.parametrize("voice", ["s10", "S10"])
+def test_upload_named_like_an_out_of_range_tag_is_used_in_any_case(uploaded, voice):
+    server = uploaded.ctx.server
+    server.uploaded_speakers["s10"] = server.uploaded_speakers["clara"]
+    request = OpenAICreateSpeechRequest(input="Hi.", voice=voice)
+    assert uploaded.validate(request) is None
+    assert request._registered_voice_reference.name == "s10"
+
+
+def test_speaker_tag_wins_over_an_upload_with_the_same_name(uploaded):
+    server = uploaded.ctx.server
+    server.uploaded_speakers["s1"] = server.uploaded_speakers["clara"]
+    request = OpenAICreateSpeechRequest(input="Hi.", voice="S1")
+    assert uploaded.validate(request) is None
+    assert request.ref_audio is None and request._registered_voice_reference is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replace", "delete"])
+async def test_request_keeps_the_upload_it_started_with(uploaded, change):
+    server = uploaded.ctx.server
+    recording = np.full(1920, 0.25, dtype=np.float32)
+
+    async def change_voice_while_resolving(audio):
+        if change == "replace":
+            server._voice_created_at.return_value = 18
+        else:
+            server._voice_created_at.return_value = 0
+            del server.uploaded_speakers["clara"]
+        return recording, 24000, "key"
+
+    server._resolve_ref_audio_array.side_effect = change_voice_while_resolving
+    request = OpenAICreateSpeechRequest(input="Hi.", voice="clara")
+    assert uploaded.validate(request) is None
+    prepared = await uploaded.build(request, [SamplingParams()], has_inline_ref_audio=False)
+    info = prepared.prompt["additional_information"]
+    conditioning = info["breeze_prompt"]
+    assert (conditioning["voice_name"], conditioning["voice_created_at"]) == ("clara", 17)
+    assert bytes(conditioning["target_ids"]).decode().startswith("[S0]<ins_bos>")
+    np.testing.assert_array_equal(info["reference_waveform"].numpy(), recording)
+    assert uploaded.validate(request) is None
+    assert server._speaker_cache.memory_bytes() == 0
+
+
+@pytest.mark.asyncio
+async def test_uploaded_recording_is_prepared_once_until_its_voice_is_cleared(uploaded):
+    server = uploaded.ctx.server
+    server._resolve_ref_audio_array.return_value = (np.sin(np.arange(44100, dtype=np.float32) / 40), 44100, "key")
+
+    async def waveform(**kwargs):
+        request = OpenAICreateSpeechRequest(input="Hi.", **kwargs)
+        inline = request.ref_audio is not None
+        assert uploaded.validate(request) is None
+        prepared = await uploaded.build(request, [SamplingParams()], has_inline_ref_audio=inline)
+        return prepared.prompt["additional_information"]["reference_waveform"].numpy()
+
+    inline = await waveform(ref_audio=REFERENCE, ref_text="Stored words.")
+    assert server._speaker_cache.memory_bytes() == 0
+    server._resolve_ref_audio_array.reset_mock()
+    for _ in range(2):
+        np.testing.assert_array_equal(await waveform(voice="clara"), inline)
+    server._resolve_ref_audio_array.assert_awaited_once()
+    server._speaker_cache.clear("clara")
+    await waveform(voice="clara")
+    assert server._resolve_ref_audio_array.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_uploaded_voice_works_with_the_speaker_cache_disabled(uploaded):
+    server = uploaded.ctx.server
+    server._speaker_cache = SpeakerEmbeddingCache(max_bytes=0)
+    for _ in range(2):
+        request = OpenAICreateSpeechRequest(input="Hi.", voice="clara")
+        assert uploaded.validate(request) is None
+        prepared = await uploaded.build(request, [SamplingParams()], has_inline_ref_audio=False)
+        assert prepared.prompt["additional_information"]["breeze_prompt"]["voice_name"] == "clara"
+    assert server._resolve_ref_audio_array.await_count == 2
+    assert server._speaker_cache.memory_bytes() == 0

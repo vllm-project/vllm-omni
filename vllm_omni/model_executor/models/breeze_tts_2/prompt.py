@@ -25,6 +25,8 @@ def build_breeze_prompt(
     speaker: str = "S0",
     ref_audio: tuple[np.ndarray, int] | None = None,
     ref_text: str | None = None,
+    voice_name: str | None = None,
+    voice_created_at: int = 0,
     guidance_scale: float = 1.0,
     temperature: float = 0.9,
     top_k: int = 50,
@@ -73,6 +75,8 @@ def build_breeze_prompt(
             reference_ids=reference_ids,
             reference_frames=frames,
         )
+        if voice_name is not None:
+            conditioning.update(voice_name=voice_name, voice_created_at=voice_created_at)
         prefix_length = len(reference_ids) + frames + 1
     if guidance_scale != 1.0:
         conditioning["negative_ids"] = tokenizer.encode(f"{speaker_tag}{text}", add_special_tokens=True)

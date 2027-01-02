@@ -3,16 +3,18 @@
 
 import asyncio
 import math
+from typing import Any
 
 import numpy as np
 import pybase64 as base64
+import regex as re
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm.inputs import TokensPrompt
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.utils.async_utils import make_async
 
-from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest, RegisteredVoiceReference
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     ARTTSAdapter,
@@ -20,9 +22,15 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
     SpeechServingContext,
     apply_max_new_tokens,
 )
-from vllm_omni.model_executor.models.breeze_tts_2.prompt import DEFAULT_INSTRUCTION, build_breeze_prompt
+from vllm_omni.model_executor.models.breeze_tts_2.prompt import DEFAULT_INSTRUCTION, SAMPLE_RATE, build_breeze_prompt
+from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
 
 logger = init_logger(__name__)
+
+
+def _is_speaker_tag(voice: str) -> bool:
+    """Whether ``voice`` is the default or a speaker tag: ``S0`` to ``S9``, bare or fully bracketed."""
+    return voice in ("", "default") or re.fullmatch(r"S[0-9]|\[S[0-9]\]", voice) is not None
 
 
 @register_tts_adapter
@@ -48,7 +56,7 @@ class BreezeTTS2Adapter(ARTTSAdapter):
         server = self.ctx.server
         logger.info("Warming Breeze text graphs, CFG branches, reference encoder and streaming codec")
 
-        async def generate(text: str, request_id: str, **kwargs: object) -> bytes:
+        async def generate(text: str, request_id: str, **kwargs: Any) -> bytes:
             request = OpenAICreateSpeechRequest(
                 input=text, model=server.model_name, response_format="wav", seed=42, max_new_tokens=64, **kwargs
             )
@@ -84,6 +92,8 @@ class BreezeTTS2Adapter(ARTTSAdapter):
             return "Breeze infers the language from the input text; the language field is not supported"
         if request.ref_audio_2 is not None or request.speaker_embedding is not None:
             return "Breeze accepts one reference recording and its transcript"
+        if error := self._bind_uploaded_voice(request):
+            return error
         has_reference = request.ref_audio is not None
         if has_reference:
             reference = request.ref_audio
@@ -119,6 +129,32 @@ class BreezeTTS2Adapter(ARTTSAdapter):
             return "Breeze top_k must be -1, 0, or a positive integer"
         return None
 
+    def _bind_uploaded_voice(self, request: OpenAICreateSpeechRequest) -> str | None:
+        """Resolve ``voice`` and pin the upload it names, so a later re-upload cannot mix two recordings."""
+        voice = request.voice or ""
+        if request._registered_voice_reference is not None or _is_speaker_tag(voice):
+            return None
+        name = voice.lower()
+        info = self.ctx.server.uploaded_speakers.get(name)
+        if info is None:
+            return (
+                f"Unknown voice '{voice}'. Breeze has speaker tags (S0-S9) but no named voices. "
+                f"Upload a voice first via POST /v1/audio/voices, or use ref_audio + ref_text."
+            )
+        if request.ref_audio is not None:
+            return None
+        if error := self.ctx.server._apply_uploaded_speaker(request):
+            return error
+        if not request.ref_text or not request.ref_text.strip():
+            return f"Uploaded voice '{voice}' has no transcript; upload it with ref_text or send ref_text"
+        request._registered_voice_reference = RegisteredVoiceReference(
+            name=name,
+            created_at=self.ctx.server._voice_created_at(name),
+            file_path=info["file_path"],
+            ref_text=info.get("ref_text"),
+        )
+        return None
+
     def _build_prompt(
         self,
         request: OpenAICreateSpeechRequest,
@@ -132,13 +168,17 @@ class BreezeTTS2Adapter(ARTTSAdapter):
             model = engine_client.model_config.model
             self.tokenizer = AutoTokenizer.from_pretrained(model, config=engine_client.model_config.hf_config)
         extra = request.extra_params or {}
+        uploaded = request._registered_voice_reference
+        voice = request.voice or "default"
         return build_breeze_prompt(
             self.tokenizer,
             request.input,
             DEFAULT_INSTRUCTION if request.instructions is None else request.instructions,
-            speaker=request.voice if request.voice and request.voice != "default" else "S0",
+            speaker=voice if voice != "default" and _is_speaker_tag(voice) else "S0",
             ref_audio=reference,
             ref_text=request.ref_text,
+            voice_name=uploaded.name if uploaded is not None else None,
+            voice_created_at=uploaded.created_at if uploaded is not None else 0,
             guidance_scale=float(extra.get("guidance_scale", extra.get("cfg_scale", 1.0))),
             temperature=float(extra.get("temperature", sampling.temperature)),
             top_k=max(int(extra.get("top_k", sampling.top_k)), 0),
@@ -146,18 +186,34 @@ class BreezeTTS2Adapter(ARTTSAdapter):
             repetition_penalty=float(extra.get("repetition_penalty", sampling.repetition_penalty)),
         )
 
+    @staticmethod
+    def _recording_cache_key(uploaded: RegisteredVoiceReference) -> tuple[str, str, int]:
+        return SpeakerEmbeddingCache.make_cache_key(uploaded.name, "breeze_tts_2_recording", uploaded.created_at)
+
     async def build(
         self,
         request: OpenAICreateSpeechRequest,
         sampling_params_list: list[SamplingParams],
         has_inline_ref_audio: bool,
     ) -> PreparedRequest:
+        server = self.ctx.server
+        uploaded = request._registered_voice_reference
+        cached = None
         reference = None
-        if request.ref_audio is not None:
+        if uploaded is not None:
+            cached = server._speaker_cache.get(self._recording_cache_key(uploaded))
+        if cached is not None:
+            reference = (cached["waveform"].numpy(), SAMPLE_RATE)
+        elif request.ref_audio is not None:
             audio = request.ref_audio[0] if isinstance(request.ref_audio, list) else request.ref_audio
-            waveform, sample_rate, _ = await self.ctx.server._resolve_ref_audio(audio)
-            reference = (np.asarray(waveform, dtype=np.float32), sample_rate)
+            waveform, sample_rate, _ = await server._resolve_ref_audio_array(audio)
+            reference = (waveform, sample_rate)
         prompt = await self._build_async(request, sampling_params_list[0], reference)
+        if uploaded is not None and cached is None:
+            still_current = server._voice_created_at(uploaded.name) == uploaded.created_at
+            if still_current:
+                recording = prompt["additional_information"]["reference_waveform"]
+                server._speaker_cache.put(self._recording_cache_key(uploaded), {"waveform": recording})
         return PreparedRequest(prompt=prompt, model_type=self.name)
 
     def apply_sampling_overrides(

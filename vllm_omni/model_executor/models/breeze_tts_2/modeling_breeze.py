@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable
 from typing import Any, TypedDict, cast
 
 import torch
@@ -28,6 +28,7 @@ from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import (
     BreezeTextEncoderGraph,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache, get_speaker_cache
 from vllm_omni.worker.warmup import is_warmup_request
 
 
@@ -100,6 +101,29 @@ class BreezeForConditionalGeneration(nn.Module):
         self._next_tokens: torch.Tensor | None = None
         self._text_graphs: dict[tuple[int, int], BreezeTextEncoderGraph] = {}
 
+    @staticmethod
+    def _voice_cache_key(conditioning: dict[str, Any]) -> tuple[str, str, int] | None:
+        voice_name = conditioning.get("voice_name")
+        if voice_name is None:
+            return None
+        return SpeakerEmbeddingCache.make_cache_key(voice_name, "breeze_tts_2", conditioning["voice_created_at"])
+
+    def _cached_reference(self, conditioning: dict[str, Any], device: torch.device) -> torch.Tensor | None:
+        """Return an uploaded voice's encoded audio and transcript, if cached for the same transcript."""
+        key = self._voice_cache_key(conditioning)
+        artifacts = get_speaker_cache().get(key) if key is not None else None
+        if artifacts is None or artifacts["reference_ids"] != tuple(conditioning["reference_ids"]):
+            return None
+        return artifacts["embeds"].to(device)
+
+    def _store_reference(self, conditioning: dict[str, Any], embeds: torch.Tensor) -> None:
+        """Keep an uploaded voice's encoded reference in host memory."""
+        key = self._voice_cache_key(conditioning)
+        if key is not None:
+            get_speaker_cache().put(
+                key, {"reference_ids": tuple(conditioning["reference_ids"]), "embeds": embeds.cpu()}
+            )
+
     @torch.inference_mode()
     def preprocess_batch(
         self, *, req_ids: list[str], model_intermediate_buffer: dict[str, dict[str, Any]], device: torch.device
@@ -110,16 +134,28 @@ class BreezeForConditionalGeneration(nn.Module):
         if not pending:
             return
         segment_ids: dict[tuple[int, ...], None] = {}
-        references: dict[str, dict[str, Any]] = {}
-        reference_keys: dict[str, str] = {}
+        references: dict[Hashable, dict[str, Any]] = {}
+        reference_keys: dict[str, Hashable] = {}
+        reference_embeds: dict[Hashable, torch.Tensor] = {}
         for info in pending:
             conditioning = info["breeze_prompt"]
             segment_ids[tuple(conditioning["target_ids"])] = None
             if "reference_waveform" in info:
-                segment_ids[tuple(conditioning["reference_ids"])] = None
                 request_id = info["global_request_id"][0]
-                key = request_id.removesuffix(CFG_UNCOND_SUFFIX) if conditioning["role"] == "uncond" else request_id
+                key: Hashable = (
+                    request_id.removesuffix(CFG_UNCOND_SUFFIX) if conditioning["role"] == "uncond" else request_id
+                )
+                voice_key = self._voice_cache_key(conditioning)
+                if voice_key is not None:
+                    key = (voice_key, tuple(conditioning["reference_ids"]))
                 reference_keys[request_id] = key
+                if key in reference_embeds:
+                    continue
+                cached = self._cached_reference(conditioning, device)
+                if cached is not None:
+                    reference_embeds[key] = cached
+                    continue
+                segment_ids[tuple(conditioning["reference_ids"])] = None
                 references.setdefault(key, info)
         if not self._text_graphs:
             # The serving warmup pays these captures before accepting speech
@@ -150,7 +186,6 @@ class BreezeForConditionalGeneration(nn.Module):
                     )
                 encoded = self._text_graphs[graph_key].run_batch(prompts)
         segments = dict(zip(segment_ids, encoded, strict=True))
-        reference_embeds: dict[str, torch.Tensor] = {}
         if references:
             with record_function_or_nullcontext("breeze:reference_encoder"):
                 codes = self.reference_encoder.encode_batch(
@@ -163,6 +198,7 @@ class BreezeForConditionalGeneration(nn.Module):
                 audio = self.depth_decoder.embed_tokens(torch.cat((code, eos)) + self.offsets).sum(1)
                 reference_ids = tuple(references[key]["breeze_prompt"]["reference_ids"])
                 reference_embeds[key] = torch.cat((segments[reference_ids], audio), dim=0)
+                self._store_reference(references[key]["breeze_prompt"], reference_embeds[key])
         for info in pending:
             embeds = segments[tuple(info["breeze_prompt"]["target_ids"])]
             request_id = info["global_request_id"][0]
