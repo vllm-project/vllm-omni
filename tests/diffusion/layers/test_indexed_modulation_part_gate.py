@@ -40,21 +40,23 @@ def _fake_npu(monkeypatch, name=None, error=None):
     return reads
 
 
-def test_gate_accepts_the_measured_part_and_reads_it_once(monkeypatch) -> None:
-    """The measured part enables the tiled kernel, and its name is read once per device."""
-    reads = _fake_npu(monkeypatch, "Ascend910_9382")
+@pytest.mark.parametrize("name", ["Ascend910_9382", "Ascend910B4"])
+def test_gate_accepts_the_measured_part_and_reads_it_once(monkeypatch, name: str) -> None:
+    """Each measured part enables the tiled kernel, and its name is read once per device."""
+    reads = _fake_npu(monkeypatch, name)
     assert im._npu_tiled_soc_verified(_DEVICE)
     assert im._npu_tiled_soc_verified(_DEVICE)
     assert reads == [0]
 
 
-def test_gate_matches_the_measured_name_as_a_prefix(monkeypatch) -> None:
-    """The gate matches the measured name as a prefix of the lower-cased device name."""
-    _fake_npu(monkeypatch, "Ascend910_9382x")
+@pytest.mark.parametrize("name", ["Ascend910_9382x", "Ascend910B4-1"])
+def test_gate_matches_the_measured_name_as_a_prefix(monkeypatch, name: str) -> None:
+    """The gate matches each measured name as a prefix of the lower-cased device name."""
+    _fake_npu(monkeypatch, name)
     assert im._npu_tiled_soc_verified(_DEVICE)
 
 
-@pytest.mark.parametrize("name", ["Ascend910C", "Ascend910_93", "Ascend910B3", "Ascend310P3", ""])
+@pytest.mark.parametrize("name", ["Ascend910C", "Ascend910_93", "Ascend910B", "Ascend910B3", "Ascend310P3", ""])
 def test_gate_rejects_every_other_part(monkeypatch, name: str) -> None:
     """A part whose parity was not measured keeps the whole-row kernel."""
     _fake_npu(monkeypatch, name)
