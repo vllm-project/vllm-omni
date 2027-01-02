@@ -185,6 +185,7 @@ the local URL printed in the terminal.
 | [`cosmos3/Cosmos3-Nano-Transfer-Auto-GB200.md`](./cosmos3/Cosmos3-Nano-Transfer-Auto-GB200.md) | Up-to-11-camera AV video generation (T2V / I2V / WSM transfer / view completion), optional joint numeric LiDAR | 1x / 2x (CFG) GB200 186GB, strict Ulysses CP; TP/HSDP configuration-only |
 | [`OpenBMB/MiniCPM-o-4_5-NPU-950DT.md`](./OpenBMB/MiniCPM-o-4_5-NPU-950DT.md) | MiniCPM-o 4.5 text and speech chat and native duplex serving | 1x Ascend 950DT (A5) |
 | [`OpenBMB/MiniCPM-o-4_5.md`](./OpenBMB/MiniCPM-o-4_5.md) | Online full-duplex serving and offline inference for omni multimodal chat (text / image / audio / video → text + 24 kHz speech) | 2x A100/H100 80GB / 3x mid-tier GPU / 8x RTX 4090 24GB |
+| [`OpenBMB/MiniCPM-o-5_5-B200.md`](./OpenBMB/MiniCPM-o-5_5-B200.md) | Realtime duplex with audio input and text output | 1x NVIDIA B200 |
 | [`OpenBMB/MiniCPM-o-5_5-H100.md`](./OpenBMB/MiniCPM-o-5_5-H100.md) | Realtime duplex with text or speech output | 2x NVIDIA H100 80GB |
 | [`OpenBMB/MiniCPM-o-5_5-A100.md`](./OpenBMB/MiniCPM-o-5_5-A100.md) | Realtime duplex with text or speech output | 2x NVIDIA A100 80GB |
 | [`OpenBMB/MiniCPM-o-5_5-910B2.md`](./OpenBMB/MiniCPM-o-5_5-910B2.md) | Realtime duplex with text and speech output | 2x Ascend 910B2 |
