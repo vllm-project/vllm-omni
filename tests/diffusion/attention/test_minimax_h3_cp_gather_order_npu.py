@@ -85,7 +85,7 @@ def make_branch(device):
 
 def make_attention(group, overlap):
     impl = RainFusionAttentionImpl.__new__(RainFusionAttentionImpl)
-    impl.layer_idx = 0
+    impl.layer_idx, impl._rf_skip_layer = 0, False
     impl.qkv_layout = "BSND"
     impl.softmax_scale = SCALE
     impl.rainfusion = RainFusionConfig(

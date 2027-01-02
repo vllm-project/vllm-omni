@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import itertools
 import logging
 from collections.abc import Iterable
@@ -179,6 +182,7 @@ class OmniGen2Attention(nn.Module):
             head_size=self.head_dim,
             softmax_scale=1.0 / (self.head_dim**0.5),
             causal=False,
+            prefix=prefix,
         )
 
     def forward(

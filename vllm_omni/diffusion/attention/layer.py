@@ -885,6 +885,8 @@ class Attention(nn.Module):
         self._no_parallel_strategy = NoParallelAttention()
 
         self.layer_idx: int | None = _try_extract_layer_index(prefix)
+        # What the ring call receives instead of layer_idx (see OmniPlatform.ring_attention_layer_idx).
+        self._ring_layer_idx: int | None = current_omni_platform.ring_attention_layer_idx(self.layer_idx)
 
         self._kv_cache_dtype: str | None = None
         self._kv_cache_skip_steps: set[int] | None = None
@@ -2207,7 +2209,7 @@ class Attention(nn.Module):
                 attn_metadata,
                 softmax_scale=self.softmax_scale,
                 causal=self.causal,
-                layer_idx=self.layer_idx,
+                layer_idx=self._ring_layer_idx,
             )
 
         raise RuntimeError("Ring attention is enabled but strategy is not RingParallelAttention")

@@ -119,6 +119,7 @@ class PraxisAttention(nn.Module):
         *,
         cross: bool = False,
         attention_impl: str = "flex",
+        prefix: str = "",
     ) -> None:
         super().__init__()
         if attention_impl not in ATTENTION_IMPLS:
@@ -135,6 +136,7 @@ class PraxisAttention(nn.Module):
             custom_attention=FlexAttentionKernel() if attention_impl == "flex" else None,
             skip_sequence_parallel=True,
             disable_kv_quant=True,
+            prefix=prefix,
         )
 
     def forward(self, q: Tensor, k: Tensor, v: Tensor, mask: SparseMask | None = None) -> Tensor:
@@ -352,7 +354,7 @@ def apply_rope(x: Tensor, table: Tensor) -> Tensor:
 class Attention(nn.Module):
     """Grouped-query self-attention with rotary positions and a sigmoid gate per head."""
 
-    def __init__(self, dim: int, head_dim: int, num_kv_heads: int, attention_impl: str) -> None:
+    def __init__(self, dim: int, head_dim: int, num_kv_heads: int, attention_impl: str, prefix: str = "") -> None:
         super().__init__()
         self.head_dim = head_dim
         self.num_heads = dim // head_dim
@@ -362,7 +364,13 @@ class Attention(nn.Module):
         self.q_norm = ZeroCenteredRMSNorm(head_dim)
         self.k_norm = ZeroCenteredRMSNorm(head_dim)
         self.out_proj = ReplicatedLinear(self.num_heads * head_dim, dim, return_bias=False)
-        self.attention = PraxisAttention(self.num_heads, num_kv_heads, head_dim, attention_impl=attention_impl)
+        self.attention = PraxisAttention(
+            self.num_heads,
+            num_kv_heads,
+            head_dim,
+            attention_impl=attention_impl,
+            prefix=f"{prefix}.attention" if prefix else "attention",
+        )
 
     def forward(self, x: Tensor, rope: Tensor | None, mask: SparseMask | None) -> Tensor:
         b, s, _ = x.shape
@@ -387,12 +395,19 @@ class TransformerBlock(nn.Module):
     s: Tensor
 
     def __init__(
-        self, ffn: nn.Module, dim: int, head_dim: int, num_kv_heads: int, layer_index: int, attention_impl: str
+        self,
+        ffn: nn.Module,
+        dim: int,
+        head_dim: int,
+        num_kv_heads: int,
+        layer_index: int,
+        attention_impl: str,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         self.register_buffer("s", torch.tensor(1 / layer_index**0.5))
         self.ln_in = ZeroCenteredRMSNorm(dim)
-        self.mha = Attention(dim, head_dim, num_kv_heads, attention_impl)
+        self.mha = Attention(dim, head_dim, num_kv_heads, attention_impl, prefix=f"{prefix}.mha" if prefix else "mha")
         self.ln_out = ZeroCenteredRMSNorm(dim)
         self.ffn = ffn
 
@@ -440,7 +455,17 @@ class Transformer(nn.Module):
                     moe["routed_scaling_factor"],
                     prefix=f"{prefix}.blocks.{i}.ffn.experts",
                 )
-            blocks.append(TransformerBlock(ffn, dim, attn["head_dim"], attn["num_kv_heads"], i + 1, attention_impl))
+            blocks.append(
+                TransformerBlock(
+                    ffn,
+                    dim,
+                    attn["head_dim"],
+                    attn["num_kv_heads"],
+                    i + 1,
+                    attention_impl,
+                    prefix=f"{prefix}.blocks.{i}" if prefix else f"blocks.{i}",
+                )
+            )
         self.blocks = nn.ModuleList(blocks)
         self.modulators: nn.ModuleList | None = None
         if (mod_dim := tower.get("modulation_dim")) is not None:

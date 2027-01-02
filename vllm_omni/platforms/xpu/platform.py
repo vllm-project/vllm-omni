@@ -3,6 +3,7 @@
 
 import sys
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
@@ -102,6 +103,24 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         return backend_name in ("sage_attn", "sage_attn_3") and xpu_utils.is_xe3p()
 
     @classmethod
+    def ring_attention_layer_idx(cls, layer_idx: int | None) -> int | None:
+        # The XPU ring selector reads the index only to test membership in SAGE_ATTN_FORCE_SDPA_BLOCKS. Hand
+        # every forced block the same representative index (the smallest forced block) and every other block
+        # None: the traced selector then has two variants, not one graph per block (recompile_limit).
+        from vllm_omni.platforms.xpu.attention.precision import forced_blocks, sage_attn_precision
+
+        blocks = forced_blocks()
+        if layer_idx is None or layer_idx not in blocks:
+            return None
+        # Logged here, at construction: a log call in the traced ring selector would graph-break it.
+        logger.info_once(
+            "Under ring attention, blocks %s run at %s (SAGE_ATTN_FORCE_SDPA_BLOCKS).",
+            ",".join(map(str, sorted(blocks))),
+            sage_attn_precision().forced_blocks,
+        )
+        return min(blocks)
+
+    @classmethod
     def get_ring_attention_impl(cls, key, attn_metadata, sp_group, layer_idx=None):
         from vllm_omni.platforms.xpu.attention.ring.select import get_xpu_ring_attention_impl
 
@@ -134,6 +153,18 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         # parallel that is mid-request, after the DeepSymm IPC rings exist, and has hung in oneCCL's
         # coll_init with every GPU idle (see warmup_device_communicators), so create them at startup.
         return True
+
+    @classmethod
+    def get_inductor_compile_options(cls) -> dict[str, Any]:
+        # Inductor autotunes each pointwise kernel once per rank, at the first
+        # (warm-up) shape. On Intel XPU the candidates often time within the
+        # noise floor there, so each rank picks a different config, and at the
+        # real shape the slow picks run 2-4x slower; in a multi-card run the
+        # slowest rank sets the step time. Without autotuning inductor uses its
+        # size heuristic: one config, the same on every rank and run. Only block
+        # size / num_warps change, not the per-element math. Caller options win
+        # on the same key, so a model can still turn autotuning back on.
+        return {"triton.autotune_pointwise": False}
 
     @classmethod
     def get_default_stage_config_path(cls) -> str:
