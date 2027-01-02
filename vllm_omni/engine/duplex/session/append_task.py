@@ -133,7 +133,8 @@ class AppendAttempt:
         if self.pcm_reservation is not None:
             if discard_pcm and self.pcm_reservation.active:
                 self.pcm_reservation.commit()
-                if not self.ctx.model_state.audio_buffer.has_pending():
+                buffer = self.ctx.model_state.audio_buffer
+                if not (buffer.has_pending() or buffer.has_reserved()):
                     self.ctx.run.input_stream.reset()
                 self.ctx.session.release_input_bytes(self.pcm_reservation.byte_count)
             else:

@@ -1473,7 +1473,8 @@ for queue updates and the final validity check before delivery.
   `stage_port.submit`. The worker returns to the mailbox immediately, so a
   later `CancelResponse` is not blocked behind an in-flight append. Only up to
   200 ms of audio from a front end is resampled on the loop, because the thread
-  hop costs about as much as that work.
+  hop costs about as much as that work. The thread resamples with a copy of the
+  session's stream, because an append task can reset the stream meanwhile.
 - **The input a session accepts is one audio stream.** The front end unpacks
   PCM16 and G.711 appends and leaves any rate other than 16 kHz to the runner,
   which resamples them with one `PCM16InputStream`. Its filter state carries
@@ -1501,9 +1502,10 @@ for queue updates and the final validity check before delivery.
       at a commit would add up to 20 samples, which opens another padded unit
       when the audio ends on a unit boundary.
     - A weight update can refuse a unit after the buffer took it. That starts a
-      new stream unless part of a later unit is already waiting in the buffer.
-      Audio accepted behind the refused unit was resampled as its continuation
-      and stays as it is.
+      new stream unless later audio already waits in the buffer or as a unit of
+      its own. If an append is being handled at that moment, the new stream
+      starts with it. Audio behind the refused unit was resampled as its
+      continuation and stays as it is.
     - Admission charges an append the front end left unresampled at its size
       in the queue or once decoded to 16 kHz, whichever is larger
       (`AppendAudio.pending_bytes`), so both stay within the session's input

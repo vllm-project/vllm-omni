@@ -2210,13 +2210,16 @@ class DuplexSessionRunner:
                             audio, fmt, sample_rate_hz=sample_rate_hz, stream=input_stream
                         )
                     else:
+                        # The thread gets a copy, because an append task can reset the stream meanwhile.
+                        fork = input_stream.fork()
                         converted = await self.offload(
                             convert_input_audio_with_rate,
                             audio,
                             fmt,
                             sample_rate_hz=sample_rate_hz,
-                            stream=input_stream,
+                            stream=fork,
                         )
+                        input_stream.take(fork)
                 except ValueError as exc:
                     self._refuse_append("bad_event", str(exc), event)
                     return

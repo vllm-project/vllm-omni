@@ -77,6 +77,11 @@ async def _send(h, step) -> None:
         await h.run(h.envelope.translate(step) if isinstance(step, dict) else step)
 
 
+def _payloads(h) -> list[dict[str, object]]:
+    """What Stage 0 received, unit by unit."""
+    return [unit.prompt["model_intermediate_buffer"]["duplex"]["payload"] for unit in h.port.submissions]
+
+
 async def _heard(*steps, **session) -> tuple[list[bytes], list[str]]:
     """Run one session step by step. Return the audio of each unit Stage 0 received, and the error codes."""
     h = await _open(**session)
@@ -87,8 +92,7 @@ async def _heard(*steps, **session) -> tuple[list[bytes], list[str]]:
                 await _send(h, step)
             except commands.DuplexCommandError as exc:
                 refused.append(exc.code)
-        payloads = [unit.prompt["model_intermediate_buffer"]["duplex"]["payload"] for unit in h.port.submissions]
-        units = [base64.b64decode(payload["audio"]) for payload in payloads if payload.get("audio")]
+        units = [base64.b64decode(payload["audio"]) for payload in _payloads(h) if payload.get("audio")]
         return units, refused + [event.code for event in h.events if event.type == "error"]
     finally:
         await close_harness(h)
@@ -112,7 +116,7 @@ async def _verdict(second: np.ndarray, rate: int, hints: dict[str, object], **se
     try:
         h.envelope.note_session_payload(session)
         await _send(h, _wire(second.tobytes(), rate=rate, **hints))
-        return h.port.submissions[0].prompt["model_intermediate_buffer"]["duplex"]["payload"]["is_speech"]
+        return _payloads(h)[0]["is_speech"]
     finally:
         await close_harness(h)
 
@@ -337,21 +341,63 @@ async def test_a_unit_refused_by_a_weight_update_is_not_heard_when_the_client_se
     assert heard == (control, ["weight_sync_in_progress"])
 
 
-@pytest.mark.asyncio
-async def test_audio_buffered_behind_a_refused_unit_keeps_its_end() -> None:
-    async def hold_submissions(h):
-        h.port.submit_gate = asyncio.Event()
-        h.submit(h.envelope.translate(_wire(_pcm16(LOUD))))
-        await h.port.submit_started.wait()
-        for ms in (1000, 500):
-            h.submit(h.envelope.translate(_wire(_pcm16(LOUD, ms))))
-        while h.runner._pending_input_appends:
-            await asyncio.sleep(0)
+async def _hold_submissions(h, *behind_ms: int) -> None:
+    """Keep the submission of one unit open. Appends of ``behind_ms`` wait behind it."""
+    h.port.submit_gate = asyncio.Event()
+    h.submit(h.envelope.translate(_wire(_pcm16(LOUD))))
+    await h.port.submit_started.wait()
+    for ms in behind_ms:
+        h.submit(h.envelope.translate(_wire(_pcm16(LOUD, ms))))
+    while h.runner._pending_input_appends:
+        await asyncio.sleep(0)
 
-    units, errors = await _heard(hold_submissions, _update_weights_before_the_unit_is_submitted, _wire(_pcm16(0, 500)))
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("behind_ms", [500, 1000], ids=["in the buffer", "queued as a unit"])
+async def test_audio_behind_a_refused_unit_keeps_its_end(behind_ms: int) -> None:
+    units, errors = await _heard(
+        lambda h: _hold_submissions(h, 1000, behind_ms),
+        _update_weights_before_the_unit_is_submitted,
+        _wire(_pcm16(0)),
+    )
 
     assert errors == ["weight_sync_in_progress"]
-    assert _samples(units[-1])[8_000:8_010].any()
+    assert _samples(b"".join(units[1:]))[behind_ms * 16 :][:10].any()
+
+
+@both_front_ends
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", [0, LOUD], ids=["silence", "speech"])
+@pytest.mark.parametrize("step", ["offload", "run_turn_detection"])
+async def test_a_unit_refused_while_the_next_append_is_handled_does_not_change_it(
+    append, step: str, level: int
+) -> None:
+    """The refusal resets the stream before the session gets the append back from the pool or from turn detection."""
+    h = await _open()
+    owner = h.runner if step == "offload" else h.runner.control
+    run = getattr(owner, step)
+
+    async def refuse_the_waiting_unit_meanwhile(*args, **kwargs):
+        setattr(owner, step, run)
+        result = await run(*args, **kwargs)
+        h.manager.weight_sync_fence.arm()
+        h.port.submit_gate.set()
+        await asyncio.gather(*h.runner.tasks.append_tasks)
+        h.manager.weight_sync_fence.disarm()
+        return result
+
+    try:
+        await _hold_submissions(h, 1000)
+        setattr(owner, step, refuse_the_waiting_unit_meanwhile)
+        await _send(h, append(_pcm16(level)))
+        await _send(h, append(_pcm16(0)))
+
+        assert [event.code for event in h.events if event.type == "error"] == ["weight_sync_in_progress"]
+        _, handled, following = _payloads(h)
+        assert handled["is_speech"] is bool(level)
+        assert _samples(base64.b64decode(following["audio"]))[:10].any() == bool(level)
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio
@@ -498,16 +544,18 @@ async def test_an_append_submitted_only_in_part_ends_the_stream() -> None:
 )
 async def test_only_long_appends_of_a_front_end_are_resampled_in_the_pool(monkeypatch, append, in_pool: bool) -> None:
     h = await _open()
-    offloaded = []
+    streams = []
 
     async def offload(fn, *args, **kwargs):
-        offloaded.append(fn)
+        if fn is convert_input_audio_with_rate:
+            streams.append(kwargs["stream"])
         return fn(*args, **kwargs)
 
     monkeypatch.setattr(h.runner, "offload", offload)
     try:
         await _send(h, append)
-        assert (convert_input_audio_with_rate in offloaded) is in_pool
+        assert len(streams) == in_pool
+        assert h.runner.run.input_stream not in streams, "an append task can reset it while the pool works"
     finally:
         await close_harness(h)
 

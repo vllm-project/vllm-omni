@@ -183,14 +183,26 @@ class PCM16InputStream:
         self._latest = None
         self.carried_samples = 0
 
+    def fork(self) -> PCM16InputStream:
+        """Return a copy that another thread can process the next append with."""
+        return copy.copy(self)
+
+    def take(self, fork: PCM16InputStream) -> None:
+        """Take over the append that ``fork`` processed."""
+        self._latest = fork._latest
+        self.carried_samples = fork.carried_samples
+
     def accept(self, *, complete: bool = True) -> None:
         """Let the next append continue the last one, or start over if its end was not accepted."""
         self._accepted = self._latest if complete else None
 
     def reset(self) -> None:
-        """Start over: the next append continues no earlier one."""
+        """Start over: the next append continues no audio accepted so far.
+
+        An append that is still being handled is not part of that audio. Once
+        it is accepted, the next one continues it.
+        """
         self._accepted = None
-        self.skip()
 
 
 def resample_pcm16_mono(raw: bytes, *, source_rate_hz: int, target_rate_hz: int) -> bytes:
