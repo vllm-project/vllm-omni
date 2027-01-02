@@ -1526,12 +1526,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if not resolved.low_cpu_mem_usage or getattr(self.od_config, "quantization_config", None) is not None:
             return
         declared = sources if sources is not None else getattr(model, "weights_sources", ())
-        prefixes = {source.prefix for source in declared}
+        prefixes = {source.prefix.rstrip(".") for source in declared}
+        prefixes.discard("")
         discovery = ModuleDiscovery.discover(model)
         plan = get_offload_plan(model)
         blocks = []
         for name, encoder in zip(discovery.encoder_names, discovery.encoders):
-            if name + "." in prefixes:
+            if name.rstrip(".") in prefixes:
                 for group in get_encoder_block_groups(encoder, name, plan):
                     blocks.extend(group)
         try:
