@@ -59,6 +59,7 @@ class StreamingCode2Wav:
         self.fallback_ids: set[str] = set()
         self.graphs: dict[int, StreamingDecodeGraphs] = {}
         self.prefix_graphs: dict[int, StreamingDecodeGraphs] = {}
+        self.prefix_pieces: dict[int, StreamingDecodeGraphs] = {}
         self.post_warmup_memory_stats: tuple[int, int] | None = None
         self.graph_pool = torch.cuda.graph_pool_handle() if capture else None
         self.capture_batch_sizes: list[int] = []
@@ -73,9 +74,14 @@ class StreamingCode2Wav:
                 self.prefix_graphs[frames] = StreamingDecodeGraphs(
                     self.decoder, sizes, frames=frames, pool=self.graph_pool, initial=True
                 )
+                piece = 1
+                while piece <= self.decoder.max_frames:
+                    self.prefix_pieces[piece] = self.graphs.get(piece) or StreamingDecodeGraphs(
+                        self.decoder, sizes, frames=piece, pool=self.graph_pool
+                    )
+                    piece *= 2
 
         if capture and self.capture_batch_sizes and (self.graphs or self.prefix_graphs):
-            # Process allocator totals after initial capture, excluding later lazy captures.
             try:
                 device = self.decoder.device
                 self.post_warmup_memory_stats = (
@@ -108,17 +114,18 @@ class StreamingCode2Wav:
         position_tensor = index_to_device(positions, device, dtype=torch.int32)
         pcm = None if prefix else torch.empty(len(codes), frames_total * sd.spf, device=device, dtype=torch.float32)
         values = codes
+        batch_captured = len(codes) <= max(self.capture_batch_sizes, default=0)
+        pieces = self.prefix_pieces if prefix and batch_captured and frames_total not in self.prefix_graphs else {}
         offset = 0
         while offset < frames_total:
             remaining = frames_total - offset
-            initial = prefix and offset == 0
-            frames = min(remaining, sd.RING if initial else sd.max_frames)
+            initial = prefix and offset == 0 and not pieces
+            if pieces:
+                frames = max(size for size in pieces if size <= remaining)
+            else:
+                frames = min(remaining, sd.RING if initial else sd.max_frames)
             value = values[:, :, offset : offset + frames].transpose(1, 2).to(torch.int32).contiguous()
-            graphs = self.prefix_graphs if initial else self.graphs
-            if initial and frames not in self.prefix_graphs and self.capture_batch_sizes:
-                self.prefix_graphs[frames] = StreamingDecodeGraphs(
-                    sd, self.capture_batch_sizes, frames=frames, pool=self.graph_pool, initial=True
-                )
+            graphs = pieces or (self.prefix_graphs if initial else self.graphs)
             fn = graphs.get(frames)
             if fn is not None:
                 wav = fn(value, slot_tensor, position_tensor + offset)

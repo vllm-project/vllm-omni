@@ -110,17 +110,87 @@ def test_icl_primes_once_and_continues_past_window(monkeypatch):
     cache = {"prefix_frames": 4}
     assert cache["prefix_frames"] > backend.decoder.max_frames
     first = _decode(backend, [[1, 2, 3, 4, 5]], ["icl"], [cache])[0]
-    assert [call[0].shape[1] for call in backend.decoder.calls] == [4, 1]
-    assert [call[2] for call in backend.decoder.calls] == [[0], [4]]
+    assert [call[0].shape[1] for call in backend.decoder.calls] == [2, 2, 1]
+    assert [call[2] for call in backend.decoder.calls] == [[0], [2], [4]]
     torch.testing.assert_close(first, torch.tensor([[15.0, 15.0]]))
     follow = _decode(backend, [[1, 2]], ["icl"], [cache])[0]
     torch.testing.assert_close(follow, torch.tensor([[16.0, 16.0, 18.0, 18.0]]))
     past_window = _decode(backend, [[7]], ["icl"], [cache])[0]
     torch.testing.assert_close(past_window, torch.tensor([[25.0, 25.0]]))
     assert backend.request_states["icl"].position == 8
-    assert [call[2] for call in backend.decoder.calls] == [[0], [4], [5], [7]]
+    assert [call[2] for call in backend.decoder.calls] == [[0], [2], [4], [5], [7]]
     backend.release(["icl"])
     assert len(backend.free_slots) == 2
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_new_reference_lengths_replay_startup_graphs(monkeypatch, batch):
+    captured: list[int] = []
+    replayed: list[int] = []
+
+    class Graphs(_Graphs):
+        def __init__(self, sd, batch_sizes, frames, pool=None, *, initial=False):
+            super().__init__(sd, batch_sizes, frames, pool, initial=initial)
+            captured.append(frames)
+
+        def __call__(self, codes, slots, positions):
+            assert codes.shape[1] == self.frames
+            replayed.append(self.frames)
+            return super().__call__(codes, slots, positions)
+
+    monkeypatch.setattr(_Codec, "RING", 128)
+    monkeypatch.setattr(_Codec, "window", 72)
+    monkeypatch.setattr(_Codec, "max_frames", 57)
+    monkeypatch.setattr(module, "StreamingCodecDecoder", _Codec)
+    monkeypatch.setattr(module, "StreamingDecodeGraphs", Graphs)
+    backend = module.StreamingCode2Wav(
+        None, num_slots=2, max_batch_size=2, batch_sizes=[1, 2], frame_sizes=[1, 2, 4, 8, 16, 25], capture=True
+    )
+    startup = list(captured)
+    assert sorted(startup) == [1, 2, 4, 8, 16, 25, 32, 72]
+    ids = [str(row) for row in range(batch)]
+    for prefix in range(1, 101):
+        backend.decoder.calls.clear()
+        replayed.clear()
+        out = _decode(backend, [[1] * (prefix + 1)] * batch, ids, [{"prefix_frames": prefix}] * batch)
+        for wav in out:
+            torch.testing.assert_close(wav, torch.full((1, 2), prefix + 1.0))
+        *primed, suffix = replayed
+        assert sum(primed) == prefix and suffix == 1
+        assert len(primed) == (1 if prefix == 72 else prefix // 32 + (prefix % 32).bit_count())
+        assert len(backend.decoder.calls) == len(replayed)
+        assert backend.decoder.calls[-1][2] == [prefix] * batch
+        backend.release(ids)
+    assert captured == startup
+
+
+@pytest.mark.parametrize("batch_sizes", [[1], []])
+def test_reference_group_larger_than_captured_batches_is_primed_whole(monkeypatch, batch_sizes):
+    captured: list[int] = []
+
+    class Graphs(_Graphs):
+        def __init__(self, sd, batch_sizes, frames, pool=None, *, initial=False):
+            self.pool, self.sd, self.frames = pool, sd, frames
+            captured.append(frames)
+
+        def __call__(self, codes, slots, positions):
+            return self.sd(codes, slots, positions)
+
+    monkeypatch.setattr(_Codec, "RING", 128)
+    monkeypatch.setattr(_Codec, "window", 72)
+    monkeypatch.setattr(_Codec, "max_frames", 57)
+    monkeypatch.setattr(module, "StreamingCodecDecoder", _Codec)
+    monkeypatch.setattr(module, "StreamingDecodeGraphs", Graphs)
+    backend = module.StreamingCode2Wav(
+        None, num_slots=4, max_batch_size=4, batch_sizes=batch_sizes, frame_sizes=[1, 25], capture=True
+    )
+    startup = list(captured)
+    ids = ["0", "1", "2", "3"]
+    out = _decode(backend, [[1] * 64] * 4, ids, [{"prefix_frames": 63}] * 4)
+    for wav in out:
+        torch.testing.assert_close(wav, torch.full((1, 2), 64.0))
+    assert [codes.shape[:2] for codes, _slots, _positions in backend.decoder.calls] == [(4, 63), (4, 1)]
+    assert captured == startup
 
 
 def test_icl_and_xvec_share_suffix_batches(monkeypatch):
