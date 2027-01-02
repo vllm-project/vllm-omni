@@ -100,11 +100,7 @@ steps:
             python3 -c 'from fastvideo_kernel.block_sparse_attn import block_sparse_attn_triton;
             from flashinfer.sparse import VariableBlockSparseAttentionWrapper;
             assert callable(VariableBlockSparseAttentionWrapper)'
-          - pytest -s -v tests/diffusion/attention/test_cudnn_attn.py -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
-          - >-
-            pytest -s -v tests/diffusion/attention/ tests/diffusion/utils/ tests/diffusion/lora/
-            --ignore=tests/diffusion/attention/test_cudnn_attn.py
-            -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
+          - pytest -s -v tests/diffusion/attention/ tests/diffusion/utils/ tests/diffusion/lora/ -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
         mirror_hardwares: l4_1
 
       - label: "Diffusion · Attention & Model Test with H100"
