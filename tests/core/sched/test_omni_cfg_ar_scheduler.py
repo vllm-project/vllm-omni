@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import logging
+
 import pytest
 from vllm import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_omni.core.sched import omni_cfg_ar_scheduler as sched_mod
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
-from vllm_omni.core.sched.omni_cfg_ar_scheduler import OmniCFGARScheduler
+from vllm_omni.core.sched.omni_cfg_ar_scheduler import (
+    CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX,
+    OmniCFGARScheduler,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -102,3 +108,58 @@ def test_new_prefill_waits_for_initial_streaming_audio(monkeypatch):
     assert scheduler._should_defer_waiting_admission()
     request.append_output_token_ids(0)
     assert not scheduler._should_defer_waiting_admission()
+
+
+def test_overlap_event_emits_only_for_distinct_logical_requests(monkeypatch):
+    emitted: list[tuple[str, tuple[object, ...]]] = []
+
+    def _record_debug(message: str, *args: object) -> None:
+        emitted.append((message, args))
+
+    monkeypatch.setattr(sched_mod.logger, "isEnabledFor", lambda level: level >= logging.INFO)
+    monkeypatch.setattr(sched_mod.logger, "debug", _record_debug)
+
+    disabled_a, disabled_b = _request("disabled_a", 20), _request("disabled_b", 10)
+    disabled_scheduler = _scheduler(monkeypatch, [disabled_a, disabled_b])
+    disabled_scheduler.schedule()
+    assert emitted == []
+    assert not hasattr(disabled_scheduler, "_last_overlap_units")
+
+    monkeypatch.setattr(sched_mod.logger, "isEnabledFor", lambda level: level >= logging.DEBUG)
+
+    cond, uncond = _request("cond", 20), _request("uncond", 10)
+    pair_scheduler = _scheduler(monkeypatch, [cond, uncond])
+    pair_scheduler.schedule()
+    assert emitted == []
+
+    plain_a, plain_b = _request("plain_a", 20), _request("plain_b", 10)
+    scheduler = _scheduler(monkeypatch, [plain_a, plain_b])
+    scheduler.schedule()
+    assert emitted == [("%s count=%d", (CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX, 2))]
+
+    scheduler.schedule()
+    assert len(emitted) == 1
+
+    scheduler.running = [plain_a]
+    scheduler.schedule()
+    assert len(emitted) == 1
+
+    scheduler.running = [plain_a, plain_b]
+    scheduler.schedule()
+    assert emitted == [
+        ("%s count=%d", (CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX, 2)),
+        ("%s count=%d", (CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX, 2)),
+    ]
+
+    plain_c, plain_d = _request("plain_c", 20), _request("plain_d", 10)
+    scheduler.running = [plain_c, plain_d]
+    scheduler.requests = {plain_c.request_id: plain_c, plain_d.request_id: plain_d}
+    scheduler.schedule()
+    assert emitted == [
+        ("%s count=%d", (CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX, 2)),
+        ("%s count=%d", (CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX, 2)),
+        ("%s count=%d", (CONCURRENT_LOGICAL_REQUESTS_LOG_PREFIX, 2)),
+    ]
+
+    scheduler.schedule()
+    assert len(emitted) == 3

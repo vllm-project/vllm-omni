@@ -11,17 +11,33 @@ from transformers.models.t5gemma2.modeling_t5gemma2 import (
     sliding_window_mask_function,
 )
 
+from vllm_omni.model_executor.models.breeze_tts_2.compile_utils import (
+    maybe_compile_breeze,
+    resolve_breeze_execution_settings,
+)
 from vllm_omni.platforms import current_omni_platform
 
 
 class BreezeTextEncoderCompiled:
     """Compiled prefill layers without retaining large activation graph pools."""
 
-    def __init__(self, encoder: T5Gemma2TextEncoder, projection: nn.Linear) -> None:
+    def __init__(
+        self,
+        encoder: T5Gemma2TextEncoder,
+        projection: nn.Linear,
+        *,
+        use_compile: bool | None = None,
+        compile_disabled_reason: str | None = None,
+    ) -> None:
         self.encoder = encoder
         self.projection = projection
-        self._layer = torch.compile(
+        if use_compile is None:
+            _, use_compile, compile_disabled_reason = resolve_breeze_execution_settings()
+        self._layer = maybe_compile_breeze(
             T5Gemma2EncoderLayer.forward,
+            component="text_encoder",
+            use_compile=use_compile,
+            disabled_reason=compile_disabled_reason,
             fullgraph=True,
             dynamic=True,
             options={"triton.cudagraphs": False, "epilogue_fusion": False},
@@ -56,6 +72,8 @@ class BreezeTextEncoderCompiled:
         return [output[row, :length].clone() for row, length in enumerate(lengths)]
 
     def warmup(self, max_batch_size: int) -> None:
+        if self._layer is T5Gemma2EncoderLayer.forward:
+            return
         # Dynamo specializes size-one dimensions; a second batch exercises
         # the general batch dimension used by paired and reference prompts.
         for batch in sorted({1, max_batch_size}):
@@ -64,7 +82,15 @@ class BreezeTextEncoderCompiled:
 
 
 class BreezeTextEncoderGraph:
-    def __init__(self, encoder: T5Gemma2TextEncoder, projection: nn.Linear, size: int, batch_size: int = 1) -> None:
+    def __init__(
+        self,
+        encoder: T5Gemma2TextEncoder,
+        projection: nn.Linear,
+        size: int,
+        batch_size: int = 1,
+        *,
+        enforce_eager: bool = False,
+    ) -> None:
         device = projection.weight.device
         dtype = projection.weight.dtype
         self.ids = torch.zeros((batch_size, size), device=device, dtype=torch.long)
@@ -77,11 +103,14 @@ class BreezeTextEncoderGraph:
         self.masks = {"full_attention": self.full_mask, "sliding_attention": self.local_mask}
         self._encoder = encoder
         self._projection = projection
-        for _ in range(3):
-            self._encode(encoder, projection)
-        current_omni_platform.synchronize()
         self.output: torch.Tensor | None = None
-        self.graph = current_omni_platform.capture_graph(self._run)
+        if enforce_eager:
+            self.graph = None
+        else:
+            for _ in range(3):
+                self._encode(encoder, projection)
+            current_omni_platform.synchronize()
+            self.graph = current_omni_platform.capture_graph(self._run)
 
     def _encode(self, encoder: T5Gemma2TextEncoder, projection: nn.Linear) -> torch.Tensor:
         embedding = encoder.embed_tokens
