@@ -72,5 +72,24 @@ Parameters:
 - memory_pool_size: RDMA memory pool size in bytes.
 - memory_pool_device: `"cpu"` (pinned) or `"cuda"` (GPUDirect / XGMI RDMA).
 
+## Unread and Stale Buffer Reclamation
+
+When the orchestrator releases a request, the native MRv2 data plane calls
+`cleanup_prefix()` with `{request_id}_{stage_id}_` to retire unread chunks for
+that external request ID and source stage before the 300 s TTL sweep.
+
+The first valid pull request claims the chunk under the buffer lock and marks
+it in flight. A metadata query (`QUERY_INFO`) alone does not claim it. Once in
+flight, duplicate pulls, replacement `put()` calls, explicit `cleanup()`,
+`cleanup_prefix()`, and periodic TTL sweeps leave the source buffer untouched
+until `batch_write()` finishes. Successful writes retire and release
+sender-owned memory before replying `TRANS_DONE`. Failed writes restore unread
+tracking so live requests remain retryable while subsequent `cleanup_prefix()`
+calls can still reclaim them; if `cleanup()` or `cleanup_prefix()` arrives
+while a write is already in flight, retirement is deferred and the buffer is
+released as soon as `batch_write()` finishes even if the write fails. For a
+borrowed `ManagedBuffer`, retiring the publication leaves the caller
+responsible for releasing the memory.
+
 For more details, refer to the
 [Mori repository](https://github.com/ROCm/mori).
