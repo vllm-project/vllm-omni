@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from PIL import Image
@@ -62,6 +63,7 @@ from vllm_omni.model_extras.invoker_render import invoker_render_proxy_stream_sp
 from vllm_omni.model_extras.kandinsky6 import (
     KANDINSKY6_EXTRA_BODY_PARAMS,
     KANDINSKY6_EXTRA_OUTPUT_PARAMS,
+    Kandinsky6VideoGenerationDefaults,
     get_kandinsky6_video_generation_defaults,
     preserve_kandinsky6_reference_image_size,
 )
@@ -181,6 +183,41 @@ class TransformerConfigSubfolderResolver(Protocol):
     ) -> str: ...
 
 
+class RequestVideoGenerationDefaultsBuilder(Protocol):
+    def __call__(
+        self,
+        extra_body: Mapping[str, Any] | None,
+        *,
+        request_params: Mapping[str, Any] | None,
+    ) -> VideoGenerationDefaults: ...
+
+
+@dataclass(frozen=True)
+class ModelExtraSpec:
+    """Typed model-specific request/output option declaration."""
+
+    extra_body_params: frozenset[str] = field(default_factory=frozenset)
+    extra_output_params: frozenset[str] = field(default_factory=frozenset)
+    init_extra_args_for_non_diffusion_stages: bool = False
+    output_tensor_range: OutputTensorRange = "negative_one_to_one"
+    text_to_image_prompt_builder: TextToImagePromptBuilder | None = None
+    image_to_image_prompt_builder: ImageToImagePromptBuilder | None = None
+    image_to_video_prompt_builder: ImageToVideoPromptBuilder | None = None
+    reference_image_size_resolver: ReferenceImageSizeResolver | None = None
+    transformer_config_subfolder_resolver: TransformerConfigSubfolderResolver | None = None
+    proxy_stream_spec_resolver: Callable[[str], ProxyStreamSpec] | None = None
+    video_generation_defaults_builder: (
+        Callable[[Mapping[str, Any] | None], VideoGenerationDefaults | Kandinsky6VideoGenerationDefaults] | None
+    ) = None
+    request_video_generation_defaults_builder: RequestVideoGenerationDefaultsBuilder | None = None
+    checkpoint_video_generation_defaults_builder: (
+        Callable[[Mapping[str, Any] | None, str, str | None], VideoGenerationDefaults] | None
+    ) = None
+    ar_input_builder: Callable[..., Any] | None = None
+    ar_tokenizer_validator: Callable[[Any], None] | None = None
+    ar_max_tokens_builder: Callable[..., int] | None = None
+
+
 def default_x_to_text_prompt(
     model: str,
     prompt: str,
@@ -250,111 +287,107 @@ def _always_preserve_reference_image_size(
     return True
 
 
-_EXTRA_SPECS: dict[str, dict[str, Any]] = {
-    "BagelPipeline": {
-        "extra_body_params": BAGEL_EXTRA_BODY_PARAMS,
-        "extra_output_params": BAGEL_EXTRA_OUTPUT_PARAMS,
-        "init_extra_args_for_non_diffusion_stages": BAGEL_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
-        "text_to_image_prompt_builder": build_bagel_text_to_image_prompt,
-        "image_to_image_prompt_builder": build_bagel_image_to_image_prompt,
-    },
-    "SenseNovaU1Pipeline": {
-        "extra_body_params": SENSENOVA_U1_EXTRA_BODY_PARAMS,
-        "extra_output_params": SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
-    },
+_EXTRA_SPECS: dict[str, ModelExtraSpec] = {
+    "BagelPipeline": ModelExtraSpec(
+        extra_body_params=BAGEL_EXTRA_BODY_PARAMS,
+        extra_output_params=BAGEL_EXTRA_OUTPUT_PARAMS,
+        init_extra_args_for_non_diffusion_stages=BAGEL_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
+        text_to_image_prompt_builder=build_bagel_text_to_image_prompt,
+        image_to_image_prompt_builder=build_bagel_image_to_image_prompt,
+    ),
+    "SenseNovaU1Pipeline": ModelExtraSpec(
+        extra_body_params=SENSENOVA_U1_EXTRA_BODY_PARAMS,
+        extra_output_params=SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
+    ),
     # Cosmos3 scales and center crops the conditioning image to the requested
     # size itself.
-    "Cosmos3OmniDiffusersPipeline": {
-        "extra_body_params": COSMOS3_EXTRA_BODY_PARAMS,
-        "extra_output_params": COSMOS3_EXTRA_OUTPUT_PARAMS,
-        "reference_image_size_resolver": _always_preserve_reference_image_size,
+    "Cosmos3OmniDiffusersPipeline": ModelExtraSpec(
+        extra_body_params=COSMOS3_EXTRA_BODY_PARAMS,
+        extra_output_params=COSMOS3_EXTRA_OUTPUT_PARAMS,
+        reference_image_size_resolver=_always_preserve_reference_image_size,
         # The shared T2I example already supplies modalities=["image"].
-    },
-    "Cosmos3OmniPipeline": {
-        "extra_body_params": COSMOS3_EXTRA_BODY_PARAMS,
-        "extra_output_params": COSMOS3_EXTRA_OUTPUT_PARAMS,
-        "reference_image_size_resolver": _always_preserve_reference_image_size,
-    },
-    "Cosmos3MultiviewPipeline": {
-        "extra_body_params": COSMOS3_MULTIVIEW_EXTRA_BODY_PARAMS,
-        "extra_output_params": frozenset(),
-    },
-    "Cosmos3NanoSimBimanualPipeline": {
-        "extra_body_params": COSMOS3_NANO_SIM_BIMANUAL_EXTRA_BODY_PARAMS,
-        "extra_output_params": COSMOS3_NANO_SIM_BIMANUAL_EXTRA_OUTPUT_PARAMS,
-    },
-    "Cosmos3NanoSimTransferPipeline": {
-        "extra_body_params": COSMOS3_NANO_SIM_TRANSFER_EXTRA_BODY_PARAMS,
-        "extra_output_params": COSMOS3_NANO_SIM_TRANSFER_EXTRA_OUTPUT_PARAMS,
-    },
-    "Cosmos3NanoSimAutoPipeline": {
-        "extra_body_params": COSMOS3_NANO_SIM_AUTO_EXTRA_BODY_PARAMS,
-        "extra_output_params": COSMOS3_NANO_SIM_AUTO_EXTRA_OUTPUT_PARAMS,
-    },
-    "Magi2Pipeline": {
-        "extra_body_params": MAGI2_EXTRA_BODY_PARAMS,
-        "extra_output_params": MAGI2_EXTRA_OUTPUT_PARAMS,
-        "video_generation_defaults_builder": get_magi2_video_generation_defaults,
-        "reference_image_size_resolver": magi2_preserves_reference_image_size,
-    },
-    "Magi2VideoPipeline": {
-        "extra_body_params": MAGI2_VIDEO_EXTRA_BODY_PARAMS,
-        "extra_output_params": MAGI2_VIDEO_EXTRA_OUTPUT_PARAMS,
-        "request_video_generation_defaults_builder": get_magi2_request_video_generation_defaults,
-        "reference_image_size_resolver": magi2_preserves_reference_image_size,
-    },
-    "HyNomasPipeline": {
-        "extra_body_params": HY_NOMAS_EXTRA_BODY_PARAMS,
-        "video_generation_defaults_builder": get_hy_nomas_video_generation_defaults,
-        "output_tensor_range": "zero_to_one",
-    },
-    "HyNomasModularPipeline": {
-        "extra_body_params": HY_NOMAS_EXTRA_BODY_PARAMS,
-        "video_generation_defaults_builder": get_hy_nomas_video_generation_defaults,
-        "output_tensor_range": "zero_to_one",
-    },
-    "HeliosPipeline": {
-        "extra_body_params": HELIOS_EXTRA_BODY_PARAMS,
-        "extra_output_params": HELIOS_EXTRA_OUTPUT_PARAMS,
-    },
-    "Kandinsky6TI2VAPipeline": {
-        "extra_body_params": KANDINSKY6_EXTRA_BODY_PARAMS,
-        "extra_output_params": KANDINSKY6_EXTRA_OUTPUT_PARAMS,
-        "video_generation_defaults_builder": get_kandinsky6_video_generation_defaults,
-        "reference_image_size_resolver": preserve_kandinsky6_reference_image_size,
+    ),
+    "Cosmos3OmniPipeline": ModelExtraSpec(
+        extra_body_params=COSMOS3_EXTRA_BODY_PARAMS,
+        extra_output_params=COSMOS3_EXTRA_OUTPUT_PARAMS,
+        reference_image_size_resolver=_always_preserve_reference_image_size,
+    ),
+    "Cosmos3MultiviewPipeline": ModelExtraSpec(
+        extra_body_params=COSMOS3_MULTIVIEW_EXTRA_BODY_PARAMS,
+        extra_output_params=frozenset(),
+    ),
+    "Cosmos3NanoSimBimanualPipeline": ModelExtraSpec(
+        extra_body_params=COSMOS3_NANO_SIM_BIMANUAL_EXTRA_BODY_PARAMS,
+        extra_output_params=COSMOS3_NANO_SIM_BIMANUAL_EXTRA_OUTPUT_PARAMS,
+    ),
+    "Cosmos3NanoSimTransferPipeline": ModelExtraSpec(
+        extra_body_params=COSMOS3_NANO_SIM_TRANSFER_EXTRA_BODY_PARAMS,
+        extra_output_params=COSMOS3_NANO_SIM_TRANSFER_EXTRA_OUTPUT_PARAMS,
+    ),
+    "Cosmos3NanoSimAutoPipeline": ModelExtraSpec(
+        extra_body_params=COSMOS3_NANO_SIM_AUTO_EXTRA_BODY_PARAMS,
+        extra_output_params=COSMOS3_NANO_SIM_AUTO_EXTRA_OUTPUT_PARAMS,
+    ),
+    "Magi2Pipeline": ModelExtraSpec(
+        extra_body_params=MAGI2_EXTRA_BODY_PARAMS,
+        extra_output_params=MAGI2_EXTRA_OUTPUT_PARAMS,
+        video_generation_defaults_builder=get_magi2_video_generation_defaults,
+        reference_image_size_resolver=magi2_preserves_reference_image_size,
+    ),
+    "Magi2VideoPipeline": ModelExtraSpec(
+        extra_body_params=MAGI2_VIDEO_EXTRA_BODY_PARAMS,
+        extra_output_params=MAGI2_VIDEO_EXTRA_OUTPUT_PARAMS,
+        request_video_generation_defaults_builder=get_magi2_request_video_generation_defaults,
+        reference_image_size_resolver=magi2_preserves_reference_image_size,
+    ),
+    "HyNomasPipeline": ModelExtraSpec(
+        extra_body_params=HY_NOMAS_EXTRA_BODY_PARAMS,
+        video_generation_defaults_builder=get_hy_nomas_video_generation_defaults,
+        output_tensor_range="zero_to_one",
+    ),
+    "HyNomasModularPipeline": ModelExtraSpec(
+        extra_body_params=HY_NOMAS_EXTRA_BODY_PARAMS,
+        video_generation_defaults_builder=get_hy_nomas_video_generation_defaults,
+        output_tensor_range="zero_to_one",
+    ),
+    "HeliosPipeline": ModelExtraSpec(
+        extra_body_params=HELIOS_EXTRA_BODY_PARAMS,
+        extra_output_params=HELIOS_EXTRA_OUTPUT_PARAMS,
+    ),
+    "Kandinsky6TI2VAPipeline": ModelExtraSpec(
+        extra_body_params=KANDINSKY6_EXTRA_BODY_PARAMS,
+        extra_output_params=KANDINSKY6_EXTRA_OUTPUT_PARAMS,
+        video_generation_defaults_builder=get_kandinsky6_video_generation_defaults,
+        reference_image_size_resolver=preserve_kandinsky6_reference_image_size,
         # forward() returns uint8 frames already; declared for completeness.
-        "output_tensor_range": "zero_to_one",
-    },
-    "InvokerRenderPipeline": {
-        "reference_image_size_resolver": _always_preserve_reference_image_size,
-        "proxy_stream_spec_resolver": invoker_render_proxy_stream_spec,
-    },
-    "HeliosPyramidPipeline": {
-        "extra_body_params": HELIOS_EXTRA_BODY_PARAMS,
-        "extra_output_params": HELIOS_EXTRA_OUTPUT_PARAMS,
-    },
-    "LingBotVideoPipeline": {
-        "extra_body_params": LINGBOT_VIDEO_EXTRA_BODY_PARAMS,
-        "output_tensor_range": "zero_to_one",
+        output_tensor_range="zero_to_one",
+    ),
+    "InvokerRenderPipeline": ModelExtraSpec(
+        reference_image_size_resolver=_always_preserve_reference_image_size,
+        proxy_stream_spec_resolver=invoker_render_proxy_stream_spec,
+    ),
+    "LingBotVideoPipeline": ModelExtraSpec(
+        extra_body_params=LINGBOT_VIDEO_EXTRA_BODY_PARAMS,
+        output_tensor_range="zero_to_one",
         # Shared T2I/I2V envelopes select the output modality. LingBot's
         # pipeline owns model-specific validation and normalization.
-    },
+    ),
     **{
-        model_class_name: {
-            "reference_image_size_resolver": _always_preserve_reference_image_size,
-            "transformer_config_subfolder_resolver": minimax_h3_transformer_subfolder,
-        }
+        model_class_name: ModelExtraSpec(
+            reference_image_size_resolver=_always_preserve_reference_image_size,
+            transformer_config_subfolder_resolver=minimax_h3_transformer_subfolder,
+        )
         for model_class_name in (
             "MiniMaxH3Pipeline",
             "MiniMaxH3ModularPipeline",
         )
     },
     # TaoMate-R1 resizes each ordered reference to a 2048-pixel short edge itself.
-    "TaoMateR1Pipeline": {
-        "reference_image_size_resolver": _always_preserve_reference_image_size,
-    },
-    "RegenerateH3Pipeline": {
-        "video_generation_defaults_builder": lambda _: VideoGenerationDefaults(
+    "TaoMateR1Pipeline": ModelExtraSpec(
+        reference_image_size_resolver=_always_preserve_reference_image_size,
+    ),
+    "RegenerateH3Pipeline": ModelExtraSpec(
+        video_generation_defaults_builder=lambda _: VideoGenerationDefaults(
             width=1344,
             height=768,
             num_frames=124,
@@ -365,19 +398,24 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
             output="regenerate-ic.mp4",
             default_negative_prompt=None,
         ),
-    },
+    ),
     # PAN 2 scales and center crops the first frame to the requested size itself.
-    "PAN2ModularPipeline": {
-        "reference_image_size_resolver": _always_preserve_reference_image_size,
-        "video_generation_defaults_builder": get_pan2_video_generation_defaults,
-        "checkpoint_video_generation_defaults_builder": get_pan2_checkpoint_video_generation_defaults,
-    },
+    "PAN2ModularPipeline": ModelExtraSpec(
+        reference_image_size_resolver=_always_preserve_reference_image_size,
+        video_generation_defaults_builder=get_pan2_video_generation_defaults,
+        checkpoint_video_generation_defaults_builder=get_pan2_checkpoint_video_generation_defaults,
+    ),
     **{
-        model_class_name: {
-            "extra_body_params": LTX_EXTRA_BODY_PARAMS,
-            "extra_output_params": LTX_EXTRA_OUTPUT_PARAMS,
-            "reference_image_size_resolver": ltx_preserves_reference_image_size,
-        }
+        model_class_name: ModelExtraSpec(
+            extra_body_params=LTX_EXTRA_BODY_PARAMS,
+            extra_output_params=LTX_EXTRA_OUTPUT_PARAMS,
+            reference_image_size_resolver=ltx_preserves_reference_image_size,
+            transformer_config_subfolder_resolver=(
+                ltx_transformer_config_subfolder
+                if model_class_name in ("LTX2Pipeline", "LTX2TwoStagePipeline")
+                else None
+            ),
+        )
         for model_class_name in (
             "LTX2Pipeline",
             "LTX2TwoStagePipeline",
@@ -391,76 +429,73 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     # (``od_config.model_class_name`` == the diffusion registry arch key). The
     # "HunyuanImage3Pipeline" alias is kept for any path that surfaces the
     # pipeline class name instead.
-    "HunyuanImage3ForCausalMM": {
-        "extra_body_params": HUNYUAN_IMAGE3_EXTRA_BODY_PARAMS,
-        "extra_output_params": HUNYUAN_IMAGE3_EXTRA_OUTPUT_PARAMS,
-        "init_extra_args_for_non_diffusion_stages": HUNYUAN_IMAGE3_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
-        "ar_input_builder": build_hunyuan_image3_ar_stage_inputs,
-        "ar_tokenizer_validator": validate_hunyuan_image3_ar_tokenizer,
-    },
-    "SanaVideoPipeline": {
-        "extra_body_params": SANA_VIDEO_EXTRA_BODY_PARAMS,
-    },
-    "SanaImageToVideoPipeline": {
-        "extra_body_params": SANA_VIDEO_EXTRA_BODY_PARAMS,
-    },
-    "LTX2TextToAudioPipeline": {
-        "extra_body_params": LTX_T2A_EXTRA_BODY_PARAMS,
-        "extra_output_params": LTX_EXTRA_OUTPUT_PARAMS,
-        "transformer_config_subfolder_resolver": ltx_transformer_config_subfolder,
-    },
-    "WanVACEPipeline": {
-        "extra_body_params": VACE_EXTRA_BODY_PARAMS,
-        "extra_output_params": VACE_EXTRA_OUTPUT_PARAMS,
-        "image_to_video_prompt_builder": build_vace_image_to_video_prompt,
-    },
-    "MammothModa2DiTPipeline": {
-        "extra_body_params": MAMMOTHMODA2_PREVIEW_EXTRA_BODY_PARAMS,
-        "extra_output_params": MAMMOTHMODA2_PREVIEW_EXTRA_OUTPUT_PARAMS,
-        "init_extra_args_for_non_diffusion_stages": MAMMOTHMODA2_PREVIEW_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
-        "text_to_image_prompt_builder": build_mammothmoda2_text_to_image_prompt,
-    },
-    "MingImagePipeline": {
-        "extra_body_params": MING_FLASH_OMNI_EXTRA_BODY_PARAMS,
-        "extra_output_params": MING_FLASH_OMNI_EXTRA_OUTPUT_PARAMS,
-        "init_extra_args_for_non_diffusion_stages": MING_FLASH_OMNI_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
-        "text_to_image_prompt_builder": build_ming_flash_omni_text_to_image_prompt,
-        "image_to_image_prompt_builder": build_ming_flash_omni_image_to_image_prompt,
-    },
-    "MingImageDiffusionPipeline": {
-        "extra_body_params": MING_IMAGE_EXTRA_BODY_PARAMS,
-        "extra_output_params": MING_IMAGE_EXTRA_OUTPUT_PARAMS,
-        "init_extra_args_for_non_diffusion_stages": MING_IMAGE_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
-        "text_to_image_prompt_builder": build_ming_image_text_to_image_prompt,
-        "image_to_image_prompt_builder": build_ming_image_image_to_image_prompt,
-    },
-    "QwenImage21Pipeline": {
-        "extra_body_params": QWEN_IMAGE_21_EXTRA_BODY_PARAMS,
-        "image_to_image_prompt_builder": build_qwen_image_21_image_to_image_prompt,
-    },
-    "Flux3Pipeline": {
-        "extra_body_params": frozenset({"flow_shift"}),
-        "image_to_image_prompt_builder": default_image_to_image_prompt,
-        "reference_image_size_resolver": _always_preserve_reference_image_size,
-    },
+    "HunyuanImage3ForCausalMM": ModelExtraSpec(
+        extra_body_params=HUNYUAN_IMAGE3_EXTRA_BODY_PARAMS,
+        extra_output_params=HUNYUAN_IMAGE3_EXTRA_OUTPUT_PARAMS,
+        init_extra_args_for_non_diffusion_stages=HUNYUAN_IMAGE3_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
+        ar_input_builder=build_hunyuan_image3_ar_stage_inputs,
+        ar_tokenizer_validator=validate_hunyuan_image3_ar_tokenizer,
+    ),
+    "SanaVideoPipeline": ModelExtraSpec(
+        extra_body_params=SANA_VIDEO_EXTRA_BODY_PARAMS,
+    ),
+    "SanaImageToVideoPipeline": ModelExtraSpec(
+        extra_body_params=SANA_VIDEO_EXTRA_BODY_PARAMS,
+    ),
+    "LTX2TextToAudioPipeline": ModelExtraSpec(
+        extra_body_params=LTX_T2A_EXTRA_BODY_PARAMS,
+        extra_output_params=LTX_EXTRA_OUTPUT_PARAMS,
+        transformer_config_subfolder_resolver=ltx_transformer_config_subfolder,
+    ),
+    "WanVACEPipeline": ModelExtraSpec(
+        extra_body_params=VACE_EXTRA_BODY_PARAMS,
+        extra_output_params=VACE_EXTRA_OUTPUT_PARAMS,
+        image_to_video_prompt_builder=build_vace_image_to_video_prompt,
+    ),
+    "MammothModa2DiTPipeline": ModelExtraSpec(
+        extra_body_params=MAMMOTHMODA2_PREVIEW_EXTRA_BODY_PARAMS,
+        extra_output_params=MAMMOTHMODA2_PREVIEW_EXTRA_OUTPUT_PARAMS,
+        init_extra_args_for_non_diffusion_stages=MAMMOTHMODA2_PREVIEW_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
+        text_to_image_prompt_builder=build_mammothmoda2_text_to_image_prompt,
+    ),
+    "MingImagePipeline": ModelExtraSpec(
+        extra_body_params=MING_FLASH_OMNI_EXTRA_BODY_PARAMS,
+        extra_output_params=MING_FLASH_OMNI_EXTRA_OUTPUT_PARAMS,
+        init_extra_args_for_non_diffusion_stages=MING_FLASH_OMNI_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
+        text_to_image_prompt_builder=build_ming_flash_omni_text_to_image_prompt,
+        image_to_image_prompt_builder=build_ming_flash_omni_image_to_image_prompt,
+    ),
+    "MingImageDiffusionPipeline": ModelExtraSpec(
+        extra_body_params=MING_IMAGE_EXTRA_BODY_PARAMS,
+        extra_output_params=MING_IMAGE_EXTRA_OUTPUT_PARAMS,
+        init_extra_args_for_non_diffusion_stages=MING_IMAGE_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES,
+        text_to_image_prompt_builder=build_ming_image_text_to_image_prompt,
+        image_to_image_prompt_builder=build_ming_image_image_to_image_prompt,
+    ),
+    "QwenImage21Pipeline": ModelExtraSpec(
+        extra_body_params=QWEN_IMAGE_21_EXTRA_BODY_PARAMS,
+        image_to_image_prompt_builder=build_qwen_image_21_image_to_image_prompt,
+    ),
+    "Flux3Pipeline": ModelExtraSpec(
+        extra_body_params=frozenset({"flow_shift"}),
+        image_to_image_prompt_builder=default_image_to_image_prompt,
+        reference_image_size_resolver=_always_preserve_reference_image_size,
+    ),
     # GLM-Image keys on the diffusion pipeline class name that od_config (or
     # the image-output stage fallback) reports; the AR wrapper architecture
     # name is aliased below for AR-only deploys.
-    "GlmImagePipeline": {
+    "GlmImagePipeline": ModelExtraSpec(
         # AR generation budget: preview + target + 1 tokens (i2i: target + 1),
         # the count the reference implementation truncates at. ar2diffusion
         # slices the same counts, and grid_token_layout keeps the budget, the
         # parser, and the model's processor and M-RoPE grids in sync. Serving
         # caps each request with this builder so AR generation stops at the
         # reference's truncation budget instead of the deploy-YAML ceiling.
-        "ar_max_tokens_builder": glm_image_ar_max_tokens,
-    },
+        ar_max_tokens_builder=glm_image_ar_max_tokens,
+    ),
 }
+_EXTRA_SPECS["HeliosPyramidPipeline"] = _EXTRA_SPECS["HeliosPipeline"]
 _EXTRA_SPECS["MingImageLayeredDiffusionPipeline"] = _EXTRA_SPECS["MingImageDiffusionPipeline"]
-
-for model_class_name in ("LTX2Pipeline", "LTX2TwoStagePipeline"):
-    _EXTRA_SPECS[model_class_name]["transformer_config_subfolder_resolver"] = ltx_transformer_config_subfolder
-
 
 # Alias: some code paths surface HunyuanImage3's pipeline class name rather than
 # the architecture name; point both at the same spec.
@@ -476,7 +511,7 @@ _EXTRA_SPECS["Mammothmoda2Model"] = _EXTRA_SPECS["MammothModa2DiTPipeline"]
 _EXTRA_SPECS["GlmImageForConditionalGeneration"] = _EXTRA_SPECS["GlmImagePipeline"]
 
 
-def _get_spec(model_class_name: str | None) -> dict[str, Any] | None:
+def _get_spec(model_class_name: str | None) -> ModelExtraSpec | None:
     if not model_class_name:
         return None
     return _EXTRA_SPECS.get(model_class_name)
@@ -498,18 +533,18 @@ def get_model_class_name(omni: Any) -> str | None:
 
 def get_extra_body_params(model_class_name: str | None) -> frozenset[str]:
     spec = _get_spec(model_class_name)
-    return spec.get("extra_body_params", frozenset()) if spec is not None else frozenset()
+    return spec.extra_body_params if spec is not None else frozenset()
 
 
 def get_extra_output_params(model_class_name: str | None) -> frozenset[str]:
     spec = _get_spec(model_class_name)
-    return spec.get("extra_output_params", frozenset()) if spec is not None else frozenset()
+    return spec.extra_output_params if spec is not None else frozenset()
 
 
 def has_request_video_generation_defaults(model_class_name: str | None) -> bool:
     """Whether explicit video request fields participate in resolving the model's output grid."""
     spec = _get_spec(model_class_name)
-    return spec is not None and "request_video_generation_defaults_builder" in spec
+    return spec is not None and spec.request_video_generation_defaults_builder is not None
 
 
 def get_video_generation_defaults(
@@ -519,7 +554,7 @@ def get_video_generation_defaults(
     revision: str | None = None,
     *,
     request_params: Mapping[str, Any] | None = None,
-) -> VideoGenerationDefaults | None:
+) -> VideoGenerationDefaults | Kandinsky6VideoGenerationDefaults | None:
     """Return model-owned defaults for the shared video examples, if declared.
 
     Given the served ``model`` (and ``revision``), a pipeline class whose checkpoints differ in their defaults
@@ -529,13 +564,13 @@ def get_video_generation_defaults(
     spec = _get_spec(model_class_name)
     if spec is None:
         return None
-    request_builder = spec.get("request_video_generation_defaults_builder")
+    request_builder = spec.request_video_generation_defaults_builder
     if request_builder is not None:
         return request_builder(extra_body, request_params=request_params)
-    checkpoint_builder = spec.get("checkpoint_video_generation_defaults_builder")
+    checkpoint_builder = spec.checkpoint_video_generation_defaults_builder
     if checkpoint_builder is not None and model is not None:
         return checkpoint_builder(extra_body, model, revision)
-    builder = spec.get("video_generation_defaults_builder")
+    builder = spec.video_generation_defaults_builder
     return builder(extra_body) if builder is not None else None
 
 
@@ -548,7 +583,7 @@ def get_output_tensor_range(model_class_name: str | None) -> OutputTensorRange:
     spec = _get_spec(model_class_name)
     if spec is None:
         return "negative_one_to_one"
-    return spec.get("output_tensor_range", "negative_one_to_one")
+    return spec.output_tensor_range
 
 
 def get_transformer_config_subfolder(
@@ -559,15 +594,13 @@ def get_transformer_config_subfolder(
 ) -> str:
     """Return the model-declared DiT config subfolder, or the standard default."""
     spec = _get_spec(model_class_name)
-    resolver: TransformerConfigSubfolderResolver | None = (
-        spec.get("transformer_config_subfolder_resolver") if spec else None
-    )
+    resolver = spec.transformer_config_subfolder_resolver if spec else None
     return resolver(model=model, revision=revision) if resolver else "transformer"
 
 
 def get_proxy_stream_spec_resolver(model_class_name: str | None) -> Callable[[str], ProxyStreamSpec] | None:
     spec = _get_spec(model_class_name)
-    return spec.get("proxy_stream_spec_resolver") if spec else None
+    return spec.proxy_stream_spec_resolver if spec else None
 
 
 def should_preserve_reference_image_size(
@@ -582,13 +615,13 @@ def should_preserve_reference_image_size(
 
         model_class_name = resolve_model_class_name(model, revision=revision)
     spec = _get_spec(model_class_name)
-    resolver: ReferenceImageSizeResolver | None = spec.get("reference_image_size_resolver") if spec else None
+    resolver = spec.reference_image_size_resolver if spec else None
     return bool(resolver and resolver(model=model, revision=revision))
 
 
 def should_init_extra_args_for_non_diffusion_stages(model_class_name: str | None) -> bool:
     spec = _get_spec(model_class_name)
-    return bool(spec and spec.get("init_extra_args_for_non_diffusion_stages", False))
+    return bool(spec and spec.init_extra_args_for_non_diffusion_stages)
 
 
 def get_ar_input_builder(model_class_name: str | None) -> Callable[..., Any] | None:
@@ -600,7 +633,7 @@ def get_ar_input_builder(model_class_name: str | None) -> Callable[..., Any] | N
     scripts stay model-agnostic; models without one are unaffected.
     """
     spec = _get_spec(model_class_name)
-    return spec.get("ar_input_builder") if spec is not None else None
+    return spec.ar_input_builder if spec is not None else None
 
 
 def get_ar_tokenizer_validator(model_class_name: str | None) -> Callable[[Any], None] | None:
@@ -614,7 +647,7 @@ def get_ar_tokenizer_validator(model_class_name: str | None) -> Callable[[Any], 
     silently producing a request with the wrong stop tokens.
     """
     spec = _get_spec(model_class_name)
-    return spec.get("ar_tokenizer_validator") if spec is not None else None
+    return spec.ar_tokenizer_validator if spec is not None else None
 
 
 def get_ar_max_tokens_builder(model_class_name: str | None) -> Callable[..., int] | None:
@@ -629,7 +662,7 @@ def get_ar_max_tokens_builder(model_class_name: str | None) -> Callable[..., int
     default.
     """
     spec = _get_spec(model_class_name)
-    return spec.get("ar_max_tokens_builder") if spec is not None else None
+    return spec.ar_max_tokens_builder if spec is not None else None
 
 
 def build_text_to_image_prompt(
@@ -640,7 +673,7 @@ def build_text_to_image_prompt(
 ) -> dict[str, Any]:
     """Build a model-specific T2I prompt from an example-owned envelope."""
     spec = _get_spec(model_class_name)
-    builder: TextToImagePromptBuilder | None = spec.get("text_to_image_prompt_builder") if spec else None
+    builder = spec.text_to_image_prompt_builder if spec else None
     if builder is None:
         return prompt
     return builder(
@@ -660,11 +693,9 @@ def build_image_to_image_prompt(
     width: int | None = None,
 ) -> dict[str, Any]:
     spec = _get_spec(model_class_name)
-    builder: ImageToImagePromptBuilder = (
-        spec.get("image_to_image_prompt_builder", default_image_to_image_prompt)
-        if spec is not None
-        else default_image_to_image_prompt
-    )
+    builder: ImageToImagePromptBuilder = default_image_to_image_prompt
+    if spec is not None and spec.image_to_image_prompt_builder is not None:
+        builder = spec.image_to_image_prompt_builder
     return builder(prompt, negative_prompt, input_image, height, width)
 
 
@@ -677,7 +708,7 @@ def build_image_to_video_prompt(
 ) -> dict[str, Any]:
     """Build a model-specific I2V prompt from an example-owned envelope."""
     spec = _get_spec(model_class_name)
-    builder: ImageToVideoPromptBuilder | None = spec.get("image_to_video_prompt_builder") if spec else None
+    builder = spec.image_to_video_prompt_builder if spec else None
     if builder is None:
         return prompt
     media_inputs = prompt.get("multi_modal_data") or {}

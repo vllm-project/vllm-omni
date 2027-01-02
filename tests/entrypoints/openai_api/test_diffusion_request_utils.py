@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_omni.entrypoints.openai.diffusion_request_utils import (
+    DiffusionRequestOptionSpec,
     _DiffusionRequestBounds,
     apply_normalized_diffusion_request_extra_args,
     bound_diffusion_stage_args,
@@ -32,8 +33,12 @@ def _source_args(source: str, value: object) -> dict[str, object]:
     scope, container = source.split(".")
     payload = {"solver": value} if container == "declared" else {container: {"solver": value}}
     kwargs: dict[str, object] = {scope: payload}
-    if container == "declared":
-        kwargs["registered_extra_fields"] = {"solver"}
+    registered = {"solver"} if container == "declared" else set()
+    kwargs["request_options"] = DiffusionRequestOptionSpec.from_fields(
+        serving_root_fields=set(),
+        registered_extra_fields=registered,
+        root_field_aliases=None,
+    )
     return kwargs
 
 
@@ -59,6 +64,7 @@ def test_non_overlapping_legacy_and_canonical_values_are_merged(mocker) -> None:
     normalized, _ = normalize_diffusion_request_args(
         root={"extra_args": {"cfg_text_scale": 7.0}},
         nested={"extra_params": {"sample_solver": "euler"}},
+        request_options=DiffusionRequestOptionSpec(),
     )
 
     assert normalized == {"cfg_text_scale": 7.0, "sample_solver": "euler"}
@@ -66,19 +72,21 @@ def test_non_overlapping_legacy_and_canonical_values_are_merged(mocker) -> None:
 
 
 @pytest.mark.parametrize(
-    "kwargs, expected_sources",
+    "kwargs, spec_fields, expected_sources",
     [
         (
             {
                 "root": {"seed": 1, "extra_args": {"seed": 2}},
-                "serving_root_fields": {"seed"},
             },
+            {"serving_root_fields": {"seed"}},
             "request.seed, request.extra_args.seed",
         ),
         (
             {
                 "root": {"cfg_scale": 7.0},
                 "nested": {"true_cfg_scale": 2.0},
+            },
+            {
                 "serving_root_fields": {"true_cfg_scale"},
                 "root_field_aliases": {"cfg_scale": "true_cfg_scale"},
             },
@@ -91,27 +99,34 @@ def test_non_overlapping_legacy_and_canonical_values_are_merged(mocker) -> None:
                     "extra_params": {"solver": "ddim"},
                 }
             },
+            {},
             "request.extra_args.solver, request.extra_params.solver",
         ),
         (
             {
                 "root": {"cfg_text_scale": 7.0},
                 "nested": {"extra_args": {"cfg_text_scale": 8.0}},
-                "registered_extra_fields": {"cfg_text_scale"},
             },
+            {"registered_extra_fields": {"cfg_text_scale"}},
             "request.cfg_text_scale, request.extra_body.extra_args.cfg_text_scale",
         ),
     ],
 )
 def test_duplicate_sources_are_rejected(
     kwargs: dict[str, object],
+    spec_fields: dict[str, object],
     expected_sources: str,
     mocker,
 ) -> None:
     warning_once = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+    request_options = DiffusionRequestOptionSpec.from_fields(
+        serving_root_fields=spec_fields.get("serving_root_fields", set()),
+        registered_extra_fields=spec_fields.get("registered_extra_fields", set()),
+        root_field_aliases=spec_fields.get("root_field_aliases"),
+    )
 
     with pytest.raises(ValueError, match=expected_sources):
-        normalize_diffusion_request_args(**kwargs)
+        normalize_diffusion_request_args(request_options=request_options, **kwargs)
 
     warning_once.assert_not_called()
 
@@ -127,12 +142,75 @@ def test_duplicate_sources_are_rejected(
 )
 def test_public_containers_must_be_objects(scope: str, name: str) -> None:
     with pytest.raises(ValueError, match="must be a JSON object"):
-        normalize_diffusion_request_args(**{scope: {name: ["not", "an", "object"]}})
+        normalize_diffusion_request_args(
+            **{scope: {name: ["not", "an", "object"]}},
+            request_options=DiffusionRequestOptionSpec(),
+        )
 
 
 def test_container_keys_must_be_strings() -> None:
     with pytest.raises(ValueError, match="must be a JSON object with string keys"):
-        normalize_diffusion_request_args(root={"extra_args": {1: "invalid"}})
+        normalize_diffusion_request_args(
+            root={"extra_args": {1: "invalid"}},
+            request_options=DiffusionRequestOptionSpec(),
+        )
+
+
+@pytest.mark.parametrize(
+    "source, kwargs",
+    [
+        ("request", {"root": {"cfg_text_scale": 7.0, "solver": "euler"}}),
+        ("request.extra_body", {"nested": {"cfg_text_scale": 7.0}}),
+    ],
+)
+def test_unknown_free_form_fields_warn_and_are_not_routed(
+    source: str,
+    kwargs: dict[str, object],
+    mocker,
+) -> None:
+    warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+
+    normalized_extra_args, request_args = normalize_diffusion_request_args(
+        request_options=DiffusionRequestOptionSpec(),
+        **kwargs,
+    )
+
+    assert "cfg_text_scale" not in normalized_extra_args
+    assert "cfg_text_scale" not in request_args
+    warning.assert_called_once()
+    assert warning.call_args.args[1] == source
+
+
+@pytest.mark.parametrize(("scope", "source"), [("root", "request"), ("nested", "request.extra_body")])
+def test_misspelled_extra_args_container_warns(scope: str, source: str, mocker) -> None:
+    misspelled = "extra_args".replace("rg", "gr")
+    warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+    normalized, request_args = normalize_diffusion_request_args(
+        request_options=DiffusionRequestOptionSpec(),
+        **{scope: {misspelled: {"solver": "euler"}}},
+    )
+
+    assert normalized == {}
+    assert request_args == {}
+    warning.assert_called_once()
+    assert warning.call_args.args[1:] == (source, misspelled)
+
+
+def test_registered_declared_fields_do_not_warn(mocker) -> None:
+    warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+    request_options = DiffusionRequestOptionSpec.from_fields(
+        serving_root_fields=set(),
+        registered_extra_fields={"cfg_text_scale"},
+        root_field_aliases=None,
+    )
+
+    normalized_extra_args, _ = normalize_diffusion_request_args(
+        root={"cfg_text_scale": 7.0},
+        request_options=request_options,
+    )
+
+    assert normalized_extra_args == {"cfg_text_scale": 7.0}
+    warning.assert_not_called()
 
 
 _INT64_MAX = 2**63 - 1
@@ -147,7 +225,10 @@ COMMON_FIELD_BOUNDS = (
     ("true_cfg_scale", 0.0, 20.0),
     ("seed", -(2**63), _INT64_MAX),
 )
-COMMON_FIELDS = {name for name, _, _ in COMMON_FIELD_BOUNDS}
+COMMON_OPTIONS = DiffusionRequestOptionSpec(
+    serving_root_fields=frozenset(name for name, _, _ in COMMON_FIELD_BOUNDS),
+    root_field_aliases={"cfg_scale": "true_cfg_scale"},
+)
 
 
 def test_common_field_bounds_match_video_generation_request() -> None:
@@ -161,11 +242,11 @@ def test_common_field_bounds_match_video_generation_request() -> None:
 @pytest.mark.parametrize("scope", ["root", "nested"])
 def test_common_fields_are_bounded(scope: str, name: str, low: int | float, high: int | float) -> None:
     for value in (low, high):
-        _, request_args = normalize_diffusion_request_args(**{scope: {name: value}}, serving_root_fields=COMMON_FIELDS)
+        _, request_args = normalize_diffusion_request_args(**{scope: {name: value}}, request_options=COMMON_OPTIONS)
         assert request_args == {name: value}
     for value in (low - 1, high + 1):
         with pytest.raises(ValueError, match=name):
-            normalize_diffusion_request_args(**{scope: {name: value}}, serving_root_fields=COMMON_FIELDS)
+            normalize_diffusion_request_args(**{scope: {name: value}}, request_options=COMMON_OPTIONS)
 
 
 @pytest.mark.parametrize(
@@ -184,8 +265,7 @@ def test_common_fields_reject_invalid_values(root: dict[str, object], name: str)
     with pytest.raises(ValueError, match=name):
         normalize_diffusion_request_args(
             root=root,
-            serving_root_fields=COMMON_FIELDS,
-            root_field_aliases={"cfg_scale": "true_cfg_scale"},
+            request_options=COMMON_OPTIONS,
         )
 
 
@@ -193,7 +273,7 @@ def test_common_fields_reject_invalid_values(root: dict[str, object], name: str)
 @pytest.mark.parametrize("scope", ["root", "extra_args"])
 def test_common_fields_are_converted(scope: str, name: str, value: object, expected: object) -> None:
     root = {name: value} if scope == "root" else {"extra_args": {name: value}}
-    normalized_extra_args, request_args = normalize_diffusion_request_args(root=root, serving_root_fields=COMMON_FIELDS)
+    normalized_extra_args, request_args = normalize_diffusion_request_args(root=root, request_options=COMMON_OPTIONS)
 
     args = request_args if scope == "root" else normalized_extra_args
     assert args == {name: expected}
@@ -228,3 +308,51 @@ def test_non_list_diffusion_stage_args_are_ignored(stage_args_list: object) -> N
 def test_diffusion_stage_args_reject_invalid_values(stage_args: dict[str, object], name: str) -> None:
     with pytest.raises(ValueError, match=name):
         bound_diffusion_stage_args([SimpleNamespace(stage_type="diffusion")], [stage_args])
+
+
+@pytest.mark.parametrize(
+    "source, kwargs",
+    [
+        ("request", {"root": {"seed": 1}}),
+        ("request", {"root": {"negative_prompt": "x"}}),
+        ("request.extra_body", {"nested": {"height": 512}}),
+        ("request.extra_body", {"nested": {"quality": "high"}}),
+    ],
+)
+def test_serving_root_fields_do_not_warn(source: str, kwargs: dict[str, object], mocker) -> None:
+    warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+    request_options = DiffusionRequestOptionSpec.from_fields(
+        serving_root_fields={"seed", "negative_prompt", "height", "quality"},
+        registered_extra_fields=set(),
+        root_field_aliases=None,
+    )
+
+    normalize_diffusion_request_args(request_options=request_options, **kwargs)
+
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "source, kwargs",
+    [
+        ("request", {"root": {"return_stage_metrics": True}}),
+        ("request.extra_body", {"nested": {"return_stage_metrics": True}}),
+    ],
+)
+def test_warning_exempt_fields_do_not_warn(source: str, kwargs: dict[str, object], mocker) -> None:
+    warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+    request_options = DiffusionRequestOptionSpec.from_fields(
+        serving_root_fields=set(),
+        registered_extra_fields=set(),
+        root_field_aliases=None,
+    )
+
+    normalized_extra_args, request_args = normalize_diffusion_request_args(
+        request_options=request_options,
+        warning_exempt_fields={"return_stage_metrics"},
+        **kwargs,
+    )
+
+    assert "return_stage_metrics" not in normalized_extra_args
+    assert "return_stage_metrics" not in request_args
+    warning.assert_not_called()

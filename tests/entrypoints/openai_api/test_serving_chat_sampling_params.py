@@ -8,6 +8,7 @@ are correctly applied to the comprehension stage while preserving YAML defaults.
 """
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -131,6 +132,59 @@ def test_unknown_root_extra_does_not_claim_canonical_extra(mock_engine_client):
         "pipeline_option": "canonical-value",
     }
     assert "pipeline_option" not in diffusion_request_args
+
+
+def test_misspelled_declared_root_extra_warns_and_is_not_routed(mock_engine_client, mocker):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    serving_chat._diffusion_extra_body_params = frozenset({"cfg_text_scale"})
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[],
+        cfg_text_sclae=7.0,
+    )
+    warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+
+    normalized_extra_args, diffusion_request_args = serving_chat._normalize_diffusion_request_args(request)
+
+    assert normalized_extra_args == {}
+    assert "cfg_text_sclae" not in diffusion_request_args
+    warning.assert_called_once()
+    assert warning.call_args.args[1] == "request"
+    assert "cfg_text_sclae" in warning.call_args.args[2]
+
+
+def test_directly_consumed_flag_does_not_warn(mock_engine_client, mocker):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    serving_chat._diffusion_extra_body_params = frozenset({"cfg_text_scale"})
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[],
+        extra_body={"return_stage_metrics": True},
+    )
+    warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
+
+    normalized_extra_args, diffusion_request_args = serving_chat._normalize_diffusion_request_args(request)
+
+    assert normalized_extra_args == {}
+    assert "return_stage_metrics" not in diffusion_request_args
+    warning.assert_not_called()
+
+
+def test_unknown_extra_args_keys_still_pass_through(mock_engine_client, caplog):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    serving_chat._diffusion_extra_body_params = frozenset({"cfg_text_scale"})
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[],
+        extra_args={"cfg_text_sclae": 7.0},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        normalized_extra_args, diffusion_request_args = serving_chat._normalize_diffusion_request_args(request)
+
+    assert normalized_extra_args == {"cfg_text_sclae": 7.0}
+    assert diffusion_request_args == {}
+    assert not any("cfg_text_sclae" in record.message for record in caplog.records)
 
 
 def test_serving_boundary_rejects_invalid_quality(mock_engine_client):
