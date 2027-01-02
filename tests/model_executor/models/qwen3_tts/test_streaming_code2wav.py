@@ -28,26 +28,31 @@ class _Codec:
         self.state = [999] * num_slots
         self.calls = []
 
-    def __call__(self, codes, slots, positions, *, initial=False):
-        self.calls.append((codes.clone(), slots.tolist(), positions.tolist()))
+    def __call__(self, codes, slots, positions, *, initial=False, skip_conv_out=False):
+        self.calls.append((codes.clone(), slots.tolist(), positions.tolist(), skip_conv_out))
         out = torch.empty(codes.shape[0], codes.shape[1] * self.spf)
         for row, (slot, pos) in enumerate(zip(slots.tolist(), positions.tolist(), strict=True)):
             previous = 0 if pos == 0 else self.state[slot]
             values = codes[row, :, 0].cumsum(0) + previous
             self.state[slot] = int(values[-1])
             out[row] = values.repeat_interleave(self.spf)
+        if skip_conv_out:
+            return torch.empty((out.shape[0], 0), dtype=out.dtype, device=out.device)
         return out
 
 
 class _Graphs:
-    def __init__(self, sd, batch_sizes, frames, pool=None, *, initial=False):
+    def __init__(self, sd, batch_sizes, frames, pool=None, *, initial=False, skip_conv_out=False):
         self.pool = object() if pool is None else pool
         self.sd = sd
         self.frames = frames
-        self.storage = torch.empty(max(batch_sizes), frames * sd.spf)
+        self.skip_conv_out = skip_conv_out
+        self.storage = torch.empty(max(batch_sizes), 0 if skip_conv_out else frames * sd.spf)
 
     def __call__(self, codes, slots, positions):
-        out = self.sd(codes, slots, positions)
+        out = self.sd(codes, slots, positions, skip_conv_out=self.skip_conv_out)
+        if self.skip_conv_out:
+            return out
         self.storage[: out.shape[0]].copy_(out)
         return self.storage[: out.shape[0]]
 
@@ -110,17 +115,46 @@ def test_icl_primes_once_and_continues_past_window(monkeypatch):
     cache = {"prefix_frames": 4}
     assert cache["prefix_frames"] > backend.decoder.max_frames
     first = _decode(backend, [[1, 2, 3, 4, 5]], ["icl"], [cache])[0]
-    assert [call[0].shape[1] for call in backend.decoder.calls] == [4, 1]
-    assert [call[2] for call in backend.decoder.calls] == [[0], [4]]
+    assert [call[0].shape[1] for call in backend.decoder.calls] == [2, 2, 1]
+    assert [call[2] for call in backend.decoder.calls] == [[0], [2], [4]]
+    assert [call[3] for call in backend.decoder.calls] == [True, True, False]
     torch.testing.assert_close(first, torch.tensor([[15.0, 15.0]]))
     follow = _decode(backend, [[1, 2]], ["icl"], [cache])[0]
     torch.testing.assert_close(follow, torch.tensor([[16.0, 16.0, 18.0, 18.0]]))
     past_window = _decode(backend, [[7]], ["icl"], [cache])[0]
     torch.testing.assert_close(past_window, torch.tensor([[25.0, 25.0]]))
     assert backend.request_states["icl"].position == 8
-    assert [call[2] for call in backend.decoder.calls] == [[0], [4], [5], [7]]
+    assert [call[2] for call in backend.decoder.calls] == [[0], [2], [4], [5], [7]]
     backend.release(["icl"])
     assert len(backend.free_slots) == 2
+
+
+def test_decomposed_prefix_uses_prefix_only_graphs(monkeypatch):
+    class _WideCodec(_Codec):
+        RING = 32
+        max_frames = 16
+        window = 32
+
+    monkeypatch.setattr(module, "StreamingCodecDecoder", _WideCodec)
+    monkeypatch.setattr(module, "StreamingDecodeGraphs", _Graphs)
+    backend = module.StreamingCode2Wav(
+        None,
+        num_slots=2,
+        max_batch_size=2,
+        batch_sizes=[1, 2],
+        frame_sizes=[1, 16],
+        capture=True,
+        prefix_frames=16,
+    )
+    assert sorted(backend.prefix_chunk_graphs) == [1, 2, 4, 8, 16]
+    assert all(g.skip_conv_out for g in backend.prefix_chunk_graphs.values())
+    values = list(range(1, 15))
+    first = _decode(backend, [values], ["icl"], [{"prefix_frames": 13}])[0]
+    assert [call[0].shape[1] for call in backend.decoder.calls] == [8, 4, 1, 1]
+    assert [call[2] for call in backend.decoder.calls] == [[0], [8], [12], [13]]
+    assert [call[3] for call in backend.decoder.calls] == [True, True, True, False]
+    expected_sum = float(sum(values))
+    torch.testing.assert_close(first, torch.tensor([[expected_sum, expected_sum]]))
 
 
 def test_icl_and_xvec_share_suffix_batches(monkeypatch):

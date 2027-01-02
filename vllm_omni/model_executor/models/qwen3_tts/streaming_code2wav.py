@@ -46,6 +46,7 @@ class StreamingCode2Wav:
         frame_sizes: list[int],
         capture: bool,
         decode_modes: tuple[str, ...] = ("icl", "xvec"),
+        prefix_frames: int | None = None,
     ) -> None:
         if not decode_modes or set(decode_modes) - {"icl", "xvec"}:
             raise ValueError("decode_modes must contain icl and/or xvec")
@@ -59,6 +60,8 @@ class StreamingCode2Wav:
         self.fallback_ids: set[str] = set()
         self.graphs: dict[int, StreamingDecodeGraphs] = {}
         self.prefix_graphs: dict[int, StreamingDecodeGraphs] = {}
+        self.prefix_chunk_graphs: dict[int, StreamingDecodeGraphs] = {}
+        self.fused_first_graphs: dict[int, StreamingDecodeGraphs] = {}
         self.post_warmup_memory_stats: tuple[int, int] | None = None
         self.graph_pool = torch.cuda.graph_pool_handle() if capture else None
         self.capture_batch_sizes: list[int] = []
@@ -69,10 +72,21 @@ class StreamingCode2Wav:
             for frames in sorted(captured_frames):
                 self.graphs[frames] = StreamingDecodeGraphs(self.decoder, sizes, frames=frames, pool=self.graph_pool)
             if "icl" in self.decode_modes:
-                frames = min(self.decoder.window, self.decoder.RING)
+                p = 1
+                while p <= min(32, self.decoder.max_frames):
+                    self.prefix_chunk_graphs[p] = StreamingDecodeGraphs(
+                        self.decoder, sizes, frames=p, pool=self.graph_pool, skip_conv_out=True
+                    )
+                    p *= 2
+                max_prefix = min(self.decoder.window, self.decoder.RING)
+                frames = min(prefix_frames, max_prefix) if prefix_frames and prefix_frames > 0 else max_prefix
                 self.prefix_graphs[frames] = StreamingDecodeGraphs(
-                    self.decoder, sizes, frames=frames, pool=self.graph_pool, initial=True
+                    self.decoder, sizes, frames=frames, pool=self.graph_pool, initial=True, skip_conv_out=True
                 )
+                if frames + 1 <= self.decoder.RING:
+                    self.fused_first_graphs[frames + 1] = StreamingDecodeGraphs(
+                        self.decoder, sizes, frames=frames + 1, pool=self.graph_pool, initial=True
+                    )
 
         if capture and self.capture_batch_sizes and (self.graphs or self.prefix_graphs):
             # Process allocator totals after initial capture, excluding later lazy captures.
@@ -109,23 +123,25 @@ class StreamingCode2Wav:
         pcm = None if prefix else torch.empty(len(codes), frames_total * sd.spf, device=device, dtype=torch.float32)
         values = codes
         offset = 0
+        all_pos_zero = all(p == 0 for p in positions)
         while offset < frames_total:
             remaining = frames_total - offset
-            initial = prefix and offset == 0
+            use_prefix_graph = prefix and offset == 0 and all_pos_zero and frames_total in self.prefix_graphs
+            initial = use_prefix_graph or (prefix and offset == 0 and all_pos_zero and remaining > sd.max_frames)
             frames = min(remaining, sd.RING if initial else sd.max_frames)
             value = values[:, :, offset : offset + frames].transpose(1, 2).to(torch.int32).contiguous()
-            graphs = self.prefix_graphs if initial else self.graphs
-            if initial and frames not in self.prefix_graphs and self.capture_batch_sizes:
-                self.prefix_graphs[frames] = StreamingDecodeGraphs(
-                    sd, self.capture_batch_sizes, frames=frames, pool=self.graph_pool, initial=True
-                )
-            fn = graphs.get(frames)
+            if use_prefix_graph:
+                fn = self.prefix_graphs.get(frames)
+            elif prefix:
+                fn = self.prefix_chunk_graphs.get(frames) or self.graphs.get(frames)
+            else:
+                fn = self.graphs.get(frames)
             if fn is not None:
                 wav = fn(value, slot_tensor, position_tensor + offset)
             elif initial:
-                wav = sd(value, slot_tensor, position_tensor + offset, initial=True)
+                wav = sd(value, slot_tensor, position_tensor + offset, initial=True, skip_conv_out=prefix)
             else:
-                wav = sd(value, slot_tensor, position_tensor + offset)
+                wav = sd(value, slot_tensor, position_tensor + offset, skip_conv_out=prefix)
             if pcm is not None:
                 pcm[:, offset * sd.spf : (offset + frames) * sd.spf].copy_(wav)
             offset += frames
@@ -146,6 +162,7 @@ class StreamingCode2Wav:
     ) -> list[torch.Tensor]:
         groups: dict[int, list[int]] = defaultdict(list)
         prefix_groups: dict[int, list[int]] = defaultdict(list)
+        fused_first_groups: dict[int, list[int]] = defaultdict(list)
         suffix_starts: dict[int, int] = {}
         fallback_rows: list[int] = []
         outputs = [codes.new_empty((1, 0), dtype=torch.float32) for _ in lengths]
@@ -169,6 +186,9 @@ class StreamingCode2Wav:
                     raise ValueError("ICL first chunk must contain reference and generated frames")
                 state = _RequestDecodeState(self.free_slots.popleft(), prefix_frames=prefix)
                 self.request_states[request_id] = state
+                if prefix and length == prefix + 1 and length in self.fused_first_graphs:
+                    fused_first_groups[length].append(row)
+                    continue
                 if prefix:
                     prefix_groups[prefix].append(row)
             suffix_starts[row] = prefix
@@ -180,18 +200,77 @@ class StreamingCode2Wav:
                 frames = next((size for size in sorted(self.graphs) if size >= length), length)
             groups[frames].append(row)
 
-        for frames, rows in prefix_groups.items():
+        sd = self.decoder
+        for total_frames, rows in fused_first_groups.items():
+            fn = self.fused_first_graphs[total_frames]
             for offset in range(0, len(rows), self.max_batch_size):
                 part = rows[offset : offset + self.max_batch_size]
                 records = [self.request_states[request_ids[row]] for row in part]
-                self._run_batch(
-                    torch.cat([codes[row : row + 1, :, :frames] for row in part], dim=0),
-                    [record.slot for record in records],
-                    [0] * len(part),
-                    prefix=True,
-                )
-                for record in records:
-                    record.position += frames
+                values = torch.cat([codes[row : row + 1, :, :total_frames] for row in part], dim=0)
+                value = values.transpose(1, 2).to(torch.int32).contiguous()
+                slot_tensor = index_to_device([record.slot for record in records], codes.device, dtype=torch.int32)
+                pos_tensor = index_to_device([0] * len(part), codes.device, dtype=torch.int32)
+                wav = fn(value, slot_tensor, pos_tensor)
+                for index, (row, record) in enumerate(zip(part, records, strict=True)):
+                    skip = int(bool(caches[row].get("skip_first_audio", False)))
+                    start_frame = record.prefix_frames + skip
+                    outputs[row] = wav[index : index + 1, start_frame * sd.spf : total_frames * sd.spf].clone()
+                    record.position = total_frames
+
+        if prefix_groups:
+            remaining_prefix: list[list[int]] = []
+            for frames, rows in prefix_groups.items():
+                if frames in self.prefix_graphs:
+                    for offset in range(0, len(rows), self.max_batch_size):
+                        part = rows[offset : offset + self.max_batch_size]
+                        records = [self.request_states[request_ids[row]] for row in part]
+                        self._run_batch(
+                            torch.cat([codes[row : row + 1, :, :frames] for row in part], dim=0),
+                            [record.slot for record in records],
+                            [0] * len(part),
+                            prefix=True,
+                        )
+                        for record in records:
+                            record.position += frames
+                else:
+                    for row in rows:
+                        remaining_prefix.append([row, 0, frames])
+
+            if remaining_prefix:
+                desc_sizes = sorted(self.prefix_chunk_graphs or self.graphs, reverse=True)
+                if desc_sizes:
+                    while remaining_prefix:
+                        max_rem = max(item[2] for item in remaining_prefix)
+                        step = next((s for s in desc_sizes if s <= max_rem), None)
+                        if step is None:
+                            break
+                        active = [item for item in remaining_prefix if item[2] >= step]
+                        for off in range(0, len(active), self.max_batch_size):
+                            part = active[off : off + self.max_batch_size]
+                            records = [self.request_states[request_ids[item[0]]] for item in part]
+                            self._run_batch(
+                                torch.cat(
+                                    [codes[item[0] : item[0] + 1, :, item[1] : item[1] + step] for item in part],
+                                    dim=0,
+                                ),
+                                [record.slot for record in records],
+                                [record.position for record in records],
+                                prefix=True,
+                            )
+                            for item, record in zip(part, records, strict=True):
+                                item[1] += step
+                                item[2] -= step
+                                record.position += step
+                        remaining_prefix = [item for item in remaining_prefix if item[2] > 0]
+                for row, off, rem in remaining_prefix:
+                    record = self.request_states[request_ids[row]]
+                    self._run_batch(
+                        codes[row : row + 1, :, off : off + rem],
+                        [record.slot],
+                        [record.position],
+                        prefix=True,
+                    )
+                    record.position += rem
 
         if fallback_rows:
             selected = index_to_device(fallback_rows, codes.device)

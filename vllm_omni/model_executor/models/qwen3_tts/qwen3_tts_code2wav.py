@@ -892,6 +892,7 @@ class Qwen3TTSCode2Wav(nn.Module):
         decode_cudnn_benchmark: bool,
         codec_chunk_frames: int,
         codec_left_context_frames: int,
+        ref_code_context_frames: int,
         initial_codec_chunk_frames: int,
         codec_chunk_ramp: list[int] | None,
         decode_cudagraph_batch_sizes: list[int] | None,
@@ -963,6 +964,7 @@ class Qwen3TTSCode2Wav(nn.Module):
                     frame_sizes=[1, initial_codec_chunk_frames, codec_chunk_frames, *(codec_chunk_ramp or [])],
                     # enforce_eager disables both native and streaming graphs.
                     capture=not getattr(self.vllm_config.model_config, "enforce_eager", False),
+                    prefix_frames=ref_code_context_frames or codec_left_context_frames or None,
                 )
             logger.info(
                 "Code2Wav streaming codec enabled: %d request slots; ICL mode=%s",
@@ -1098,6 +1100,7 @@ class Qwen3TTSCode2Wav(nn.Module):
             decode_streaming = _get_bool_config("decode_streaming", False)
             codec_chunk_frames = int(extra_cfg.get("codec_chunk_frames") or 0)
             codec_left_context_frames = int(extra_cfg.get("codec_left_context_frames") or 0)
+            ref_code_context_frames = int(extra_cfg.get("ref_code_context_frames") or 0)
             initial_codec_chunk_frames = int(extra_cfg.get("initial_codec_chunk_frames") or 1)
             codec_chunk_ramp = parse_chunk_ramp(extra_cfg, steady=codec_chunk_frames) if self._async_chunk else None
             decode_chunk_frames = _get_int_config("decode_chunk_frames", self._decode_chunk_frames)
@@ -1131,6 +1134,7 @@ class Qwen3TTSCode2Wav(nn.Module):
             decode_streaming = False
             codec_chunk_frames = 0
             codec_left_context_frames = 0
+            ref_code_context_frames = 0
             initial_codec_chunk_frames = 1
             codec_chunk_ramp = None
             decode_cudagraph_batch_sizes = None
@@ -1175,6 +1179,7 @@ class Qwen3TTSCode2Wav(nn.Module):
             decode_cudnn_benchmark=decode_cudnn_benchmark,
             codec_chunk_frames=codec_chunk_frames,
             codec_left_context_frames=codec_left_context_frames,
+            ref_code_context_frames=ref_code_context_frames,
             initial_codec_chunk_frames=initial_codec_chunk_frames,
             codec_chunk_ramp=codec_chunk_ramp,
             decode_cudagraph_batch_sizes=decode_cudagraph_batch_sizes,
