@@ -3216,8 +3216,9 @@ With `tts_causal_cuda_graphs` enabled, the worker captures recurring
 Flow and causal HiFT shapes and processes up to 50 mel frames per internal
 HiFT block. The vocoder still receives fresh codes and keeps its original
 lookahead and final flush. Graph replay owns private copies of the returned
-state. The causal graph path bypasses the eager TorchDynamo wrapper on
-the StepAudio2 chunk encoder to avoid retracing live input shapes.
+state. With or without causal graphs, the worker bypasses the eager
+TorchDynamo wrapper on the StepAudio2 chunk encoder to avoid retracing
+live input shapes.
 In the causal backend each stream owns its pitch history, source offsets
 and HiFT counters. Warmup runs three complete units after a partial first
 flush to fill both 100-frame histories before testing the final length.

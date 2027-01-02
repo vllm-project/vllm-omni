@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_omni.model_executor.models.minicpmo_5_5 import causal_graphs
 from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import SILENCE_CODE, CausalVocoder
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -18,7 +19,7 @@ class _Decoder:
     def __init__(self):
         self.prefix_wave_notch = None
         self.cache = {}
-        self.flow = SimpleNamespace(pre_lookahead_len=3)
+        self.flow = SimpleNamespace(pre_lookahead_len=3, encoder=SimpleNamespace())
         self.bounded_vocoder = SimpleNamespace()
 
     def set_stream_cache(self, prompt):
@@ -52,6 +53,37 @@ def test_flow_cache_only_allocates_active_solver_steps(monkeypatch, tmp_path, pr
     for buffer in (solver.cnn_cache_buffer, solver.att_cache_buffer):
         assert buffer.shape[0] == decoder.n_timesteps
         assert buffer.untyped_storage().nbytes() == buffer.numel() * buffer.element_size()
+
+
+@pytest.mark.parametrize("cuda_graphs", [False, True])
+def test_new_chunk_shapes_are_not_traced(monkeypatch, tmp_path, cuda_graphs):
+    traces = []
+
+    def record(graph, example_inputs):
+        traces.append(graph)
+        return graph
+
+    class Encoder(torch.nn.Module):
+        @torch.compile(dynamic=True, backend=record)
+        def forward_chunk(self, xs, last_chunk=False, cache=None):
+            xs = xs if cache is None else torch.cat((cache, xs), dim=1)
+            return xs.sum(1) if last_chunk else xs * 2
+
+    class Decoder(_Decoder):
+        def __init__(self, path, *, float16, n_timesteps):
+            super().__init__()
+            self.n_timesteps = n_timesteps
+            self.flow.encoder = Encoder()
+            self.flow.decoder = SimpleNamespace(cnn_cache_buffer=torch.zeros(1), att_cache_buffer=torch.zeros(1))
+
+    monkeypatch.setitem(sys.modules, "stepaudio2", SimpleNamespace(Token2wav=Decoder))
+    monkeypatch.setattr(causal_graphs, "enable_causal_graphs", lambda *args, **kwargs: None)
+    encoder = CausalVocoder(tmp_path, cuda_graphs=cuda_graphs).decoder.flow.encoder
+    xs = torch.ones(1, 13, 4)
+    assert torch.equal(encoder.forward_chunk(xs), xs * 2)
+    assert torch.equal(encoder.forward_chunk(xs, cache=xs), torch.cat((xs, xs), dim=1) * 2)
+    assert torch.equal(encoder.forward_chunk(xs, last_chunk=True), xs.sum(1))
+    assert not traces
 
 
 def test_interleaved_causal_streams():

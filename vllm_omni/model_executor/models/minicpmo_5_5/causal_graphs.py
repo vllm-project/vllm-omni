@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.utils import parametrize
 
-from ..minicpmo_4_5.code2wav.token2wav import _timestep_frequencies, _undecorate_dynamo
+from ..minicpmo_4_5.code2wav.token2wav import _timestep_frequencies
 from .graphs import UnitGraphs
 
 
@@ -35,7 +35,6 @@ class _Flow:
 
     def install(self, decoder) -> None:
         """Prepare Step-Audio2 once and wrap only its streaming inference call."""
-        _undecorate_dynamo(self.flow.encoder, "forward_chunk")
         embedder = self.flow.decoder.estimator.t_embedder
         freqs = _timestep_frequencies(embedder.frequency_embedding_size).to(decoder.device)
 
