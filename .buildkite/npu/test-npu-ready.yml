@@ -29,6 +29,7 @@ steps:
             tests/platforms/npu/test_npu_generation_forward_context.py
             tests/platforms/npu/test_npu_moe_comm_context.py
             tests/platforms/npu/test_code2wav_graph_wrapper.py
+            tests/platforms/npu/test_diffusion_attn_backend_selector.py
             tests/diffusion/test_vllm_config.py
             tests/diffusion/models/magi2/test_npu_mhc.py
             -m 'core_model and cpu'
