@@ -1368,8 +1368,6 @@ class LingBotWorldCausalDMDPipeline(
         if start_frame > 0 and _encoder_caches_identical(session_state.encoder_cache, pending_cache):
             session_state.condition_fixed_point = condition.clone()
             session_state.condition_prefix = None
-            # None means no prepared chunk. Commit an empty history instead:
-            # post_decode retires the old slots only after this block succeeds.
             return condition, []
         return condition, pending_cache
 

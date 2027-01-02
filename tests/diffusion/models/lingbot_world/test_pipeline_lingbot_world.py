@@ -2162,7 +2162,6 @@ def test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_sessio
         if settled_at is None:
             assert session.encoder_cache
         elif index + 1 == settled_at:
-            # The generator has prepared the fixed-point block but has not committed it.
             assert session.pending_encoder_cache == []
             assert session.encoder_cache
             history = [weakref.ref(t) for t in session.encoder_cache if t is not None]
