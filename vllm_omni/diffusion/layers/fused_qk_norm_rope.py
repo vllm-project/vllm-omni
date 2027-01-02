@@ -778,19 +778,43 @@ def fused_qk_norm_rope_available(
     interleaved: bool = True,
 ) -> bool:
     """Whether the fused Triton QK-norm+RoPE kernels would run for activations of
-    this device/dtype/geometry (CUDA and RDNA4 gfx1200/gfx1201). Consumers gate
-    their per-forward rope-table packing on it so CPU, NPU, other ROCm archs and
-    non-bf16 paths pay no allocation or copy."""
-    if not (
-        HAS_TRITON
-        and (current_platform.is_cuda() or _on_rocm_rdna4())
-        and device.type == "cuda"
-        and dtype == torch.bfloat16
-    ):
+    this device/dtype/geometry. Interleaved pairs run on CUDA and RDNA4
+    (gfx1200/gfx1201); the half-split MiniMax-H3 geometry runs on every platform
+    ``_half_split_device_type`` admits (CUDA, RDNA4, MACA eager, XPU). Consumers
+    gate their per-forward rope-table packing on it so CPU, NPU, other ROCm archs
+    and non-bf16 paths pay no allocation or copy."""
+    if not (HAS_TRITON and dtype == torch.bfloat16):
         return False
-    if interleaved:
-        return rotary_dim % 2 == 0 and 2 <= rotary_dim <= head_dim <= _FUSED_MAX_HEAD_DIM
-    return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
+    if not interleaved:
+        return (
+            device.type == _half_split_device_type() and head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
+        )
+    if not ((current_platform.is_cuda() or _on_rocm_rdna4()) and device.type == "cuda"):
+        return False
+    return rotary_dim % 2 == 0 and 2 <= rotary_dim <= head_dim <= _FUSED_MAX_HEAD_DIM
+
+
+def _half_split_device_type() -> str | None:
+    """Device type the half-split Triton kernels run on, or None when disabled."""
+    if current_platform.is_cuda() or _on_rocm_rdna4():
+        return "cuda"
+    # MACA uses the CUDA dispatch key. Keep its compiled path visible to Inductor.
+    if current_platform.device_name == "maca":
+        return None if torch.compiler.is_compiling() else "cuda"
+    if current_platform.is_xpu():
+        return "xpu"
+    return None
+
+
+def _fused_half_split_supported(q: torch.Tensor, k: torch.Tensor, head_dim: int, rotary_dim: int) -> bool:
+    """Whether the half-split Triton kernels run on these activations: the
+    ``fused_qk_norm_rope_available(..., interleaved=False)`` gate for matching
+    bf16 Q/K on the same device type."""
+    return (
+        q.dtype == k.dtype
+        and q.device.type == k.device.type
+        and fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=False)
+    )
 
 
 def _fused_cuda_supported(
@@ -800,29 +824,17 @@ def _fused_cuda_supported(
     rotary_dim: int,
     interleaved: bool = False,
 ) -> bool:
-    """Whether the fused Triton path serves q/k: CUDA or RDNA4 ROCm
-    (gfx1200/gfx1201), matching dtypes, and the per-mode geometry contract
-    (interleaved: any even ``rotary_dim <= head_dim <= 256``; half-split:
-    the MiniMax-H3 ``head_dim == 128`` / ``rotary_dim == 96`` geometry)."""
+    """Whether the fused Triton path serves q/k: matching dtypes and the
+    per-mode contract. Interleaved runs on CUDA and RDNA4 ROCm (gfx1200/gfx1201)
+    for any even ``rotary_dim <= head_dim <= 256``; half-split runs where
+    ``_half_split_device_type`` allows it on the MiniMax-H3 ``head_dim == 128`` /
+    ``rotary_dim == 96`` geometry."""
+    if not interleaved:
+        # Half-split traffic keeps the exact MiniMax-H3 geometry contract.
+        return _fused_half_split_supported(q, k, head_dim, rotary_dim)
     if not (q.is_cuda and k.is_cuda and q.dtype == k.dtype):
         return False
-    if interleaved:
-        return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
-    # MACA uses the CUDA dispatch key. Keep its compiled path visible to Inductor.
-    if not (
-        HAS_TRITON
-        and q.dtype == torch.bfloat16
-        and (
-            current_platform.is_cuda()
-            or _on_rocm_rdna4()
-            or (current_platform.device_name == "maca" and not torch.compiler.is_compiling())
-        )
-    ):
-        return False
-    # Half-split traffic keeps the pre-existing per-tensor kernel and its
-    # exact MiniMax-H3 geometry contract (that kernel is untouched by the
-    # interleaved extension).
-    return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
+    return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
 
 
 def _fused_npu_supported(
@@ -845,9 +857,9 @@ def _fused_npu_supported(
     )
 
 
-# The per-tensor and token-path kernels must agree bit for bit. AMDGPU contracts
-# their RoPE multiply-adds into different FMAs, so keep them unfused on ROCm.
-_TOKEN_PATH_FP_FUSION = not current_platform.is_rocm()
+# The per-tensor and token-path kernels must agree bit for bit. AMDGPU and IGC
+# contract their RoPE multiply-adds into different FMAs, so keep them unfused.
+_TOKEN_PATH_FP_FUSION = not (current_platform.is_rocm() or current_platform.is_xpu())
 
 
 def _launch_fused_rms_norm_rope(
@@ -1370,7 +1382,7 @@ def pack_qk_norm_rope_table(
     identity_rows: int = 0,
     cuda_rms_norm: bool = False,
 ) -> torch.Tensor | None:
-    """Pack shared ``[S, D/2]`` coefficients into a ``[B*S, D]`` table.
+    """Pack shared ``[S, D/2]`` coefficients into a ``[B*S, D]`` table for the interleaved kernels.
 
     Append identity rotations for trailing unrotated tokens, then repeat
     the table per batch. Return ``None`` for unsupported CUDA inputs or
