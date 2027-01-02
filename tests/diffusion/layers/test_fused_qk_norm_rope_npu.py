@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn.functional as F
+from pytest_mock import MockerFixture
 
 from tests.helpers.mark import hardware_test
 
@@ -246,6 +247,87 @@ def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> N
     assert q_raw.data_ptr() == qkv.data_ptr()
     torch.testing.assert_close(q_raw, q, atol=0, rtol=0)
     torch.testing.assert_close(k_raw, k, atol=0, rtol=0)
+
+
+def _eagle_with_partitions(packed, *args, num_head_partitions=1, **kwargs):
+    qkv = packed.split(_HEAD_COUNTS, dim=1)
+    if num_head_partitions == 1:
+        return qkv
+    return tuple(x.unflatten(1, (num_head_partitions, -1)).transpose(0, 1).contiguous() for x in qkv)
+
+
+@pytest.mark.cpu
+def test_packed_qkv_device_dispatch(
+    monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, request: pytest.FixtureRequest
+) -> None:
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    cases = (
+        ("ASCEND910_9362", 2, False),
+        ("Ascend910C", 1, False),
+        ("Ascend910B4", 1, True),
+        ("Ascend950", 2, True),
+    )
+    device_name = mocker.Mock(side_effect=[name for name, _, _ in cases])
+    mocker.patch.object(torch, "npu", types.SimpleNamespace(get_device_name=device_name), create=True)
+    mocker.patch.object(fused.current_omni_platform, "is_npu", return_value=True)
+    is_a5 = mocker.patch("vllm_omni.platforms.npu.is_a5")
+    ops = types.SimpleNamespace(eagle_split_norm_rope_concat=_eagle_with_partitions)
+    eagle = mocker.spy(ops, "eagle_split_norm_rope_concat")
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", ops)
+    fused._is_a3.cache_clear()
+    request.addfinalizer(fused._is_a3.cache_clear)
+
+    qkv, q_weight, k_weight, rope_table = _packed_inputs()
+    inputs = mocker.Mock(shape=qkv.shape)
+    inputs.unflatten.side_effect = qkv.unflatten
+    for index in (*range(len(cases)), 0):
+        name, partitions, use_eagle = cases[index]
+        inputs.device = types.SimpleNamespace(type="npu", index=index)
+        is_a5.return_value = name == "Ascend950"
+        assert fused.supports_eagle_head_partitions() == (use_eagle and partitions > 1)
+        eagle.reset_mock()
+        q, k, v, q_raw, k_raw = fused.fused_qkv_split_norm_rope(
+            inputs,
+            q_weight,
+            k_weight,
+            rope_table,
+            _EPS,
+            num_heads=_HEAD_COUNTS[0],
+            num_kv_heads=_HEAD_COUNTS[1],
+            head_dim=_HEAD_DIM,
+            num_head_partitions=partitions,
+        )
+        if use_eagle:
+            eagle.assert_called_once()
+            assert eagle.call_args.kwargs.get("num_head_partitions", 1) == partitions
+            assert q_raw is None and k_raw is None
+        else:
+            eagle.assert_not_called()
+            assert q_raw is not None and k_raw is not None
+        for output, heads in zip((q, k, v), _HEAD_COUNTS, strict=True):
+            expected: tuple[int, ...] = (qkv.shape[0], heads, _HEAD_DIM)
+            if use_eagle and partitions > 1:
+                expected = (partitions, qkv.shape[0], heads // partitions, _HEAD_DIM)
+            assert output.shape == expected
+    assert device_name.call_args_list == [mocker.call(i) for i in range(len(cases))]
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_packed_qkv_a3_matches_split_qk() -> None:
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    qkv, q_weight, k_weight, rope_table = _packed_inputs("npu")
+    assert fused._is_a3(qkv.device.index)
+    q_raw, k_raw, v = qkv.unflatten(-1, (sum(_HEAD_COUNTS), _HEAD_DIM)).split(_HEAD_COUNTS, dim=1)
+    q, k = fused.fused_qk_norm_rope(q_raw, k_raw, q_weight, k_weight, rope_table, _EPS)
+
+    actual = _run_packed(qkv, q_weight, k_weight, rope_table)
+
+    for output, expected in zip(actual, (q, k, v, q_raw, k_raw), strict=True):
+        torch.testing.assert_close(output, expected, atol=0, rtol=0, check_stride=True)
+    for output, expected in zip(actual[2:], (v, q_raw, k_raw), strict=True):
+        assert output.data_ptr() == expected.data_ptr()
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
