@@ -1,9 +1,11 @@
 # MiniCPM-o 5.5 INT8 duplex speech on one Ascend 910B3
 
 This [experimental profile](MiniCPM-o-5_5-910B3-INT8.yaml) targets one
-64 GB 910B3 and one audio session. The test covered spoken input and
-streamed text and audio output. On the tested vLLM-Ascend build the
-Thinker [skipped 1–24](#known-limitations) when asked to count from 1 to 30.
+64 GB 910B3 and one audio session. By default, the recipe disables
+[W8A8 MoE fusion](#w8a8-moe-rounding-on-910b3) only for the Thinker
+(stage 0). With fusion enabled on the original vLLM-Ascend build, the
+Thinker skipped 1–24 when asked to count from 1 to 30. Disabling this
+fusion preserves W8A8 quantization but can slow prefill.
 [Check the entire reply](#check-counting-completeness) before deployment.
 
 The Thinker runs at TP1 with 8,192 tokens of context. The recipe allows one
@@ -31,9 +33,11 @@ numerical differences in the waveform.
 
 ## Device-wide HBM usage
 
+We measured both graph configurations with the original fused operator
+enabled. We have no peak HBM measurements for the current unfused default.
 Both configurations reached their highest sampled HBM usage during the
-first spoken request. The default 29-graph configuration used 1,773 MB
-more at its sampled peak than the four-graph configuration.
+first spoken request. The 29-graph configuration used 1,773 MB more at
+its sampled peak than the four-graph configuration.
 
 | Flow graphs captured | Idle (MB) | Startup peak (MB) | First speech peak (MB) | Minimum free (MB) |
 | --- | ---: | ---: | ---: | ---: |
@@ -134,9 +138,11 @@ print("ModelSlim metadata OK")
 PY
 ```
 
-Start stages serially to limit peak memory. Keep the stage-specific
-`quantization: ascend` setting in the profile. A global `--quantization int8`
-would select a different loading path.
+Start stages serially to limit peak memory. On the documented vLLM-Ascend
+build, keep both `quantization: ascend` and `fusion_ops_gmmswigluquant: false`
+in stage 0. A global `--quantization int8` would select a different loading
+path. [Re-enable fusion](#re-enable-fusion-after-installing-the-fix) only
+after installing the corrected operator.
 
 ```bash
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -199,20 +205,25 @@ for run in 1 2; do
 done
 ```
 
-Check that the transcript includes every number from 1 through 30 in
-order, once each. Listen to `output.wav` for the same sequence. A preamble
-is fine. Starting at 25 fails even if the request succeeds and the audio
-plays without gaps.
+Check **both runs**. Each transcript must include every number from 1
+through 30 in order, once each. Listen to each `output.wav` for the same
+sequence. A preamble is fine. Starting at 25 fails even if the request
+succeeds and the audio plays without gaps.
+
+We tested this recipe with stage 0 fusion disabled on one 910B3 using
+the original vLLM-Ascend `d1b0a62c8` installation. Both warm transcripts
+contained 1–30 in order. Each run returned 25 audio packets (23.56 s),
+with client-observed RTFs of 0.9571 and 0.9759. We verified that the WAV
+files matched the received PCM. We did not assess pronunciation.
 
 ## Known limitations
 
-On the original vLLM-Ascend build, the single-card recipe omitted 1–24
-in both Mandarin counting runs. Before deploying, check that replies fully
-answer prompts representative of your workload.
+The counting check covers one Mandarin recording. Before deploying, check
+that replies fully answer prompts representative of your workload.
 
-We ran the Thinker alone on Ascend 910B3 NPUs with the same recording,
-reference voice and `temperature=0`. The TP1 and TP2 W8A8 runs used the
-same checkpoint.
+Before disabling MoE fusion, we ran the Thinker alone on Ascend 910B3
+NPUs with the same recording, reference voice and `temperature=0`. The
+TP1 and TP2 W8A8 runs used the same checkpoint.
 
 | Thinker configuration | Count returned |
 | --- | --- |
@@ -237,10 +248,10 @@ the first observed difference was then at the layer 0 MLP output.
 
 In vLLM-Ascend `d1b0a62c8`, the fused W8A8 MoE operator converts the
 normalized SwiGLU activation from FP32 to FP16 before rounding to INT8.
-For example, 64.51 becomes 64.5 and then 64 instead of 65. In a separate
-single-card check, we rebuilt the operator locally to round before
-narrowing. We kept fusion enabled, the original checkpoint, TP1, both
-decode graphs and all 29 Flow graphs.
+For example, 64.51 becomes 64.5 and then 64 instead of 65. In an earlier
+single-card comparison, we tested the original fused operator, a local
+rebuild that rounds before narrowing, and the unfused path. All three
+used the same checkpoint, TP1, both decode graphs and all 29 Flow graphs.
 
 | Stage 0 path | Count in both warm transcripts | Audio per run | RTF, runs 1 / 2 |
 | --- | --- | ---: | ---: |
@@ -248,30 +259,32 @@ decode graphs and all 29 Flow graphs.
 | Locally corrected fused operator | 1–30 | 20.28 s | 0.9328 / 0.9502 |
 | Original build, fusion disabled for stage 0 | 1–30 | 23.56 s | 0.9586 / 0.9764 |
 
-All six runs had six LISTEN events before SPEAK. The replies differ in
-length, so the RTFs do not isolate kernel speed. The
-[HBM measurements](#device-wide-hbm-usage) used the original operator.
-We did not repeat them with the local fix.
+All six runs in this comparison had six LISTEN events before SPEAK. The
+replies differ in length, so the RTFs do not isolate kernel speed.
 
-We also repeated the corrected run on vLLM-Omni `e7ab1039e8a3` with
-the unmodified YAML. Both warm transcripts contained 1–30 in order.
-Each run returned 21 packets (20.28 s), with RTFs of 0.9317 and 0.9504.
+We also tested the corrected operator on vLLM-Omni `e7ab1039e8a3` with
+that revision's fusion-enabled YAML. Both warm transcripts contained
+1–30 in order. Each run returned 21 packets (20.28 s), with RTFs of
+0.9317 and 0.9504.
 A separate cold warmup with 17 seconds of trailing silence returned no
 speech and is excluded. These checks cover one recording and do not
 establish general quality or pronunciation accuracy.
 
-The kernel change is external to this recipe. Using the default YAML
-with the original build still selects the affected fused path. To try the
-fallback on that build, add this block to **stage 0** at the same level
-as `engine_args`, restart the server and repeat the check:
+### Re-enable fusion after installing the fix
+
+The default stage 0 setting separates the gate/up matmul from SwiGLU
+and requantization. To use the fused path, first install a vLLM-Ascend
+build containing the rounding fix from
+[vllm-ascend#29734](https://github.com/vllm-project/vllm-ascend/pull/29734).
+Then change the existing setting in **stage 0** from `false` to `true`.
+Keep `additional_config` at the same level as `engine_args`.
 
 ```yaml
 additional_config:
   ascend_fusion_config:
-    fusion_ops_gmmswigluquant: false
+    fusion_ops_gmmswigluquant: true
 ```
 
-This keeps W8A8 but separates the gate/up matmul from SwiGLU and
-requantization. It can slow prefill. Remove the override when testing a
-rebuilt operator with fusion enabled. Changing the YAML alone does not
-install a corrected kernel.
+Restart the server and repeat [both counting replays](#check-counting-completeness)
+in fresh sessions. If either reply is incomplete, restore `false` and
+restart the server.

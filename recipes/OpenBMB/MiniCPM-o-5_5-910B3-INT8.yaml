@@ -11,6 +11,9 @@ stages:
     tensor_parallel_size: 1
     engine_args:
       quantization: ascend
+    additional_config:
+      ascend_fusion_config:
+        fusion_ops_gmmswigluquant: false
     max_num_seqs: 1
     gpu_memory_utilization: 0.80
     enforce_eager: false

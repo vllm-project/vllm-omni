@@ -653,6 +653,8 @@ def test_910b3_int8_duplex_recipe(monkeypatch):
     assert all(stage["max_num_seqs"] == stage["duplex_max_sessions"] == 1 for stage in args)
     assert sum(stage["gpu_memory_utilization"] for stage in args) < 1
     assert [stage.get("quantization") for stage in args] == ["ascend", None, None]
+    assert args[0]["additional_config"]["ascend_fusion_config"]["fusion_ops_gmmswigluquant"] is False
+    assert all("ascend_fusion_config" not in stage.get("additional_config", {}) for stage in args[1:])
     assert args[0]["tensor_parallel_size"] == 1
     assert args[0]["max_model_len"] == 8192
     assert args[0]["limit_mm_per_prompt"]["video"] == 0
