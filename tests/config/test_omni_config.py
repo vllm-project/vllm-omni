@@ -315,6 +315,36 @@ def test_pending_generation_capability_reaches_both_engine_config_paths(pending,
     assert OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args)).supports_pending_generation is pending
 
 
+@pytest.mark.parametrize("mode", ["thinker", "duplex", "turn"])
+def test_minicpmo55_prefix_policy_is_owned_by_duplex_stage_zero(monkeypatch, tmp_path, mode):
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
+    from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import resolve_minicpmo_5_5_pipeline
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
+    pipeline = resolve_minicpmo_5_5_pipeline(None)
+    deploy = _load_default_deploy(pipeline)
+    for stage in deploy.stages:
+        stage.engine_extras["scheduler_prefix_policy"] = "deploy.IgnoredPolicy"
+    legacy = merge_pipeline_deploy(pipeline, deploy)
+    structured = VllmOmniConfig.from_pipeline_config(pipeline)
+    policy = "vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefix.MiniCPMO55SchedulerPrefixPolicy"
+    for stage in legacy:
+        expected = policy if stage.stage_id == 0 and mode != "turn" else None
+        assert stage.yaml_engine_args.get("scheduler_prefix_policy") == expected
+        stage.runtime_overrides["scheduler_prefix_policy"] = "cli.IgnoredPolicy"
+        assert stage.to_omegaconf().engine_args.get("scheduler_prefix_policy") == expected
+        resolved = structured.stage_by_id(stage.stage_id)
+        assert resolved.model_config.scheduler_prefix_policy == expected
+        args = _project_omni_stage_engine_args(resolved)
+        assert args.get("scheduler_prefix_policy") == expected
+        if stage.stage_id == 0:
+            args.update(model=str(tmp_path), worker_cls="vllm_omni.worker.gpu_ar_worker.GPUARWorker")
+            engine_args = OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
+            assert engine_args.scheduler_prefix_policy == expected
+
+
 def test_mammothmoda2_diffusion_stage_projects_native_backend_config() -> None:
     config = _from_pipeline_key(
         "mammoth_moda2",
@@ -2527,6 +2557,7 @@ def test_sub_config_fields_match_structured_scopes():
         "enable_prompt_embeds",
         "dit_load_aware_config",
         "scheduling_metadata_adapter",
+        "scheduler_prefix_policy",
         "scheduler_window_policy",
         "supports_local_pd_rotation",
         "supports_parallel_graph_warmup",

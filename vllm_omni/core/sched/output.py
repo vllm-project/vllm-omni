@@ -12,6 +12,41 @@ from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.engine import AdditionalInformationPayload, PayloadSenderInfo
 
 
+@dataclass(frozen=True, slots=True)
+class DuplexPrefixHit:
+    """Recurrent checkpoints follow block-table order, skipping the attention group."""
+
+    request_id: str
+    session_id: str
+    epoch: int
+    num_tokens: int
+    prompt_len: int
+    block_size: int
+    kv_group: int
+    kv_blocks: tuple[int, ...]
+    recurrent_blocks: tuple[int, ...]
+    context_digest: bytes
+
+    def matches(self, data: NewRequestData) -> bool:
+        groups = data.block_ids
+        count = len(self.kv_blocks)
+        return (
+            self.request_id == data.req_id
+            and data.prefill_token_ids is not None
+            and self.prompt_len == data.prompt_len == len(data.prefill_token_ids)
+            and 0 < self.num_tokens == data.num_computed_tokens == self.block_size * count < self.prompt_len
+            and not data.replay_start
+            and 0 <= self.kv_group < len(groups)
+            and len(groups) >= 2
+            and len(self.recurrent_blocks) == len(groups) - 1
+            and min(map(len, groups)) >= count
+            and all(block > 0 for block in self.kv_blocks)
+            and tuple(groups[self.kv_group][:count]) == self.kv_blocks
+            and all(block > 0 for block in self.recurrent_blocks)
+            and tuple(group[count - 1] for i, group in enumerate(groups) if i != self.kv_group) == self.recurrent_blocks
+        )
+
+
 @dataclass
 class OmniNewRequestData(NewRequestData):
     """New request data for omni models with embeddings support.
@@ -39,6 +74,7 @@ class OmniNewRequestData(NewRequestData):
     return_hidden_states: bool = False
     segment_generation: int | None = None
     client_index: int = 0
+    local_duplex_hit: DuplexPrefixHit | None = None
 
     @classmethod
     def from_base(
@@ -48,8 +84,13 @@ class OmniNewRequestData(NewRequestData):
     ) -> "OmniNewRequestData":
         """Preserve upstream request data while attaching Omni payloads."""
         base_data = {field.name: getattr(data, field.name) for field in fields(NewRequestData)}
+        hit = getattr(request, "_local_duplex_hit", None)
+        if request is not None and getattr(request, "_local_duplex_layout", None) is not None:
+            request._local_duplex_layout = None
+            request._local_duplex_hit = None
         return cls(
             **base_data,
+            local_duplex_hit=hit if isinstance(hit, DuplexPrefixHit) and hit.matches(data) else None,
             external_req_id=getattr(request, "external_req_id", None),
             additional_information=getattr(request, "additional_information", None),
             model_intermediate_buffer=getattr(request, "model_intermediate_buffer", None),

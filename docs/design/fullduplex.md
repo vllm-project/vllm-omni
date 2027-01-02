@@ -3260,6 +3260,37 @@ samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT
 with ten Flow steps (`token2wav_n_timesteps: 10`) and a classifier-free guidance rate of 0.25. Omit
 `token2wav_cfg_rate` to keep the checkpoint's guidance rate.
 
+### Local prefix reuse for tool sessions
+
+Both duplex profiles register `scheduler_prefix_policy` on Stage 0 and leave
+prefix caching disabled by default. The policy follows the stage across
+architecture aliases. Turn mode and downstream stages keep ordinary cache
+lookup. When caching is enabled, a fresh MRv2 tool session can reuse full
+blocks of the initial static context.
+The scheduler hashes the rendered token IDs and reference PCM under the
+request's cache salt. It keeps the original placeholder IDs for execution
+and excludes live observations from the reusable range. Sessions that
+require isolation must use separate cache salts or keep caching disabled.
+
+The local cache manager selects a contiguous prefix in one full-attention
+group. Every GDN group must retain a checkpoint at the same boundary.
+If any group loses its checkpoint, lookup falls back to the last common
+boundary or zero. Each new request carries the attention block IDs and
+one checkpoint ID per GDN group in block-table order. The proof also
+identifies the request, session, epoch and context digest. The
+Thinker checks the admission once, builds the complete Canvas at the
+original prompt origin and slices it at the scheduled offset. A mismatch
+after admission fails the affected first prefill because the worker cannot
+reschedule skipped rows. Until the worker confirms a prefill chunk,
+other sessions can reuse only the earlier verified prefix. On failure or
+abort the scheduler evicts unconfirmed attention blocks and recurrent
+checkpoints, including later chunks already in flight. If a sibling request
+fills a missing attention block during the same scheduling step, lookup
+stops before that block and checks the shorter recurrent boundary again.
+Eviction of a detached checkpoint requires its original cache key to
+still match the block. Subsequent appends and window restores do not
+use this path.
+
 ## Realtime-Venus delegation speech condition
 
 Realtime-Venus selects the native duplex engine by default through
