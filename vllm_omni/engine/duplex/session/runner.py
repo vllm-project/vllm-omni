@@ -3652,15 +3652,8 @@ class DuplexSessionRunner:
         # The epoch bump is the atomic part: from here on every model output
         # and append of the old epoch is dropped by the stale-epoch filter in
         # ``emit`` / the append tail, whatever the awaits below interleave with.
-        # ``cancel_fence`` only drops the fence being cancelled, and that is
-        # what tells the orchestrator to cleanup(abort=True). Releasing those
-        # ids here first leaves the stage request in ``request_states``.
-        # Draining output stages sit on an older turn fence, so drop only those.
         abort_ids = [request_id for request_id in (old_request_id, *draining_ids) if request_id]
-        cancelled_ids = set(session.resource_request_ids(session.fence))
-        older_abort_ids = [request_id for request_id in abort_ids if request_id not in cancelled_ids]
-        if older_abort_ids:
-            session.release_resources_for_request_ids(older_abort_ids)
+        session.move_requests_to_fence(abort_ids, session.fence)
         if self.run.closing and session.actions is not None and session.actions.has_open_scope:
             session.actions.seal_for_close()
         new_epoch, old_playback, retired = self._advance_epoch()
