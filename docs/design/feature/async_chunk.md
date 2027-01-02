@@ -12,6 +12,22 @@
 
 The `async_chunk` feature enables asynchronous, chunked processing of data across multiple stages in a multi-stage pipeline (e.g., Qwen3-Omni with Thinker → Talker → Code2Wav stages). Instead of waiting for a complete stage output before forwarding to the next stage, this feature allows stages to process and forward data in chunks as it becomes available, significantly reducing latency and improving throughput.
 
+### Early prompt transfer for Qwen3-Omni
+
+An opt-in, single-rank CUDA Thinker can send the merged prompt tensor
+through the native MRv2 output worker as soon as the configured Talker
+accept layer is available. The transfer owns its host buffer. The worker
+waits for the copy event and checks request identity before sending.
+The normal output follows in the same queue and owns the sample.
+
+The first packet carries `meta.prefill_fragment` and only the prompt
+embeddings. An AR receiver accumulates it without exposing it as a model
+input or publishing a scheduler notification. The next packet contributes
+the sampled embedding, token IDs, and speech metadata. The Talker then
+receives the same complete prompt layout as the ordinary handoff.
+A cancellation or a turn with no spoken token terminates silently. A full
+output queue falls back to the ordinary handoff before any fragment is sent.
+
 ### Chunk Size Definition
 
 - **Prefill Phase**: `chunk_size = num_scheduled_tokens` for chunked prefill processing

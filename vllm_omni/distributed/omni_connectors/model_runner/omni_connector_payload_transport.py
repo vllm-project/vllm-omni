@@ -1544,6 +1544,14 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     # this lock. Keeping the transition atomic prevents the
                     # model thread from clearing a just-merged decode span
                     # before the recv thread publishes it to the local cache.
+                    if isinstance(incoming_meta, dict) and incoming_meta.get("prefill_fragment") is True:
+                        if chunk_id or is_finished or segment_finished or replace_prompt:
+                            raise PermanentTransferError("Expected a non-terminal first prefill fragment")
+                        rows = (payload_data.get("embed") or {}).get("prefill")
+                        if not isinstance(rows, torch.Tensor) or rows.ndim != 2 or not rows.numel():
+                            raise PermanentTransferError("Expected prompt embeddings in the first prefill fragment")
+                        self._accumulate_payload(external_req_id, {"embed": {"prefill": rows}})
+                        return True
                     payload_data = self._accumulate_payload(external_req_id, payload_data)
                     payload_consumable = incoming_payload_consumable
                 if segment_finished:

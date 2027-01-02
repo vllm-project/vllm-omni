@@ -3513,3 +3513,139 @@ def test_ming3_pending_generation_real_shm_admission_and_cleanup():
     finally:
         producer.close()
         consumer.close()
+
+
+def test_prompt_transfer_skips_reused_request_and_preserves_next_output(plane):
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
+
+    state = _NativeRequestState("r", "ext", [2, 3, 4])
+    plane._native_requests["r"] = state
+    assert plane.prompt_transfer_candidate("r", 2) is None
+    assert plane.prompt_transfer_candidate("r", 3) is state
+    gate = threading.Event()
+
+    class Ready:
+        def synchronize(self) -> None:
+            assert gate.wait(timeout=5)
+
+    plane._start_output_worker(max_pending_batches=2)
+    plane.enqueue_prompt_transfer([(state, {"meta": {"prefill_fragment": True}})], Ready())
+    replacement = _NativeRequestState("r", "other", [2, 3, 4])
+    plane._native_requests["r"] = replacement
+    gate.set()
+    plane.drain_outputs()
+    assert not plane.record.batches
+    plane.enqueue_prompt_transfer([(replacement, {"meta": {"prefill_fragment": True}})], Ready())
+    plane.drain_outputs()
+    assert plane.record.batches[0][0][0].external_req_id == "other"
+    assert not plane._native_outputs_in_flight
+
+
+@pytest.mark.parametrize("field", ["resumable", "aborted", "finished", "output_stopped", "skip_chunk_send"])
+def test_prompt_transfer_skips_non_initial_requests(plane, field):
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
+
+    state = _NativeRequestState("r", "ext", [2, 3, 4])
+    plane._native_requests["r"] = state
+    setattr(state, field, True)
+    assert plane.prompt_transfer_candidate("r", 3) is None
+
+
+def test_busy_transfer_queue_falls_back_without_reserving_output(plane):
+    from queue import Queue
+
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
+
+    state = _NativeRequestState("r", "external", [2, 3, 4])
+    plane._native_requests["r"] = state
+    plane._native_output_queue = Queue(maxsize=1)
+    busy = object()
+    plane._native_output_queue.put_nowait(busy)
+    plane.enqueue_prompt_transfer([(state, {"meta": {"prefill_fragment": True}})], torch.Event(device="cpu"))
+    assert plane._native_output_queue.get_nowait() is busy
+    assert not plane._native_outputs_in_flight and not plane._put_req_chunk
+    assert plane.prompt_transfer_candidate("r", 3) is state
+
+
+@pytest.mark.parametrize("exception", ["ignore_eos", "only_token", "min_tokens", "return_payload"])
+def test_prompt_transfer_respects_request_overrides(plane, exception):
+    request = _new_request()
+    request.resumable = False
+    request.sampling_params = SamplingParams(
+        ignore_eos=exception == "ignore_eos",
+        max_tokens=1 if exception == "only_token" else 16,
+        min_tokens=2 if exception == "min_tokens" else 0,
+    )
+    if exception == "return_payload":
+        request.additional_information = {"omni_return_stage_payload": True}
+    plane.register_request(request)
+    assert plane.prompt_transfer_candidate(request.req_id, len(request.prompt_token_ids)) is None
+
+
+@pytest.mark.parametrize("outcome", ["sample", "tool", "stop", "abort", "terminal"])
+def test_prompt_transfer_only_wakes_a_complete_talker_input(raw_plane, monkeypatch, outcome):
+    from vllm_omni.data_entry_keys import to_dict
+    from vllm_omni.model_executor.stage_input_processors import qwen3_omni as q3
+    from vllm_omni.worker.omni_data_plane import _PromptTransfer
+
+    receiver = _bare_plane()
+    config = SimpleNamespace(stage_id=1, async_chunk=True, worker_type="ar")
+    receiver.init_omni_connectors(config, SimpleNamespace(), synchronous=True)
+    receiver._omni_connector = SharedMemoryConnector({})
+    req = _new_request(external_req_id=uuid.uuid4().hex)
+    rid = req.req_id
+    req.resumable = False
+    receiver.register_receivers([OmniChunkRecvHandle(rid, req.external_req_id)])
+    raw_plane._omni_connector = receiver._omni_connector
+    raw_plane._request_ids_mapping = {}
+    raw_plane._custom_process_func = q3.thinker2talker_async_chunk
+    raw_plane._custom_process_batch_func = None
+    raw_plane.request_payload = {}
+    monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
+
+    def enqueue(request, payload, **kwargs):
+        ext = request.external_req_id
+        chunk = raw_plane._put_req_chunk[ext]
+        raw_plane._put_req_chunk[ext] += 1
+        data = to_dict(payload) if not isinstance(payload, dict) else payload
+        assert receiver._omni_connector.put("0", "1", f"{ext}_0_{chunk}", data)[0]
+        assert receiver._poll_single_request(rid, publish_ready=False)
+        return True, None
+
+    monkeypatch.setattr(raw_plane, "_enqueue_chunk_payload", enqueue)
+    try:
+        raw_plane.register_request(req)
+        rows = torch.arange(6).reshape(2, 3).float()
+        payload = {"embed": {"prefill": rows}, "meta": {"prefill_fragment": True}}
+        state = raw_plane._native_requests[rid]
+        raw_plane._publish_prompt_transfer(_PromptTransfer(torch.Event(device="cpu"), [(state, payload)]))
+        first = receiver.get_omni_connector_output()
+        assert not first.chunk_ready_req_ids and not first.request_metadata
+        assert receiver.get_local_stage_payload(rid) is None
+        assert rid in receiver._pending_load_reqs
+        assert torch.equal(receiver.request_payload[req.external_req_id]["embed"]["prefill"], rows)
+        token = {"sample": 42, "tool": q3.TOOL_CALL_START_TOKEN_ID, "stop": 2150}.get(outcome)
+        if token is not None:
+            sample = torch.full((1, 3), float(token))
+            raw_plane.reserve_outputs([rid])
+            _complete(raw_plane, [{"embed.sampled": sample, "embed.tts_pad": sample + 1}], token)
+        if outcome == "sample":
+            output = receiver.get_omni_connector_output()
+            assert output.chunk_ready_req_ids == {rid} and not output.chunk_finished_req_ids
+            complete = receiver.pop_local_stage_payload(rid)
+            assert complete["ids"]["all"] == [10, 11, 42]
+            assert complete["ids"]["prompt"] == [10, 11]
+            assert torch.equal(complete["embed"]["prefill"], torch.cat((rows, sample)))
+            assert torch.equal(complete["embed"]["tts_pad"], sample + 1)
+            assert complete["meta"]["prefill_holds_accept_hidden"] is True
+            assert "prefill_fragment" not in complete["meta"]
+        else:
+            assert not receiver.get_omni_connector_output().chunk_ready_req_ids
+        finish = raw_plane.abort_requests if outcome == "abort" else raw_plane.request_terminal
+        assert finish({rid}) == 1
+        last = receiver.get_omni_connector_output()
+        assert last.chunk_finished_req_ids == {rid}
+        assert last.request_metadata[rid].skip_generation is (outcome != "sample")
+        assert rid not in receiver._pending_load_reqs
+    finally:
+        receiver.shutdown_omni_connectors()

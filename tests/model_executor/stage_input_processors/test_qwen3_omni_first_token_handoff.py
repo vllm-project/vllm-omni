@@ -407,3 +407,60 @@ def test_duplex_verification_skips_only_the_already_published_seed():
         payload = manager.process(output, req)
         assert payload.ids.output == delta
         assert torch.equal(payload.embed.decode, torch.cat([_embed(t) for t in delta]))
+
+
+def test_staged_prompt_keeps_the_sampled_stream_and_does_not_repeat_the_prompt():
+    manager = _Manager()
+    data = _output(PROMPT, _embed(31))
+    layers = data["hidden_states"]["layers"]
+    rows = q3._merge_talker_prefill_rows(layers[0], layers[ACCEPT], PROMPT, manager.config.hf_config)
+    initial = manager.process({"embed": {"prefill": rows}, "meta": {"prefill_fragment": True}}, _request([]))
+    assert initial.meta.prefill_fragment
+    assert torch.equal(initial.embed.prefill, rows)
+    second = manager.process(data, _request([31], history=False))
+    expected = _Manager().process(data, _request([31]))
+    assert second.ids == expected.ids
+    assert torch.equal(torch.cat([initial.embed.prefill, second.embed.prefill]), expected.embed.prefill)
+    assert torch.equal(second.embed.tts_bos, expected.embed.tts_bos)
+    assert torch.equal(second.embed.tts_eos, expected.embed.tts_eos)
+    assert torch.equal(second.embed.tts_pad, expected.embed.tts_pad)
+    assert second.meta.prefill_holds_accept_hidden
+    following = manager.process(_output([31], sampled=_embed(32)), _request([31, 32], history=False))
+    assert torch.equal(following.embed.decode, _embed(32))
+
+
+def test_prompt_transfer_publishes_only_selected_request_rows(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni.prompt_transfer import (
+        PromptTransfer,
+        bind_embeddings,
+        publish_prompt,
+    )
+
+    config = _Manager().config.hf_config
+    config.assistant_token_id = 77091
+    model = SimpleNamespace(config=config, tts_tokens=torch.zeros(1))
+    text = SimpleNamespace(prompt_token_ids=PROMPT)
+    media = SimpleNamespace(prompt_token_ids=[*PROMPT[:2], 151655, *PROMPT[3:]])
+    batch = SimpleNamespace(req_ids=["text", "media"], query_start_loc_np=[0, 8, 16])
+    sent = []
+    plane = SimpleNamespace(
+        prompt_transfer_candidate=lambda key, n: media if key == "media" else text,
+        enqueue_prompt_transfer=lambda entries, ready: sent.extend(entries),
+    )
+    embeds = torch.arange(16 * HIDDEN, dtype=torch.float32).view(16, HIDDEN)
+    hidden = -embeds
+    expected = q3._merge_talker_prefill_rows(embeds[8:], hidden[8:], media.prompt_token_ids, config)
+    empty = torch.empty_like
+    monkeypatch.setattr(torch, "empty_like", lambda t, *, device=None, pin_memory=False: empty(t, device=device))
+    monkeypatch.setattr(
+        torch.accelerator, "current_stream", lambda: SimpleNamespace(record_event=lambda: torch.Event(device="cpu"))
+    )
+    with PromptTransfer(model)(plane, batch):
+        bind_embeddings(embeds)
+        publish_prompt(hidden, hidden.clone())
+    publish_prompt(hidden, hidden.clone())
+    embeds.zero_()
+    hidden.zero_()
+    [(source, data)] = sent
+    assert source is media
+    assert torch.equal(data["embed"]["prefill"], expected)
