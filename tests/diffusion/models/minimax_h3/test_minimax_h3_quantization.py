@@ -75,6 +75,28 @@ def _small_od_config(*, class_name=None):
     )
 
 
+@pytest.mark.parametrize("enabled,depth", [(True, 50), (False, 50), (True, 1)])
+def test_laser_qk8_layer_selection(monkeypatch, enabled, depth):
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
+
+    for module in (h3, blocks):
+        monkeypatch.setattr(module, "ColumnParallelLinear", _FakeLinear)
+        monkeypatch.setattr(module, "RowParallelLinear", _FakeLinear)
+    monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _FakeLinear)
+    monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setenv("VLLM_OMNI_MINIMAX_H3_LASER_QK8", "1" if enabled else "0")
+    config = _small_od_config()
+    config.tf_model_config["num_layers"] = depth
+    model = h3.MiniMaxH3DiTModel(config, quant_config=None)
+    selected = {i for i, block in enumerate(model.blocks) if block.attn.laser_qk8}
+    expected = set(range(50)) - {45, 49} if enabled and depth == 50 else set()
+    assert selected == expected
+    assert not model.token_refiner.blocks[0].attn.laser_qk8
+
+
 def test_fp8_scope_and_prefix_propagation(monkeypatch):
     from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
