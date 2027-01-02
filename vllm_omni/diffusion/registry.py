@@ -81,6 +81,7 @@ _DIFFUSION_MODELS = {
         "pipeline_z_image",
         "ZImagePipeline",
     ),
+    "Ideogram46Pipeline": ("ideogram46", "pipeline_ideogram46", "Ideogram46Pipeline"),
     "OvisImagePipeline": (
         "ovis_image",
         "pipeline_ovis_image",
@@ -608,6 +609,7 @@ _NO_CACHE_ACCELERATION = {
     # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
     "KyutaiAuraPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
+    "Ideogram46Pipeline",
     "NextStep11Pipeline",
     "AnimaPipeline",
     "LTX2TextToAudioPipeline",
@@ -874,6 +876,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "QwenImage21Pipeline": "get_qwen_image_21_post_process_func",
     "GlmImagePipeline": "get_glm_image_post_process_func",
     "ZImagePipeline": "get_post_process_func",
+    "Ideogram46Pipeline": "get_ideogram46_post_process_func",
     "OvisImagePipeline": "get_ovis_image_post_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_post_process_func",
     "BooguImagePipeline": "get_boogu_image_post_process_func",

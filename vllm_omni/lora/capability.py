@@ -524,6 +524,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "OmniGen2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OmniVoice": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OmniVoicePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "Ideogram46Pipeline": _not_capable("Native BF16 text-to-image uses the base checkpoint without LoRA."),
     "OvisImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PAN2ModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PH3ImageModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
