@@ -402,3 +402,15 @@ def test_prefill_without_thinker_output_fails_only_that_request(missing_reply):
     assert errors is None
     assert torch.equal(inputs["input_ids"], expected_ids)
     assert torch.equal(inputs["inputs_embeds"], expected_embeds)
+
+
+def test_single_token_limit_conditions_talker_with_eos_then_pad():
+    model = _make_prefill_model()
+    ids, embeds, updates = model.thinker_to_talker_process(
+        torch.zeros(TALKER_PROMPT_LEN, dtype=torch.long),
+        torch.zeros(TALKER_PROMPT_LEN, HIDDEN),
+        _thinker_payload(num_output_rows=0),
+    )
+    assert len(ids) == len(embeds) == TALKER_PROMPT_LEN
+    torch.testing.assert_close(embeds[-1:], model.embed_text_eos_token + model.embed_codec_bos_token)
+    torch.testing.assert_close(updates["embed"]["thinker_reply"], model.embed_text_pad_token)

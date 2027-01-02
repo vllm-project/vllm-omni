@@ -231,15 +231,9 @@ def thinker2talker_full_payload(
     ``additional_information`` as a debug fallback, so the talker
     consumes the same payload layout from either path.
 
-    Like ``qwen3_omni.thinker2talker_full_payload``, we apply a
-    finish-reason-aware stop-token trim.  The sampled token that closes
-    generation has no subsequent decode forward, so it has no matching
-    hidden-state row.  For ``FINISHED_STOPPED`` that token is the stop token
-    and is removed explicitly.  For a length cap it may be a normal text
-    token, so the final alignment step below trims any trailing token ids that
-    have no captured decode row.  This matches the Hugging Face generation
-    output contract, which conditions the talker only on represented rows and
-    then appends text EOS and pad embeddings.
+    Exclude the closing token from Talker conditioning even when speculative
+    verification captured its hidden row. Regular generation finishes before
+    that token gets a forward pass. The Talker appends text EOS and PAD.
     """
     del transfer_manager
     rid = getattr(request, "request_id", "?")
@@ -278,17 +272,12 @@ def thinker2talker_full_payload(
     if not all_token_ids:
         all_token_ids = list(prompt_token_ids) + list(output_token_ids)
 
-    # Length-aware trim of accumulated thinker output, finish-reason-aware.
-    # Mirror qwen3_omni.thinker2talker_full_payload's logic so a stop-finish
-    # does not leak a terminal token id without a matching hidden-state row.
     status = getattr(request, "status", None)
     status_name = getattr(status, "name", None) or ""
     if not status_name and status is not None:
         status_name = str(status).rsplit(".", 1)[-1]
-    stop_emission_drop = 1 if status_name == "FINISHED_STOPPED" else 0
-    if stop_emission_drop == 0 and not status_name and output_token_ids:
-        # Worker-side CachedRequestState has no `.status` field in vLLM v1;
-        # fall back to a last-token-in-stop-set heuristic.
+    terminal = status_name in ("FINISHED_STOPPED", "FINISHED_LENGTH_CAPPED")
+    if not status_name and output_token_ids:
         sampling_params = getattr(request, "sampling_params", None)
         if sampling_params is not None:
             stop_ids: set[int] = set()
@@ -310,24 +299,22 @@ def thinker2talker_full_payload(
                 ):
                     if isinstance(sid, int):
                         stop_ids.add(sid)
-            if stop_ids and output_token_ids[-1] in stop_ids:
-                stop_emission_drop = 1
+            max_tokens = getattr(sampling_params, "max_tokens", None)
+            terminal = output_token_ids[-1] in stop_ids or (
+                isinstance(max_tokens, int) and len(output_token_ids) >= max_tokens
+            )
 
-    # Trim accumulated thinker output based on stop_emission_drop computed
-    # above.  This excludes the stop token for FINISHED_STOPPED.  A
-    # FINISHED_LENGTH_CAPPED request is reconciled against the actually
-    # captured decode rows below because its final sampled token has no later
-    # forward pass.
-    if stop_emission_drop > 0 and len(output_token_ids) >= stop_emission_drop:
-        output_token_ids = output_token_ids[:-stop_emission_drop]
+    terminal_drop = int(bool(terminal and output_token_ids))
+    if terminal_drop:
+        output_token_ids = output_token_ids[:-1]
     h = hidden.detach().cpu().to(torch.float32)
-    target_rows = max(0, len(all_token_ids) - stop_emission_drop)
+    target_rows = max(0, len(all_token_ids) - terminal_drop)
     if target_rows <= 0:
         logger.warning(
             "qwen2_5_omni.thinker2talker_full_payload: target_rows<=0 "
             "(all_token_ids=%d, stop_drop=%d) for req=%s; nothing to ship.",
             len(all_token_ids),
-            stop_emission_drop,
+            terminal_drop,
             getattr(request, "request_id", "?"),
         )
         return None
@@ -337,7 +324,7 @@ def thinker2talker_full_payload(
             "(got %d, target %d, stop_drop %d) for req=%s; trimming",
             int(h.shape[0]),
             target_rows,
-            stop_emission_drop,
+            terminal_drop,
             getattr(request, "request_id", None),
         )
         h = h[:target_rows]
