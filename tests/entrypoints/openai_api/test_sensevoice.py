@@ -60,6 +60,43 @@ async def test_invalid_request_never_reaches_model(serving, data, options, statu
     serving.model.transcribe_batch.assert_not_called()
 
 
+async def test_cancelled_decodes_keep_capacity_until_workers_finish(serving, monkeypatch):
+    serving.max_batch_size = 1
+    loop = asyncio.get_running_loop()
+    started: asyncio.Queue[None] = asyncio.Queue()
+    release = threading.Event()
+
+    def decode(data, language):
+        if data == b"slow":
+            loop.call_soon_threadsafe(started.put_nowait, None)
+            assert release.wait(timeout=10)
+        return np.zeros(1600, dtype=np.float32)
+
+    async def wait_idle():
+        while serving._active:
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr("vllm_omni.entrypoints.openai.serving_sensevoice._decode", decode)
+    serving.model.transcribe_batch.return_value = ["ok"]
+    clients = [asyncio.create_task(_submit(serving, b"slow")) for _ in range(4)]
+    try:
+        for _ in clients:
+            await asyncio.wait_for(started.get(), timeout=5)
+        for client in clients:
+            client.cancel()
+        for client in clients:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(client, timeout=1)
+        busy = await _submit(serving, b"fast")
+        assert isinstance(busy, ErrorResponse) and busy.error.code == 503
+    finally:
+        release.set()
+    await asyncio.wait_for(wait_idle(), timeout=5)
+    assert (await _submit(serving, b"fast")).text == "ok"
+    serving.model.transcribe_batch.assert_called_once()
+    assert serving._active == 0
+
+
 async def test_overlapping_requests_keep_audio_and_language_paired_after_cancellation(serving):
     loop = asyncio.get_running_loop()
     started = asyncio.Event()

@@ -70,10 +70,11 @@ class SenseVoiceServing:
                 "Transcription unavailable", "ServiceUnavailableError", HTTPStatus.SERVICE_UNAVAILABLE
             )
 
+        decode = asyncio.create_task(asyncio.to_thread(_decode, audio_data, request.language))
         self._active += 1
         try:
             try:
-                samples = await asyncio.to_thread(_decode, audio_data, request.language)
+                samples = await asyncio.shield(decode)
             except (ValueError, RuntimeError, OSError):
                 return create_error_response("Invalid audio or language for SenseVoiceSmall (25 ms to 30 s)")
             if self._closed:
@@ -97,7 +98,15 @@ class SenseVoiceServing:
                 text=text, usage=TranscriptionUsageAudio(seconds=math.ceil(samples.size / 16000))
             )
         finally:
-            self._active -= 1
+            if decode.done():
+                self._release_slot(decode)
+            else:
+                decode.add_done_callback(self._release_slot)
+
+    def _release_slot(self, decode: asyncio.Task[np.ndarray]) -> None:
+        self._active -= 1
+        if not decode.cancelled():
+            decode.exception()
 
     async def _run_batches(self) -> None:
         loop = asyncio.get_running_loop()
