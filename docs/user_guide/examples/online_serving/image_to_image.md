@@ -283,7 +283,7 @@ vllm serve Qwen/Qwen-Image-Layered --omni --port 8093
     )
 
     for i, item in enumerate(response.choices[0].message.content):
-        _, b64_data = item.image_url.url.split(",", 1)
+        _, b64_data = item["image_url"]["url"].split(",", 1)
         with open(f"layer_{i}.png", "wb") as f:
             f.write(base64.b64decode(b64_data))
     ```
