@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f8f8ef">
+  <title>2048 · MiniCPM-o 5.5</title>
+  <link rel="stylesheet" href="game.css">
+  <script type="module" src="game.mjs"></script>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+      <symbol id="restart" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 1 7M3 4v6h6"/></symbol>
+      <symbol id="spark" viewBox="0 0 24 24"><path d="M10 4Q10 13 2 13Q10 13 10 22Q10 13 19 13Q10 13 10 4ZM19 2v6m-3-3h6"/></symbol>
+      <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-4 0h8"/></symbol>
+      <symbol id="star" viewBox="0 0 24 24"><path d="m12 2 3 6.3 7 1-5 5 1.2 7-6.2-3.4-6.2 3.4 1.2-7-5-5 7-1z"/></symbol>
+    </defs>
+  </svg>
+  <main>
+    <header>
+      <h1 aria-label="2048">
+        <svg class="logo" viewBox="0 0 242 90" aria-hidden="true">
+          <g stroke="#202936" stroke-width="5" stroke-linejoin="round" paint-order="stroke fill">
+            <g id="letters" fill-rule="evenodd">
+              <path fill="#83e2b2" transform="rotate(-6 37 48)" d="M12 36Q11 14 37 14Q62 14 61 34Q61 47 43 56L34 61H60V77H10V65Q10 54 29 43Q42 36 42 32Q42 27 36 27Q29 27 29 36Z"/>
+              <path fill="#ffdd65" transform="rotate(3 89 45)" d="M90 10Q116 10 116 43Q116 77 90 77Q63 77 63 43Q63 10 90 10ZM90 26Q82 26 82 43Q82 61 90 61Q97 61 97 43Q97 26 90 26Z"/>
+              <path fill="#bba7fc" transform="rotate(-4 143 45)" d="M142 13H165V49H173V64H165V77H147V64H117V50ZM147 32L136 49H147Z"/>
+              <path fill="#ff9377" transform="rotate(6 202 46)" d="M202 11Q226 11 226 29Q226 39 217 43Q229 47 229 59Q229 78 202 78Q175 78 175 59Q175 47 186 43Q178 39 178 29Q178 11 202 11ZM202 24C193 24 193 37 202 37C211 37 211 24 202 24ZM202 50C191 50 191 64 202 64C213 64 213 50 202 50Z"/>
+            </g>
+          </g>
+          <path fill="#ffdd65" stroke="#202936" stroke-width="2" stroke-linejoin="round" d="M177 1q0 10 9 10-9 0-9 10 0-10-9-10 9 0 9-10Z"/>
+        </svg>
+      </h1>
+      <div class="stats">
+        <div><span>得分</span><b id="score">0</b><em id="gain"></em></div>
+        <div><span><svg class="icon"><use href="#star"/></svg>最高分</span><b id="best">0</b></div>
+        <div><span>步数</span><b id="turns">0</b></div>
+      </div>
+      <button class="circle" id="help" aria-label="玩法说明" title="玩法说明">?</button>
+    </header>
+    <section class="play">
+      <div id="surface">
+        <div class="field">
+          <div class="board" id="board" role="img" aria-label="数字棋盘"></div>
+          <div id="result" hidden>
+            <h2></h2><p></p>
+            <button class="primary" id="continue">继续挑战</button>
+            <button id="again">再来一局</button>
+          </div>
+        </div>
+        <div class="keys">
+          <div role="group" aria-label="移动方向">
+            <button data-dir="left" aria-label="向左"><svg class="icon"><use href="#arrow"/></svg></button>
+            <button data-dir="up" aria-label="向上"><svg class="icon"><use href="#arrow"/></svg></button>
+            <button data-dir="down" aria-label="向下"><svg class="icon"><use href="#arrow"/></svg></button>
+            <button data-dir="right" aria-label="向右"><svg class="icon"><use href="#arrow"/></svg></button>
+          </div>
+        </div>
+      </div>
+      <div class="bar">
+        <div class="next">下一个 <b class="tile" id="next"></b></div>
+        <button id="undo" disabled title="撤销上一步（Z）"><svg class="icon" viewBox="0 0 24 24"><path d="m9 4-6 6 6 6M3 10h11a7 7 0 0 1 7 7v2"/></svg>撤销</button>
+        <button id="reset"><svg class="icon"><use href="#restart"/></svg>新一局</button>
+      </div>
+    </section>
+    <aside>
+      <div class="pilot">
+        <div class="art">
+          <img src="pilot.svg" alt="" width="330" height="155">
+          <span id="badge">手动模式</span>
+        </div>
+        <div class="console">
+          <h2>MiniCPM-o <strong>5.5</strong></h2>
+          <p id="status" role="status">点“开启语音”说方向，或点“AI 接管”自动走棋。</p>
+          <div class="actions">
+            <button class="primary" id="auto" aria-pressed="false"><svg class="icon"><use href="#spark"/></svg><span>AI 接管</span></button>
+            <button id="voice" aria-pressed="false"><svg class="icon"><use href="#mic"/></svg><span>开启语音</span></button>
+          </div>
+          <div id="micInfo" hidden>
+            <meter id="level" aria-label="麦克风音量" min="0" max="1" value="0"></meter>
+            <strong>设备已静音</strong>
+            <span id="micMode"></span>
+          </div>
+          <div class="speed">
+            <span>AI 速度</span>
+            <div role="group" aria-label="AI 速度">
+              <button data-speed="0" aria-pressed="false">慢速</button>
+              <button data-speed="1" aria-pressed="true">常速</button>
+              <button data-speed="2" aria-pressed="false">快速</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="tip">点击方向按钮，也可按方向键或滑动棋盘</p>
+    </aside>
+  </main>
+  <dialog id="guide" aria-labelledby="guideTitle">
+    <h2 id="guideTitle">合出 2048</h2>
+    <p>按方向键、WASD 或滑动棋盘。相同数字相撞会合并，合出的数字计入得分。每次有效移动后，预告的方块会落在一个随机空位。</p>
+    <p>灰色方向按钮表示当前不能往那边走。点击「AI 接管」让模型看棋盘并点击可用的方向，光圈显示鼠标落点。要用声音叫停，请同时点「开启语音」。随时按方向键接管，按 Esc 停止 AI 并关闭麦克风。按 Z 可以撤销一步。</p>
+    <h3>打开语音后，试着说</h3>
+    <p>“向左”、“往下移”、“你自己玩”、“再快点”、“慢一点”或“停一下”。每次说一条指令。</p>
+    <small>AI 和语音需要连接 MiniCPM-o 5.5。只发送棋盘和方向按钮的画面和已开启的麦克风语音，不录制桌面。</small>
+    <form method="dialog"><button class="primary">知道了</button></form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirmTitle">
+    <h2 id="confirmTitle">开始新一局？</h2>
+    <p>当前进度会清空，最高分会保留。</p>
+    <form method="dialog"><button value="cancel" autofocus>取消</button><button class="primary" value="reset">新一局</button></form>
+  </dialog>
+</body>
+</html>

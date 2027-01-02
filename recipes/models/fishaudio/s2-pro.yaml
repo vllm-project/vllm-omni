@@ -103,6 +103,13 @@ guide: |
   # VLLM_OMNI_FISH_KVCACHE_ATTN=required        # fail fast if it can't load
   ```
 
+  ### Fused Fast AR
+
+  `fish_speech_fused_fast_ar: true` runs the Fast AR with fused Triton kernels.
+  It is off by default. Set it in a deploy overlay, under `connectors`,
+  `connector_of_shared_memory`, `extra`. The limits are in
+  `recipes/fishaudio/Fish-Speech-S2-Pro.md`.
+
   ## Launch the server
 
   The deploy config (`vllm_omni/deploy/fish_qwen3_omni.yaml`) is auto-discovered
