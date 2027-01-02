@@ -870,3 +870,61 @@ async def test_an_empty_queued_snapshot_does_not_read_later_tokens(auto_response
         assert h.session.active_response_id is None
     finally:
         await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_thinker_only_unit_receipts_cover_standalone_vision_between_pcm_packets() -> None:
+    h = await open_harness(plugin=_thinker_only_plugin(), stage_count=1, extra_body={"unit_receipts": True})
+    try:
+        await h.run(append_audio(samples=320))
+        assert not h.port.submissions
+
+        await h.run(
+            commands.AppendAudio(
+                event_id="cam-hit-1",
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("target-pos-1",),
+            )
+        )
+        assert len(h.port.submissions) == 1
+        request_id = h.stage0_request_id()
+        tokens = [SPEAK, A, TURN_EOS, LISTEN]
+        speak_events = await h.deliver_and_settle(
+            _stage0(request_id, tokens, "嗯，", stop=True), stage_id=0, segment_finished=True
+        )
+        [speak_receipt] = [e.to_realtime() for e in speak_events if e.type == "input_audio_buffer.unit_done"]
+        assert str(speak_receipt.pop("event_id")).startswith("event_")
+        assert speak_receipt == {
+            "type": "input_audio_buffer.unit_done",
+            "audio_end_us": 0,
+            "decision": "speak",
+            "modality": "vision",
+            "request_event_id": "cam-hit-1",
+        }
+
+        await h.run(
+            commands.AppendAudio(
+                event_id="cam-active-3",
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("target-pos-3",),
+            )
+        )
+        await h.deliver_and_settle(_stage0(request_id, [*tokens, SPEAK, B], "好的", stop=False), stage_id=0)
+        await h.run(commands.CancelResponse())
+        assert h.session.epoch == 0
+        tokens = [*tokens, SPEAK, B, CHUNK_EOS]
+        pre_barrier = await h.deliver_and_settle(
+            _stage0(request_id, tokens, "好的", stop=True), stage_id=0, segment_finished=True
+        )
+        assert [
+            e.to_realtime()["request_event_id"] for e in pre_barrier if e.type == "input_audio_buffer.unit_done"
+        ] == ["cam-active-3"]
+        tokens = [*tokens, LISTEN]
+        barrier_events = await h.deliver_and_settle(
+            _stage0(request_id, tokens, "好的", stop=True), stage_id=0, segment_finished=True
+        )
+        assert "input_audio_buffer.unit_done" not in types(barrier_events)
+    finally:
+        await close_harness(h)

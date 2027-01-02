@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, DuplexModelSessionState
     from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
     from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibration
+    from vllm_omni.engine.duplex.session.input_clock import StageProgress
     from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallLedger
     from vllm_omni.metrics.stats import StageRequestStats
@@ -264,3 +265,4 @@ class StageOutput:
     input_item_id: str | None = None
     project_output: bool = True
     capture_only: bool = False
+    progress: StageProgress | None = None

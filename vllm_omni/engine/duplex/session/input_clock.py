@@ -202,7 +202,7 @@ def check_input_clock_unchanged(current: Mapping[str, object], candidate: Mappin
             )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StageProgress:
     """Mailbox item queued behind one stage output's events: what it means for the input clock."""
 
@@ -216,6 +216,7 @@ class StageProgress:
     #: The final-stage output and its context (``None`` for other stages).
     output: object | None = None
     context: DuplexOutputContext | None = None
+    published_call_id: str | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -240,6 +241,9 @@ class InputClockUnit:
     decision: str | None = None
     #: Why a settled unit ended (cancel / close / timeout reason), reported with the decision.
     reason: str | None = None
+    modality: str | None = None
+    request_event_id: str | None = None
+    call_id: str | None = None
     # Pipeline view, kept after the unit was settled so its late output stays its own.
     upstream_segment_finished: bool = False
     final_segment_finished: bool = False
@@ -827,6 +831,8 @@ class InputClock:
         if not unit.complete:
             # A unit settled before its segment end arrived keeps its settled decision.
             unit.decision = decision.label if decision is not None and decision.label else DECISION_SPEAK
+            if unit.decision == "delegate":
+                unit.call_id = progress.published_call_id
         if ends_unit:
             if not unit.complete:
                 self._complete(unit)
@@ -973,8 +979,18 @@ class InputClock:
             self._units_completed += 1
             self._unit_end += head.input_us
             if self._receipts_only:
-                if head.input_us and head.decision in ("listen", "speak"):
-                    self._emit([InputUnitDone(audio_end_us=self.unit_end_us, decision=head.decision)])
+                if (head.input_us or head.modality == "vision") and head.decision in ("listen", "speak", "delegate"):
+                    self._emit(
+                        [
+                            InputUnitDone(
+                                audio_end_us=self.unit_end_us,
+                                decision=head.decision,
+                                modality=head.modality,
+                                request_event_id=head.request_event_id,
+                                call_id=head.call_id,
+                            )
+                        ]
+                    )
                 continue
             entry: dict[str, object] = {"end_ms": self.unit_end_us // 1000, "decision": head.decision}
             if head.reason is not None:

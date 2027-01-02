@@ -1815,11 +1815,31 @@ requires a model that supports it (see below).
 
 With `extra_body.unit_receipts=true`, the server sends
 `input_audio_buffer.unit_done` after a client audio unit completes. Its
-`decision` is `listen` or `speak`. The cumulative `audio_end_us` excludes
+`decision` is `listen`, `speak` or, for a Sage-Interaction unit that called
+`delegate`, `delegate`. When the unit publishes a call, the receipt's
+`call_id` matches the function call in `response.output_item.done`. A
+suppressed repeat still gets a `delegate` receipt without a `call_id`.
+Receipts follow input order and can lag several calls. A call made during
+server-generated silence has no receipt. Match by ID and leave unmatched
+calls unattributed.
+
+The cumulative `audio_end_us` excludes
 server-generated silence and padding added when flushing a partial unit.
 Continue sending audio at the usual pace. The session keeps its existing
 commit, silence continuation and cancellation behavior. A receipt covers
 output available for that unit, including any audio emitted by the vocoder.
+
+A standalone vision append (`video_frames` with no audio) also gets a receipt
+when its unit completes with one of these decisions. The receipt carries
+`modality: "vision"`, leaves `audio_end_us` unchanged and echoes the append's
+`event_id` as `request_event_id` when one was sent. A unit that is cancelled
+or times out sends no receipt, and a vision-only commit merged into retained
+speech completes as that audio unit.
+
+Some models merge a retained vision commit into the next commit instead of
+keeping it as its own unit. The earlier frames then get no receipt of their own.
+If the next commit is vision-only too, its receipt echoes only the newer
+`event_id`. MiniCPM-o keeps the units separate, so each gets a receipt.
 
 #### Input-clocked sessions
 

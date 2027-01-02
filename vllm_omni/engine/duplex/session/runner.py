@@ -639,6 +639,7 @@ class DuplexSessionRunner:
                 input_transcript=input_transcript,
                 input_item_id=input_item_id,
                 project_output=project_output,
+                progress=progress,
             )
         )
         if progress is not None:
@@ -2328,6 +2329,8 @@ class DuplexSessionRunner:
             payload["format"] = fmt
             payload["sample_rate_hz"] = sample_rate_hz
             payload["independent_video"] = event.get("independent_video", True)
+            if self._unit_tracker is not None and event.get("realtime_event_id"):
+                payload["realtime_event_id"] = event["realtime_event_id"]
         else:
             payload["audio"] = audio
             payload["format"] = fmt
@@ -2626,6 +2629,7 @@ class DuplexSessionRunner:
         final: bool,
         precreate_response: bool = False,
         pcm_reservation: PcmAppendReservation | None = None,
+        prefix_reserved_bytes: int | None = None,
         operation_id: str | None = None,
         retained_committed_payload: dict[str, object] | None = None,
         silence_continuation: bool = False,
@@ -2711,6 +2715,9 @@ class DuplexSessionRunner:
                 unanswered_source_ids = tuple(
                     dict.fromkeys((*unanswered_source_ids, *session.user_source_ids_for_items(item_ids)))
                 )
+        raw_event_id = payload.get("realtime_event_id")
+        if raw_event_id is not None:
+            payload = {k: v for k, v in payload.items() if k != "realtime_event_id"}
         prefixes, terminal = (
             self.plugin.split_committed_audio(payload, session.runtime_config)
             if pcm_reservation is None and not silence_continuation
@@ -2747,7 +2754,9 @@ class DuplexSessionRunner:
         self._reset_failed_append_tail()
         remaining_us = Fraction(0)
         if clock is not None and not (silence_continuation and self._input_clock is None):
-            remaining_us = self._unit_input_us(payload, pcm_reservation, retained_committed_payload)
+            remaining_us = self._unit_input_us(
+                payload, pcm_reservation, retained_committed_payload, prefix_reserved_bytes
+            )
 
         def reserve_unit(duration: Fraction, turn: str | None) -> InputClockUnit | None:
             if clock is None:
@@ -2774,9 +2783,11 @@ class DuplexSessionRunner:
             await self._launch_append(part, clock_unit=reserve_unit(duration, turn), yield_to_loop=False)
             remaining_us -= duration
             turn = None
-        return await self._launch_append(
-            attempt, clock_unit=reserve_unit(remaining_us, turn), silence_continuation=silence_continuation
-        )
+        clock_unit = reserve_unit(remaining_us, turn)
+        if clock_unit is not None and _is_vision_unit(terminal):
+            clock_unit.modality = "vision"
+            clock_unit.request_event_id = raw_event_id if isinstance(raw_event_id, str) else None
+        return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
 
     async def _launch_append(
         self,
@@ -2826,6 +2837,7 @@ class DuplexSessionRunner:
         payload: Mapping[str, object],
         pcm_reservation: PcmAppendReservation | None,
         retained_committed_payload: Mapping[str, object] | None,
+        prefix_reserved_bytes: int | None = None,
     ) -> Fraction:
         """Client input one submission consumes, in microseconds.
 
@@ -2835,10 +2847,9 @@ class DuplexSessionRunner:
         if not isinstance(sample_rate, int | float) or int(sample_rate) <= 0:
             return Fraction(0)
         model_state = self.model_state
-        if pcm_reservation is not None:
-            byte_count = pcm_reservation.byte_count - model_state.audio_buffer.joint_frame_bytes(
-                payload.get("video_frames")
-            )
+        reserved_bytes = pcm_reservation.byte_count if pcm_reservation is not None else prefix_reserved_bytes
+        if reserved_bytes is not None:
+            byte_count = reserved_bytes - model_state.audio_buffer.joint_frame_bytes(payload.get("video_frames"))
         elif isinstance(unit_pcm_bytes := payload.get("unit_pcm_bytes"), list):
             byte_count = sum(unit_pcm_bytes)
         elif retained_committed_payload is not None and model_state.committed_audio_reserved_bytes > 0:
@@ -3834,11 +3845,8 @@ class DuplexSessionRunner:
         if retained is not None and terminal_payload is not None and (prefixes or replay_vision or audio_prefix):
             held.append({**(audio_prefix or retained), "force_listen": True})
             if isinstance(prefix_bytes, list):
-                if audio_prefix is not None:
-                    prefix_bytes.append(model_state.committed_audio_reserved_bytes)
-                    model_state.committed_audio_reserved_bytes = 0
-                else:
-                    prefix_bytes.append(0)
+                prefix_bytes.append(model_state.committed_audio_reserved_bytes)
+                model_state.committed_audio_reserved_bytes = 0
             model_state.committed_audio_payload = None
         for reservation in prefixes:
             assert reservation.payload is not None
@@ -3857,7 +3865,9 @@ class DuplexSessionRunner:
         held = getattr(self.model_state, "commit_prefix_payloads", None)
         prefix_bytes = getattr(self.model_state, "commit_prefix_reserved_bytes", None)
         while held:
-            await self._start_append(held[0], final=False)
+            await self._start_append(
+                held[0], final=False, prefix_reserved_bytes=prefix_bytes[0] if prefix_bytes else None
+            )
             if not await self._wait_for_append_tail():
                 self._emit_error(
                     "commit_aborted",
