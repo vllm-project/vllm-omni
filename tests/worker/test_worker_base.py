@@ -12,9 +12,11 @@ Workers are constructed via ``object.__new__`` with only the attributes each
 method reads; module-level collaborators are monkeypatched. Pure CPU.
 """
 
+import importlib
 import math
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -892,3 +894,32 @@ def test_xpu_generation_worker_warmup_skips_kv_cache_and_sampler_warmup(monkeypa
 
     assert calls == ["profile_run", "capture_auxiliary_graphs", "freeze_gc_heap"]
     assert times.encoder == 0.0 and times.language_model >= 0.0
+
+
+@pytest.mark.parametrize(
+    "module_name, class_name",
+    [
+        ("vllm_omni.worker.gpu_ar_worker", "GPUARWorker"),
+        ("vllm_omni.worker.gpu_generation_worker", "GPUGenerationWorker"),
+    ],
+)
+def test_init_device_freezes_gc_heap_before_memory_snapshot(monkeypatch, module_name, class_name):
+    module = importlib.import_module(module_name)
+    vllm = MagicMock()
+    # Stub whatever the module imports from vLLM, so new setup steps need no change here.
+    for name, value in list(vars(module).items()):
+        if getattr(value, "__module__", "").startswith("vllm."):
+            monkeypatch.setattr(module, name, getattr(vllm, name))
+    monkeypatch.setattr(module, "current_omni_platform", MagicMock())
+    monkeypatch.setattr(module, "torch", MagicMock())
+    module.torch.accelerator.device_count.return_value = 1
+    vllm.MemorySnapshot.side_effect = InterruptedError  # the rest of init_device is not under test
+
+    worker = MagicMock(local_rank=0)
+    worker.device_config.device_type = "cuda"
+    worker.parallel_config.assigned_physical_gpu_ids = None
+    with pytest.raises(InterruptedError):
+        getattr(module, class_name).init_device(worker)
+
+    order = ["init_worker_distributed_environment", "freeze_gc_heap", "MemorySnapshot"]
+    assert [call[0] for call in vllm.mock_calls if call[0] in order] == order

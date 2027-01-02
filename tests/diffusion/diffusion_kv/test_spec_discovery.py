@@ -215,7 +215,11 @@ def test_worker_treats_zero_kv_memory_budget_as_profiled_auto_sizing(monkeypatch
             gpu_memory_utilization=0.75,
         )
     )
-    worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=100)
+    events = []
+    monkeypatch.setattr(diffusion_worker_module, "freeze_gc_heap", lambda: events.append("freeze"))
+    monkeypatch.setattr(diffusion_worker_module.gc, "unfreeze", lambda: events.append("unfreeze"))
+    profile_run = Mock(side_effect=lambda _: events.append("profile"))
+    worker.model_runner = SimpleNamespace(profile_run=profile_run, model_memory_usage=100)
     monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value: [value])
     profile_result = SimpleNamespace(
         non_kv_cache_memory=400,
@@ -230,6 +234,7 @@ def test_worker_treats_zero_kv_memory_budget_as_profiled_auto_sizing(monkeypatch
 
     assert worker.determine_available_kv_memory(profile_request) == [350]
     worker.model_runner.profile_run.assert_called_once_with(profile_request)
+    assert events == ["freeze", "profile", "unfreeze"]
 
 
 @pytest.mark.parametrize("non_kv_cache_memory", [750, 800])
