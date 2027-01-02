@@ -419,6 +419,19 @@ async def test_seed_tts_realtime_duplex_exports_per_request_metrics(monkeypatch,
             "rtf": pytest.approx(0.3, abs=0.03),
             "audio_generation_ms": pytest.approx(30.0, abs=2.0),
             "audio_duration_ms": 100.0,
+            "audio_continuity": {
+                "response_id": "resp-1",
+                "audio_underrun_s": 0.0,
+                "audio_max_single_underrun_s": 0.0,
+                "total_underrun_s": 0.0,
+                "audio_continuity_ok": True,
+                "audio_underrun_event_count": 0,
+                "audio_duration_s": 0.1,
+                "audio_underrun_ratio": 0.0,
+                "audio_underrun_events_per_minute": 0.0,
+                "audio_chunk_count": 1,
+                "audio_continuity_threshold_s": 0.1,
+            },
         }
         if has_tpot:
             measurement_origin["tpot"] = "Stage-0 engine mean time per output token"
@@ -1198,6 +1211,9 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     assert output.audio_frames == 12000
     assert output.audio_duration == pytest.approx(0.25)
     assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
+    (sample,) = output.audio_continuity_samples
+    assert sample["audio_chunk_count"] == 2
+    assert sample["audio_duration_s"] == pytest.approx(0.25)
     if not save_audio:
         return
     await patch._await_pending_audio_saves()
@@ -1469,6 +1485,7 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     )
     results = {}
     for label, wav_bytes in (("clean", clean), ("metadata", with_metadata)):
+        monkeypatch.setattr(patch, "time", SimpleNamespace(perf_counter=count(1.0, 0.125).__next__, time=time.time))
         mock_session = mocker.AsyncMock()
         mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
         out = await async_request_openai_audio_speech(request_input, mock_session)
@@ -1545,6 +1562,7 @@ async def test_export_off_wav_accounting_matches_export_on(mocker: MockerFixture
     )
     results = {}
     for label, wav_bytes in (("clean", clean), ("metadata", with_metadata)):
+        monkeypatch.setattr(patch, "time", SimpleNamespace(perf_counter=count(1.0, 0.0001).__next__, time=time.time))
         for export in (False, True):
             if export:
                 monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
@@ -2466,6 +2484,10 @@ async def test_seed_tts_chat_streaming_wav_metrics_and_wer(
     assert output.audio_ttfp == pytest.approx(0.2)
     assert output.audio_chunk_intervals_s == pytest.approx([0.06, 0.15])
     assert output.audio_frames == 720
+    (sample,) = output.audio_continuity_samples
+    assert sample["audio_chunk_count"] == 3
+    assert sample["audio_duration_s"] == pytest.approx(0.03)
+    assert sample["total_underrun_s"] == pytest.approx(0.05 + 0.135)
     assert output.audio_duration == pytest.approx(0.03)
     assert output.audio_rtf == pytest.approx(0.41 / 0.03)
     assert output.audio_stream_details is not None

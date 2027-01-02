@@ -19,6 +19,7 @@ from pathlib import Path
 import regex as re
 from vllm.benchmarks.datasets import SampleRequest
 
+from vllm_omni.benchmarks.audio_continuity import duplex_continuity_samples
 from vllm_omni.benchmarks.data_modules.long_video_dataset import VideoQuestion, load_video_questions
 
 
@@ -112,6 +113,7 @@ async def request_long_video(request, output, *, headers, pbar, total_timeout_s:
         output.generated_text = result["text"]
         output.output_tokens = result["output_tokens"]
         output.duplex_request_metrics = _finite_json(result["request_metrics"])
+        output.audio_continuity_samples = duplex_continuity_samples(output.duplex_request_metrics)
         output.duplex_session_metrics = _finite_json(result["session_metrics"])
         # Serve TTFT covers available responses across the session, including
         # observations; final-question latency is saved separately as query_ttft_ms.

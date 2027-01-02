@@ -545,3 +545,18 @@ async def test_input_clock_counts_one_failed_budget_after_retries(monkeypatch):
     assert metrics["units_expected"] == 3
     assert metrics["units_completed"] == 1
     assert metrics["unit_miss_rate"] == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize("backend", ["openai-realtime-duplex", "openai-live"])
+async def test_duplex_eval_forwards_only_measured_replies(monkeypatch, backend) -> None:
+    result = _session_result()
+    sample = {"response_id": "a", "audio_underrun_s": 0.25}
+    result.request_metrics.extend([{"audio_continuity": sample}, {"audio_continuity": None}, {}])
+
+    async def generate(*args, **kwargs):
+        return result
+
+    _install_fakes(monkeypatch, _FakeClock(), generate)
+    output = await patch._async_request_duplex_eval(_request(), pbar=None, backend=backend)
+    assert output.success, output.error
+    assert output.audio_continuity_samples == [sample]
