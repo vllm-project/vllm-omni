@@ -3115,10 +3115,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             choice.index for choice in choices if choice.message.tool_calls
         ):
             return self._create_error_response("Audio generation completed but no audio was produced.")
+        requires_output = audio_only_tools or isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
         if skipped_audio_indexes and skipped_audio_indexes.difference(
             choice.index
             for choice in choices
-            if choice.message.content
+            if not requires_output
+            or choice.message.content
             or choice.message.tool_calls
             or (audio_only_tools and choice.finish_reason == "length")
         ):
