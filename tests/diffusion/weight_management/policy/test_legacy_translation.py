@@ -58,6 +58,15 @@ INVALID = [
 ]
 
 
+@pytest.mark.parametrize("role", ["dit", "text_encoder"])
+@pytest.mark.parametrize("budget", [0, 512])
+def test_legacy_translation_rejects_unsupported_pin_budget(role, budget):
+    config = {"mode": "layer", "components": [role], "layer_options": {role: {"pin_memory_budget_bytes": budget}}}
+    assert parse_diffusion_offload_config(config).layer_options[role].pin_memory_budget_bytes == budget
+    with pytest.raises(ConfigError, match=f"pin_memory_budget_bytes for {role}"):
+        parse_legacy_offload_config(config, host=HOST)
+
+
 @pytest.mark.parametrize("value", INVALID)
 def test_legacy_translation_preserves_parser_diagnostic(value):
     with pytest.raises((TypeError, ValueError)) as old:

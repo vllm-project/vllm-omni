@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Sequence
+import weakref
+from collections.abc import Callable, Sequence
+from functools import partial
 from itertools import chain
 from typing import Any
 
@@ -21,6 +23,8 @@ from .component_utils import (
     prepare_pipeline_components,
     set_encoder_layerwise_state,
 )
+from .config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT
+from .pinned_pieces import PinBudget, PinnedPieces
 from .plan_resolver import ResolvedComponent, resolve_offload_plan
 from .tensor_utils import (
     clear_block_storage,
@@ -62,13 +66,16 @@ class LayerwiseOffloadHook(ModelHook):
         stream: Any | None = None,
         pin_memory: bool = True,
         materialization_probe_tensor: torch.Tensor | None = None,
+        *,
+        pin_budget: PinBudget | None = None,
     ):
         assert isinstance(next_block, nn.Module), "transformer block must be type `torch.nn.Module`"
 
         self.next_block = next_block
         self.device = device
         self.copy_stream = stream or current_omni_platform.current_stream()
-        self.pin_memory = pin_memory
+        self.pin_memory = pin_memory and (pin_budget is None or pin_budget.remaining > 0)
+        self.pin_budget = pin_budget
 
         # Per-block synchronization primitive: set after H2D copy completes.
         self._prefetch_done: Any | None = None
@@ -78,7 +85,7 @@ class LayerwiseOffloadHook(ModelHook):
 
         self.next_block_parameters: dict[str, nn.Parameter] = {}
         self.next_block_buffers: dict[str, torch.Tensor] = {}
-        self.dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor] = {}
+        self.dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor | PinnedPieces] = {}
         self.dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         self._materialization_probe = materialization_probe_tensor
 
@@ -100,6 +107,7 @@ class LayerwiseOffloadHook(ModelHook):
             self.next_block_parameters,
             self.next_block_buffers,
             self.pin_memory,
+            pin_budget=self.pin_budget,
         )
 
         return module
@@ -109,18 +117,20 @@ class LayerwiseOffloadHook(ModelHook):
         params: dict[str, nn.Parameter],
         bufs: dict[str, torch.Tensor],
         pin_memory: bool = True,
-    ) -> tuple[dict[torch.dtype, torch.Tensor], dict[torch.dtype, list[dict[str, Any]]]]:
+        *,
+        pin_budget: PinBudget | None = None,
+    ) -> tuple[dict[torch.dtype, torch.Tensor | PinnedPieces], dict[torch.dtype, list[dict[str, Any]]]]:
         """Helper method to move block parameters and buffers to CPU, flattening by dtype.
 
-        Consolidates parameters and buffers into contiguous CPU tensors grouped by dtype
-        for GPU transfers. Replaces original tensors with empty placeholders.
+        Groups parameters and buffers by dtype. A budgeted host buffer may
+        span multiple pieces. Device offsets always refer to one flat tensor.
 
         Returns:
             Tuple of
                 flattened CPU tensors by dtype,
                 metadata for reconstruction by dtype
         """
-        dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor] = {}
+        dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor | PinnedPieces] = {}
         # NOTE: order does matter
         dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         targets_to_offload: list[torch.Tensor] = []
@@ -129,12 +139,18 @@ class LayerwiseOffloadHook(ModelHook):
             # total # of parameters + buffers
             specs = describe_tensor_storage(named_weights)
             total_numel = sum(spec.storage_numel for spec in specs)
-            cpu_tensor = torch.empty(total_numel, dtype=dtype, device="cpu", pin_memory=pin_memory)
+            if pin_memory and pin_budget is not None:
+                cpu_tensor = pin_budget.allocate(total_numel, dtype)
+            else:
+                cpu_tensor = torch.empty(total_numel, dtype=dtype, device="cpu", pin_memory=pin_memory)
 
             current_offset = 0
             for spec in specs:
                 flat_storage = flatten_physical_storage(spec.value, spec.storage_numel)
-                cpu_tensor[current_offset : current_offset + spec.storage_numel].copy_(flat_storage)
+                if isinstance(cpu_tensor, PinnedPieces):
+                    cpu_tensor.write(current_offset, flat_storage)
+                else:
+                    cpu_tensor[current_offset : current_offset + spec.storage_numel].copy_(flat_storage)
                 dtype_metadata.setdefault(dtype, []).append(
                     tensor_storage_metadata(spec, current_offset, include_device=True)
                 )
@@ -171,8 +187,12 @@ class LayerwiseOffloadHook(ModelHook):
 
         with current_omni_platform.stream(self.copy_stream):
             for dtype, cpu_weight in self.dtype_cpu_flattened_weights.items():
-                gpu_weight = torch.empty(cpu_weight.shape, dtype=dtype, device=self.device)
-                gpu_weight.copy_(cpu_weight, non_blocking=non_blocking)
+                if isinstance(cpu_weight, PinnedPieces):
+                    gpu_weight = torch.empty(cpu_weight.numel, dtype=dtype, device=self.device)
+                    cpu_weight.copy_to(gpu_weight, non_blocking=non_blocking)
+                else:
+                    gpu_weight = torch.empty(cpu_weight.shape, dtype=dtype, device=self.device)
+                    gpu_weight.copy_(cpu_weight, non_blocking=non_blocking)
                 gpu_weights[dtype] = gpu_weight
 
             evt.record(self.copy_stream)
@@ -220,18 +240,20 @@ class LayerwiseOffloadHook(ModelHook):
         for dtype, ordered_metadata in self.dtype_metadata.items():
             flat = self.dtype_cpu_flattened_weights[dtype]
             for metadata in ordered_metadata:
-                value = torch.as_strided(
-                    flat[metadata["offset"] : metadata["offset"] + metadata["numel"]],
-                    size=metadata["shape"],
-                    stride=metadata["stride"],
-                )
                 target_name = metadata["name"]
                 target = (
                     self.next_block_parameters[target_name]
                     if target_name in self.next_block_parameters
                     else self.next_block_buffers[target_name]
                 )
-                restore_tensor_storage(target, value, device=metadata["device"])
+                if isinstance(flat, PinnedPieces):
+                    restored = torch.empty(metadata["numel"], dtype=dtype, device=metadata["device"])
+                    flat.copy_to(restored, metadata["offset"])
+                    set_tensor_storage(target, restored.as_strided(metadata["shape"], metadata["stride"]))
+                else:
+                    value = flat.narrow(0, metadata["offset"], metadata["numel"])
+                    value = value.as_strided(metadata["shape"], metadata["stride"])
+                    restore_tensor_storage(target, value, device=metadata["device"])
 
     def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
         # if the previous hook was skipped and the weights are not on device,
@@ -258,6 +280,7 @@ def apply_block_hook(
     pin_memory: bool = True,
     *,
     materialization_probe_tensor: torch.Tensor | None = None,
+    pin_budget: PinBudget | None = None,
 ) -> LayerwiseOffloadHook:
     registry = HookRegistry.get_or_create(module)
     hook = LayerwiseOffloadHook(
@@ -266,6 +289,7 @@ def apply_block_hook(
         stream,
         pin_memory,
         materialization_probe_tensor,
+        pin_budget=pin_budget,
     )
     registry.register_hook(LayerwiseOffloadHook._HOOK_NAME, hook)
 
@@ -284,6 +308,7 @@ def _install_layerwise_hook_group(
     device: torch.device,
     stream: Any,
     pin_memory: bool,
+    pin_budget: PinBudget | None = None,
 ) -> list[LayerwiseOffloadHook]:
     """Install one circular hook ring and roll it back transactionally."""
     block_list = list(blocks)
@@ -307,6 +332,7 @@ def _install_layerwise_hook_group(
                     stream,
                     pin_memory,
                     materialization_probe_tensor=probes[id(block)],
+                    pin_budget=pin_budget,
                 )
             )
             hooked_blocks.append(block)
@@ -323,7 +349,7 @@ def _install_layerwise_hook_group(
         raise
 
     for index, hook in enumerate(hooks):
-        hook._prev_hook = hooks[index - 1]
+        hook._prev_hook = weakref.proxy(hooks[index - 1])
     return hooks
 
 
@@ -333,6 +359,7 @@ def enable_plan_encoder_layerwise_offload(
     device: torch.device,
     stream: Any,
     pin_memory: bool,
+    pin_budget: PinBudget | None = None,
 ) -> bool:
     """Apply rank-local layerwise hooks to the encoder's resolved stacks."""
     module = component.module
@@ -347,7 +374,7 @@ def enable_plan_encoder_layerwise_offload(
     hooked_blocks: list[nn.Module] = []
     try:
         for blocks in block_groups:
-            group_hooks = _install_layerwise_hook_group(blocks, device, stream, pin_memory)
+            group_hooks = _install_layerwise_hook_group(blocks, device, stream, pin_memory, pin_budget)
             hooks.extend(group_hooks)
             hooked_blocks.extend(blocks)
         if not component.on_demand:
@@ -387,13 +414,11 @@ def disable_plan_encoder_layerwise_offload(
         return
     hooks = getattr(module, "_omni_layerwise_hooks", [])
     block_groups = getattr(module, "_omni_layerwise_block_groups", [])
-    steps: list[tuple[str, Any]] = []
+    steps: list[tuple[str, Callable[[], None]]] = []
     if restore_weights:
         steps.extend(("restoring an encoder block", hook.restore_next_block) for hook in hooks)
     steps.extend(
-        ("removing an encoder hook", lambda block=block: remove_block_hook(block))
-        for blocks in block_groups
-        for block in blocks
+        ("removing an encoder hook", partial(remove_block_hook, block)) for blocks in block_groups for block in blocks
     )
     cleanup_error = run_cleanup_steps(steps)
     if cleanup_error is not None:
@@ -429,6 +454,20 @@ class LayerWiseOffloadBackend(OffloadBackend):
                 logger.exception("LayerWiseOffloadBackend cleanup failed while handling an enable failure")
             raise
 
+    def _validate_pin_budget(self, kind: str, component: ResolvedComponent) -> None:
+        if not component.selected:
+            return
+        if kind in self.config.pin_memory_budgets and not component.stacks:
+            if getattr(component.module, "is_loaded", True) is not False:
+                raise ValueError(f"pin_memory_budget_bytes requires streamable blocks for {component.path!r}")
+        if getattr(component.module, "_omni_layerwise_enabled", False):
+            raise ValueError(f"{component.path!r} already has layerwise offload enabled")
+        for stack in component.stacks:
+            for block in stack.blocks:
+                registry = getattr(block, "_hook_registry", None)
+                if registry is not None and registry.get_hook(LayerwiseOffloadHook._HOOK_NAME) is not None:
+                    raise ValueError(f"{component.path!r} already has layerwise offload hooks")
+
     def _enable(self, pipeline: nn.Module) -> None:
         if self.enabled:
             logger.warning("LayerWiseOffloadBackend already enabled")
@@ -439,12 +478,20 @@ class LayerWiseOffloadBackend(OffloadBackend):
             logger.warning("%s", resolved.skip_reason)
             return
 
+        budgets = {key: PinBudget(limit) for key, limit in self.config.pin_memory_budgets.items()}
+        if budgets:
+            for component in resolved.encoders:
+                self._validate_pin_budget(TEXT_ENCODER_COMPONENT, component)
+            for component in resolved.dits:
+                self._validate_pin_budget(DIT_COMPONENT, component)
+
         def enable_encoder_blocks(component: ResolvedComponent) -> bool:
             enabled = enable_plan_encoder_layerwise_offload(
                 component,
                 device=self.device,
                 stream=self.copy_stream,
                 pin_memory=self.config.pin_cpu_memory,
+                pin_budget=budgets.get(TEXT_ENCODER_COMPONENT),
             )
             if enabled:
                 # Record each successful installation immediately so a later
@@ -476,6 +523,7 @@ class LayerWiseOffloadBackend(OffloadBackend):
                 self.device,
                 self.copy_stream,
                 self.config.pin_cpu_memory,
+                budgets.get(DIT_COMPONENT),
             )
             self._dit_hooks.extend(block_hooks)
             self._hooked_dit_blocks.extend(blocks)
@@ -497,20 +545,16 @@ class LayerWiseOffloadBackend(OffloadBackend):
         ):
             return
 
-        steps: list[tuple[str, Any]] = []
+        steps: list[tuple[str, Callable[[], None]]] = []
         if restore_weights:
             steps.extend(("restoring a DiT block", hook.restore_next_block) for hook in self._dit_hooks)
         steps.extend(
-            ("removing a DiT block hook", lambda block=block: remove_block_hook(block))
-            for block in self._hooked_dit_blocks
+            ("removing a DiT block hook", partial(remove_block_hook, block)) for block in self._hooked_dit_blocks
         )
         steps.extend(
             (
                 "disabling encoder layerwise offload",
-                lambda module=module: disable_plan_encoder_layerwise_offload(
-                    module,
-                    restore_weights=restore_weights,
-                ),
+                partial(disable_plan_encoder_layerwise_offload, module, restore_weights=restore_weights),
             )
             for module in self._encoder_modules
         )

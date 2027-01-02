@@ -180,14 +180,24 @@ def resolve_offload(config: Any) -> ResolvedOffload:
         for component, options in public.layer_options.items():
             transfers[component] = options.weight_transfer or DLOTransfer.RANK_LOCAL
         dit_options = public.layer_options.get(DIT_COMPONENT)
+        pin_memory = (
+            public.pin_memory if public.pin_memory is not None else bool(getattr(config, "pin_cpu_memory", True))
+        )
+        for component, options in public.layer_options.items():
+            if options.pin_memory_budget_bytes is None:
+                continue
+            if strategy is not OffloadStrategy.LAYER_WISE:
+                raise ValueError(
+                    "pin_memory_budget_bytes requires ordinary layerwise offload without AllGather or resident_layers"
+                )
+            if not pin_memory and options.pin_memory_budget_bytes:
+                raise ValueError(f"pin_memory_budget_bytes for {component} requires pin_memory enabled")
         resolved = ResolvedOffload(
             strategy=strategy,
             public=public,
             components=public.components,
             transfers=transfers,
-            pin_memory=(
-                public.pin_memory if public.pin_memory is not None else bool(getattr(config, "pin_cpu_memory", True))
-            ),
+            pin_memory=pin_memory,
             resident_layers=0 if dit_options is None else dit_options.resident_layers,
         )
 
