@@ -4162,8 +4162,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         enabled = bool(getattr(config, "duplex_audio_encoder_cuda_graph", True)) and not self._enforce_eager
         if not self.supports_streaming_audio_batch() or not enabled:
             return False
-        if self.apm.conv1.weight.device.type != "cuda":
-            logger.info("MiniCPM-o streaming audio encoder CUDA graph needs a CUDA device; staying eager")
+        if self.apm.conv1.weight.device.type not in ("cuda", "npu"):
+            logger.info("MiniCPM-o streaming audio encoder graphs require CUDA or NPU; staying eager")
             return False
         batch_sizes = getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes", None)
         max_sessions = getattr(self, "_duplex_max_sessions", None)
@@ -4183,13 +4183,19 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
                 pinned_h2d=getattr(config, "duplex_audio_encoder_pinned_h2d", False) is True,
                 isolated_pool=getattr(config, "duplex_overlap_encoders", False) is True,
             )
-            wrapper.capture()
+            if wrapper.device.type == "npu":
+                from vllm_omni.platforms.npu import npu_runtime_settings
+
+                with npu_runtime_settings(disable_internal_format=True, disable_jit_compile=False):
+                    wrapper.capture()
+            else:
+                wrapper.capture()
         except Exception:
-            logger.exception("MiniCPM-o streaming audio encoder CUDA graph capture failed; staying eager")
+            logger.exception("MiniCPM-o streaming audio encoder device graph capture failed; staying eager")
             return False
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(
-            "Captured MiniCPM-o streaming audio encoder CUDA graphs: unit_frames=%d batch_sizes=%s "
+            "Captured MiniCPM-o streaming audio encoder device graphs: unit_frames=%d batch_sizes=%s "
             "cache_buckets=%s pinned_h2d=%s isolated_pool=%s, took %.2f GiB",
             unit_frames,
             wrapper.batch_sizes,

@@ -7,6 +7,10 @@ from collections.abc import Awaitable, Callable
 from vllm_omni.metrics import OrchestratorAggregator
 
 
+class InternalAttemptCancelled(BaseException):
+    """Raised via ``athrow`` to cancel an internal retry without recording a client failure."""
+
+
 class ClientRequestState:
     """Tracks one entrypoint request and its output queue."""
 
@@ -28,6 +32,9 @@ class ClientRequestState:
         # Request-scoped idempotency guard for Prometheus failure counters.
         self.failure_recorded = False
         self.failure_reason: str | None = None
+        # Set when an internal speculative attempt is intentionally cancelled
+        # before fallback so cleanup does not report a client failure.
+        self.suppress_failure_accounting = False
         # Wall-clock time at which the user's request arrived in the engine
         # entrypoint. Set in async_omni.generate() before the orchestrator
         # accepts the request. Used as the t0 anchor for audio_ttfp.

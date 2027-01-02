@@ -28,6 +28,9 @@ class NPUOmniModelState(OmniModelState, AscendModelState):
                 model_intermediate_buffer=buffer_list,
                 runtime_additional_information=buffer_list,
                 request_token_spans=self._request_token_spans(input_batch),
+                request_sampling_params=[
+                    info.get("sampling_params") if isinstance(info, dict) else None for info in buffer_list
+                ],
             )
         if isinstance(model_output, OmniOutput):
             return model_output.text_hidden_states, dict(model_output.multimodal_outputs or {})

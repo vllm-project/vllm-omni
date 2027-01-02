@@ -24,6 +24,7 @@ logger = init_logger(__name__)
 _HELD_DECODE_STEP = sys.maxsize
 _ROTATION_CONFIG_KEY = "minicpmo_duplex_split_prefill_decode"
 _ADMISSION_CONFIG_KEY = "minicpmo_duplex_max_prefill_admissions"
+_DECODE_BUDGET_CONFIG_KEY = "minicpmo_duplex_decode_budget"
 
 
 class LocalPDRotator:
@@ -34,8 +35,18 @@ class LocalPDRotator:
     the running list or any waiting queue bypass rotation for that step.
     """
 
-    def __init__(self, *, decode_next: bool = True, max_prefill_admissions: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        decode_next: bool = True,
+        max_prefill_admissions: int | None = None,
+        decode_budget: int = 1,
+    ) -> None:
+        if type(decode_budget) is not int or decode_budget < 1:
+            raise ValueError(f"{_DECODE_BUDGET_CONFIG_KEY} must be a positive integer")
         self.decode_next = decode_next
+        self._decode_budget = decode_budget
+        self._consecutive_decodes = 0
         self.max_prefill_admissions = max_prefill_admissions
 
     @classmethod
@@ -67,7 +78,10 @@ class LocalPDRotator:
         limit = vllm_config.additional_config.get(_ADMISSION_CONFIG_KEY)
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError(f"{_ADMISSION_CONFIG_KEY} must be a positive integer")
-        return cls(max_prefill_admissions=limit)
+        decode_budget = vllm_config.additional_config.get(_DECODE_BUDGET_CONFIG_KEY, 1)
+        if type(decode_budget) is not int or decode_budget < 1:
+            raise ValueError(f"{_DECODE_BUDGET_CONFIG_KEY} must be a positive integer")
+        return cls(max_prefill_admissions=limit, decode_budget=decode_budget)
 
     def _first_prefill_chunk_size(self, scheduler: OmniARScheduler, request: Request) -> int | None:
         """Match the upstream waiting budget when the running decodes are held.
@@ -280,7 +294,8 @@ class LocalPDRotator:
         try:
             yield
             if next_decode is not None:
-                self.decode_next = next_decode
+                self._consecutive_decodes = 0 if next_decode else self._consecutive_decodes + 1
+                self.decode_next = next_decode or self._consecutive_decodes < self._decode_budget
         finally:
             for request, eligible_step in held_steps:
                 if request.next_decode_eligible_step == _HELD_DECODE_STEP:

@@ -104,3 +104,38 @@ def test_causal_flow_zero_budget_preserves_eager_decoder():
     runner = enable_causal_flow_graphs(decoder, 0)
     assert decoder.flow is flow
     assert runner.stats["captures"] == 0
+
+
+def test_stage_forwards_explicit_hift_graph_limit_and_validates(monkeypatch, tmp_path):
+    pytest.importorskip("vllm_ascend")
+    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav
+    from vllm_omni.platforms.npu.models import minicpmo_4_5_code2wav, minicpmo_5_5_code2wav
+
+    stage = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    stage.backend = stage._model_revision = stage._prompt_wav_override = None
+    stage.model_path = str(tmp_path)
+    stage.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config={
+            "code2wav_enable_npu_graph": True,
+            "code2wav_max_npu_graphs": 2,
+            "code2wav_max_hift_npu_graphs": 16,
+            "tts_hift_fp16": True,
+        },
+    )
+    prepare, enable, factory = Mock(), Mock(), Mock()
+    monkeypatch.setattr(minicpmo_4_5_code2wav, "prepare_code2wav_graph_runtime", prepare)
+    monkeypatch.setattr(minicpmo_5_5_code2wav, "enable_causal_flow_graphs", enable)
+    monkeypatch.setattr(code2wav, "CausalVocoder", factory)
+    stage._build_backend()
+    enable.assert_called_once_with(factory.return_value.decoder, 2, hift_fp16=True, hift_max_graphs=16)
+
+    bad_stage = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    bad_stage.backend = bad_stage._model_revision = bad_stage._prompt_wav_override = None
+    bad_stage.model_path = str(tmp_path)
+    bad_stage.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config={"code2wav_enable_npu_graph": True, "code2wav_max_hift_npu_graphs": -1},
+    )
+    with pytest.raises(ValueError, match="code2wav_max_hift_npu_graphs"):
+        bad_stage._build_backend()

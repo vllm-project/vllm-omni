@@ -31,6 +31,7 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
     make_tool_call_id,
 )
+from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from vllm_omni.config.pipeline_registry import legacy_pipeline_capabilities
 from vllm_omni.config.stage_config import PipelineCapabilities, PipelineConfig
@@ -362,6 +363,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if isinstance(pipeline, PipelineConfig):
             return pipeline.capabilities
         return legacy_pipeline_capabilities(model_arch)
+
+    def _chat_generate_hook(self) -> Callable[..., AsyncGenerator[Any, None] | None] | None:
+        engine = getattr(self.engine_client, "engine", None)
+        pipeline = getattr(engine, "pipeline_config", None)
+        hook_path = pipeline.chat_generate_hook if isinstance(pipeline, PipelineConfig) else None
+        if not hook_path:
+            return None
+        return resolve_obj_by_qualname(hook_path)
 
     @cached_property
     def _turn_render_slots(self) -> asyncio.Semaphore:
@@ -1156,16 +1165,35 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     lora_request=lora_request,
                 )
 
-                generator = self.engine_client.generate(
-                    prompt=engine_prompt,
-                    request_id=request_id,
-                    sampling_params_list=sampling_params_list,
-                    output_modalities=output_modalities,
-                    arrival_time=request_timestamp,
-                    lora_request=lora_request,
-                    entry_stage_id=entry_stage_id,
-                    watermarking=request.watermarking,
-                )
+                def _start_generate(
+                    prompt_arg: Any,
+                    sp_list_arg: list[Any],
+                ) -> AsyncGenerator[RequestOutput, None]:
+                    return self.engine_client.generate(
+                        prompt=prompt_arg,
+                        request_id=request_id,
+                        sampling_params_list=sp_list_arg,
+                        output_modalities=output_modalities,
+                        arrival_time=request_timestamp,
+                        lora_request=lora_request,
+                        entry_stage_id=entry_stage_id,
+                        watermarking=request.watermarking,
+                    )
+
+                generator = None
+                if (generate_hook := self._chat_generate_hook()) is not None:
+                    generator = generate_hook(
+                        engine_client=self.engine_client,
+                        request=request,
+                        tokenizer=tokenizer,
+                        engine_prompt=engine_prompt,
+                        sampling_params_list=sampling_params_list,
+                        entry_stage_id=entry_stage_id,
+                        output_modalities=output_modalities,
+                        generate_fn=_start_generate,
+                    )
+                if generator is None:
+                    generator = _start_generate(engine_prompt, sampling_params_list)
 
                 generators.append(generator)
         except ValueError as e:

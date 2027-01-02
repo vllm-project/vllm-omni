@@ -464,8 +464,8 @@ class StreamingAudioGraphEncoder:
         isolated_pool: bool = False,
     ) -> None:
         weight, config = encoder.conv1.weight, encoder.config
-        if weight.device.type != "cuda":
-            raise ValueError("StreamingAudioGraphEncoder requires a CUDA encoder")
+        if weight.device.type not in ("cuda", "npu"):
+            raise ValueError("StreamingAudioGraphEncoder requires a CUDA or NPU encoder")
         self.encoder, self.projection, self.pooler = encoder, projection, pooler
         self.device, self.dtype = weight.device, weight.dtype
         self.isolated_pool = isolated_pool
@@ -504,7 +504,8 @@ class StreamingAudioGraphEncoder:
         )
 
     def capture(self) -> None:
-        if torch.cuda.is_current_stream_capturing():
+        device_api = torch.get_device_module(self.encoder.conv1.weight.device)
+        if device_api.is_current_stream_capturing():
             raise RuntimeError("cannot capture the streaming audio encoder graph mid-capture")
         from vllm.platforms import current_platform
 
@@ -517,17 +518,17 @@ class StreamingAudioGraphEncoder:
         self._positions = torch.arange(self.max_positions, device=self.device)
         # Overlapping Whisper and SigLIP replays must not alias graph intermediates.
         pool = None if self.isolated_pool else current_platform.get_global_graph_pool()
-        current_stream = torch.cuda.current_stream(self.device)
+        current_stream = device_api.current_stream(self.device)
         for key in itertools.product(self.batch_sizes, self.cache_buckets):
             views = self._views(*key)
-            warmup_stream = torch.cuda.Stream(device=self.device)
+            warmup_stream = device_api.Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
-            with torch.cuda.stream(warmup_stream), torch.inference_mode():
+            with device_api.stream(warmup_stream), torch.inference_mode():
                 for _ in range(3):
                     self._forward(*views, key[1])
             current_stream.wait_stream(warmup_stream)
-            graph = torch.cuda.CUDAGraph()
-            with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph, pool=pool):
+            graph = device_api.NPUGraph() if self.device.type == "npu" else device_api.CUDAGraph()
+            with pause_gc_during_capture(), torch.inference_mode(), device_api.graph(graph, pool=pool):
                 self._graphs[key] = (graph, self._forward(*views, key[1]))
             if self.isolated_pool and pool is None:
                 pool = graph.pool()

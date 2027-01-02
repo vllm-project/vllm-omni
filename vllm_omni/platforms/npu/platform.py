@@ -229,9 +229,13 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     @classmethod
     def prepare_stage_engine(cls) -> None:
-        from vllm_omni.platforms.npu.mamba_compat import _install_ascend_mamba_prefill_end_compat
+        from vllm_omni.platforms.npu.mamba_compat import (
+            _install_ascend_mamba_prefill_end_compat,
+            apply_fast_gdn_state_index_patch,
+        )
 
         _install_ascend_mamba_prefill_end_compat()
+        apply_fast_gdn_state_index_patch()
 
     @classmethod
     def get_omni_ar_worker_cls(cls) -> str:

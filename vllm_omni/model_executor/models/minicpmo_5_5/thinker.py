@@ -92,7 +92,7 @@ class DuplexThinker(MiniCPMO5_5):
         if (
             getattr(self, "_vision_graphs", None) is not None
             and pixels
-            and pixels[0].is_cuda
+            and pixels[0].device.type in ("cuda", "npu")
             and data["tgt_sizes"].device.type == "cpu"
             and downsample_mode in (None, "16x")
         ):

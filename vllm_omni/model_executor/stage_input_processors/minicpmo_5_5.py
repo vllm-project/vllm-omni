@@ -5,8 +5,9 @@
 from collections.abc import Mapping
 from functools import partial
 
-from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_STOP_IDS
+from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_BOS_ID, TURN_TTS_STOP_IDS
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.units import parse_unit
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO55_VERIFIED_DRAFT_START_KEY
 
 from .minicpmo_4_5_omni import llm2tts as _llm2tts
 from .minicpmo_4_5_omni import tts2code2wav_async_chunk
@@ -29,6 +30,11 @@ def spoken_tokens(ids: list[int], special_token_ids: Mapping[str, int]) -> list[
 
 
 llm2tts = partial(
-    _llm2tts, unit_aligned=True, spoken_tokens=spoken_tokens, turn_tts_bos_id=248100, turn_tts_end_ids=TURN_TTS_STOP_IDS
+    _llm2tts,
+    unit_aligned=True,
+    spoken_tokens=spoken_tokens,
+    turn_tts_bos_id=TURN_TTS_BOS_ID,
+    turn_tts_end_ids=TURN_TTS_STOP_IDS,
+    verified_draft_start_key=MINICPMO55_VERIFIED_DRAFT_START_KEY,
 )
 tts2code2wav = partial(tts2code2wav_async_chunk, unit_aligned=True)

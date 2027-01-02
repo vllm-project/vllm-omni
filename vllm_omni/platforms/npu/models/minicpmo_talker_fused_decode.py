@@ -56,6 +56,37 @@ class LiveStep(LiveRequest):
     metadata: dict
 
 
+def _supported_fused_params(params, eos: int) -> bool:
+    if not isinstance(params, tuple) or len(params) != 11:
+        return False
+    (
+        stop_ids,
+        eos_id,
+        min_stop_ids,
+        temp,
+        top_k,
+        top_p,
+        min_p,
+        penalty,
+        freq_penalty,
+        pres_penalty,
+        ignore_eos,
+    ) = params
+    if (
+        stop_ids != (eos,)
+        or eos_id != eos
+        or min_stop_ids not in ((), (eos,))
+        or temp <= 0.0
+        or min_p != 0.0
+        or penalty < 1.0
+        or freq_penalty != 0.0
+        or pres_penalty != 0.0
+        or ignore_eos is not False
+    ):
+        return False
+    return (top_k == 100 and 0.0 < top_p < 1.0) or (top_k <= 0 and top_p == 1.0)
+
+
 def prepare_request(talker, info, row, *, runner=None):
     if not isinstance(info, dict) or info.get("_omni_is_prefill"):
         return None
@@ -80,7 +111,7 @@ def prepare_request(talker, info, row, *, runner=None):
         or state.get("codec_repetition_detection")
         or sampler.get("finished")
         or sampler["step"] != state["step"]
-        or sampler.get("params") != ((eos,), eos, (), 0.8, 100, 0.8, 0.0, 1.05, 0.0, 0.0, False)
+        or not _supported_fused_params(sampler.get("params"), eos)
     ):
         logger.info_once(
             "[talker-fused-decode] request gate: model_step=%s sampler_step=%s settings=%s",
@@ -188,7 +219,14 @@ class TalkerFusedGraph:
             (1, talker._tts_config.num_attention_heads, 1, capacity), dtype=live.embeds.dtype, device=device
         )
         self.lse = torch.empty(1, dtype=live.embeds.dtype, device=device)
-        self.sampler = make_device_sampler(self.eos, 0.8, 100, 0.8, 1.05, device)
+        sampler_cfg = getattr(live, "sampler", None)
+        params = sampler_cfg.get("params") if isinstance(sampler_cfg, dict) else None
+        if isinstance(params, tuple) and len(params) == 11:
+            temperature, top_k, top_p, _, penalty = params[3:8]
+        else:
+            temperature, top_k, top_p, penalty = 0.8, 100, 0.8, 1.05
+        self.params = params
+        self.sampler = make_device_sampler(self.eos, temperature, top_k, top_p, penalty, device)
         self.metadata = []
         self.kv = []
         self.layer_names = tuple(live.metadata)
@@ -441,7 +479,12 @@ def run_fused_step(runner, batch_desc, model_inputs, batch, run_model):
             return baseline()
     else:
         shadow = graph.qualified is None
-    if tuple(live.metadata) != graph.layer_names:
+    live_sampler = getattr(live, "sampler", None)
+    live_params = live_sampler.get("params") if isinstance(live_sampler, dict) else None
+    graph_params = getattr(graph, "params", None)
+    if tuple(live.metadata) != graph.layer_names or (
+        live_params is not None and isinstance(graph_params, tuple) and live_params != graph_params
+    ):
         return baseline()
     if native and shadow:
         graph.native_attempts += 1
