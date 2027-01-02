@@ -1357,10 +1357,7 @@ class LingBotWorldCausalDMDPipeline(
             session_state.condition_fixed_point = None
             session_state.condition_prefix = None
         elif session_state.condition_fixed_point is not None:
-            assert session_state.encoder_cache is not None
-            # The history is unchanged by construction; the pending copy is
-            # what post_decode commits, exactly as an encoded block's would be.
-            return session_state.condition_fixed_point.clone(), list(session_state.encoder_cache)
+            return session_state.condition_fixed_point.clone(), []
         condition, pending_cache = self._prepare_condition_chunk(
             inputs,
             start_frame=start_frame,
@@ -1371,6 +1368,9 @@ class LingBotWorldCausalDMDPipeline(
         if start_frame > 0 and _encoder_caches_identical(session_state.encoder_cache, pending_cache):
             session_state.condition_fixed_point = condition.clone()
             session_state.condition_prefix = None
+            # None means no prepared chunk. Commit an empty history instead:
+            # post_decode retires the old slots only after this block succeeds.
+            return condition, []
         return condition, pending_cache
 
     @torch.no_grad()
