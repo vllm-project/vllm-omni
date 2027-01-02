@@ -1243,3 +1243,69 @@ def test_shared_adaln_stager_reuses_one_buffer_and_preserves_cache_signature(moc
         assert not stagers[0].loaded
         assert large_a.weight.data_ptr() == masters[0][0]
         assert not cache._staging_buffers
+
+
+@pytest.mark.parametrize(
+    ("platform", "tp_size", "quant_kind", "allowed"),
+    [
+        ("npu", 1, "int8", True),
+        ("npu", 2, "int8", False),
+        ("npu", 2, "none", False),
+        ("npu", 1, "int8_file_backed", False),
+        ("cuda", 1, "fp8_ignored", True),
+        ("cuda", 1, "fp8_final_only", True),
+        ("cuda", 1, "fp8", False),
+    ],
+)
+def test_adaln_offload_quantized_requires_unquantized_adaln_layers(
+    offload_model_config, monkeypatch, platform, tp_size, quant_kind, allowed
+):
+    from vllm_omni.quantization.fp8_config import DiffusionFp8Config
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+    config = offload_model_config
+    config.model_class_name = "MiniMaxH3Pipeline"
+    config.tf_model_config["hidden_size"] = 5376
+    config.tf_model_config["adaln_out_features"] = 18 * 5376
+    config.tf_model_config["final_adaln_out_features"] = 2 * 5376
+    config.tf_model_config["num_attention_heads"] = 42
+    config.tf_model_config["attention_head_dim"] = 128
+    config.cache_config = {"minimax_h3_adaln_offload": True}
+    if platform == "npu":
+        config.diffusion_offload_config = {
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        }
+    if quant_kind == "int8_file_backed":
+        config.additional_config = {"minimax_h3_file_backed_offload": True}
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: platform == "npu")
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(blocks, "get_tensor_model_parallel_world_size", lambda: tp_size, raising=False)
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: tp_size)
+    if quant_kind in {"int8", "int8_file_backed"}:
+        quant = DiffusionInt8Config()
+    elif quant_kind == "fp8_ignored":
+        quant = DiffusionFp8Config(ignored_layers=["blocks.0.adaln_proj.linear"])
+    elif quant_kind == "fp8_final_only":
+        quant = DiffusionFp8Config(ignored_layers=["final_layer.adaln_proj.linear"])
+    elif quant_kind == "none":
+        quant = None
+    else:
+        quant = DiffusionFp8Config()
+
+    if allowed:
+        with torch.device("meta"):
+            model = h3.MiniMaxH3DiTModel(config, quant_config=quant)
+        assert model.adaln_cache.offload_weights
+        final_only = quant_kind == "fp8_final_only"
+        assert model.blocks[0].adaln_proj._offload_weights is (not final_only)
+        assert model.blocks[0].adaln_proj.linear.weight.device.type == ("meta" if final_only else "cpu")
+        assert model.final_layer.adaln_proj._offload_weights is final_only
+        assert model.final_layer.adaln_proj.linear.weight.device.type == ("cpu" if final_only else "meta")
+        if platform == "npu":
+            assert model.independently_managed_offload_paths() == {"blocks.0.adaln_proj"}
+    else:
+        with pytest.raises(ValueError, match="[Aa]da[Ll][Nn]|unquantized"):
+            h3.MiniMaxH3DiTModel(config, quant_config=quant)

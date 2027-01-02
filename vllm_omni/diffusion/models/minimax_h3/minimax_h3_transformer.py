@@ -63,6 +63,7 @@ from .minimax_h3_blocks import (
     MiniMaxH3MLP,
     _norm,
     _ring_sequence_parallel_is_active,
+    adaln_layer_stays_unquantized,
 )
 from .reference_isolation import reference_isolation_enabled
 from .vdnh3 import VDNConfig
@@ -1044,29 +1045,47 @@ class MiniMaxH3DiTModel(nn.Module):
         if offload_adaln:
             if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
-            if quant_config is not None:
+            has_unquantized_adaln = quant_config is None or any(
+                adaln_layer_stays_unquantized(quant_config, width, prefix)
+                for prefix, width in (
+                    *((f"blocks.{i}.adaln_proj.linear", arch.adaln_out_features) for i in range(arch.num_layers)),
+                    ("final_layer.adaln_proj.linear", arch.final_adaln_out_features),
+                )
+            )
+            if not has_unquantized_adaln:
                 raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
             parallel = od_config.parallel_config
             hwr_mode = getattr(od_config, "host_weight_runtime_mode", "disabled")
-            compatible_dlo = (
-                current_omni_platform.is_cuda()
+            common_dlo = (
+                cache_active
+                and file_backed is not True
+                and offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                and offload.offloads(DIT_COMPONENT)
+                and not getattr(parallel, "use_hsdp", False)
+                and hwr_mode == "disabled"
+            )
+            compatible_image_cuda_dlo = (
+                common_dlo
+                and current_omni_platform.is_cuda()
                 and getattr(od_config, "model_class_name", None) == "MiniMaxH3ImagePipeline"
                 and not self._diffusers_weights
                 and not arch.audio_enabled
-                and cache_active
-                and offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
-                and offload.offloads(DIT_COMPONENT)
                 and not offload.any_allgather
-                and not getattr(parallel, "use_hsdp", False)
                 and get_tensor_model_parallel_world_size() in (1, 2)
                 and getattr(parallel, "sequence_parallel_size", 1) == 1
                 and getattr(parallel, "data_parallel_size", 1) == 1
-                and hwr_mode == "disabled"
             )
-            if conflicting_offload and not compatible_dlo:
+            compatible_npu_tp1_dlo = (
+                common_dlo
+                and current_omni_platform.is_npu()
+                and getattr(od_config, "model_class_name", None) == "MiniMaxH3Pipeline"
+                and get_tensor_model_parallel_world_size() == 1
+            )
+            if conflicting_offload and not (compatible_image_cuda_dlo or compatible_npu_tp1_dlo):
                 raise ValueError(
                     "MiniMax H3 AdaLN offload cannot be combined with DiT offload "
                     "or HSDP outside native H3-Image CUDA TP1/TP2 rank-local DLO "
+                    "or MiniMaxH3Pipeline NPU TP1 DLO "
                     "with exact caching "
                     "and host_weight_runtime_mode='disabled'"
                 )

@@ -160,6 +160,51 @@ def test_non_block_placement_preserves_independent_cpu_storage(patched_offload_r
     backend.disable()
 
 
+def test_allgather_dlo_excludes_independent_cpu_roots(patched_offload_runtime, monkeypatch):
+    pipeline = _independent_projection_pipeline()
+    independent = {
+        name: (tensor, tensor.data_ptr())
+        for name, tensor in pipeline.named_parameters()
+        if ".projection." in name or ".final_projection." in name
+    }
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_into_tensor",
+        lambda output, local_shard, group=None: output.copy_(torch.cat([local_shard, local_shard])),
+    )
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(
+            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            pin_cpu_memory=False,
+            dp_size=2,
+            dlo_use_allgather=True,
+            components=frozenset({"dit"}),
+        ),
+        torch.device("cpu"),
+    )
+    backend.dp_group = object()
+    backend.rank = 0
+    backend.enable(pipeline)
+    try:
+        packed_names = {
+            meta["name"]
+            for group in backend._all_hook_groups
+            for hook in group
+            for metas in hook.metadata.values()
+            for meta in metas
+        }
+        assert not any("projection" in name for name in packed_names)
+        x = torch.tensor([[0.25, -0.5], [0.75, 1.0]])
+        with torch.no_grad():
+            out = pipeline.transformer(x)
+        assert torch.isfinite(out).all()
+        for name, (tensor, ptr) in independent.items():
+            assert tensor.device.type == "cpu", name
+            assert tensor.data_ptr() == ptr, name
+    finally:
+        backend.disable()
+
+
 @pytest.mark.parametrize("stackless_owner", ["transformer", "transformer.token_refiner", "encoder", "vae", "resident"])
 def test_independent_root_in_whole_module_placement_rejected(patched_offload_runtime, stackless_owner):
     pipeline = _independent_projection_pipeline()

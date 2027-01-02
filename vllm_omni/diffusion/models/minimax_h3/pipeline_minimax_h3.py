@@ -2081,6 +2081,17 @@ class MiniMaxH3Pipeline(
                 None,
                 eligible=ref_quant_config is None and not modular,
             )
+        independent = {f"transformer.{path}" for path in self.transformer.independently_managed_offload_paths()}
+        transformers_ref = getattr(self, "transformers_ref", None)
+        if transformers_ref is not None:
+            independent.update(
+                f"transformers_ref.{path}" for path in transformers_ref.independently_managed_offload_paths()
+            )
+        if independent:
+            self._offload_plan = replace(
+                self._offload_plan,
+                independently_managed_submodules=frozenset(independent),
+            )
 
         if self.load_text_encoder:
             self.tokenizer = Qwen2TokenizerFast.from_pretrained(

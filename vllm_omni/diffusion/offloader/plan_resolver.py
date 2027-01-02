@@ -575,12 +575,8 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
     if declaration is not None:
         independent = declaration.independently_managed_submodules
     if independent:
-        if (
-            config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
-            or config.uses_allgather(DIT_COMPONENT)
-            or config.use_hsdp
-        ):
-            raise ValueError("Independent roots require rank-local DLO, no HSDP")
+        if config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE or config.use_hsdp:
+            raise ValueError("Independent roots require DLO, no HSDP")
         selected_dits = [component.path for component in dits if component.selected]
         block_ids: set[int] = set()
         pending = list(dits)
