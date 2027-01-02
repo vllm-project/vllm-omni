@@ -212,6 +212,16 @@ follows vLLM `SamplingParams` validation and normalization (currently a finite
 value in `[0, 2]`, with small positive values raised to `0.01`).
 Normalization happens before adapter prompt construction, so model metadata
 and stage sampling use the same effective temperature.
+
+Miso TTS forwards the effective first-stage `seed`, `temperature`, and `top_k`
+to its internal audio sampler. Non-null request values override deployment
+defaults independently for each field. Miso requires a positive temperature;
+an effective temperature of `0` returns HTTP 400 because its sampler does not
+implement greedy decoding. Deployment `top_k` values of `0` or `-1` select the
+full audio vocabulary; explicit request `extra_params.top_k` must remain an
+integer in `[1, 2051]`. The Mimi decoder stage's sampling parameters are not
+used for this audio-sampler metadata.
+
 `repetition_penalty` must be finite and positive, with `1.0` disabling repetition
 scaling for the first AR stage.
 
