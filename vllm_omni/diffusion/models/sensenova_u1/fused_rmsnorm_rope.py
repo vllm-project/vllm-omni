@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -50,9 +50,9 @@ def qk_norm_rope_kernel(
     head_dim: tl.constexpr,
     eps: tl.constexpr = 1e-6,
 ):
-    token_idx = tl.program_id(0)
-    head_pid = tl.program_id(1)
-    batch_idx = tl.program_id(2)
+    token_idx = tl.program_id(0).to(tl.int64)
+    head_pid = tl.program_id(1).to(tl.int64)
+    batch_idx = tl.program_id(2).to(tl.int64)
     is_q = head_pid < head_q
     head_idx = tl.where(is_q, head_pid, head_pid - head_q)
 
