@@ -309,3 +309,60 @@ def test_confirmation_bounds_store_calls(monkeypatch, stall):
             channel.exchange("commit", message)
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("interrupt_start", [False, True])
+def test_watchdog_blocks_other_channels_only_while_group_is_busy(monkeypatch, interrupt_start):
+    import threading
+
+    cpu_group = object()
+    release = threading.Event()
+    workers: list[threading.Thread] = []
+    entered = threading.Event()
+
+    def barrier(**kwargs):
+        if kwargs["group"] is cpu_group and not workers:
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(5)
+
+    def gather(out, value, **kwargs):
+        out[:] = [value, value]
+
+    monkeypatch.setattr(dist, "monitored_barrier", barrier)
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    monkeypatch.setattr(group.GroupConfirmation, "_confirm", lambda *args: True)
+    first = group.GroupConfirmation(world_size=2, cpu_group=cpu_group, timeout_seconds=0.2)
+    sibling = group.GroupConfirmation(world_size=2, cpu_group=cpu_group)
+    independent = group.GroupConfirmation(world_size=2, cpu_group=object())
+    message = group.RoundMessage.of("commit", 0, None, None)
+
+    start = threading.Thread.start
+
+    def interrupted(thread):
+        start(thread)
+        assert entered.wait(2)
+        raise KeyboardInterrupt
+
+    try:
+        if interrupt_start:
+            with monkeypatch.context() as patch:
+                patch.setattr(threading.Thread, "start", interrupted)
+                with pytest.raises(KeyboardInterrupt):
+                    first.exchange(message.point, message)
+        else:
+            with pytest.raises(ConfirmationTimeoutError):
+                first.exchange(message.point, message)
+        assert workers and workers[0].is_alive()
+        with pytest.raises(GroupConfirmationError, match="still running"):
+            sibling.exchange(message.point, message)
+        assert independent.exchange(message.point, message) == (message, message)
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=2)
+
+    assert sibling.exchange(message.point, message) == (message, message)
+    if not interrupt_start:
+        with pytest.raises(GroupConfirmationError, match="already timed out"):
+            first.exchange(message.point, message)

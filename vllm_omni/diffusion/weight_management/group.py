@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 1800.0
 
+_active_cpu_groups: set[int] = set()
+_active_cpu_groups_lock = threading.Lock()
+
 
 @dataclass(frozen=True)
 class RoundMessage:
@@ -147,11 +150,19 @@ class GroupConfirmation:
     def _exchange(self, point: str, message: RoundMessage, gathered: list[object]) -> None:
         errors: list[BaseException] = []
         confirmed = False
+        group_id = id(self.cpu_group)
 
         def _run() -> None:
             """Run both collectives and retain failures for the calling thread."""
             nonlocal confirmed
+            with _active_cpu_groups_lock:
+                if group_id in _active_cpu_groups:
+                    errors.append(GroupConfirmationError("confirmation still running on this CPU group", phase=point))
+                    return
+                _active_cpu_groups.add(group_id)
             try:
+                if time.monotonic() >= deadline:
+                    return
                 dist.monitored_barrier(group=self.cpu_group, timeout=self.timeout, wait_all_ranks=True)
                 synced = time.monotonic()
                 envelope = (uuid.uuid4().hex, deadline - synced, message)
@@ -172,6 +183,9 @@ class GroupConfirmation:
                 confirmed = True
             except BaseException as exc:
                 errors.append(exc)
+            finally:
+                with _active_cpu_groups_lock:
+                    _active_cpu_groups.remove(group_id)
 
         seconds = self.timeout.total_seconds()
         deadline = time.monotonic() + seconds
