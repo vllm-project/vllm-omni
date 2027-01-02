@@ -1,0 +1,127 @@
+
+{%- macro render_content(content, audio=false) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for part in content -%}
+            {%- if part is string -%}
+                {{- part -}}
+            {%- elif part.type == 'text' -%}
+                {{- part.text | default('', true) -}}
+            {%- elif audio and part.type in ['audio', 'audio_url', 'input_audio'] -%}
+                {{- '<|audio_pad|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unsupported SherryOmni content part') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') in (none, 'text') -%}
+                {{- item.text | default('', true) -}}
+            {%- else -%}
+                {{- item | tojson -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set effort = reasoning_effort | default(none) -%}
+{%- if effort == 'none' -%}{%- set effort = 'off' -%}{%- endif -%}
+{%- if effort not in [none, 'off', 'low', 'high', 'xhigh'] -%}
+    {{- raise_exception('Unsupported Qwen4 reasoning effort') -}}
+{%- endif -%}
+{%- set thinking = enable_thinking | default(none) -%}
+{%- set preserve = preserve_thinking | default(none) -%}
+{%- if (thinking is not none and thinking is not boolean) or (preserve is not none and preserve is not boolean) -%}
+    {{- raise_exception('Thinking flags must be booleans or null') -}}
+{%- endif -%}
+{%- if thinking is not none and effort is not none and thinking != (effort != 'off') -%}
+    {{- raise_exception('Conflicting thinking settings') -}}
+{%- endif -%}
+{%- set effort = effort or ('off' if thinking is false else 'high') -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}
+{%- if tools and tool_choice != 'none' -%}
+    {{- '\n\n# Tools\n\nYou may call one function to assist with the user query.\n\n' -}}
+    {{- 'You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool is not mapping -%}
+            {{- raise_exception('Expected a function schema') -}}
+        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- else -%}
+            {{- {'type': 'function', 'function': tool.get('function', tool)} | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n' -}}
+    {{- '{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set state = namespace(pending=none, last_user=-1) -%}
+{%- if preserve is false -%}
+    {%- for message in messages -%}
+        {%- if message.role == 'user' -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if state.pending and message.role != 'tool' -%}
+        {{- raise_exception('Missing tool result') -}}
+    {%- endif -%}
+    {%- set role = 'system' if message.role == 'developer' else message.role -%}
+    {{- '<|im_start|>' + role + '\n' -}}
+    {%- if message.role == 'assistant' -%}
+        {%- set reply = render_content(message.get('content')) -%}
+        {%- set reasoning = '' -%}
+        {%- if loop.index0 >= state.last_user -%}
+            {%- set reasoning = render_reasoning(message.get('reasoning_content', message.get('reasoning'))) | trim -%}
+        {%- endif -%}
+        {{- '<think>' + reasoning + '</think>' -}}
+        {{- reply.split('</think>')[-1].split('<think>')[0] | trim -}}
+        {%- if message.tool_calls -%}
+            {%- if message.tool_calls | length != 1 or not message.tool_calls[0].id -%}
+                {{- raise_exception('Expected one tool call with an ID') -}}
+            {%- endif -%}
+            {%- set state.pending = message.tool_calls[0].id -%}
+            {%- set fn = message.tool_calls[0].function -%}
+            {%- if fn.arguments is not mapping -%}
+                {{- raise_exception('Expected a tool argument object') -}}
+            {%- endif -%}
+            {{- '<tool_call>\n<function=' ~ fn.name ~ '>\n' -}}
+            {%- for key, value in fn.arguments.items() -%}
+                {{- '<parameter=' ~ key ~ '>\n' -}}
+                {{- value if value is string else value | tojson -}}
+                {{- '\n</parameter>\n' -}}
+            {%- endfor -%}
+            {{- '</function>\n</tool_call>' -}}
+        {%- endif -%}
+    {%- elif message.role == 'tool' -%}
+        {%- if not state.pending or message.tool_call_id != state.pending -%}
+            {{- raise_exception('Unmatched tool result') -}}
+        {%- endif -%}
+        {%- set state.pending = none -%}
+        {{- render_content(message.get('content')) -}}
+        {{- '\n' -}}
+    {%- elif role in ('system', 'user') -%}
+        {{- render_content(message.content | default(none), true) -}}
+    {%- else -%}
+        {{- raise_exception('Unsupported SherryOmni role') -}}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if state.pending and add_generation_prompt -%}
+    {{- raise_exception('Missing tool result') -}}
+{%- endif -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' + ('</think>' if effort == 'off' else '') -}}
+{%- endif -%}

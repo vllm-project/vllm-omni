@@ -832,6 +832,7 @@ class _FakeEngineClient:
         self.engine = object.__new__(OmniEngineBase)
         self.engine.tracer_provider = None
         self.stage_configs = stage_configs if stage_configs is not None else []
+        self.output_modalities = ["text"]
         self.endpoint_restrictions = endpoint_restrictions if endpoint_restrictions is not None else {}
         self.session_only = session_only
         self.model_config = None if session_only else SimpleNamespace()
@@ -2144,6 +2145,30 @@ async def test_multistage_speech_extra_args(multistage_handler, tmp_path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_responses_disabled_for_audio_only_generation(multistage_handler) -> None:
+    from vllm.entrypoints.openai.responses import api_router
+    from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+
+    engine = _FakeEngineClient(
+        stage_configs=[
+            SimpleNamespace(final_output=False),
+            SimpleNamespace(final_output=True, final_output_type="audio"),
+        ],
+        supported_tasks=("generate",),
+    )
+    engine.output_modalities = ["audio"]
+    app = FastAPI()
+    init_exception_handler(app)
+    api_router.attach_router(app)
+    await api_server.omni_init_app_state(engine, app.state, _minimal_args())
+    assert app.state.openai_serving_chat is not None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/v1/responses", json={"input": "Hello", "model": "demo"})
+    assert response.status_code == 501
+    assert "does not support Responses" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ming3", [False, True, "tts"])
 @pytest.mark.parametrize("supported_tasks", [("generate",), ("embed",)])
 @pytest.mark.parametrize("policy_server", [False, True])
@@ -2166,7 +2191,7 @@ async def test_multistage_app_state_key_snapshot(
         mocker.patch.object(api_server.OmniOpenAIServingSpeech, "_tts_model_type", new="ming3_audio_tts")
 
     engine = _FakeEngineClient(
-        stage_configs=[object(), object()],
+        stage_configs=[SimpleNamespace(final_output=True, final_output_type="text"), object()],
         vllm_config=SimpleNamespace(
             lora_config=None,
             model_config=SimpleNamespace(),

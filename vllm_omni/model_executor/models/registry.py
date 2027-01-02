@@ -42,6 +42,8 @@ _OMNI_MODELS = {
         "Qwen2_5OmniToken2WavModel",
     ),
     "Qwen2ForCausalLM_old": ("qwen2_5_omni", "qwen2_old", "Qwen2ForCausalLM"),  # need to discuss
+    "SherryThinker": ("sherry_omni", "thinker", "SherryThinker"),
+    "SherryTalker": ("qwen3_omni", "qwen3_omni", "Qwen3OmniMoeForConditionalGeneration"),
     # Qwen3 Omni MoE models
     "Qwen3OmniMoeForConditionalGeneration": (
         "qwen3_omni",

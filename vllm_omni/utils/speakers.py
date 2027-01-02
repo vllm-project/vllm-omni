@@ -60,6 +60,15 @@ def validate_requested_speaker(speaker: str | None, supported_speakers: set[str]
     return normalized
 
 
+def chat_speaker(request: Any, supported_speakers: set[str], *, model_type: str | None = None) -> str | None:
+    """Use OpenAI audio.voice for named speakers, preserving explicit Omni overrides."""
+    speaker = getattr(request, "voice", None) or getattr(request, "speaker", None)
+    if not speaker and supported_speakers and model_type == "sherry_omni":
+        audio = getattr(request, "audio", None)
+        speaker = audio.get("voice") if isinstance(audio, dict) else getattr(audio, "voice", None)
+    return validate_requested_speaker(speaker, supported_speakers)
+
+
 def set_prompt_speaker(engine_prompt: dict[str, Any], speaker: str) -> None:
     """Record a resolved speaker on the prompt's ``additional_information``."""
     additional_information = engine_prompt.get("additional_information")

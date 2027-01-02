@@ -49,6 +49,176 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.asyncio
+async def test_responses_preserves_request_stats_and_omits_stage_metrics(mocker):
+    from vllm_omni.entrypoints.openai.api_server import _ResponsesEngine
+
+    first = make_text_omni_output()
+    first.metrics = {"stage": 1}
+    second = make_text_omni_output()
+    second.metrics = mocker.Mock(last_token_ts=12.0)
+    audio = make_text_omni_output()
+    audio.final_output_type = "audio"
+
+    async def outputs(*, output_modalities=None):
+        assert output_modalities == ["text"]
+        yield audio
+        yield first
+        yield second
+
+    engine = _ResponsesEngine(mocker.Mock(generate=outputs))
+    one, two = [result async for result in engine.generate()]
+    assert one.metrics is None and first.metrics == {"stage": 1}
+    assert two.metrics.last_token_ts == 12.0
+
+
+@pytest.mark.asyncio
+async def test_responses_closes_engine_stream_on_early_exit(mocker):
+    from contextlib import aclosing
+
+    from vllm_omni.entrypoints.openai.api_server import _ResponsesEngine
+
+    closed = False
+
+    async def outputs(**kwargs):
+        nonlocal closed
+        try:
+            yield make_text_omni_output()
+            pytest.fail("The consumer did not close the stream after one result")
+        finally:
+            closed = True
+
+    engine = _ResponsesEngine(mocker.Mock(generate=outputs))
+    async with aclosing(engine.generate()) as stream:
+        await anext(stream)
+    assert closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "reasoning_enabled"),
+    [
+        ({"reasoning_effort": "none"}, False),
+        ({"chat_template_kwargs": {"enable_thinking": False}}, False),
+        ({"reasoning_effort": "low"}, True),
+    ],
+)
+async def test_sherry_configured_parser_respects_reasoning_settings(mocker, request_kwargs, reasoning_enabled):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.renderers.base import BaseRenderer
+
+    serving = build_serving_chat(models=SimpleNamespace(model_name=lambda _: "test"))
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    serving._diffusion_mode = False
+    serving._check_model = mocker.AsyncMock(return_value=None)
+    serving._maybe_get_adapters = mocker.Mock(return_value=None)
+    serving.engine_client.resolve_entry_stage_id.return_value = 0
+    serving.renderer.resolve_chat_params.side_effect = lambda params: BaseRenderer.resolve_chat_params(
+        serving.renderer, params
+    )
+    serving.online_renderer.validate_chat_template.return_value = None
+    serving._preprocess_chat = mocker.AsyncMock(side_effect=ValueError("test stopped at preprocessing"))
+    parser = mocker.Mock()
+    serving.parser_cls = SimpleNamespace(tool_parser_cls=None, reasoning_parser_cls=parser)
+    request = ChatCompletionRequest(messages=[{"role": "user", "content": "Hola"}], **request_kwargs)
+    adjusted = request.model_copy(update={"skip_special_tokens": False})
+    parser.return_value.adjust_request.return_value = adjusted
+
+    await serving._create_chat_completion(request)
+
+    serving._preprocess_chat.assert_awaited_once()
+    if reasoning_enabled:
+        parser.assert_called_once()
+        assert serving._preprocess_chat.await_args.args[0] is adjusted
+    else:
+        parser.assert_not_called()
+        assert serving._preprocess_chat.await_args.args[0] is request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools_enabled", [False, True])
+async def test_sherry_prompt_carries_tool_state_independent_of_template(mocker, tools_enabled):
+    serving = build_serving_chat()
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    serving.model_config.multimodal_config = None
+    serving.model_config.stage_connector_config = {}
+    serving.renderer.render_chat_async = mocker.AsyncMock(return_value=([[]], [{"prompt_token_ids": [1]}]))
+    mocker.patch.object(serving, "_needs_multistage_multimodal_split", return_value=False)
+    request = make_request(modalities=["text", "audio"])
+    tools = [{"type": "function", "function": {"name": "get_weather"}}] if tools_enabled else None
+    _, (prompt,) = await serving._preprocess_chat(request, request.messages, None, "auto", tool_dicts=tools)
+    assert prompt["additional_information"]["sherry_tools_enabled"] is tools_enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_first", [False, True])
+async def test_sherry_full_call_has_no_audio_but_preserves_missing_audio_errors(mocker, audio_first):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.tool_parsers import ToolParserManager
+
+    serving = build_serving_chat(enable_auto_tools=True)
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    serving.parser_cls = mocker.Mock(tool_parser_cls=ToolParserManager.get_tool_parser("qwen3_xml"))
+    serving._create_audio_choice = OmniOpenAIServingChat._create_audio_choice.__get__(serving)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "¿Cuál es el tiempo en Madrid?"}],
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        tool_choice="auto",
+        modalities=["text", "audio"],
+    )
+
+    async def results(text, skipped):
+        answer = make_text_omni_output(text=text, finish_reason="stop")
+        audio = make_text_omni_output(text="", finish_reason="stop")
+        audio.final_output_type = "audio"
+        if skipped:
+            audio.outputs[0].multimodal_output = {"skip_generation": True}
+        for result in [audio, answer] if audio_first else [answer, audio]:
+            yield result
+
+    async def complete(text, skipped=False):
+        return await serving.chat_completion_full_generator(
+            request, results(text, skipped), "test-req", "test-model", [], mocker.MagicMock(), mocker.Mock()
+        )
+
+    call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n</function>\n</tool_call>"
+    response = await complete(call, skipped=True)
+    (choice,) = response.choices
+    assert choice.finish_reason == "tool_calls" and not choice.message.audio
+    assert json.loads(choice.message.tool_calls[0].function.arguments) == {"city": "Madrid"}
+    assert (await complete(call)).choices[0].finish_reason == "tool_calls"
+    assert isinstance(await complete("Hola"), ErrorResponse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_reasoning", [True, False])
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+async def test_sherry_reasoning_only_stop(mocker, include_reasoning, finish_reason):
+    serving = build_serving_chat()
+    serving.model_config.hf_config.model_type = "sherry_omni"
+    del serving._create_audio_choice
+    request = make_request(modalities=["text", "audio"], stream=False)
+    request.include_reasoning = include_reasoning
+    parser = mocker.Mock()
+    parser.extract_reasoning.return_value = ("unfinished", None)
+
+    async def results():
+        audio = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+        audio.final_output_type = "audio"
+        audio.outputs[0].multimodal_output = {"skip_generation": True}
+        yield audio
+        yield make_text_omni_output(text="unfinished", finish_reason=finish_reason)
+
+    response = await serving.chat_completion_full_generator(
+        request, results(), "test-req", "test-model", [], mocker.Mock(), mocker.Mock(), reasoning_parser=parser
+    )
+    assert isinstance(response, OmniChatCompletionResponse)
+    (choice,) = response.choices
+    assert choice.finish_reason == finish_reason
+    assert not choice.message.audio and not choice.message.content
+    assert choice.message.reasoning == ("unfinished" if include_reasoning else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
 @pytest.mark.parametrize(
     "modalities", [("audio", "text"), ("text", "audio"), ("text",)], ids=["audio-first", "audio-last", "missing-audio"]

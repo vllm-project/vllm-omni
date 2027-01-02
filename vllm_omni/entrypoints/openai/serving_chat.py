@@ -175,9 +175,9 @@ from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, Diffusio
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 from vllm_omni.utils.speakers import (
+    chat_speaker,
     get_supported_speakers,
     set_prompt_speaker,
-    validate_requested_speaker,
 )
 
 logger = init_logger(__name__)
@@ -839,9 +839,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 tokenizer = await self.engine_client.get_tokenizer()
 
             reasoning_parser: ReasoningParser | None = None
-            if self.parser_cls is not None and self.parser_cls.reasoning_parser_cls is not None:
+            reasoning_parser_cls = self.parser_cls.reasoning_parser_cls if self.parser_cls is not None else None
+            if self._chat_model_type() == "sherry_omni":
+                from vllm_omni.model_executor.models.sherry_omni.speech import reasoning_parser_for_chat
+
+                reasoning_parser = reasoning_parser_for_chat(
+                    tokenizer, self._effective_chat_template_kwargs(request), reasoning_parser_cls
+                )
+                if reasoning_parser is not None:
+                    request = reasoning_parser.adjust_request(request)
+            elif reasoning_parser_cls is not None:
                 chat_template_kwargs = self._effective_chat_template_kwargs(request)
-                reasoning_parser = self.parser_cls.reasoning_parser_cls(
+                reasoning_parser = reasoning_parser_cls(
                     tokenizer,
                     chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
                 )
@@ -878,7 +887,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         f'tool_choice="{request.tool_choice}" requires --tool-call-parser to be set'
                     )
 
-            if request.tools is None or (request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none):
+            if request.tools is None or (
+                request.tool_choice == "none"
+                and (self.exclude_tools_when_tool_choice_none or self._chat_model_type() == "sherry_omni")
+            ):
                 tool_dicts = None
             else:
                 tool_dicts = [tool.model_dump() for tool in request.tools]
@@ -1373,6 +1385,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             prompt_additional_information = self._ensure_prompt_additional_information(engine_prompt)
             prompt_additional_information.update(additional_information)
 
+        if self._chat_model_type() == "sherry_omni":
+            self._ensure_prompt_additional_information(engine_prompt)["sherry_tools_enabled"] = bool(tool_dicts)
+
         if deferred_multi_modal_data:
             prompt_additional_information = self._ensure_prompt_additional_information(engine_prompt)
             prompt_additional_information["deferred_multi_modal_data"] = deferred_multi_modal_data
@@ -1380,8 +1395,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         await self._attach_minicpmo45_reference_audio(engine_prompt, request)
         await self._attach_ming3_reference_audio(engine_prompt, request)
 
-        speaker = getattr(request, "voice", None) or getattr(request, "speaker", None)
-        normalized = validate_requested_speaker(speaker, self._get_supported_speakers())
+        normalized = chat_speaker(request, self._get_supported_speakers(), model_type=self._chat_model_type())
         if normalized is not None:
             set_prompt_speaker(engine_prompt, normalized)
 
@@ -1708,6 +1722,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         "presence_penalty",
         "n",
     }
+
+    def _chat_model_type(self) -> str | None:
+        config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        return getattr(config, "model_type", None)
 
     def _request_sampling_overrides(self, request: ChatCompletionRequest) -> dict[str, Any]:
         """Select explicit request values without introducing protocol defaults."""
@@ -3001,6 +3019,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         pending_audio_choices: list[OmniChatCompletionResponseChoice] = []
         skipped_audio_indexes: set[int] = set()
         missing_audio_indexes: set[int] = set()
+        reasoning_only_indexes: set[int] = set()
 
         # Build requested modalities set for filtering
         requested_modalities = (
@@ -3038,6 +3057,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         role,
                         reasoning_parser,
                         mm_token_counts=mm_token_counts,
+                        reasoning_only_indexes=reasoning_only_indexes,
                     )
                     final_res = omni_outputs
                 else:
@@ -3121,6 +3141,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             if choice.message.content
             or choice.message.tool_calls
             or (audio_only_tools and choice.finish_reason == "length")
+            or (
+                self._chat_model_type() == "sherry_omni"
+                and reasoning_parser is not None
+                and (choice.index in reasoning_only_indexes or choice.finish_reason == "length")
+            )
         ):
             return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
@@ -3206,6 +3231,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         role: str,
         reasoning_parser: ReasoningParser | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        reasoning_only_indexes: set[int] | None = None,
     ):
         final_res = omni_outputs
         if self.tool_call_id_type == "kimi_k2":
@@ -3293,6 +3319,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning(output.text, request=request)
+                if reasoning_only_indexes is not None and reasoning and not content:
+                    reasoning_only_indexes.add(output.index)
                 if not request.include_reasoning:
                     reasoning = None
             else:

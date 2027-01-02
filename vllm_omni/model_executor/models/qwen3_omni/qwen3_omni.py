@@ -2250,6 +2250,10 @@ class Qwen3OmniMoeForConditionalGeneration(
         """Stream weights into the active component of the omni model."""
         loaded_weights = set()
         known_prefixes = ("thinker.", "talker.", "code2wav.")
+        if getattr(getattr(self, "config", None), "model_type", None) == "sherry_omni":
+            # Sherry uses this loader for its speech stages, but its Thinker
+            # and text-to-speech bridge own separate, unprefixed weights.
+            known_prefixes += ("model.", "lm_head.", "encoder.", "projector.", "speech_embedding.")
         first_frame_decoder = getattr(self, "first_frame_decoder", None)
         code2wav_weights = []
 
