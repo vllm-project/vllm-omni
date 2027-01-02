@@ -78,6 +78,10 @@ class SparkARAttentionContext:
     av_audio_rotary: Rotary | None = None
 
 
+def _history_chunks(control: SparkARAttentionContext) -> int:
+    return int(getattr(control.cache, "history_chunks", _cache_mod.HISTORY_CHUNKS))
+
+
 def prepare_sparkar_rotaries(
     control: SparkARAttentionContext,
     rope: Callable[[torch.Tensor], torch.Tensor],
@@ -97,7 +101,7 @@ def prepare_sparkar_rotaries(
         return frequencies.cos(), frequencies.sin()
 
     index = control.chunk_index
-    first = max(0, index - _cache_mod.HISTORY_CHUNKS)
+    first = max(0, index - _history_chunks(control))
     local_frames = (index - first + 1) * 5
     origin = float(layout.text_indices.numel())
     cache_key = (
@@ -187,7 +191,7 @@ def _prepare_av(
         frequencies = rope(positions.unsqueeze(0))
         return frequencies.cos(), frequencies.sin()
 
-    first, kept = plan.window(index, _cache_mod.HISTORY_CHUNKS)
+    first, kept = plan.window(index, _history_chunks(control))
     local_frames = (index - first + 1) * 5
     origin = float(layout.text_indices.numel())
     video_grid = _native_video_position_grid(
@@ -330,7 +334,7 @@ def _av_groups(
     own_rows = int(layout.audio_indices.numel())
     rows_per_frame = int(layout.rows_per_video_frame)
     index = control.chunk_index
-    first = max(0, index - _cache_mod.HISTORY_CHUNKS)
+    first = max(0, index - _history_chunks(control))
     history = control.cache.history(layer, index)
     audio_history = control.cache.audio_history(layer, index)
     expected_chunks = list(range(first, index))
@@ -476,7 +480,7 @@ def sparkar_rollout_attention(
         )
 
     index = control.chunk_index
-    first = max(0, index - _cache_mod.HISTORY_CHUNKS)
+    first = max(0, index - _history_chunks(control))
     history = control.cache.history(layer, index)
     if [entry[0] for entry in history] != list(range(first, index)):
         raise RuntimeError(f"SparkStreamer raw KV history differs at layer={layer}, chunk={index}")

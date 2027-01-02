@@ -15,118 +15,11 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.triton_utils import tl, triton
-from vllm.triton_utils import tldevice as libdevice
 
 if TYPE_CHECKING:
     from torch.nn import Module
 
 logger = init_logger(__name__)
-
-
-@triton.jit
-def _floor_log2(v):
-    bits = v.to(tl.int32, bitcast=True)
-    return ((bits >> 23) & 0xFF) - 127
-
-
-@triton.jit
-def _pow2(e):
-    normal = ((e + 127) << 23).to(tl.float32, bitcast=True)
-    return tl.where(e >= -126, normal, tl.full(e.shape, 1 << 22, tl.int32).to(tl.float32, bitcast=True))
-
-
-@triton.jit
-def _round_e4m3(s):
-    magnitude = tl.abs(s)
-    exponent = tl.maximum(_floor_log2(tl.maximum(magnitude, 2.0**-6)), -6)
-    return libdevice.rint(s * _pow2(3 - exponent)) * _pow2(exponent - 3)
-
-
-@triton.jit
-def _mxfp8_kernel(x_ptr, out_ptr, K, BLOCKS: tl.constexpr):
-    row = tl.program_id(0)
-    first = tl.program_id(1) * BLOCKS
-    blocks = first + tl.arange(0, BLOCKS)[:, None]
-    lanes = tl.arange(0, 32)[None, :]
-    mask = blocks < K // 32
-    offsets = row.to(tl.int64) * K + blocks * 32 + lanes
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    amax = tl.max(tl.abs(x), axis=1)[:, None]
-    ratio = libdevice.div_rn(tl.where(amax > 0, amax, 1.0), 448.0)
-    bits = ratio.to(tl.int32, bitcast=True)
-    field = (bits >> 23) & 0xFF
-    mantissa = bits & 0x7FFFFF
-    exponent = tl.where(
-        field > 0, field - 127 + (mantissa != 0).to(tl.int32), tl.where(mantissa > (1 << 22), -126, -127)
-    )
-    exponent = tl.minimum(tl.maximum(exponent, -127), 127)
-    scale = _pow2(exponent)
-    scaled = tl.minimum(tl.maximum(libdevice.div_rn(x, scale), -448.0), 448.0)
-    quantized = _round_e4m3(scaled) * scale
-    out = tl.where(amax > 0, quantized, 0.0)
-    tl.store(out_ptr + offsets, out.to(tl.bfloat16), mask=mask)
-
-
-@triton.jit
-def _round_e2m1(v):
-    magnitude = tl.minimum(tl.abs(v), 6.0)
-    rounded = tl.where(
-        magnitude < 2.0,
-        libdevice.rint(magnitude * 2.0) / 2.0,
-        tl.where(magnitude < 4.0, libdevice.rint(magnitude), libdevice.rint(magnitude / 2.0) * 2.0),
-    )
-    return libdevice.copysign(rounded, v)
-
-
-@triton.jit
-def _nvfp4_kernel(x_ptr, amax_ptr, out_ptr, K, PER_ROW: tl.constexpr, BLOCKS: tl.constexpr):
-    row = tl.program_id(0)
-    first = tl.program_id(1) * BLOCKS
-    blocks = first + tl.arange(0, BLOCKS)[:, None]
-    lanes = tl.arange(0, 16)[None, :]
-    mask = blocks < K // 16
-    offsets = row.to(tl.int64) * K + blocks * 16 + lanes
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    amax = tl.load(amax_ptr + row) if PER_ROW else tl.load(amax_ptr)
-    outer = libdevice.div_rn(amax, 448.0 * 6.0)
-    outer = tl.where(outer > 0, outer, 1.0)
-    block_amax = tl.max(tl.abs(x), axis=1)[:, None]
-    block_scale = tl.minimum(libdevice.div_rn(libdevice.div_rn(block_amax, 6.0), outer), 448.0)
-    block_scale = _round_e4m3(block_scale) * outer
-    safe = tl.where(block_scale > 0, block_scale, 1.0)
-    quantized = _round_e2m1(libdevice.div_rn(x, safe)) * safe
-    out = tl.where(block_scale > 0, quantized, 0.0)
-    tl.store(out_ptr + offsets, out.to(tl.bfloat16), mask=mask)
-
-
-_BLOCKS_PER_PROGRAM = 16
-
-
-def mxfp8_rows(x):
-    import torch
-
-    rows = x.reshape(-1, x.shape[-1])
-    out = torch.empty_like(rows)
-    k = rows.shape[1]
-    grid = (rows.shape[0], triton.cdiv(k // 32, _BLOCKS_PER_PROGRAM))
-    _mxfp8_kernel[grid](rows, out, k, BLOCKS=_BLOCKS_PER_PROGRAM)
-    return out.reshape(x.shape)
-
-
-def nvfp4_rows(x, amax):
-    import torch
-
-    rows = x.reshape(-1, x.shape[-1])
-    out = torch.empty_like(rows)
-    k = rows.shape[1]
-    amax = amax.reshape(-1).to(torch.float32).contiguous()
-    per_row = amax.numel() != 1
-    if per_row and amax.numel() != rows.shape[0]:
-        raise ValueError("nvfp4_rows needs one amax or one per row")
-    grid = (rows.shape[0], triton.cdiv(k // 16, _BLOCKS_PER_PROGRAM))
-    _nvfp4_kernel[grid](rows, amax, out, k, PER_ROW=per_row, BLOCKS=_BLOCKS_PER_PROGRAM)
-    return out.reshape(x.shape)
-
 
 _TRITON_E4M3_MAX = tl.constexpr(448.0)
 _TRITON_E2M1_MAX = tl.constexpr(6.0)
@@ -420,34 +313,6 @@ def _pick_bk(k: int, choices=(256, 128, 64, 32)) -> int:
     raise ValueError(f"K={k} is not a multiple of 32")
 
 
-def mxfp8_codes_to_fp8(codes: torch.Tensor, scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    values = decode_mxfp8(codes, scales)
-    scale = (values.abs().amax().clamp(min=1e-12) / 448.0).to(torch.float32)
-    fp8 = (values / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return fp8, scale
-
-
-def mxfp8_gemm_via_fp8(a_codes, a_scales, w_codes, w_scales, *, out_dtype=torch.bfloat16):
-    a_fp8, scale_a = mxfp8_codes_to_fp8(a_codes, a_scales)
-    w_fp8, scale_w = mxfp8_codes_to_fp8(w_codes, w_scales)
-
-    k = a_fp8.shape[-1]
-    if w_fp8.shape[-1] != k:
-        raise ValueError("MXFP8->FP8 bridge operand shapes disagree")
-
-    wt = w_fp8.t()
-
-    try:
-        out = torch._scaled_mm(a_fp8, wt, scale_a=scale_a, scale_b=scale_w, out_dtype=out_dtype)
-        return out
-    except Exception:
-        pass
-
-    from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
-
-    return flashinfer_scaled_fp8_mm(a_fp8, wt, scale_a, scale_w, out_dtype)
-
-
 @triton.jit(do_not_specialize=["M"])
 def _fp8_per_token_quant_1pass_kernel(X, OUT, SCALE, M, K, BLOCK_K: tl.constexpr):
     row = tl.program_id(0)
@@ -518,8 +383,7 @@ def prepare_fp8_weight(layer: Module, *, rowwise: bool) -> tuple[torch.Tensor, t
     weight = (values / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous().t()
     if rowwise:
         scale = scale.reshape(1, -1).contiguous()
-    if not getattr(layer, "_qat_offloaded", False):
-        layer._qat_weight_cache = (rowwise, weight, scale)
+    layer._qat_weight_cache = (rowwise, weight, scale)
     return weight, scale
 
 
@@ -661,15 +525,8 @@ def row_absmax(x: torch.Tensor, bound: float = 6.0) -> torch.Tensor:
     return out
 
 
-E4M3_MAX = 448.0
-E2M1_MAX = 6.0
-OUTER_DENOM = E4M3_MAX * E2M1_MAX
 MX_BLOCK = 32
 NVFP4_BLOCK = 16
-
-_E2M1_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_E2M1_VALUES = torch.tensor(_E2M1_GRID, dtype=torch.float32)
-
 
 _ANNOUNCED: set[str] = set()
 
@@ -727,78 +584,11 @@ def _announce_backend(name: str) -> None:
     logger.warning("%s active: %s.", name, detail)
 
 
-def _f32(v: float, like: torch.Tensor) -> torch.Tensor:
-    return torch.tensor(v, dtype=torch.float32, device=like.device)
-
-
 def decode_mxfp8(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     lead = codes.shape[:-1]
     blocks = codes.reshape(*lead, -1, MX_BLOCK).view(torch.float8_e4m3fn).to(torch.float32)
     scale = torch.exp2((scales.to(torch.int32) - 127).to(torch.float32))
     return (blocks * scale.unsqueeze(-1)).reshape(codes.shape)
-
-
-def decode_nvfp4(codes: torch.Tensor, block_scales: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
-    lead = codes.shape[:-1]
-    low = (codes & 0xF).to(torch.long)
-    high = ((codes >> 4) & 0xF).to(torch.long)
-    nib = torch.empty(*codes.shape[:-1], codes.shape[-1] * 2, dtype=torch.long, device=codes.device)
-    nib[..., 0::2] = low
-    nib[..., 1::2] = high
-    g = _E2M1_VALUES.to(codes.device)
-    val = g[nib & 0x7]
-    val = torch.where((nib & 0x8) != 0, -val, val)
-    blocks = val.reshape(*lead, -1, NVFP4_BLOCK)
-    rel = block_scales.view(torch.float8_e4m3fn).to(torch.float32)
-    return (blocks * (rel * global_scale).unsqueeze(-1)).reshape(*lead, codes.shape[-1] * 2)
-
-
-def quantize_activation_mxfp8(x: torch.Tensor) -> torch.Tensor:
-    xf = torch.nan_to_num(x.to(torch.float32), nan=0.0, posinf=E4M3_MAX, neginf=-E4M3_MAX)
-    lead = xf.shape[:-1]
-    blocks = xf.reshape(*lead, -1, MX_BLOCK)
-    amax = blocks.abs().amax(dim=-1)
-    mant, exp = torch.frexp(amax / _f32(E4M3_MAX, amax))
-    e = torch.where(mant == 0.5, exp - 1, exp).clamp(-127, 127)
-    byte = (e + 127).to(torch.uint8)
-    byte = torch.where(amax == 0, torch.full_like(byte, 127), byte)
-    scale = torch.exp2((byte.to(torch.int32) - 127).to(torch.float32))
-    q = (blocks / scale.unsqueeze(-1)).clamp(-E4M3_MAX, E4M3_MAX)
-    q = q.to(torch.float8_e4m3fn).to(torch.float32)
-    return (q * scale.unsqueeze(-1)).reshape(x.shape)
-
-
-def quantize_activation_nvfp4(x: torch.Tensor, row_amax: torch.Tensor | None = None) -> torch.Tensor:
-    xf = torch.nan_to_num(x.to(torch.float32), nan=0.0, posinf=E2M1_MAX, neginf=-E2M1_MAX)
-    lead = xf.shape[:-1]
-    blocks = xf.reshape(*lead, -1, NVFP4_BLOCK)
-
-    amax = xf.abs().amax(dim=-1, keepdim=True) if row_amax is None else row_amax
-    s_g = amax / _f32(OUTER_DENOM, amax)
-    safe_g = torch.where(s_g == 0, torch.ones_like(s_g), s_g)
-
-    bmax = blocks.abs().amax(dim=-1)
-    rel = (bmax / _f32(E2M1_MAX, bmax) / safe_g).clamp(max=E4M3_MAX)
-    rel_q = rel.to(torch.float8_e4m3fn).to(torch.float32)
-    sb = rel_q * s_g
-    safe_b = torch.where(sb == 0, torch.ones_like(sb), sb)
-
-    q = (blocks / safe_b.unsqueeze(-1)).clamp(-E2M1_MAX, E2M1_MAX)
-    q = _e2m1_rne(q)
-    q = torch.where((sb == 0).unsqueeze(-1), torch.zeros_like(q), q)
-    return (q * sb.unsqueeze(-1)).reshape(x.shape)
-
-
-def _e2m1_rne(v: torch.Tensor) -> torch.Tensor:
-    g = _E2M1_VALUES.to(v.device)
-    a = v.abs().clamp(max=E2M1_MAX)
-    idx = torch.searchsorted(g, a.contiguous(), right=False)
-    hi = idx.clamp(1, len(_E2M1_GRID) - 1)
-    lo = (idx - 1).clamp(0, len(_E2M1_GRID) - 2)
-    d_lo, d_hi = (a - g[lo]).abs(), (g[hi] - a).abs()
-    take_lo = (d_lo < d_hi) | ((d_lo == d_hi) & (lo % 2 == 0))
-    mag = g[torch.where(take_lo, lo, hi)]
-    return torch.where(v < 0, -mag, mag)
 
 
 class _QATPackedLinearMethod(LinearMethodBase):

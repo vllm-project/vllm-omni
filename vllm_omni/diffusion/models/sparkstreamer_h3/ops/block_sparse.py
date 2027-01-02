@@ -162,10 +162,12 @@ def block_sparse_attention_lut(
     global _CALLS
     if num_stages is None:
         num_stages = _STAGES
-    if block_size <= 0:
-        raise ValueError("block_size must be positive")
+    if block_size < 16 or (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"block_size must be a power of 2 >= 16, got {block_size}")
     if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
         raise ValueError("query/key/value must be [B,H,S,D]")
+    if not query.is_cuda or key.device != query.device or value.device != query.device:
+        raise RuntimeError("Triton block-sparse attention requires query, key, and value on the same CUDA device")
     if query.shape[:2] != key.shape[:2] or key.shape != value.shape:
         raise ValueError("query/key/value batch, head, and key/value dimensions must match")
     if query.shape[-1] != key.shape[-1]:

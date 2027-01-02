@@ -733,7 +733,7 @@ class SparkARTransformer(MiniMaxH3DiTModel):
             block_size=int(model_config.get("sparkstreamer_rola_block_size", 64)),
             provider=str(model_config.get("sparkstreamer_rola_provider", "triton")),
             force_current_block=_as_bool(model_config.get("sparkstreamer_rola_force_current_block"), default=True),
-            fallback=str(model_config.get("sparkstreamer_rola_fallback", "dense")),
+            fallback=str(model_config.get("sparkstreamer_rola_fallback", "error")),
             dense_chunks=int(model_config.get("sparkstreamer_rola_dense_chunks", 1)),
         )
         self.rola_checkpoint_path = model_config.get("sparkstreamer_rola_checkpoint_path")
@@ -755,9 +755,7 @@ class SparkARTransformer(MiniMaxH3DiTModel):
     ) -> set[str]:
         if state is not None:
             if self.rola_checkpoint_path:
-                raise ValueError(
-                    "the Stage1-R checkpoint carries its RoLa; do not also set sparkstreamer_rola_checkpoint_path"
-                )
+                raise ValueError("the checkpoint carries its RoLa; do not also set sparkstreamer_rola_checkpoint_path")
             if not self.rola_config.enabled:
                 raise ValueError("this checkpoint was trained with RoLa; set sparkstreamer_rola_enabled=true")
             self.check_rola_contract(contract)

@@ -18,6 +18,9 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 SGF_STEPS = 4
 
@@ -116,26 +119,6 @@ def writing(enabled: bool) -> Iterator[None]:
         yield
     finally:
         _WRITING.reset(token)
-
-
-def build_correction(
-    denoiser: Mapping[str, torch.Tensor], writer: Mapping[str, torch.Tensor]
-) -> dict[str, torch.Tensor]:
-    out: dict[str, torch.Tensor] = {}
-    for key, A_c in writer.items():
-        if not key.endswith(".lora_A.weight"):
-            continue
-        target = key[: -len(".lora_A.weight")]
-        A_d = denoiser[key]
-        B_c = writer[f"{target}.lora_B.weight"]
-        B_d = denoiser[f"{target}.lora_B.weight"]
-        if A_c.shape != A_d.shape or B_c.shape != B_d.shape:
-            raise ValueError(
-                f"SGF+ adapter shapes differ at {target}: writer {tuple(A_c.shape)} vs denoiser {tuple(A_d.shape)}"
-            )
-        out[f"{target}.lora_A.weight"] = torch.cat((A_c, A_d), dim=0)
-        out[f"{target}.lora_B.weight"] = torch.cat((B_c, -B_d), dim=1)
-    return out
 
 
 def load_writer_correction(path: str | Path) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
@@ -636,6 +619,13 @@ def _sidecar_forward(module: nn.Module, inputs: tuple[Any, ...], output: Any) ->
 
 
 def install_static_adapter(transformer: nn.Module, adapter: Stage2Adapter) -> dict[str, int]:
+    if adapter.qat is not None:
+        logger.warning(
+            "SparkStreamer checkpoint manifest declares QAT (%s), but the live LoRA sidecar path runs "
+            "unquantized BF16 projections. For quantized serving, use model_config.sparkstreamer_merged_transformer "
+            "with --quantization sparkstreamer_qat.",
+            adapter.qat,
+        )
     installations = _sidecar_installations(transformer, adapter.tensors, adapter.rank, attribute="sparkstreamer_lora")
     writer = None
     if adapter.writer_tensors is not None:
