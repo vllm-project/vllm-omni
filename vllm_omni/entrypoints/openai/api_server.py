@@ -34,6 +34,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
+from vllm.config.profiler import validate_profile_iteration_bounds, validate_profile_prefix
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.common.cli_args import make_arg_parser, resolve_default_chat_template_kwargs
@@ -3906,6 +3907,13 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
         POST /start_profile
         {"stages": [0, 1]}  # Profile only stages 0 and 1
     """
+    if request is not None:
+        # Only these are the caller's fault; a ValueError from the engine stays a logged 500.
+        try:
+            validate_profile_prefix(request.profile_prefix)
+            validate_profile_iteration_bounds(request.delay_iterations, request.max_iterations)
+        except ValueError as e:
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e)) from e
     try:
         engine_client = raw_request.app.state.engine_client
         stages = resolve_profile_stage_ids(
