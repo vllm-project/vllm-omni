@@ -80,16 +80,25 @@ def _omni_config(sp_size: int) -> OmniDiffusionConfig:
     )
 
 
-def _inputs(device: torch.device) -> dict[str, torch.Tensor | int | bool]:
+def _inputs(device: torch.device, timestep_mode: str) -> dict[str, torch.Tensor | int | bool]:
     generator = torch.Generator().manual_seed(123)
+    keyframes_mask = torch.tensor([[[1.0], [0.0], [1.0], [0.0], [0.0], [1.0], [0.0], [0.0]]], device=device)
+    timestep = torch.tensor([0.1], device=device)
+    audio_timestep = torch.tensor([0.2], device=device)
+    if timestep_mode == "masked_video":
+        # I2V shards the masked video timestep but keeps audio per batch.
+        timestep = timestep[:, None] * (1 - keyframes_mask.squeeze(-1))
+    elif timestep_mode == "per_token":
+        timestep = torch.linspace(0.1, 0.8, 8, device=device).view(1, 8)
+        audio_timestep = torch.linspace(0.2, 0.5, 4, device=device).view(1, 4)
     return {
         "hidden_states": torch.randn(1, 8, 4, generator=generator, device="cpu").to(device),
         "audio_hidden_states": torch.randn(1, 4, 4, generator=generator, device="cpu").to(device),
         "encoder_hidden_states": torch.randn(1, 3, 8, generator=generator, device="cpu").to(device),
         "audio_encoder_hidden_states": torch.randn(1, 3, 8, generator=generator, device="cpu").to(device),
-        "timestep": torch.linspace(0.1, 0.8, 8, device=device).view(1, 8),
-        "audio_timestep": torch.linspace(0.2, 0.5, 4, device=device).view(1, 4),
-        "keyframes_mask": torch.tensor([[[1.0], [0.0], [1.0], [0.0], [0.0], [1.0], [0.0], [0.0]]], device=device),
+        "timestep": timestep,
+        "audio_timestep": audio_timestep,
+        "keyframes_mask": keyframes_mask,
         "sigma": torch.tensor([0.1], device=device),
         "audio_sigma": torch.tensor([0.2], device=device),
         "num_frames": 2,
@@ -100,7 +109,7 @@ def _inputs(device: torch.device) -> dict[str, torch.Tensor | int | bool]:
     }
 
 
-def _run_transformer_parity(rank: int, world_size: int, master_port: int) -> None:
+def _run_transformer_parity(rank: int, world_size: int, master_port: int, timestep_mode: str) -> None:
     device = torch.device(f"{current_omni_platform.device_type}:{rank}")
     current_omni_platform.set_device(device)
     os.environ.update(
@@ -125,7 +134,7 @@ def _run_transformer_parity(rank: int, world_size: int, master_port: int) -> Non
             for _, parameter in sorted(model.named_parameters()):
                 torch.nn.init.normal_(parameter, mean=0.0, std=0.02)
 
-        inputs = _inputs(device)
+        inputs = _inputs(device, timestep_mode)
         reference_config = _omni_config(1)
         with torch.no_grad(), set_forward_context(omni_diffusion_config=reference_config):
             expected_video, expected_audio = model(**inputs)
@@ -157,7 +166,8 @@ def _run_transformer_parity(rank: int, world_size: int, master_port: int) -> Non
 
 @pytest.mark.full_model
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
-def test_ltx_ulysses_transformer_matches_sp1(unused_tcp_port) -> None:
+@pytest.mark.parametrize("timestep_mode", ["per_batch", "masked_video", "per_token"])
+def test_ltx_ulysses_transformer_matches_sp1(unused_tcp_port, timestep_mode: str) -> None:
     """Exercise real plan hooks, RoPE/timestep sharding, and attention routing."""
     world_size = 2
     device_count = current_omni_platform.device_count()
@@ -166,6 +176,6 @@ def test_ltx_ulysses_transformer_matches_sp1(unused_tcp_port) -> None:
     )
     torch.multiprocessing.spawn(
         _run_transformer_parity,
-        args=(world_size, unused_tcp_port),
+        args=(world_size, unused_tcp_port, timestep_mode),
         nprocs=world_size,
     )

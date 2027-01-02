@@ -451,13 +451,7 @@ def build_transformer_kwargs(
         "keyframes_mask": keyframes_mask,
         "encoder_hidden_states": encoder_hidden_states,
         "audio_encoder_hidden_states": audio_encoder_hidden_states,
-        **pipeline._denoise_timestep_kwargs(
-            ts,
-            forward_ctx,
-            denoise_ctx,
-            video_token_count=hidden_states.shape[1],
-            audio_token_count=audio_hidden_states.shape[1],
-        ),
+        **pipeline._denoise_timestep_kwargs(ts, forward_ctx, denoise_ctx),
         # This is valid only because LTX connectors replace every padding token
         # with a learned register, making all output context tokens valid.
         "encoder_attention_mask": None,

@@ -844,27 +844,12 @@ class LTXI2VConditioningMixin:
         ts: torch.Tensor,
         forward_ctx: LTXForwardContext,
         denoise_ctx: LTXDenoiseContext,
-        *,
-        video_token_count: int,
-        audio_token_count: int,
     ) -> dict[str, torch.Tensor]:
         if denoise_ctx.conditioning_mask is None:
             if self.unified_text_image_entry:
-                return super()._denoise_timestep_kwargs(
-                    ts,
-                    forward_ctx,
-                    denoise_ctx,
-                    video_token_count=video_token_count,
-                    audio_token_count=audio_token_count,
-                )
+                return super()._denoise_timestep_kwargs(ts, forward_ctx, denoise_ctx)
             raise ValueError("LTX I2V denoising requires a conditioning mask.")
-        kwargs = super()._denoise_timestep_kwargs(
-            ts,
-            forward_ctx,
-            denoise_ctx,
-            video_token_count=video_token_count,
-            audio_token_count=audio_token_count,
-        )
+        kwargs = super()._denoise_timestep_kwargs(ts, forward_ctx, denoise_ctx)
         conditioning_mask = denoise_ctx.conditioning_mask_for_model
         if conditioning_mask is None:
             raise ValueError("LTX I2V denoising requires a conditioning mask.")
