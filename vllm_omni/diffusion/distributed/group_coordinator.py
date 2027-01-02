@@ -7,8 +7,10 @@
 # Copyright 2023 The vLLM team.
 # Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
 import pickle
+import time
 from collections import namedtuple
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any, Protocol, TypeVar, cast
 
 import torch
@@ -25,6 +27,13 @@ logger = init_logger(__name__)
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
 env_info = envs.PACKAGES_CHECKER.get_packages_info()
+
+
+def _remaining_timeout(deadline: float) -> timedelta:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("CPU transfer deadline expired")
+    return timedelta(seconds=max(0.001, remaining))
 
 
 def _split_tensor_dict(
@@ -347,7 +356,25 @@ class GroupCoordinator:
         torch.distributed.broadcast_object_list(obj_list, src=self.ranks[src], group=group)
         return obj_list
 
-    def send_object(self, obj: Any, dst: int) -> None:
+    def _send_cpu(self, tensor: torch.Tensor, dst: int, deadline: float | None) -> None:
+        if deadline is None:
+            torch.distributed.send(tensor, dst=self.ranks[dst], group=self.cpu_group)
+            return
+        timeout = _remaining_timeout(deadline)
+        work = torch.distributed.isend(tensor, dst=self.ranks[dst], group=self.cpu_group)
+        if work is None or not work.wait(timeout=timeout):
+            raise TimeoutError(f"CPU send to rank {dst} did not complete")
+
+    def _recv_cpu(self, tensor: torch.Tensor, src: int, deadline: float | None) -> int:
+        if deadline is None:
+            return torch.distributed.recv(tensor, src=self.ranks[src], group=self.cpu_group)
+        timeout = _remaining_timeout(deadline)
+        work = torch.distributed.irecv(tensor, src=self.ranks[src], group=self.cpu_group)
+        if work is None or not work.wait(timeout=timeout):
+            raise TimeoutError(f"CPU receive from rank {src} did not complete")
+        return self.ranks[src]
+
+    def send_object(self, obj: Any, dst: int, *, deadline: float | None = None) -> None:
         """Send the input object list to the destination rank.
 
         NOTE: `dst` is the group-local rank of the destination rank; the global
@@ -363,16 +390,10 @@ class GroupCoordinator:
 
         size_tensor = torch.tensor([object_tensor.numel()], dtype=torch.long, device="cpu")
 
-        # Send object size
+        self._send_cpu(size_tensor, dst, deadline)
+        self._send_cpu(object_tensor, dst, deadline)
 
-        torch.distributed.send(size_tensor, dst=self.ranks[dst], group=self.cpu_group)
-
-        # Send object
-        torch.distributed.send(object_tensor, dst=self.ranks[dst], group=self.cpu_group)
-
-        return None
-
-    def recv_object(self, src: int) -> Any:
+    def recv_object(self, src: int, *, deadline: float | None = None) -> Any:
         """Receive the input object list from the source rank.
 
         NOTE: `src` is the group-local rank of the source rank; the global rank
@@ -386,7 +407,7 @@ class GroupCoordinator:
         size_tensor = torch.empty(1, dtype=torch.long, device="cpu")
 
         # Receive object size
-        rank_size = torch.distributed.recv(size_tensor, src=self.ranks[src], group=self.cpu_group)
+        rank_size = self._recv_cpu(size_tensor, src, deadline)
 
         # Tensor to receive serialized objects into.
         object_tensor = torch.empty(  # type: ignore[call-overload]
@@ -395,7 +416,7 @@ class GroupCoordinator:
             device="cpu",
         )
 
-        rank_object = torch.distributed.recv(object_tensor, src=self.ranks[src], group=self.cpu_group)
+        rank_object = self._recv_cpu(object_tensor, src, deadline)
 
         assert rank_object == rank_size, "Received object sender rank does not match the size sender rank."
 
@@ -563,16 +584,17 @@ class GroupCoordinator:
         self,
         tensor_dict: dict[str, torch.Tensor | Any],
         dst: int | None = None,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, torch.Tensor | Any] | None:
         """Send the input tensor dictionary.
-        NOTE: `dst` is the local rank of the source rank.
+        `dst` is the local destination rank. The monotonic deadline covers metadata and CPU tensors.
         """
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return tensor_dict
 
         group = self.device_group
-        metadata_group = self.cpu_group
 
         if dst is None:
             dst = self.group_next_rank
@@ -584,35 +606,35 @@ class GroupCoordinator:
         # `metadata_list` lives in CPU memory.
         # `send_object_list` has serialization & deserialization,
         # all happening on CPU. Therefore, we can use the CPU group.
-        self.send_object(metadata_list, dst=dst)
+        self.send_object(metadata_list, dst=dst, deadline=deadline)
         for tensor in tensor_list:
             if tensor.numel() == 0:
                 # Skip sending empty tensors.
                 continue
             if tensor.is_cpu:
-                # use metadata_group for CPU tensors
-                torch.distributed.send(tensor, dst=self.ranks[dst], group=metadata_group)
+                self._send_cpu(tensor, dst, deadline)
             else:
                 # use group for GPU tensors
                 torch.distributed.send(tensor, dst=self.ranks[dst], group=group)
         return None
 
-    def recv_tensor_dict(self, src: int | None = None) -> dict[str, torch.Tensor | Any] | None:
+    def recv_tensor_dict(
+        self, src: int | None = None, *, deadline: float | None = None
+    ) -> dict[str, torch.Tensor | Any] | None:
         """Recv the input tensor dictionary.
-        NOTE: `src` is the local rank of the source rank.
+        `src` is the local source rank. The monotonic deadline covers metadata and CPU tensors.
         """
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return None
 
         group = self.device_group
-        metadata_group = self.cpu_group
 
         if src is None:
             src = self.group_prev_rank
         assert src < self.world_size, f"Invalid src rank ({src})"
 
-        recv_metadata_list = self.recv_object(src=src)
+        recv_metadata_list = self.recv_object(src=src, deadline=deadline)
         tensor_dict: dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
@@ -622,8 +644,7 @@ class GroupCoordinator:
                     _update_nested_dict(tensor_dict, key, tensor)
                     continue
                 if tensor.is_cpu:
-                    # use metadata_group for CPU tensors
-                    torch.distributed.recv(tensor, src=self.ranks[src], group=metadata_group)
+                    self._recv_cpu(tensor, src, deadline)
                 else:
                     # use group for GPU tensors
                     torch.distributed.recv(tensor, src=self.ranks[src], group=group)

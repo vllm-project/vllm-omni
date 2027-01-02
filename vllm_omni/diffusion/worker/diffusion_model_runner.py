@@ -102,7 +102,7 @@ from vllm_omni.diffusion.worker.chunk_executor import (
 )
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
-from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin
+from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin, StagePayloadWaveError
 from vllm_omni.diffusion.worker.utils import (
     BatchRunnerOutput,
     RunnerOutput,
@@ -1452,8 +1452,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             output = runner_output.runner_outputs[0].result
             assert output is not None
             return output
-        except OmniClientError as exc:
-            # Preserve request errors before the worker RPC serializes them.
+        except (OmniClientError, StagePayloadWaveError) as exc:
             return DiffusionOutput.from_exception(exc)
         finally:
             if installed_request:
