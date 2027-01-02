@@ -214,6 +214,47 @@ def test_profiles_with_different_quant_precision_keep_separate_records(attention
     assert mxfp4.spec.quant.precision == "mxfp4"
 
 
+@pytest.mark.parametrize(
+    "recipe,precision,valid",
+    [
+        ("mxfp4_fouroversix", "mxfp4", True),
+        ("mxfp4_fouroversix", "fp8", False),
+        ("mxfp4", None, False),
+        ("fp8", "fp8", True),
+        ("fp8", "mxfp4", False),
+        (None, "fp8", True),
+    ],
+)
+def test_wan_checkpoint_attention_schedule(attention_env, mocker, recipe, precision, valid):
+    from vllm_omni.diffusion.models.wan2_2 import wan2_2_transformer as wan
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    prefix = "blocks.0.attn1"
+    quant = DiffusionMXFP4Config(
+        is_checkpoint_mxfp4_serialized=True, mxfp4_packed=True, attention_quant_types={prefix: recipe} if recipe else {}
+    )
+    profile = AttentionSpec(backend="flash_attn", quant={"precision": precision} if precision else None)
+    schedule = AttentionScheduleConfig(
+        profiles={"denoise": AttentionConfig(per_role={"self": profile})},
+        default=[{"start": 0, "end": None, "profile": "denoise"}],
+    )
+    config = _make_config(schedule=schedule)
+    for name in ("QKVParallelLinear", "RowParallelLinear", "RMSNorm", "RotaryEmbeddingWan"):
+        mocker.patch.object(wan, name)
+    mocker.patch.object(wan, "get_tensor_model_parallel_world_size", return_value=1)
+    mocker.patch.object(layer_mod, "validate_strategy_attention")
+    attention_env.monkeypatch.setattr(_fake_impl("FLASH_ATTN"), "_kv_cache_dtypes_ok", ("fp8", "mxfp4"))
+    with set_current_diffusion_config(config):
+        layer = wan.WanSelfAttention(256, 4, 64, quant_config=quant, prefix=prefix)
+    if not valid:
+        with pytest.raises(ValueError, match="profile 'denoise'.*checkpoint"):
+            layer_mod.validate_attention_schedule_candidates(_pipeline(layer), config)
+        return
+    assert layer_mod.validate_attention_schedule_candidates(_pipeline(layer), config) == 1
+    with set_forward_context(), bind_attention_schedule(schedule.default), request_denoise_progress(1, 2):
+        assert layer.attn._effective_kv_cache_dtype() == precision
+
+
 def test_candidate_with_the_baseline_identity_reuses_the_baseline_impl(attention_env):
     """A profile resolving to the baseline's backend, flag, impl class and kwargs builds no second impl."""
     schedule = AttentionScheduleConfig(

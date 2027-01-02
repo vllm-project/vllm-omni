@@ -1525,8 +1525,17 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             for name in ("mxfp4_scale_alg", "mxfp4_dst_type_max"):
                 if self.quant_options.get(name) is not None:
                     kwargs[name] = self.quant_options[name]
-        # Apply Omni's deterministic Q/K rotation before every Dense quantized path.
-        if method in ("fp8", "mxfp8", "mxfp4"):
+            if extra.get("fouroversix_qk"):
+                from vllm_omni.platforms.npu import is_a5
+
+                if not is_a5():
+                    raise NotImplementedError("FourOverSix Q/K quantization requires an Ascend A5 (950) NPU")
+                from mindiesd.layers._custom_ops import quant_four_over_six_a5
+
+                kwargs["qk_quant_fn"] = quant_four_over_six_a5
+        if "quant_attention_rotations" in extra:
+            kwargs["q_rot"], kwargs["k_rot"] = extra["quant_attention_rotations"]
+        elif method in ("fp8", "mxfp8", "mxfp4"):
             from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
 
             rotation = get_quant_attention_rotation(query.device, query.dtype, query.shape[-1])

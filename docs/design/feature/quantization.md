@@ -147,9 +147,11 @@ with each transformer's checkpoint metadata. Its invariants are:
 - If no active configuration exists, valid checkpoint metadata can be used for
   auto-detection.
 - A method mismatch is an error rather than an implicit conversion.
-- An active MXFP4 recipe survives storage-policy rebuilds. An explicitly
-  different checkpoint recipe is rejected; omitted recipe metadata preserves
-  the active recipe, while disk auto-detection still uses the disk recipe.
+- An explicit MXFP4 weight recipe must match the checkpoint. For floating
+  weights, missing recipe metadata preserves the active recipe. Serialized
+  single-scale `mxfp4` weights without a recipe use `default`, so requesting
+  FourOverSix weights for that checkpoint fails. An explicit runtime
+  activation recipe survives storage-policy rebuilds.
 - Serialized-checkpoint flags rebuild an online configuration into the
   matching offline configuration.
 - Checkpoint-specific `ignored_layers` are preserved by rebuilding the active
@@ -246,6 +248,18 @@ The explicit NPU `mxfp4` recipe `mxfp4_c7` encodes floating weights and
 activations into native E2M1/E8M0 operands. It preserves C7 input-dtype
 arithmetic, requires local K divisible by 64, and currently requires DLO to
 be disabled. Default OCP/UOS behavior is unchanged.
+
+On Ascend A5, `mxfp4_fouroversix` selects adaptive single-scale MXFP4 for
+Linear weights and activations. `mxfp4_activation_recipe` can override the
+activation choice. Online quantization prepares W4 weights once at load
+time. W4A8 fallback changes only the activation precision at the selected
+layers or denoising steps. For serialized checkpoints, each transformer
+resolves its own weight recipe and reuses the stored E8M0 scales. The
+Linear recipe is independent of attention precision and Q/K rotations.
+Wan validates self-attention paths before pipeline partitioning. Each
+scheduled self-attention profile must match the checkpoint's attention
+specification for that layer. Startup validation rejects conflicts. The NPU
+attention backend checks A5 support even when only Q/K use FourOverSix.
 
 The opt-in `mxfp4_fake` method provides explicit E2M1-reference and supplied C7 QDQ recipes through
 ordinary floating weight storage and GEMM. It reuses vLLM linear weight loading,

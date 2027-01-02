@@ -54,6 +54,10 @@ def _checkpoint(mode, fused):
         config = DiffusionMXFP4Config(is_checkpoint_mxfp4_serialized=True, require_smooth_scale=True)
     elif mode == "dual":
         config = DiffusionMXFP4DualScaleMixedConfig(is_checkpoint_serialized=True)
+    elif mode == "packed_mx8":
+        config = DiffusionMXFP4Config(
+            is_checkpoint_mxfp4_serialized=True, mxfp4_packed=True, mxfp8_layers=["blocks.0.attn1.to_qkv"]
+        )
     else:
         config = None
     model = _WanCheckpoint(config)
@@ -89,7 +93,7 @@ def _load(model, config, weights, monkeypatch):
     loader.load_weights(model)
 
 
-@pytest.mark.parametrize("mode", ["single", "dual", "bf16"])
+@pytest.mark.parametrize("mode", ["single", "dual", "bf16", "packed_mx8"])
 @pytest.mark.parametrize("fused", [False, True])
 def test_wan_qkv_loads_actual_weights_and_scales(mode, fused, monkeypatch):
     model, config, weights, expected = _checkpoint(mode, fused)
@@ -104,6 +108,14 @@ def test_wan_incomplete_qkv_weight_is_not_marked_fully_loaded(mode, monkeypatch)
     weights.pop("blocks.0.attn1.to_k.weight")
     weights.pop("blocks.0.attn1.to_v.weight")
     with pytest.raises(ValueError, match="to_qkv.weight"):
+        _load(model, config, weights, monkeypatch)
+
+
+@pytest.mark.parametrize("projection", ["to_qkv", "to_q", "to_k", "to_v"])
+def test_wan_packed_mxfp8_requires_all_scales(projection, monkeypatch):
+    model, config, weights, _ = _checkpoint("packed_mx8", fused=projection == "to_qkv")
+    weights.pop(f"blocks.0.attn1.{projection}.weight_scale")
+    with pytest.raises(ValueError, match="to_qkv.weight_scale"):
         _load(model, config, weights, monkeypatch)
 
 
@@ -223,6 +235,29 @@ def test_loader_logs_wan_expert_summaries_after_weight_processing(is_checkpoint_
     assert "weight/A8 processing state=ready (1/1 selected layers processed)" in summaries[1]
 
 
+@pytest.mark.parametrize("mixed", [False, True], ids=["mxfp8-only", "mixed"])
+def test_wan_load_summary_distinguishes_mxfp8_from_bf16(mocker, mixed):
+    mx8, selected, bf16 = (f"blocks.{i}.attn1.to_qkv" for i in range(3))
+    config = DiffusionMXFP4Config(
+        is_checkpoint_mxfp4_serialized=True,
+        mxfp4_packed=True,
+        mxfp8_layers=[mx8],
+        ignored_layers=[bf16],
+        w4a8_fallback_layers=[mx8, selected, bf16] if mixed else [mx8],
+    )
+    model = _WanCheckpoint(config, num_blocks=3)
+    WanTransformer3DModel._validate_w4a8_fallback_layers(model, config)
+    logger_info = mocker.patch("vllm_omni.diffusion.models.wan2_2.wan2_2_transformer.logger.info")
+
+    model._log_w4a8_fallback_load_summary("transformer_2")
+
+    message, *args = logger_info.call_args.args
+    rendered = message % tuple(args)
+    assert f"MXFP8 overrides=1 ['transformer_2.{mx8}']" in rendered
+    assert (f"selected=1 ['transformer_2.{selected}']" if mixed else "selected=0 []") in rendered
+    assert (f"BF16 overrides=1 ['transformer_2.{bf16}']" if mixed else "BF16 overrides=0 []") in rendered
+
+
 def test_wan_load_summary_does_not_claim_unprocessed_layer_is_ready(mocker):
     selected = "blocks.0.attn1.to_qkv"
     config = DiffusionMXFP4Config(w4a8_fallback_layers=[selected])
@@ -234,4 +269,5 @@ def test_wan_load_summary_does_not_claim_unprocessed_layer_is_ready(mocker):
 
     message, *args = logger_info.call_args.args
     rendered = message % tuple(args)
+    assert "MXFP8 overrides" not in rendered
     assert "weight/A8 processing state=not-ready (0/1 selected layers processed)" in rendered

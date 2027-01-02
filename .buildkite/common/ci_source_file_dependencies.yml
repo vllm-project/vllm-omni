@@ -2016,6 +2016,15 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_wan22_t2v.py
     - tests/e2e/online_serving/test_wan22_expansion.py
 
+  diffusion_wan22_fouroversix:
+    - *test_infrastructure
+    - *wan22
+    - tests/diffusion/quantization/test_mxfp4_fouroversix_npu.py
+    - tests/e2e/online_serving/test_wan22_t2v.py
+    - vllm_omni/quantization/factory.py
+    - vllm_omni/quantization/mxfp4_config.py
+    - vllm_omni/diffusion/attention/backends/flash_attn.py
+
   diffusion_wan22_device_postprocess:
     - *wan22
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh

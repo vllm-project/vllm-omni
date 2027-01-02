@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import json
 import sys
 from types import SimpleNamespace
 
@@ -14,6 +15,50 @@ import torch
 from tests.examples.helpers import EXAMPLES
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize(
+    "args,expert,overrides,needs_mindiesd",
+    [
+        ([], None, {}, False),
+        ([], "transformer", {"attention_quant_types": {"blocks.0.attn1": "mxfp4"}}, True),
+        ([], "transformer_2", {"attention_quant_types": {"blocks.0.attn1": "mxfp4"}}, True),
+        (["--quantization", "mxfp4_fouroversix"], None, {}, True),
+        (
+            ["--quantization-config", '{"transformer":{"method":"mxfp4_fouroversix"},"transformer_2":null}'],
+            None,
+            {},
+            True,
+        ),
+        ([], "transformer", {"quant_method": "MXFP4-FOUROVERSIX"}, True),
+        ([], "transformer", {"method": None, "quant_method": "mxfp4_fouroversix"}, True),
+        ([], "transformer", {"mxfp4_recipe": "fouroversix", "mxfp4_packed": False}, True),
+        ([], "transformer", {"mxfp4_recipe": "fouroversix", "mxfp4_activation_recipe": "default"}, False),
+        ([], "transformer", {"mxfp4_activation_recipe": "fouroversix"}, True),
+    ],
+    ids=["plain", "high", "low", "online", "component", "alias", "null_method", "numeric", "weight_only", "act_only"],
+)
+def test_wan_mxfp4_registers_mindiesd_before_generator(tmp_path, monkeypatch, args, expert, overrides, needs_mindiesd):
+    mod = _load_text_to_video()
+    argv = ["text_to_video.py", "--model", str(tmp_path), "--model-class-name", "Wan22Pipeline", *args]
+    if expert:
+        directory = tmp_path / expert
+        directory.mkdir()
+        metadata = {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True, "mxfp4_packed": True, **overrides}
+        (directory / "config.json").write_text(json.dumps({"quantization_config": metadata}))
+    events = []
+
+    def generator(**kwargs):
+        events.append("generator")
+        raise StopIteration
+
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(mod, "current_omni_platform", SimpleNamespace(device_type="npu"))
+    monkeypatch.setattr(mod, "torch", SimpleNamespace(Generator=generator))
+    monkeypatch.setattr(mod, "importlib", SimpleNamespace(import_module=events.append))
+    with pytest.raises(StopIteration):
+        mod.main()
+    assert events == (["mindiesd", "generator"] if needs_mindiesd else ["generator"])
 
 
 @functools.cache

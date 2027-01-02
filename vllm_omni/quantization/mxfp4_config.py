@@ -57,6 +57,7 @@ Reference: MindIE-SD W4A4MXFP4QuantLinear / W4A4MXFP4DualQuantLinear (mindiesd/q
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import regex as re
@@ -82,7 +83,9 @@ from vllm_omni.quantization._copy_missing_attrs import (
     copy_missing_attrs as _copy_missing_attrs,
 )
 from vllm_omni.quantization.mxfp8_config import (
+    DiffusionMXFP8Config,
     MXFPLinearMethodBase,
+    NPUMxfp8LinearMethod,
     _LazyWeightMixin,
 )
 
@@ -93,6 +96,32 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def mxfp4_requires_mindiesd(spec: str | Mapping[str, Any] | None) -> bool:
+    """Check a raw spec or resolved MXFP4 fields before the first NPU allocation."""
+    from .factory import _normalize_method_name
+
+    if not isinstance(spec, Mapping):
+        return _normalize_method_name(spec) == "mxfp4_fouroversix"
+    method = spec.get("method")
+    method = _normalize_method_name(spec.get("quant_method") if method is None else method)
+    weight = spec.get("mxfp4_recipe", "fouroversix" if method == "mxfp4_fouroversix" else "default")
+    return (
+        bool(spec.get("attention_quant_types"))
+        or (spec.get("mxfp4_activation_recipe") or weight) == "fouroversix"
+        or (weight == "fouroversix" and not spec.get("is_checkpoint_mxfp4_serialized"))
+    )
+
+
+def _validate_fouroversix_policy(
+    scale_alg: int, steps: list[int] | None, layers: list[str] | None, *, online: bool = False
+) -> None:
+    """Reject incompatible scale and offline W4A8 settings before runtime overrides."""
+    if type(scale_alg) is not int or scale_alg != 0:
+        raise ValueError("FourOverSix requires mxfp4_scale_alg=0")
+    if not online and (steps or layers):
+        raise ValueError("FourOverSix W4A8 fallback requires online quantization")
+
+
 def _validate_w4a8_fallback_steps(steps: list[int] | None) -> list[int]:
     if steps is None:
         return []
@@ -101,7 +130,7 @@ def _validate_w4a8_fallback_steps(steps: list[int] | None) -> list[int]:
     return sorted(set(steps))
 
 
-def _validate_w4a8_fallback_layers(layers: list[str] | None) -> list[str]:
+def _validate_linear_paths(layers: list[str] | None, option: str) -> list[str]:
     """Names are exact runtime Linear paths, not checkpoint aliases or patterns."""
     if layers is None:
         return []
@@ -109,7 +138,7 @@ def _validate_w4a8_fallback_layers(layers: list[str] | None) -> list[str]:
         not isinstance(name, str) or re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_0-9]+)*", name) is None
         for name in layers
     ):
-        raise ValueError("w4a8_fallback_layers must be a list of non-empty exact runtime Linear paths.")
+        raise ValueError(f"{option} must be a list of non-empty exact runtime Linear paths.")
     return sorted(set(layers))
 
 
@@ -161,12 +190,16 @@ class DiffusionMXFP4Config(QuantizationConfig):
         w4a8_fallback_layers: list[str] | None = None,
         mxfp4_scale_alg: int = 0,
         mxfp4_recipe: str = "default",
+        mxfp4_activation_recipe: str | None = None,
+        mxfp4_packed: bool = False,
+        mxfp8_layers: list[str] | None = None,
+        attention_quant_types: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.ignored_layers = ignored_layers or []
         self.w4a8_fallback_steps = _validate_w4a8_fallback_steps(w4a8_fallback_steps)
-        self.w4a8_fallback_layers = _validate_w4a8_fallback_layers(w4a8_fallback_layers)
+        self.w4a8_fallback_layers = _validate_linear_paths(w4a8_fallback_layers, "w4a8_fallback_layers")
         if not isinstance(require_smooth_scale, bool):
             raise ValueError("require_smooth_scale must be a boolean")
         if require_smooth_scale and not self.is_checkpoint_mxfp4_serialized:
@@ -175,8 +208,8 @@ class DiffusionMXFP4Config(QuantizationConfig):
         if type(mxfp4_scale_alg) is not int or mxfp4_scale_alg not in (0, 2):
             raise ValueError("mxfp4_scale_alg must be 0 (OCP MX) or 2 (UOS with dst_type_max=7.25).")
         self.mxfp4_scale_alg = mxfp4_scale_alg
-        if mxfp4_recipe not in {"default", "mxfp4_c7"}:
-            raise ValueError("mxfp4_recipe must be default or mxfp4_c7")
+        if mxfp4_recipe not in {"default", "mxfp4_c7", "fouroversix"}:
+            raise ValueError("mxfp4_recipe must be default, mxfp4_c7 or fouroversix")
         if mxfp4_recipe == "mxfp4_c7" and (
             is_checkpoint_mxfp4_serialized
             or mxfp4_scale_alg != 0
@@ -185,6 +218,55 @@ class DiffusionMXFP4Config(QuantizationConfig):
         ):
             raise ValueError("native C7 requires floating weights, no scale-alg override and no W4A8 fallback")
         self.mxfp4_recipe = mxfp4_recipe
+        if mxfp4_activation_recipe is None:
+            mxfp4_activation_recipe = mxfp4_recipe
+        elif mxfp4_activation_recipe != mxfp4_recipe and (
+            mxfp4_recipe == "mxfp4_c7" or mxfp4_activation_recipe not in ("default", "fouroversix")
+        ):
+            raise ValueError("Mixed MXFP4 recipes only support default and fouroversix")
+        self.mxfp4_activation_recipe = mxfp4_activation_recipe
+        if not isinstance(mxfp4_packed, bool) or (mxfp4_packed and not is_checkpoint_mxfp4_serialized):
+            raise ValueError("mxfp4_packed must be a boolean and requires a serialized MXFP4 checkpoint when true")
+        self.mxfp4_packed = mxfp4_packed
+        if (mxfp8_layers or attention_quant_types) and not mxfp4_packed:
+            raise ValueError("Mixed MXFP8 layers and exported attention require a packed MXFP4 checkpoint")
+        self.mxfp8_layers = _validate_linear_paths(mxfp8_layers, "mxfp8_layers")
+        if attention_quant_types is not None and (
+            not isinstance(attention_quant_types, dict)
+            or any(value not in ("fp8", "mxfp4", "mxfp4_fouroversix") for value in attention_quant_types.values())
+        ):
+            raise ValueError("attention_quant_types must map layer names to fp8, mxfp4 or mxfp4_fouroversix")
+        self.attention_quant_types = attention_quant_types or {}
+        if set(self.mxfp8_layers).intersection(self.ignored_layers):
+            raise ValueError("A serialized MXFP8 layer cannot also be a BF16 exclusion")
+        if self.uses_fouroversix:
+            _validate_fouroversix_policy(
+                mxfp4_scale_alg,
+                self.w4a8_fallback_steps,
+                self.w4a8_fallback_layers,
+                online=not is_checkpoint_mxfp4_serialized,
+            )
+        if current_omni_platform.device_type == "npu" and mxfp4_requires_mindiesd(vars(self)):
+            import mindiesd  # noqa: F401
+
+    @property
+    def uses_fouroversix(self) -> bool:
+        """Whether either Linear operand uses FourOverSix, independent of attention."""
+        return "fouroversix" in (self.mxfp4_recipe, self.mxfp4_activation_recipe)
+
+    def reconcile_serialized_policy(self, metadata: dict[str, Any]) -> bool:
+        """Validate the disk policy, fill the weight default and report whether to rebuild this expert."""
+        saved_fouroversix = "fouroversix" in (metadata.get("mxfp4_recipe"), metadata.get("mxfp4_activation_recipe"))
+        if saved_fouroversix:
+            _validate_fouroversix_policy(
+                metadata.get("mxfp4_scale_alg", 0),
+                metadata.get("w4a8_fallback_steps"),
+                metadata.get("w4a8_fallback_layers"),
+            )
+        if saved_fouroversix or self.uses_fouroversix:
+            metadata.setdefault("mxfp4_recipe", "default")
+            return True
+        return self.mxfp4_packed or bool(metadata.get("mxfp4_packed"))
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -220,6 +302,10 @@ class DiffusionMXFP4Config(QuantizationConfig):
             require_smooth_scale=config.get("require_smooth_scale", False),
             mxfp4_scale_alg=config.get("mxfp4_scale_alg", 0),
             mxfp4_recipe=config.get("mxfp4_recipe", "default"),
+            mxfp4_activation_recipe=config.get("mxfp4_activation_recipe"),
+            mxfp4_packed=config.get("mxfp4_packed", False),
+            mxfp8_layers=config.get("mxfp8_layers"),
+            attention_quant_types=config.get("attention_quant_types"),
         )
 
     _XPU_OFFLINE_UNSUPPORTED = (
@@ -242,7 +328,14 @@ class DiffusionMXFP4Config(QuantizationConfig):
                 return UnquantizedLinearMethod()
             if self.mxfp4_recipe == "mxfp4_c7" and not current_omni_platform.is_npu():
                 raise NotImplementedError("native C7 execution requires Ascend NPU")
+            if self.uses_fouroversix:
+                from vllm_omni.platforms.npu import is_a5
+
+                if not current_omni_platform.is_npu() or not is_a5():
+                    raise NotImplementedError("MXFP4 FourOverSix requires an Ascend A5 (950) NPU")
             if current_omni_platform.is_npu():
+                if prefix in self.mxfp8_layers:
+                    return _PackedMXFP8LinearMethod(DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=True))
                 if self.is_checkpoint_mxfp4_serialized:
                     return NPUMxfp4LinearMethod(self, prefix=prefix)
                 return NPUMxfp4OnlineLinearMethod(self, prefix=prefix)
@@ -281,8 +374,35 @@ class DiffusionMXFP4Config(QuantizationConfig):
 # ---------------------------------------------------------------------------
 
 
-def _npu_quantize_mxfp4(x: torch.Tensor, scale_alg: int, recipe: str = "default") -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize weight or activation using the same explicit FP4 algorithm."""
+class _PackedMXFP8LinearMethod(NPUMxfp8LinearMethod):
+    """MXFP8 exceptions in a packed Wan checkpoint require all K-group scales."""
+
+    def create_weights(self, layer: Module, *args: Any, **kwargs: Any) -> None:
+        super().create_weights(layer, *args, **kwargs)
+        scale = ModelWeightParameter(
+            data=layer.weight_scale.data, input_dim=1, output_dim=0, weight_loader=kwargs.get("weight_loader")
+        )
+        setattr(scale, "is_checkpoint_required", True)
+        layer.register_parameter("weight_scale", scale)
+
+
+def _validate_fouroversix_input(dtype: torch.dtype, k: int) -> None:
+    if dtype != torch.bfloat16:
+        raise ValueError(f"FourOverSix requires BF16 input, got {dtype}. Use --dtype bfloat16.")
+    if k % 32:
+        raise ValueError(f"FourOverSix requires local K divisible by 32, got {k}. Check tensor parallel size.")
+
+
+def _npu_quantize_mxfp4(
+    x: torch.Tensor, scale_alg: int, recipe: str = "default", *, is_weight: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize online weights or dynamic activations with the selected FP4 recipe."""
+    if recipe == "fouroversix":
+        _validate_fouroversix_input(x.dtype, x.shape[-1])
+        from mindiesd.layers._custom_ops import quant_four_over_six_a5
+
+        return quant_four_over_six_a5(x.contiguous(), round_mode="round" if is_weight else "rint")
+
     import torch_npu
 
     if recipe == "mxfp4_c7":
@@ -363,6 +483,11 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
+        if self.quant_config.uses_fouroversix:
+            _validate_fouroversix_input(params_dtype, input_size_per_partition)
+        packed = self.quant_config.mxfp4_packed
+        if packed and input_size_per_partition % 32:
+            raise ValueError("Packed MXFP4 requires local K divisible by 32")
         output_size_per_partition = sum(output_partition_sizes)
         weight_loader = extra_weight_attrs.get("weight_loader")
 
@@ -377,8 +502,8 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
             ModelWeightParameter(
                 data=torch.empty(
                     output_size_per_partition,
-                    input_size_per_partition,
-                    dtype=params_dtype,
+                    input_size_per_partition // 2 if packed else input_size_per_partition,
+                    dtype=torch.uint8 if packed else params_dtype,
                 ),
                 input_dim=1,
                 output_dim=0,
@@ -435,9 +560,8 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
         # Finite FP32 values can overflow or underflow in the activation dtype.
         _validate_smooth_scale(smooth)
 
-        # NPU: cast to float4_e2m1fn_x2. Weight stays (N, K) — no pre-transpose.
         w = layer.weight
-        if w.dtype != torch_npu.float4_e2m1fn_x2:
+        if not self.quant_config.mxfp4_packed and w.dtype != torch_npu.float4_e2m1fn_x2:
             w = torch_npu.npu_dtype_cast(w.npu(), torch_npu.float4_e2m1fn_x2)
 
         # Scale: checkpoint stores uint8 bytes that ARE float8_e8m0fnu bits.
@@ -479,7 +603,7 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
     def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.quant_config.mxfp4_recipe == "mxfp4_c7" and x.dtype == torch.float16:
             raise ValueError("native C7 activation does not support torch.float16; use a BF16 model")
-        return _npu_quantize_mxfp4(x, self.quant_config.mxfp4_scale_alg, self.quant_config.mxfp4_recipe)
+        return _npu_quantize_mxfp4(x, self.quant_config.mxfp4_scale_alg, self.quant_config.mxfp4_activation_recipe)
 
     def _quant_matmul(
         self,
@@ -512,6 +636,12 @@ class NPUMxfp4LinearMethod(MXFPLinearMethodBase):
 
         if self.quant_config.mxfp4_recipe == "mxfp4_c7":
             logger.info_once("Executed native C7 MXFP4 W4A4 npu_quant_matmul; packed FP4 operands, E8M0 scales")
+        elif self.quant_config.uses_fouroversix:
+            logger.info_once(
+                "Executed MXFP4 FourOverSix W4A4 npu_quant_matmul with E8M0 block scales (weight=%s, activation=%s)",
+                self.quant_config.mxfp4_recipe,
+                self.quant_config.mxfp4_activation_recipe,
+            )
         return output
 
 
@@ -542,6 +672,8 @@ class NPUMxfp4OnlineLinearMethod(_LazyWeightMixin, NPUMxfp4LinearMethod):
         **extra_weight_attrs,
     ) -> None:
         """Validate the recipe dtype before the shared lazy loader allocates weights."""
+        if self.quant_config.uses_fouroversix:
+            _validate_fouroversix_input(params_dtype, input_size_per_partition)
         if self.quant_config.mxfp4_recipe == "mxfp4_c7" and params_dtype == torch.float16:
             raise ValueError("native C7 weight does not support torch.float16; use a BF16 model")
         super().create_weights(
@@ -571,7 +703,10 @@ class NPUMxfp4OnlineLinearMethod(_LazyWeightMixin, NPUMxfp4LinearMethod):
 
         # Prepare once; offline checkpoints keep their existing weight algorithm.
         weight_fp4, weight_scale_raw = _npu_quantize_mxfp4(
-            cast(torch.Tensor, layer.weight), self.quant_config.mxfp4_scale_alg, self.quant_config.mxfp4_recipe
+            cast(torch.Tensor, layer.weight),
+            self.quant_config.mxfp4_scale_alg,
+            self.quant_config.mxfp4_recipe,
+            is_weight=True,
         )
 
         # Weight stays (N, K) — no pre-transpose for FP4 packed format.
@@ -1037,7 +1172,7 @@ class DiffusionMXFP4DualScaleMixedConfig(QuantizationConfig):
         self.ignored_layers = ignored_layers or []
         self.num_bf16_fallback_layers = num_bf16_fallback_layers
         self.w4a8_fallback_steps = _validate_w4a8_fallback_steps(w4a8_fallback_steps)
-        self.w4a8_fallback_layers = _validate_w4a8_fallback_layers(w4a8_fallback_layers)
+        self.w4a8_fallback_layers = _validate_linear_paths(w4a8_fallback_layers, "w4a8_fallback_layers")
         if self.w4a8_fallback_steps or self.w4a8_fallback_layers:
             raise ValueError(
                 "mxfp4_dualscale does not support W4A8 fallback. Use mxfp4 with single-scale weights; "

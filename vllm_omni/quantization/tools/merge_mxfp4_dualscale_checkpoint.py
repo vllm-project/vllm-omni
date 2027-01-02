@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Merge W4A4_MXFP4_DUALSCALE quantized Wan2.2 weights into HF Diffusers format.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Merge msModelSlim Wan2.2 weights into HF Diffusers format.
 
-msModelSlim produces a checkpoint where each linear layer is either:
+For packed single-scale W4A4_MXFP4, specify --weight-recipe from the
+exporter's weight configuration. The default conversion is DualScale.
+
+msModelSlim produces a checkpoint where each linear layer is one of:
+  - W4A4_MXFP4: packed weights and a single scale per 32 input channels
   - W4A4_MXFP4_DUALSCALE: quantized weights with fine/coarse scales and mul_scale
   - FLOAT (BF16 fallback): kept as original BF16 weights for precision-sensitive layers
 
@@ -63,6 +68,7 @@ import shutil
 from typing import Any
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 # ---------------------------------------------------------------------------
@@ -131,6 +137,8 @@ def _parse_block_idx(key: str) -> int | None:
 
 
 def _apply_rename_dict(key: str) -> str:
+    if key.endswith((".q_rot", ".k_rot")):
+        return key.replace(".self_attn.", ".attn1.")
     for src, dst in TRANSFORMER_KEYS_RENAME_DICT.items():
         key = key.replace(src, dst)
     return key
@@ -168,12 +176,13 @@ def _strip_mxfp4_wrapper(key: str) -> str:
 # Known quantized weight types (FLOAT tensors don't determine block type).
 _MXFP8_TYPE = "mxfp8"
 _MXFP4_DUALSCALE_TYPE = "mxfp4_dualscale"
+_SINGLE_SCALE_TYPES = ("W4A4_MXFP4", "W4A4_MXFP4_FOUROVERSIX")
 
 
 def _classify_blocks(quant_meta: dict[str, str]) -> dict[int, str]:
     """Classify each transformer block by quantization type from quant_meta.
 
-    Returns a dict mapping block_idx → 'mxfp8' | 'mxfp4_dualscale'.
+    Returns a dict mapping block_idx to its quantization format.
     A block's type is determined by the first quantized (non-FLOAT) tensor found for it.
     """
     block_types: dict[int, str] = {}
@@ -185,6 +194,8 @@ def _classify_blocks(quant_meta: dict[str, str]) -> dict[int, str]:
             block_types[idx] = _MXFP8_TYPE
         elif qtype.startswith("W4A4_MXFP4_DUALSCALE"):
             block_types[idx] = _MXFP4_DUALSCALE_TYPE
+        elif qtype in _SINGLE_SCALE_TYPES:
+            block_types[idx] = "mxfp4"
     return block_types
 
 
@@ -217,30 +228,35 @@ def _print_block_summary(block_types: dict[int, str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _load_safetensors_dir(directory: pathlib.Path, glob: str = "*.safetensors") -> dict[str, torch.Tensor]:
-    candidates = sorted(directory.glob(glob))
+def _weight_shards(directory: pathlib.Path, *, quantized: bool) -> list[pathlib.Path]:
+    named = sorted(directory.glob("quant_model_weight*.safetensors")) if quantized else []
+    return named or sorted(directory.glob("*.safetensors"))
+
+
+def _load_safetensors_dir(directory: pathlib.Path, *, quantized: bool = False) -> dict[str, torch.Tensor]:
+    candidates = _weight_shards(directory, quantized=quantized)
     if not candidates:
-        raise FileNotFoundError(f"No safetensors matching '{glob}' found in {directory}")
+        raise FileNotFoundError(f"No safetensors found in {directory}")
     state: dict[str, torch.Tensor] = {}
     for f in candidates:
         state.update(load_file(str(f)))
     return state
 
 
-def _load_quant_safetensors(directory: pathlib.Path) -> dict[str, torch.Tensor]:
-    try:
-        return _load_safetensors_dir(directory, "quant_model_weight*.safetensors")
-    except FileNotFoundError:
-        return _load_safetensors_dir(directory)
-
-
 def _load_quant_meta(directory: pathlib.Path) -> dict[str, str]:
+    """Allow legacy wrapped DualScale weights without a description, but never guess a packed recipe."""
     candidates = sorted(directory.glob("quant_model_description*.json"))
-    if not candidates:
-        print(f"  WARNING: No quant_model_description*.json in {directory}; treating all tensors as FLOAT.")
-        return {}
-    with open(candidates[0]) as f:
-        return json.load(f)
+    metadata = json.loads(candidates[0].read_text(encoding="utf-8")) if candidates else {}
+    if any(key.endswith(".weight") and tag in _SINGLE_SCALE_TYPES for key, tag in metadata.items()):
+        return metadata
+    for shard in _weight_shards(directory, quantized=True):
+        with safe_open(str(shard), framework="pt") as tensors:
+            if any(
+                k.endswith(".weight") and ".linear." not in k and tensors.get_slice(k).get_dtype() == "U8"
+                for k in tensors.keys()
+            ):
+                raise ValueError(f"Missing packed weight tags in quant_model_description*.json in {directory}")
+    return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +279,7 @@ def _is_mxfp4_tensor(key: str, qtype: str) -> bool:
     return ".linear." in key or ".div.mul_scale" in key
 
 
-def _diffusers_to_vllm_ignored(diffusers_ignored: list[str]) -> list[str]:
+def _diffusers_to_vllm_ignored(diffusers_ignored: list[str], policy: str = "BF16 fallback") -> list[str]:
     """Translate diffusers checkpoint prefixes to vllm-omni model parameter names.
 
     Three transformations align the naming conventions:
@@ -292,11 +308,11 @@ def _diffusers_to_vllm_ignored(diffusers_ignored: list[str]) -> list[str]:
                 present = [f"to_{c}" for c in ("q", "k", "v") if f"{prefix}.to_{c}" in ignored_set]
                 missing = [f"to_{c}" for c in ("q", "k", "v") if f"{prefix}.to_{c}" not in ignored_set]
                 raise ValueError(
-                    f"Partial BF16 fallback for '{prefix}': "
-                    f"{', '.join(present)} in ignored_layers but {', '.join(missing)} is not. "
+                    f"Partial {policy} for '{prefix}': "
+                    f"{', '.join(present)} included but {', '.join(missing)} is not. "
                     f"Self-attention Q/K/V are fused into a single to_qkv layer at runtime; "
                     f"all three must share the same precision. "
-                    f"Either quantize all of to_q/to_k/to_v or keep all three in BF16."
+                    f"Use the same format for all three of to_q/to_k/to_v."
                 )
             continue
 
@@ -308,24 +324,96 @@ def _diffusers_to_vllm_ignored(diffusers_ignored: list[str]) -> list[str]:
     return sorted(result)
 
 
-def _collect_ignored_layers(merged: dict[str, Any], mxfp4_layer_prefixes: set[str]) -> list[str]:
+def _collect_ignored_layers(merged: dict[str, Any], quantized_layer_prefixes: set[str]) -> list[str]:
     """Collect vllm-omni parameter name prefixes for BF16 fallback layers.
 
-    A layer is BF16 if it has a .weight tensor but its prefix is not in
-    mxfp4_layer_prefixes. Prefixes are returned in vllm-omni parameter naming
+    A layer is BF16 if it has a .weight tensor and no quantized replacement.
+    Prefixes are returned in vllm-omni parameter naming
     (QKV-fused, FFN underscored, to_out unindexed) so the list can be written
     directly into ignored_layers in config.json without further translation.
     """
     all_weight_prefixes = {key[: -len(".weight")] for key in merged if key.endswith(".weight")}
-    return _diffusers_to_vllm_ignored(sorted(all_weight_prefixes - mxfp4_layer_prefixes))
+    return _diffusers_to_vllm_ignored(sorted(all_weight_prefixes - quantized_layer_prefixes))
+
+
+_FA_RECIPES = {"FP8_DYNAMIC": "fp8", "MXFP4_DYNAMIC": "mxfp4", "MXFP4_FOUROVERSIX_DYNAMIC": "mxfp4_fouroversix"}
+
+
+def _attention_recipes(
+    tensors: dict[str, torch.Tensor], meta: dict[str, str], base: dict[str, torch.Tensor], head_dim: int
+) -> dict[str, str]:
+    """Validate exported Wan self-attention types and both per-head rotation matrices."""
+    attention = {}
+    for key, kind in meta.items():
+        if not key.endswith(".self_attn.quant_type"):
+            continue
+        prefix = key.removesuffix(".quant_type")
+        if kind not in _FA_RECIPES or _apply_rename_dict(prefix + ".q.weight") not in base:
+            raise ValueError(f"Unsupported attention type {kind} for {prefix}")
+        for suffix in (".q_rot", ".k_rot"):
+            rot = tensors.get(prefix + suffix)
+            if rot is None or rot.dtype != torch.bfloat16 or rot.shape != (head_dim, head_dim):
+                actual = None if rot is None else (rot.dtype, tuple(rot.shape))
+                raise ValueError(f"Expected {prefix}{suffix} BF16 ({head_dim}, {head_dim}), got {actual}")
+        attention[prefix] = _FA_RECIPES[kind]
+    return attention
+
+
+def _single_scale_layers(
+    tensors: dict[str, torch.Tensor], meta: dict[str, str], base: dict[str, torch.Tensor], head_dim: int
+) -> tuple[set[str], list[str], dict[str, str]]:
+    """Validate msModelSlim packed E2M1 weights and biased E8M0 scales before merging."""
+    tag = meta.get("model_quant_type", "W4A4_MXFP4")
+    if tag == "W8A8_MXFP8" and any(key.endswith(".weight") and value == tag for key, value in meta.items()):
+        tag = "W4A4_MXFP4"
+    prefixes = {
+        key.removesuffix(".weight")
+        for key, value in meta.items()
+        if value in (tag, "W8A8_MXFP8") and key.endswith(".weight")
+    }
+    if tag not in _SINGLE_SCALE_TYPES or not any(meta[p + ".weight"] == tag for p in prefixes):
+        raise ValueError("Expected a single-scale W4A4_MXFP4 export and quant_model_description*.json")
+    attention = _attention_recipes(tensors, meta, base, head_dim)
+    for key in tensors.keys() | meta.keys():
+        if key == "model_quant_type":
+            continue
+        kind = meta.get(key, "")
+        if kind == "FLOAT" and key.endswith((".weight", ".bias", ".modulation")):
+            continue
+        prefix, _, suffix = key.rpartition(".")
+        if prefix in attention and suffix in ("quant_type", "q_rot", "k_rot"):
+            continue
+        if prefix not in prefixes or suffix not in ("weight", "weight_scale") or kind != meta[prefix + ".weight"]:
+            raise ValueError(f"Unsupported single-scale tensor {key} ({kind})")
+    fp8 = []
+    for prefix in prefixes:
+        name = prefix + ".weight"
+        target = _apply_rename_dict(name)
+        if _parse_block_idx(target) is None or target not in base or base[target].ndim != 2:
+            raise ValueError(f"Expected a Wan block Linear for {name}")
+        n, k = base[target].shape
+        weight, scale = tensors.get(name), tensors.get(name + "_scale")
+        dtype, width = torch.uint8, k // 2
+        if meta[name] == "W8A8_MXFP8":
+            dtype, width = torch.float8_e4m3fn, k
+            fp8.append(target.removesuffix(".weight"))
+        if k % 32 or weight is None or weight.dtype != dtype or weight.shape != (n, width):
+            raise ValueError(f"Expected {dtype} {name} with shape ({n}, {width}) and K divisible by 32")
+        if scale is None or scale.dtype != torch.uint8 or scale.shape != (n, k // 32):
+            raise ValueError(f"Expected uint8 {name}_scale with shape ({n}, {k // 32})")
+    return prefixes, _diffusers_to_vllm_ignored(fp8, "MXFP8"), attention
 
 
 def _convert_transformer(
     quant_subdir: pathlib.Path,
     output_dir: pathlib.Path,
     original_transformer_dir: pathlib.Path,
+    weight_recipe: str | None = None,
+    activation_recipe: str | None = None,
+    *,
+    quant_meta: dict[str, str] | None = None,
 ) -> None:
-    """Convert one transformer directory to the mxfp4_dualscale + BF16 mixed format."""
+    """Convert one expert and retain the BF16 base for excluded layers."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # BF16 base: provides the scaffold for non-MXFP4 tensors (norms, embeddings,
@@ -335,26 +423,48 @@ def _convert_transformer(
     print(f"  {len(base_state)} BF16 tensors loaded")
 
     print(f"  Loading quantized weights from {quant_subdir} …")
-    quant_state = _load_quant_safetensors(quant_subdir)
-    quant_meta = _load_quant_meta(quant_subdir)
+    quant_state = _load_safetensors_dir(quant_subdir, quantized=True)
+    if quant_meta is None:
+        quant_meta = _load_quant_meta(quant_subdir)
+    src_config = original_transformer_dir / "config.json"
+    config = json.loads(src_config.read_text(encoding="utf-8")) if src_config.is_file() else None
+    tag = "W4A4_MXFP4_FOUROVERSIX"
+    if tag in quant_meta.values() and quant_meta.get("model_quant_type") != tag:
+        raise ValueError(f"FourOverSix tensor tags require model_quant_type={tag}")
+    if quant_meta.get("model_quant_type") == tag:
+        if weight_recipe == "default":
+            raise ValueError("FourOverSix export conflicts with --weight-recipe default")
+        weight_recipe = "fouroversix"
+    single_scale = weight_recipe is not None
+    prefixes: set[str] = set()
+    fp8: list[str] = []
+    attention: dict[str, str] = {}
+    if single_scale:
+        if config is None:
+            raise FileNotFoundError(f"Missing config.json in {original_transformer_dir}")
+        prefixes, fp8, attention = _single_scale_layers(
+            quant_state, quant_meta, base_state, config.get("attention_head_dim", 128)
+        )
+    elif activation_recipe or "W4A4_MXFP4" in quant_meta.values():
+        raise ValueError("Specify --weight-recipe for a single-scale W4A4_MXFP4 checkpoint")
     print(f"  {len(quant_state)} quant tensors, {len(quant_meta)} meta entries")
 
     # Classify blocks for a compact summary (informational only in the new scheme).
     block_types = _classify_blocks(quant_meta)
     _print_block_summary(block_types)
 
-    # Remap MXFP4 quantized tensors only.
-    # BF16 fallback tensors (FLOAT in quant_meta, no .linear./.div. wrapper) are
-    # skipped here; the base_state provides them unchanged.
     remapped: dict[str, torch.Tensor] = {}
     remapped_meta: dict[str, str] = {}
-    mxfp4_layer_prefixes: set[str] = set()
+    quantized_layer_prefixes: set[str] = set()
     skipped: list[str] = []
 
     for key, tensor in quant_state.items():
         qtype = quant_meta.get(key, "FLOAT")
 
-        if not _is_mxfp4_tensor(key, qtype):
+        if single_scale:
+            if key.rpartition(".")[0] not in prefixes and not key.endswith((".q_rot", ".k_rot")):
+                continue
+        elif not _is_mxfp4_tensor(key, qtype):
             continue  # BF16 fallback — base_state already covers this tensor
 
         renamed = _apply_rename_dict(key)
@@ -367,20 +477,19 @@ def _convert_transformer(
         remapped[final_key] = tensor
         remapped_meta[final_key] = qtype
 
-        # Track MXFP4 layer prefixes (via their .weight keys) for ignored_layers.
-        if final_key.endswith(".weight") and qtype.startswith("W4A4_MXFP4_DUALSCALE"):
-            mxfp4_layer_prefixes.add(final_key[: -len(".weight")])
+        if final_key.endswith(".weight") and (single_scale or qtype.startswith("W4A4_MXFP4_DUALSCALE")):
+            quantized_layer_prefixes.add(final_key.removesuffix(".weight"))
 
     if skipped:
         print(f"  Skipped {len(skipped)} metadata keys (quant_type markers): {skipped[:5]}")
-    print(f"  {len(remapped)} MXFP4 tensors remapped, {len(mxfp4_layer_prefixes)} quantized layers")
+    print(f"  {len(remapped)} tensors remapped, {len(quantized_layer_prefixes)} quantized layers")
 
     # Merge: base_state provides BF16 scaffold; MXFP4 tensors override their BF16 counterparts
     # and add the new scale tensors (weight_scale, weight_dual_scale, mul_scale).
     merged = {**base_state, **remapped}
 
     # Determine ignored_layers: BF16 fallback layer prefixes in vllm-omni parameter naming.
-    ignored_layers = _collect_ignored_layers(merged, mxfp4_layer_prefixes)
+    ignored_layers = _collect_ignored_layers(merged, quantized_layer_prefixes)
     print(f"  {len(ignored_layers)} BF16 fallback layers → ignored_layers in config.json")
 
     # Save weights.
@@ -394,15 +503,24 @@ def _convert_transformer(
         json.dump(remapped_meta, f, indent=2)
 
     # Inject quantization_config into config.json.
-    src_config = original_transformer_dir / "config.json"
-    if src_config.is_file():
-        with open(src_config) as f:
-            config = json.load(f)
-        config["quantization_config"] = _build_quant_config(ignored_layers)
+    if config is not None:
+        if single_scale:
+            config["quantization_config"] = {
+                "quant_method": "mxfp4",
+                "is_checkpoint_mxfp4_serialized": True,
+                "mxfp4_packed": True,
+                "mxfp4_recipe": weight_recipe,
+                "mxfp4_activation_recipe": activation_recipe or weight_recipe,
+                "mxfp8_layers": fp8,
+                "attention_quant_types": {k.replace(".self_attn", ".attn1"): v for k, v in attention.items()},
+                "ignored_layers": ignored_layers,
+            }
+        else:
+            config["quantization_config"] = _build_quant_config(ignored_layers)
         out_config = output_dir / "config.json"
         with open(out_config, "w") as f:
             json.dump(config, f, indent=2)
-        print(f"  Injected quantization_config (mxfp4_dualscale, {len(ignored_layers)} ignored_layers) → {out_config}")
+        print(f"  Injected quantization_config ({len(ignored_layers)} ignored_layers) → {out_config}")
     else:
         print(f"  WARNING: No config.json at {src_config}; quantization_config not injected.")
 
@@ -441,8 +559,17 @@ def repack(
     original_model_path: pathlib.Path,
     quant_path: pathlib.Path,
     output_path: pathlib.Path,
+    weight_recipe: str | None = None,
+    activation_recipe: str | None = None,
 ) -> None:
     transformer_dirs = _get_transformer_dirs(model_type)
+    sources = {}
+    for tdir in transformer_dirs:
+        directory = _get_quant_subdir(model_type, quant_path, tdir)
+        meta = _load_quant_meta(directory)
+        if weight_recipe and not meta:
+            raise ValueError(f"Missing quant_model_description*.json in {directory}")
+        sources[tdir] = directory, meta
 
     print(f"Copying original model to {output_path} (skipping {transformer_dirs}) …")
     shutil.copytree(
@@ -451,12 +578,11 @@ def repack(
         ignore=shutil.ignore_patterns(*transformer_dirs),
     )
 
-    for tdir in transformer_dirs:
-        q_subdir = _get_quant_subdir(model_type, quant_path, tdir)
+    for tdir, (q_subdir, meta) in sources.items():
         out_tdir = output_path / tdir
         orig_tdir = original_model_path / tdir
         print(f"\nConverting {tdir} (quant source: {q_subdir.name}) …")
-        _convert_transformer(q_subdir, out_tdir, orig_tdir)
+        _convert_transformer(q_subdir, out_tdir, orig_tdir, weight_recipe, activation_recipe, quant_meta=meta)
 
     print(f"\nDone. Merged model → {output_path}")
     print("\nRun inference (quantization auto-detected from config.json):")
@@ -477,6 +603,10 @@ def main() -> None:
     parser.add_argument("--original-model", required=True, help="Original HF Diffusers model directory (BF16).")
     parser.add_argument("--quant-path", required=True, help="msModelSlim quantized weights directory.")
     parser.add_argument("--output-path", required=True, help="Output directory for merged model.")
+    parser.add_argument("--weight-recipe", choices=["default", "fouroversix"], help="Single-scale export recipe.")
+    parser.add_argument(
+        "--activation-recipe", choices=["default", "fouroversix"], help="Defaults to the weight recipe."
+    )
     args = parser.parse_args()
 
     repack(
@@ -484,6 +614,8 @@ def main() -> None:
         original_model_path=pathlib.Path(args.original_model),
         quant_path=pathlib.Path(args.quant_path),
         output_path=pathlib.Path(args.output_path),
+        weight_recipe=args.weight_recipe,
+        activation_recipe=args.activation_recipe,
     )
 
 
