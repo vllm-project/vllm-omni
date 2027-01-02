@@ -91,7 +91,7 @@ from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin, _is_rank_z
 from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, offload_enabled, resolve_offload
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.video_decode import decode_path_video_frames, is_video_file_path
@@ -1523,6 +1523,10 @@ class Cosmos3OmniDiffusersPipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=self.od_config.enable_diffusion_pipeline_profiler
         )
+
+    def _uses_cpu_offload(self) -> bool:
+        """Return whether any CPU offload strategy is configured for this pipeline."""
+        return offload_enabled(self.od_config)
 
     def enable_omni_model_cpu_offload(
         self,

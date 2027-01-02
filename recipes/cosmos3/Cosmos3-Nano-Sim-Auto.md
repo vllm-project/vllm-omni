@@ -75,6 +75,21 @@ omit `multiview.condition_frame_indexes_vision` or select `[0]`. When a video AP
 `seconds` without an FPS or frame count, Sim-Auto uses the checkpoint's FPS to calculate the
 frame count and encode the MP4. The model rounds frame counts up to its temporal grid.
 
+### Optional byte output
+
+Use this option for RGB-only output on one GPU with guardrails already disabled.
+First-frame RGB conditioning is optional.
+Set `video_output_transport={"enable_device_postprocess": True}` on the engine
+and `preserve_uint8_video=True` in the request's `extra_args`. For the video API,
+use `--video-output-transport '{"enable_device_postprocess":true}'` at startup and include
+`"preserve_uint8_video": true` in `extra_params`.
+
+Each camera is converted to RGB bytes before the host copy. The video API still returns MP4.
+Offline NumPy callers opting in can receive `uint8` frames in [0, 255] instead of the default
+floats in [0, 1]. Check the dtype before exporting. The pipeline keeps floats for guardrails,
+frame interpolation, LiDAR, latent requests, CPU offload and multi-GPU execution.
+Other output types are unchanged. The offline example below uses the default float output.
+
 ## Offline rollout and latent parity
 
 Save this snippet locally as `sim_auto_rollout.py`. It uses the offline `Omni` API and writes a
