@@ -1539,6 +1539,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     # Receive may overlap cancellation; do not republish
                     # readiness after the request was torn down.
                     return False
+                incoming_payload = payload_data
                 if self._model_mode == "ar":
                     # Accumulation, staging, and model-side consume/ack share
                     # this lock. Keeping the transition atomic prevents the
@@ -1563,8 +1564,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._async_chunk_updated_req_ids.add(req_id)
                 metadata_payload = (
                     payload_data
-                    if self._model_mode != "ar" or not getattr(self, "_native_resumable", False)
-                    else {"meta": incoming_meta}
+                    if self._model_mode != "ar"
+                    else ({"meta": incoming_meta} if getattr(self, "_native_resumable", False) else incoming_payload)
                 )
                 update = self._extract_scheduling_metadata_update(metadata_payload)
                 if segment_finished or replace_prompt:
@@ -1582,10 +1583,58 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     # A boundary-only message must retire without decoding a dummy codec frame.
                     update = replace(update or SchedulingMetadataUpdate(), prompt_token_ids=())
                 if update is not None:
+                    if (not payload_consumable or update.segment_finished) and update.chunk_step_credits > 0:
+                        update = replace(update, chunk_step_credits=0)
                     previous = self._local_request_metadata.get(req_id)
-                    if previous is not None and previous.replace_prompt:
-                        update = replace(update, replace_prompt=True, resize_prompt_to=previous.resize_prompt_to)
+                    if previous is not None:
+                        merged_kwargs: dict[str, Any] = {}
+                        if not update.replace_prompt:
+                            if previous.replace_prompt:
+                                merged_kwargs["replace_prompt"] = True
+                            if update.resize_prompt_to is None and previous.resize_prompt_to is not None:
+                                merged_kwargs["resize_prompt_to"] = previous.resize_prompt_to
+                            if update.prompt_token_ids is None and previous.prompt_token_ids is not None:
+                                merged_kwargs["prompt_token_ids"] = previous.prompt_token_ids
+                            if update.duplex_perf_chunk is None and previous.duplex_perf_chunk is not None:
+                                merged_kwargs["duplex_perf_chunk"] = previous.duplex_perf_chunk
+                            if previous.input_terminal and not update.input_terminal:
+                                merged_kwargs["input_terminal"] = True
+                            if previous.skip_generation and not update.skip_generation:
+                                merged_kwargs["skip_generation"] = True
+                        if update.segment_finished:
+                            if update.chunk_step_credits > 0:
+                                merged_kwargs["chunk_step_credits"] = 0
+                        elif not update.replace_prompt and (
+                            previous.chunk_step_credits > 0 or update.chunk_step_credits > 0
+                        ):
+                            prior_credits = (
+                                previous.chunk_step_credits
+                                if previous.chunk_step_credits > 0
+                                else (1 if req_id in self._finished_load_reqs else 0)
+                            )
+                            new_credits = (
+                                update.chunk_step_credits
+                                if update.chunk_step_credits > 0
+                                else (1 if payload_consumable else 0)
+                            )
+                            merged_kwargs["chunk_step_credits"] = prior_credits + new_credits
+                        if merged_kwargs:
+                            update = replace(update, **merged_kwargs)
+                    elif (
+                        update.chunk_step_credits > 0
+                        and not update.replace_prompt
+                        and not update.segment_finished
+                        and req_id in self._finished_load_reqs
+                    ):
+                        update = replace(update, chunk_step_credits=update.chunk_step_credits + 1)
                     self._local_request_metadata[req_id] = update
+                elif payload_consumable:
+                    previous = self._local_request_metadata.get(req_id)
+                    if previous is not None and previous.chunk_step_credits > 0 and not previous.segment_finished:
+                        self._local_request_metadata[req_id] = replace(
+                            previous,
+                            chunk_step_credits=previous.chunk_step_credits + 1,
+                        )
                 # A finish-only sentinel still needs one terminal wake-up so
                 # the downstream stage can sync the merged local payload and
                 # flush/finish even when the last recv carries no new

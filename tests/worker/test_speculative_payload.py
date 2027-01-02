@@ -786,3 +786,69 @@ def test_duplex_prefill_keeps_prompt_and_only_publishes_valid_sample(sample):
         assert result["embed.sampled"].tolist() == [[11]]
     else:
         assert result["embed.sampled"].shape == (0, 1)
+
+
+def test_turn_mode_early_sample_releases_chunk_0_on_prefill_without_duplicating_seed():
+    """Staged async_chunk DFlash emits y_0 on prefill and drops Step 1's seed row."""
+    manager = SimpleNamespace(
+        put_req_chunk={"r1": 0},
+        request_payload={},
+        config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                im_start_token_id=151644,
+                user_token_id=872,
+                talker_config=SimpleNamespace(accept_hidden_layer=24),
+                thinker_config=SimpleNamespace(audio_token_id=151675, image_token_id=151655, video_token_id=151656),
+            )
+        ),
+    )
+    steps = [
+        ((1, 2, 3), [11]),
+        ((11, 12, 92, 93), [12, 13]),
+        ((13, 14, 15, 94), [14, 15, 16]),
+        ((16, 17, 95, 96), [17, 19]),
+    ]
+    history: list[int] = []
+    position = 0
+    spoken: list[float] = []
+    emitted_steps: list[int] = []
+    for i, (inputs, delta) in enumerate(steps):
+        history.extend(delta)
+        finished = i == len(steps) - 1
+        mm = finalize_speculative_payload(
+            _prepare(
+                early_sample=True,
+                inputs=inputs,
+                samples=(tuple(delta + [-1] * (4 - len(delta))),),
+                positions=tuple(range(position, position + len(inputs))),
+                offsets=(0, len(inputs)),
+                embed=lambda ids: ids.float().view(-1, 1) * 10,
+            )
+        )
+        raw = {
+            "hidden_states.layer_0": mm["hidden_states"]["layers"][0],
+            "hidden_states.layer_24": mm["hidden_states"]["layers"][24],
+        }
+        payload = deserialize_payload(serialize_payload(apply_speculative_payload(raw, mm, 0)))
+        request = SimpleNamespace(
+            external_req_id="r1",
+            prompt_token_ids=[1, 2, 3],
+            output_token_ids=list(history),
+            all_token_ids=[1, 2, 3] + history,
+            additional_information=None,
+            resumable=False,
+            num_computed_tokens=position + len(inputs),
+        )
+        chunk = thinker2talker_async_chunk(manager, payload, request, is_finished=finished, new_token_ids=delta)
+        position = 3 + len(history) - 1
+        assert chunk is not None
+        emitted_steps.append(i)
+        manager.put_req_chunk["r1"] += 1
+        if chunk.embed.prefill is not None:
+            spoken.extend(chunk.embed.prefill[3:].flatten().tolist())
+        if chunk.embed.decode is not None:
+            spoken.extend(chunk.embed.decode.flatten().tolist())
+
+    # Step 0 (prefill) immediately releases Chunk 0, and Step 1 drops the duplicate seed.
+    assert emitted_steps == [0, 1, 2, 3]
+    assert spoken == [token * 10 for token in history[:-1]]

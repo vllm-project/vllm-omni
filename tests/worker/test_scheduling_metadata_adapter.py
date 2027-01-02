@@ -108,6 +108,55 @@ def test_default_adapter_keeps_ar_prompt_tokens_unchanged() -> None:
     assert update == SchedulingMetadataUpdate(resize_prompt_to=2)
 
 
+def test_default_adapter_extracts_ar_decode_span_chunk_credits() -> None:
+    update = DefaultSchedulingMetadataAdapter().extract(
+        {"meta": {"decode_span": True, "committed_token_count": 4}},
+        model_mode="ar",
+    )
+    assert update == SchedulingMetadataUpdate(chunk_step_credits=4)
+
+    tensor_update = DefaultSchedulingMetadataAdapter().extract(
+        {
+            "meta": {
+                "decode_span": torch.tensor(True),
+                "committed_token_count": torch.tensor(3),
+            }
+        },
+        model_mode="ar",
+    )
+    assert tensor_update == SchedulingMetadataUpdate(chunk_step_credits=3)
+
+    # Non-AR stages, non-decode-span chunks, and invalid counts remain default.
+    assert (
+        DefaultSchedulingMetadataAdapter().extract(
+            {"meta": {"decode_span": True, "committed_token_count": 4}},
+            model_mode="generation",
+        )
+        is None
+    )
+    assert (
+        DefaultSchedulingMetadataAdapter().extract(
+            {"meta": {"committed_token_count": 4}},
+            model_mode="ar",
+        )
+        is None
+    )
+    assert (
+        DefaultSchedulingMetadataAdapter().extract(
+            {"meta": {"decode_span": True, "committed_token_count": True}},
+            model_mode="ar",
+        )
+        is None
+    )
+    assert (
+        DefaultSchedulingMetadataAdapter().extract(
+            {"meta": {"decode_span": torch.tensor([True, True]), "committed_token_count": torch.tensor([2, 3])}},
+            model_mode="ar",
+        )
+        is None
+    )
+
+
 def test_resolve_accepts_an_adapter_instance() -> None:
     class CustomAdapter:
         def extract(self, payload, *, model_mode):

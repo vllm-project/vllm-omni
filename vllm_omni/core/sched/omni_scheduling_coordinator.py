@@ -86,6 +86,8 @@ class OmniSchedulingCoordinator:
 
         self.finished_requests: set[str] = set()
         self.requests_with_ready_chunks: set[str] = set()
+        self._chunk_credits: dict[str, int] = {}
+        self._credited_in_cycle: set[str] = set()
         self.in_flight_pending_generation_req_ids: set[str] = set()
         self.input_terminal_req_ids: set[str] = set()
         self.segment_finished_req_ids: set[str] = set()
@@ -160,6 +162,17 @@ class OmniSchedulingCoordinator:
         """
         if not self.receives_chunks:
             return
+
+        for req_id in chunk_ready_req_ids:
+            if (
+                req_id not in self._credited_in_cycle
+                and req_id not in chunk_finished_req_ids
+                and self._chunk_credits.get(req_id, 0) > 0
+            ):
+                self._chunk_credits[req_id] += 1
+        for req_id in chunk_finished_req_ids:
+            self._chunk_credits.pop(req_id, None)
+        self._credited_in_cycle.clear()
 
         self.finished_requests.update(chunk_finished_req_ids)
         self.pending_chunk_registrations = []
@@ -273,6 +286,8 @@ class OmniSchedulingCoordinator:
         self._full_payload_input_received.discard(request_id)
         self.finished_requests.discard(request_id)
         self.requests_with_ready_chunks.discard(request_id)
+        self._chunk_credits.pop(request_id, None)
+        self._credited_in_cycle.discard(request_id)
         self.in_flight_pending_generation_req_ids.discard(request_id)
         self.input_terminal_req_ids.discard(request_id)
         self.segment_finished_req_ids.discard(request_id)
@@ -294,6 +309,13 @@ class OmniSchedulingCoordinator:
         self.pending_input_registrations = [
             handle for handle in self.pending_input_registrations if handle.request_id != request_id
         ]
+
+    def reset_segment_readiness(self, request_id: str) -> None:
+        """Clear segment-scoped readiness and residual credits before resuming a segment."""
+        self.segment_finished_req_ids.discard(request_id)
+        self.requests_with_ready_chunks.discard(request_id)
+        self._chunk_credits.pop(request_id, None)
+        self._credited_in_cycle.discard(request_id)
 
     def collect_timed_out_request_ids(
         self,
@@ -336,6 +358,8 @@ class OmniSchedulingCoordinator:
         for req_id in timed_out_ids:
             self._active_streams.discard(req_id)
             self._waiting_since.pop(req_id, None)
+            self._chunk_credits.pop(req_id, None)
+            self._credited_in_cycle.discard(req_id)
             logger.warning(
                 "[Coordinator stage-%s] Request %s timed out waiting for input (waited > %.0fs)",
                 self._stage_id,
@@ -377,6 +401,21 @@ class OmniSchedulingCoordinator:
                 self.segment_finished_req_ids.add(req_id)
             if update.input_terminal:
                 self.input_terminal_req_ids.add(req_id)
+            if self.receives_chunks:
+                if update.replace_prompt:
+                    self._chunk_credits.pop(req_id, None)
+                    self._credited_in_cycle.discard(req_id)
+                    self.requests_with_ready_chunks.discard(req_id)
+                if update.segment_finished:
+                    self._chunk_credits.pop(req_id, None)
+                    self._credited_in_cycle.discard(req_id)
+                elif update.chunk_step_credits > 0:
+                    existing = self._chunk_credits.get(req_id, 0)
+                    if existing == 0 and req_id in self.requests_with_ready_chunks:
+                        existing = 1
+                    self._chunk_credits[req_id] = existing + update.chunk_step_credits
+                    self._credited_in_cycle.add(req_id)
+                    self.requests_with_ready_chunks.add(req_id)
             self._apply_scheduling_update(request, update)
 
     def _apply_scheduling_update(self, request: Request, update: SchedulingMetadataUpdate) -> None:
@@ -545,15 +584,27 @@ class OmniSchedulingCoordinator:
             # generation without registering another chunk receive.
             return True
 
+        if self._chunk_credits.get(req_id, 0) > 0:
+            return True
+
         return req_id in chunk_ready_req_ids or req_id in self.requests_with_ready_chunks
+
+    def _consume_chunk_ready(self, req_id: str) -> None:
+        credits = self._chunk_credits.get(req_id, 0)
+        if credits > 1:
+            self._chunk_credits[req_id] = credits - 1
+            self.requests_with_ready_chunks.add(req_id)
+            return
+        self._chunk_credits.pop(req_id, None)
+        self.requests_with_ready_chunks.discard(req_id)
 
     def _clear_chunk_ready(self, scheduler_output: Any) -> None:
         if scheduler_output.scheduled_new_reqs:
             for req_data in scheduler_output.scheduled_new_reqs:
                 req_id = getattr(req_data, "req_id", None)
                 if req_id is not None:
-                    self.requests_with_ready_chunks.discard(req_id)
+                    self._consume_chunk_ready(req_id)
 
         if scheduler_output.scheduled_cached_reqs:
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
-                self.requests_with_ready_chunks.discard(req_id)
+                self._consume_chunk_ready(req_id)

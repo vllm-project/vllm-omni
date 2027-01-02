@@ -467,3 +467,47 @@ def test_thinker_supported_async_chunk_speculation_reaches_model_loading(
     monkeypatch.setattr(outer_module, "init_vllm_registered_model", load_model)
     with pytest.raises(RuntimeError, match="reached weight loading"):
         outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+@pytest.mark.parametrize(
+    ("method", "model_stage", "async_chunk", "session_mode", "use_v2", "expected_early_prefill", "expected_duplex"),
+    [
+        pytest.param("dflash", "thinker", True, "turn", True, True, False, id="dflash-staged-async-turn"),
+        pytest.param("dflash", "thinker", True, "duplex", True, True, True, id="dflash-staged-async-duplex"),
+        pytest.param("dflash", "thinker", False, "turn", True, False, False, id="dflash-staged-sync-turn"),
+        pytest.param("dflash", None, True, "turn", True, False, False, id="dflash-nonstaged-async"),
+        pytest.param("ngram_gpu", "thinker", True, "turn", True, False, False, id="ngram-gpu-staged-async"),
+        pytest.param("ngram", "thinker", False, "turn", False, False, False, id="ngram-staged-sync"),
+        pytest.param(None, "thinker", True, "turn", True, False, False, id="no-spec-staged-async"),
+    ],
+)
+def test_thinker_early_prefill_sample_construction_gate(
+    monkeypatch,
+    method,
+    model_stage,
+    async_chunk,
+    session_mode,
+    use_v2,
+    expected_early_prefill,
+    expected_duplex,
+):
+    cfg = _config(stage=model_stage)
+    cfg.model_config.async_chunk = async_chunk
+    cfg.model_config.session_mode = session_mode
+    cfg.model_config.use_v2_model_runner = use_v2
+    cfg.scheduler_config.async_scheduling = False
+    cfg.speculative_config = None if method is None else _spec(method)
+
+    def load_model(**kwargs):
+        raise RuntimeError("reached weight loading")
+
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", load_model)
+    cls = outer_module.Qwen3OmniMoeForConditionalGeneration
+    model = cls.__new__(cls)
+    with pytest.raises(RuntimeError, match="reached weight loading"):
+        model.__init__(vllm_config=cfg)
+    assert getattr(model, "_early_prefill_sample", False) is expected_early_prefill
+    assert getattr(model, "early_duplex_sample", False) is expected_duplex
+    assert (
+        getattr(model, "_early_prefill_sample", getattr(model, "early_duplex_sample", False)) is expected_early_prefill
+    )

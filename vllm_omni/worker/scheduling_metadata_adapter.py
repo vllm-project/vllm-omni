@@ -57,13 +57,43 @@ class DefaultSchedulingMetadataAdapter:
                 tuple(self._flatten(prompt)) if prompt is not None else self._extract_prompt_token_ids(payload)
             )
         duplex_perf_chunk = parse_perf_chunk(meta.get("duplex_perf_chunk"))
-        if resize_prompt_to is None and prompt_token_ids is None and duplex_perf_chunk is None:
+        chunk_step_credits = self._extract_chunk_step_credits(meta, model_mode=model_mode)
+        if (
+            resize_prompt_to is None
+            and prompt_token_ids is None
+            and duplex_perf_chunk is None
+            and chunk_step_credits == 0
+        ):
             return None
         return SchedulingMetadataUpdate(
             prompt_token_ids=prompt_token_ids,
             resize_prompt_to=resize_prompt_to,
             duplex_perf_chunk=duplex_perf_chunk,
+            chunk_step_credits=chunk_step_credits,
         )
+
+    @staticmethod
+    def _unwrap_scalar(value: object) -> object:
+        item = getattr(value, "item", None)
+        if not callable(item):
+            return value
+        numel = getattr(value, "numel", None)
+        if callable(numel):
+            return item() if numel() == 1 else None
+        size = getattr(value, "size", None)
+        if isinstance(size, int):
+            return item() if size == 1 else None
+        return value
+
+    @classmethod
+    def _extract_chunk_step_credits(cls, meta: Mapping[str, object], *, model_mode: str) -> int:
+        if model_mode != "ar":
+            return 0
+        decode_span = cls._unwrap_scalar(meta.get("decode_span"))
+        if not bool(decode_span):
+            return 0
+        value = cls._unwrap_scalar(meta.get("committed_token_count"))
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
     @staticmethod
     def _extract_prompt_length(payload: Mapping[str, object], meta: Mapping[str, object]) -> int | None:

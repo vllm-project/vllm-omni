@@ -26,6 +26,9 @@ class SchedulingMetadataUpdate:
     segment_finished: bool = False
     replace_prompt: bool = False
     skip_generation: bool = False
+    # Number of downstream AR steps funded by a newly received multi-token
+    # committed text span (0 keeps the default single-step readiness behavior).
+    chunk_step_credits: int = 0
 
 
 @dataclass
