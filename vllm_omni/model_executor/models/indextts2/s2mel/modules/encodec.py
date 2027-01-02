@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -37,9 +37,17 @@ def get_extra_padding_for_conv1d(x: torch.Tensor, kernel_size: int, stride: int,
 
 
 def pad1d(x: torch.Tensor, paddings: tuple[int, int], mode: str = "zero", value: float = 0.0):
+    """Pad the last dimension of ``x``.
+
+    When both paddings are zero, returns ``x`` itself without copying; callers
+    must treat the result as read-only and must not mutate it in place.
+    """
+
     length = x.shape[-1]
     padding_left, padding_right = paddings
     assert padding_left >= 0 and padding_right >= 0, (padding_left, padding_right)
+    if padding_left == 0 and padding_right == 0:
+        return x
     if mode == "reflect":
         max_pad = max(padding_left, padding_right)
         extra_pad = 0
