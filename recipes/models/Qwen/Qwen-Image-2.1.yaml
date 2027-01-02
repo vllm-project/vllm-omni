@@ -4,17 +4,17 @@ meta:
   provider: "Qwen"
   description: "Unified text-to-image and image-conditioned generation. A 7.1B single-stream DiT with block-causal attention and an exact cross-step prefix KV cache, paired with a Qwen3-VL-8B text encoder and a 16x RGBA autoencoder."
   date_added: 2026-09-19
-  date_updated: 2026-09-19
+  date_updated: 2026-12-31
   tasks:
     - omni
   performance_headline: "One 7.1B DiT serves both text-to-image and editing; the prefix KV cache turns the text and reference-image portion of the sequence into a one-time cost instead of a per-step one"
   related_recipes:
     - Qwen/Qwen-Image
-  # Tri-state and fail-open: absent would mean "assumed to work everywhere",
-  # which claims more than leaving it out appears to. gb300 is the one profile
-  # with an end-to-end run behind it.
   hardware:
     gb300: verified
+    bw1100_144gb: verified
+  default_variant:
+    bw1100_144gb: fp8_hcu
   default_hardware: gb300
 
 model:
@@ -106,6 +106,58 @@ variants:
     precision: bf16
     vram_minimum_gb: 40
     description: "Checkpoint precision. 33.1 GB of weights. Measured 34.0 GB peak on one GB300 at 1024x1024 with --vae-use-tiling (40 steps, CFG off); the contributors report ~40 GB on GB200. Sized by the repo formula (ceil(33.1 GB x 1.2) = 40), which the 34.0 GB measurement sits under."
+  fp8_hcu:
+    min_vllm_version: "0.33.0"
+    label: "FP8 W8A8 (HYGON)"
+    precision: fp8
+    supported_hardware: [bw1100_144gb]
+    supported_frontends: [python]
+    # Online FP8 starts from the same checkpoint. Use a conservative
+    # weight estimate of ceil(33.1 GB x 1.2) = 40 GB before quantization.
+    vram_minimum_gb: 40
+    tp: 1
+    description: "Quantize selected DiT projections from the BF16 checkpoint at load time. Weights use per-channel FP8 and activations use per-token FP8."
+    hardware_overrides:
+      bw1100_144gb:
+        docker_image: "harbor.sourcefind.cn:5443/hcu/admin/base/custom:vllm-omni0.33.0rc1-ubuntu22.04-dtk2610-py3.12-20261222-1804-qwen-image21"
+        docker_entrypoint: "vllm"
+        docker_serve_command: "serve"
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.33.0"
+            note: "Hygon DTK 2610 image with vLLM 0.33.0 and vLLM-Omni 0.33.0rc1."
+        extra_env:
+          VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+          QWEN_IMAGE21_QK_ROPE_PACK: "1"
+          QWEN_IMAGE21_FUSED_SILU_MUL: "1"
+          QWEN_IMAGE21_FUSED_RESIDUAL: "1"
+          QWEN_IMAGE21_FUSED_LAYERNORM_SCALE: "1"
+          QWEN_IMAGE21_SDPA_PIECEWISE: "1"
+        extra_args:
+          - "--dtype"
+          - "bfloat16"
+          - "--diffusion-attention-backend"
+          - "TORCH_SDPA"
+          - "--enforce-eager"
+          - "--no-enable-cuda-graph-decode"
+          - "--step-execution"
+          - "--max-num-seqs"
+          - "1"
+          - "--num-gpus"
+          - "1"
+          - "--tensor-parallel-size"
+          - "1"
+          - "--usp"
+          - "1"
+          - "--ring"
+          - "1"
+          - "--cfg-parallel-size"
+          - "1"
+          - "--vae-patch-parallel-size"
+          - "1"
+          - "--diffusion-quantization-config"
+          - '{"transformer":{"method":"fp8","weight_scheme":"per_channel_hygon_qwen_image_21"}}'
   fp8:
     precision: fp8
     vram_minimum_gb: 40
@@ -118,6 +170,14 @@ compatible_strategies:
   - single_node_tp
 
 hardware_overrides: {}
+
+notes:
+  - title: "Hygon FP8 runtime requirement"
+    when: { hardware: [bw1100_144gb], variants: [fp8_hcu] }
+    body: |
+      Use a Hygon build that implements `per_channel_hygon_qwen_image_21`.
+      Load the original BF16 checkpoint. The runtime quantizes selected
+      transformer layers and keeps the text encoder in its original precision.
 
 strategy_overrides: {}
 
@@ -169,6 +229,16 @@ guide: |
   uv venv --python 3.12 --seed && source .venv/bin/activate
   uv pip install vllm==0.33.0 --torch-backend=cu130 && uv pip install -e .
   ```
+
+  ## Hygon BW1100 144 GB
+
+  The tested container image is:
+
+  `harbor.sourcefind.cn:5443/hcu/admin/base/custom:vllm-omni0.33.0rc1-ubuntu22.04-dtk2610-py3.12-20261222-1804-qwen-image21`
+
+  On one BW1100 144 GB HCU, the FP8 W8A8 (HYGON) variant uses the Hygon
+  DTK image above to quantize selected DiT layers at load time. It runs
+  PyTorch SDPA in eager mode. Set `HIP_VISIBLE_DEVICES` to the HCU index.
 
   ## Offline inference
 
@@ -350,7 +420,7 @@ guide: |
     no such limit. Base64 inside a form field only suits small images.
   - `/v1/chat/completions` with `image_url` content parts works too, and returns
     the picture at `.choices[0].message.content[0].image_url.url`.
-  - NVIDIA GPUs only.
+  - Supported hardware includes NVIDIA GPUs and the Hygon BW1100 144 GB HCU (FP8 W8A8).
   - VAE tiling (`--vae-use-tiling`) decodes in 512px tiles at 384px stride, halving
     on CUDA OOM down to 128px; tile sizes are not exposed as engine arguments.
 
