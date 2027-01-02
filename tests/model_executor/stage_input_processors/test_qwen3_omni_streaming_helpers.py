@@ -837,11 +837,20 @@ def test_qwen3_tts_code2wav_forward_decodes_connector_payload() -> None:
     assert torch.equal(out.multimodal_outputs["model_outputs"][0], torch.tensor([3.0, 7.0]))
 
 
-def test_qwen3_tts_codec_filter_and_crop_edge_cases() -> None:
+@pytest.mark.parametrize(
+    ("token_ids", "expected_frames"),
+    [
+        pytest.param([200, 300, 400, 2150], 3, id="eos"),
+        pytest.param([10, 200, 300, 400], 4, id="length-limit"),
+        pytest.param([300, 2150, 400], 2, id="nonterminal-eos"),
+        pytest.param([300, 2150, 400, 2150], 2, id="repeated-eos"),
+    ],
+)
+def test_qwen3_tts_codec_filter_and_crop_edge_cases(token_ids: list[int], expected_frames: int) -> None:
     """Regression gate for codec filter + seq_len crop on both token_only and full_payload.
 
     Mixes valid / all-zero / negative / >=_CODEBOOK_SIZE rows.  Asserts:
-    - Token-only placeholder length matches Q * (#kept rows after crop).
+    - Token-only emits one zero placeholder per retained codec ID.
     - Full-payload codes.audio matches the exact codebook-major flatten
       of the kept-and-cropped rows.
 
@@ -873,7 +882,6 @@ def test_qwen3_tts_codec_filter_and_crop_edge_cases() -> None:
     kept = [audio_rows[i] for i in (0, 4, 5, 6)]  # 4 rows after filter
 
     # === token_only path ===
-    # cumulative_token_ids of length 4 -> seq_len = 3 -> crop kept[-3:] = rows {4, 5, 6}
     class _Out:
         def __init__(self, ctids, mm):
             self.cumulative_token_ids = ctids
@@ -885,24 +893,21 @@ def test_qwen3_tts_codec_filter_and_crop_edge_cases() -> None:
             self.finished = True
 
     mm = {"codes": {"audio": audio}, "meta": {}}
-    src = [_Wrap(ctids=[1, 2, 3, 4], mm=mm)]
+    src = [_Wrap(ctids=token_ids, mm=mm)]
     out = talker2code2wav_token_only(src, prompt=None)
     assert len(out) == 1
-    # No ref_code -> ref_frames = 0; expected prompt_len = Q * (#kept-after-crop) = 4 * 3 = 12
-    assert len(out[0]["prompt_token_ids"]) == Q * 3
+    assert out[0]["prompt_token_ids"] == [0] * (Q * expected_frames)
 
     # === full_payload path ===
     pooling_output = {"codes.audio": audio}
-    req = SimpleNamespace(output_token_ids=[1, 2, 3, 4])  # seq_len = 3
+    req = SimpleNamespace(output_token_ids=token_ids)
     payload = talker2code2wav_full_payload(None, pooling_output, req)
     assert payload is not None
-    # After filter + crop, kept rows = [row4, row5, row6] = [[200,2047,210,220],[300,310,320,330],[400,410,420,430]]
-    # Codebook-major flatten: transpose [3, Q] -> [Q, 3] -> reshape(-1)
-    cropped = torch.tensor(kept[-3:], dtype=torch.long)
+    cropped = torch.tensor(kept[-expected_frames:], dtype=torch.long)
     expected = cropped.transpose(0, 1).reshape(-1)
     assert torch.equal(payload["codes"]["audio"], expected)
-    # Sanity: confirm the boundary-valid 2047 survived (codex P2 #3 regression guard).
-    assert _CODEBOOK_SIZE - 1 in payload["codes"]["audio"].tolist()
+    # The boundary-valid 2047 is in the third row from the end.
+    assert (_CODEBOOK_SIZE - 1 in payload["codes"]["audio"].tolist()) == (expected_frames >= 3)
     # Sanity: confirm no negative or >=_CODEBOOK_SIZE codec id leaked through.
     assert bool(((payload["codes"]["audio"] >= 0) & (payload["codes"]["audio"] < _CODEBOOK_SIZE)).all())
 

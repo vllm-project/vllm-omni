@@ -5,7 +5,7 @@
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
@@ -613,8 +613,8 @@ _CODEBOOK_SIZE = 2048
 _NUM_QUANTIZERS_DEFAULT = 16
 
 
-def _filter_audio_codes_qwen3_tts(audio_codes: torch.Tensor) -> torch.Tensor:
-    """Filter zero-padded, out-of-range, and negative-padded codec frames."""
+def _filter_audio_codes_qwen3_tts(audio_codes: torch.Tensor, token_ids: Sequence[int] = ()) -> torch.Tensor:
+    """Filter invalid rows and keep the frames belonging to the generated tokens."""
     if not isinstance(audio_codes, torch.Tensor) or audio_codes.numel() == 0:
         return audio_codes
     if audio_codes.ndim != 2:
@@ -622,7 +622,12 @@ def _filter_audio_codes_qwen3_tts(audio_codes: torch.Tensor) -> torch.Tensor:
     valid_mask = (
         (audio_codes >= 0).all(dim=1) & audio_codes.any(dim=1) & (audio_codes.max(dim=1).values < _CODEBOOK_SIZE)
     )
-    return audio_codes[valid_mask]
+    audio_codes = audio_codes[valid_mask]
+    # With ignore_eos=True, special tokens can appear between codec frames.
+    num_frames = sum(0 <= token_id < _CODEBOOK_SIZE for token_id in token_ids)
+    if 0 < num_frames < audio_codes.shape[0]:
+        return audio_codes[-num_frames:]
+    return audio_codes
 
 
 def _coerce_ref_code_len(raw) -> int:
@@ -679,15 +684,11 @@ def talker2code2wav_token_only(
         mm = output.multimodal_output if hasattr(output, "multimodal_output") else None
         mm = mm if isinstance(mm, dict) else {}
         mm_codes = mm.get("codes", {}) if isinstance(mm, dict) else {}
-        token_ids = getattr(output, "cumulative_token_ids", []) or []
-        seq_len = max(len(token_ids) - 1, 0)
 
         audio = mm_codes.get("audio") if isinstance(mm_codes, dict) else None
         if isinstance(audio, torch.Tensor) and audio.numel() > 0:
-            audio = audio.to(torch.long)
-            audio = _filter_audio_codes_qwen3_tts(audio)
-            if seq_len > 0 and audio.ndim == 2 and int(audio.shape[0]) > seq_len:
-                audio = audio[-seq_len:]
+            token_ids = getattr(output, "cumulative_token_ids", None) or ()
+            audio = _filter_audio_codes_qwen3_tts(audio.to(torch.long), token_ids)
             num_audio_frames = int(audio.shape[0]) if audio.ndim == 2 else 0
             num_quantizers = int(audio.shape[1]) if audio.ndim == 2 and audio.shape[1] > 0 else _NUM_QUANTIZERS_DEFAULT
         else:
@@ -730,7 +731,7 @@ def talker2code2wav_full_payload(
     Reads accumulated codec from `pooling_output["codes.audio"]` (CONCAT
     across steps via flatten_payload), latest `pooling_output["codes.ref"]`
     (prefill-emitted), and latest `pooling_output["meta.ref_code_len"]`.
-    Filters invalid frames, crops to seq_len, prepends ref, and flattens
+    Filters invalid frames, crops to the generated frame count, prepends ref, and flattens
     codebook-major for code2wav consumption.
     """
     del transfer_manager
@@ -758,8 +759,8 @@ def talker2code2wav_full_payload(
             rid,
         )
         return _qwen3_tts_degenerate_finished_payload()
-    audio = audio.to(torch.long)
-    audio = _filter_audio_codes_qwen3_tts(audio)
+    token_ids = getattr(request, "output_token_ids", None) or ()
+    audio = _filter_audio_codes_qwen3_tts(audio.to(torch.long), token_ids)
     if audio.numel() == 0:
         logger.warning(
             "qwen3_tts.talker2code2wav_full_payload: audio empty after codec "
@@ -767,11 +768,6 @@ def talker2code2wav_full_payload(
             rid,
         )
         return _qwen3_tts_degenerate_finished_payload()
-
-    output_token_ids = list(getattr(request, "output_token_ids", None) or [])
-    seq_len = max(len(output_token_ids) - 1, 0)
-    if seq_len > 0 and audio.ndim == 2 and int(audio.shape[0]) > seq_len:
-        audio = audio[-seq_len:]
 
     num_quantizers = int(audio.shape[1]) if audio.ndim == 2 and audio.shape[1] > 0 else _NUM_QUANTIZERS_DEFAULT
 
