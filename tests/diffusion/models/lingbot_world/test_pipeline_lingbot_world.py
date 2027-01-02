@@ -919,6 +919,29 @@ def test_sp2_fast_path_rejects_incompatible_deployments(override, error) -> None
         _pipeline(lingbot_pipeline, od_config=config)
 
 
+@pytest.mark.parametrize(("tensor_parallel_size", "ulysses_degree"), [(1, 2), (2, 1)])
+def test_worldkv_conflict_reports_parallel_sizes_before_loading(tensor_parallel_size, ulysses_degree):
+    config = _ulysses_config(ulysses_degree)
+    config.parallel_config.tensor_parallel_size = tensor_parallel_size
+    config.model_config["worldkv"] = {}
+    with pytest.raises(ValueError) as exc_info:
+        _pipeline(lingbot_pipeline, od_config=config)
+    assert str(exc_info.value) == (
+        "worldkv currently requires single-rank attention, got "
+        f"tensor_parallel_size={tensor_parallel_size}, ulysses_degree={ulysses_degree}."
+    )
+    assert lingbot_pipeline._loader_state.prefetch_calls == []
+
+
+@pytest.mark.parametrize("fast_path", ["lingbot_sp_fast_path", "lingbot_sp2_fast_path"])
+def test_incompatible_profile_fails_before_loading(fast_path):
+    config = _ulysses_config(2)
+    config.model_config.update({fast_path: True, "lingbot_vae_spatial_sharding": False})
+    with pytest.raises(ValueError, match="lingbot_vae_spatial_sharding"):
+        _pipeline(lingbot_pipeline, od_config=config)
+    assert lingbot_pipeline._loader_state.prefetch_calls == []
+
+
 def test_sp2_fast_path_rejects_static_lora() -> None:
     config = _od_config(lora_path="adapter")
     config.model_config["lingbot_sp_fast_path"] = True
