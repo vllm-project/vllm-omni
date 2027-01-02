@@ -628,6 +628,29 @@ class TestFlux2Extractor(BaseExtractorTest):
             )
 
 
+@pytest.fixture
+def enable_cpu_dlo(monkeypatch):
+    from tests.diffusion.offloader.helpers import patch_offload_runtime
+    from vllm_omni.diffusion.offloader import DistributedLayerwiseOffloadBackend, OffloadConfig, OffloadStrategy
+    from vllm_omni.platforms import current_omni_platform
+
+    patch_offload_runtime(monkeypatch, current_omni_platform, synchronize=True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE, pin_cpu_memory=False),
+        torch.device("cpu"),
+    )
+
+    def enable(transformer: nn.Module) -> DistributedLayerwiseOffloadBackend:
+        pipeline = nn.Module()
+        pipeline.transformer = transformer
+        backend.enable(pipeline)
+        return backend
+
+    yield enable
+    backend.disable()
+
+
 @pytest.mark.cpu
 class TestFluxExtractor(BaseExtractorTest):
     """Test extract_flux_context function."""
@@ -713,6 +736,19 @@ class TestFluxExtractor(BaseExtractorTest):
 
         batch_size, img_seq_len, _ = sample_inputs["hidden_states"].shape
         assert context.modulated_input.shape == (batch_size, img_seq_len, flux_module.inner_dim)
+
+    @torch.no_grad()
+    def test_modulated_input_with_distributed_layerwise_offload(self, flux_module, sample_inputs, enable_cpu_dlo):
+        first, second = flux_module.transformer_blocks
+        first.norm1.linear.weight.fill_(0.02)
+        first.norm1.linear.bias.zero_()
+        expected = extract_flux_context(flux_module, **sample_inputs).modulated_input
+
+        enable_cpu_dlo(flux_module)
+        assert first.norm1.linear.weight.numel() == 0
+        actual = extract_flux_context(flux_module, **sample_inputs).modulated_input
+        torch.testing.assert_close(actual, expected)
+        assert second.norm1.linear.weight.numel() == 0
 
     def test_run_transformer_blocks_callable(self, flux_module, sample_inputs):
         """Test that run_transformer_blocks is callable."""
@@ -972,6 +1008,139 @@ class TestMiniMaxH3Extractor(BaseExtractorTest):
 
         seq_len = sample_inputs["x"].shape[1]
         assert context.modulated_input.shape == (seq_len, minimax_h3_module.hidden_size)
+
+    @torch.no_grad()
+    def test_teacache_with_distributed_layerwise_offload(
+        self, minimax_h3_module, sample_inputs, enable_cpu_dlo, mocker
+    ):
+        """The statistic needs both AdaLN and RMSNorm before the first block runs."""
+        from copy import deepcopy
+
+        from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
+        from vllm_omni.diffusion.offloader.tensor_utils import is_materialized_tensor
+
+        first = minimax_h3_module.blocks[0]
+        minimax_h3_module.blocks.append(deepcopy(first))
+        expected = extract_minimax_h3_context(minimax_h3_module, **sample_inputs)
+        expected_output = expected.postprocess(expected.run_transformer_blocks()[0])
+
+        backend = enable_cpu_dlo(minimax_h3_module)
+        assert not is_materialized_tensor(first.norm1.weight)
+        assert not is_materialized_tensor(first.adaln_proj.linear.weight)
+        hook = TeaCacheHook(TeaCacheConfig(transformer_type="MiniMaxH3DiTModel", coefficients=[0.0] * 5))
+        hook.initialize_hook(minimax_h3_module)
+        output = hook.new_forward(minimax_h3_module, **sample_inputs)
+        torch.testing.assert_close(output, expected_output)
+        state = hook.state_manager.get_state()
+        torch.testing.assert_close(state.previous_modulated_input, expected.modulated_input)
+
+        for group in backend._all_hook_groups:
+            for offload_hook in group:
+                offload_hook.offload_layer()
+        forward = mocker.spy(first, "forward")
+        hook.new_forward(minimax_h3_module, **sample_inputs)
+        forward.assert_not_called()
+        torch.testing.assert_close(state.previous_modulated_input, expected.modulated_input)
+        assert not is_materialized_tensor(minimax_h3_module.blocks[1].norm1.weight)
+
+    @pytest.mark.parametrize(
+        ("case", "expected_reads"),
+        [("schedule", 2), ("one_group", 3), ("hook", 4), ("lora", 4), ("peer", 4), ("disabled", 4)],
+    )
+    def test_h3_dlo_modulation_schedule(
+        self, minimax_h3_module, sample_inputs, enable_cpu_dlo, mocker, case, expected_reads
+    ):
+        """Cold slots on both paths must preserve every statistic and the final video/audio rows."""
+        from copy import deepcopy
+
+        from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
+        from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch, minimax_h3_denoise_loop
+        from vllm_omni.diffusion.offloader import DistributedLayerwiseOffloadHook
+
+        model = minimax_h3_module
+        first = model.blocks[0]
+        model.blocks.append(deepcopy(first))
+        packed = {
+            "seq_len": 8,
+            "img_pos": torch.tensor([2, 3]),
+            "audio_pos": torch.tensor([4, 5]),
+            "text_pos": torch.tensor([0, 1]),
+            "update_mask": torch.tensor([False, True]),
+            "audio_update_mask": torch.tensor([True, False]),
+            "cu_seqlens": torch.tensor([0, 8]),
+            "img_position_ids": sample_inputs["img_position_ids"][0],
+            "latent_grid": torch.tensor([1, 1, 2]),
+            "video_row_start": 2,
+        }
+        device = torch.device("cpu")
+        branch = MiniMaxH3DenoiseBranch(
+            packed=packed,
+            text_embeddings=sample_inputs["prompt_embeds"],
+            token_tags=sample_inputs["token_tags"],
+            device=device,
+        )
+        branch.x_base = torch.zeros_like(sample_inputs["x"])
+        branch.audio_x_base = torch.zeros_like(sample_inputs["audio_x"])
+        config = TeaCacheConfig(
+            transformer_type="MiniMaxH3DiTModel", rel_l1_thresh=0.15, coefficients=[0.0, 0.0, 0.0, 0.0, 0.1]
+        )
+        apply_teacache_hook(model, config)
+        tea = model._hook_registry.get_hook(TeaCacheHook._HOOK_NAME)
+        if case == "hook":
+            first.adaln_proj.register_forward_hook(lambda *_: None)
+        if case == "lora":
+            from vllm.lora.layers import BaseLayerWithLoRA
+
+            class WrappedProjection(BaseLayerWithLoRA):
+                def __init__(self, base_layer):
+                    nn.Module.__init__(self)
+                    self.base_layer = base_layer
+
+                def forward(self, x):
+                    return self.base_layer(x)
+
+            model.time_embedder.proj_in = WrappedProjection(model.time_embedder.proj_in)
+        if case == "disabled":
+            model.adaln_cache.max_bytes = 0
+        if case == "one_group":
+            model.adaln_cache.max_bytes = 4 * 3 * 2 * model.hidden_size * torch.bfloat16.itemsize
+
+        def run(backend=None):
+            tea.reset_state(model)
+            stats = []
+
+            def finish_step(*_):
+                stats.append(tea.state_manager.get_state().previous_modulated_input)
+                if backend is not None:
+                    for group in backend._all_hook_groups:
+                        for hook in group:
+                            hook.offload_layer()
+
+            output = minimax_h3_denoise_loop(
+                model=model,
+                positive=branch,
+                initial_video_rows=sample_inputs["x"][0, 2:4],
+                initial_audio_rows=sample_inputs["audio_x"][0, 4:6],
+                keyframe_cond_rows=sample_inputs["x"][0, 2:3],
+                audio_ref_rows=sample_inputs["audio_x"][0, 5:6],
+                sigmas_video=[1.0, 0.8, 0.55, 0.01, 0.0],
+                sigmas_audio=[1.0, 0.65, 0.55, 0.2, 0.0],
+                imgvid_cond_noise_aug_for_inference=0.9,
+                update_progress=finish_step,
+                device=device,
+            )
+            assert "teacache_modulation" not in branch.static_kwargs
+            return stats, output
+
+        expected = run()
+        backend = enable_cpu_dlo(model)
+        dlo = first._hook_registry.get_hook(DistributedLayerwiseOffloadHook._HOOK_NAME)
+        if case == "peer":
+            mocker.patch.object(dlo, "any_rank_needs_weights", return_value=True)
+        read = mocker.spy(dlo, "prepare_for_direct_read")
+        actual = run(backend)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        assert read.call_count == expected_reads
 
     def test_run_transformer_blocks_callable(self, minimax_h3_module, sample_inputs):
         """Test that run_transformer_blocks is callable."""
