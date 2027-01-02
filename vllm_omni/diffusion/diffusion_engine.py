@@ -49,7 +49,7 @@ from vllm_omni.diffusion.io_support import (
     supports_multimodal_input,
 )
 from vllm_omni.diffusion.mixfusion.setup import validate_mixfusion_config
-from vllm_omni.diffusion.models.interface import supports_step_execution
+from vllm_omni.diffusion.models.interface import prefers_request_streaming, supports_step_execution
 from vllm_omni.diffusion.output_formatter import (
     format_diffusion_outputs,
     format_empty_diffusion_outputs,
@@ -395,11 +395,13 @@ class DiffusionEngine:
             od_config.step_execution = True
             self.step_execution = True
         if od_config.streaming_output and not self.step_execution:
-            if supports_step_execution(resolve_pipeline_cls(od_config)):
+            pipeline_cls = resolve_pipeline_cls(od_config)
+            prefer_request = prefers_request_streaming(pipeline_cls, od_config)
+            if supports_step_execution(pipeline_cls) and not prefer_request:
                 logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
                 od_config.step_execution = True
                 self.step_execution = True
-            else:
+            elif not prefer_request:
                 # Request-only pipelines keep Request execution. Intermediate
                 # CHUNK_READY media requires the pipeline to bind the request
                 # chunk emitter (CausVid today); otherwise the client only sees
@@ -2281,6 +2283,11 @@ class DiffusionEngine:
             if self._closed:
                 raise self._closed_error()
             if method == "submit_interaction":
+                if getattr(self, "execution_mode", None) == DiffusionExecutionMode.REQUEST_BATCH and not isinstance(
+                    getattr(self, "scheduler", None), StepScheduler
+                ):
+                    task.future.set_exception(ValueError("submit_interaction requires step execution"))
+                    return task
                 request_id = args[0] if args else (kwargs or {})["request_id"]
                 task.interaction_state = self.scheduler.get_request_state(request_id)
                 if task.interaction_state is None:

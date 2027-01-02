@@ -1,4 +1,4 @@
-# Vidu S3 on Ascend 910B4
+# Vidu S3 on Ascend
 
 ## Summary
 
@@ -203,6 +203,110 @@ audio, and prompt. Set `num_frames=241`, `seed=42`, and
 `backbone_resolution="512"`. Time `omni.generate` after engine startup and
 validate the completed MP4 with both commands above. The resulting
 768 × 1376 video has 241 frames at 24 fps and 48 kHz AAC.
+
+## Eight-NPU Avatar Mini streaming (experimental)
+
+Run a single 721-frame Avatar Mini INT8 session over `/v1/realtime/video` by
+enabling `model_config.stage_parallel` on top of the shared
+[`vidu_s3_mini_realtime.yaml`](../../vllm_omni/deploy/vidu_s3_mini_realtime.yaml)
+deployment configuration. Ranks 0–3 run the Refiner and LightVAE while
+ranks 4–7 run the Backbone for the next window; rank 0 encodes the portrait
+once, shares the low-resolution latent across all ranks, and sends the
+high-resolution reference only to the Refiner group. The Backbone leader
+applies the Refiner's FP32 latent upscaler before handing each window to the
+Refiner. Stage assignment preserves the platform settings for projections and
+attention.
+
+This profile runs with `step_execution: false`, so playback feedback
+(`output_ack`) and mid-stream `session.interaction` prompt updates are not
+supported; submit the full prompt timeline in `session.start` and send
+`session.stop` to cancel an active session.
+
+### Preparation
+
+Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)
+to expose all eight Ascend NPUs (`0`–`7`) to the Ascend container with `av`,
+`soundfile`, `websockets`, and `ffmpeg`/`ffprobe` available. Review the
+[Vidu S3 Community Model License](../../vllm_omni/diffusion/models/vidu_s3/LICENSE.model.txt),
+accept the Gemma terms for `google/t5gemma-9b-9b-prefixlm-it`, and authenticate
+with `hf auth login`, then download the Avatar Mini INT8 snapshot and official
+sample inputs into local directories:
+
+```bash
+export VIDU_MODEL="$PWD/vidu-s3"
+export VIDU_ASSETS="$PWD/vidu-s3-assets"
+mkdir -p "$VIDU_MODEL" "$VIDU_ASSETS"
+
+hf download GensPI/Vidu-S3 --local-dir "$VIDU_MODEL" \
+  --include 'model_index.json' 'lightvae/*' 'avatar-mini/backbone/quantized/*' \
+  'refiner/avatar/quantized/*' 'audio_vae/*'
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$VIDU_MODEL/local/video_vae"
+hf download google/t5gemma-9b-9b-prefixlm-it --local-dir "$VIDU_MODEL/local/text_encoder"
+hf download facebook/wav2vec2-base-960h --local-dir "$VIDU_MODEL/local/wav2vec"
+
+for f in avatar_example_image.png avatar_example_audio.wav avatar_example_prompt.json; do
+  curl -fsSL "https://raw.githubusercontent.com/shengshu-ai/Vidu-S3/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets/$f" \
+    -o "$VIDU_ASSETS/$f"
+done
+```
+
+### Start the server
+
+Expose eight Ascend NPUs and opt into eight-device stage-parallel streaming via
+`--stage-overrides` and `--default-sampling-params` while keeping
+`vllm_omni/deploy/vidu_s3_mini_realtime.yaml`'s single-device step-mode default
+unchanged:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 vllm serve "$VIDU_MODEL" --omni \
+  --served-model-name vidu-s3-mini --host 127.0.0.1 --port 8000 \
+  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml \
+  --default-sampling-params '{"0": {"streaming_max_output_bytes": 268435456}}' \
+  --stage-overrides '{"0": {"devices": "0,1,2,3,4,5,6,7", "ulysses_degree": 8, "engine_backend": "default", "step_execution": false, "model_config": {"stage_parallel": true, "text_encoder_device": "npu:0", "dac_device": "npu:0", "keep_models_resident": true}}}' \
+  --allowed-local-media-path "$VIDU_ASSETS"
+```
+
+Set `model_config.dac_device` to `"cpu"` to reserve accelerator memory or omit
+the key to use the platform default; an accelerator memory failure retries DAC
+encoding on CPU. The `--default-sampling-params` override reserves 256 MiB for
+unread decoded chunks buffered inside the diffusion engine stream before
+handoff to the WebSocket encoder loop (admission checks two in-flight windows,
+about 76 MiB at preset `512`).
+
+### Send and verify a WebSocket stream
+
+In a second terminal with `VIDU_ASSETS` exported, stream the 721-frame Avatar
+session and inspect the saved MP4:
+
+```bash
+python3 examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --host 127.0.0.1 --port 8000 --model vidu-s3-mini \
+  --prompt "$(cat "$VIDU_ASSETS/avatar_example_prompt.json")" \
+  --num-frames 721 --fps 24 --seed 42 \
+  --extra-params "{\"image_path\":\"$VIDU_ASSETS/avatar_example_image.png\",\"audio_path\":\"$VIDU_ASSETS/avatar_example_audio.wav\",\"backbone_resolution\":\"384\",\"video_codec_options\":{\"preset\":\"ultrafast\",\"tune\":\"zerolatency\",\"threads\":\"4\"}}" \
+  --output avatar.mp4
+ffprobe -v error -count_frames -show_streams avatar.mp4
+```
+
+For the official portrait, preset `384` outputs 576 × 1024 and preset `512`
+outputs 768 × 1376. For warm measurements, run one warmup request before
+timing subsequent runs and divide wall time (`session.start` to `session.done`)
+by `721 / 24` to compute RTF.
+
+### Benchmark results
+
+Validated on **8 × Ascend 910B2C (64 GiB HBM each)** with Avatar Mini INT8,
+721 frames at 24 fps, seed 42, and the official portrait, audio, and prompt
+timeline (3 warm repeats after 1 warmup request). Verify memory capacity for
+the resident stage models on your target Ascend devices before deployment.
+
+| Backbone preset | Output size | Warm E2E median | Throughput | RTF | First A/V | Gap p95 | Realtime |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `384` | 576 × 1024 | 22.201 s | 32.48 fps | 0.7390 | 1.086 s | 406.6 ms | Yes |
+| `512` | 768 × 1376 | 39.049 s | 18.46 fps | 1.2998 | 1.986 s | — | No |
+
+Decoded audio PCM is bit-identical to Ulysses 8; decoded video is
+non-pixel-identical vs Ulysses 8 due to 4+4 sharding.
 
 ## Streaming on Ascend 950DT (A5)
 

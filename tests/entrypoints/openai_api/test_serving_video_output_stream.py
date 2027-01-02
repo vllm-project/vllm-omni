@@ -840,7 +840,8 @@ class TestStreamingVideoOutputWebSocket:
             assert ws.receive_json()["stopped"] is False
         engine.abort.assert_not_called()
 
-    def test_streaming_session_emits_final_encoder_delta_before_done(self, mocker: MockerFixture):
+    @pytest.mark.parametrize("empty_terminal", [False, True])
+    def test_streaming_session_emits_final_encoder_delta_before_done(self, mocker: MockerFixture, empty_terminal):
         """A non-empty encoder close delta is delivered as the final binary chunk."""
 
         async def mock_generate(*_args, **_kwargs):
@@ -848,8 +849,10 @@ class TestStreamingVideoOutputWebSocket:
                 request_id="req-ws",
                 images=[_fake_video_frames(2)],
                 final_output_type="image",
-                finished=True,
+                finished=not empty_terminal,
             )
+            if empty_terminal:
+                yield OmniRequestOutput.from_diffusion(request_id="req-ws", images=[], finished=True)
 
         app, _handler, engine_client = _build_test_app(
             mocker=mocker,
@@ -876,6 +879,99 @@ class TestStreamingVideoOutputWebSocket:
                 assert done["stopped"] is False
 
         engine_client.abort.assert_not_called()
+
+    @pytest.mark.parametrize("config_attr", ["diffusion_config", "engine_args"])
+    def test_request_mode_stage_parallel_rejects_interaction_and_allows_stop(self, mocker: MockerFixture, config_attr):
+        """Request-mode stage-parallel rejects session.interaction before ack and keeps session.stop working."""
+        release_second = asyncio.Event()
+
+        async def mock_generate(*_args, **_kwargs):
+            yield OmniRequestOutput.from_diffusion(
+                request_id="req-ws",
+                images=[_fake_video_frames(2)],
+                final_output_type="image",
+                finished=False,
+            )
+            await release_second.wait()
+            yield OmniRequestOutput.from_diffusion(
+                request_id="req-ws",
+                images=[_fake_video_frames(2)],
+                final_output_type="image",
+                finished=True,
+            )
+
+        stage_payload = {
+            "model_class_name": "ViduS3Pipeline",
+            "step_execution": False,
+            "streaming_output": True,
+            "model_config": {"model_variant": "avatar-mini", "stage_parallel": True},
+        }
+        stage_configs: list[object] = [
+            SimpleNamespace(
+                stage_type="diffusion",
+                final_output=True,
+                final_output_type="video",
+                **{config_attr: stage_payload},
+            )
+        ]
+        app, handler, engine_client = _build_test_app(
+            mocker=mocker,
+            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
+            mock_generate=mock_generate,
+            stage_configs=stage_configs,
+        )
+        assert not handler._supports_live_interaction()
+        step_handler = OmniStreamingVideoOutputHandler(
+            engine_client=engine_client,
+            stage_configs=[
+                SimpleNamespace(
+                    stage_type="diffusion",
+                    **{config_attr: {**stage_payload, "step_execution": True, "model_config": {}}},
+                )
+            ],
+        )
+        assert step_handler._supports_live_interaction()
+        unknown_handler = OmniStreamingVideoOutputHandler(
+            engine_client=engine_client,
+            stage_configs=[
+                SimpleNamespace(
+                    stage_type="diffusion",
+                    **{config_attr: {"model_class_name": "UnknownMockPipeline"}},
+                )
+            ],
+        )
+        assert unknown_handler._supports_live_interaction()
+
+        async def abort_and_release(*_args, **_kwargs):
+            release_second.set()
+
+        engine_client.abort.side_effect = abort_and_release
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/realtime/video") as ws:
+                ws.send_json({"type": "session.start", "prompt": "A cat walking"})
+                assert ws.receive_json()["type"] == "video.start"
+                metadata, chunk = _receive_video_chunk(ws)
+                assert metadata["kind"] == "media" and chunk == b"mp4-chunk-0"
+
+                ws.send_json(
+                    {
+                        "type": "session.interaction",
+                        "interaction": {"event_id": "live-1", "event": {"prompt": "smile"}},
+                    }
+                )
+                err = ws.receive_json()
+                assert err["type"] == "error"
+                assert err["code"] == "interaction_unsupported"
+                assert err["event_id"] == "live-1"
+
+                ws.send_json({"type": "session.stop"})
+                done = ws.receive_json()
+                assert done["type"] == "session.done"
+                assert done["stopped"] is True
+
+        engine_client.submit_interaction_async.assert_not_awaited()
+        engine_client.abort.assert_awaited_once()
 
     def test_generation_error_output_returns_websocket_error(self, mocker: MockerFixture):
         """An erroneous OmniRequestOutput from generate is sent to the client as a WebSocket error."""

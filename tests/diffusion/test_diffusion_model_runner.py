@@ -2616,3 +2616,79 @@ def test_failed_tick_releases_pipeline_state_once_and_allows_id_reuse(monkeypatc
     result = runner.execute_stepwise(tick)[req.request_id]
     assert result.finished and result.result.error is None
     assert released == [req.request_id, req.request_id]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("unified", [False, True])
+@pytest.mark.parametrize("prefer_request", [False, True])
+def test_load_model_streaming_output_respects_prefers_request_streaming(monkeypatch, unified, prefer_request):
+    from vllm_omni.diffusion.weight_management import startup as startup_module
+
+    class _DualModePipeline(_FinalOnlyStepPipeline):
+        @classmethod
+        def prefers_request_streaming(cls, cfg) -> bool:
+            return cfg.model_config.get("stage_parallel") is True
+
+    class _DummyLoader:
+        def __init__(self, load_config, od_config=None):
+            del load_config, od_config
+
+        def load_model(self, **kwargs):
+            del kwargs
+            return _DualModePipeline()
+
+    class _DummyMemoryProfiler:
+        consumed_memory = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            del exc_type, exc, tb
+            return False
+
+    runner = object.__new__(DiffusionModelRunner)
+    runner.vllm_config = object()
+    runner.device = torch.device("cpu")
+    runner.pipeline = None
+    runner.cache_backend = None
+    runner.offload_backend = None
+    runner.weight_runtime = None
+    runner.od_config = SimpleNamespace(
+        step_execution=False,
+        streaming_output=True,
+        diffusion_use_graph=False,
+        enable_prompt_embed_cache=False,
+        prompt_embed_cache_size=32,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        enable_cpu_offload=False,
+        enable_layerwise_offload=False,
+        cache_backend=None,
+        cache_config={},
+        model_class_name="ViduS3Pipeline",
+        model_config={"stage_parallel": prefer_request},
+        enforce_eager=True,
+        diffusion_attention_schedule=None,
+    )
+    monkeypatch.setattr(
+        model_runner_module.current_omni_platform,
+        "init_diffusion_model_runner_runtime",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(model_runner_module, "DeviceMemoryProfiler", _DummyMemoryProfiler)
+    if unified:
+        handle = SimpleNamespace(model=_DualModePipeline(), mark_in_service=Mock())
+        monkeypatch.setattr(startup_module, "is_unified", lambda cfg: True)
+        monkeypatch.setattr(startup_module, "run_unified_startup", lambda ctx: handle)
+        monkeypatch.setattr(runner, "_install_runtime_services", lambda enable_pec, pec_size: None)
+    else:
+        monkeypatch.setattr(startup_module, "is_unified", lambda cfg: False)
+        monkeypatch.setattr(model_runner_module, "LoadConfig", lambda: object())
+        monkeypatch.setattr(model_runner_module, "DiffusersPipelineLoader", _DummyLoader)
+        monkeypatch.setattr(model_runner_module, "enable_offload_backend", lambda _cfg, pipe, device=None: (pipe, None))
+
+    DiffusionModelRunner.load_model(runner)
+    assert runner.od_config.step_execution is (not prefer_request)
+    if unified:
+        handle.mark_in_service.assert_called_once_with()

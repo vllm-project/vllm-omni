@@ -41,7 +41,13 @@ def empty_cache_between_requests() -> None:
 
 
 @contextmanager
-def sync_stage_errors(stage: str, cpu_group: dist.ProcessGroup, status_tensor: torch.Tensor) -> Iterator[None]:
+def sync_stage_errors(
+    stage: str,
+    cpu_group: dist.ProcessGroup,
+    status_tensor: torch.Tensor,
+    *,
+    fatal_collective_error: type[BaseException] | None = None,
+) -> Iterator[None]:
     """Agree on local-stage failures before entering the next collective."""
     status = 0
     message = ""
@@ -59,8 +65,13 @@ def sync_stage_errors(stage: str, cpu_group: dist.ProcessGroup, status_tensor: t
             message = f"{type(error).__name__}: {error}"
 
     status_tensor.fill_(status)
-    dist.all_reduce(status_tensor, op=dist.ReduceOp.MAX, group=cpu_group)
-    global_status = status_tensor.item()
+    try:
+        dist.all_reduce(status_tensor, op=dist.ReduceOp.MAX, group=cpu_group)
+        global_status = status_tensor.item()
+    except Exception as error:
+        if fatal_collective_error is not None:
+            raise fatal_collective_error(f"{stage} error synchronization failed") from error
+        raise
     if global_status == 2:
         detail = message if status == 2 else "another rank failed"
         raise RuntimeError(f"{stage} failed: {detail}")

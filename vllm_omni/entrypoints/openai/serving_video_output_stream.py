@@ -912,6 +912,59 @@ class OmniStreamingVideoOutputHandler:
         except Exception:
             logger.debug("Failed to abort streaming video request %s", request_id, exc_info=True)
 
+    def _supports_live_interaction(self) -> bool:
+        """Return whether the configured diffusion stage accepts mid-stream interactions."""
+        stage_configs = self._stage_configs or getattr(self._engine_client, "stage_configs", None)
+        if not stage_configs:
+            return True
+        from types import SimpleNamespace
+
+        from vllm_omni.diffusion.models.interface import prefers_request_streaming, supports_step_execution
+        from vllm_omni.diffusion.utils.pipeline_utils import resolve_pipeline_cls
+        from vllm_omni.entrypoints.openai.serving_video import _config_value, _stage_diffusion_model_class_name
+        from vllm_omni.entrypoints.openai.utils import get_stage_type, resolve_diffusion_od_config
+
+        resolved_od = resolve_diffusion_od_config(self._engine_client)
+        fallback_model_cls = getattr(resolved_od, "model_class_name", None)
+        if not isinstance(fallback_model_cls, str):
+            fallback_model_cls = None
+
+        for stage in stage_configs:
+            if get_stage_type(stage) != "diffusion":
+                continue
+            stage_cfg = _config_value(stage, "diffusion_config")
+            if stage_cfg is None:
+                stage_cfg = _config_value(stage, "engine_args")
+            if stage_cfg is None:
+                continue
+            if (
+                _config_value(stage_cfg, "step_execution") is True
+                or _config_value(stage_cfg, "enable_mixfusion") is True
+            ):
+                return True
+            if _config_value(stage_cfg, "streaming_output") is False:
+                return False
+            model_class_name = _stage_diffusion_model_class_name(stage) or fallback_model_cls
+            custom_pipeline_args = _config_value(stage_cfg, "custom_pipeline_args")
+            diffusion_load_format = _config_value(stage_cfg, "diffusion_load_format", "default")
+            if not model_class_name and custom_pipeline_args is None and diffusion_load_format != "diffusers":
+                continue
+            probe_config = SimpleNamespace(
+                model_class_name=model_class_name,
+                custom_pipeline_args=custom_pipeline_args,
+                diffusion_load_format=diffusion_load_format,
+                model_config=_config_value(stage_cfg, "model_config") or {},
+            )
+            try:
+                pipeline_cls = resolve_pipeline_cls(cast(Any, probe_config))
+            except (TypeError, ValueError):
+                continue
+            if pipeline_cls is None:
+                continue
+            if not supports_step_execution(pipeline_cls) or prefers_request_streaming(pipeline_cls, probe_config):
+                return False
+        return True
+
     async def _handle_interaction(
         self,
         websocket: WebSocketTransport,
@@ -943,6 +996,18 @@ class OmniStreamingVideoOutputHandler:
             await self._send_error(
                 websocket,
                 "session.interaction event_id must be a non-empty string of at most 128 characters",
+                send_lock=send_lock,
+                response_queue=response_queue,
+            )
+            return
+
+        if not self._supports_live_interaction():
+            await self._send_error(
+                websocket,
+                "Mid-stream session.interaction is not supported in request-mode streaming",
+                code="interaction_unsupported",
+                request_id=request_id,
+                event_id=event_id,
                 send_lock=send_lock,
                 response_queue=response_queue,
             )
@@ -1182,16 +1247,20 @@ class OmniStreamingVideoOutputHandler:
                 logger.exception("Failed to close streaming video encoder for %s", request_id)
                 raise
 
+        saw_frames = False
         try:
             async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
                 if result.error:
                     raise RuntimeError(str(result.error))
                 if proxy is not None:
                     proxy.engine_ready.set()
+                if result.finished and saw_frames and not result.images and not result.multimodal_output:
+                    continue
                 encoded_chunks = await loop.run_in_executor(
                     executor, lambda: list(self._encode_generation_result(result, request_id, encoder))
                 )
                 for chunk, metadata in encoded_chunks:
+                    saw_frames = saw_frames or metadata["num_frames"] > 0
                     if max_output_bytes is not None and len(chunk) > max_output_bytes:
                         raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
                     yield (chunk, metadata)

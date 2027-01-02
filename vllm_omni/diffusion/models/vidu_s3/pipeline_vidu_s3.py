@@ -54,11 +54,12 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, TypeVar
 
 import numpy as np
 import pybase64
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 from torch import nn
@@ -66,8 +67,11 @@ from transformers import AutoConfig, AutoTokenizer
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.config import set_current_diffusion_config
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
+from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device, sync_stage_errors
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
@@ -79,6 +83,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportImageInput,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.request_streaming import get_emit_chunk
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -110,6 +115,16 @@ from .conditioning import (
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
 from .layers import enable_fp8_linear, enable_sm90_int8, validate_online_mxfp8
+from .stage_parallel import (
+    DEFAULT_STAGE_RANKS,
+    StageParallelLayout,
+    avatar_stage_transport,
+    group_rank,
+    init_stage_groups,
+    resolve_stage_layout,
+)
+from .stage_parallel import stage_portrait as _run_stage_portrait
+from .stage_parallel import stream_avatar_stages as _run_stream_avatar_stages
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -140,6 +155,8 @@ SAMPLES_PER_FRAME = AUDIO_SAMPLE_RATE // VIDEO_FPS
 MAX_REALTIME_FRAMES = 1441
 AR_ENGINE = "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
 AR_KV_BRANCH = "vidu"
+ASCEND_STAGE_RANKS = DEFAULT_STAGE_RANKS
+_RankZeroResult = TypeVar("_RankZeroResult")
 
 # Reading a request's media can fail on the client's side: unreadable files, or
 # ffmpeg refusing a stream. Every rank must hear about it, so rank 0 turns these
@@ -186,11 +203,21 @@ class _ViduS3Rollout:
 # ---------------------------------------------------------------------------
 
 
-def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: str = "np") -> dict:
-    """Convert (mp4_bytes, sample_rate|None) to a standard DiffusionOutput payload."""
+def vidu_s3_post_process(
+    output: tuple[bytes, int | None] | tuple[torch.Tensor, torch.Tensor, int] | dict,
+    output_type: str = "np",
+) -> dict:
+    """Format the offline MP4 or a streamed video and audio window."""
     del output_type
     if isinstance(output, dict):
         return output
+    if len(output) == 3:
+        video, audio, audio_sample_rate = output
+        video_out = video.detach().cpu().contiguous().numpy() if isinstance(video, torch.Tensor) else video
+        return {
+            "payload": {"video": video_out, "audio": audio},
+            "metadata": {"video": {"fps": float(VIDEO_FPS)}, "audio": {"sample_rate": audio_sample_rate}},
+        }
     video_bytes, sample_rate = output
     result: dict = {"video": [video_bytes], "fps": VIDEO_FPS}
     if sample_rate is not None:
@@ -332,6 +359,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     supports_request_batch: ClassVar[bool] = False
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
+    supports_request_cancellation: ClassVar[bool] = True
+    ascend_avatar_stage_parallel: bool = False
+    stage_layout: StageParallelLayout | None = None
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
@@ -349,13 +379,22 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if getattr(self, option):
                 raise ValueError(f"model_config.{option} cannot be combined with stage_residency='cpu_offload'")
 
+    @classmethod
+    def prefers_request_streaming(cls, od_config: OmniDiffusionConfig) -> bool:
+        """Return whether ``od_config`` selects stage-parallel request streaming."""
+        return (getattr(od_config, "model_config", None) or {}).get("stage_parallel") is True
+
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
         super().__init__()
         self.od_config = od_config
-        validate_configuration(od_config)
-
         cfg = getattr(od_config, "model_config", None) or {}
+        stage_parallel = cfg.get("stage_parallel", False)
+        if not isinstance(stage_parallel, bool):
+            raise ValueError("model_config.stage_parallel must be a boolean")
+        self.ascend_avatar_stage_parallel = stage_parallel
+        validate_configuration(od_config, stage_parallel=self.ascend_avatar_stage_parallel)
+
         if "enable_a5_dac" in cfg:
             raise ValueError(
                 'model_config.enable_a5_dac was removed. Set dac_device="cpu" to keep DAC on CPU '
@@ -411,8 +450,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         )
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
-        validate_parallelism(od_config, self.variant)
+        validate_parallelism(od_config, self.variant, stage_parallel=self.ascend_avatar_stage_parallel)
 
+        self.avatar_backbone_group: dist.ProcessGroup | None = None
+        self.avatar_refiner_group: dist.ProcessGroup | None = None
+        self.avatar_transfer_group: dist.ProcessGroup | None = None
+        self.stage_layout: StageParallelLayout | None = None
+        if self.ascend_avatar_stage_parallel and self.device.type != "npu":
+            raise ValueError("Vidu S3 stage-parallel streaming requires an Ascend NPU")
         raw_dac_device = cfg.get("dac_device")
         if raw_dac_device is None:
             self.dac_device: torch.device | None = None
@@ -620,19 +665,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             speech_first,
         )
 
-    def ensure_loaded(self) -> None:
-        """Build the conditioning encoders (idempotent).
-
-        With TP every rank builds its T5Gemma shard, because the shards encode
-        together. Otherwise rank 0 alone builds T5Gemma; it alone builds the
-        Avatar audio encoders in either case, and :meth:`run` broadcasts their
-        outputs. The video stack (VAE, backbone, refiner) loads inside
-        :meth:`run`: per stage, or once when ``keep_models_resident`` holds.
-        """
-        if self.loaded:
-            return
-        self.checkpoint.validate()  # check shard files now that we need them
-        conditioning_rank = get_world_group().rank_in_group == 0
+    def _load_conditioning_models(self, group: GroupCoordinator) -> None:
+        conditioning_rank = group.rank_in_group == 0
 
         # ── text encoder (T5Gemma-9B, reuses vllm_omni t5_gemma_encoder) ──────
         if self.text_encoder_sharded or conditioning_rank:
@@ -655,6 +689,41 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.task == "avatar" and conditioning_rank:
             self._load_avatar_audio()
 
+    def ensure_loaded(self) -> None:
+        """Build the conditioning encoders (idempotent).
+
+        With TP every rank builds its T5Gemma shard, because the shards encode
+        together. Otherwise rank 0 alone builds T5Gemma; it alone builds the
+        Avatar audio encoders in either case, and :meth:`run` broadcasts their
+        outputs. The video stack (VAE, backbone, refiner) loads inside
+        :meth:`run`: per stage, or once when ``keep_models_resident`` holds.
+        """
+        if self.loaded:
+            return
+        group = get_world_group()
+        if self.ascend_avatar_stage_parallel:
+            status = torch.zeros((), dtype=torch.int32, device="cpu")
+            with sync_stage_errors(
+                "Vidu S3 checkpoint validation",
+                group.cpu_group,
+                status,
+                fatal_collective_error=DistributedExecutionError,
+            ):
+                self.checkpoint.validate()
+            with avatar_stage_transport():
+                self._init_avatar_groups(group)
+            with sync_stage_errors(
+                "Vidu S3 conditioning model load",
+                group.cpu_group,
+                status,
+                fatal_collective_error=DistributedExecutionError,
+            ):
+                self._load_conditioning_models(group)
+            self.loaded = True
+            return
+
+        self.checkpoint.validate()
+        self._load_conditioning_models(group)
         self.loaded = True
 
     def agree_on_residency(self, group) -> bool:
@@ -716,6 +785,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                         self.task,
                     )
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
+        if getattr(self, "ascend_avatar_stage_parallel", False):
+            world_group = get_world_group()
+            if resolve_stage_layout(self, world_group).is_refiner(group_rank(world_group)):
+                if self.avatar_refiner_group is None:
+                    raise RuntimeError("Avatar decode requires the Refiner group")
+                codec.stage_decode_group = self.avatar_refiner_group
         return codec
 
     def load_backbone(self) -> nn.Module:
@@ -744,7 +819,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
-        cp_group = sp_group.device_group if sp_group.world_size > 1 else None
+        cp_group = (
+            self.avatar_backbone_group
+            if self.ascend_avatar_stage_parallel
+            else (sp_group.device_group if sp_group.world_size > 1 else None)
+        )
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
@@ -776,7 +855,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 quant_config=self.refiner_quant_config,
                 device=self.device,
                 task=self.task,
-                cp_group=get_world_group().device_group,
+                external_upscaler=self.ascend_avatar_stage_parallel,
+                cp_group=self.avatar_refiner_group
+                if self.ascend_avatar_stage_parallel
+                else get_world_group().device_group,
             )
         if self.fp8_linear in ("refiner", "all"):
             enable_fp8_linear(refiner)
@@ -921,9 +1003,19 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         group = get_world_group()
         try:
-            payload = run_on_rank_zero(
-                group, lambda: build_payload(request, self.task, cache=self.conditioning), client_error=OmniClientError
-            )
+            if self.ascend_avatar_stage_parallel:
+                payload = run_on_rank_zero(
+                    group,
+                    lambda: build_payload(request, self.task, cache=self.conditioning, stage_parallel=True),
+                    client_error=OmniClientError,
+                    transport_guard=True,
+                )
+            else:
+                payload = run_on_rank_zero(
+                    group,
+                    lambda: build_payload(request, self.task, cache=self.conditioning),
+                    client_error=OmniClientError,
+                )
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
 
@@ -931,7 +1023,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.keep_models_resident = self.agree_on_residency(group)
         self.stage_reached = False
         try:
+            if self.ascend_avatar_stage_parallel:
+                return self.stream_avatar_stages(payload, group)
             result = self.run(payload, group)
+        except (DiffusionRequestAbortedError, OmniClientError):
+            raise
         except Exception as exc:
             exhausted = out_of_memory(exc)
             if self.stage_reached or exhausted:
@@ -949,12 +1045,23 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _encode_text(self, prompts: list[str], group) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self.text_encoder_sharded:
             return encode_prompts(self.tokenizer, self.text_encoder, prompts)
-        return run_on_rank_zero(
-            group,
-            lambda: self.conditioning.get(
+
+        def encode_cached() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+            return self.conditioning.get(
                 "text", lambda: tuple(prompts), lambda: encode_prompts(self.tokenizer, self.text_encoder, prompts)
-            ),
-        )
+            )
+
+        if not self.ascend_avatar_stage_parallel:
+            return run_on_rank_zero(group, encode_cached)
+
+        def encode_tensors() -> dict[str, torch.Tensor]:
+            embeds, masks = encode_cached()
+            return {f"embed{i}": value for i, value in enumerate(embeds)} | {
+                f"mask{i}": value for i, value in enumerate(masks)
+            }
+
+        tensors = run_on_rank_zero(group, encode_tensors, tensor_payload=True, transport_guard=True)
+        return [tensors[f"embed{i}"] for i in range(len(prompts))], [tensors[f"mask{i}"] for i in range(len(prompts))]
 
     def encode_prompt(self, prompt: str, **_kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         embeds, masks = self._encode_text([prompt], get_world_group())
@@ -962,7 +1069,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def _encode_avatar_audio(self, wave: torch.Tensor, duration: float) -> torch.Tensor:
         def encode() -> torch.Tensor:
-            return build_avatar_audio(wave, duration, self.audio_vae, self.speech_encoder, device=self.device).cpu()
+            value = build_avatar_audio(wave, duration, self.audio_vae, self.speech_encoder, device=self.device)
+            return value.contiguous() if self.ascend_avatar_stage_parallel else value.cpu()
 
         with self._audio_stage_lock:
             dac = self.audio_vae
@@ -1031,24 +1139,25 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if task == "editing" and len(segments) != 1:
             raise OmniClientError("Editing accepts one static prompt segment")
         prompt_embeds, prompt_masks = self._encode_text([segment.prompt for segment in segments], group)
-        vae = self.vae if self.od_config.step_execution else self.stage_model("vae", group=group)
-        if vae is None:
-            raise RuntimeError("Vidu S3 realtime VAE is not loaded")
+
+        def stage_vae() -> nn.Module:
+            codec = (
+                self.vae
+                if self.od_config.step_execution
+                else self.stage_model("vae", group=None if self.ascend_avatar_stage_parallel else group)
+            )
+            if codec is None:
+                raise RuntimeError("Vidu S3 realtime VAE is not loaded")
+            return codec
+
+        vae: nn.Module | None = None
         ref_latents = ()
         reference = audio_ref = speech_cond = soundtrack = None
         try:
             if task == "avatar":
-                portrait = payload.get("image", payload.get("image_path"))
-                cond_latent, reference = self.conditioning.get(
-                    "portrait",
-                    lambda: (payload["digests"]["portrait"], w, h),
-                    lambda codec=vae: encode_portrait(codec, portrait, (w, h), self.device),
-                )
-
-                # Keep driving audio on rank 0 only; other ranks do not emit audio.
                 soundtrack_holder: list[torch.Tensor] = []
 
-                def encode_audio():
+                def encode_audio() -> torch.Tensor:
                     wave = load_request_audio(payload, duration)
                     conditions = self.conditioning.get(
                         "audio",
@@ -1058,10 +1167,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     soundtrack_holder.append(F.pad(wave[0], (SAMPLES_PER_FRAME, 0)))
                     return conditions
 
-                conditions = run_on_rank_zero(group, encode_audio, client_error=OmniClientError)
+                conditions = run_on_rank_zero(
+                    group,
+                    encode_audio,
+                    client_error=OmniClientError,
+                    tensor_payload=self.ascend_avatar_stage_parallel,
+                    transport_guard=self.ascend_avatar_stage_parallel,
+                )
                 soundtrack = soundtrack_holder[0] if soundtrack_holder else None
                 audio_ref, speech_cond = conditions.to(self.device).split((64, conditions.shape[1] - 64), dim=1)
+
+                portrait = payload.get("image", payload.get("image_path"))
+                if self.ascend_avatar_stage_parallel:
+                    cond_latent, reference = self._stage_portrait(payload, group, w, h)
+                else:
+                    vae = stage_vae()
+                    cond_latent, reference = self.conditioning.get(
+                        "portrait",
+                        lambda: (payload["digests"]["portrait"], w, h),
+                        lambda codec=vae: encode_portrait(codec, portrait, (w, h), self.device),
+                    )
             else:
+                vae = stage_vae()
                 cond_latent = self.conditioning.get(
                     "source",
                     lambda: (payload["digests"]["source"], w, h, num_frames, tuple(payload["source_size"])),
@@ -1103,6 +1230,36 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             audio_ref=audio_ref,
             speech_cond=speech_cond,
             soundtrack=soundtrack,
+        )
+
+    def _stage_portrait(
+        self, payload: dict, group: GroupCoordinator, w: int, h: int
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return _run_stage_portrait(
+            self,
+            payload,
+            group,
+            w,
+            h,
+            encode_portrait_fn=encode_portrait,
+            run_on_rank_zero_fn=run_on_rank_zero,
+        )
+
+    def _init_avatar_groups(self, group: GroupCoordinator) -> None:
+        init_stage_groups(self, group)
+
+    def stream_avatar_stages(self, payload: dict, group: GroupCoordinator) -> DiffusionOutput:
+        """Overlap backbone window N+1 with refinement and decode of window N."""
+        return _run_stream_avatar_stages(
+            self,
+            payload,
+            group,
+            get_emit_chunk_fn=get_emit_chunk,
+            check_cancellation_fn=check_request_cancellation,
+            frames_to_rgb_fn=frames_to_rgb,
+            body_frames=BODY_FRAMES,
+            samples_per_frame=SAMPLES_PER_FRAME,
+            audio_sample_rate=AUDIO_SAMPLE_RATE,
         )
 
     def run(self, payload: dict, group) -> tuple[bytes, int | None]:
@@ -1237,8 +1394,23 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             return torch.cat((head, body), dim=2)
         return self.backbone.infer(request, ar_kv=self._bound_ar_kv)
 
-    def _refine_window(self, rollout: _ViduS3Rollout, lr: torch.Tensor, index: int, *, last: bool) -> torch.Tensor:
-        lr = lr.to(self.device)
+    def _refine_window(
+        self,
+        rollout: _ViduS3Rollout,
+        lr: torch.Tensor | None,
+        index: int,
+        *,
+        last: bool,
+        upscaled_latent: torch.Tensor | None = None,
+        transport_guard: bool = False,
+    ) -> torch.Tensor:
+        if lr is None:
+            if self.task != "avatar" or upscaled_latent is None:
+                raise RuntimeError("Vidu S3 refinement requires a backbone latent")
+            latent_frames = upscaled_latent.size(2) - int(index > 0)
+        else:
+            lr = lr.to(self.device)
+            latent_frames = lr.size(2)
         if self.task == "avatar":
             a = HEAD_AUDIO + BODY_AUDIO * index
             request = ViduS3AvatarRefinerRequest(
@@ -1247,19 +1419,27 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 reference_latent=rollout.reference,
                 latent_start=rollout.latent_start,
                 seed=rollout.seed,
+                upscaled_latent=upscaled_latent,
             )
         else:
+            assert lr is not None
             request = ViduS3EditingRefinerRequest(
                 video_latent=lr,
                 reference_latent=rollout.reference,
                 latent_start=rollout.latent_start,
                 seed=rollout.seed,
             )
-        frames = self.vae.decode_chunk(self.refiner.infer(request))
+        with avatar_stage_transport() if transport_guard else nullcontext():
+            refined = self.refiner.infer(request)
+        frames = (
+            self.vae.decode_chunk(refined, transport_guard=avatar_stage_transport)
+            if transport_guard
+            else self.vae.decode_chunk(refined)
+        )
         if not last:
             rollout.reference = self.vae.encode(frames[:, :, -1:], image=True)
         frames = frames[:, :, : rollout.num_frames - rollout.emitted_frames]
-        rollout.latent_start += lr.size(2)
+        rollout.latent_start += latent_frames
         rollout.emitted_frames += frames.size(2)
         return watermark_frames(frames) if rollout.output_rank and frames.size(2) else frames
 
@@ -1380,12 +1560,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 # ---------------------------------------------------------------------------
 
 
-def validate_configuration(od_config: OmniDiffusionConfig) -> None:
+def validate_configuration(od_config: OmniDiffusionConfig, *, stage_parallel: bool = False) -> None:
     if od_config.dtype != torch.bfloat16:
         raise ValueError("Vidu S3 requires BF16")
     if od_config.task_type not in (None, "avatar", "editing"):
         raise ValueError("Vidu S3 task_type must be 'avatar' or 'editing'")
-    if od_config.step_execution or od_config.streaming_output:
+    if stage_parallel:
+        cfg = od_config.model_config or {}
+        if cfg.get("stage_residency") == "cpu_offload":
+            raise ValueError("Vidu S3 stage-parallel streaming does not support stage_residency='cpu_offload'")
+        if (
+            cfg.get("model_variant") != "avatar-mini"
+            or cfg.get("keep_models_resident") is not True
+            or od_config.step_execution
+            or not od_config.streaming_output
+            or od_config.engine_backend != "default"
+            or od_config.parallel_config.ulysses_degree != 2 * ASCEND_STAGE_RANKS
+        ):
+            raise ValueError(
+                "Vidu S3 stage-parallel streaming requires avatar-mini, resident stage models, "
+                "request-mode streaming with the default engine, and eight Ascend devices"
+            )
+    elif od_config.step_execution or od_config.streaming_output:
         engine = od_config.engine_backend
         if isinstance(engine, type):
             engine = f"{engine.__module__}.{engine.__qualname__}"
@@ -1455,7 +1651,7 @@ def resolve_model_root(model: str, revision: str | None, model_variant: str) -> 
     )
 
 
-def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
+def validate_parallelism(od_config: OmniDiffusionConfig, variant: str, *, stage_parallel: bool = False) -> None:
     """Reject a launch whose world group is not the group this variant shards over.
 
     Every request spreads one clip across all ranks: Mini over the sequence
@@ -1487,6 +1683,8 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         )
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")
+    if stage_parallel and parallel.vae_patch_parallel_size != 1:
+        raise ValueError("Avatar stages own the VAE decode group. Leave vae_patch_parallel_size at 1")
     if parallel.ulysses_degree not in (1, 2, 4, 8):
         raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2, 4 or 8, got {parallel.ulysses_degree}")
     if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
@@ -1502,6 +1700,7 @@ def build_payload(
     *,
     max_frames: int | None = None,
     cache: ConditioningCache | None = None,
+    stage_parallel: bool = False,
 ) -> dict:
     """Validate a request into the payload every rank runs.
 
@@ -1547,7 +1746,10 @@ def build_payload(
         image = media.get("image")
         if extra.get("image_path"):
             image_path = Path(extra["image_path"]).resolve()
-            width, height = image_size(image_path, "Avatar portrait")
+            try:
+                width, height = image_size(image_path, "Avatar portrait")
+            except ValueError as exc:
+                raise OmniClientError(str(exc)) from exc
             image_input = {"image_path": str(image_path)}
         elif isinstance(image, Image.Image):
             image = ImageOps.exif_transpose(image).convert("RGB")
@@ -1555,6 +1757,19 @@ def build_payload(
             image_input = {"image": image}
         else:
             raise OmniClientError("Avatar requires extra_args.image_path or a portrait image")
+        aspect = width / height
+        if stage_parallel:
+            w, h = canvas_size(RESOLUTION_PRESETS[resolution], aspect)
+            frames_per_window = 4 * BODY_FRAMES
+            frames = min(num_frames, 2 * frames_per_window + 1)
+            bytes_per_frame = (2 * w) * (2 * h) * 3 + SAMPLES_PER_FRAME * 2 * torch.float32.itemsize
+            required = frames * bytes_per_frame
+            if required > sp.streaming_max_output_bytes:
+                raise OmniClientError(
+                    f"Vidu S3 in-flight windows require {required} bytes for {frames} frames, "
+                    f"exceeding streaming_max_output_bytes={sp.streaming_max_output_bytes}. "
+                    "Reduce the resolution or increase the output budget."
+                )
         if extra.get("audio_path"):
             audio_input = {"audio_path": str(Path(extra["audio_path"]).resolve())}
         elif extra.get("audio_base64"):
@@ -1569,7 +1784,7 @@ def build_payload(
             "seed": seed,
             "num_frames": num_frames,
             "resolution": resolution,
-            "aspect": width / height,
+            "aspect": aspect,
             "digests": {"portrait": media_digest(next(iter(image_input.values())))} if cache.capacity else {},
             **image_input,
             **audio_input,
@@ -1666,26 +1881,42 @@ def load_request_audio(payload: dict, duration: float) -> torch.Tensor:
     return wave[..., :count]
 
 
-def run_on_rank_zero(group, callback, *, client_error: type[Exception] | None = None):
-    """Run ``callback`` on rank 0 only and broadcast its CPU result to every rank.
+def run_on_rank_zero(
+    group: GroupCoordinator,
+    callback: Callable[[], _RankZeroResult],
+    *,
+    client_error: type[Exception] | None = None,
+    tensor_payload: bool = False,
+    transport_guard: bool = False,
+) -> _RankZeroResult:
+    """Run the callback on rank 0 and share its result or failure with every rank.
 
-    A failure on rank 0 reaches the other ranks instead of leaving them waiting
-    in the broadcast: rank 0 always re-raises the original, and the other ranks
-    raise ``client_error`` when the caller names one, else a ``RuntimeError``.
+    The other ranks raise *client_error* when rank 0 rejected the request (a
+    *client_error* or an unreadable input) and ``RuntimeError`` otherwise, so
+    every rank classifies the failure alike.
+
+    Tensor payloads can be a tensor or a dictionary of tensors. Use the
+    group's tensor collectives for their data and send only metadata as objects.
     """
     if group.world_size == 1:
         return callback()
-    result = None
+    broadcast = group.broadcast_tensor_dict if tensor_payload else group.broadcast_object
+    guard = avatar_stage_transport if transport_guard else nullcontext
+    payload = None
     if group.rank_in_group == 0:
         try:
-            result = callback()
+            payload = {"result": callback()}
         except Exception as exc:
-            group.broadcast_object((None, f"{type(exc).__name__}: {exc}"), src=0)
+            rejected = client_error is not None and isinstance(exc, (client_error, *INPUT_ERRORS))
+            with guard():
+                broadcast({"error": f"{type(exc).__name__}: {exc}", "client": rejected}, src=0)
             raise
-    result, error = group.broadcast_object((result, None), src=0)
-    if error is not None:
-        raise (client_error or RuntimeError)(error)
-    return result
+    with guard():
+        payload = broadcast(payload, src=0)
+    assert payload is not None
+    if "error" in payload:
+        raise (client_error if client_error is not None and payload["client"] else RuntimeError)(payload["error"])
+    return payload["result"]
 
 
 def text_encoder_path(model_root: Path) -> str:
@@ -1798,6 +2029,11 @@ def encode_portrait(
     return vae.encode(low, image=True), vae.encode(high, image=True)
 
 
+def frames_to_rgb(frames: torch.Tensor) -> torch.Tensor:
+    """Round normalized CTHW frames to contiguous uint8 THWC on the source device."""
+    return frames.permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().contiguous()
+
+
 def frames_to_host_rgb(frames: torch.Tensor) -> np.ndarray:
     """Return ``[C, T, H, W]`` frames in ``[-1, 1]`` as a contiguous ``[T, H, W, C]`` uint8 host array.
 
@@ -1805,7 +2041,7 @@ def frames_to_host_rgb(frames: torch.Tensor) -> np.ndarray:
     block it can hand on without another copy. On CUDA the copy lands in pinned
     memory, which the device writes at full bus speed.
     """
-    rgb = frames.permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().contiguous()
+    rgb = frames_to_rgb(frames)
     if rgb.device.type != "cuda":
         return rgb.cpu().numpy()
     host = torch.empty(rgb.shape, dtype=torch.uint8, pin_memory=True)

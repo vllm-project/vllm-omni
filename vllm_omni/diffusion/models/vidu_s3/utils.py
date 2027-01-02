@@ -291,11 +291,12 @@ class ViduS3EditingBackboneRequest:
 
 @dataclass
 class ViduS3AvatarRefinerRequest:
-    video_latent: Tensor
+    video_latent: Tensor | None
     audio_ref: Tensor | None = None
     reference_latent: Tensor | None = None
     latent_start: int = 0
     seed: int = 0
+    upscaled_latent: Tensor | None = None
 
 
 @dataclass
