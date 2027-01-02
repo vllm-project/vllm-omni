@@ -3253,7 +3253,18 @@ The BF16 Thinker runs alone on GPU 0 with a memory budget of 0.93.
 The Talker (0.15) shares GPU 1 with two Code2Wav replicas (0.40 each).
 The Thinker relies on vLLM's breakable CUDA graphs (leave
 `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled) and verifies up to 15
-prompt n-gram tokens per step. The replicas receive 50-code chunks, which can delay
+prompt n-gram tokens per step by default. Use
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker_turn` for Stage-0 Turn
+multimodal chat (text, vision, and audio inputs) without Talker/Code2Wav.
+On CUDA, set `VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD=dspark` on either
+`turn` or `thinker_turn` (or pass a Stage-0 `speculative_config` override)
+to verify 15-token blocks from `openbmb/MiniCPM-o-5_5-VL-only-DSpark`
+(`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`) with
+`enable_adaptive_verification: false` so target verification remains
+strictly lossless (`none` disables Stage-0 speculation); `dspark` is
+supported on CUDA in `turn` mode only and raises a startup `ValueError`
+under `duplex` or on non-CUDA platforms.
+The replicas receive 50-code chunks, which can delay
 the first packet at low load. Reference-based routing preserves cache
 locality. Use the TTS template with greedy text decoding. The Talker
 samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT
