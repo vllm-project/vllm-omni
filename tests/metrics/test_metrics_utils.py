@@ -12,6 +12,9 @@ from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.utils import (
+    _format_table,
+    coerce_positive_float_scalar,
+    coerce_positive_int_scalar,
     count_audio_chunk_frames,
     count_audio_frames,
     count_image_pixels,
@@ -23,6 +26,7 @@ from vllm_omni.metrics.utils import (
     extract_mm_output,
     iter_mm_outputs,
     iter_request_output_items,
+    resolve_int_by_sequential_keys,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -258,3 +262,77 @@ def test_extract_diffusion_scheduler_wait_ms(output: object, expected: float | N
         assert wait_ms is None
     else:
         assert wait_ms == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected_headers"),
+    [
+        (["s0", "s0", "s0"], ["s0", "s0_2", "s0_3"]),
+        (["s0", "s0", "s0_2"], ["s0", "s0_3", "s0_2"]),
+        (["s0_2", "s0", "s0"], ["s0_2", "s0", "s0_3"]),
+        (["s0", "s0", "s0_2", "s0_2"], ["s0", "s0_3", "s0_2", "s0_2_2"]),
+        (["s0", "s0", "s0", "s0_2"], ["s0", "s0_3", "s0_4", "s0_2"]),
+        (["s0", "s0", "s0_2_2", "s0_2", "s0_2"], ["s0", "s0_3", "s0_2_2", "s0_2", "s0_2_3"]),
+    ],
+)
+def test_format_table_deduplicates_colliding_column_headers(keys: list[str], expected_headers: list[str]) -> None:
+    rows = [{"stage": key, "latency_ms": idx} for idx, key in enumerate(keys)]
+    rendered = _format_table("Collision", rows, value_fields=["latency_ms"], column_key="stage", column_prefix="")
+    header_line = next(line for line in rendered.splitlines() if line.startswith("| Field"))
+    headers = [cell.strip() for cell in header_line.strip("|").split("|")]
+    assert headers == ["Field", *expected_headers]
+    assert len(headers) == len(set(headers))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (1, 1),
+        (24000, 24000),
+        ("44100", 44100),
+        (torch.tensor(16000), 16000),
+        (torch.tensor(True), None),
+        (True, None),
+        (False, None),
+        (0, None),
+        (-5, None),
+        (float("inf"), None),
+        (float("-inf"), None),
+        (float("nan"), None),
+        ([True, False, float("inf"), 24000], 24000),
+        ([True, False], None),
+    ],
+)
+def test_coerce_positive_int_scalar_rejects_bool_and_non_finite(value: object, expected: int | None) -> None:
+    assert coerce_positive_int_scalar(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (24.0, 24.0),
+        (24, 24.0),
+        ("29.97", 29.97),
+        (torch.tensor(12.5), 12.5),
+        (torch.tensor(True), None),
+        (True, None),
+        (False, None),
+        (0, None),
+        (-1.5, None),
+        (float("inf"), None),
+        (float("-inf"), None),
+        (float("nan"), None),
+        ("inf", None),
+        ("nan", None),
+        ([True, float("inf"), float("nan"), 30.0], 30.0),
+        ([True, float("inf")], None),
+    ],
+)
+def test_coerce_positive_float_scalar_rejects_bool_and_non_finite(value: object, expected: float | None) -> None:
+    assert coerce_positive_float_scalar(value) == expected
+
+
+def test_resolve_int_by_sequential_keys_skips_bool_and_non_finite() -> None:
+    source = {"a": True, "b": float("inf"), "c": 24000}
+    assert resolve_int_by_sequential_keys(source, ["a", "b", "c"]) == 24000
+    assert resolve_int_by_sequential_keys({"a": True, "b": float("inf")}, ["a", "b"]) is None
