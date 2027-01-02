@@ -784,6 +784,22 @@ async def test_generated_audio_is_resampled_to_realtime_rate() -> None:
     audio_deltas = [event for event in events if event["type"] == "response.output_audio.delta"]
     pcm = b"".join(base64.b64decode(event["delta"]) for event in audio_deltas)
     assert active.item_id is not None
+    added_indices = [
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event.get("item", {}).get("id") == active.item_id
+    ]
+    done_indices = [
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.done" and event.get("item", {}).get("id") == active.item_id
+    ]
+    first_delta_index = next(
+        index for index, event in enumerate(events) if event["type"] == "response.output_audio.delta"
+    )
+    assert len(added_indices) == 1
+    assert len(done_indices) == 1
+    assert added_indices[0] < first_delta_index < done_indices[0]
     assert len(pcm) == SAMPLE_RATE_HZ * 2
     assert connection.session.item_duration_ms[active.item_id] == pytest.approx(1000)
 
@@ -1650,6 +1666,739 @@ async def test_run_response_streams_tool_calls_from_parser(monkeypatch) -> None:
     assert [event["item"]["name"] for event in added] == ["get_time"]
     deltas = [event["delta"] for event in events if event["type"] == "response.function_call_arguments.delta"]
     assert deltas == ['{"tz":"UTC"}']
+    assert not [
+        event for event in events if event["type"] == "conversation.item.added" and event["item"]["type"] == "message"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_response_announces_assistant_item_before_interleaved_user_message(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        yield _text_output(
+            _StubResponseParser.END_MARKER + "Hello",
+            [1, _StubResponseParser.END_TOKEN_ID, 2],
+            finish_reason="stop",
+        )
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    task = asyncio.create_task(connection._run_response(active.response_id, response, {"prompt_token_ids": [7]}))
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    assert any(
+        event["type"] == "response.output_item.added" and event["item"]["id"] == active.item_id
+        for event in _websocket_events(websocket)
+    )
+
+    await connection._dispatch_event(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            item=_message_item("interleaved_user", "Also mention the moon."),
+        )
+    )
+    release_generate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    events = _websocket_events(websocket)
+    assistant_added = [
+        (index, event)
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event["item"]["id"] == active.item_id
+    ]
+    user_added = next(
+        (index, event)
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event["item"]["id"] == "interleaved_user"
+    )
+    assert len(assistant_added) == 1
+    assert assistant_added[0][0] < user_added[0]
+    assert user_added[1]["previous_item_id"] == active.item_id
+    assert assistant_added[0][1]["item"]["status"] == "in_progress"
+    assert assistant_added[0][1]["item"]["content"] == []
+
+    assistant_done = [
+        event for event in events if event["type"] == "conversation.item.done" and event["item"]["id"] == active.item_id
+    ]
+    assert len(assistant_done) == 1
+    assert assistant_done[0]["item"]["status"] == "completed"
+    assert assistant_done[0]["item"]["content"] == [{"type": "output_text", "text": "Hello"}]
+
+
+@pytest.mark.asyncio
+async def test_run_response_announces_assistant_item_before_first_delta(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    await _run_text_response(
+        connection,
+        [
+            _text_output(
+                _StubResponseParser.END_MARKER + "Hello",
+                [1, _StubResponseParser.END_TOKEN_ID, 2],
+                finish_reason="stop",
+            )
+        ],
+        prompt_token_ids=[7],
+    )
+
+    events = _websocket_events(websocket)
+    assistant_id = next(
+        event["item"]["id"]
+        for event in events
+        if event["type"] == "response.output_item.added" and event["item"]["role"] == "assistant"
+    )
+    added = [
+        (index, event)
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event["item"]["id"] == assistant_id
+    ]
+    first_delta = next(index for index, event in enumerate(events) if event["type"] == "response.output_text.delta")
+    assert len(added) == 1
+    assert added[0][0] < first_delta
+    assert added[0][1]["item"]["status"] == "in_progress"
+    assert added[0][1]["item"]["content"] == []
+    assert [
+        event["item"]["status"]
+        for event in events
+        if event["type"] == "conversation.item.done" and event["item"]["id"] == assistant_id
+    ] == ["completed"]
+
+
+@pytest.mark.asyncio
+async def test_run_response_announces_assistant_item_before_committed_audio_item(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        yield _text_output(
+            _StubResponseParser.END_MARKER + "Hello",
+            [1, _StubResponseParser.END_TOKEN_ID, 2],
+            finish_reason="stop",
+        )
+
+    connection.engine.generate = generate
+    connection.session.input_audio_buffer.extend(b"\x00\x00")
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    task = asyncio.create_task(connection._run_response(active.response_id, response, {"prompt_token_ids": [7]}))
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+
+    committed_item = await connection._commit_audio_buffer()
+    assert committed_item is not None
+    release_generate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    events = _websocket_events(websocket)
+    assistant_added = next(
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event["item"]["id"] == active.item_id
+    )
+    committed = next(index for index, event in enumerate(events) if event["type"] == "input_audio_buffer.committed")
+    assert assistant_added < committed
+    assert events[committed]["previous_item_id"] == active.item_id
+    assert events[committed]["item_id"] == committed_item.id
+
+
+@pytest.mark.asyncio
+async def test_tool_only_response_retires_announced_placeholder(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        yield _text_output("", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    task = asyncio.create_task(connection._run_response(active.response_id, response, {"prompt_token_ids": [7]}))
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    assert active.item_id is not None
+
+    await connection._dispatch_event(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            item=_message_item("interleaved_user", "Also mention the moon."),
+        )
+    )
+    release_generate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    events = _websocket_events(websocket)
+    assistant_item_events = [
+        event["type"]
+        for event in events
+        if event["type"] in ("conversation.item.added", "conversation.item.done", "conversation.item.deleted")
+        and (event.get("item", {}).get("id") == active.item_id or event.get("item_id") == active.item_id)
+    ]
+    assert assistant_item_events == ["conversation.item.added", "conversation.item.deleted"]
+    assert connection.session.find_item(active.item_id) is None
+
+
+@pytest.mark.asyncio
+async def test_failed_response_retires_announced_placeholder(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        raise RuntimeError("engine failed")
+        yield  # pragma: no cover
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    task = asyncio.create_task(connection._run_response(active.response_id, response, {"prompt_token_ids": [7]}))
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    assert active.item_id is not None
+
+    await connection._dispatch_event(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            item=_message_item("interleaved_user", "Also mention the moon."),
+        )
+    )
+    release_generate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    events = _websocket_events(websocket)
+    assistant_item_events = [
+        event["type"]
+        for event in events
+        if event["type"] in ("conversation.item.added", "conversation.item.done", "conversation.item.deleted")
+        and (event.get("item", {}).get("id") == active.item_id or event.get("item_id") == active.item_id)
+    ]
+    assert assistant_item_events == ["conversation.item.added", "conversation.item.deleted"]
+    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_failed_response_keeps_predecessor_valid_through_audio_item_announcement(monkeypatch) -> None:
+    committed_started = asyncio.Event()
+    release_committed = asyncio.Event()
+
+    class _SuspendedCommittedSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            event = json.loads(message)
+            if event["type"] == "input_audio_buffer.committed":
+                await super().send_text(message)
+                committed_started.set()
+                await release_committed.wait()
+                return
+            await super().send_text(message)
+
+    websocket = _SuspendedCommittedSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        raise RuntimeError("engine failed")
+        yield  # pragma: no cover
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    item_id = active.item_id
+    assert item_id is not None
+
+    connection.session.input_audio_buffer.extend(b"\x00\x00")
+    commit_task = asyncio.create_task(connection._commit_audio_buffer())
+    committed_item = None
+    try:
+        await asyncio.wait_for(committed_started.wait(), timeout=5.0)
+        release_generate.set()
+        for _ in range(100):
+            if item_id not in connection.session.item_in_progress:
+                break
+            await asyncio.sleep(0)
+        else:
+            raise AssertionError("failed response did not start retiring the placeholder")
+        for _ in range(5):
+            await asyncio.sleep(0)
+        release_committed.set()
+        committed_item = await asyncio.wait_for(commit_task, timeout=5.0)
+        await asyncio.wait_for(response_task, timeout=5.0)
+    finally:
+        release_committed.set()
+        release_generate.set()
+        for task in (commit_task, response_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(commit_task, response_task, return_exceptions=True)
+
+    assert committed_item is not None
+    events = _websocket_events(websocket)
+    placed: set[str] = set()
+    for event in events:
+        if event["type"] == "conversation.item.added":
+            previous_item_id = event["previous_item_id"]
+            assert previous_item_id is None or previous_item_id in placed
+            placed.add(event["item"]["id"])
+        elif event["type"] == "conversation.item.deleted":
+            placed.discard(event["item_id"])
+
+    committed_index = next(
+        index for index, event in enumerate(events) if event["type"] == "input_audio_buffer.committed"
+    )
+    assert events[committed_index]["previous_item_id"] == item_id
+    assert events[committed_index]["item_id"] == committed_item.id
+    added_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event["item"]["id"] == committed_item.id
+    )
+    done_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.done" and event["item"]["id"] == committed_item.id
+    )
+    deleted_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.deleted" and event["item_id"] == item_id
+    )
+    assert committed_index < added_index < done_index < deleted_index
+    assert events[added_index]["previous_item_id"] == item_id
+    assert events[done_index]["previous_item_id"] == item_id
+    assert connection.session.find_item(item_id) is None
+    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["failed"]
+
+
+async def _cancel_during_suspended_announcement(
+    monkeypatch,
+    *,
+    record_before_wait: bool,
+    release: bool = True,
+    drain_timeout: float | None = None,
+):
+    announcement_started = asyncio.Event()
+    release_announcement = asyncio.Event()
+    blocked_once = False
+
+    class _SuspendedAnnouncementSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            nonlocal blocked_once
+            event = json.loads(message)
+            if event["type"] == "conversation.item.added" and not blocked_once:
+                blocked_once = True
+                if record_before_wait:
+                    await super().send_text(message)
+                announcement_started.set()
+                await release_announcement.wait()
+                if record_before_wait:
+                    return
+            await super().send_text(message)
+
+    websocket = _SuspendedAnnouncementSocket()
+    connection = _make_run_connection(websocket)
+    if drain_timeout is not None:
+        connection._closing_drain_timeout = drain_timeout
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    settle_started = asyncio.Event()
+    settle_cancelled_announcement = connection._settle_cancelled_announcement
+
+    async def observe_settle(send_task):
+        settle_started.set()
+        return await settle_cancelled_announcement(send_task)
+
+    monkeypatch.setattr(connection, "_settle_cancelled_announcement", observe_settle)
+
+    async def generate(**kwargs):
+        yield _text_output(
+            _StubResponseParser.END_MARKER + "Hello",
+            [1, _StubResponseParser.END_TOKEN_ID, 2],
+            finish_reason="stop",
+        )
+
+    async def abort(_request_id: str) -> None:
+        pass
+
+    connection.engine.generate = generate
+    connection.engine.abort = abort
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    connection._response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(announcement_started.wait(), timeout=5.0)
+
+    cancel_task = asyncio.create_task(
+        connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+        )
+    )
+    await asyncio.wait_for(settle_started.wait(), timeout=5.0)
+    assert not connection._response_task.done()
+    assert not cancel_task.done()
+    if release:
+        release_announcement.set()
+    await asyncio.wait_for(cancel_task, timeout=5.0)
+    await asyncio.wait_for(connection._response_task, timeout=5.0)
+    return websocket, connection, active
+
+
+def _assistant_item_event_types(websocket: _FakeWebSocket, item_id: str | None) -> list[str]:
+    return [
+        event["type"]
+        for event in _websocket_events(websocket)
+        if event["type"] in ("conversation.item.added", "conversation.item.done", "conversation.item.deleted")
+        and (event.get("item", {}).get("id") == item_id or event.get("item_id") == item_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_suspended_assistant_announcement_is_flushed_once(monkeypatch) -> None:
+    websocket, connection, active = await _cancel_during_suspended_announcement(monkeypatch, record_before_wait=False)
+
+    events = _websocket_events(websocket)
+    assert _assistant_item_event_types(websocket, active.item_id) == [
+        "conversation.item.added",
+        "conversation.item.done",
+    ]
+    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["cancelled"]
+    assert connection._connected
+
+
+@pytest.mark.asyncio
+async def test_cancelled_in_flight_announcement_after_write_is_not_duplicated(monkeypatch) -> None:
+    websocket, connection, active = await _cancel_during_suspended_announcement(monkeypatch, record_before_wait=True)
+
+    events = _websocket_events(websocket)
+    assert _assistant_item_event_types(websocket, active.item_id) == [
+        "conversation.item.added",
+        "conversation.item.done",
+    ]
+    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["cancelled"]
+    assert connection._connected
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stalled_announcement_is_bounded_by_closing_drain_timeout(monkeypatch) -> None:
+    websocket, connection, active = await _cancel_during_suspended_announcement(
+        monkeypatch, record_before_wait=False, release=False, drain_timeout=0.1
+    )
+
+    assert not connection._connected
+    assert not _assistant_item_event_types(websocket, active.item_id)
+    assert not [event for event in _websocket_events(websocket) if event["type"] == "response.done"]
+
+
+@pytest.mark.asyncio
+async def test_delete_item_flushes_pending_assistant_added(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        yield _text_output("Hello", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    task = asyncio.create_task(connection._run_response(active.response_id, response, {"prompt_token_ids": [7]}))
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    assert active.item_id is not None
+
+    await connection._dispatch_event(
+        types.ConversationItemDeleteEvent(
+            type="conversation.item.delete",
+            item_id=active.item_id,
+        )
+    )
+    release_generate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+
+    events = _websocket_events(websocket)
+    assistant_item_events = [
+        index
+        for index, event in enumerate(events)
+        if event["type"] in ("conversation.item.added", "conversation.item.done")
+        and event["item"]["id"] == active.item_id
+        or event["type"] == "conversation.item.deleted"
+        and event["item_id"] == active.item_id
+    ]
+    assert len(assistant_item_events) == 2
+    assert events[assistant_item_events[0]]["type"] == "conversation.item.added"
+    assert events[assistant_item_events[1]]["type"] == "conversation.item.deleted"
+    assert connection.session.find_item(active.item_id) is None
+
+
+def _suspend_first_announcement(connection, monkeypatch):
+    announcement_started = asyncio.Event()
+    release_announcement = asyncio.Event()
+    original_send_added = connection._send_conversation_item_added
+    first_call = True
+
+    async def suspended_send_added(item: Any, previous_item_id: str | None) -> bool:
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            announcement_started.set()
+            await release_announcement.wait()
+        return await original_send_added(item, previous_item_id)
+
+    monkeypatch.setattr(connection, "_send_conversation_item_added", suspended_send_added)
+    return announcement_started, release_announcement
+
+
+@pytest.mark.asyncio
+async def test_delete_item_while_finalization_waits_for_announcement_skips_done(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    announcement_started, release_announcement = _suspend_first_announcement(connection, monkeypatch)
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        yield _text_output("", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    item_id = active.item_id
+    assert item_id is not None
+
+    delete_task = asyncio.create_task(
+        connection._dispatch_event(types.ConversationItemDeleteEvent(type="conversation.item.delete", item_id=item_id))
+    )
+    await asyncio.wait_for(announcement_started.wait(), timeout=5.0)
+    release_generate.set()
+    try:
+        for _ in range(100):
+            if any(
+                event["type"] == "response.output_item.done" and event["item"]["id"] == item_id
+                for event in _websocket_events(websocket)
+            ):
+                break
+            await asyncio.sleep(0)
+        else:
+            raise AssertionError("finalization did not reach response.output_item.done")
+        await asyncio.sleep(0)
+        release_announcement.set()
+        await asyncio.wait_for(delete_task, timeout=5.0)
+        await asyncio.wait_for(response_task, timeout=5.0)
+    finally:
+        release_announcement.set()
+        for task in (delete_task, response_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(delete_task, response_task, return_exceptions=True)
+
+    assert _assistant_item_event_types(websocket, item_id) == [
+        "conversation.item.added",
+        "conversation.item.deleted",
+    ]
+    assert connection.session.find_item(item_id) is None
+    assert item_id not in connection._unannounced_item_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_end_ms", [0, 5000])
+async def test_item_truncate_while_finalization_waits_for_announcement_is_applied(
+    monkeypatch, audio_end_ms: int
+) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    announcement_started, release_announcement = _suspend_first_announcement(connection, monkeypatch)
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        outputs: list[Any] = []
+        for output in outputs:
+            yield output
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["audio"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    item_id = active.item_id
+    assert item_id is not None
+
+    truncate_task = asyncio.create_task(
+        connection._dispatch_event(
+            types.ConversationItemTruncateEvent(
+                type="conversation.item.truncate",
+                event_id="evt_truncate",
+                item_id=item_id,
+                content_index=0,
+                audio_end_ms=audio_end_ms,
+            )
+        )
+    )
+    await asyncio.wait_for(announcement_started.wait(), timeout=5.0)
+    release_generate.set()
+    try:
+        for _ in range(100):
+            if any(
+                event["type"] == "response.output_item.done" and event["item"]["id"] == item_id
+                for event in _websocket_events(websocket)
+            ):
+                break
+            await asyncio.sleep(0)
+        else:
+            raise AssertionError("finalization did not reach response.output_item.done")
+        await asyncio.sleep(0)
+        release_announcement.set()
+        await asyncio.wait_for(truncate_task, timeout=5.0)
+        await asyncio.wait_for(response_task, timeout=5.0)
+    finally:
+        release_announcement.set()
+        for task in (truncate_task, response_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(truncate_task, response_task, return_exceptions=True)
+
+    events = _websocket_events(websocket)
+    assert any(event["type"] == "response.done" for event in events)
+    assert item_id not in connection.session.pending_truncations_ms
+    assert not connection.session.item_in_progress.get(item_id, False)
+    if audio_end_ms == 0:
+        truncated = [event for event in events if event["type"] == "conversation.item.truncated"]
+        assert len(truncated) == 1
+        assert truncated[0]["item_id"] == item_id
+        assert truncated[0]["content_index"] == 0
+        assert truncated[0]["audio_end_ms"] == 0
+    else:
+        assert not [event for event in events if event["type"] == "conversation.item.truncated"]
+        errors = [
+            event for event in events if event["type"] == "error" and event["error"].get("event_id") == "evt_truncate"
+        ]
+        assert len(errors) == 1
+        assert "audio_end_ms (5000)" in errors[0]["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -1678,6 +2427,12 @@ async def test_run_response_streams_tool_calls_from_audio(monkeypatch) -> None:
     assert deltas == ['{"tz":"UTC"}']
     assert not [event for event in events if event["type"] == "response.output_audio_transcript.delta"]
     assert not [event for event in events if event["type"] == "response.output_audio.delta"]
+    assert not [
+        event
+        for event in events
+        if event["type"] in ("conversation.item.added", "conversation.item.done", "conversation.item.deleted")
+        and event.get("item", {}).get("type") == "message"
+    ]
 
 
 @pytest.mark.asyncio
