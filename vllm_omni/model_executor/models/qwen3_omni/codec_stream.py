@@ -3,14 +3,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Request-owned incremental Qwen3-Omni vocoder state.
 
-Modified for vLLM-Omni's request lifecycle and CUDA graph replay. Use the vLLM
-model's loaded weights and activations. History tables and graph inputs stay
-on device.
+Modified for vLLM-Omni's request lifecycle and CUDA/NPU graph replay. Use the
+vLLM model's loaded weights and activations. History tables and graph inputs
+stay on device.
 """
 
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 import torch.nn.functional as F
@@ -19,10 +20,38 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_NPU_WARMUP_ITERS = 3
+
+
+class _ReplayGraph(Protocol):
+    def replay(self) -> None: ...
+
+
+def _ensure_npu_graph_runtime_ready() -> None:
+    """Validate Ascend NPUGraph prerequisites and configure ACLNN Code2Wav runtime."""
+    npu = getattr(torch, "npu", None)
+    required = ("NPUGraph", "graph", "Stream", "stream", "current_stream", "synchronize")
+    if npu is None or not all(hasattr(npu, name) for name in required):
+        raise RuntimeError("Code2Wav incremental NPUGraph capture requires torch.npu graph and stream APIs.")
+    from vllm_omni.platforms.npu.models.code2wav_graph import prepare_code2wav_graph_runtime
+
+    prepare_code2wav_graph_runtime()
+
+
+def _reset_npu_graph_best_effort(graph: object) -> None:
+    """Reset a captured NPUGraph without masking an earlier error."""
+    reset_fn = getattr(graph, "reset", None)
+    if not callable(reset_fn):
+        return
+    try:
+        reset_fn()
+    except RuntimeError as error:
+        logger.warning("Failed to reset Code2Wav NPUGraph during cleanup: %s", error)
+
 
 @dataclass
 class Replay:
-    graph: torch.cuda.CUDAGraph
+    graph: _ReplayGraph
     codes: torch.Tensor
     slots: torch.Tensor
     starts: torch.Tensor
@@ -138,20 +167,52 @@ class CodecStream:
         return self._waveform(model, transformer.norm(x).transpose(1, 2), slots, cold)
 
     def reset(self) -> None:
-        self.graphs.clear()
-        self.tables.clear()
-        self.release_requests(tuple(self.owners))
+        npu_device = next(
+            (replay.codes.device for replay in self.graphs.values() if replay.codes.device.type == "npu"),
+            None,
+        )
+        try:
+            if npu_device is not None:
+                npu = getattr(torch, "npu", None)
+                device_ctx = npu.device(npu_device) if npu is not None and hasattr(npu, "device") else nullcontext()
+                with device_ctx:
+                    if npu is not None and hasattr(npu, "synchronize"):
+                        npu.synchronize()
+                    for replay in self.graphs.values():
+                        _reset_npu_graph_best_effort(replay.graph)
+        finally:
+            self.graphs.clear()
+            self.tables.clear()
+            self.release_requests(tuple(self.owners))
 
     @torch.inference_mode()
     def warmup(self, model, batch_sizes):
+        if self.graphs or self.tables:
+            self.reset()
         device = model.code_offset.device
         # Only capture common shapes. Other row counts are partitioned into
         # exact captured batches, without padding live slots with duplicate IDs.
-        self.batches = sorted({1, *(int(n) for n in batch_sizes if 0 < int(n) <= min(8, self.capacity))}, reverse=True)
+        batches = sorted({1, *(int(n) for n in batch_sizes if 0 < int(n) <= min(8, self.capacity))}, reverse=True)
+        if device.type == "npu":
+            graphs = self._warmup_npu(model, device, batches)
+        else:
+            graphs = self._warmup_cuda(model, device, batches)
+        self.batches = batches
+        self.graphs = graphs
+        logger.info(
+            "Code2Wav incremental codec ready (%s): %d slots, %d graphs",
+            device.type,
+            self.capacity,
+            len(self.graphs),
+        )
+
+    def _warmup_cuda(self, model, device: torch.device, batches: list[int]) -> dict[tuple[bool, int], Replay]:
+        """Capture per-batch CUDA graphs for cold and steady incremental chunks."""
         pool = torch.cuda.graph_pool_handle()
+        captured: dict[tuple[bool, int], Replay] = {}
         for cold in (True, False):
             frames = self.first if cold else self.steady
-            for n in self.batches:
+            for n in batches:
                 codes = torch.zeros(n, model.config.num_quantizers, frames, dtype=torch.long, device=device)
                 slots = torch.arange(n, device=device)
                 starts = torch.full_like(slots, 0 if cold else self.first)
@@ -172,8 +233,65 @@ class CodecStream:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, pool=pool):
                     out = self.decode(model, codes, slots, starts, cold)
-                self.graphs[cold, n] = Replay(graph, codes, slots, starts, out)
-        logger.info("Code2Wav incremental codec ready: %d slots, %d graphs", self.capacity, len(self.graphs))
+                captured[cold, n] = Replay(graph, codes, slots, starts, out)
+        return captured
+
+    def _warmup_npu(self, model, device: torch.device, batches: list[int]) -> dict[tuple[bool, int], Replay]:
+        """Capture per-batch Ascend NPUGraphs and clear dummy warmup state in-place."""
+        _ensure_npu_graph_runtime_ready()
+        npu = getattr(torch, "npu")
+        device_ctx = npu.device(device) if hasattr(npu, "device") else nullcontext()
+        captured: dict[tuple[bool, int], Replay] = {}
+        active_graph: object | None = None
+        completed = False
+
+        with device_ctx:
+            pool = npu.graph_pool_handle() if hasattr(npu, "graph_pool_handle") else None
+            capture_stream = npu.Stream(device=device)
+            try:
+                for cold in (True, False):
+                    frames = self.first if cold else self.steady
+                    for n in batches:
+                        codes = torch.zeros(n, model.config.num_quantizers, frames, dtype=torch.long, device=device)
+                        slots = torch.arange(n, device=device)
+                        starts = torch.full_like(slots, 0 if cold else self.first)
+                        capture_stream.wait_stream(npu.current_stream())
+                        try:
+                            with npu.stream(capture_stream):
+                                for _ in range(_NPU_WARMUP_ITERS):
+                                    self.decode(model, codes, slots, starts, cold)
+                        finally:
+                            npu.current_stream().wait_stream(capture_stream)
+                        npu.synchronize()
+                        graph = npu.NPUGraph()
+                        active_graph = graph
+                        try:
+                            with (
+                                npu.stream(capture_stream),
+                                npu.graph(graph, stream=capture_stream, pool=pool),
+                            ):
+                                out = self.decode(model, codes, slots, starts, cold)
+                        finally:
+                            npu.current_stream().wait_stream(capture_stream)
+                        npu.synchronize()
+                        captured[cold, n] = Replay(graph, codes, slots, starts, out)
+                        active_graph = None
+
+                for table in self.tables.values():
+                    table.zero_()
+                if hasattr(npu, "empty_cache"):
+                    npu.empty_cache()
+                completed = True
+            finally:
+                if not completed:
+                    try:
+                        for replay in captured.values():
+                            _reset_npu_graph_best_effort(replay.graph)
+                        if active_graph is not None:
+                            _reset_npu_graph_best_effort(active_graph)
+                    finally:
+                        self.tables.clear()
+        return captured
 
     def run(self, model, codes, lengths, contexts, request_ids, chunk_seqs, segment_starts):
         output = [None] * len(lengths)
@@ -208,13 +326,14 @@ class CodecStream:
                 for i, (row, _, _, left, frames) in enumerate(batch):
                     replay.codes[i, :, :frames].copy_(codes[row, :, left : left + frames])
                 # Pinned staging lets the queued copies outlive these locals.
+                use_pinned = replay.slots.device.type in ("cuda", "npu")
                 replay.slots.copy_(
-                    torch.tensor([b[1] for b in batch], device="cpu", pin_memory=replay.slots.is_cuda),
-                    non_blocking=True,
+                    torch.tensor([b[1] for b in batch], dtype=replay.slots.dtype, device="cpu", pin_memory=use_pinned),
+                    non_blocking=use_pinned,
                 )
                 replay.starts.copy_(
-                    torch.tensor([b[2] for b in batch], device="cpu", pin_memory=replay.starts.is_cuda),
-                    non_blocking=True,
+                    torch.tensor([b[2] for b in batch], dtype=replay.starts.dtype, device="cpu", pin_memory=use_pinned),
+                    non_blocking=use_pinned,
                 )
                 replay.graph.replay()
                 # Preserve outputs across replays of the same shared graph pool.

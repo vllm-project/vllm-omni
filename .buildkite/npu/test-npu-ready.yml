@@ -18,6 +18,7 @@ steps:
             tests/platforms/npu/test_minicpmo_kstep_gate.py
             tests/platforms/npu/test_minicpmo_talker_graph_cleanup.py
             tests/platforms/npu/test_npu_device_copy.py
+            tests/platforms/npu/test_qwen3_omni_codec_stream_npu.py
             -m 'core_model and npu and A3 and omni'
             --run-level 'core_model'
           - >-
@@ -29,6 +30,7 @@ steps:
             tests/platforms/npu/test_npu_generation_forward_context.py
             tests/platforms/npu/test_npu_moe_comm_context.py
             tests/platforms/npu/test_code2wav_graph_wrapper.py
+            tests/platforms/npu/test_qwen3_omni_codec_stream_npu.py
             tests/diffusion/test_vllm_config.py
             tests/diffusion/models/magi2/test_npu_mhc.py
             -m 'core_model and cpu'

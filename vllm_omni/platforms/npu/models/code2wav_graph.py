@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Exact-shape Ascend graph execution for the shared codec chunk decoder."""
 
+import os
 from collections.abc import Iterable
 
 import torch
@@ -17,8 +18,14 @@ MAX_CODE2WAV_NON_STREAMING_BATCH_SIZE = 8
 
 def prepare_code2wav_graph_runtime() -> None:
     """Select ACLNN convolution kernels in the Code2Wav stage process."""
-    torch.npu.config.allow_internal_format = False
-    torch.npu.set_compile_mode(jit_compile=False)
+    if os.environ.get("ASCEND_LAUNCH_BLOCKING") == "1":
+        raise RuntimeError(
+            "Code2Wav NPUGraph capture is incompatible with "
+            "ASCEND_LAUNCH_BLOCKING=1; unset it or set it to 0 before startup."
+        )
+    npu = getattr(torch, "npu")
+    npu.config.allow_internal_format = False
+    npu.set_compile_mode(jit_compile=False)
 
 
 def plan_code2wav_graph_shapes(

@@ -503,7 +503,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             # ramp stays on the windowed decoder for the entire request.
             if (
                 slots
-                and current_omni_platform.is_cuda()
+                and (current_omni_platform.is_cuda() or current_omni_platform.is_npu())
                 and vllm_config.model_config.async_chunk
                 and not vllm_config.model_config.enforce_eager
                 and parse_chunk_ramp(dict(extra)) is None
@@ -2173,8 +2173,11 @@ class Qwen3OmniMoeForConditionalGeneration(
         if stream is not None:
             try:
                 stream.warmup(self.code2wav, streaming_batch_sizes)
-            except RuntimeError as error:
-                if not is_recoverable_capture_error(error):
+            except Exception as error:
+                if current_omni_platform.is_npu():
+                    self.code2wav.release_cudagraph()
+                    raise
+                if not isinstance(error, RuntimeError) or not is_recoverable_capture_error(error):
                     raise
                 self.codec_stream = None
                 self.on_requests_finished = None
