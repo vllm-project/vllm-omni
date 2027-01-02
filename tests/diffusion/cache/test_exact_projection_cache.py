@@ -268,3 +268,155 @@ def test_inference_weights_without_versions_use_safe_runtime_path(mocker):
         linear.weight.add_(1)
         assert torch.equal(cache.project("a", linear, x, compute), linear(x))
         assert compute.call_count == 2 and not cache._entries
+
+
+def test_tp_vote_prefers_cpu_group_without_device_all_reduce(monkeypatch, mocker):
+    import torch.distributed as dist
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linear = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    compute = mocker.Mock(side_effect=lambda: linear(x))
+    cpu_group = object()
+    device_all_reduce = mocker.Mock(side_effect=AssertionError("must not sync device"))
+    reduced_results = iter([1, 2])
+    observed = []
+
+    def fake_cpu_all_reduce(tensor, group=None):
+        observed.append((tensor.device.type, tensor.dtype, int(tensor.item()), group))
+        tensor.fill_(next(reduced_results))
+
+    monkeypatch.setattr(dist, "all_reduce", fake_cpu_all_reduce)
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.project("a", linear, x, compute)
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(
+            vllm.distributed,
+            "get_tp_group",
+            lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=device_all_reduce),
+        )
+        # Disagreed vote (1/2) must force recomputation on every rank.
+        cache.project("a", linear, x, compute)
+        assert compute.call_count == 2
+        # Unanimous vote (2/2) hits without touching the device communicator.
+        cache.project("a", linear, x, compute)
+        assert compute.call_count == 2
+        assert cache.hits == 1
+    device_all_reduce.assert_not_called()
+    assert observed == [("cpu", torch.int32, 1, cpu_group), ("cpu", torch.int32, 1, cpu_group)]
+
+
+def _gloo_vote_worker(rank: int, port: int, result_queue) -> None:
+    import torch.distributed as dist
+    import vllm.distributed
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+    )
+    orig_ws = vllm.distributed.get_tensor_model_parallel_world_size
+    orig_grp = vllm.distributed.get_tp_group
+    try:
+        cpu_group = dist.new_group(ranks=[0, 1], backend="gloo")
+        cache = ExactProjectionCache()
+        torch.manual_seed(0)
+        linear = torch.nn.Linear(2, 2)
+        x = torch.ones(1, 2)
+        calls = [0]
+
+        def compute():
+            calls[0] += 1
+            return linear(x)
+
+        device_all_reduce_called = [False]
+
+        def fail_device_all_reduce(_tensor):
+            device_all_reduce_called[0] = True
+            raise AssertionError("device all_reduce must not be called when cpu_group exists")
+
+        vllm.distributed.get_tensor_model_parallel_world_size = lambda: 2
+        vllm.distributed.get_tp_group = lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=fail_device_all_reduce)
+        with torch.no_grad():
+            cache.prepare(x)
+            # Seed ONLY rank 0 with the exact 3-tuple cache entry before TP=2 voting so call 1
+            # exercises a true divergent vote (rank 0 hit=1 vs rank 1 miss=0 -> sum=1 != 2 -> both recompute).
+            if rank == 0:
+                vllm.distributed.get_tensor_model_parallel_world_size = lambda: 1
+                cache.project("a", linear, x, lambda: linear(x).clone())
+                vllm.distributed.get_tensor_model_parallel_world_size = lambda: 2
+            out1 = cache.project("a", linear, x, compute)
+            assert cache.hits == 0, f"rank {rank}: divergent 1/2 vote must not hit"
+            out2 = cache.project("a", linear, x, compute)
+        result_queue.put(
+            (
+                rank,
+                calls[0],
+                cache.hits,
+                device_all_reduce_called[0],
+                torch.equal(out1, out2),
+            )
+        )
+    finally:
+        vllm.distributed.get_tensor_model_parallel_world_size = orig_ws
+        vllm.distributed.get_tp_group = orig_grp
+        dist.destroy_process_group()
+
+
+def test_tp_vote_real_gloo_two_ranks_agreement():
+    import socket
+
+    import torch.multiprocessing as mp
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_gloo_vote_worker, args=(port, q), nprocs=2, join=True)
+    results = sorted([q.get(timeout=30), q.get(timeout=30)], key=lambda r: r[0])
+    for rank, calls, hits, device_called, equal_out in results:
+        assert calls == 1, f"rank {rank} expected 1 compute call on disagreed vote, got {calls}"
+        assert hits == 1, f"rank {rank} expected 1 hit on unanimous vote, got {hits}"
+        assert not device_called
+        assert equal_out
+
+
+def test_tp_vote_explicit_cpu_device_under_meta_default_device(monkeypatch, mocker):
+    import torch.distributed as dist
+    import vllm.distributed
+
+    cache = ExactProjectionCache()
+    linear = torch.nn.Linear(2, 2)
+    x = torch.ones(1, 2)
+    precomputed = linear(x).detach()
+    compute = mocker.Mock(return_value=precomputed)
+    cpu_group = object()
+    device_all_reduce = mocker.Mock(side_effect=AssertionError("must not sync device"))
+    observed = []
+
+    def fake_cpu_all_reduce(tensor, group=None):
+        observed.append((tensor.device.type, tensor.dtype, int(tensor.item()), group))
+        tensor.fill_(2)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_cpu_all_reduce)
+    with torch.no_grad():
+        cache.prepare(x)
+        cache.project("a", linear, x, compute)
+        monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2)
+        monkeypatch.setattr(
+            vllm.distributed,
+            "get_tp_group",
+            lambda: SimpleNamespace(cpu_group=cpu_group, all_reduce=device_all_reduce),
+        )
+        with torch.device("meta"):
+            out = cache.project("a", linear, x, compute)
+    assert torch.equal(out, precomputed)
+    assert compute.call_count == 1
+    assert cache.hits == 1
+    device_all_reduce.assert_not_called()
+    assert observed == [("cpu", torch.int32, 1, cpu_group)]
