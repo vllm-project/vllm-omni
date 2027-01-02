@@ -20,7 +20,11 @@ from vllm.multimodal.cache import ShmObjectStoreSenderCache
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
 
-from vllm_omni.config.stage_config import STREAMING_UPDATE_TRANSFORM_ATTR, get_unsupported_mrv2_sampling_params
+from vllm_omni.config.stage_config import (
+    STREAMING_UPDATE_TRANSFORM_ATTR,
+    get_unsupported_mrv2_sampling_params,
+    resolve_stage_speculative_request_validators,
+)
 from vllm_omni.data_entry_keys import REQUEST_ARTIFACT_DIRS_KEY, TRANSFORM_OWNED_META_KEYS
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.async_engine_utils import (
@@ -102,6 +106,32 @@ class AsyncOmniEngine(OmniEngineBase):
                 f"request {request_id} set unsupported sampling parameter(s): {', '.join(bad)}. "
                 "Remove the unsupported parameters"
             )
+
+    def _validate_stage_speculative_sampling_params(
+        self,
+        request_id: str,
+        sampling_params_list: Sequence[Any],
+        *,
+        entry_stage_id: int,
+        final_stage_id: int,
+        resumable: bool = False,
+    ) -> None:
+        """Reject speculative-stage incompatible sampling params at admission."""
+        validators = getattr(self, "_stage_speculative_request_validators", None)
+        if validators is None:
+            validators = resolve_stage_speculative_request_validators(
+                getattr(self, "stage_vllm_configs", None) or (),
+                getattr(self, "stage_configs", None) or (),
+            )
+            self._stage_speculative_request_validators = validators
+        if not validators:
+            return
+        end_stage = max(entry_stage_id, final_stage_id)
+        for stage_id in range(entry_stage_id, min(end_stage + 1, len(validators), len(sampling_params_list))):
+            validator = validators[stage_id]
+            stage_params = sampling_params_list[stage_id]
+            if validator is not None and stage_params is not None:
+                validator(request_id, stage_params, resumable=resumable)
 
     def _resolve_mm_hasher_algorithm(self) -> str:
         """Return the MM hash algorithm configured for stage 0.
@@ -314,6 +344,13 @@ class AsyncOmniEngine(OmniEngineBase):
 
         params = effective_sampling_params_list[0]
         self._validate_stage0_sampling_params(request_id, params, entry_stage_id=entry_stage_id)
+        self._validate_stage_speculative_sampling_params(
+            request_id,
+            effective_sampling_params_list,
+            entry_stage_id=entry_stage_id,
+            final_stage_id=final_stage_id,
+            resumable=resumable,
+        )
 
         # Keep the original prompt for downstream stages (they need the raw
         # dict, e.g. for multi_modal_data).

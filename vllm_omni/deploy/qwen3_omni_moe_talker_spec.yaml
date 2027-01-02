@@ -1,0 +1,42 @@
+# Opt-in Qwen3-Omni-MoE deploy profile enabling Stage-1 (Talker) greedy
+# speculative decoding on MRv2 (RFC #7837 Phase 2, full-payload mode).
+#
+# Launch example:
+#   vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+#     --deploy-config vllm_omni/deploy/qwen3_omni_moe_talker_spec.yaml
+base_config: qwen3_omni_moe.yaml
+async_chunk: false
+
+connectors:
+  connector_of_shared_memory:
+    extra:
+      talker_first_audio: false
+      talker_compact_frames: false
+
+stages:
+  - stage_id: 1
+    async_scheduling: false
+    enable_prefix_caching: false
+    speculative_config:
+      method: qwen3_omni_talker_ngram
+      num_speculative_tokens: 3
+      prompt_lookup_min: 1
+      prompt_lookup_max: 3
+    subtalker_sampling_params:
+      do_sample: false
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 4096
+      repetition_penalty: 1.0
+      frequency_penalty: 0.0
+      presence_penalty: 0.0
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          talker_first_audio: false
+          talker_compact_frames: false

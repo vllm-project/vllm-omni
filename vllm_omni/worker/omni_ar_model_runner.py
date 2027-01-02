@@ -764,6 +764,21 @@ class OmniARModelRunner(OmniGPUModelRunner):
         num_spec_tokens = draft.num_spec_tokens
         if self._model_state_drafts:
             proposal = self.speculator.reserve_audio_drafts(self.model_state, input_batch, num_sampled, num_spec_tokens)
+            if getattr(self.speculator, "uses_draft_tokens_handler", False):
+                self.req_states.draft_tokens[input_batch.idx_mapping] = -1
+                active_width = 0
+                if proposal is not None and num_spec_tokens > 0:
+                    rows, control = proposal
+                    active_width = min(int(control.shape[1]), num_spec_tokens)
+                    if active_width > 0:
+                        self.req_states.draft_tokens[input_batch.idx_mapping[rows], :active_width] = control[
+                            :, :active_width
+                        ]
+                self.draft_tokens_handler.set_draft_tokens(
+                    input_batch,
+                    self.req_states.draft_tokens[input_batch.idx_mapping, :active_width],
+                )
+                return
             if proposal is not None:
                 rows, control = proposal
                 self.req_states.draft_tokens[input_batch.idx_mapping[rows]] = control

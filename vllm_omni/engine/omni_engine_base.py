@@ -499,6 +499,12 @@ class OmniEngineBase:
             cast(StageClient, pool.stage_client) for pool in self.stage_pools if pool.stage_client is not None
         ]
         self.stage_vllm_configs = [pool.stage_vllm_config for pool in self.stage_pools]
+        from vllm_omni.config.stage_config import resolve_stage_speculative_request_validators
+
+        self._stage_speculative_request_validators = resolve_stage_speculative_request_validators(
+            self.stage_vllm_configs,
+            self.stage_configs,
+        )
         self.output_processors = [pool.output_processor for pool in self.stage_pools]
         self.input_processor = (
             build_stage0_input_processor(

@@ -241,6 +241,14 @@ class Qwen3OmniMoeForConditionalGeneration(
     ) -> OmniModelState:
         from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
+        if self.model_stage == "talker" and getattr(vllm_config, "speculative_config", None) is not None:
+            if current_omni_platform.is_npu():
+                raise ValueError("Qwen3-Omni Talker speculative decoding is not yet supported on NPU")
+            from vllm_omni.model_executor.models.qwen3_omni.talker_spec_model_state import (
+                Qwen3OmniTalkerSpecModelState,
+            )
+
+            return Qwen3OmniTalkerSpecModelState(vllm_config, self, encoder_cache, device)
         if current_omni_platform.is_npu() and self.model_stage in ("thinker", "talker"):
             from vllm_omni.platforms.npu.models.qwen3_omni_model_state import NPUQwen3OmniModelState
 
@@ -433,6 +441,12 @@ class Qwen3OmniMoeForConditionalGeneration(
             self.mtp_sample_steps = max(0, int(talker_config.code_predictor_config.num_code_groups) - 1)
             self.mtp_sample_vocab_size = self._codec_codebook_size
             self.talker_mtp_accepts_per_row_generators = True
+            if getattr(vllm_config, "speculative_config", None) is not None:
+                from vllm_omni.model_executor.models.qwen3_omni.talker_spec_adapter import (
+                    validate_talker_spec_stage_config,
+                )
+
+                validate_talker_spec_stage_config(vllm_config)
             self._apply_subtalker_sampling_params(getattr(vllm_config.model_config, "subtalker_sampling_params", None))
 
             # Decode each stream's first frame here (see talker_first_audio_enabled).
