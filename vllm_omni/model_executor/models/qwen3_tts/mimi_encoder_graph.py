@@ -16,7 +16,7 @@ from .reference_encoder_graph import CapturedBucket, CUDAEncoderGraphRunner
 
 logger = init_logger(__name__)
 
-DEFAULT_MIMI_BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4)
+DEFAULT_MIMI_BATCH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8)
 DEFAULT_MIMI_FRAME_BUCKETS: tuple[int, ...] = (64, 96, 128)
 
 
@@ -193,12 +193,23 @@ class CUDAMimiEncoderGraphRunner(CUDAEncoderGraphRunner):
         if bsz <= 0 or sample_len <= 0:
             return None
         valid_frames = (sample_len + self.downsample_rate - 1) // self.downsample_rate
+        max_b = self.batch_buckets[-1]
+        if bsz > max_b:
+            chunks = []
+            for start in range(0, bsz, max_b):
+                chunk_out = self.maybe_encode(input_values[start : start + max_b], num_quantizers)
+                if chunk_out is None:
+                    return None
+                chunks.append(chunk_out)
+            return torch.cat(chunks, dim=0)
         target_b = next((b for b in self.batch_buckets if b >= bsz), None)
         target_f = next((f for f in self.frame_buckets if f >= valid_frames), None)
         if target_b is None or target_f is None:
             return None
 
-        bucket = self.captured[(target_b, target_f)]
+        bucket = self.captured.get((target_b, target_f))
+        if bucket is None:
+            return None
         bucket.static_in.zero_()
         bucket.static_in[:bsz, :, :sample_len].copy_(input_values)
         bucket.static_len.fill_(sample_len)
