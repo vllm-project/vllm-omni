@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="220" viewBox="0 0 900 220">
+  <rect width="900" height="220" fill="white"/>
+  <g font-family="sans-serif" fill="#1f2937">
+    <text font-size="22" x="20" y="32">Historical Ascend C modulation benchmark (overlay baseline)</text>
+    <text font-size="16" x="20" y="65">T=16528, seed 8395, device-event medians: MODE0 1.126696 ms; MODE4 0.490618 ms;</text>
+    <text font-size="16" x="20" y="90">Ascend C 0.474952 ms (2.37x vs MODE0, 1.03x vs MODE4).</text>
+    <text font-size="16" x="20" y="125">BF16-rounded FP64 relative RMS: 0.002144 (MODE0) vs 0.001659 (Ascend C).</text>
+    <text font-size="16" x="20" y="150">Continuous FP64 relative RMS: 0.001659 (MODE0) vs 0.002144 (Ascend C).</text>
+    <text font-size="14" x="20" y="190">Different arithmetic contracts; no unconditional accuracy or upstream speedup claim.</text>
+  </g>
+</svg>
