@@ -8,8 +8,6 @@ from .config import SparkStreamerConfig
 from .pipeline import SparkARPipeline, SparkStreamerH3Pipeline
 from .quantization import register_sparkstreamer_quantization
 
-register_sparkstreamer_quantization()
-
 __all__ = [
     "SparkARPipeline",
     "SparkStreamerConfig",

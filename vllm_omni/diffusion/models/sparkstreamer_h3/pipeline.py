@@ -30,6 +30,7 @@ from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
     _broadcast_rank0_result,
     _broadcast_tensor,
     _dit_rank_world,
+    _publish_any_rank_exception,
     _SingleRankEncoderGroup,
 )
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
@@ -688,12 +689,17 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         base = model_root
         self._base_dir = base
         merged_transformer = self._cfg.merged_transformer
+        checkpoint = self._cfg.checkpoint_path
+        if merged_transformer and checkpoint:
+            raise ValueError(
+                "model_config.sparkstreamer_checkpoint_path and "
+                "model_config.sparkstreamer_merged_transformer are mutually exclusive"
+            )
         self._quant = None
         self.quant_summary: dict[str, Any] = {"mode": "off"}
         if merged_transformer:
             self._adapter = None
         else:
-            checkpoint = self._cfg.checkpoint_path
             if not checkpoint:
                 raise ValueError(
                     "SparkStreamer serving needs weights: set model_config.sparkstreamer_checkpoint_path "
@@ -733,6 +739,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             stage=self._cfg.stage,
             steps=self._cfg.stage_steps,
             adapter=self._adapter,
+            has_writer=bool(self._cfg.sgf_plus_writer),
         )
         if self._stage_spec.stage in ("2", "3", "4") and not self._av:
             raise ValueError(
@@ -773,10 +780,11 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         encoder_device_raw = self._cfg.text_encoder_device
         encoder_device = torch.device(encoder_device_raw) if encoder_device_raw else self.device
         self._encoder_device = encoder_device
-        with torch.device(encoder_device):
+        init_encoder_device = torch.device("cpu") if self._encoder_layerwise else encoder_device
+        with torch.device(init_encoder_device):
             self.text_encoder = MiniMaxH3Qwen3VLEncoder(
                 str(base / "text_encoder"),
-                device=encoder_device,
+                device=init_encoder_device,
                 load_model=self._rank == 0,
                 encoder_group=_SingleRankEncoderGroup(self._rank),
             )
@@ -840,7 +848,17 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                         _vae_lw["streamed_gib"],
                     )
                 else:
-                    self.video_vae = SparkARVideoVAE(vae.to(vae_device).eval())
+                    vae = vae.to(vae_device).eval()
+                    if (
+                        self._cfg.vae_tiles
+                        and _vae_dtype is torch.float32
+                        and self._cfg.vae_narrow_half
+                        and vae_device.type == "cuda"
+                    ):
+                        from .vae import narrow_vae_weights
+
+                        narrow_vae_weights(vae)
+                    self.video_vae = SparkARVideoVAE(vae)
                 self.decoder = SparkARStreamingDecoder(self.video_vae, device=vae_device)
                 self._decode_async = not self._vae_two_phase and self._cfg.decode_async and vae_device.type == "cuda"
                 silence = self._load_silence(base, config.get("sparkstreamer_silence_path"))
@@ -873,7 +891,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                     vae = vae.to("cpu").eval()
                 else:
                     vae = vae.to(vae_device).eval()
-                if _vae_dtype is torch.float32 and self._cfg.vae_narrow_half:
+                if _vae_dtype is torch.float32 and self._cfg.vae_narrow_half and vae_device.type == "cuda":
                     from .vae import narrow_vae_weights
 
                     narrow_vae_weights(vae)
@@ -881,14 +899,17 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 if self._vae_two_phase:
                     self.video_vae._device_override = vae_device
                 self.decoder = SparkARStreamingDecoder(self.video_vae, device=vae_device)
+                self._decode_async = not self._vae_two_phase and self._cfg.decode_async and vae_device.type == "cuda"
             except Exception as exc:
                 error = exc
-        _broadcast_rank0_result(None, error)
+        _publish_any_rank_exception(error)
         if self._cfg.vae_tiling and self.video_vae is not None:
             self.video_vae.model.use_tiling = True
         self._vae_tile_parallel = False
         self._vae_tiles_pipeline = not self._vae_two_phase and self._cfg.vae_tiles_pipeline
         if self._cfg.vae_tiles:
+            import torch.distributed as dist
+
             from .vae import decode_group, install_tile_parallel
 
             if self.video_vae is None or self.decoder is None:
@@ -896,7 +917,12 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             group, tile_rank, tile_world = _dit_rank_world()
             fanin = None
             if self._vae_tiles_pipeline and tile_world > 1:
-                fanin = decode_group(list(range(tile_world)))
+                ranks = (
+                    dist.get_process_group_ranks(group)
+                    if dist.is_initialized() and group is not None
+                    else list(range(tile_world))
+                )
+                fanin = decode_group(ranks)
                 if fanin is None:
                     logger.info(
                         "[sparkstreamer] could not create a separate decode communicator; "
@@ -916,9 +942,9 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 )
             self._vae_tile_parallel = True
             if not self._vae_tiles_pipeline:
-                if self._decode_async and not self._cfg.vae_tiles_async:
+                if self._decode_async:
                     self._decode_async = False
-                    logger.info("[sparkstreamer] tile decode stays synchronous (sparkstreamer_vae_tiles_async=False)")
+                    logger.info("[sparkstreamer] tile decode stays synchronous without a dedicated decode communicator")
             else:
                 self._decode_async = True
                 logger.info(
@@ -1052,6 +1078,11 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             original_encode = self.text_encoder.encode_ids
 
             def _encode_then_release(*args: Any, **kwargs: Any) -> Any:
+                from vllm_omni.diffusion.offloader.component_utils import move_non_block_state_to_device
+
+                groups = getattr(self.text_encoder, "_sparkar_layerwise_groups", None) or []
+                if groups:
+                    move_non_block_state_to_device(self.text_encoder, groups, _enc_target)
                 try:
                     return original_encode(*args, **kwargs)
                 finally:
@@ -1110,6 +1141,15 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 manifest.get("alpha", manifest["rank"]),
             )
         if getattr(self, "_offload_blocks", 0):
+            for module in self.transformer.modules():
+                quant_method = getattr(module, "quant_method", None)
+                if (
+                    quant_method is not None
+                    and hasattr(quant_method, "process_weights_after_loading")
+                    and not getattr(module, "_already_called_process_weights_after_loading", False)
+                ):
+                    quant_method.process_weights_after_loading(module)
+                    module._already_called_process_weights_after_loading = True
             staged = self.transformer.install_block_offload(self._offload_blocks)
             logger.info("[sparkstreamer] staged %d transformer blocks on the host", staged)
         from .attention import install_prefix_mlp_cache
@@ -1166,11 +1206,16 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         from .attention import (
             reset_prefix_mlp_cache,
             reset_segment_cache,
+            reset_window_rotary_cache,
         )
 
         if getattr(self, "transformer", None) is not None:
             reset_prefix_mlp_cache(self.transformer)
+            adaln_cache = getattr(self.transformer, "adaln_cache", None)
+            if getattr(self, "_adaln_offload", False) and adaln_cache is not None:
+                adaln_cache.clear()
         reset_segment_cache()
+        reset_window_rotary_cache()
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         session = self._sessions.pop(session_id, None)
@@ -1371,7 +1416,8 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         if self._decode_executor is None:
             from concurrent.futures import ThreadPoolExecutor
 
-            self._decode_stream = torch.cuda.Stream(device=self.device)
+            vae_device = getattr(self, "_vae_device", None) or self.device
+            self._decode_stream = torch.cuda.Stream(device=vae_device)
             self._decode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sparkstreamer-decode")
         return self._decode_executor
 
@@ -1379,7 +1425,8 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         stream = getattr(self, "_decode_stream", None)
         if stream is None:
             return fn(*args, **kwargs)
-        current_omni_platform.set_device(self.device)
+        vae_device = getattr(self, "_vae_device", None) or self.device
+        current_omni_platform.set_device(vae_device)
         with torch.cuda.stream(stream):
             return fn(*args, **kwargs)
 
@@ -1674,8 +1721,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             fast.warmed = True
             if fastpath.CAPTURE == "warmup":
                 want_writer = (
-                    getattr(self, "_sgf_plus", False)
-                    and (getattr(self, "_cfg", None) or SparkStreamerConfig()).sgf_plus_warmup
+                    bool(fast.sgf_plus) and (getattr(self, "_cfg", None) or SparkStreamerConfig()).sgf_plus_warmup
                 )
                 roles = (False, True) if want_writer else (False,)
                 for role in roles:
@@ -1705,7 +1751,13 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             step = int(bad.nonzero()[0, 0])
             raise FloatingPointError(f"non-finite SparkStreamer chunk={session.next_chunk}, denoise={step}")
         try:
-            self._predict_fast(session, clean, fast.one, cache=cache, key=("commit",), commit=True)
+            with fastpath.writing(fast.sgf_plus):
+                writer_ready = fastpath.condition_ready(fast)
+            if writer_ready:
+                self._predict_fast(session, clean, fast.one, cache=cache, key=("commit",), commit=True)
+            else:
+                with fastpath.writing(fast.sgf_plus), fastpath.capture_prefix(fast):
+                    self._predict(session, clean, fast.one, cache=cache, commit=True, writes=fast.sgf_plus)
             cache.commit_chunk(session.next_chunk)
         except BaseException:
             cache.abort()
@@ -1907,22 +1959,18 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             _ranks_decode = self._rank == 0 or self._vae_tile_parallel
             if inputs.output_type != "latent" and _ranks_decode and getattr(self, "_decode_async", False):
                 _decode_pool = self._decode_pool()
-            if _decode_pool is not None and session.fast is not None and fastpath.VAE_GRAPH:
+            if (
+                _decode_pool is not None
+                and session.fast is not None
+                and fastpath.VAE_GRAPH
+                and not self._vae_tile_parallel
+            ):
                 from . import vae as vae_graph
 
                 tiles = vae_graph.capture_with_resident_blocks(
                     self.decoder, session.layout.latent_height, session.layout.latent_width
                 )
                 if tiles is not None:
-                    replicas = []
-                    if fastpath.VAE_SPREAD and not tiles.replicas and torch.distributed.is_initialized():
-                        heads = self.transformer.blocks[0].attn.num_heads // session.fast.world
-                        replicas = vae_graph.replica_devices(
-                            self.decoder.device,
-                            torch.distributed.get_world_size(),
-                            fastpath.kv_growth_bytes(session.fast, session.layout, heads),
-                            tiles.weight_bytes() + (4 << 30),
-                        )
                     extra = (
                         []
                         if tiles.replicas
@@ -1931,12 +1979,11 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                             for d in (getattr(self, "_cfg", None) or SparkStreamerConfig()).fast_vae_devices
                         ]
                     )
-                    _prewarm = _decode_pool.submit(
-                        tiles.prewarm,
+                    tiles.prewarm(
                         self.decoder,
                         session.layout.latent_height,
                         session.layout.latent_width,
-                        replicas,
+                        (),
                         always=extra,
                     )
             _fast_np = session.fast is not None and _decode_pool is not None and inputs.output_type == "np"
@@ -2021,7 +2068,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 "sparkstreamer_history": inputs.history_mode,
                 "sparkstreamer_history_sha256": inputs.history.digest if inputs.history is not None else None,
             }
-            if session.av_plan is not None and session.audio_out:
+            if self._rank == 0 and session.av_plan is not None and session.audio_out:
                 count = 5 * inputs.camera.geometry.decoded_frames // 3
                 audio_latents = torch.cat(session.audio_out, dim=3)[0, :, :, :count]
                 if inputs.output_type == "latent":
@@ -2091,13 +2138,19 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor, **kwargs: Any) -> None:
         del kwargs
         session = self._sessions[state.extra["sparkstreamer_session_id"]]
-        clean = state.latents + (1.0 - state.current_timestep) * noise_pred.float()
+        prev_time = state.current_timestep
+        prev_step = state.step_in_chunk
+        clean = state.latents + (1.0 - prev_time) * noise_pred.float()
         if not bool(torch.isfinite(clean).all()):
             raise FloatingPointError("non-finite SparkStreamer stepwise clean sample")
         state.step_index += 1
         state.step_in_chunk += 1
         if state.step_in_chunk < 4:
-            state.latents = scale_noise(clean, self._noise(session), state.current_timestep)
+            if prev_step < getattr(self, "_relay_steps", 0):
+                noise = (state.latents - prev_time * clean) / (1.0 - prev_time)
+            else:
+                noise = self._noise(session)
+            state.latents = scale_noise(clean, noise, state.current_timestep)
         else:
             state.latents = clean
 

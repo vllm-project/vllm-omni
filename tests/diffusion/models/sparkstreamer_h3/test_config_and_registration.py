@@ -278,3 +278,133 @@ def test_default_transformer_subfolder_and_prime_adaln_uses_parent_prefill(monke
     pipe._cfg = SparkStreamerConfig(adaln_precompute=False)
     pipe._prime_adaln(fast, session)
     assert called == [4]
+
+
+def test_serving_pipeline_fixes_fast_writer_cache_reset_relay_and_vae_device(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import checkpoint
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline as pipeline_mod
+    from vllm_omni.diffusion.models.sparkstreamer_h3.attention import FastState
+
+    assert checkpoint.resolve(stage="6", adapter=None, has_writer=True).stage == "6"
+    assert checkpoint.resolve(stage="auto", adapter=None, has_writer=True).stage == "6"
+    assert (
+        checkpoint.trained_rola_model_config({}, SimpleNamespace(rola_contract={"config": {}}))[
+            "sparkstreamer_rola_provider"
+        ]
+        == "triton"
+    )
+
+    # 1) _reset_request_caches clears offloaded adaln_cache and _WINDOW_ROTARY_CACHE
+    cleared: list[str] = []
+    pipe: Any = object.__new__(pipeline_mod.SparkStreamerH3Pipeline)
+    pipe._adaln_offload = True
+    pipe.transformer = SimpleNamespace(
+        blocks=[],
+        adaln_cache=SimpleNamespace(clear=lambda: cleared.append("adaln")),
+    )
+    attention._WINDOW_ROTARY_CACHE[("dummy",)] = (torch.zeros(1), torch.zeros(1))
+    pipe._reset_request_caches()
+    assert cleared == ["adaln"]
+    assert len(attention._WINDOW_ROTARY_CACHE) == 0
+
+    # 2) _decode_pool / _on_decode_stream target _vae_device instead of self.device
+    seen_devices: list[Any] = []
+    pipe.device = torch.device("cuda:0")
+    pipe._vae_device = torch.device("cuda:1")
+    pipe._decode_executor = None
+
+    def make_stream(device: Any = None) -> SimpleNamespace:
+        seen_devices.append(device)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(torch.cuda, "Stream", make_stream)
+    monkeypatch.setattr(
+        pipeline_mod.current_omni_platform,
+        "set_device",
+        lambda device: seen_devices.append(device),
+    )
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: __import__("contextlib").nullcontext())
+    pool = pipe._decode_pool()
+    try:
+        assert pipe._on_decode_stream(lambda x: x + 1, 2) == 3
+    finally:
+        pool.shutdown(wait=True)
+    assert seen_devices == [torch.device("cuda:1"), torch.device("cuda:1")]
+
+    # 3) step_scheduler uses deterministic relay noise for step < _relay_steps
+    pipe._relay_steps = 1
+    pipe._sessions = {"s": SimpleNamespace()}
+    pipe._noise = lambda s: torch.full((1, 2), 99.0)
+
+    class _FakeState:
+        def __init__(self) -> None:
+            self.extra = {"sparkstreamer_session_id": "s"}
+            self.latents = torch.tensor([[2.0, 4.0]])
+            self.timesteps = torch.tensor([0.5, 0.25, 0.1, 0.0])
+            self.step_index = 0
+            self.step_in_chunk = 0
+
+        @property
+        def current_timestep(self) -> torch.Tensor:
+            return self.timesteps[self.step_index]
+
+    state: Any = _FakeState()
+    pipe.step_scheduler(state, torch.zeros_like(state.latents))
+    # prev_time=0.5, clean=2.0 -> relay noise = (2 - 0.5*2)/0.5 = 2.0, next t=0.25 -> 0.25*2 + 0.75*2 = 2.0
+    torch.testing.assert_close(state.latents, torch.tensor([[2.0, 4.0]]))
+    # step 1 >= _relay_steps -> draws random _noise (99.0)
+    pipe.step_scheduler(state, torch.zeros_like(state.latents))
+    assert float(state.latents[0, 0]) > 50.0
+
+    # 4) _generate_fast captures writer role when fast.sgf_plus is True (even when _sgf_plus is False)
+    pipe._sgf_plus = False
+    pipe._cfg = SparkStreamerConfig(sgf_plus_warmup=False)
+    pipe.transformer = SimpleNamespace(blocks=[object()])
+    pipe._ar_state = None
+    predict_calls: list[tuple[bool, bool]] = []
+    commit_fast_calls: list[bool] = []
+    fast = FastState(
+        viewmats=torch.zeros(1),
+        intrinsics=torch.zeros(1),
+        noise=torch.zeros(1, 24, 5, 2, 2),
+        times=torch.tensor([0.5]),
+        one=torch.tensor(1.0),
+        group=None,
+        rank=0,
+        world=1,
+        layers=1,
+        sgf_plus=True,
+        ready=True,
+        warmed=False,
+    )
+    fast.prefix_kv[(False, 0)] = (torch.zeros(1), torch.zeros(1))
+    session: Any = SimpleNamespace(
+        fast=fast,
+        next_chunk=0,
+        layout=None,
+        audio_t=torch.tensor(1.0),
+        generator=torch.Generator().manual_seed(0),
+        cache=SimpleNamespace(commit_chunk=lambda idx: None, abort=lambda: None),
+    )
+
+    def fake_predict(sess, lat, t, *, cache, commit=False, writes=None):
+        predict_calls.append((commit, bool(writes)))
+        fast.prefix_kv[(bool(writes), 0)] = (torch.zeros(1), torch.zeros(1))
+        return torch.zeros_like(lat)
+
+    def fake_predict_fast(sess, lat, t, *, cache, key, commit=False):
+        commit_fast_calls.append(commit)
+        return torch.zeros_like(lat)
+
+    pipe._predict = fake_predict
+    pipe._predict_fast = fake_predict_fast
+    monkeypatch.setattr(pipeline_mod.fastpath, "CAPTURE", "warmup")
+    out = pipe._generate_fast(session)
+    assert out.shape == (1, 24, 5, 2, 2)
+    # Warmup ran denoiser role (sgf_plus_warmup=False skipped writer warmup), so commit fell back to capture_prefix
+    assert (True, True) in predict_calls
+    assert True not in commit_fast_calls
