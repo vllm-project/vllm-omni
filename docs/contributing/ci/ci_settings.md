@@ -755,7 +755,9 @@ The Simple Test group partitions `core_model and cpu` by test directory.
 Diffusion and Model Executor use [automatic sharding](#automatic-shard-planning)
 within their directory jobs. Both run four pytest workers per shard. Diffusion
 sets `OMP_NUM_THREADS=2`. Model Executor sets `OMP_NUM_THREADS=1` to keep
-Chatterbox's exact audio comparisons stable.
+Chatterbox's exact audio comparisons stable. Ready runs S3Gen decoder checks
+with smaller layers, including both 64-row comparisons. The weekly Chatterbox
+job runs the original decoder and stage checks on CPU alongside its CUDA tests.
 
 Include each top-level test directory in one CPU command. List a shared source
 in every preset whose tests exercise it. For example, changing
