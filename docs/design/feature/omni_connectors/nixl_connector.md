@@ -91,7 +91,15 @@ stages:
 
 Parameters:
 
-- `host`: address the producer binds its handshake socket to (`"auto"` to detect).
+- `host`: address the producer binds its handshake socket to. An omitted or
+  null value and automatic placeholders such as `"auto"` use route detection
+  on both the producer and the same-host receiver fallback.
+  For a headless producer, an automatic address in stage-client metadata comes
+  from the replica's registered contact address when available. Registration
+  normally selects the interface used to reach the Omni master. On hosts where
+  that interface differs from the producer's default route, set `host` on the
+  edge to the producer's concrete, reachable NIXL interface address. If
+  `sender_host` is also set, it must reach the same listener.
 - `zmq_port`: handshake port. If a producer omits it, an ephemeral port is opened
   for ownership claims and returned in `put()` metadata. The value in the deploy YAML is a
   base port. Purpose, replica, rank, and producer-stage offsets are added centrally,
@@ -99,6 +107,9 @@ Parameters:
   without one config entry per rank.
 - `sender_host` / `sender_zmq_port`: consumer-side override naming the producer's
   handshake endpoint. Only needed when the consumer cannot learn it from metadata.
+  With no concrete sender or host address, a same-host receiver uses its routed
+  local address. Multi-host receivers without endpoint metadata require an
+  explicit producer address.
   In replicated deployments, the producer endpoint is carried with each request and
   selected at `get()` time; it is not mutable connector-wide state.
   Explicit sender ports are preserved, not recomputed using the receiver replica.
