@@ -582,7 +582,9 @@ x-sparse-fa4: &sparse_fa4
   - tests/helpers/
   - tests/diffusion/attention/
   - vllm_omni/diffusion/
-  - vllm_omni/platforms/
+  - vllm_omni/platforms/__init__.py
+  - vllm_omni/platforms/interface.py
+  - vllm_omni/platforms/cuda/
   - pyproject.toml
   - docker/Dockerfile.ci
 
@@ -603,7 +605,9 @@ x-sparse-ulysses: &sparse_ulysses
   - vllm_omni/diffusion/module_residency.py
   - vllm_omni/diffusion/offloader/
   - vllm_omni/diffusion/utils/
-  - vllm_omni/platforms/
+  - vllm_omni/platforms/__init__.py
+  - vllm_omni/platforms/interface.py
+  - vllm_omni/platforms/cuda/
   - pyproject.toml
   - docker/Dockerfile.ci
 
