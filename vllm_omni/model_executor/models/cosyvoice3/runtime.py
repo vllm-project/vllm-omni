@@ -12,6 +12,8 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+INSTRUCT2_KEY = "instruct2"
+
 _FALSE_ENV_VALUES = ("0", "false", "False", "")
 
 

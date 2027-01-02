@@ -13,7 +13,10 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from transformers import BatchFeature
 from vllm.config import VllmConfig
+from vllm.multimodal.inputs import MultiModalKwargsItems
+from vllm.multimodal.parse import MultiModalDataItems
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import SamplerOutput
 
@@ -760,7 +763,12 @@ def test_mixed_ras_applies_processors_before_greedy_and_random_selection():
 
 @pytest.mark.parametrize(
     "order",
-    [("decode", "short", "decode", "long"), ("short", "decode", "long", "decode"), ("long", "short", "decode")],
+    [
+        ("decode", "short", "decode", "long"),
+        ("short", "decode", "long", "decode"),
+        ("long", "short", "decode"),
+        ("instruct2", "decode", "long"),
+    ],
 )
 def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     model = _make_talker_model()
@@ -771,6 +779,12 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     )
     requests = {
         "decode": (torch.tensor([7]), torch.tensor([False]), None, speech.weight[7:8]),
+        "instruct2": (
+            torch.tensor([1, 1, 20, 21]),
+            torch.tensor([True, True, False, False]),
+            speech.weight[2:4],
+            torch.cat((speech.weight[0:1], text.weight[20:22], speech.weight[1:2])),
+        ),
         "short": (
             torch.tensor([1, 1, 1, 1, 21]),
             torch.tensor([True] * 4 + [False]),
@@ -809,6 +823,17 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
         model._align_prompt_conditioning(conditioning[:-1])
 
 
+@pytest.mark.parametrize("instruct2", [False, True])
+def test_cosyvoice3_prompt_placeholders(instruct2):
+    processor = object.__new__(cosyvoice3.CosyVoice3MultiModalProcessor)
+    kwargs = {"instruct2": True} if instruct2 else {}
+    features = BatchFeature({"speech_token_len": [torch.tensor([3])]})
+    fields = processor._get_mm_fields_config(features, kwargs)
+    items = MultiModalKwargsItems.from_hf_inputs(features, fields)
+    (update,) = processor._get_prompt_updates(MultiModalDataItems(), kwargs, items)
+    assert update.resolve(0).content.full == [1] * (2 if instruct2 else 5)
+
+
 def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model = _make_talker_model()
     speech = nn.Embedding.from_pretrained(torch.arange(100 * 4, dtype=torch.float32).reshape(100, 4))
@@ -838,6 +863,17 @@ def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
         torch.testing.assert_close(embed["speech_token"][row], tokens[item][None])
         torch.testing.assert_close(embed["speech_feat"][row], feats[item][None])
         torch.testing.assert_close(embed["embedding"][row], speakers[item])
+    actual = model.embed_input_ids(
+        torch.tensor([1, 1, 30, 31]),
+        multimodal_embeddings=[encoded[1][:2]],
+        is_multimodal=torch.tensor([True, True, False, False]),
+    )
+    expected = torch.cat((speech.weight[:1], text.weight[30:32], speech.weight[1:2]))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    embed = model.make_omni_output(actual).multimodal_outputs["embed"]
+    torch.testing.assert_close(embed["speech_token"][0], tokens[1][None])
+    torch.testing.assert_close(embed["speech_feat"][0], feats[1][None])
+    torch.testing.assert_close(embed["embedding"][0], speakers[1])
     # A following decode step carries no conditioning.
     model.embed_input_ids(
         torch.tensor([9, 10]), multimodal_embeddings=[], is_multimodal=torch.zeros(2, dtype=torch.bool)
@@ -859,7 +895,8 @@ def test_talker_declares_its_narrow_logits_head():
     assert model.logits_vocab_size is None
 
 
-def test_embed_input_ids_rejects_cross_request_placeholder_block():
+@pytest.mark.parametrize("mask", [[False, True, True, True, True, False], [True, True]])
+def test_embed_input_ids_rejects_invalid_placeholder_block(mask):
     model = _make_talker_model()
     speech = nn.Embedding(100, 4)
     model.model = SimpleNamespace(
@@ -870,9 +907,9 @@ def test_embed_input_ids_rejects_cross_request_placeholder_block():
     )
     with pytest.raises(ValueError, match="complete prefill block"):
         model.embed_input_ids(
-            torch.tensor([7, 1, 1, 1, 1, 20]),
+            torch.ones(len(mask), dtype=torch.long),
             multimodal_embeddings=[speech.weight[2:4]],
-            is_multimodal=torch.tensor([False, True, True, True, True, False]),
+            is_multimodal=torch.tensor(mask),
         )
 
 

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from vllm_omni.config.speech_cache import SpeechCacheConfig
+from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -110,8 +111,6 @@ def test_numeric_waveform_cache_limits(server, entries, budget):
 
 @pytest.mark.asyncio
 async def test_cosyvoice_array_prompt_owns_buffer_without_list_roundtrip(mocker, monkeypatch):
-    from types import SimpleNamespace
-
     from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
     from vllm_omni.entrypoints.openai.tts_adapters.cosyvoice3 import CosyVoice3Adapter
 
@@ -121,7 +120,7 @@ async def test_cosyvoice_array_prompt_owns_buffer_without_list_roundtrip(mocker,
     server._resolve_ref_audio_array = mocker.AsyncMock(return_value=(waveform, 24000, "key"))
     server._resolve_ref_audio = mocker.AsyncMock(side_effect=AssertionError("unnecessary list conversion"))
     adapter = CosyVoice3Adapter(SpeechServingContext(server=server))
-    request = SimpleNamespace(input="Target text.", ref_audio="reference", ref_text="Reference text.", voice=None)
+    request = OpenAICreateSpeechRequest(input="Target text.", ref_audio="reference", ref_text="Reference text.")
     prompt = await adapter._build_prompt(request)
     actual, rate = prompt["multi_modal_data"]["audio"]
     np.testing.assert_array_equal(actual, waveform)
@@ -130,7 +129,10 @@ async def test_cosyvoice_array_prompt_owns_buffer_without_list_roundtrip(mocker,
     actual[0] = 100
     assert waveform[0] == -1
     assert prompt["prompt"] == request.input
-    assert prompt["mm_processor_kwargs"]["prompt_text"].endswith("<|endofprompt|>Reference text.")
+    assert prompt["mm_processor_kwargs"] == {
+        "prompt_text": "You are a helpful assistant.<|endofprompt|>Reference text.",
+        "sample_rate": 24000,
+    }
     server._resolve_ref_audio.assert_not_awaited()
     server._resolve_ref_audio_array.assert_awaited_once_with("reference")
 
@@ -150,7 +152,7 @@ async def test_cosyvoice_reference_prefetch_resamples_and_warms_conditioning(moc
     server.model_config.model = "model-dir"
     warm = mocker.patch.object(cosyvoice3, "prefetch_reference_conditioning")
     adapter = CosyVoice3Adapter(SpeechServingContext(server=server))
-    request = SimpleNamespace(input="Target text.", ref_audio="reference", ref_text="Reference text.", voice=None)
+    request = OpenAICreateSpeechRequest(input="Target text.", ref_audio="reference", ref_text="Reference text.")
     prompt = await adapter._build_prompt(request)
     audio, rate = prompt["multi_modal_data"]["audio"]
     # The processor receives samples at its own rate, so its resampling is a
@@ -168,7 +170,6 @@ async def test_cosyvoice_reference_prefetch_resamples_and_warms_conditioning(moc
 def test_cosyvoice_sampling_mode_sets_control_stops_without_mutating_defaults(mocker, mode):
     from vllm.sampling_params import SamplingParams
 
-    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
     from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
     from vllm_omni.entrypoints.openai.tts_adapters.cosyvoice3 import CosyVoice3Adapter
     from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
