@@ -20,13 +20,15 @@ from typing import Any
 
 import torch
 from torch import nn
+from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.sequence import IntermediateTensors
 
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
-from vllm_omni.diffusion.hooks.sequence_parallel import _get_submodule_by_name
+from vllm_omni.diffusion.hooks.module_path import resolve_module_path
 from vllm_omni.diffusion.mixfusion.execution_plan import expand_per_chunk
 from vllm_omni.diffusion.mixfusion.plan import (
     ChunkedOutput,
@@ -99,7 +101,7 @@ class MixFusionRootHook(ModelHook):
 
     def post_forward(self, module, output):
         step = _active_step()
-        if step is None or step.packed is None:
+        if step is None or step.packed is None or isinstance(output, IntermediateTensors):
             return output
         return self._adapter.restore_output(module, output, step.plan)
 
@@ -351,8 +353,8 @@ def _spec_entry(spec):
 
 
 def _plan_modules(module: nn.Module, name: str) -> list[nn.Module]:
-    submodule = _get_submodule_by_name(module, name)
-    return submodule if isinstance(submodule, list) else [submodule]
+    """Resolve plan targets while skipping pipeline-omitted layers."""
+    return resolve_module_path(module, name, skip=lambda candidate: isinstance(candidate, PPMissingLayer))
 
 
 def apply_mixfusion(module: nn.Module, plan: dict, adapter=None) -> None:

@@ -313,8 +313,9 @@ def test_close_failure_clears_shutdown_claim_for_retry(executor, monkeypatch):
     engine.scheduler._kv_loading_request_ids = set()
     calls = 0
 
-    def poll(drain_request_ids=None):
+    def poll(*, drain_request_ids=None, drain_all=False):
         nonlocal calls
+        assert drain_all
         calls += 1
         if calls == 1:
             raise RuntimeError("drain failed")

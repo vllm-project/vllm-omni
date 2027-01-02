@@ -82,6 +82,9 @@ class _TransferTopoConfig:
     # must use this group, never ``world``.
     tp_group: Any = None
     tp_size: int = 1
+    pp_group: Any = None
+    pp_rank: int = 0
+    pp_size: int = 1
 
     @property
     def is_leader(self) -> bool:
@@ -606,6 +609,7 @@ class OmniKVTransferManager:
             get_cfg_group,
             get_classifier_free_guidance_rank,
             get_classifier_free_guidance_world_size,
+            get_pp_group,
             get_sequence_parallel_rank,
             get_sequence_parallel_world_size,
             get_sp_group,
@@ -663,10 +667,16 @@ class OmniKVTransferManager:
         except Exception:
             sp_size, sp_rank, sp_group = 1, 0, None  # SP not enabled
 
-        if tp_active and cfg_size <= 1 and sp_size <= 1:
+        try:
+            pp_group = get_pp_group()
+            pp_size, pp_rank = pp_group.world_size, pp_group.rank_in_group
+        except AssertionError:
+            pp_size, pp_rank, pp_group = 1, 0, None
+
+        if tp_active and cfg_size <= 1 and sp_size <= 1 and pp_size <= 1:
             role = ReceiveRole.LOCAL
-        elif tp_active and (cfg_size > 1 or sp_size > 1):
-            role = ReceiveRole.LEADER if (cfg_rank == 0 and sp_rank == 0) else ReceiveRole.FOLLOWER
+        elif tp_active and (cfg_size > 1 or sp_size > 1 or pp_size > 1):
+            role = ReceiveRole.LEADER if (cfg_rank == 0 and sp_rank == 0 and pp_rank == 0) else ReceiveRole.FOLLOWER
         else:
             role = ReceiveRole.LEADER if world_rank == 0 else ReceiveRole.FOLLOWER
 
@@ -692,6 +702,9 @@ class OmniKVTransferManager:
             world=world,
             tp_group=tp_group,
             tp_size=tp_size,
+            pp_group=pp_group,
+            pp_rank=pp_rank,
+            pp_size=pp_size,
         )
 
     def _resolve_sender_info(
@@ -1294,10 +1307,11 @@ class OmniKVTransferManager:
             # No explicit endpoint → bg receive would target wrong sender under multi-replica.
             logger.debug("Skip KV prefetch for %s: stub has no kv_sender_info", rid)
             return
+        executor = self._prefetch_executor
+        if executor is None:
+            return
         try:
-            self._prefetch_futures[rid] = cast(ThreadPoolExecutor, self._prefetch_executor).submit(
-                self._prefetch_payload, rid, sender_info, target_device
-            )
+            self._prefetch_futures[rid] = executor.submit(self._prefetch_payload, rid, sender_info, target_device)
         except Exception:
             logger.exception("Failed to submit KV prefetch for %s", rid)
 
@@ -1316,7 +1330,7 @@ class OmniKVTransferManager:
                 # bg thread doesn't inherit the main thread's current device.
                 torch.accelerator.set_device_index(target_device.index)
                 if self._bg_copy_stream is None:
-                    assert cast(ThreadPoolExecutor, self._prefetch_executor)._max_workers == 1
+                    assert self._prefetch_executor is not None and self._prefetch_executor._max_workers == 1
                     self._bg_copy_stream = current_omni_platform.Stream()
                 with current_omni_platform.stream(self._bg_copy_stream):
                     data, size = self.receive_kv_cache_for_request(
@@ -1756,7 +1770,7 @@ class OmniKVTransferManager:
 
         key_cache = cast(Iterable[object], _move_to_device(getattr(primary, "key_cache", []) or [], device))
         value_cache = _move_to_device(getattr(primary, "value_cache", []) or [], device)
-        if not any(isinstance(t, torch.Tensor) for t in key_cache):
+        if not isinstance(key_cache, (list, tuple)) or not any(isinstance(t, torch.Tensor) for t in key_cache):
             return None
         td = KVCacheTransferData(
             request_id="",
@@ -1902,7 +1916,8 @@ class OmniKVTransferManager:
         """
         pt = self.topo_config
         group = pt.tp_group
-        if not (pt.is_local and pt.tp_active) or group is None or pt.tp_size <= 1:
+        local_reader = pt.is_local or (pt.is_leader and pt.pp_size > 1)
+        if not (local_reader and pt.tp_active) or group is None or pt.tp_size <= 1:
             return received
         if not self.config.need_recv_cache:
             return received
@@ -1940,6 +1955,10 @@ class OmniKVTransferManager:
         target_device: torch.device | None = None,
     ) -> bool:
         """Synchronous receive: fetch → distribute → apply (FOLLOWER skips fetch)."""
+        if not self.config.need_recv_cache and not (
+            cfg_kv_collect_func and getattr(getattr(req, "sampling_params", None), "cfg_kv_request_ids", None)
+        ):
+            return False
         received = False
         if not self.topo_config.is_follower:
             received = self.receive_multi_kv_cache(req, cfg_kv_collect_func, target_device)
@@ -2006,8 +2025,10 @@ class OmniKVTransferManager:
 
         device = target_device if target_device is not None else torch.device("cpu")
         # TP + CFG/SP
-        if pt.tp_active and (pt.cfg_active or pt.sp_active):
+        if pt.tp_active and (pt.cfg_active or pt.sp_active or pt.pp_size > 1):
             kv_payload: dict[str, object] | None = None
+            if pt.pp_rank != 0:
+                return self._broadcast_kv_payload(pt.pp_group, None, device, src=0) or None
             if pt.is_leader:
                 if pt.cfg_active:
                     payloads = (
@@ -2015,7 +2036,7 @@ class OmniKVTransferManager:
                     )
                     kv_payload = payloads[0]
                     self._cfg_scatter(pt.cfg_group, payloads, pt.cfg_size, device, self._resolve_request_id(req))
-                elif pt.sp_active:
+                else:
                     kv_payload = self._collect_request_kv_payload(req) if received else None
                 if pt.sp_active and pt.sp_group is not None:
                     kv_payload = self._broadcast_kv_payload(pt.sp_group, kv_payload, device, src=0)
@@ -2027,6 +2048,8 @@ class OmniKVTransferManager:
             else:
                 logger.error("distribute_kv_cache: unexpected role %s in TP+CFG/SP path", pt.role)
                 return None
+            if pt.pp_size > 1:
+                kv_payload = self._broadcast_kv_payload(pt.pp_group, kv_payload, device, src=0)
             return kv_payload or None
 
         # TP inactive, world broadcast

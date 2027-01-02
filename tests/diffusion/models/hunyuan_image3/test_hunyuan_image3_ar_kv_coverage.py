@@ -2,13 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.models.utils import PPMissingLayer
 
 from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_tokenizer import TokenizerEncodeOutput
-from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import HunyuanImage3Text2ImagePipeline
+from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import (
+    HunyuanImage3Model,
+    HunyuanImage3Text2ImagePipeline,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -23,15 +28,20 @@ class _Layer:
     layer_idx: int
 
 
-@dataclass
-class _Decoder:
-    layers: list[_Layer]
+def _decoder_model(layers, *, start_layer: int | None = None, end_layer: int | None = None) -> HunyuanImage3Model:
+    model = object.__new__(HunyuanImage3Model)
+    model.layers = layers
+    if start_layer is not None:
+        model.start_layer = start_layer
+    if end_layer is not None:
+        model.end_layer = end_layer
+    return model
 
 
 @dataclass
 class _Model:
     config: _Config
-    model: _Decoder
+    model: HunyuanImage3Model
     inject_ar_kv_into_layers: Mock
 
 
@@ -40,7 +50,7 @@ def _pipeline_and_inputs(*, guidance_scale=1.0, negative_boundary=None, image_sl
     pipe._guidance_scale = guidance_scale
     pipe.model = _Model(
         config=_Config(cfg_distilled=False),
-        model=_Decoder(layers=[_Layer(layer_idx=0), _Layer(layer_idx=1)]),
+        model=_decoder_model([_Layer(layer_idx=0), _Layer(layer_idx=1)]),
         inject_ar_kv_into_layers=Mock(),
     )
     input_ids = torch.arange(12).reshape(1, 12)
@@ -120,3 +130,35 @@ def test_dense_ar_reuse_rejects_coverage_that_cannot_rebuild_the_remaining_prefi
 
     assert kwargs["query_lens"] == [12]
     pipe.model.inject_ar_kv_into_layers.assert_not_called()
+
+
+def test_dense_ar_reuse_skips_pp_missing_layers():
+    pipe, input_ids, kwargs = _pipeline_and_inputs()
+    pipe.model.model = _decoder_model(
+        [PPMissingLayer(), _Layer(layer_idx=1)],
+        start_layer=1,
+        end_layer=2,
+    )
+    cache = {1: {"key": torch.zeros(6, 1, 2), "value": torch.zeros(7, 1, 2)}}
+    kwargs["ar_kv_data"] = cache
+
+    output, reuse_len = pipe._maybe_handle_ar_kv_reuse(input_ids, kwargs, 1, False, None, torch.device("cpu"))
+
+    assert reuse_len == 6
+    torch.testing.assert_close(output, input_ids[:, 6:])
+    pipe.model.inject_ar_kv_into_layers.assert_called_once_with(cache, 6)
+
+
+def test_keep_negative_kv_only_skips_pp_missing_layers():
+    pipe, _, _ = _pipeline_and_inputs()
+    local_mgr = SimpleNamespace(_injected_ar_kv=["pos", "neg"])
+    local_layer = SimpleNamespace(self_attn=SimpleNamespace(image_attn=local_mgr))
+    pipe.model.model = _decoder_model(
+        [PPMissingLayer(), local_layer],
+        start_layer=1,
+        end_layer=2,
+    )
+
+    pipe._keep_negative_kv_only()
+
+    assert local_mgr._injected_ar_kv == ["neg"]

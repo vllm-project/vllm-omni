@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import inf
 from typing import TYPE_CHECKING, Any, Literal
@@ -31,6 +32,7 @@ class _StepProgress:
     total_steps: int
     interaction_generation: int = 0
     scheduled_interaction_generation: int = 0
+    pipeline_step_inflight: bool = False
     wait_deadline: float | None = None  # None: runnable; inf: indefinite wait.
     resume: Literal["interaction", "timeout"] | None = None
 
@@ -41,23 +43,39 @@ class StepScheduler(BaseScheduler):
     def __init__(self) -> None:
         super().__init__()
         self._request_progress: dict[str, _StepProgress] = {}
+        self.step_pp_enabled: bool = False
 
     def _reset_scheduler_state(self) -> None:
         self._request_progress.clear()
+        self.step_pp_enabled = False
 
     def _can_schedule_running(self, state: SchedulerRequestState) -> bool:
-        return self._request_progress[state.request_id].wait_deadline is None
+        progress = self._request_progress[state.request_id]
+        return not progress.pipeline_step_inflight and progress.wait_deadline is None
 
     def get_execution_wait_timeout(self, now: float) -> float | None:
-        deadlines = [p.wait_deadline for p in self._request_progress.values() if p.wait_deadline is not None]
-        if not deadlines or any(self._request_progress[rid].wait_deadline is None for rid in self._running):
+        runnable = [
+            self._request_progress[rid]
+            for rid in self._running
+            if not self._request_progress[rid].pipeline_step_inflight
+        ]
+        if any(progress.wait_deadline is None for progress in runnable):
             return 0.0
-        if len(self._running) < self.max_num_running_reqs and any(
-            self._can_schedule_waiting(self._request_states[request_id]) for request_id in self._waiting
+        resident_capacity = self.max_num_resident_reqs or self.max_num_running_reqs
+        if len(self._running) < resident_capacity and any(
+            self._can_add_to_batch(self._request_states[request_id], ()) for request_id in self._waiting
         ):
             return 0.0
-        if self._finished_req_ids or self._kv_transfer_request_ids or self._kv_draining_requests:
+        if (
+            self._finished_req_ids
+            or self._kv_transfer_request_ids
+            or self._kv_finished_request_ids
+            or self._kv_draining_requests
+        ):
             return 0.0
+        deadlines = [progress.wait_deadline for progress in runnable if progress.wait_deadline is not None]
+        if not deadlines:
+            return None
         deadline = min(deadlines)
         return None if deadline == inf else max(deadline - now, 0.0)
 
@@ -93,6 +111,8 @@ class StepScheduler(BaseScheduler):
             if progress.resume is not None:
                 output.step_resumes[request_id] = progress.resume
                 progress.resume = None
+            if self.step_pp_enabled:
+                progress.pipeline_step_inflight = True
         return output
 
     def add_request(self, request: OmniDiffusionRequest) -> str:
@@ -120,19 +140,35 @@ class StepScheduler(BaseScheduler):
         )
         return request_id
 
-    def _can_schedule_waiting(self, state: SchedulerRequestState) -> bool:
-        if not super()._can_schedule_waiting(state):
+    def _can_add_to_batch(self, state: SchedulerRequestState, selected_ids: Sequence[str]) -> bool:
+        if not self.step_pp_enabled:
+            return super()._can_add_to_batch(state, selected_ids)
+
+        if not selected_ids:
+            return self._mixfusion_compatible(state, selected_ids)
+        key = self._request_states[selected_ids[0]].sampling_params_key
+        if key is None or key != state.sampling_params_key:
             return False
+        return self._mixfusion_compatible(state, selected_ids) and self._step_phases_compatible(state, selected_ids)
 
-        if state.req.mixfusion_info is not None:
-            candidates = [
-                info for rid in self._running if (info := self._request_states[rid].req.mixfusion_info) is not None
-            ] + [state.req.mixfusion_info]
-            if not fits_chunk_budget(candidates):
-                return False
+    def _can_schedule_waiting(self, state: SchedulerRequestState) -> bool:
+        return (
+            super()._can_schedule_waiting(state)
+            and self._mixfusion_compatible(state, self._running)
+            and self._step_phases_compatible(state, self._running)
+        )
 
+    def _mixfusion_compatible(self, state: SchedulerRequestState, peer_ids: Sequence[str]) -> bool:
+        if state.req.mixfusion_info is None:
+            return True
+        candidates = [
+            info for rid in peer_ids if (info := self._request_states[rid].req.mixfusion_info) is not None
+        ] + [state.req.mixfusion_info]
+        return fits_chunk_budget(candidates)
+
+    def _step_phases_compatible(self, state: SchedulerRequestState, peer_ids: Sequence[str]) -> bool:
         is_first_step = self._request_progress[state.request_id].current_step == 0
-        for request_id in self._running:
+        for request_id in peer_ids:
             running = self._request_states[request_id]
             if state.req.allow_mixed_step_phases and running.req.allow_mixed_step_phases:
                 continue
@@ -152,6 +188,7 @@ class StepScheduler(BaseScheduler):
             progress = self._request_progress.get(request_id)
             if state is None or progress is None or state.is_finished():
                 continue
+            progress.pipeline_step_inflight = False
             req_output = output.get_request_output(request_id)
             if req_output is None:
                 logger.warning(
@@ -203,6 +240,12 @@ class StepScheduler(BaseScheduler):
 
         return self._finalize_update_from_output(sched_output, terminal_statuses, terminal_errors)
 
+    def preempt_request(self, request_id: str) -> bool:
+        progress = self._request_progress.get(request_id)
+        if progress is not None and progress.pipeline_step_inflight:
+            return False
+        return super().preempt_request(request_id)
+
     def _pop_extra_request_state(self, request_id: str) -> None:
         self._request_progress.pop(request_id, None)
 
@@ -215,6 +258,7 @@ class StepScheduler(BaseScheduler):
         for request_id in finished:
             progress = self._request_progress.get(request_id)
             if progress is not None:
+                progress.pipeline_step_inflight = False
                 progress.wait_deadline = None
                 progress.resume = None
         return finished

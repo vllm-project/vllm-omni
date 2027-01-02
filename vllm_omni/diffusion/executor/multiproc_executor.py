@@ -15,6 +15,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from multiprocessing import shared_memory
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
@@ -32,7 +33,7 @@ from vllm_omni.diffusion.data import (
     DiffusionOutput,
     uses_rank_local_dp_concurrency,
 )
-from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+from vllm_omni.diffusion.executor.abstract import DiffusionExecutor, PipelineStepFutures
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
 from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
 from vllm_omni.diffusion.sched.request_scheduler import (
@@ -85,6 +86,7 @@ _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
 _RESULT_PUMP_IDLE_TIMEOUT_S = 1.0
 _RESULT_PUMP_RECHECK_S = 0.005
+_BROADCAST_ENQUEUE_POLL_INTERVAL_S = 0.05
 
 
 @dataclass
@@ -96,11 +98,11 @@ class _ExecutorShutdownCleaner:
     processes: list[BaseProcess] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
-    def __call__(self) -> None:
+    def __call__(self, *, wait: bool = False) -> None:
         """Clean up background resources."""
         # The worker monitor and an explicit shutdown may race. A retry must
         # not signal/join the same Process objects while cleanup is in flight.
-        if not self._lock.acquire(blocking=False):
+        if not self._lock.acquire(blocking=wait):
             return
         try:
             self._cleanup()
@@ -157,15 +159,18 @@ class _ExecutorShutdownCleaner:
 
 class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     uses_multiproc: bool = True
+    supports_async_step_pp: bool = True
 
     # Class-level defaults so tests using object.__new__ (without _init_executor)
     # don't hit AttributeError when collective_rpc accesses these.
     _rpc_wave_id: int = 0
+    _failure_notified: bool = False
 
     def _init_executor(self) -> None:
         self._processes: list[BaseProcess] = []
         self._closed = False
         self._is_failed = False
+        self._failure_notified = False
         self._failure_callbacks: list[Callable[[], None]] = []
         # The executor pins a spawn context instead of relying on the global
         # start method: wake_events below are created here, in _init_executor,
@@ -226,7 +231,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         # When pumps are active they are the sole readers of the worker result
         # queues; non-async messages are placed here for collective_rpc().
         self._sync_result_buffer: queue.Queue = queue.Queue()
-        if not self.od_config.step_execution:
+        if (
+            not self.od_config.step_execution
+            or getattr(self.od_config.parallel_config, "pipeline_parallel_size", 1) > 1
+        ):
             self._start_result_pump()
 
         self._start_worker_monitor()
@@ -241,7 +249,14 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     def _init_result_queue(self, result_handle: Handle | None) -> MessageQueue:
         if result_handle is None:
             raise RuntimeError("Failed to get result queue handle from workers")
-        return MessageQueue.create_from_handle(result_handle, 0)
+        result_mq = MessageQueue.create_from_handle(result_handle, 0)
+        if (
+            self.od_config.step_execution
+            and getattr(self.od_config.parallel_config, "pipeline_parallel_size", 1) > 1
+            and result_mq._spin_condition is not None
+        ):
+            result_mq._spin_condition.busy_loop_s = 0.0
+        return result_mq
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -271,7 +286,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 if remaining <= 0:
                     raise TimeoutError(f"RPC call to {method} timed out.")
                 chunk_timeout = min(_DEQUEUE_TIMEOUT_S, remaining)
-            if not self.od_config.step_execution:
+            if self._pump_running:
                 try:
                     return self._sync_result_buffer.get(timeout=chunk_timeout)
                 except queue.Empty:
@@ -298,26 +313,45 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             )
 
     @staticmethod
-    def _unwrap_rpc_result_envelope(response: Any) -> Any:
+    def _unwrap_rpc_result_envelope(response: Any, *, expected_num_ranks: int | None = None) -> Any:
         if not (isinstance(response, dict) and response.get("type") == DIFFUSION_RPC_RESULT_ENVELOPE):
             return response
 
-        rank_statuses = response.get("rank_statuses") or []
-        failed = [status for status in rank_statuses if not status.get("ok", False)]
+        method = response.get("method", "<unknown>")
+        rank_statuses = response.get("rank_statuses")
+        if not isinstance(rank_statuses, list):
+            rank_statuses = []
+        failed = [status for status in rank_statuses if not (isinstance(status, dict) and status.get("ok") is True)]
         if failed:
             details = "; ".join(
                 f"rank {status.get('rank')}: {status.get('error_type') or 'Error'}: {status.get('error')}"
+                if isinstance(status, dict)
+                else repr(status)
                 for status in failed
             )
             tracebacks = "\n\n".join(
                 f"rank {status.get('rank')} traceback:\n{status['traceback']}"
                 for status in failed
-                if status.get("traceback")
+                if isinstance(status, dict) and status.get("traceback")
             )
             if tracebacks:
                 details = f"{details}\n\n{tracebacks}"
-            method = response.get("method", "<unknown>")
             raise RuntimeError(f"RPC '{method}' failed on worker rank(s): {details}")
+        if expected_num_ranks is not None:
+            ranks = {
+                rank
+                for status in rank_statuses
+                if isinstance(status, dict)
+                and isinstance((rank := status.get("rank")), int)
+                and not isinstance(rank, bool)
+            }
+            expected_ranks = set(range(expected_num_ranks))
+            if len(rank_statuses) != expected_num_ranks or ranks != expected_ranks:
+                raise RuntimeError(
+                    f"RPC '{method}' returned incomplete rank statuses: "
+                    f"got {len(rank_statuses)} entries (ranks={sorted(ranks)}), "
+                    f"expected ranks 0..{expected_num_ranks - 1}."
+                )
 
         result = response.get("result")
         if isinstance(result, bool):
@@ -331,9 +365,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         return result
 
     @staticmethod
-    def _handle_rpc_response(response: Any) -> Any:
+    def _handle_rpc_response(response: Any, *, expected_num_ranks: int | None = None) -> Any:
         MultiprocDiffusionExecutor._raise_for_rpc_error_dict(response)
-        response = MultiprocDiffusionExecutor._unwrap_rpc_result_envelope(response)
+        response = MultiprocDiffusionExecutor._unwrap_rpc_result_envelope(
+            response, expected_num_ranks=expected_num_ranks
+        )
         # After unwrapping, a worker method result may itself be the same
         # {"status": "error"} shape produced by worker_busy_loop transport
         # failures. Preserve the pre-envelope error handling for that case.
@@ -349,21 +385,42 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         deadline: float | None,
         method: str,
         result_mq: MessageQueue | None = None,
+        *,
+        require_envelope: bool = False,
     ) -> Any:
         """Discard stale RPC responses from a previous wave."""
         discards = 0
         while discards < self._MAX_STALE_DISCARDS:
-            if not isinstance(response, dict):
-                return response
-            resp_wave_id = response.get("wave_id")
-            if resp_wave_id is None or resp_wave_id == expected_wave_id:
-                return response
-            logger.warning(
-                "Discarding stale RPC response (wave_id=%s, expected=%s, method=%s)",
-                resp_wave_id,
-                expected_wave_id,
-                method,
-            )
+            if require_envelope:
+                if isinstance(response, dict) and response.get("wave_id") == expected_wave_id:
+                    self._raise_for_rpc_error_dict(response)
+                if (
+                    isinstance(response, dict)
+                    and response.get("type") == DIFFUSION_RPC_RESULT_ENVELOPE
+                    and response.get("wave_id") == expected_wave_id
+                    and response.get("method") == method
+                ):
+                    return response
+                logger.warning(
+                    "Discarding unexpected RPC response while awaiting envelope "
+                    "(type=%s, wave_id=%s, expected=%s, method=%s)",
+                    response.get("type") if isinstance(response, dict) else type(response).__name__,
+                    response.get("wave_id") if isinstance(response, dict) else None,
+                    expected_wave_id,
+                    method,
+                )
+            else:
+                if not isinstance(response, dict):
+                    return response
+                resp_wave_id = response.get("wave_id")
+                if resp_wave_id is None or resp_wave_id == expected_wave_id:
+                    return response
+                logger.warning(
+                    "Discarding stale RPC response (wave_id=%s, expected=%s, method=%s)",
+                    resp_wave_id,
+                    expected_wave_id,
+                    method,
+                )
             discards += 1
             response = self._dequeue_one_with_failure_polling(deadline, method, result_mq)
         raise TimeoutError(
@@ -501,15 +558,29 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 self._is_failed = True
 
             self.shutdown()
-
-            for cb in self._failure_callbacks:
-                try:
-                    cb()
-                except Exception:
-                    logger.exception("failure_callback raised")
+            self._notify_failure_callbacks()
 
         t = threading.Thread(target=_monitor, daemon=True, name="diffusion-worker-monitor")
         t.start()
+
+    def _notify_failure_callbacks(self) -> None:
+        lock = getattr(self, "_futures_lock", None)
+        if lock is not None:
+            with lock:
+                if self._failure_notified:
+                    return
+                self._failure_notified = True
+                callbacks = list(getattr(self, "_failure_callbacks", ()))
+        else:
+            if self._failure_notified:
+                return
+            self._failure_notified = True
+            callbacks = list(getattr(self, "_failure_callbacks", ()))
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.exception("failure_callback raised")
 
     def _fail_closed_on_dp_wave_timeout(self, exc: TimeoutError) -> None:
         """Shut down every rank after a partial DP wave times out.
@@ -526,11 +597,17 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         )
         self._is_failed = True
         self.shutdown()
-        for callback in self._failure_callbacks:
-            try:
-                callback()
-            except Exception:
-                logger.exception("failure_callback raised")
+        self._notify_failure_callbacks()
+
+    def _fail_closed_on_step_timeout(self, exc: TimeoutError) -> None:
+        """Shut down every rank after a Step-PP submission or step times out."""
+        logger.error(
+            "Step-PP execution timed out; shutting down the worker group: %s",
+            exc,
+        )
+        self._is_failed = True
+        self.shutdown()
+        self._notify_failure_callbacks()
 
     def register_failure_callback(
         self,
@@ -538,6 +615,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     ) -> None:
         """Register a callback invoked when a worker process dies."""
         self._failure_callbacks.append(callback)
+
+    def mark_failed(self) -> None:
+        """Ensure shutdown notifies clients that this worker group is unusable."""
+        with self._futures_lock:
+            self._is_failed = True
 
     def register_chunk_ready_handler(
         self,
@@ -780,26 +862,156 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             raise RuntimeError(f"Unexpected response type for execute_batch: {type(result)!r}")
         return result
 
-    def execute_step(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
+    def execute_step(
+        self,
+        scheduler_output: DiffusionSchedulerOutput,
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> BaseRunnerOutput:
         """Forward step-mode scheduler output to worker execute_stepwise RPC."""
         from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
         self._ensure_open()
+        parallel_config = getattr(self.od_config, "parallel_config", None)
+        pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+        step_pp = getattr(self.od_config, "step_execution", False) and pipeline_parallel_size > 1
+        effective_timeout = _DLO_DP_WAVE_TIMEOUT_S if timeout is None else timeout
         try:
-            result = self.collective_rpc(
-                "execute_stepwise",
-                args=(scheduler_output,),
-                unique_reply_rank=0,
-                exec_all_ranks=True,
-                timeout=_DLO_DP_WAVE_TIMEOUT_S,
-            )
+            if step_pp:
+                deadline = time.monotonic() + effective_timeout
+                step_done = self.submit_step(
+                    scheduler_output, timeout=effective_timeout, stop_event=stop_event
+                ).step_done
+                remaining = max(0.0, deadline - time.monotonic())
+                result = step_done.result(timeout=remaining)
+            else:
+                result = self.collective_rpc(
+                    "execute_stepwise",
+                    args=(scheduler_output,),
+                    unique_reply_rank=0,
+                    exec_all_ranks=True,
+                    timeout=effective_timeout,
+                    stop_event=stop_event,
+                )
         except TimeoutError as exc:
-            self._fail_closed_on_dp_wave_timeout(exc)
+            if step_pp:
+                self._fail_closed_on_step_timeout(exc)
+            else:
+                self._fail_closed_on_dp_wave_timeout(exc)
             raise
 
         if isinstance(result, BaseRunnerOutput):
             return result
         raise RuntimeError(f"Unexpected response type for execute_step: {type(result)!r}")
+
+    def _enqueue_broadcast_bounded(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            self._ensure_open()
+            if self._is_failed:
+                raise EngineDeadError("DiffusionExecutor has failed.")
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.")
+                slice_timeout = min(_BROADCAST_ENQUEUE_POLL_INTERVAL_S, remaining)
+            else:
+                slice_timeout = _BROADCAST_ENQUEUE_POLL_INTERVAL_S
+            broadcast_mq = self._broadcast_mq
+            if broadcast_mq is None:
+                raise RuntimeError("Broadcast queue is closed")
+            try:
+                broadcast_mq.enqueue(payload, timeout=slice_timeout)
+                return
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out enqueuing Step-PP batch to broadcast queue.") from None
+
+    def submit_step(
+        self,
+        scheduler_output: DiffusionSchedulerOutput,
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> PipelineStepFutures:
+        """Asynchronously submit one step-mode batch for two-phase PP completion.
+
+        Returns independent futures:
+        * ``pp0_done``: PP0 (first stage) finishes local compute, can accept next batch.
+        * ``step_done``: Last stage finishes device execution and produces ``BaseRunnerOutput``.
+
+        When PP=1, both complete together (fallback to synchronous execute_step).
+        """
+        self._ensure_open()
+        if self._is_failed:
+            raise EngineDeadError("DiffusionExecutor has failed.")
+
+        parallel_config = getattr(self.od_config, "parallel_config", None)
+        pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+        if pipeline_parallel_size <= 1:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            if timeout is not None and timeout <= 0:
+                raise TimeoutError("Timed out submitting step batch.")
+            result = self.execute_step(scheduler_output, timeout=timeout, stop_event=stop_event)
+            pp0_done: concurrent.futures.Future = concurrent.futures.Future()  # type: ignore[type-arg]
+            step_done: concurrent.futures.Future = concurrent.futures.Future()  # type: ignore[type-arg]
+            pp0_done.set_result(None)
+            step_done.set_result(result)
+            return PipelineStepFutures(pp0_done=pp0_done, step_done=step_done)
+
+        ids = {"entry": self._next_rpc_id(), "result": self._next_rpc_id()}
+        futs: dict[str, concurrent.futures.Future] = {  # type: ignore[type-arg]
+            role_id: concurrent.futures.Future() for role_id in ids.values()
+        }
+
+        with self._futures_lock:
+            for rpc_id, fut in futs.items():
+                self._rpc_futures[rpc_id] = fut
+
+        try:
+            self._enqueue_broadcast_bounded(
+                {
+                    "type": "rpc",
+                    "method": "execute_stepwise",
+                    "args": (scheduler_output,),
+                    "kwargs": {},
+                    "exec_all_ranks": True,
+                    "reply_roles": ids,
+                },
+                timeout=timeout,
+                stop_event=stop_event,
+            )
+        except BaseException as exc:
+            with self._futures_lock:
+                for rpc_id in ids.values():
+                    self._rpc_futures.pop(rpc_id, None)
+            if isinstance(exc, TimeoutError):
+                self._is_failed = True
+            raise
+
+        def _chain_completion(f: concurrent.futures.Future) -> None:  # type: ignore[type-arg]
+            entry_fut = futs[ids["entry"]]
+            if not entry_fut.done():
+                exc = concurrent.futures.CancelledError() if f.cancelled() else f.exception()
+                if exc is not None:
+                    try_set_exception(entry_fut, exc)
+                else:
+                    try_set_result(entry_fut, None)
+
+        step_done = futs[ids["result"]]
+        step_done.add_done_callback(_chain_completion)
+
+        return PipelineStepFutures(pp0_done=futs[ids["entry"]], step_done=step_done)
 
     def collective_rpc(
         self,
@@ -809,6 +1021,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         kwargs: dict | None = None,
         unique_reply_rank: int | None = None,
         exec_all_ranks: bool = False,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> Any:
         self._ensure_open()
 
@@ -863,7 +1077,20 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         try:
             # Broadcast RPC request to all workers via unified message queue
-            self._broadcast_mq.enqueue(rpc_request)  # pyright: ignore[reportOptionalMemberAccess] MQ is not None before shutdown
+            parallel_config = getattr(self.od_config, "parallel_config", None)
+            pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+            if (
+                deadline is not None
+                and getattr(self.od_config, "step_execution", False)
+                and (pipeline_parallel_size > 1 or method == "execute_stepwise")
+            ):
+                self._enqueue_broadcast_bounded(
+                    rpc_request,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    stop_event=stop_event,
+                )
+            else:
+                self._broadcast_mq.enqueue(rpc_request)  # pyright: ignore[reportOptionalMemberAccess] MQ is not None before shutdown
 
             # Determine number of responses to collect:
             # - unique_reply_rank=None + exec_all_ranks=True: all DP ranks reply
@@ -917,16 +1144,28 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 tagged.sort(key=lambda x: x[0])
                 responses = [r for _, r in tagged]
             else:
+                require_envelope = (
+                    collect_rank_status
+                    and getattr(self.od_config, "step_execution", False)
+                    and pipeline_parallel_size > 1
+                )
+                expected_num_ranks = (
+                    max(1, int(getattr(self.od_config, "num_gpus", 1) or 1)) if require_envelope else None
+                )
                 for _ in range(num_responses):
                     response = self._dequeue_one_with_failure_polling(deadline, method)
-                    response = self._validate_wave_id(response, wave_id, deadline, method)
+                    response = self._validate_wave_id(
+                        response, wave_id, deadline, method, require_envelope=require_envelope
+                    )
 
                     try:
                         unpack_diffusion_output_shm(response)
                     except Exception as e:
                         logger.warning("SHM unpack failed (data may already be inline): %s", e)
 
-                    response = MultiprocDiffusionExecutor._handle_rpc_response(response)
+                    response = MultiprocDiffusionExecutor._handle_rpc_response(
+                        response, expected_num_ranks=expected_num_ranks
+                    )
 
                     responses.append(response)
 
@@ -988,9 +1227,43 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 continue
             except Exception:
                 timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
+                if self._pump_stop.is_set():
+                    break
                 logger.exception("Result pump dequeue failed")
                 if self._is_failed:
                     break
+                continue
+
+            from vllm_omni.diffusion.data import RpcReply
+
+            if isinstance(msg, RpcReply):
+                from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
+
+                if isinstance(msg.result, BaseRunnerOutput):
+                    try:
+                        unpack_diffusion_output_shm(msg.result)
+                    except Exception:
+                        logger.exception("SHM unpack failed for RpcReply rpc_id=%s", msg.rpc_id)
+                        msg = RpcReply(rpc_id=msg.rpc_id, error="SHM unpack failed")
+
+                with self._futures_lock:
+                    fut = self._rpc_futures.pop(msg.rpc_id, None)
+
+                if fut is not None and not fut.done():
+                    if msg.error is not None:
+                        try_set_exception(
+                            fut, RuntimeError(msg.error or "Worker RPC failed with an empty error message")
+                        )
+                    else:
+                        try_set_result(fut, msg.result)
+                elif msg.error is not None and fut is None:
+                    logger.error(
+                        "RpcReply error for unknown/completed rpc_id=%s: %s. Marking executor as failed.",
+                        msg.rpc_id,
+                        msg.error,
+                    )
+                    self._is_failed = True
+                    self._notify_failure_callbacks()
                 continue
 
             if not isinstance(msg, AsyncDiffusionOutput):
@@ -1162,16 +1435,65 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 self._is_failed = True
                 raise EngineDeadError(f"Worker process {p.name} is dead")
 
+    @staticmethod
+    def _cleanup_result_mq_shm(
+        processes: list[BaseProcess],
+        result_mqs: list[MessageQueue],
+    ) -> None:
+        for idx, mq in enumerate(result_mqs):
+            buffer = getattr(mq, "buffer", None)
+            shm = getattr(buffer, "shared_memory", None)
+            if not isinstance(shm, shared_memory.SharedMemory):
+                continue
+            try:
+                shm.close()
+            except Exception:
+                logger.debug("Failed to close result queue shared memory", exc_info=True)
+            proc = processes[idx] if idx < len(processes) else None
+            if proc is None:
+                continue
+            try:
+                exitcode = getattr(proc, "exitcode", None)
+                alive = proc.is_alive()
+            except ValueError:
+                continue
+            if not alive and isinstance(exitcode, int) and exitcode != 0:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+                except Exception:
+                    logger.debug("Failed to unlink crashed worker shared memory", exc_info=True)
+
+    @property
+    def has_pending_shutdown(self) -> bool:
+        return self._closed and bool(self._processes)
+
     def shutdown(self) -> None:
         self._closed = True
         self._pump_stop.set()
         cleaner = self._shutdown_cleaner
+        initial_processes = list(getattr(self, "_processes", []))
+        result_mqs = list(getattr(self, "_result_mqs", []))
+        if not result_mqs:
+            result_mq = getattr(self, "_result_mq", None)
+            if result_mq is not None:
+                result_mqs = [result_mq]
         try:
-            if self._finalizer.alive:
+            if cleaner is not None:
+                if self._finalizer.alive:
+                    self._finalizer.detach()
+                cleaner(wait=True)
+            elif self._finalizer.alive:
                 self._finalizer()
-            elif cleaner is not None:
-                cleaner()
         finally:
+            for mq in result_mqs:
+                shutdown_mq = getattr(mq, "shutdown", None)
+                if callable(shutdown_mq):
+                    try:
+                        shutdown_mq()
+                    except Exception:
+                        logger.debug("Failed to signal result queue shutdown", exc_info=True)
             pump_threads = getattr(self, "_result_pump_threads", [])
             for thread in pump_threads:
                 if thread is threading.current_thread():
@@ -1180,17 +1502,27 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 if thread.is_alive():
                     logger.warning("Result pump thread %s did not stop before shutdown", thread.name)
             self._pump_running = False
+            pumps_stopped = all(
+                thread is threading.current_thread() or not thread.is_alive() for thread in pump_threads
+            )
+            if pumps_stopped:
+                self._cleanup_result_mq_shm(initial_processes, result_mqs)
+            broadcast_mq = getattr(self, "_broadcast_mq", None)
+            shutdown_broadcast = getattr(broadcast_mq, "shutdown", None)
+            if callable(shutdown_broadcast):
+                try:
+                    shutdown_broadcast()
+                except Exception:
+                    logger.debug("Failed to signal broadcast queue shutdown", exc_info=True)
             self._broadcast_mq = None
             self._result_mq = None
             self._result_mqs = []
             self._result_pump_threads = []
             with self._futures_lock:
-                for rpc_fut in self._rpc_futures.values():
-                    if not rpc_fut.done():
-                        try_set_exception(rpc_fut, RuntimeError("Executor shut down"))
-                for output_fut in self._output_futures.values():
-                    if not output_fut.done():
-                        try_set_exception(output_fut, RuntimeError("Executor shut down"))
+                pending_futures: list[concurrent.futures.Future[Any]] = [
+                    *self._rpc_futures.values(),
+                    *self._output_futures.values(),
+                ]
                 self._rpc_futures.clear()
                 self._output_futures.clear()
                 self._batch_split_map.clear()
@@ -1198,6 +1530,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 # do not survive shutdown (issue #6413).
                 self._completed_outputs.clear()
                 self._dropped_output_ids.clear()
+            for fut in pending_futures:
+                if not fut.done():
+                    try_set_exception(fut, RuntimeError("Executor shut down"))
             self._processes = (cleaner.processes or []) if cleaner is not None else []
             if not self._processes:
                 self._shutdown_cleaner = None
+            if getattr(self, "_is_failed", False):
+                self._notify_failure_callbacks()

@@ -56,6 +56,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 )
 from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
+from vllm_omni.diffusion.hooks.module_path import resolve_module_path
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -654,34 +655,8 @@ def _get_submodule_by_name(model: nn.Module, name: str) -> nn.Module | list[nn.M
     Raises:
         ValueError: If the path is invalid or module not found.
     """
-    if name.count("*") > 1:
-        raise ValueError("Wildcard '*' can only be used once in the name")
-    return _find_submodule_by_name(model, name)
-
-
-def _find_submodule_by_name(model: nn.Module, name: str) -> nn.Module | list[nn.Module]:
-    """Recursive helper for _get_submodule_by_name."""
-    if name == "":
-        return model
-
-    first_atom, remaining_name = name.split(".", 1) if "." in name else (name, "")
-
-    if first_atom == "*":
-        if not isinstance(model, nn.ModuleList):
-            raise ValueError("Wildcard '*' can only be used with ModuleList")
-        submodules = []
-        for submodule in model:
-            subsubmodules = _find_submodule_by_name(submodule, remaining_name)
-            if not isinstance(subsubmodules, list):
-                subsubmodules = [subsubmodules]
-            submodules.extend(subsubmodules)
-        return submodules
-    else:
-        if hasattr(model, first_atom):
-            submodule = getattr(model, first_atom)
-            return _find_submodule_by_name(submodule, remaining_name)
-        else:
-            raise ValueError(f"'{first_atom}' is not a submodule of '{model.__class__.__name__}'")
+    resolved = resolve_module_path(model, name)
+    return resolved if "*" in name else resolved[0]
 
 
 def apply_sequence_parallel(

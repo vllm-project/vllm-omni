@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator, TensorMetadata
+from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator, TensorMetadata, _PendingSend
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.core_model, pytest.mark.cpu]
 
@@ -60,6 +60,30 @@ def test_broadcast_object_list_defaults_to_cpu_group(monkeypatch):
     coordinator.broadcast_object_list([{"step": 1}], src=0)
 
     assert seen["group"] is coordinator.cpu_group
+
+
+def test_pending_send_waits_all_works_after_an_error():
+    first_error = RuntimeError("metadata send failed")
+
+    class Work:
+        def __init__(self, error=None):
+            self.error = error
+            self.waited = False
+
+        def wait(self):
+            self.waited = True
+            if self.error is not None:
+                raise self.error
+
+    failed = Work(first_error)
+    payload = Work()
+    pending = _PendingSend([failed, payload], ())
+
+    with pytest.raises(RuntimeError, match="metadata send failed") as exc:
+        pending.wait()
+
+    assert exc.value is first_error
+    assert failed.waited and payload.waited
 
 
 def test_broadcast_tensor_dict_honours_explicit_groups(monkeypatch):

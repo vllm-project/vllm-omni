@@ -6,8 +6,9 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import fields
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -90,9 +91,10 @@ class BaseScheduler(ABC):
         self._running_sampling_params_key: BatchSamplingParamsKey | None = None
         self._finished_req_ids: set[str] = set()
         self.max_num_running_reqs: int = 1
+        self.max_num_resident_reqs: int | None = None
         self._prefetch_enabled: bool = False
         self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
-        self._kv_connector = None
+        self._kv_connector: Any = None
         self._kv_transfer_request_ids: set[str] = set()
         self._kv_finished_request_ids: set[str] = set()
         self._kv_loading_request_ids: set[str] = set()
@@ -130,6 +132,7 @@ class BaseScheduler(ABC):
             self.max_num_running_reqs = max(1, int(max_num_seqs))
         except (TypeError, ValueError):
             self.max_num_running_reqs = 1
+        self.max_num_resident_reqs = None
         omni_kv = od_config.omni_kv_config or {}
         self._prefetch_enabled = bool(omni_kv.get("enable_kv_async_prefetch", False))
         diffusion_kv_enabled = od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER
@@ -198,7 +201,7 @@ class BaseScheduler(ABC):
                 request.sampling_params.attention_sigma_schedule = None
             validate_request_attention_schedules(
                 request.sampling_params,
-                self.od_config.diffusion_attention_schedule,
+                self.od_config.diffusion_attention_schedule if self.od_config is not None else None,
             )
         except (TypeError, ValueError) as exc:
             raise InvalidAttentionScheduleError(str(exc)) from exc
@@ -217,21 +220,34 @@ class BaseScheduler(ABC):
 
         # First, schedule the RUNNING request(s)
         for request_id in self._running:
+            if len(scheduled_cached_request_ids) >= self.max_num_running_reqs:
+                break
             state = self._request_states.get(request_id)
-            if state is not None and self._can_schedule_running(state):
+            if (
+                state is not None
+                and self._can_schedule_running(state)
+                and self._can_add_to_batch(state, scheduled_cached_request_ids)
+            ):
                 scheduled_cached_request_ids.append(request_id)
 
         # Second, schedule WAITING requests while capacity remains.
+        selected_ids = scheduled_cached_request_ids.copy()
         deferred: list[str] = []
         waiting_budget = len(self._waiting)
-        while self._waiting and waiting_budget and len(self._running) < self.max_num_running_reqs:
+        resident_capacity = self.max_num_resident_reqs or self.max_num_running_reqs
+        while (
+            self._waiting
+            and waiting_budget
+            and len(self._running) < resident_capacity
+            and len(selected_ids) < self.max_num_running_reqs
+        ):
             waiting_budget -= 1
             request_id = self._waiting[0]
             state = self._request_states.get(request_id)
             if state is None:
                 self._waiting.popleft()
                 continue
-            if not self._can_schedule_waiting(state):
+            if not self._can_add_to_batch(state, selected_ids):
                 break
 
             diffusion_kv_metadata: DiffusionKVMetadata | None = None
@@ -267,7 +283,7 @@ class BaseScheduler(ABC):
                         break
                     # Check the lookup result before registering destination
                     # pages with the connector: deferred pages can be freed.
-                    if not self._can_schedule_waiting(state):
+                    if not self._can_add_to_batch(state, selected_ids):
                         self._diffusion_kv_manager.free_request(request_id)
                         break
                     diffusion_kv_metadata = allocation
@@ -301,6 +317,7 @@ class BaseScheduler(ABC):
                 self._running_sampling_params_key = state.sampling_params_key
             state.status = DiffusionRequestStatus.RUNNING
             self._running.append(request_id)
+            selected_ids.append(request_id)
             if was_new_request:
                 state.req.scheduler_queue_wait_ms = max((time.perf_counter() - state.queued_at) * 1000.0, 0.0)
                 scheduled_new_reqs.append(
@@ -383,7 +400,7 @@ class BaseScheduler(ABC):
         if state is None or state.is_finished() or not state.diffusion_kv_requests:
             return
         manager = self._diffusion_kv_manager
-        if manager.has_request(request_id):
+        if manager is None or manager.has_request(request_id):
             return
         matched_tokens = []
         for request in state.diffusion_kv_requests:
@@ -446,10 +463,16 @@ class BaseScheduler(ABC):
                 sequence_ids.update(request.request_id for request in state.diffusion_kv_requests)
         return sequence_ids
 
-    def native_kv_poll_output(self, *, drain_request_ids: list[str] | None = None) -> DiffusionSchedulerOutput | None:
-        """Poll after compute; cancellation/close may wait for selected loads."""
+    def native_kv_poll_output(
+        self,
+        *,
+        drain_request_ids: list[str] | None = None,
+        drain_all: bool = False,
+    ) -> DiffusionSchedulerOutput | None:
+        """Poll after compute; cancellation/close may wait for selected or all loads."""
         if not self._native_prefetch_enabled or not self._kv_loading_request_ids:
             return None
+        required_ids = list(self._kv_loading_request_ids) if drain_all else (drain_request_ids or [])
         return DiffusionSchedulerOutput(
             step_id=self._step_id,
             scheduled_new_reqs=[],
@@ -457,7 +480,7 @@ class BaseScheduler(ABC):
             finished_req_ids=set(),
             num_running_reqs=len(self._running),
             num_waiting_reqs=len(self._waiting),
-            kv_required_request_ids=self._loading_sequence_ids(drain_request_ids or []),
+            kv_required_request_ids=self._loading_sequence_ids(required_ids),
             kv_poll_only=True,
             has_pending_kv_transfers=self._has_pending_kv_transfers(),
         )
@@ -514,6 +537,10 @@ class BaseScheduler(ABC):
             if state is not None and any(req.request_id in transfer_ids for req in state.diffusion_kv_requests):
                 statuses[request_id] = DiffusionRequestStatus.FINISHED_ERROR
         return self._finish_requests(statuses, {rid: "Timed out receiving diffusion KV" for rid in statuses})
+
+    def has_pending_kv_drains(self) -> bool:
+        """Return whether finished requests are still draining native KV loads."""
+        return bool(self._kv_draining_requests)
 
     def completed_kv_drains(self) -> set[str]:
         return self._kv_draining_requests.keys() - self._kv_loading_request_ids
@@ -695,7 +722,7 @@ class BaseScheduler(ABC):
                 if request.kv_transfer_params:
                     self._kv_finished_request_ids.add(request.request_id)
                 block_ids = []
-                if self._diffusion_kv_manager.has_request(request_id):
+                if self._diffusion_kv_manager is not None and self._diffusion_kv_manager.has_request(request_id):
                     blocks = self._diffusion_kv_manager.native_manager.get_blocks(request.request_id)
                     block_ids = blocks.get_block_ids()[0]
                 delay_free, _ = self._kv_connector.request_finished(request, block_ids)
@@ -786,6 +813,9 @@ class BaseScheduler(ABC):
                 f"clear these fields before admission: {fields_text}"
             )
 
+    def _can_add_to_batch(self, state: SchedulerRequestState, selected_ids: Sequence[str]) -> bool:
+        return state.status == DiffusionRequestStatus.RUNNING or self._can_schedule_waiting(state)
+
     def _can_schedule_waiting(self, state: SchedulerRequestState) -> bool:
         if not self._running:
             return True
@@ -811,14 +841,11 @@ class BaseScheduler(ABC):
         relaxed_key = relax_step_batch_key(request, key_kwargs, self.od_config, supported=self._mixfusion_supported)
         if relaxed_key is None:
             return None
+        default_schedule = self.od_config.diffusion_attention_schedule if self.od_config is not None else None
         return StepBatchSamplingParamsKey(
-            attention_schedule=resolve_request_attention_schedule(
-                sampling, self.od_config.diffusion_attention_schedule
-            ),
+            attention_schedule=resolve_request_attention_schedule(sampling, default_schedule),
             attention_schedule_explicit=sampling.attention_schedule is not None,
-            attention_sigma_schedule=resolve_request_attention_sigma_schedule(
-                sampling, self.od_config.diffusion_attention_schedule
-            ),
+            attention_sigma_schedule=resolve_request_attention_sigma_schedule(sampling, default_schedule),
             condition_key=getattr(request, "batch_compatibility_key", None),
             lora_key=build_lora_batch_key(lora_request, getattr(sampling, "lora_scale", None)),
             use_step_execution=getattr(request, "use_step_execution", True),

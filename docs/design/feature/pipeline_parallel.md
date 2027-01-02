@@ -89,6 +89,20 @@ This asynchronous design avoids unnecessary blocking between denoising steps.
 When a pipeline class is defined, `PipelineParallelMixin` wraps its `diffuse()` method and calls `_sync_pp_send()` in a
 `finally` block after `diffuse()` returns or raises. This keeps model code free of explicit PP cleanup while still
 ensuring that the final non-blocking PP send completes before decode or later collectives.
+In request mode, the final `AsyncLatents` receive must complete before outputs are split, decoded, or packed for IPC.
+
+Step execution calls `denoise_step()` and `step_scheduler()` directly, so it does not pass through the `diffuse()`
+wrapper. Its `post_decode()` must flush pending sends before decode. The mixin also implements the runner's
+`release_step_request()` hook to drain sends when a completed, cancelled, or failed request is retired; pipelines
+overriding that hook must preserve this drain. During execution, completed feedback sends are pruned without waiting,
+and pending receives remain asynchronous until the runner consumes or releases their request latents.
+
+A step pipeline may set `feedback_required=False` when its final latents are consumed only on the last stage. Qwen and
+Hunyuan step schedulers use this on their final denoise step: both ends omit feedback, and decode still completes
+inside that step. Earlier transfers must still drain before release.
+
+See [Async diffusion output](async_diffusion_output.md#step-mode-pp-output) for background output packing and
+[Diffusion runtime](../module/diffusion/diffusion_runtime.md#step-pp-completion) for step completion and retirement.
 
 ---
 
@@ -294,13 +308,13 @@ python examples/offline_inference/text_to_video/text_to_video.py \
 
 **Symptoms:** Importing a pipeline that inherits `PipelineParallelMixin` raises:
 
-```
+```text
 TypeError: YourPipeline inherits PipelineParallelMixin but not CFGParallelMixin.
 ```
 
 or:
 
-```
+```text
 TypeError: YourPipeline must inherit PipelineParallelMixin before CFGParallelMixin ...
 ```
 

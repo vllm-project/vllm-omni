@@ -42,6 +42,12 @@ from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
+    OmniKVCacheConfig,
+    OmniKVTransferManager,
+    ReceiveRole,
+    _TransferTopoConfig,
+)
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -472,6 +478,7 @@ def _make_runner(cache_backend, cache_backend_name: str | None, enable_cache_dit
         device=runner.device,
     )
     runner.kv_transfer_manager = SimpleNamespace(
+        config=OmniKVCacheConfig(),
         receive_kv_cache=lambda req, target_device=None: None,
         receive_multi_kv_cache=lambda req, cfg_kv_collect_func=None, target_device=None: None,
         receive_multi_kv_cache_distributed=lambda *a, **k: None,
@@ -806,7 +813,6 @@ def test_non_step_fallback_cleans_finished_step_wave_state_and_paged_kv(monkeypa
     """A finished step request must not survive into a text fallback wave."""
     runner = _make_runner(cache_backend=None, cache_backend_name="none")
     runner.pipeline = _SingleRequestDiffusionOutputPipeline()
-    runner.state_cache = {"aborted-step-request": object()}
     old_step_batch = InputBatch.make_batch(
         [
             StepRequestState(
@@ -817,6 +823,7 @@ def test_non_step_fallback_cleans_finished_step_wave_state_and_paged_kv(monkeypa
             )
         ]
     )
+    runner.state_cache = {"aborted-step-request": old_step_batch.states[0]}
     runner.input_batch = old_step_batch
     runner.od_config.diffusion_kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER
     runner.remove_diffusion_kv_requests = Mock()
@@ -1013,6 +1020,131 @@ def test_update_states_after_list_latents_releases_finished_step_requests():
     assert runner.input_batch is None
     # Surviving requests keep their scattered latents.
     assert active_state.latents.shape == (1, 3)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("need_recv_cache", "payload_available", "rank", "topology"),
+    [pytest.param(False, False, 1, "tp_pp", id="receive-disabled-pp-follower")]
+    + [
+        (True, payload_available, rank, topology)
+        for topology in ("local", "world", "tp", "tp_cfg", "tp_sp", "tp_cfg_sp", "tp_pp")
+        for rank in (0, 1)
+        for payload_available in (True, False)
+    ],
+)
+def test_update_states_only_receives_configured_kv(need_recv_cache, payload_available, rank, topology):
+    """Disabled receive must never reach collectives, including on PP followers."""
+    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    manager = OmniKVTransferManager(OmniKVCacheConfig(need_recv_cache=need_recv_cache))
+    runner.kv_transfer_manager = manager
+    local = topology in ("local", "tp")
+    cfg_size = 2 if "cfg" in topology else 1
+    sp_size = 2 if "sp" in topology else 1
+    pp_size = 2 if "pp" in topology else 1
+    kv = SimpleNamespace(key_cache=[torch.ones(1, 2)], value_cache=[torch.zeros(1, 2)])
+    metadata = {"seq_len": 1}
+    payload = {"past_key_values": kv, "sp.past_key_values": kv, "kv_metadata": metadata, "sp.kv_metadata": metadata}
+    world = Mock(rank_in_group=rank)
+    cfg_group = Mock(rank_in_group=rank)
+    sp_group = Mock(rank_in_group=rank)
+    pp_group = Mock(rank_in_group=rank)
+    for group in (world, cfg_group, sp_group, pp_group):
+        group.broadcast_object.return_value = payload if payload_available else None
+        group.recv_object.return_value = payload if payload_available else None
+    manager._topo_config = _TransferTopoConfig(
+        role=ReceiveRole.LOCAL if local else (ReceiveRole.LEADER if rank == 0 else ReceiveRole.FOLLOWER),
+        tp_active=topology.startswith("tp"),
+        cfg_size=cfg_size,
+        cfg_rank=rank if cfg_size > 1 else 0,
+        cfg_group=cfg_group,
+        sp_size=sp_size,
+        sp_rank=rank if sp_size > 1 and cfg_size == 1 else 0,
+        sp_group=sp_group,
+        pp_size=pp_size,
+        pp_rank=rank if pp_size > 1 else 0,
+        pp_group=pp_group,
+        world=world,
+    )
+    manager._pack_kv_payload = Mock(return_value=None)
+    manager.receive_kv_cache_for_request = Mock(
+        return_value=({"layer_blocks": vars(kv), "metadata": metadata}, 16) if payload_available else (None, 0)
+    )
+    distribute = Mock(wraps=manager.distribute_kv_cache)
+    manager.distribute_kv_cache = distribute
+    receive = Mock(wraps=manager.receive_multi_kv_cache_distributed)
+    manager.receive_multi_kv_cache_distributed = receive
+    request = _make_request()
+    scheduler_output = DiffusionSchedulerOutput(
+        step_id=0,
+        finished_req_ids=set(),
+        scheduled_new_reqs=[NewRequestData(request_id=request.request_id, req=request)],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_running_reqs=1,
+        num_waiting_reqs=0,
+    )
+
+    states, new_ids = runner._update_states(scheduler_output)
+
+    assert new_ids == [request.request_id]
+    assert runner.state_cache[request.request_id] is states[0]
+    assert not hasattr(request.sampling_params, "past_key_values") or request.sampling_params.past_key_values is None
+    receive.assert_called_once()
+    if not need_recv_cache:
+        distribute.assert_not_called()
+        manager.receive_kv_cache_for_request.assert_not_called()
+        assert not any(group.mock_calls for group in (world, cfg_group, sp_group, pp_group))
+        return
+
+    distribute.assert_called_once()
+    if payload_available:
+        assert torch.equal(states[0].sampling.past_key_values.key_cache[0], kv.key_cache[0])
+        assert states[0].sampling.kv_metadata == metadata
+    else:
+        assert getattr(states[0].sampling, "past_key_values", None) is None
+    assert manager.receive_kv_cache_for_request.call_count == int(local or rank == 0)
+    assert world.broadcast_object.call_count == int(topology == "world")
+    assert cfg_group.send_object.call_count == int(cfg_size > 1 and rank == 0)
+    assert cfg_group.recv_object.call_count == int(cfg_size > 1 and rank == 1)
+    assert sp_group.broadcast_object.call_count == int(sp_size > 1)
+    assert pp_group.broadcast_object.call_count == int(pp_size > 1)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_update_states_preserves_cfg_collection_without_primary_receive():
+    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    collector = Mock(return_value={"cfg_text_kv_metadata": {"seq_len": 3}})
+    runner.od_config.cfg_kv_collect_func = collector
+    manager = OmniKVTransferManager(OmniKVCacheConfig(need_recv_cache=False))
+    manager._topo_config = _TransferTopoConfig(
+        role=ReceiveRole.LOCAL,
+        tp_active=False,
+        cfg_size=1,
+        cfg_rank=0,
+        cfg_group=None,
+        sp_size=1,
+        sp_rank=0,
+        sp_group=None,
+        world=None,
+    )
+    runner.kv_transfer_manager = manager
+    request = _make_request()
+    request.sampling_params.cfg_kv_request_ids = {"cfg_text": "companion"}
+    scheduler_output = DiffusionSchedulerOutput(
+        step_id=0,
+        finished_req_ids=set(),
+        scheduled_new_reqs=[NewRequestData(request_id=request.request_id, req=request)],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_running_reqs=1,
+        num_waiting_reqs=0,
+    )
+
+    states, _ = runner._update_states(scheduler_output)
+
+    collector.assert_called_once_with(request.request_id, {"cfg_text": "companion"}, manager, runner._target_device)
+    assert states[0].sampling.cfg_text_kv_metadata == {"seq_len": 3}
 
 
 @pytest.mark.core_model
@@ -2529,6 +2661,76 @@ def test_stepwise_abort_releases_signal_and_state(monkeypatch, boundary):
             assert not runner.execute_stepwise(first)[req.request_id].finished
             terminal = runner.execute_stepwise(second)[req.request_id]
         assert terminal.finished and terminal.result.aborted and not terminal.result.error
+        assert runner.state_cache == {} and runner.input_batch is None
+        check_request_cancellation()
+    finally:
+        registry.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("failing_cleanup", ["release", "kv"])
+def test_stepwise_abort_propagates_cleanup_failure(monkeypatch, failing_cleanup):
+    from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, check_request_cancellation
+    from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(current_omni_platform, "is_available", lambda: False)
+    registry = RequestCancellationRegistry()
+    req = _make_request()
+    released: list[str] = []
+    removed_kv: list[list[str]] = []
+
+    class Pipeline(_FinalOnlyStepPipeline):
+        supports_request_cancellation = True
+        supports_step_cancellation = True
+
+        def denoise_step(self, input_batch, states):
+            registry.cancel([req.request_id])
+            check_request_cancellation()
+            return super().denoise_step(input_batch, states)
+
+        def release_step_request(self, state):
+            released.append(state.request_id)
+            if failing_cleanup == "release":
+                raise RuntimeError("resident close failed")
+
+    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    runner.pipeline = Pipeline()
+    runner.input_batch = None
+    runner.od_config.step_execution = True
+    runner.od_config.diffusion_kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER
+    runner.install_diffusion_kv_metadata = lambda meta: None
+
+    def _remove_kv(request_ids):
+        removed_kv.append(list(request_ids))
+        if failing_cleanup == "kv":
+            raise RuntimeError("kv cleanup failed")
+
+    runner.remove_diffusion_kv_requests = _remove_kv
+    try:
+        req.cancellation_signal = registry.create(req.request_id)
+        sched = DiffusionSchedulerOutput(
+            step_id=0,
+            scheduled_new_reqs=[
+                NewRequestData(
+                    request_id=req.request_id,
+                    req=req,
+                    diffusion_kv_metadata=SimpleNamespace(request_id=req.request_id),
+                )
+            ],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            finished_req_ids=set(),
+            num_running_reqs=1,
+            num_waiting_reqs=0,
+        )
+        expected_error = "resident close failed" if failing_cleanup == "release" else "kv cleanup failed"
+        with pytest.raises(RuntimeError, match=expected_error):
+            runner.execute_stepwise(sched)
+        assert released == [req.request_id]
+        assert removed_kv == [[req.request_id]]
         assert runner.state_cache == {} and runner.input_batch is None
         check_request_cancellation()
     finally:

@@ -1198,6 +1198,17 @@ class TestStrictModeSplitValidation:
                 hook._prepare_sp_input(x, metadata["x"], (), {})
 
 
+def _use_mask_backend(monkeypatch):
+    from vllm_omni.diffusion.attention import selector
+
+    class MaskBackend:
+        @staticmethod
+        def supports_attention_mask(attention_spec):
+            return True
+
+    monkeypatch.setattr(selector, "get_attn_backend_for_capability", lambda **kwargs: MaskBackend)
+
+
 @pytest.mark.cpu
 class TestEqualPadContract:
     """The stack of per-boundary auto_pad flags that lets attention skip a gather.
@@ -1207,24 +1218,16 @@ class TestEqualPadContract:
     """
 
     def _split_hook(self, *, auto_pad: bool, monkeypatch):
-        from vllm_omni.diffusion.attention import selector
         from vllm_omni.diffusion.distributed import parallel_state, sp_sharding
         from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig
         from vllm_omni.diffusion.hooks.sequence_parallel import (
             SequenceParallelSplitHook,
         )
 
-        class MaskBackend:
-            supports_attention_mask = True
-
-            @staticmethod
-            def get_name():
-                return "test"
-
         monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: 2)
         monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: 1)
         monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
-        monkeypatch.setattr(selector, "get_attn_backend_for_role", lambda **_: (MaskBackend(), None))
+        _use_mask_backend(monkeypatch)
         # sp_shard, used by the manual path, binds these at import time.
         monkeypatch.setattr(sp_sharding, "get_sequence_parallel_world_size", lambda: 2)
         monkeypatch.setattr(sp_sharding, "get_sequence_parallel_rank", lambda: 1)
@@ -1322,7 +1325,6 @@ class TestKeyedShardMetadata:
     """
 
     def test_auto_pad_records_the_global_length_under_its_key(self, monkeypatch):
-        from vllm_omni.diffusion.attention import selector
         from vllm_omni.diffusion.distributed import parallel_state
         from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig
         from vllm_omni.diffusion.forward_context import (
@@ -1334,17 +1336,10 @@ class TestKeyedShardMetadata:
             SequenceParallelSplitHook,
         )
 
-        class MaskBackend:
-            supports_attention_mask = True
-
-            @staticmethod
-            def get_name():
-                return "test"
-
         monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: 2)
         monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: 1)
         monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
-        monkeypatch.setattr(selector, "get_attn_backend_for_role", lambda **_: (MaskBackend(), None))
+        _use_mask_backend(monkeypatch)
 
         hook = SequenceParallelSplitHook(
             {
@@ -1426,7 +1421,6 @@ class TestKeyedShardMetadata:
             hook.post_forward(nn.Identity(), torch.zeros(1, 3, 4))
 
     def test_conflicting_lengths_in_one_group_are_rejected(self, monkeypatch):
-        from vllm_omni.diffusion.attention import selector
         from vllm_omni.diffusion.distributed import parallel_state
         from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig
         from vllm_omni.diffusion.forward_context import set_forward_context
@@ -1434,17 +1428,10 @@ class TestKeyedShardMetadata:
             SequenceParallelSplitHook,
         )
 
-        class MaskBackend:
-            supports_attention_mask = True
-
-            @staticmethod
-            def get_name():
-                return "test"
-
         monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: 2)
         monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: 1)
         monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
-        monkeypatch.setattr(selector, "get_attn_backend_for_role", lambda **_: (MaskBackend(), None))
+        _use_mask_backend(monkeypatch)
 
         spm = SequenceParallelInput(
             split_dim=1,

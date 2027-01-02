@@ -228,6 +228,7 @@ executor call.
 | --- | --- | --- | --- |
 | Request batch | `RequestScheduler` | `execute_batch()` | `execute_model()` for one request, or `execute_model_batch()` for a fused batch |
 | Step batch | `StepScheduler` | `execute_step()` | `execute_stepwise()` |
+| Async step PP | `StepScheduler` | `submit_step()` | `execute_stepwise()` |
 
 **Request mode** runs a complete pipeline forward for each scheduled wave. A
 single-request wave is the conservative path. A multi-request wave usually
@@ -381,11 +382,26 @@ messages keyed by `async_output_id`:
 
 The worker queues background packing work before it enqueues `COMPUTE_DONE`,
 but either message may reach the executor first. The result pump and
-`execute_batch()` must handle both orderings. Step mode keeps the synchronous
-result path and does not start those pumps.
+`execute_batch()` must handle both orderings.
 
-See [Async diffusion output](../../feature/async_diffusion_output.md) for the
-multiproc request-mode timeline.
+#### Step PP completion
+
+`submit_step()` broadcasts one batch to all workers and returns two Futures. Workers select reply roles by their
+logical PP stage and stage-leader rank; each role has its own RPC ID.
+
+| Reply role | Future | Completion boundary |
+| --- | --- | --- |
+| First-stage leader (`entry`) | `pp0_done` | Local execution returned; the Engine may submit another batch if capacity permits |
+| Last-stage leader (`result`) | `step_done` | Last-stage device execution completed and the step output is ready (including decode and output packing for finished requests) |
+
+The Engine retires results in submission order and returns batch capacity only after retirement. `pp0_done` allows
+submission but does not release capacity or clear a request's in-flight state. The result pump completes both Futures
+independently of further Engine submissions.
+
+When a batch retires, the Engine reports cancellations without waiting for later batches.
+Cancelled request IDs remain reserved until all in-flight batches finish and workers release the request state.
+
+See [Async diffusion output](../../feature/async_diffusion_output.md#step-mode-pp-output) for background output packing.
 
 ### Ray backend
 
@@ -490,11 +506,12 @@ shapes can evict warmed graphs from the bounded cache.
 ### Cancellation
 
 `abort()` places request IDs on an abort queue. The busy loop marks those
-requests `FINISHED_ABORTED`; finalization removes scheduler state and emits an
-aborted output when a consumer still exists, including when no requests remain
-to schedule. After an in-flight execution call returns, the engine explicitly
-retires cancelled step-mode state on the workers; cleanup does not depend on
-a future scheduler wave. The runner also retires completed state and invalidates
+requests `FINISHED_ABORTED` and emits an aborted output to any remaining
+consumer, even when no requests remain to schedule. Once in-flight work
+finishes, the engine retires cancelled step-mode state on the workers
+without waiting for another scheduler wave.
+
+The runner also retires completed state and invalidates
 any cached input batch containing a terminated request, so the batch cannot
 retain that request's model-private tensors. Outputs keep their own tensor
 references through transport and consumption.
@@ -515,7 +532,8 @@ retains the pipeline even when no adapter is loaded. A cleanup failure poisons
 the consumer session; it does not authorize the provider to release its weights.
 
 `DiffusionEngine.close()` is idempotent. It stops the busy loop, wakes pending
-streams with an error, closes scheduler state, and shuts down the executor.
+streams with an error, and shuts down the executor. The engine retains scheduler
+KV reservations and cancellation signals until workers have stopped.
 
 - **`mp`**: the executor asks workers to stop, waits for them, then terminates
   workers that miss the grace period. Shutdown marks unfinished RPC and
