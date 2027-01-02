@@ -15,6 +15,7 @@ import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from vllm.logger import init_logger
@@ -538,6 +539,14 @@ class ARTTSAdapter(TTSModelAdapter):
     """
 
     backend: ClassVar[str] = "ar"
+
+    @cached_property
+    def engine(self) -> Any:
+        """Resolve the client lazily so validation can run without an engine."""
+        engine = self.ctx.engine_client
+        if engine is None:
+            raise RuntimeError("AR adapter requires an engine client")
+        return engine
 
 
 class DiffusionTTSAdapter(TTSModelAdapter):

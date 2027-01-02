@@ -149,6 +149,17 @@ def auk_adapter(mocker):
     return AuKAdapter(SpeechServingContext(server=server))
 
 
+def test_ar_engine_caches_only_successful_lookup(auk_adapter):
+    with pytest.raises(RuntimeError, match="requires an engine client"):
+        _ = auk_adapter.engine
+
+    engine = object()
+    auk_adapter.ctx.engine_client = engine
+    assert auk_adapter.engine is engine
+    auk_adapter.ctx.engine_client = None
+    assert auk_adapter.engine is engine
+
+
 def test_auk_adapter_detection(mocker):
     assert detect_tts_model_type("encoder", "AuKForConditionalGeneration") == "auk"
     # ``encoder`` is shared with MiniMax H3, so AuK must not claim the stage key.
