@@ -104,6 +104,7 @@ _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
         "async_chunk",
         "disable_log_stats",
         "disable_websocket_compression",
+        "enable_log_requests",
         "command",
         "headless",
         "model",

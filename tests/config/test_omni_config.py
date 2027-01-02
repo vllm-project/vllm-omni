@@ -890,6 +890,12 @@ def test_frontend_log_stats_flag_is_not_an_unowned_stage_argument(disabled):
     assert "disable_log_stats" not in engine_args
 
 
+@pytest.mark.parametrize("model_type", ["hunyuan_image3_dit", "glm_image", "bagel"])
+def test_image_pipelines_accept_enable_log_requests(model_type):
+    config = _from_pipeline_key(model_type, cli_overrides={"enable_log_requests": True})
+    assert config.stage_configs
+
+
 def test_from_pipeline_config_applies_cli_overrides_without_stage_config_runtime_bridge():
     omni_config = _from_pipeline_key(
         "qwen3_tts",
@@ -1420,6 +1426,13 @@ def test_diffusion_ingress_routes_coordination_fields_away(coordination_kwargs):
     assert normalize({**coordination_kwargs, "enable_sleep_mode": True}, stage_id=0) == {"enable_sleep_mode": True}
     with pytest.raises(ValueError, match="omni_master_unknown_field"):
         normalize({**coordination_kwargs, "omni_master_unknown_field": "unknown"}, stage_id=0)
+
+
+def test_diffusion_ingress_drops_enable_log_requests():
+    normalize = omni_config_module.normalize_and_validate_diffusion_engine_ingress_kwargs
+    assert normalize({"enable_log_requests": True, "enable_sleep_mode": True}, stage_id=0) == {
+        "enable_sleep_mode": True
+    }
 
 
 def test_diffusion_ingress_defers_defaults(monkeypatch):

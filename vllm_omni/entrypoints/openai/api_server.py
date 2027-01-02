@@ -1229,6 +1229,7 @@ async def omni_init_app_state(
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
     state.args = args
+    state.request_logger = request_logger
     state.sleeping_stages = set()
     state.live_session_config = None
     state.live_session_deploy_config = None
@@ -2584,6 +2585,31 @@ def _validate_image_generation_request(request: ImageGenerationRequest, raw_requ
     return engine_client, model_name, stage_configs
 
 
+def _log_image_generation_request(
+    raw_request: Request, request: ImageGenerationRequest, request_id: str, model_name: str
+) -> None:
+    """Log an image request when the server runs with --enable-log-requests.
+
+    Uses the same levels as vLLM's RequestLogger: the parameters at INFO and
+    the prompt, cut to --max-log-len, at DEBUG. n and size are None when the
+    request leaves them to the pipeline default.
+    """
+    request_logger: RequestLogger | None = getattr(raw_request.app.state, "request_logger", None)
+    if request_logger is None:
+        return
+    logger.info(
+        "Received image generation request %s: model=%s, n=%r, size=%r",
+        request_id,
+        model_name,
+        request.n if "n" in request.model_fields_set else None,
+        request.size,
+    )
+    prompt = request.prompt
+    if request_logger.max_log_len is not None:
+        prompt = prompt[: request_logger.max_log_len]
+    logger.debug("Image generation request %s prompt: %r", request_id, prompt)
+
+
 async def _generate_images(
     request: ImageGenerationRequest, raw_request: Request, job_context: ImageJobContext | None = None
 ) -> ImageGenerationResponse | StreamingResponse:
@@ -2604,6 +2630,8 @@ async def _generate_images(
     """
     engine_client, model_name, stage_configs = _validate_image_generation_request(request, raw_request)
     request_timestamp = float(getattr(raw_request.state, "request_timestamp", time.time()))
+    request_id = job_context.job_id if job_context is not None else f"img_gen-{random_uuid()}"
+    _log_image_generation_request(raw_request, request, request_id, model_name)
 
     try:
         width: int | None = None
@@ -2665,7 +2693,7 @@ async def _generate_images(
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=request.prompt,
                 extra_body=extra_body,
-                request_id=job_context.job_id if job_context is not None else f"img_gen-{random_uuid()}",
+                request_id=request_id,
                 raw_request=raw_request,
                 arrival_time=request_timestamp,
                 **({"job_context": job_context} if job_context is not None else {}),
@@ -2751,7 +2779,6 @@ async def _generate_images(
         _update_if_not_none(gen_params, "generator_device", request.generator_device)
         _update_if_not_none(gen_params, "layers", request.layers)
 
-        request_id = job_context.job_id if job_context is not None else f"img_gen-{random_uuid()}"
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
 
         logger.debug(f"Generating {request.n} image(s) {size_str}")

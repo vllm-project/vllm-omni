@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
+from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.sampling_params import SamplingParams
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -247,6 +248,23 @@ def test_jobs_use_existing_image_generation_paths(client, image_engine):
     assert result.json()["status"] == "completed", result.text
     downloaded = client.get(f"{base}/{job_id}/content")
     assert Image.open(io.BytesIO(downloaded.content)).getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_image_job_logs_request_under_job_id(client, image_engine, mocker):
+    async def generate(request_id, sampling_params_list, **kwargs):
+        yield OmniRequestOutput(images=[Image.new("RGB", (8, 8))])
+
+    image_engine.generate = generate
+    client.app.state.request_logger = RequestLogger(max_log_len=None)
+    info = mocker.spy(api_server.logger, "info")
+
+    job_id = client.post("/v1/images", json={"prompt": "robot", "response_format": "file"}).json()["id"]
+
+    assert wait_for_job(client, "/v1/images", job_id).json()["status"] == "completed"
+    logged_ids = [
+        call.args[1] for call in info.call_args_list if call.args[0].startswith("Received image generation request")
+    ]
+    assert logged_ids == [job_id]
 
 
 @pytest.mark.parametrize("outcome", ["abort", "empty", "started_only"])
