@@ -2273,11 +2273,32 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 logger.info("Weight update started on %d replicas", len(self._weight_targets))
             return {"outcome": "IN_PROGRESS", "weight_version": self._committed_weight_version(), "update_id": session}
 
+    @staticmethod
+    def _resolve_update_weights_payload(
+        request: WeightTransferUpdateRequest | Mapping[str, Any] | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        update_info: Mapping[str, Any] | msgspec.UnsetType = msgspec.UNSET,
+    ) -> Mapping[str, Any]:
+        if isinstance(request, msgspec.UnsetType):
+            if isinstance(update_info, msgspec.UnsetType):
+                raise TypeError("update_weights() missing required argument request= (or its alias update_info=)")
+            request = update_info
+        elif not isinstance(update_info, msgspec.UnsetType):
+            raise TypeError("update_weights() got both request= and update_info=; pass the payload exactly once")
+        payload = request if isinstance(request, Mapping) else getattr(request, "update_info", request)
+        if isinstance(payload, list):
+            raise ValueError(
+                "AsyncOmni.update_weights() does not support per-rank list update_info payloads; pass a single mapping."
+            )
+        if not isinstance(payload, Mapping):
+            raise TypeError(f"update_weights() expected a mapping payload, got {type(payload).__name__}")
+        return payload
+
     async def update_weights(
         self,
-        request: WeightTransferUpdateRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        request: WeightTransferUpdateRequest | Mapping[str, Any] | msgspec.UnsetType = msgspec.UNSET,
         *,
-        update_info: dict | msgspec.UnsetType = msgspec.UNSET,
+        update_info: Mapping[str, Any] | msgspec.UnsetType = msgspec.UNSET,
     ) -> None:
         """Check chunk ownership before forwarding the backend payload.
 
@@ -2292,21 +2313,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 one of the two must be supplied. ``None`` is not a valid
                 payload, so ``msgspec.UNSET`` marks "not passed".
         """
-        if isinstance(request, msgspec.UnsetType):
-            if isinstance(update_info, msgspec.UnsetType):
-                raise TypeError("update_weights() missing required argument request= (or its alias update_info=)")
-            request = update_info
-        elif not isinstance(update_info, msgspec.UnsetType):
-            raise TypeError("update_weights() got both request= and update_info=; pass the payload exactly once")
-        # Mappings are already the update_info payload; only a typed upstream
-        # request wraps it and must be unwrapped before the stage RPC.
-        payload = request if isinstance(request, Mapping) else request.update_info
-        if isinstance(payload, list):
-            raise ValueError(
-                "AsyncOmni.update_weights() does not support per-rank list update_info payloads; pass a single mapping."
-            )
-        if not isinstance(payload, Mapping):
-            raise TypeError(f"update_weights() expected a mapping payload, got {type(payload).__name__}")
+        payload = self._resolve_update_weights_payload(request, update_info=update_info)
         with self._weight_operation():
             self._check_weight_health()
             if self._active_update_id is None:

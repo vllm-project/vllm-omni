@@ -593,16 +593,14 @@ class DuplexOmni(AsyncOmni):
 
     async def update_weights(
         self,
-        request: WeightTransferUpdateRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        request: WeightTransferUpdateRequest | Mapping[str, Any] | msgspec.UnsetType = msgspec.UNSET,
         *,
-        update_info: dict | msgspec.UnsetType = msgspec.UNSET,
+        update_info: Mapping[str, Any] | msgspec.UnsetType = msgspec.UNSET,
     ) -> None:
         """Send one weight chunk behind the fence; a failure marks the fence dirty."""
+        payload = self._resolve_update_weights_payload(request, update_info=update_info)
         with self._weight_write("update_weights"):
-            if isinstance(update_info, msgspec.UnsetType):
-                await super().update_weights(request)
-            else:
-                await super().update_weights(request, update_info=update_info)
+            await super().update_weights(payload)
 
     async def finish_weight_update(
         self, weight_version: str | None = None, update_id: str | None = None
