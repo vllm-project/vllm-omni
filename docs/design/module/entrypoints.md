@@ -132,6 +132,15 @@ The Audio Generate request model rejects non-finite values in the top-level
 end time derived from finite start and length values, before engine submission.
 Duration limits specific to a model remain the pipeline's responsibility.
 
+`AsyncOmni.encode` exposes vLLM's pooling `EngineClient` contract by running
+one pooling request through `generate()` and wrapping its final output as a
+`PoolingRequestOutput`; `AsyncOmni.check_admission` enforces the frontend
+`max_num_queued_reqs` request-slot cap for structured decisions
+pre-admission. A final pooling stage advertises its configured pooling task in
+the derived supported tasks. The OpenAI app state initializes the
+`/v1/systemone` structured decisions service for `JevForAudioDecision` with the
+`JevDecisionStrategy` reader registered.
+
 The serving composition removes inherited `/tokenize`, `/detokenize`, and
 optional `/tokenizer_info` routes when no tokenization handler is configured
 (including pure diffusion mode). These endpoints return HTTP 404 and are absent

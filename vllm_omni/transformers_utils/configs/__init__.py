@@ -51,6 +51,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "SenseNovaU1MoELLMConfig": "vllm_omni.transformers_utils.configs.sensenova_u1",
     "ChatterboxConfig": "vllm_omni.transformers_utils.configs.chatterbox",
     "MagentaRealtime3Config": "vllm_omni.transformers_utils.configs.magenta_realtime_3",
+    "QwenAudioJevConfig": "vllm_omni.transformers_utils.configs.qwen_audio_jev",
 }
 
 __all__ = [
@@ -94,6 +95,7 @@ __all__ = [
     "SenseNovaU1MoELLMConfig",
     "ChatterboxConfig",
     "MagentaRealtime3Config",
+    "QwenAudioJevConfig",
 ]
 
 
@@ -140,6 +142,7 @@ from vllm_omni.transformers_utils.configs import minimax_music3 as _minimax_musi
 from vllm_omni.transformers_utils.configs import miso_tts as _miso_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import omnivoice as _omnivoice  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import phonon as _phonon  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import qwen_audio_jev as _qwen_audio_jev  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import realtime_venus as _realtime_venus  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import sensenova_u1 as _sensenova_u1  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import vibevoice as _vibevoice  # noqa: F401, E402

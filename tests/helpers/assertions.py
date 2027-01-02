@@ -1392,15 +1392,76 @@ def assert_http_error(
     return payload
 
 
+def assert_structured_decisions_response(
+    response: Any,
+    request_body: dict[str, Any],
+    run_level: str | None = None,
+) -> None:
+    """Validate a ``/v1/systemone`` structured decision response."""
+    del run_level
+    assert isinstance(response, dict), type(response)
+    answers = response.get("answers")
+    questions = request_body.get("questions")
+    assert isinstance(answers, dict), response
+    assert isinstance(questions, dict) and questions, request_body
+    assert set(answers) == set(questions), (set(answers), set(questions))
+    usage = response.get("usage")
+    assert isinstance(usage, dict), response
+    assert usage.get("input_tokens", 0) >= 1, usage
+    assert usage.get("output_tokens", 0) >= 0, usage
+    for qid, spec in questions.items():
+        answer = answers[qid]
+        assert isinstance(answer, dict), answer
+        assert answer.get("type") == spec["type"], (qid, answer)
+        if spec["type"] == "choice":
+            probabilities = answer.get("probabilities")
+            assert isinstance(probabilities, dict), answer
+            assert set(probabilities) == set(spec["criteria"]), (qid, probabilities)
+            assert answer.get("choice") in probabilities, (qid, answer)
+            assert math.isclose(sum(float(p) for p in probabilities.values()), 1.0, abs_tol=1e-3), (qid, probabilities)
+        elif spec["type"] == "noul":
+            probability = float(answer["noul"])
+            assert 0.0 <= probability <= 1.0, (qid, answer)
+            probabilities = answer.get("probabilities", {})
+            assert probabilities.get("yes") == probability, (qid, answer)
+            assert math.isclose(
+                float(probabilities.get("yes", 0.0)) + float(probabilities.get("no", 0.0)), 1.0, abs_tol=1e-3
+            ), (qid, probabilities)
+        elif spec["type"] == "score":
+            levels = spec["criteria"]
+            probabilities = answer.get("probabilities")
+            assert isinstance(probabilities, dict), answer
+            assert set(probabilities) == {str(index) for index in range(len(levels))}, (qid, probabilities)
+            assert 0.0 <= float(answer["score"]) <= len(levels) - 1, (qid, answer)
+            assert math.isclose(sum(float(p) for p in probabilities.values()), 1.0, abs_tol=1e-3), (qid, probabilities)
+        else:
+            raise AssertionError(f"unexpected question type {spec['type']!r}")
+
+
+def assert_decision_noul_probability(response: dict[str, Any], question_id: str, *, at_least: float) -> None:
+    answer = response["answers"][question_id]
+    assert answer["type"] == "noul", answer
+    assert float(answer["noul"]) >= at_least, (question_id, answer)
+
+
+def assert_decision_choice(response: dict[str, Any], question_id: str, expected: str) -> None:
+    answer = response["answers"][question_id]
+    assert answer["type"] == "choice", answer
+    assert answer["choice"] == expected, (question_id, answer)
+
+
 __all__ = [
     "assert_audio_diffusion_response",
     "assert_audio_speech_response",
+    "assert_decision_choice",
+    "assert_decision_noul_probability",
     "assert_diffusion_response",
     "assert_err_message_in_text",
     "assert_http_error",
     "assert_image_diffusion_response",
     "assert_image_valid",
     "assert_omni_response",
+    "assert_structured_decisions_response",
     "assert_video_diffusion_response",
     "assert_video_valid",
     "assert_video_audio_valid",

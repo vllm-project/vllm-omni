@@ -33,6 +33,16 @@ Benchmarks for GLM-Image performance across HuggingFace baseline, vLLM-Omni offl
 - **Tasks**: text-to-image and image-to-image
 - **Key metrics**: request/image throughput, latency percentiles, optional per-stage pipeline timings
 
+### [Qwen-Audio-3.1-Jev-Tiny](qwen_audio_jev/README.md) — Audio Decision Parity and Latency
+
+Reference parity and `/v1/systemone` serving latency for
+`FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny`.
+
+- **Layout**: `qwen_audio_jev/bench_server.py` (online request latency),
+  `qwen_audio_jev/reference_hf.py` (native HF reference outputs and latency)
+- **Key metrics**: choice / noul / score probabilities, latency statistics,
+  prompt tokens, GPU memory
+
 ### [LingBot-Video](lingbot_video/README.md) — Dense and MoE Parity
 
 Manual cross-runtime validation for the dense LingBot-Video pipeline and the
