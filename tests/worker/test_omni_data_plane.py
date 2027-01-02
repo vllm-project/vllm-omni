@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from queue import Queue
 from types import SimpleNamespace
 from typing import Any
@@ -1106,6 +1107,148 @@ def test_delivery_timeout_drops_queued_ticket(raw_plane):
     assert connector.put_keys == [first.put_key] and second.state is DeliveryState.FAILED
     assert "external" not in raw_plane._pending_save_counts and "external" not in raw_plane._pending_save_reqs
     _stop_save_thread(raw_plane)
+
+
+@dataclass
+class _SchedulerConfigStub:
+    max_num_seqs: int = 1
+
+
+@dataclass
+class _VllmConfigStub:
+    scheduler_config: _SchedulerConfigStub
+    speculative_config: object = None
+
+
+@dataclass
+class _StageModelConfigStub:
+    stage_id: int
+    stage_connector_config: dict[str, object] | None
+    async_chunk: bool = True
+    worker_type: str = "ar"
+    session_mode: str = "turn"
+    custom_process_next_stage_input_func: str | None = None
+    supports_resumable_speech: bool = False
+    supports_pending_generation: bool = False
+
+
+@dataclass
+class _ConfigConnectorStub:
+    config: object
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (None, 30.0),
+        (5, 5.0),
+        (60, 60.0),
+        ("12.5", 12.5),
+    ],
+)
+def test_connector_delivery_timeout_through_shm_factory(monkeypatch, tmp_path, configured, expected):
+    monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(tmp_path))
+    extra: dict[str, object] = {} if configured is None else {"delivery_timeout_s": configured}
+    model_config = _StageModelConfigStub(
+        stage_id=0,
+        stage_connector_config={"name": "SharedMemoryConnector", "extra": extra},
+    )
+    connector = OmniRunnerDataPlane._create_connector(model_config)
+    assert isinstance(connector, SharedMemoryConnector)
+    try:
+        assert connector.config.get("delivery_timeout_s") == configured
+        plane_stub = object.__new__(OmniRunnerDataPlane)
+        plane_stub._omni_connector = connector
+        assert plane_stub._connector_delivery_timeout() == expected
+    finally:
+        connector.close()
+
+    vllm_config = _VllmConfigStub(scheduler_config=_SchedulerConfigStub(max_num_seqs=1))
+    plane = OmniRunnerDataPlane(vllm_config, model_config)
+    try:
+        assert isinstance(plane._omni_connector, SharedMemoryConnector)
+        assert plane._omni_connector.config.get("delivery_timeout_s") == configured
+        assert plane._delivery_manager.delivery_timeout_s == expected
+    finally:
+        plane.close()
+
+
+@pytest.mark.parametrize(
+    ("configured", "match"),
+    [
+        (0, "must be positive"),
+        (-5, "must be positive"),
+        (True, "invalid connector delivery_timeout_s"),
+        (False, "invalid connector delivery_timeout_s"),
+        (float("nan"), "invalid connector delivery_timeout_s"),
+        (float("inf"), "invalid connector delivery_timeout_s"),
+        ("not-a-number", "invalid connector delivery_timeout_s"),
+        (None, "invalid connector delivery_timeout_s"),
+    ],
+)
+def test_connector_delivery_timeout_rejects_invalid_values_through_shm_factory(
+    monkeypatch, tmp_path, configured, match
+):
+    monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(tmp_path))
+    model_config = _StageModelConfigStub(
+        stage_id=0,
+        stage_connector_config={
+            "name": "SharedMemoryConnector",
+            "extra": {"delivery_timeout_s": configured},
+        },
+    )
+    connector = OmniRunnerDataPlane._create_connector(model_config)
+    assert isinstance(connector, SharedMemoryConnector)
+    try:
+        assert connector.config["delivery_timeout_s"] is configured
+        plane_stub = object.__new__(OmniRunnerDataPlane)
+        plane_stub._omni_connector = connector
+        with pytest.raises(ValueError, match=match):
+            plane_stub._connector_delivery_timeout()
+    finally:
+        connector.close()
+
+    vllm_config = _VllmConfigStub(scheduler_config=_SchedulerConfigStub(max_num_seqs=1))
+    with pytest.raises(ValueError, match=match):
+        OmniRunnerDataPlane(vllm_config, model_config)
+    remaining_files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert remaining_files == []
+
+
+def test_connector_delivery_timeout_supports_nested_extra_and_precedence():
+    plane = object.__new__(OmniRunnerDataPlane)
+
+    plane._omni_connector = None
+    assert plane._connector_delivery_timeout() == 30.0
+
+    plane._omni_connector = _ConfigConnectorStub(config={})
+    assert plane._connector_delivery_timeout() == 30.0
+
+    plane._omni_connector = _ConfigConnectorStub(config={"extra": None})
+    assert plane._connector_delivery_timeout() == 30.0
+
+    plane._omni_connector = _ConfigConnectorStub(config={"extra": "invalid"})
+    assert plane._connector_delivery_timeout() == 30.0
+
+    plane._omni_connector = _ConfigConnectorStub(config={"extra": {"delivery_timeout_s": 7.5}})
+    assert plane._connector_delivery_timeout() == 7.5
+
+    plane._omni_connector = _ConfigConnectorStub(config={"extra": {"delivery_timeout_s": 0}})
+    with pytest.raises(ValueError, match="must be positive"):
+        plane._connector_delivery_timeout()
+
+    plane._omni_connector = _ConfigConnectorStub(config={"extra": {"delivery_timeout_s": True}})
+    with pytest.raises(ValueError, match="invalid connector delivery_timeout_s"):
+        plane._connector_delivery_timeout()
+
+    plane._omni_connector = _ConfigConnectorStub(config={"delivery_timeout_s": 5, "extra": {"delivery_timeout_s": 60}})
+    assert plane._connector_delivery_timeout() == 5.0
+
+    plane._omni_connector = _ConfigConnectorStub(
+        config={"delivery_timeout_s": None, "extra": {"delivery_timeout_s": 60}}
+    )
+    with pytest.raises(ValueError, match="invalid connector delivery_timeout_s"):
+        plane._connector_delivery_timeout()
 
 
 def test_close_cancels_waiting_delivery_once_and_shutdown_stays_bounded():

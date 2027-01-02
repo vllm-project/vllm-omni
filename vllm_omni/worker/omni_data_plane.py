@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import defaultdict, deque
@@ -180,8 +181,14 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         )
         self._supports_pending_generation = bool(getattr(model_config, "supports_pending_generation", False))
         self.init_omni_connectors(model_config=model_config)
+        try:
+            delivery_timeout_s = self._connector_delivery_timeout()
+        except ValueError:
+            if getattr(self, "_omni_connector_initialized", False):
+                super().shutdown_omni_connectors()
+            raise
         self._delivery_manager = OmniDeliveryManager(
-            delivery_timeout_s=self._connector_delivery_timeout(),
+            delivery_timeout_s=delivery_timeout_s,
             shutdown_timeout_s=_DEFAULT_SHUTDOWN_TIMEOUT_S,
         )
         self._can_send = (
@@ -218,12 +225,20 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def _connector_delivery_timeout(self) -> float:
         config = getattr(getattr(self, "_omni_connector", None), "config", None)
-        extra = config.get("extra", {}) if isinstance(config, dict) else {}
-        value = extra.get("delivery_timeout_s", _DEFAULT_DELIVERY_TIMEOUT_S)
+        if isinstance(config, Mapping) and "delivery_timeout_s" in config:
+            value = config["delivery_timeout_s"]
+        elif isinstance(config, Mapping) and isinstance(extra := config.get("extra"), Mapping):
+            value = extra.get("delivery_timeout_s", _DEFAULT_DELIVERY_TIMEOUT_S)
+        else:
+            value = _DEFAULT_DELIVERY_TIMEOUT_S
+        if isinstance(value, bool):
+            raise ValueError(f"invalid connector delivery_timeout_s: {value!r}")
         try:
             timeout = float(value)
         except (TypeError, ValueError) as error:
             raise ValueError(f"invalid connector delivery_timeout_s: {value!r}") from error
+        if not math.isfinite(timeout):
+            raise ValueError(f"invalid connector delivery_timeout_s: {value!r}")
         if timeout <= 0:
             raise ValueError("connector delivery_timeout_s must be positive")
         return timeout
