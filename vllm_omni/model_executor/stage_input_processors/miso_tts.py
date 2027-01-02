@@ -84,9 +84,31 @@ def _audio_codes_as_frames(audio_codes: Any) -> torch.Tensor | None:
     audio_codes = audio_codes.to(torch.long)
     if audio_codes.ndim == 1 and audio_codes.numel() % _MISO_NUM_CODEBOOKS == 0:
         return audio_codes.reshape(-1, _MISO_NUM_CODEBOOKS)
-    if audio_codes.ndim == 2:
+    if audio_codes.ndim == 2 and audio_codes.shape[1] == _MISO_NUM_CODEBOOKS:
         return audio_codes
     return None
+
+
+def _extract_full_frames(pooling_output: dict | None) -> torch.Tensor | None:
+    """Read the whole codec sequence from a full-payload pooling output.
+
+    The V2 data plane flattens nested model outputs before accumulating them,
+    so the terminal call carries ``pooling_output["codes.audio"]``; the V1 /
+    direct path can still use ``pooling_output["codes"]["audio"]``.
+    """
+    if not isinstance(pooling_output, dict):
+        return None
+    audio_codes = pooling_output.get("codes.audio")
+    if audio_codes is None:
+        codes = pooling_output.get("codes")
+        if isinstance(codes, dict):
+            audio_codes = codes.get("audio")
+    frames = _audio_codes_as_frames(audio_codes)
+    if frames is None or frames.numel() == 0:
+        return None
+    valid_mask = (frames >= 0).all(dim=1) & frames.any(dim=1)
+    frames = frames[valid_mask]
+    return frames if frames.numel() > 0 else None
 
 
 def talker2mimi(
@@ -195,14 +217,17 @@ def talker2mimi_full_payload(
         return None
 
     rid = request.external_req_id
-    frames = transfer_manager.code_prompt_token_ids.get(rid, [])
-    if not frames:
+    pooled_frames = _extract_full_frames(pooling_output)
+    accumulated = transfer_manager.code_prompt_token_ids.get(rid, [])
+    if pooled_frames is not None and len(pooled_frames) >= len(accumulated):
+        code_tensor = pooled_frames.transpose(0, 1).reshape(-1)
+    elif accumulated:
+        code_tensor = torch.tensor(accumulated, dtype=torch.long).transpose(0, 1).reshape(-1)
+    else:
         return OmniPayloadStruct(
             codes=CodesStruct(audio=torch.empty(0, dtype=torch.long)),
             meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),
         )
-    # Codebook-major flat [Q*T], matching _frames_from_runtime_info in the Mimi stage.
-    code_tensor = torch.tensor(frames, dtype=torch.long).transpose(0, 1).reshape(-1)
     transfer_manager.code_prompt_token_ids[rid].clear()
     return OmniPayloadStruct(
         codes=CodesStruct(audio=code_tensor),

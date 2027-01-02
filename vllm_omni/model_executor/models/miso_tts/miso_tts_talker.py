@@ -253,7 +253,7 @@ class MisoTTSTalkerForConditionalGeneration(nn.Module):
     def _step(self, s: _Session) -> tuple[torch.Tensor, bool]:
         model = self._model
         if model is None or s.done or s.frames_left <= 0:
-            return torch.zeros(MISO_NUM_CODEBOOKS, dtype=torch.long), True
+            return torch.zeros(1, MISO_NUM_CODEBOOKS, dtype=torch.long), True
         frame = model.generate_frame(
             s.curr_tokens, s.curr_tokens_mask, s.curr_pos, s.temperature, s.topk, generator=s.generator
         )
@@ -264,7 +264,7 @@ class MisoTTSTalkerForConditionalGeneration(nn.Module):
         # Don't update state after zero frame to prevent garbage generation
         if is_zero_frame:
             s.done = True
-            return frame.reshape(-1).long(), True
+            return frame.reshape(1, -1).long(), True
 
         dev = frame.device
         # Match official implementation exactly
@@ -275,7 +275,7 @@ class MisoTTSTalkerForConditionalGeneration(nn.Module):
         ).unsqueeze(1)
         s.curr_pos = s.curr_pos[:, -1:] + 1
         s.done = s.frames_left <= 0
-        return frame.reshape(-1).long(), s.done
+        return frame.reshape(1, -1).long(), s.done
 
     @torch.inference_mode()
     def forward(
@@ -302,7 +302,7 @@ class MisoTTSTalkerForConditionalGeneration(nn.Module):
         )
         if is_dummy_only:
             self._ar_last_chunk_flags = [True] * len(infos)
-            z = torch.zeros(MISO_NUM_CODEBOOKS, dtype=torch.long)
+            z = torch.zeros(1, MISO_NUM_CODEBOOKS, dtype=torch.long)
             return OmniOutput(text_hidden_states=hidden, multimodal_outputs={"codes": {"audio": [z] * len(infos)}})
 
         if self._model is None:
@@ -310,7 +310,7 @@ class MisoTTSTalkerForConditionalGeneration(nn.Module):
         codes, flags = [], []
         for info in infos:
             if info.get("_is_dummy"):
-                codes.append(torch.zeros(MISO_NUM_CODEBOOKS, dtype=torch.long))
+                codes.append(torch.zeros(1, MISO_NUM_CODEBOOKS, dtype=torch.long))
                 flags.append(True)
                 continue
             key = _request_key(info.get("global_request_id")) or _request_key(info.get("_omni_req_id"))
@@ -318,12 +318,12 @@ class MisoTTSTalkerForConditionalGeneration(nn.Module):
                 # Without a stable id a session would be rebuilt (and the shared
                 # KV cache reset) every step, so finish the row instead.
                 logger.warning_once("Miso talker runtime info has no request id; finishing request")
-                codes.append(torch.zeros(MISO_NUM_CODEBOOKS, dtype=torch.long))
+                codes.append(torch.zeros(1, MISO_NUM_CODEBOOKS, dtype=torch.long))
                 flags.append(True)
                 continue
             sess = self._session(key, info)
             if sess is None:
-                codes.append(torch.zeros(MISO_NUM_CODEBOOKS, dtype=torch.long))
+                codes.append(torch.zeros(1, MISO_NUM_CODEBOOKS, dtype=torch.long))
                 flags.append(True)
                 continue
             fr, done = self._step(sess)
