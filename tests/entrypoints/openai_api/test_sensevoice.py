@@ -97,6 +97,39 @@ async def test_cancelled_decodes_keep_capacity_until_workers_finish(serving, mon
     assert serving._active == 0
 
 
+async def test_cancelled_inference_holds_slot_until_batch_returns(serving):
+    serving.max_batch_size = 1
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def transcribe(audio, languages):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=10)
+        return ["ok"]
+
+    async def wait_for_queue():
+        while len(serving._pending) < 3:
+            await asyncio.sleep(0)
+
+    serving.model.transcribe_batch.side_effect = transcribe
+    first = asyncio.create_task(_submit(serving, _wav()))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, timeout=1)
+        queued = [asyncio.create_task(_submit(serving, _wav())) for _ in range(3)]
+        await asyncio.wait_for(wait_for_queue(), timeout=5)
+        busy = await asyncio.wait_for(_submit(serving, _wav()), timeout=1)
+        assert isinstance(busy, ErrorResponse) and busy.error.code == 503
+    finally:
+        release.set()
+    assert all(result.text == "ok" for result in await asyncio.gather(*queued))
+    assert (await _submit(serving, _wav())).text == "ok"
+    assert serving._active == 0
+
+
 async def test_overlapping_requests_keep_audio_and_language_paired_after_cancellation(serving):
     loop = asyncio.get_running_loop()
     started = asyncio.Event()

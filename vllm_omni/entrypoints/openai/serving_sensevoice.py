@@ -71,6 +71,7 @@ class SenseVoiceServing:
             )
 
         decode = asyncio.create_task(asyncio.to_thread(_decode, audio_data, request.language))
+        work: asyncio.Task[np.ndarray] | asyncio.Future[str] = decode
         self._active += 1
         try:
             try:
@@ -81,14 +82,16 @@ class SenseVoiceServing:
                 return create_error_response(
                     "Transcription stopped", "ServiceUnavailableError", HTTPStatus.SERVICE_UNAVAILABLE
                 )
-            result = asyncio.get_running_loop().create_future()
+            result: asyncio.Future[str] = asyncio.get_running_loop().create_future()
             self._pending[result] = (samples, request.language)
+            work = result
             if self._runner is None or self._runner.done():
                 self._runner = asyncio.create_task(self._run_batches())
             try:
-                text = await result
+                text = await asyncio.shield(result)
             except asyncio.CancelledError:
-                self._pending.pop(result, None)
+                if self._pending.pop(result, None) is not None:
+                    result.cancel()
                 raise
             except RuntimeError:
                 return create_error_response(
@@ -98,15 +101,15 @@ class SenseVoiceServing:
                 text=text, usage=TranscriptionUsageAudio(seconds=math.ceil(samples.size / 16000))
             )
         finally:
-            if decode.done():
-                self._release_slot(decode)
+            if work.done():
+                self._release_slot(work)
             else:
-                decode.add_done_callback(self._release_slot)
+                work.add_done_callback(self._release_slot)
 
-    def _release_slot(self, decode: asyncio.Task[np.ndarray]) -> None:
+    def _release_slot(self, work: asyncio.Task[np.ndarray] | asyncio.Future[str]) -> None:
         self._active -= 1
-        if not decode.cancelled():
-            decode.exception()
+        if not work.cancelled():
+            work.exception()
 
     async def _run_batches(self) -> None:
         loop = asyncio.get_running_loop()

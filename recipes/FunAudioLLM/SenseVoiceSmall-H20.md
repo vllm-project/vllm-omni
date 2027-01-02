@@ -32,7 +32,7 @@ Omit the language for automatic detection or add `-F language=en`. The accepted 
 
 - Use clips of 25 ms to 30 seconds. Audio is downmixed and resampled to 16 kHz. For unusual sample rates, resample to 16 kHz before uploading. Split longer recordings before upload.
 - This is greedy, non-streaming CTC transcription in FP32. It does not support translation, timestamps, prompts or configurable sampling.
-- Use one API process and one device. The encoder processes complete utterances together, without an autoregressive KV cache. The first ready request runs immediately. Subsequent requests waiting for the encoder can share a batch of up to `--max-num-seqs` clips (default 8, range 1–32). The server returns HTTP 503 when four batches' worth of requests are already active.
+- Use one API process and one device. The encoder processes complete utterances together, without an autoregressive KV cache. The first ready request runs immediately. Subsequent requests waiting for the encoder can share a batch of up to `--max-num-seqs` clips (default 8, range 1–32). The server returns HTTP 503 when four batches' worth of clips are decoding, queued or running. Disconnecting removes queued clips immediately. Work already running keeps its slot until it finishes.
 
 ## Check the result
 
