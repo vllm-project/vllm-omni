@@ -32,3 +32,26 @@ def test_breeze_npu_profile_does_not_change_other_platforms(platform):
     assert config.stages[0].compilation_config["cudagraph_mode"] == "FULL_AND_PIECEWISE"
     assert not config.stages[1].enforce_eager
     assert config.connectors["shm"]["extra"]["decode_cudagraph_batch_sizes"] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("value", "is_npu", "enforce_eager", "expected"),
+    [
+        (None, True, True, False),
+        ("0", True, True, False),
+        ("true", True, True, False),
+        (" 1 ", True, True, False),
+        ("1", True, True, True),
+        ("1", False, True, False),
+        ("1", True, False, False),
+    ],
+)
+def test_breeze_greedy_graph_startup_opt_in(monkeypatch, value, is_npu, enforce_eager, expected):
+    from vllm_omni.model_executor.models.breeze_tts_2.runtime_config import resolve_npu_greedy_graph
+
+    name = "VLLM_OMNI_BREEZE_NPU_GREEDY_GRAPH"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert resolve_npu_greedy_graph(is_npu=is_npu, enforce_eager=enforce_eager) is expected

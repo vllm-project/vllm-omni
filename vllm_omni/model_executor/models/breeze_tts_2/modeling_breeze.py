@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -24,6 +23,7 @@ from vllm_omni.model_executor.models.breeze_tts_2.depth_decoder import BreezeDep
 from vllm_omni.model_executor.models.breeze_tts_2.first_code_sampler import BreezeFirstCodeSampler
 from vllm_omni.model_executor.models.breeze_tts_2.prompt import CFG_UNCOND_SUFFIX
 from vllm_omni.model_executor.models.breeze_tts_2.reference_encoder import BreezeReferenceEncoder
+from vllm_omni.model_executor.models.breeze_tts_2.runtime_config import resolve_npu_greedy_graph
 from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import (
     BreezeTextEncoderCompiled,
     BreezeTextEncoderGraph,
@@ -93,10 +93,9 @@ class BreezeForConditionalGeneration(nn.Module):
         self.reference_encoder = BreezeReferenceEncoder(vllm_config)
         self.depth_decoder = BreezeDepthDecoder(
             self.config.depth_decoder_config,
-            enable_npu_greedy_graph=(
-                current_omni_platform.is_npu()
-                and vllm_config.model_config.enforce_eager
-                and os.getenv("VLLM_OMNI_BREEZE_NPU_GREEDY_GRAPH") == "1"
+            enable_npu_greedy_graph=resolve_npu_greedy_graph(
+                is_npu=current_omni_platform.is_npu(),
+                enforce_eager=vllm_config.model_config.enforce_eager,
             ),
         )
         self._first_code_sampler = BreezeFirstCodeSampler()
