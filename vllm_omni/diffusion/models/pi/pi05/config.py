@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
@@ -424,7 +424,6 @@ def load_lerobot_norm_stats(checkpoint_dir: str | Path) -> dict[str, dict[str, A
 # RTC — LeRobot's ``RTCConfig`` defaults ``enabled=True``.
 _UNSUPPORTED: dict[str, tuple[Callable[[Any], bool], str]] = {
     "use_peft": (bool, "adapter-aware loading; this loader takes a merged checkpoint only"),
-    "empty_cameras": (bool, "mutates the input schema; declare camera features explicitly instead"),
     "use_visual_memory": (bool, "MEM needs a per-session observation history, which this path does not keep"),
     "use_proprioceptive_memory": (
         bool,
@@ -440,6 +439,50 @@ _UNSUPPORTED: dict[str, tuple[Callable[[Any], bool], str]] = {
     ),
 }
 
+_EMPTY_CAMERAS_UNSUPPORTED_REASON = "mutates the input schema; declare camera features explicitly instead"
+
+
+def _as_int_tuple(value: object, expected_len: int) -> tuple[int, ...] | None:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)) or len(value) != expected_len:
+        return None
+    items: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None
+        items.append(item)
+    return tuple(items)
+
+
+def _has_unmaterialized_empty_cameras(raw: Mapping[str, object]) -> bool:
+    """Return True when ``empty_cameras`` is invalid or its slots are absent from ``input_features``."""
+    if "empty_cameras" not in raw:
+        return False
+    count = raw["empty_cameras"]
+    if count is None or (isinstance(count, int) and not isinstance(count, bool) and count == 0):
+        return False
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return True
+
+    resolution = _as_int_tuple(raw.get("image_resolution", Pi05Config.image_resolution), 2)
+    if resolution is None or resolution[0] <= 0 or resolution[1] <= 0:
+        return True
+    expected_shape = (3, resolution[0], resolution[1])
+
+    input_features = raw.get("input_features")
+    if not isinstance(input_features, Mapping) or len(input_features) < count:
+        return True
+
+    for i in range(count):
+        feature = input_features.get(f"{OBS_IMAGES}.empty_camera_{i}")
+        if not isinstance(feature, Mapping):
+            return True
+        feature_type = feature.get("type")
+        if not isinstance(feature_type, str) or feature_type != "VISUAL":
+            return True
+        if _as_int_tuple(feature.get("shape"), 3) != expected_shape:
+            return True
+    return False
+
 
 def _reject_unsupported_capabilities(raw: dict[str, Any]) -> None:
     """Raise if the checkpoint enables something we do not consume.
@@ -452,6 +495,8 @@ def _reject_unsupported_capabilities(raw: dict[str, Any]) -> None:
         for key, (is_enabled, why) in _UNSUPPORTED.items()
         if key in raw and is_enabled(raw[key])
     ]
+    if _has_unmaterialized_empty_cameras(raw):
+        problems.append(f"  - empty_cameras={raw['empty_cameras']!r}: {_EMPTY_CAMERAS_UNSUPPORTED_REASON}")
     if problems:
         raise UnsupportedCheckpointCapabilityError(
             "This checkpoint declares capabilities the vllm-omni π0.5 implementation "
