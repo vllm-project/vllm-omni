@@ -11,6 +11,7 @@ import vllm_omni.diffusion.offloader.module_residency as residency_module
 from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
+    PinnedHostAllocationError,
     PinnedModuleStager,
 )
 from vllm_omni.diffusion.offloader.sequential_backend import (
@@ -52,6 +53,7 @@ def patched_runtime(monkeypatch, mocker):
     monkeypatch.setattr(residency_module.current_omni_platform, "stream", _dummy_stream)
     monkeypatch.setattr(residency_module.current_omni_platform, "empty_cache", empty_cache)
     monkeypatch.setattr(residency_module.current_omni_platform, "synchronize", synchronize)
+    monkeypatch.setattr(residency_module.current_omni_platform, "is_rocm", lambda: False)
     return empty_cache, synchronize
 
 
@@ -377,6 +379,207 @@ def test_npu_allocator_cache_forced_release_does_not_query_telemetry(patched_run
         query.assert_not_called()
 
 
+def test_unpin_masters_releases_pinned_backing_and_preserves_aliases(patched_runtime, monkeypatch, mocker):
+    left, right = _aliased_modules()
+    expected_left_weight = left.weight.detach().clone()
+    expected_right_weight = right.weight.detach().clone()
+    expected_left_state = left.state.clone()
+    expected_right_state = right.state.clone()
+    pinned_backings: list[torch.Tensor] = []
+    pinned_ptrs: set[int] = set()
+
+    def fake_pin_memory(tensor: torch.Tensor, device=None) -> torch.Tensor:
+        del device
+        pinned = tensor.detach().clone()
+        pinned_backings.append(pinned)
+        pinned_ptrs.add(pinned.untyped_storage().data_ptr())
+        return pinned
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fake_pin_memory)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t, device=None: t.untyped_storage().data_ptr() in pinned_ptrs)
+    empty_host_cache = mocker.patch.object(residency_module, "_empty_host_cache")
+
+    with torch.inference_mode():
+        stager = PinnedModuleStager(
+            [left, right],
+            torch.device("cpu"),
+            pin_memory=True,
+            cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+        )
+        assert left.weight.is_pinned() and right.weight.is_pinned()
+        assert left.state.is_pinned() and right.state.is_pinned()
+        pinned_weight_ptr = left.weight.untyped_storage().data_ptr()
+
+        stager.unpin_masters()
+
+        empty_host_cache.assert_called_once_with()
+
+        assert not left.weight.is_pinned() and not right.weight.is_pinned()
+        assert not left.state.is_pinned() and not right.state.is_pinned()
+        pageable_weight_ptr = left.weight.untyped_storage().data_ptr()
+        pageable_state_ptr = left.state.untyped_storage().data_ptr()
+        assert pageable_weight_ptr != pinned_weight_ptr
+        assert right.weight.untyped_storage().data_ptr() == pageable_weight_ptr
+        assert right.state.untyped_storage().data_ptr() == pageable_state_ptr
+        assert (left.weight.storage_offset(), right.weight.storage_offset()) == (0, 4)
+        assert (left.state.storage_offset(), right.state.storage_offset()) == (0, 2)
+        assert torch.equal(left.weight, expected_left_weight)
+        assert torch.equal(right.weight, expected_right_weight)
+        assert torch.equal(left.state, expected_left_state)
+        assert torch.equal(right.state, expected_right_state)
+        assert not left.weight.is_inference()
+        version = left.weight._version
+        left.weight.add_(1)
+        assert left.weight._version == version + 1
+
+
+@pytest.mark.parametrize(
+    ("exc", "expect_pin_error"),
+    [
+        (MemoryError("host memory exhausted"), True),
+        (torch.OutOfMemoryError("CUDA out of memory"), True),
+        (RuntimeError("CUDA error: out of memory"), True),
+        (RuntimeError("aclrtMallocHost failed"), True),
+        (RuntimeError("hipHostMalloc failed"), True),
+        (RuntimeError("Cannot allocate memory (ENOMEM)"), True),
+        (RuntimeError("CUDA error: OS call failed or operation not supported on this OS"), False),
+        (RuntimeError("unexpected pin error"), False),
+        (RuntimeError("CUDA error: device-side assert triggered"), False),
+        (RuntimeError("pin_memory failed: CUDA error: device-side assert triggered"), False),
+        (RuntimeError("CUDA error: an illegal memory access was encountered"), False),
+    ],
+)
+def test_pin_memory_errors_classify_host_allocation_vs_unrelated_cuda_errors(
+    patched_runtime, monkeypatch, mocker, exc, expect_pin_error
+):
+    module = nn.Linear(4, 2)
+
+    def fail_pin(_tensor: torch.Tensor, device=None) -> torch.Tensor:
+        del device
+        raise exc
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fail_pin)
+    expected_type = PinnedHostAllocationError if expect_pin_error else RuntimeError
+    with pytest.raises(expected_type) as caught:
+        PinnedModuleStager(
+            module,
+            torch.device("cpu"),
+            pin_memory=True,
+            cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+            optional_pinning=True,
+        )
+    if expect_pin_error:
+        assert str(exc) in str(caught.value)
+        assert caught.value.__cause__ is exc
+    else:
+        assert not isinstance(caught.value, PinnedHostAllocationError)
+        assert caught.value is exc
+
+
+def test_required_pin_memory_propagates_raw_allocation_error(patched_runtime, monkeypatch, mocker):
+    module = nn.Linear(4, 2)
+    exc = torch.OutOfMemoryError("CUDA out of memory")
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda _tensor, device=None: (_ for _ in ()).throw(exc))
+
+    with pytest.raises(torch.OutOfMemoryError) as caught:
+        PinnedModuleStager(
+            module,
+            torch.device("cpu"),
+            pin_memory=True,
+            cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+        )
+    assert caught.value is exc
+
+
+def test_try_stage_modules_flushes_host_cache_on_second_module_pin_failure(patched_runtime, monkeypatch, mocker):
+    import weakref
+
+    first = nn.Linear(4, 2, bias=False)
+    second = nn.Linear(4, 2, bias=False)
+    calls = 0
+    first_master_ref: weakref.ReferenceType[torch.Tensor] | None = None
+    first_released_at_flush: list[bool] = []
+
+    def fail_second(tensor: torch.Tensor, device=None) -> torch.Tensor:
+        del device
+        nonlocal calls, first_master_ref
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("aclrtMallocHost failed")
+        pinned = tensor.detach().clone()
+        first_master_ref = weakref.ref(pinned)
+        return pinned
+
+    def record_flush() -> None:
+        assert first_master_ref is not None
+        first_released_at_flush.append(first_master_ref() is None)
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fail_second)
+    empty_host_cache = mocker.patch.object(residency_module, "_empty_host_cache", side_effect=record_flush)
+
+    assert PinnedModuleStager.try_stage_modules([first, second], torch.device("cpu")) is None
+    assert calls == 2
+    empty_host_cache.assert_called_once_with()
+    assert first_released_at_flush == [True]
+
+
+def test_empty_host_cache_prefers_public_api_with_private_fallback(monkeypatch, mocker):
+    public_api = mocker.Mock()
+    private_api = mocker.Mock()
+    monkeypatch.setattr(torch.accelerator, "empty_host_cache", public_api, raising=False)
+    monkeypatch.setattr(torch._C, "_host_emptyCache", private_api, raising=False)
+
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("mps"))
+    residency_module._empty_host_cache()
+    public_api.assert_not_called()
+    private_api.assert_not_called()
+
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("cuda"))
+    residency_module._empty_host_cache()
+    public_api.assert_called_once_with()
+    private_api.assert_not_called()
+
+    monkeypatch.setattr(torch.accelerator, "empty_host_cache", None, raising=False)
+    residency_module._empty_host_cache()
+    private_api.assert_called_once_with()
+
+
+def test_unpin_masters_while_loaded_synchronizes_before_releasing(patched_runtime, monkeypatch, mocker):
+    _, synchronize = patched_runtime
+    module = nn.Linear(4, 2)
+    expected_weight = module.weight.detach().clone()
+    pinned_backings: list[torch.Tensor] = []
+    pinned_ptrs: set[int] = set()
+
+    def fake_pin_memory(tensor: torch.Tensor, device=None) -> torch.Tensor:
+        del device
+        pinned = tensor.detach().clone()
+        pinned_backings.append(pinned)
+        pinned_ptrs.add(pinned.untyped_storage().data_ptr())
+        return pinned
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fake_pin_memory)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t, device=None: t.untyped_storage().data_ptr() in pinned_ptrs)
+    empty_host_cache = mocker.patch.object(residency_module, "_empty_host_cache")
+
+    stager = PinnedModuleStager(
+        module,
+        torch.device("cpu"),
+        pin_memory=True,
+        cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+    )
+    stager.load()
+    synchronize.reset_mock()
+
+    stager.unpin_masters()
+
+    synchronize.assert_called_once_with()
+    empty_host_cache.assert_called_once_with()
+    stager.offload()
+    assert not module.weight.is_pinned()
+    assert torch.equal(module.weight, expected_weight)
+
+
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_failed_sequential_encode_forces_cache_release_before_retry(patched_runtime, mocker, cleanup_fails):
     device = torch.device("cpu")
@@ -433,3 +636,42 @@ def test_offload_sync_failure_keeps_device_ownership_until_rebound(patched_runti
     stager.offload()
     assert not stager.loaded and not stager._device_storages
     assert encoder.weight.data_ptr() == master
+
+
+def test_offloader_module_residency_is_canonical_alias():
+    from vllm_omni.diffusion import module_residency as canonical
+    from vllm_omni.diffusion.offloader import module_residency as legacy_alias
+
+    assert legacy_alias is canonical
+    assert legacy_alias.PinnedModuleStager is canonical.PinnedModuleStager
+    assert legacy_alias.BoundedAllocatorCache is canonical.BoundedAllocatorCache
+    assert legacy_alias.PinnedHostAllocationError is canonical.PinnedHostAllocationError
+    assert legacy_alias.resolve_host_pin_memory is canonical.resolve_host_pin_memory
+
+
+@pytest.mark.parametrize(
+    ("pin_cpu_memory", "offload_cfg", "override", "expected"),
+    [
+        (False, None, None, False),
+        (True, None, None, True),
+        (True, {"mode": "module", "components": ["dit"], "pin_memory": False}, None, False),
+        (False, {"mode": "module", "components": ["dit"], "pin_memory": True}, None, True),
+        (False, {"mode": "module", "components": ["dit"]}, None, False),
+        (False, {"mode": "module", "components": ["dit"], "pin_memory": False}, True, True),
+        (True, {"mode": "module", "components": ["dit"], "pin_memory": True}, False, False),
+    ],
+)
+def test_resolve_host_pin_memory_precedence(pin_cpu_memory, offload_cfg, override, expected):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.module_residency import resolve_host_pin_memory
+    from vllm_omni.diffusion.offload_config import parse_diffusion_offload_config
+
+    od_config = SimpleNamespace(pin_cpu_memory=pin_cpu_memory, diffusion_offload_config=offload_cfg)
+    assert resolve_host_pin_memory(od_config, override=override) is expected
+    if offload_cfg is not None:
+        parsed_config = SimpleNamespace(
+            pin_cpu_memory=pin_cpu_memory,
+            diffusion_offload_config=parse_diffusion_offload_config(offload_cfg),
+        )
+        assert resolve_host_pin_memory(parsed_config, override=override) is expected

@@ -611,7 +611,7 @@ class MiniMaxH3ImagePipeline(
             self.vae.assemble_tiles = assemble_image_vae_tiles
             logger.info("MiniMax-H3-Image: using Triton VAE tile assembly on NPU")
         self.vae.decode_tile_batch_size = decode_batch_size
-        if self._vae_group is not None and decode_batch_size > 1:
+        if self._vae_group is not None:
             self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
@@ -1023,7 +1023,14 @@ class MiniMaxH3ImagePipeline(
         if parsed["output_type"] == "latent":
             return DiffusionOutput(output=latent)
         check_request_cancellation()
-        pixels = self.vae.decode_latent(latent, group=self._vae_group, use_cuda_graph=self._vae_cuda_graph)
+        pixels = self.vae.decode_latent(
+            latent,
+            group=self._vae_group,
+            use_cuda_graph=self._vae_cuda_graph,
+            rank0_only=self._vae_group is not None,
+        )
+        if pixels is None:
+            return DiffusionOutput(output=None)
         # Quantize on the device (the same FP32 arithmetic as on the host) so
         # only uint8 bytes cross to the host.
         pixels = minimax_h3_quantize_image(pixels)

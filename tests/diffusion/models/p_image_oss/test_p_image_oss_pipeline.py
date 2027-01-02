@@ -148,6 +148,42 @@ def test_parse_request_rejects_unsupported_inputs(prompt, sampling: dict, messag
         PImageOSSPipeline._parse_request(pipeline, _request(prompt, **sampling))
 
 
+class _FakeTextEncoder:
+    """Records the length of every prompt it encodes."""
+
+    def __init__(self) -> None:
+        self.encoded_lengths: list[int] = []
+
+    def encode_ids(self, ids: torch.Tensor) -> torch.Tensor:
+        self.encoded_lengths.append(len(ids))
+        return torch.zeros(5, len(ids), 4)
+
+
+def _prompt_pipeline(text_encoder: _FakeTextEncoder) -> PImageOSSPipeline:
+    """A pipeline that can only encode prompts, with one token per word."""
+    pipeline = PImageOSSPipeline.__new__(PImageOSSPipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.tokenizer = lambda prompt, add_special_tokens: {"input_ids": [0] * len(prompt.split())}
+    pipeline.text_encoder = text_encoder
+    pipeline.text_connector = lambda hidden_states: hidden_states[0]
+    return pipeline
+
+
+def test_encode_prompt_keeps_every_token_at_the_limit() -> None:
+    text_encoder = _FakeTextEncoder()
+    embeds = _prompt_pipeline(text_encoder)._encode_prompt("cat " * 4096)
+    assert text_encoder.encoded_lengths == [4096]
+    assert embeds.shape[0] == 4096
+
+
+def test_encode_prompt_rejects_long_prompts_before_encoding() -> None:
+    text_encoder = _FakeTextEncoder()
+    with pytest.raises(OmniClientError, match="at most 4096 tokens, got 4097"):
+        _prompt_pipeline(text_encoder)._encode_prompt("cat " * 4097)
+    assert text_encoder.encoded_lengths == []
+
+
 @pytest.mark.parametrize(
     ("sampling", "expected"),
     [

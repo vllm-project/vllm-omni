@@ -440,12 +440,10 @@ class DuplexSessionManager:
         if isinstance(command, AppendAudio | AppendText | BufferedAudioItem):
             limit = int(self.runtime_config.max_pending_input_bytes_per_session)
             try:
-                if isinstance(command, BufferedAudioItem):
-                    pending_bytes = command.pending_bytes
-                elif isinstance(command, AppendText):
+                if isinstance(command, AppendText):
                     pending_bytes = len(command.text.encode("utf-8"))
                 else:
-                    pending_bytes = len(command.audio) + sum(len(frame) for frame in command.video_frames)
+                    pending_bytes = command.pending_bytes
             except UnicodeEncodeError:
                 self.emit(session, [self._error_event("bad_event", "Text must be valid UTF-8", command=command)])
                 return
@@ -553,6 +551,9 @@ class DuplexSessionManager:
                 ):
                     return
             output.put(event)
+            if isinstance(event, ResponseDone):
+                # Handle Watermarking metrics for delivered ResponseDone events
+                self.stage_port.response_done(session_id, event.status)
         else:
             if isinstance(event, SessionClosed):
                 self._outputs.pop(session_id, None)
@@ -711,6 +712,10 @@ class DuplexSessionManager:
         """Local frontend budget, separate from the deployment's worker configuration."""
         return int(self.runtime_config.max_sessions) if self._admission_limit is None else self._admission_limit
 
+    @property
+    def free_session_slots(self) -> int:
+        return max(0, self.admission_limit - self._admission_count())
+
     def _admission_count(self) -> int:
         return len(set(self.runners) | set(self._closing) | self._admitting)
 
@@ -804,7 +809,8 @@ class DuplexSessionManager:
                 )
             if self._admission_count() >= max_sessions:
                 self.stage_port.check_session_availability(session_id)
-                await self._wait_for_closing_slot(session_id, max_sessions)
+                if message.wait_for_closing_slot:
+                    await self._wait_for_closing_slot(session_id, max_sessions)
                 if session_id in self._abandoned_opens:
                     raise DuplexSessionError(f"Duplex session open was abandoned: {session_id}", code="session_closed")
                 if self._admission_count() >= max_sessions:
@@ -1213,6 +1219,7 @@ class DuplexSessionManager:
                 )
             except ValueError as exc:
                 raise DuplexSessionError(str(exc), code="session_resume_conflict") from exc
+            runner.connection_resumed()
             # An input-clocked client learns how many of its inputs reached the
             # session (``input_index`` of the latest), so it can resend exactly
             # those lost with the old connection.
