@@ -231,7 +231,7 @@ class AudexMultiModalProcessor(OmniMultiModalProcessor[AudexProcessingInfo]):
         audio_num_clips = hf_inputs.get("audio_num_clips", torch.zeros(0, dtype=torch.long))
         return dict(
             input_features=MultiModalFieldConfig.flat_from_sizes("audio", audio_num_clips),
-            audio_num_clips=MultiModalFieldConfig.batched("audio"),
+            audio_num_clips=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
 
     def _get_prompt_updates(

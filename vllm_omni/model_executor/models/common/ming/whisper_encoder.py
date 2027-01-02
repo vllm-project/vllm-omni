@@ -20,6 +20,7 @@ from vllm_omni.diffusion.attention.backends.utils.fa import (
     flash_attn_varlen_func,
 )
 from vllm_omni.model_executor.models.whisper_utils import Conv1d, Linear, sinusoids
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -40,7 +41,12 @@ class MultiHeadAttention(nn.Module):
         # HAS_FLASH_ATTN can be true while only the optional dense FA3 binding
         # was found, with no varlen callable to call: the packed path would
         # then call None instead of falling back to the PyTorch implementation.
-        self.use_flash_attn = use_flash_attn and HAS_FLASH_ATTN and flash_attn_varlen_func is not None
+        self.use_flash_attn = (
+            use_flash_attn
+            and current_omni_platform.has_flash_attn_package()
+            and HAS_FLASH_ATTN
+            and flash_attn_varlen_func is not None
+        )
 
     def forward(
         self,

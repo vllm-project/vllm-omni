@@ -164,7 +164,7 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
                 for feature, valid in pairs:
                     encoded, lengths = self.model.audio_encoder(
                         feature.unsqueeze(0).to(self.model.audio_encoder.downsample.conv_in.weight.dtype),
-                        valid.sum().reshape(1),
+                        valid.sum().reshape(1).to(feature.device),
                     )
                     embeddings.append(self.model.audio_projector(encoded[0, : int(lengths[0])]))
         return embeddings or None

@@ -20,9 +20,12 @@ from __future__ import annotations
 import math
 import types
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from vllm.logger import init_logger
+
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -215,7 +218,7 @@ def install_windowed_attention(
 
 @dataclass
 class _Graph:
-    graph: torch.cuda.CUDAGraph
+    graph: Any
     audio: torch.Tensor  # (B, C, T) float32 input
     lengths: torch.Tensor  # (B,) int64 input, in samples per channel
     codes: torch.Tensor  # (n_vq, B, frames) output
@@ -282,10 +285,11 @@ class MossReferenceEncoderGraphs:
 
     @torch.no_grad()
     def capture(self) -> None:
-        if self._device.type != "cuda" or self._graphs:
+        if self._device.type == "cpu" or self._graphs:
             return
-        self._pool = torch.cuda.graph_pool_handle()
-        stream = torch.cuda.Stream(device=self._device)
+        is_cuda = self._device.type == "cuda"
+        self._pool = torch.cuda.graph_pool_handle() if is_cuda else None
+        stream = torch.cuda.Stream(device=self._device) if is_cuda else None
         prepared = getattr(self._tokenizer, "_moss_reference_rope_prepared_samples", None)
         max_samples = max(self._singleton_buckets)
         if prepared is not None and prepared < max_samples:
@@ -299,14 +303,18 @@ class MossReferenceEncoderGraphs:
             self._core(audio, lengths)
             self._tokenizer._moss_reference_rope_prepared_samples = max_samples
         core = self._core
-        if self._compile_core:
+        if self._compile_core and current_omni_platform.supports_torch_inductor():
             # Fuses the encoder's many small elementwise kernels (casts, RoPE,
             # residuals). Only capture runs the compiled code; replays do not.
             core = torch.compile(self._core, dynamic=True)
         # Each encoder stage is its own module shape: allow a compile per stage.
         with torch._dynamo.config.patch(recompile_limit=64):
-            self._capture_all(core, stream)
-        if self._batched_transfer and self._graphs:
+            if is_cuda:
+                assert stream is not None
+                self._capture_all(core, stream)
+            else:
+                self._capture_all_platform(core)
+        if is_cuda and self._batched_transfer and self._graphs:
             # One reusable slab per worker, rather than one per graph bucket.
             entries = list(self._graphs.values())
             self._transfer_buffers = (
@@ -358,6 +366,41 @@ class MossReferenceEncoderGraphs:
                     continue
                 self._graphs[(batch, samples)] = _Graph(graph, audio, lengths, codes, code_lengths)
 
+    def _capture_all_platform(self, core) -> None:
+        for batch in self._batch_sizes:
+            buckets = self._singleton_buckets if batch == 1 else self._buckets
+            for samples in buckets:
+                if batch > 1 and batch * samples > self._max_batch_samples:
+                    continue
+                audio = torch.zeros(batch, self._channels, samples, device=self._device)
+                lengths = torch.full((batch,), samples, dtype=torch.long, device=self._device)
+                try:
+                    codes, code_lengths = core(audio, lengths)
+                    current_omni_platform.synchronize()
+                    captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+                    def _run(
+                        a: torch.Tensor = audio,
+                        lens: torch.Tensor = lengths,
+                        out_holder: list[tuple[torch.Tensor, torch.Tensor]] = captured,
+                    ) -> None:
+                        out_holder.append(core(a, lens))
+
+                    graph = current_omni_platform.capture_graph(_run)
+                    if graph is None:
+                        return
+                    if captured:
+                        codes, code_lengths = captured[-1]
+                except Exception:
+                    logger.warning(
+                        "MOSS reference encoder graph (B=%d, samples=%d) not captured; using eager",
+                        batch,
+                        samples,
+                        exc_info=True,
+                    )
+                    continue
+                self._graphs[(batch, samples)] = _Graph(graph, audio, lengths, codes, code_lengths)
+
     @torch.no_grad()
     def encode(self, wavs: list[torch.Tensor]) -> list[torch.Tensor | None]:
         """Codes ``(frames, n_vq)`` int64 on CPU per clip; None where no graph fits.
@@ -391,6 +434,14 @@ class MossReferenceEncoderGraphs:
     def _replay_bucket(self, batch: int, samples: int, wavs: list[torch.Tensor]) -> list[torch.Tensor]:
         return self._replay(self._graphs[(batch, samples)], wavs)
 
+    def _replay_entry(self, entry: _Graph) -> None:
+        def _eager() -> None:
+            codes_out, code_lengths_out = self._core(entry.audio, entry.lengths)
+            entry.codes.copy_(codes_out)
+            entry.code_lengths.copy_(code_lengths_out)
+
+        current_omni_platform.replay_graph(entry.graph, _eager)
+
     def _replay(self, entry: _Graph, wavs: list[torch.Tensor]) -> list[torch.Tensor]:
         if self._transfer_buffers is not None and all(w.device.type == "cpu" for w in wavs):
             return self._replay_batched_transfer(entry, wavs)
@@ -402,7 +453,7 @@ class MossReferenceEncoderGraphs:
         entry.lengths.copy_(torch.tensor(lengths, dtype=torch.long))
         for row, wav in enumerate(wavs):
             entry.audio[row, :, : wav.shape[-1]].copy_(wav)
-        entry.graph.replay()
+        self._replay_entry(entry)
         codes = entry.codes[:, :count].cpu()
         code_lengths = entry.code_lengths[:count].tolist()
         return [codes[:, row, : int(code_lengths[row])].transpose(0, 1).contiguous().long() for row in range(count)]
@@ -420,7 +471,7 @@ class MossReferenceEncoderGraphs:
             lengths[row] = wav.shape[-1]
         entry.audio.copy_(audio, non_blocking=True)
         entry.lengths.copy_(lengths, non_blocking=True)
-        entry.graph.replay()
+        self._replay_entry(entry)
         result = entry.codes[:, :count]
         codes = codes_slab[: result.numel()].view_as(result)
         code_lengths = code_lengths_slab[:count]

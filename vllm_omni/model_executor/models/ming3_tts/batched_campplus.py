@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -32,6 +33,7 @@ import torchaudio.compliance.kaldi as kaldi
 
 from vllm_omni.model_executor.models.indextts2.utils.campplus.dtdnn import CAMPPlus
 from vllm_omni.model_executor.models.indextts2.utils.campplus.layers import CAMDenseTDNNBlock, CAMDenseTDNNLayer
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
 SAMPLE_RATE = 16000
@@ -144,7 +146,7 @@ class BatchedCampplus:
         self.model = model.to(device=self.device, dtype=torch.float32).eval()
         self.fbank = BatchedFbank(self.device)
         self._resamplers: dict[int, torchaudio.transforms.Resample] = {}
-        self._graphs: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._graphs: dict[tuple[int, int], tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
     @classmethod
     def from_onnx(cls, onnx_path: str | os.PathLike[str], device: torch.device) -> BatchedCampplus:
@@ -159,24 +161,45 @@ class BatchedCampplus:
         return masked_campplus(self.model, (feats - mean) * mask, lengths)
 
     def capture_graphs(self) -> None:
-        pool = torch.cuda.graph_pool_handle()
+        is_cuda = self.device.type == "cuda"
+        pool = torch.cuda.graph_pool_handle() if is_cuda else None
         with torch.inference_mode(), _tf32_math():
             # Largest first, so the smaller graphs reuse the pool's blocks.
-            for frames in sorted(FRAME_BUCKETS, reverse=True):
-                for rows in sorted(ROW_BUCKETS, reverse=True):
+            for frames in sorted(FRAME_BUCKETS, reverse=is_cuda):
+                for rows in sorted(ROW_BUCKETS, reverse=is_cuda):
                     if rows * frames > MAX_FRAME_ROWS:
                         continue
                     waves = torch.zeros((rows, _bucket_samples(frames)), device=self.device)
                     lengths = torch.full((rows,), frames, dtype=torch.long, device=self.device)
-                    stream = torch.cuda.Stream(self.device)
-                    stream.wait_stream(torch.cuda.current_stream(self.device))
-                    with torch.cuda.stream(stream):
-                        self._forward(waves, lengths)
-                    torch.cuda.current_stream(self.device).wait_stream(stream)
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, pool=pool):
+                    if is_cuda:
+                        stream = torch.cuda.Stream(self.device)
+                        stream.wait_stream(torch.cuda.current_stream(self.device))
+                        with torch.cuda.stream(stream):
+                            self._forward(waves, lengths)
+                        torch.cuda.current_stream(self.device).wait_stream(stream)
+                        graph: Any = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, pool=pool):
+                            output = self._forward(waves, lengths)
+                        self._graphs[(rows, frames)] = (graph, waves, lengths, output)
+                    else:
                         output = self._forward(waves, lengths)
-                    self._graphs[(rows, frames)] = (graph, waves, lengths, output)
+                        if self.device.type != "cpu":
+                            current_omni_platform.synchronize()
+                        captured: list[torch.Tensor] = []
+
+                        def _run(
+                            w: torch.Tensor = waves,
+                            lens: torch.Tensor = lengths,
+                            out_holder: list[torch.Tensor] = captured,
+                        ) -> None:
+                            out_holder.append(self._forward(w, lens))
+
+                        graph = current_omni_platform.capture_graph(_run)
+                        if graph is None:
+                            return
+                        if captured:
+                            output = captured[-1]
+                        self._graphs[(rows, frames)] = (graph, waves, lengths, output)
 
     def _resample(self, clips: list[tuple[torch.Tensor, int]]) -> list[torch.Tensor]:
         """Each clip at 16 kHz on the device, resampled together per source rate."""
@@ -247,7 +270,12 @@ class BatchedCampplus:
             with _tf32_math():
                 output = self._forward(static, lengths)
         else:
-            graph.replay()
+
+            def _eager() -> None:
+                with _tf32_math():
+                    output.copy_(self._forward(static, lengths))
+
+            current_omni_platform.replay_graph(graph, _eager)
         return output[: len(waves)].clone()
 
 

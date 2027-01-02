@@ -15,6 +15,7 @@ from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.configuration_qwen
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Encoder,
 )
+from vllm_omni.platforms import current_omni_platform
 
 # Reference frames the encoder is compiled for at warmup. Mimi's quantizer calls
 # ``torch.cdist``, which checks whether its input has more than 25 rows (batch
@@ -54,12 +55,16 @@ class BreezeReferenceEncoder(nn.Module):
         self.num_quantizers = config.encoder_valid_num_quantizers
         # Reference convolutions have large temporary workspaces. Compile
         # without a graph's permanently reserved workspace for every length.
-        self._compiled_encode = torch.compile(
-            self._encode_impl,
-            fullgraph=True,
-            dynamic=True,
-            options={"triton.cudagraphs": False, "epilogue_fusion": False},
-        )
+        self._use_compiled_encode = current_omni_platform.supports_torch_inductor()
+        if self._use_compiled_encode:
+            self._compiled_encode = torch.compile(
+                self._encode_impl,
+                fullgraph=True,
+                dynamic=True,
+                options={"triton.cudagraphs": False, "epilogue_fusion": False},
+            )
+        else:
+            self._compiled_encode = self._encode_impl
 
     def forward(self, waveform: torch.Tensor, frames: int) -> torch.Tensor:
         return self.encode_batch([waveform], [frames])[0]
@@ -86,7 +91,8 @@ class BreezeReferenceEncoder(nn.Module):
                 lengths = torch.full((batch,), _WARMUP_FRAMES * 1920, device=device, dtype=torch.long)
                 # Initialize the codec's normalized codebooks before tracing.
                 self._encode_impl(waveform_frames, lengths)
-                self._compiled_encode(waveform_frames, lengths)
+                if self._use_compiled_encode:
+                    self._compiled_encode(waveform_frames, lengths)
         torch.accelerator.empty_cache()
 
     def _encode_impl(self, waveform_frames: torch.Tensor, sample_lengths: torch.Tensor) -> torch.Tensor:
