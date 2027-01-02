@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -155,6 +156,9 @@ class PersonaPlexStage0DuplexRuntime:
     ) -> None:
         if max_sessions <= 0:
             raise ValueError("PersonaPlex Stage 0 max_sessions must be positive")
+        self._stage_model_ref: weakref.ReferenceType[Any] | None = None
+        self._stage_model_strong: Any = None
+        self._weak_owner = False
         self.stage_model = stage_model
         self.model_path = model_path
         self.device = device
@@ -179,6 +183,41 @@ class PersonaPlexStage0DuplexRuntime:
         if codec is not None:
             codec.streaming_init(max_sessions, decode=False)
             self._codec = codec
+
+    @property
+    def stage_model(self) -> Any:
+        if self._stage_model_ref is not None:
+            stage_model = self._stage_model_ref()
+            if stage_model is None:
+                raise ReferenceError("PersonaPlexStage0DuplexRuntime owner stage_model has been garbage-collected")
+            return stage_model
+        return self._stage_model_strong
+
+    @stage_model.setter
+    def stage_model(self, value: Any) -> None:
+        if self._weak_owner and value is not None:
+            try:
+                self._stage_model_ref = weakref.ref(value)
+                self._stage_model_strong = None
+                return
+            except TypeError:
+                # Non-weakrefable test doubles on Python < 3.12 (e.g. SimpleNamespace).
+                pass
+        self._stage_model_ref = None
+        self._stage_model_strong = value
+
+    def _use_weak_owner(self) -> None:
+        """Store the owner weakly so ``stage_model._personaplex_duplex_stage0_runtime`` does not form a cycle."""
+        self._weak_owner = True
+        if self._stage_model_ref is not None or self._stage_model_strong is None:
+            return
+        try:
+            ref = weakref.ref(self._stage_model_strong)
+        except TypeError:
+            # Non-weakrefable test doubles on Python < 3.12 (e.g. SimpleNamespace).
+            return
+        self._stage_model_ref = ref
+        self._stage_model_strong = None
 
     def encode_appends(self, appends: list[dict[str, Any]]) -> None:
         """Encode the new user frame of each append and build its frame inputs, batched.
