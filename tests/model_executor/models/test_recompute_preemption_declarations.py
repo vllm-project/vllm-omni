@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import pytest
 
-from vllm_omni.model_executor.models.audio8_tts.pipeline import AUDIO8_TTS_PIPELINE
+from vllm_omni.model_executor.models.audio8_tts.pipeline import (
+    AUDIO8_TTS_HYBRID_PIPELINE,
+    AUDIO8_TTS_PIPELINE,
+)
 from vllm_omni.model_executor.models.fish_omni.pipeline import FISH_OMNI_PIPELINE
 from vllm_omni.model_executor.models.fish_speech.pipeline import FISH_SPEECH_PIPELINE
 from vllm_omni.model_executor.models.gepard.pipeline import GEPARD_PIPELINE
@@ -57,6 +60,9 @@ _FAIL = [
     (VOXCPM2_PIPELINE, "latent_generator"),
     (GEPARD_PIPELINE, "gepard"),
     (AUDIO8_TTS_PIPELINE, "audio8_tts_slow_ar"),
+    # The hybrid variant shares the same stage body (talker_mtp folds the sampled
+    # codebook into inputs_embeds), so it cannot replay either.
+    (AUDIO8_TTS_HYBRID_PIPELINE, "audio8_tts_hybrid_slow_ar"),
     (FISH_SPEECH_PIPELINE, "fish_speech_slow_ar"),
     (QWEN3_TTS_PIPELINE, "qwen3_tts"),
     (QWEN3_TTS_FUSED_PIPELINE, "qwen3_tts"),
