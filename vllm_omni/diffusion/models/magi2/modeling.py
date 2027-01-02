@@ -482,6 +482,12 @@ def attention_with_sinks(
 def _scale_sink(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     rows, heads, dim = q.shape
     valid = len(out)
+    if _optimized_kernels_enabled(out) and current_omni_platform.is_cuda():
+        from .layers.cuda.row_kernels import try_scale_sink
+
+        fused = try_scale_sink(out, lse, sinks, q)
+        if fused is not None:
+            return fused
     weight = torch.sigmoid(lse.float().T - sinks.float())
     if _use_row_kernels(out):
         from .layers.cuda.row_kernels import scale_rows
