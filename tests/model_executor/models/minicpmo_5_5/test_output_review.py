@@ -274,13 +274,14 @@ def _stage2_waveform(turn_id: int, epoch: int = 0) -> SimpleNamespace:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("modalities", [("audio", "text"), ("text",)], ids=["audio_text", "text_only"])
+@pytest.mark.parametrize("unit_final", [False, True], ids=["streaming_append", "final_append"])
 @pytest.mark.parametrize(
     ("unit_tokens", "expected_model_listen"),
     [([1, 5, 6, 7], True), ([2, 3, 5, 6, 7], False)],
     ids=["model_listen", "empty_spoken_slot"],
 )
 async def test_future_turn_non_terminal_listen_keeps_active_response_and_drains_stage2_audio(
-    monkeypatch, plugin, modalities, unit_tokens, expected_model_listen
+    monkeypatch, plugin, modalities, unit_final, unit_tokens, expected_model_listen
 ):
     async def fake_ref_audio(model_config, prompt_names=()):
         del model_config, prompt_names
@@ -306,9 +307,18 @@ async def test_future_turn_non_terminal_listen_keeps_active_response_and_drains_
         model="openbmb/MiniCPM-o-5_5",
     )
     try:
+        recorded_listen_turns: list[int | None] = []
+        record_unit_listened = h.runner.model._record_unit_listened
+
+        def capture_listened(model_result, *, model_turn_id):
+            recorded_listen_turns.append(model_turn_id)
+            return record_unit_listened(model_result, model_turn_id=model_turn_id)
+
+        monkeypatch.setattr(h.runner.model, "_record_unit_listened", capture_listened)
         h.session.complete_model_turn(2)
         response_id = h.session.begin_response(turn_id=3)
         h.session.bind_request("r")
+        plugin.data_plane.streams["r"].unit_finals.append(unit_final)
         h.deliver(
             snapshot(unit_tokens),
             stage_id=0,
@@ -318,11 +328,13 @@ async def test_future_turn_non_terminal_listen_keeps_active_response_and_drains_
         )
         events = await h.settle()
 
+        assert not plugin.data_plane.streams["r"].unit_finals
         assert len(seen) == 1
         assert seen[0]["is_listen"] and not seen[0]["end_of_turn"]
         assert seen[0]["model_listen"] is expected_model_listen
         assert "model_turn_id" not in seen[0]
-        assert not [event for event in events if event.type == "response.done"]
+        assert recorded_listen_turns == [4]
+        assert not [event for event in events if event.type in {"response.done", "response.listen"}]
         assert h.session.active_response_id == response_id
         assert h.session.active_response_turn_id == 3
 
