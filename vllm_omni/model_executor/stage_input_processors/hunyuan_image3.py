@@ -12,12 +12,13 @@ signature pattern as glm_image.ar2diffusion.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any
 
 from vllm.inputs import TextPrompt
 from vllm.logger import init_logger
+from vllm.logprobs import SampleLogprobs
 
 from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import (
     Resolution,
@@ -25,6 +26,7 @@ from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import
     get_cached_resolution_group,
 )
 from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
+    HUNYUAN_AR_GENERATED_LOGPROBS_KEY,
     HUNYUAN_AR_GENERATED_TOKEN_IDS_KEY,
     HUNYUAN_AR_PROMPT_TOKEN_IDS_KEY,
     HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS,
@@ -91,6 +93,19 @@ def _extract_ratio_index(generated_token_ids) -> int | None:
         if idx is not None:
             return idx
     return None
+
+
+def _sampled_logprobs(token_ids: Sequence[int], logprobs: SampleLogprobs) -> list[float] | None:
+    """Return one logprob per sampled ID, or omit the entire field for partial output."""
+    if len(logprobs) != len(token_ids):
+        return None
+    sampled = []
+    for token_id, candidates in zip(token_ids, logprobs, strict=True):
+        entry = candidates.get(token_id)
+        if entry is None:
+            return None
+        sampled.append(entry.logprob)
+    return sampled
 
 
 def ar2diffusion(
@@ -198,6 +213,15 @@ def ar2diffusion(
     if prompt_token_ids is not None and generated_token_ids is not None:
         diffusion_input["extra"][HUNYUAN_AR_PROMPT_TOKEN_IDS_KEY] = list(prompt_token_ids)
         diffusion_input["extra"][HUNYUAN_AR_GENERATED_TOKEN_IDS_KEY] = list(generated_token_ids)
+        logprobs = getattr(output, "logprobs", None)
+        if logprobs is not None:
+            sampled = _sampled_logprobs(generated_token_ids, logprobs)
+            if sampled is not None:
+                diffusion_input["extra"][HUNYUAN_AR_GENERATED_LOGPROBS_KEY] = sampled
+            else:
+                logger.warning_once(
+                    "Omitting incomplete HunyuanImage3 AR logprobs. Use FINAL_ONLY or CUMULATIVE output."
+                )
 
     # Forward use_system_prompt so the DiT can build the same system prefix.
     # Also forward the custom system prompt body when sys_type=custom so

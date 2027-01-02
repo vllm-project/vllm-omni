@@ -3,22 +3,34 @@
 
 import os
 from dataclasses import dataclass
+from unittest.mock import Mock
 
 import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models
 from transformers import GenerationConfig, PreTrainedTokenizerFast
+from vllm.logprobs import Logprob, SampleLogprobs, create_sample_logprobs
 
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_tokenizer import TokenizerWrapper
 from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import ImageInfo
+from vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 import (
+    HunyuanImage3Pipeline,
+    _ar_output_metadata,
+    get_hunyuan_image3_post_process_func,
+)
 from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS
 from vllm_omni.diffusion.models.hunyuan_image3.request_layout import (
     extract_hunyuan_ar_token_ids,
     prepare_hunyuan_layout,
 )
+from vllm_omni.diffusion.output_formatter import format_diffusion_outputs, normalize_diffusion_postprocess_output
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.stage_input_processors.hunyuan_image3 import ar2diffusion
+from vllm_omni.model_extras.registry import get_extra_output_params
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -27,6 +39,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 class _ARCompletion:
     cumulative_token_ids: list[int]
     text: str
+    logprobs: SampleLogprobs | None = None
 
 
 @dataclass
@@ -313,3 +326,101 @@ def test_text_only_requests_keep_legacy_path_and_partial_metadata_is_rejected():
     assert extract_hunyuan_ar_token_ids(["draw", {"prompt": "draw"}]) is None
     with pytest.raises(ValueError, match="both prompt and generated"):
         extract_hunyuan_ar_token_ids([{"extra": {"ar_prompt_token_ids": [1]}}])
+
+
+@pytest.fixture
+def image_pipeline(monkeypatch):
+    pipeline = object.__new__(HunyuanImage3Pipeline)
+    image = torch.zeros(1, 3, 8, 8)
+    monkeypatch.setattr(HunyuanImage3Pipeline, "device", torch.device("cpu"))
+    pipeline.vae = Mock(spec=["config", "decode"], config=object())
+    pipeline.vae.decode.return_value = (image,)
+    pipeline.prepare_model_inputs = Mock(return_value={})
+    pipeline._generate = Mock(return_value=(image,))
+    return pipeline
+
+
+@pytest.mark.parametrize("step_execution", [False, True])
+@pytest.mark.parametrize("flat_logprobs", [None, False, True])
+def test_rollout_metadata_reaches_image_result(image_pipeline, step_execution, flat_logprobs):
+    generated = [
+        17,
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["</recaption>"],
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["<answer>"],
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["<boi>"],
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["<img_size_1024>"],
+        HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["<img_ratio_0>"],
+    ]
+    completion = _ARCompletion(generated, "sunset</recaption><answer><boi><img_size_1024><img_ratio_0>")
+    expected = {
+        "ar_generated_text": "sunset</recaption>",
+        "ar_generated_token_ids": generated,
+        "ar_prompt_token_ids": [9, 10],
+    }
+    if flat_logprobs is not None:
+        completion.logprobs = create_sample_logprobs(flat_logprobs)
+        for i, token_id in enumerate(generated):
+            completion.logprobs.append({99: Logprob(-0.1), token_id: Logprob(-1.0 - i)})
+        expected["ar_generated_logprobs"] = [-1.0, -2.0, -3.0, -4.0, -5.0, -6.0]
+
+    prompt = ar2diffusion([_AROutput([9, 10], [completion])], prompt={"prompt": "draw"})
+    assert prompt is not None
+    prompt["extra"]["ar_multimodal_output"] = {"private": "ignored"}
+    request = OmniDiffusionRequest(prompt=prompt, request_id="rollout", sampling_params=OmniDiffusionSamplingParams())
+    if step_execution:
+        state = StepRequestState(request_id=request.request_id, sampling=request.sampling_params, prompt=prompt)
+        state.latents = torch.zeros(1, 4, 1, 1)
+        output = image_pipeline.post_decode(state)
+    else:
+        output = image_pipeline.forward(DiffusionRequestBatch(requests=[request]))
+
+    config = OmniDiffusionConfig(model_class_name="HunyuanImage3ForCausalMM")
+    postprocessed = get_hunyuan_image3_post_process_func(config)(output.output)
+    [result] = format_diffusion_outputs(
+        request=request,
+        od_config=config,
+        diffusion_output=output,
+        output_data=output.output,
+        postprocess_output=normalize_diffusion_postprocess_output(postprocessed),
+    )
+    assert result.images[0].size == (8, 8)
+    assert result.final_output_type == "image"
+    assert result.multimodal_output["metadata"] == {"text": expected}
+    assert not get_extra_output_params(config.model_class_name).intersection(expected.keys() - {"ar_generated_text"})
+
+
+def test_rollouts_stay_request_local_when_steps_finish_in_reverse_order(image_pipeline):
+    states = []
+    for i in (1, 2):
+        completion = _ARCompletion([i], f"caption-{i}", [{i: Logprob(-float(i))}] if i == 1 else None)
+        prompt = ar2diffusion([_AROutput([10 + i], [completion])])
+        request = OmniDiffusionRequest(prompt=prompt, request_id=str(i), sampling_params=OmniDiffusionSamplingParams())
+        state = StepRequestState(request_id=request.request_id, sampling=request.sampling_params, prompt=prompt)
+        state.latents = torch.zeros(1, 4, 1, 1)
+        result = image_pipeline.forward(DiffusionRequestBatch(requests=[request]))
+        states.append((state, result.output["metadata"]["text"]))
+
+    for state, text in reversed(states):
+        i = int(state.request_id)
+        assert image_pipeline.post_decode(state).output["metadata"]["text"] == text
+        assert text["ar_generated_text"] == f"caption-{i}"
+        assert text["ar_prompt_token_ids"] == [10 + i]
+        assert text["ar_generated_token_ids"] == [i]
+        assert text.get("ar_generated_logprobs") == ([-1.0] if i == 1 else None)
+
+
+def test_metadata_preserves_standalone_dit_and_hidden_special_tokens():
+    assert _ar_output_metadata("draw") == {}
+    assert _ar_output_metadata({"prompt": "draw", "extra": {"seed": 42}}) == {}
+    generated = [HUNYUAN_IMAGE3_SPECIAL_TOKEN_IDS["<img_ratio_0>"]]
+    prompt = ar2diffusion([_AROutput([9], [_ARCompletion(generated, "")])])
+    assert _ar_output_metadata(prompt) == {"text": {"ar_prompt_token_ids": [9], "ar_generated_token_ids": generated}}
+
+
+@pytest.mark.parametrize("logprobs", [[{17: Logprob(-0.5)}], [{17: Logprob(-0.5)}, {99: Logprob(-0.1)}]])
+def test_incomplete_logprobs_never_return_a_partial_rollout(logprobs):
+    completion = _ARCompletion([17, 18], "sunset", logprobs)
+    prompt = ar2diffusion([_AROutput([9], [completion])])
+    assert prompt is not None
+    assert "ar_generated_logprobs" not in prompt["extra"]
+    assert prompt["extra"]["ar_generated_token_ids"] == [17, 18]
