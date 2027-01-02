@@ -341,7 +341,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
     @staticmethod
     def _repo_relative_path(subfolder: str | None, filename: str) -> str:
-        if subfolder is None:
+        if not subfolder:
             return filename
         prefix = f"{subfolder.rstrip('/')}/"
         return filename if filename.startswith(prefix) else f"{prefix}{filename.lstrip('/')}"

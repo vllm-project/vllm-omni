@@ -9,6 +9,9 @@ owners:
 primary_code_paths:
   - vllm_omni/diffusion/weight_management/**
 related_code_paths:
+  - vllm_omni/diffusion/model_loader/construct.py
+  - vllm_omni/diffusion/model_loader/hub_prefetch.py
+  - vllm_omni/diffusion/registry.py
   - vllm_omni/diffusion/worker/diffusion_worker.py
   - vllm_omni/diffusion/worker/diffusion_model_runner.py
   - vllm_omni/diffusion/offloader/config.py
@@ -75,6 +78,66 @@ The guard cannot prevent arbitrary file I/O.
 
 See `tests/diffusion/weight_management/loader/test_context.py`,
 `test_context_gpu.py` and `test_trap.py` for lifecycle and read enforcement.
+
+### Source declarations and native preflight
+
+Model constructors use `build_component()` to dispatch one factory. During
+unified construction, `declare_weights()` records ordered `WeightSource` and
+`BufferSource` selections in the active context. Each module can register
+once. A nested weight declaration owns its subtree even when another path
+aliases it. A buffer source names one registered nonpersistent meta buffer.
+Custom writers are recorded for the write stage. Closing the context releases
+declarations and inspected checkpoint metadata.
+
+Pipeline sources keep the first matching file pattern selected by the
+pipeline resolver. Explicit `WeightSource.files` combines the files matched
+by all its patterns. Both apply tensor-name filters before conversion. The
+reader preserves source precedence within each pipeline namespace and uses
+the longest matching prefix for converted names.
+
+`hf_component()` creates a supported model from its configuration. It checks
+the resolved class and installed library versions against the registered
+rule table before construction. The initial table covers
+`transformers.UMT5EncoderModel`. Generated tables are drafts. Validate
+the dtype, key mapping, ties and conversions against a local checkpoint
+before registering one. Legacy calls retain the original factory and arguments.
+With `local_files_only=True`, repository IDs resolve to an existing cached
+snapshot for the requested revision, without network prefetch. A missing
+snapshot fails preflight. A cache directory is local to the worker and does
+not contribute to the shared checkpoint identity.
+
+Use `inspect_checkpoint()` to select a structure from local layout metadata.
+Safetensors inspection reads the length and JSON header. Torch inspection
+uses a ZIP checkpoint, memory mapping, `weights_only=True` and fake tensors.
+Select a nested Torch state mapping explicitly with `nested_key`. The
+reader checks file identity, modification time and size again at preflight
+and before consuming values. The inspected path retains its symlink name
+so changing the target also triggers this check.
+
+`UnifiedLoader.build_structure()` builds a registered or custom pipeline,
+checks parameter and buffer state, records the component catalog and seals
+construction. `preflight()` returns the expected manifest, per-component
+content identities and a lazy reader. A copy into a meta destination skips
+payload reads. Real consumers can request slices before copying into their
+destination. Close the loader after consumption, including on failure.
+Cache reclamation waits for a later read or closure and only advises full
+pages inside selected storage ranges. Torch views already carry their
+storage offset. Transient memory accounting only includes real storage.
+The startup factory, destination writer and finalization are separate
+integration steps. This stage does not enable end-to-end unified startup.
+
+See `test_construct_api.py`, `test_hf_entry.py`, `test_reader.py`,
+`test_reader_scheduling.py`, `test_checkpoint_formats.py` and
+`test_torch_sources.py` under `tests/diffusion/weight_management/loader/`.
+
+A module declares standard assignments or supplies a custom writer. With no
+writer, an existing module `load_weights` owns the load. Otherwise the loader
+uses standard assignments. A declaration can explicitly set
+`writer="standard"` to bypass that module method. Standard declarations
+can describe equal leading-dimension slices by post-conversion tensor name
+with `row_shards` and require the checkpoint dtype with `strict_dtype`.
+Custom writers execute normally and cannot promise that a transformed value
+is safe to map.
 
 ## Backend selection and runtime ownership
 
@@ -231,10 +294,10 @@ at the next round so all replica ranks fail together within bounded timeout.
 
 ### WM-INV-003: Coexistence isolation
 
-**Rule:** Legacy mode remains unchanged until release gates pass; new unified
-branches must be registered under
-`tests/diffusion/weight_management/coexistence/sites/` without expanding frozen
-allowlists.
+**Rule:** Legacy mode remains unchanged until release gates pass. Register new
+backend selector calls in `SELECTOR_CALL_LIMITS` in
+`tests/diffusion/weight_management/coexistence/registry.py`. Keep the frozen
+legacy allowlists unchanged.
 
 ## Offload policy and legacy translation
 

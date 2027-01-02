@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Static dependency, coexistence registry, and frozen allowlist checks (RFC 01-7: T1-T8)."""
+"""Static dependency, coexistence registry, and frozen allowlist checks."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 VLLM_OMNI_ROOT = REPO_ROOT / "vllm_omni"
 DIFFUSION_ROOT = VLLM_OMNI_ROOT / "diffusion"
 WM_ROOT = DIFFUSION_ROOT / "weight_management"
-SITES_DIR = Path(__file__).resolve().parent / "coexistence" / "sites"
 
 FROZEN_ALLOWLIST_SHA256 = {
     "OFFLOADER_IMPORT_ALLOWLIST": "48fabf8883569714a18ae7e2a5a28444d0b793dc1ab918dfb012029ea0e18684",
@@ -125,7 +124,7 @@ def _legacy_hook_names() -> set[str]:
     return names
 
 
-def _check_t1_file(path: Path) -> list[str]:
+def _check_import_direction(path: Path) -> list[str]:
     rel = path.relative_to(WM_ROOT).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"))
     violations: list[str] = []
@@ -259,44 +258,12 @@ def _scan_calls(root: Path) -> tuple[Counter[str], Counter[str]]:
     return selectors, callers
 
 
-def _load_site_files(sites_dir: Path) -> tuple[dict[str, registry.CoexistenceRow], Counter[str]]:
-    rows = {row.row_id: row for row in registry.ROWS}
-    registered_sites: Counter[str] = Counter()
-    covered = set()
-    for path in sorted(sites_dir.glob("*.py")):
-        if path.name.startswith("test_") or path.name == "__init__.py":
-            continue
-        spec = importlib.util.spec_from_file_location(f"_site_{path.stem}", path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        row_id = mod.ROW
-        assert isinstance(mod.PR, str) and mod.PR.strip(), f"{path.name}: PR must be nonempty"
-        new_row = getattr(mod, "NEW_ROW", None)
-        if new_row is not None:
-            assert isinstance(new_row, registry.CoexistenceRow)
-            assert new_row.row_id == row_id, f"{path.name}: NEW_ROW.row_id must match ROW"
-            assert new_row.row_id not in rows, f"{path.name}: duplicate row_id {new_row.row_id}"
-            rows[new_row.row_id] = new_row
-        assert row_id in rows, f"{path.name}: unknown ROW {row_id!r}"
-        assert isinstance(mod.SITES, tuple), f"{path.name}: SITES must be a tuple"
-        covered.add(row_id)
-        for site in mod.SITES:
-            file_rel, qual = site.split("::", 1)
-            target_file = REPO_ROOT / file_rel
-            assert target_file.exists(), f"{path.name}: site file {file_rel} does not exist"
-            assert qual in _defined_qualnames(target_file), f"{path.name}: {site} not found in AST"
-            registered_sites[site] += 1
-    assert {f"D{i:02}" for i in range(1, 6)} <= covered
-    return rows, registered_sites
-
-
-def test_t1_internal_import_direction():
-    violations = [v for path in sorted(WM_ROOT.rglob("*.py")) for v in _check_t1_file(path)]
+def test_internal_import_direction():
+    violations = [v for path in sorted(WM_ROOT.rglob("*.py")) for v in _check_import_direction(path)]
     assert violations == []
 
 
-def test_t2_runtime_module_graph_isolation(tmp_path):
+def test_runtime_module_graph_isolation(tmp_path):
     out = tmp_path / "loaded.json"
     code = """
 import json, sys
@@ -319,7 +286,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
     assert json.loads(out.read_text(encoding="utf-8")) == []
 
 
-def test_t3_t4_t5_model_lora_cache_boundaries():
+def test_model_lora_cache_boundaries():
     hook_names = _legacy_hook_names()
     assert hook_names == {"distributed_layerwise_offload", "layerwise_offload", "sequential_offload"}
     offloader_files, hook_files, config_files, backend_field_files = _scan_model_tree(DIFFUSION_ROOT, hook_names)
@@ -332,10 +299,17 @@ def test_t3_t4_t5_model_lora_cache_boundaries():
     assert backend_field_files == set(), f"model code must not read weight_backend directly: {backend_field_files}"
 
 
-def test_t6_t7_registered_selectors_and_legacy_queries():
-    rows, registered = _load_site_files(SITES_DIR)
-    assert {f"C{i:02}" for i in range(1, 20)} <= rows.keys()
-    _check_calls(VLLM_OMNI_ROOT, registered)
+def test_registered_selector_targets_exist():
+    for site, limit in registry.SELECTOR_CALL_LIMITS.items():
+        file_rel, qual = site.split("::", 1)
+        path = REPO_ROOT / file_rel
+        assert limit > 0, site
+        assert path.is_file(), site
+        assert qual in _defined_qualnames(path), site
+
+
+def test_registered_selectors_and_legacy_queries():
+    _check_calls(VLLM_OMNI_ROOT, Counter(registry.SELECTOR_CALL_LIMITS))
 
 
 def _check_calls(root: Path, registered: Counter[str]) -> None:
@@ -350,7 +324,7 @@ def _check_calls(root: Path, registered: Counter[str]) -> None:
     assert not (queries - allowed), f"unregistered legacy queries: {queries - allowed}"
 
 
-def test_t8_frozen_allowlist_digests():
+def test_frozen_allowlist_digests():
     for name, expected_sha in FROZEN_ALLOWLIST_SHA256.items():
         items = sorted(getattr(registry, name))
         actual_sha = hashlib.sha256("\n".join(items).encode("utf-8")).hexdigest()
@@ -373,18 +347,12 @@ def test_synthetic_violations_are_detected(tmp_path):
     assert "models/bad/pipeline_bad.py" in cfg_f
     assert "models/bad/pipeline_bad.py" in backend_f
 
-    bad_sites = tmp_path / "sites"
-    bad_sites.mkdir()
-    (bad_sites / "BAD_99.py").write_text('ROW = "NO_SUCH_ROW"\nPR = "99"\nSITES = ()\n', encoding="utf-8")
-    with pytest.raises(AssertionError, match="unknown ROW"):
-        _load_site_files(bad_sites)
-
 
 def test_relative_import_boundaries(tmp_path, monkeypatch):
     monkeypatch.setitem(globals(), "WM_ROOT", tmp_path)
     path = tmp_path / "startup.py"
     path.write_text("if TYPE_CHECKING:\n    from . import host\nelse:\n    from . import loader\n")
-    assert _check_t1_file(path) == [f"startup.py: imports concrete implementation {WM}.loader"]
+    assert _check_import_direction(path) == [f"startup.py: imports concrete implementation {WM}.loader"]
     model = tmp_path / "models" / "bad.py"
     model.parent.mkdir()
     model.write_text("if TYPE_CHECKING:\n    from ..weight_management import startup\n")
@@ -407,15 +375,6 @@ def test_aliases_cannot_bypass_registration(tmp_path):
         "def extra(cfg):\n    return legacy.config.any_selected_component_uses_allgather(cfg)\n"
     )
     assert _scan_calls(root) == (Counter(), site)
-
-
-def test_completed_row_without_reads(tmp_path):
-    for path in SITES_DIR.glob("D0[1-5]_*.py"):
-        (tmp_path / path.name).write_text(path.read_text())
-    _, before = _load_site_files(tmp_path)
-    (tmp_path / "C01.py").write_text('ROW = "C01"\nPR = "04-1"\nSITES = ()\n')
-    _, after = _load_site_files(tmp_path)
-    assert after == before
 
 
 @pytest.mark.parametrize(
