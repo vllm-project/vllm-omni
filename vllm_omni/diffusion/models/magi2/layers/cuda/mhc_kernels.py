@@ -105,6 +105,47 @@ def _pre_mix_kernel(
 
 
 @triton.jit
+def _post_mix_4_kernel(
+    s_ptr,
+    branch_ptr,
+    post_ptr,
+    res_ptr,
+    out_ptr,
+    features,
+    stride_st,
+    stride_sn,
+    stride_bt,
+    stride_pt,
+    stride_rt,
+    stride_ri,
+    stride_out_t,
+    stride_on,
+    BLOCK_C: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = offs_c < features
+    s_row = s_ptr + row * stride_st + offs_c
+    s0 = tl.load(s_row, mask=mask, other=0.0).to(tl.float32)
+    s1 = tl.load(s_row + stride_sn, mask=mask, other=0.0).to(tl.float32)
+    s2 = tl.load(s_row + 2 * stride_sn, mask=mask, other=0.0).to(tl.float32)
+    s3 = tl.load(s_row + 3 * stride_sn, mask=mask, other=0.0).to(tl.float32)
+    branch = tl.load(branch_ptr + row * stride_bt + offs_c, mask=mask, other=0.0).to(tl.float32)
+    out_row = out_ptr + row * stride_out_t + offs_c
+    res_row = res_ptr + row * stride_rt
+    post_row = post_ptr + row * stride_pt
+    for i in tl.static_range(4):
+        r_i = res_row + i * stride_ri
+        acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        acc += tl.load(r_i).to(tl.float32) * s0
+        acc += tl.load(r_i + 1).to(tl.float32) * s1
+        acc += tl.load(r_i + 2).to(tl.float32) * s2
+        acc += tl.load(r_i + 3).to(tl.float32) * s3
+        acc += tl.load(post_row + i).to(tl.float32) * branch
+        tl.store(out_row + i * stride_on, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
 def _post_mix_kernel(
     s_ptr,
     branch_ptr,
@@ -215,32 +256,104 @@ def mhc_pre_mix(s: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def mhc_post_mix(s: torch.Tensor, branch: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
-    """``h_res @ s + h_post[..., None] * branch[:, None]`` -> ``[rows, n, c]`` in the dtype of ``s``."""
+def _storage_span(tensor: torch.Tensor) -> tuple[int, int]:
+    elem = tensor.element_size()
+    base = tensor.untyped_storage().data_ptr() + tensor.storage_offset() * elem
+    if tensor.is_contiguous():
+        return base, base + tensor.numel() * elem
+    pos = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True) if stride > 0) + 1
+    neg = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True) if stride < 0)
+    return base + neg * elem, base + pos * elem
+
+
+def _storage_disjoint(target: torch.Tensor, *others: torch.Tensor) -> bool:
+    """Return True when ``target`` does not overlap the storage bytes of any tensor in ``others``."""
+    if target.numel() == 0:
+        return True
+    t_start, t_end = _storage_span(target)
+    for other in others:
+        if other.numel() == 0:
+            continue
+        o_start, o_end = _storage_span(other)
+        if t_start < o_end and o_start < t_end:
+            return False
+    return True
+
+
+_POST_MIX_4_BLOCK_C = 1024
+
+
+def mhc_post_mix(
+    s: torch.Tensor,
+    branch: torch.Tensor,
+    h_post: torch.Tensor,
+    h_res: torch.Tensor,
+    *,
+    in_place: bool = False,
+) -> torch.Tensor:
+    """``h_res @ s + h_post[..., None] * branch[:, None]`` -> ``[rows, n, c]`` in the dtype of ``s``.
+
+    For 4-stream contiguous BF16 CUDA inputs, preloads all four streams once per
+    tile in the exact ``j = 0..3`` FP32 accumulation order (other stream counts
+    and MUSA stay on ``_post_mix_kernel``, materializing a contiguous copy of
+    ``s`` if its last stride differs from one). When ``in_place=True``,
+    autograd is inactive, and storage is disjoint from all other operands
+    (checked before materializing contiguous copies), the update overwrites
+    ``s`` in place.
+    """
 
     rows, streams, features = s.shape
+    use_4_stream = streams == 4 and s.is_cuda and s.dtype == torch.bfloat16 and s.is_contiguous()
+    can_in_place = (
+        in_place
+        and use_4_stream
+        and not torch.is_grad_enabled()
+        and not s.requires_grad
+        and _storage_disjoint(s, branch, h_post, h_res)
+    )
     branch, h_post, h_res = branch.contiguous(), h_post.contiguous(), h_res.contiguous()
-    out = torch.empty_like(s)
-    if rows:
-        _post_mix_kernel[(rows, triton.cdiv(features, _MIX_BLOCK_C))](
-            s,
-            branch,
-            h_post,
-            h_res,
-            out,
-            features,
-            s.stride(0),
-            s.stride(1),
-            branch.stride(0),
-            h_post.stride(0),
-            h_res.stride(0),
-            h_res.stride(1),
-            out.stride(0),
-            out.stride(1),
-            NUM_STREAMS=streams,
-            BLOCK_C=_MIX_BLOCK_C,
-            num_warps=4,
-        )
+    s_in = s if use_4_stream or s.stride(-1) == 1 else s.contiguous()
+    out = s if can_in_place else torch.empty(s.shape, dtype=s.dtype, device=s.device)
+    if rows and features:
+        if use_4_stream:
+            _post_mix_4_kernel[(rows, triton.cdiv(features, _POST_MIX_4_BLOCK_C))](
+                s,
+                branch,
+                h_post,
+                h_res,
+                out,
+                features,
+                s.stride(0),
+                s.stride(1),
+                branch.stride(0),
+                h_post.stride(0),
+                h_res.stride(0),
+                h_res.stride(1),
+                out.stride(0),
+                out.stride(1),
+                BLOCK_C=_POST_MIX_4_BLOCK_C,
+                num_warps=4,
+            )
+        else:
+            _post_mix_kernel[(rows, triton.cdiv(features, _MIX_BLOCK_C))](
+                s_in,
+                branch,
+                h_post,
+                h_res,
+                out,
+                features,
+                s_in.stride(0),
+                s_in.stride(1),
+                branch.stride(0),
+                h_post.stride(0),
+                h_res.stride(0),
+                h_res.stride(1),
+                out.stride(0),
+                out.stride(1),
+                NUM_STREAMS=streams,
+                BLOCK_C=_MIX_BLOCK_C,
+                num_warps=4,
+            )
     return out
 
 

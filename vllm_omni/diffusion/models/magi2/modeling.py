@@ -139,6 +139,22 @@ def _use_row_kernels(*tensors: torch.Tensor) -> bool:
     )
 
 
+class _OwnedState(list):
+    """One-slot holder marking a residual tensor as uniquely owned for in-place stream updates."""
+
+
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_pre_hooks
+        or module._forward_hooks
+        or getattr(module, "_hook_registry", None) is not None
+        or getattr(module, "_compiled_call_impl", None) is not None
+        or "forward" in vars(module)
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or torch.nn.modules.module._global_forward_hooks
+    )
+
+
 def _run_module(module: nn.Module, pending: list[torch.Tensor], *args: object) -> torch.Tensor:
     """Call a module while passing a one-slot holder for its input tensor.
 
@@ -149,12 +165,7 @@ def _run_module(module: nn.Module, pending: list[torch.Tensor], *args: object) -
     new stream. Hooked modules (for example layerwise offload) keep the normal
     dispatch path.
     """
-    if (
-        module._forward_pre_hooks
-        or module._forward_hooks
-        or getattr(module, "_hook_registry", None) is not None
-        or "forward" in vars(module)
-    ):
+    if _has_module_hooks(module):
         return module(pending.pop(), *args)
     return module(pending, *args)
 
@@ -1380,11 +1391,18 @@ class Magi2HyperConnection(nn.Module):
         return m.to(dtype)
 
     @staticmethod
-    def post(s: torch.Tensor, out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+    def post(
+        s: torch.Tensor,
+        out: torch.Tensor,
+        h_post: torch.Tensor,
+        h_res: torch.Tensor,
+        *,
+        in_place: bool = False,
+    ) -> torch.Tensor:
         if _use_mhc_kernels(s) and out.dtype == h_post.dtype == h_res.dtype == s.dtype:
             from .layers.cuda.mhc_kernels import mhc_post_mix
 
-            return mhc_post_mix(s, out, h_post, h_res)
+            return mhc_post_mix(s, out, h_post, h_res, in_place=in_place)
         if _use_npu_mhc_kernels(s) and out.dtype == h_post.dtype == h_res.dtype == s.dtype:
             from .layers.npu.mhc_kernels import mhc_post_mix
 
@@ -1421,22 +1439,24 @@ class Magi2TransformerLayer(nn.Module):
         self.mhc_mlp = Magi2HyperConnection(config, num_modality)
 
     def forward(self, hidden_states: torch.Tensor | list, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+        owned_in = isinstance(hidden_states, _OwnedState)
         if isinstance(hidden_states, list):
             hidden_states = hidden_states.pop()
         rows = hidden_states.shape[0]
         s = hidden_states.view(rows, self.n, -1)
         del hidden_states
+        in_place_ok = not torch.is_grad_enabled() and not torch.compiler.is_compiling() and not s.requires_grad
         h_post, h_res, branch = self.mhc_attn.pre(s, ctx)
         pending = [branch]
         del branch
         attention_out = _run_module(self.attention, pending, rope, ctx)
-        s = Magi2HyperConnection.post(s, attention_out, h_post, h_res)
+        s = Magi2HyperConnection.post(s, attention_out, h_post, h_res, in_place=owned_in and in_place_ok)
         del h_post, h_res, attention_out
         h_post, h_res, branch = self.mhc_mlp.pre(s, ctx)
         pending = [branch]
         del branch
         mlp_out = _run_module(self.mlp, pending, ctx)
-        s = Magi2HyperConnection.post(s, mlp_out, h_post, h_res)
+        s = Magi2HyperConnection.post(s, mlp_out, h_post, h_res, in_place=in_place_ok)
         return s.reshape(rows, -1)
 
 
@@ -1566,15 +1586,17 @@ class Magi2TransformerBlock(nn.Module):
         self.layers = nn.ModuleList(Magi2TransformerLayer(config, index, layout) for index in range(config.num_layers))
 
     def forward(self, hidden_states: torch.Tensor | list, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        if isinstance(hidden_states, list):
-            hidden_states = hidden_states.pop()
-        state = [hidden_states]
+        state: list[torch.Tensor] = (
+            _OwnedState((hidden_states.pop(),))
+            if isinstance(hidden_states, _OwnedState)
+            else [hidden_states.pop() if isinstance(hidden_states, list) else hidden_states]
+        )
         del hidden_states
         for layer in self.layers:
-            if type(layer) is Magi2TransformerLayer:
-                state.append(_run_module(layer, state, rope, ctx))
+            if type(layer) is Magi2TransformerLayer and not _has_module_hooks(layer):
+                state = _OwnedState((layer(state, rope, ctx),))
             else:
-                state.append(layer(state.pop(), rope, ctx))
+                state = [layer(state.pop(), rope, ctx)]
         return state[0]
 
     def __iter__(self):
@@ -1673,9 +1695,12 @@ class Magi2Transformer(nn.Module):
         group = self.layout.sp
         ctx, rope, first, last = packed_metadata or self.prepare_metadata(coords, modality, valid, video_rows)
         x, time_features = (shard_sequence(tensor, ctx.split_sizes, group)[0] for tensor in (x, time_features))
+        pre_adapter_hooked = _has_module_hooks(self.pre_adapter)
         hidden = self.pre_adapter(x, text[first:last], ctx)
         hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)
-        pending = [hidden]
+        pending: list[torch.Tensor] = (
+            [hidden] if (pre_adapter_hooked or _has_module_hooks(self.pre_adapter)) else _OwnedState((hidden,))
+        )
         del hidden
         hidden = _run_module(self.block, pending, rope, ctx)
         return gather_sequence(self.post_adapter(hidden, ctx), ctx.split_sizes, group)
