@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from queue import Full, Queue
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload, unflatten_payload
+from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
 from vllm_omni.worker.delivery import (
     DeliveryTimeoutError,
     OmniDeliveryManager,
@@ -738,6 +739,16 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def _accumulate_payload(self, req_id: str, payload_data: OmniPayload) -> OmniPayload:
         """Accumulate chunk payloads (concat tensors, extend lists)."""
+        codec = getattr(getattr(self, "_omni_connector", None), "worker_payload_codec", None)
+        if isinstance(codec, ModuleType):
+            try:
+                merged = codec.merge_payload(self._send_side_request_payload.get(req_id), payload_data)
+                result = dict(merged)
+            except Exception as exc:
+                raise PermanentTransferError(f"Rust SHM payload merge failed: {exc}") from exc
+            self._send_side_request_payload[req_id] = merged
+            return cast(OmniPayload, result)
+
         if req_id not in self._send_side_request_payload:
             self._send_side_request_payload[req_id] = dict(payload_data)
             return cast(OmniPayload, dict(self._send_side_request_payload[req_id]))

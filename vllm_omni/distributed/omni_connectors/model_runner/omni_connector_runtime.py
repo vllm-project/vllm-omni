@@ -10,7 +10,7 @@ import os
 import threading
 from collections import defaultdict, deque
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -519,9 +519,20 @@ class _OmniConnectorRuntimeMixin:
             local_rank=get_local_tp_rank(),
             replica_id=get_omni_replica_id(),
         )
+        connector = None
         try:
-            return OmniConnectorFactory.create_connector(spec)
+            connector = OmniConnectorFactory.create_connector(spec)
+            if spec.name == "SharedMemoryConnector" and spec.extra.get("shm_backend") == "rust":
+                from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+                if not isinstance(connector, SharedMemoryConnector):
+                    raise TypeError("Rust worker payloads require the Linux SharedMemoryConnector")
+                connector.enable_worker_payloads()
+            return connector
         except Exception as exc:
+            if connector is not None:
+                with suppress(Exception):
+                    connector.close()
             raise RuntimeError(f"Failed to create connector {name}") from exc
 
     @classmethod

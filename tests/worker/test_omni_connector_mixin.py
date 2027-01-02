@@ -2218,11 +2218,11 @@ def test_poll_skips_get_when_receive_canceled_before_claim_key():
     request = _make_request("req-race")
     remember = type(host)._remember_recv_claim_key
 
-    def cancel_then_remember(req_id, connector_get_key):
+    def cancel_then_remember(req_id, connector_get_key, owner):
         # Runner cleanup wins the window after the poll derived the key and
         # before it registers that key under the lock.
         host.cleanup_finished_request(req_id)
-        return remember(host, req_id, connector_get_key)
+        return remember(host, req_id, connector_get_key, owner)
 
     host._remember_recv_claim_key = cancel_then_remember
     try:
@@ -2234,6 +2234,312 @@ def test_poll_skips_get_when_receive_canceled_before_claim_key():
         assert list(host._recv_claim_abandons) == []
     finally:
         host.shutdown_omni_connectors()
+
+
+@pytest.mark.parametrize("mode", ["async", "mixed", "full", "timeout", "broken_sink", "mixed_broken", "mixed_timeout"])
+def test_recv_failure_wakes_only_its_owner(monkeypatch, mode):
+    from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+
+    mixed = mode in {"mixed", "mixed_broken", "mixed_timeout"}
+    broken = mode in {"broken_sink", "mixed_broken", "mixed_timeout"}
+    timeout = mode in {"timeout", "mixed_timeout"}
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=mixed or mode == "async"))
+    host._stage_id = 1
+    connector = MockConnector(1)
+    host._omni_connector = connector
+    outputs = []
+    calls = []
+
+    def sink(output):
+        assert not host._lock.locked()
+        if broken and output.permanent_recv_failures:
+            calls.append("rejected")
+            raise RuntimeError("unavailable")
+        outputs.append(output)
+
+    def get(src, dst, key, metadata=None):
+        calls.append(key)
+        if key == "bad_0_0":
+            raise PermanentTransferError("claimed payload")
+        return {"embed": {"decode": [1]}, "meta": {"finished": True}}, 1
+
+    monkeypatch.setattr(connector, "get", get)
+    host.set_omni_connector_output_sink(sink)
+    request = _make_request("bad")
+    request.client_index = 4
+    try:
+        host.register_chunk_recv(request)
+        if timeout:
+            monkeypatch.setattr(host, "_input_wait_timeout_s", lambda: 1)
+            host._recv_wait_since()["bad"] = time.monotonic() - 5
+        if not host._async_chunk:
+            host._stage_recv_req_ids.add("staged")
+        if mixed:
+            host.register_chunk_recv(_make_request("good"))
+        assert host._poll_pending_requests_once(["bad", "good"] if mixed else ["bad"]) == []
+        assert not host._pending_load_reqs
+        assert calls.count("bad_0_0") == (0 if timeout else 1)
+        assert calls.count("rejected") == int(broken)
+        assert len(outputs) == int(mixed) + int(not broken)
+        assert host._stage_recv_req_ids == (set() if host._async_chunk else {"staged"})
+        failure = host.get_omni_connector_output() if broken else outputs[0]
+        assert not failure.chunk_ready_req_ids
+        client, message = failure.permanent_recv_failures["bad"]
+        assert client == 4
+        assert ("timed out" if timeout else "claimed payload") in message
+        if mixed:
+            assert outputs[-1].chunk_ready_req_ids == {"good"}
+            assert not outputs[-1].permanent_recv_failures
+        assert not host.get_omni_connector_output().permanent_recv_failures
+    finally:
+        host.shutdown_omni_connectors()
+
+
+@pytest.mark.parametrize("async_chunk", [False, True])
+@pytest.mark.parametrize("step", ["success", "repark", "cancel", "reuse", "reroute", "client", "stream"])
+def test_receive_follows_registration(monkeypatch, step, async_chunk):
+    from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=async_chunk))
+    host._stage_id = 1
+    connector = MockConnector(1)
+    host._omni_connector = connector
+    outputs: list[Any] = []
+    host.set_omni_connector_output_sink(outputs.append)
+    request = _make_request("r")
+    request.client_index = 6
+    request.payload_sender_info = {
+        "host": "localhost",
+        "zmq_port": 33,
+        "extra": {1: [True, None, torch.arange(2)]},
+    }
+    new = deepcopy(request)
+    if step == "reroute":
+        new.payload_sender_info["zmq_port"] = 34
+    elif step == "client":
+        new.client_index = 7
+    elif step == "stream":
+        new.external_req_id = "replacement"
+
+    calls = []
+    payload = {"embed": {"decode": [1]}, "meta": {"finished": True}}
+
+    def get(*args):
+        calls.append(args[2])
+        if step in {"cancel", "reuse"}:
+            host.cleanup_finished_request("r")
+        if step != "cancel":
+            host.register_chunk_recv(new)
+        if step == "success":
+            return payload, 1
+        raise PermanentTransferError("corrupt")
+
+    monkeypatch.setattr(connector, "get", get)
+    try:
+        host.register_chunk_recv(request)
+        assert not host._poll_pending_requests_once(["r"])
+        if step in {"success", "repark"}:
+            assert not host._poll_pending_requests_once(["r"])
+        assert calls == ["r_0_0"]
+        if step == "success":
+            assert host.get_local_stage_payload("r") == payload
+            if async_chunk:
+                assert len(outputs) == 1 and outputs[0].chunk_ready_req_ids == {"r"}
+            else:
+                assert not outputs and host._full_payload_pending_broadcast_req_ids == {"r"}
+        elif step == "repark":
+            assert len(outputs) == 1
+            assert outputs[0].permanent_recv_failures["r"][0] == 6
+        else:
+            assert not outputs
+        if step not in {"success", "repark", "cancel"}:
+            assert host._pending_load_reqs["r"] is new
+            assert ("r" in host._recv_wait_since()) == (not async_chunk)
+        else:
+            assert "r" not in host._pending_load_reqs
+        assert not host.get_omni_connector_output().permanent_recv_failures
+    finally:
+        host.shutdown_omni_connectors()
+
+
+@pytest.mark.parametrize("mode", ["full", "async", "timeout"])
+@pytest.mark.parametrize("broken_sink", [False, True])
+def test_delayed_registration_after_recv_failure(monkeypatch, mode, broken_sink):
+    from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=mode == "async"))
+    host._stage_id = 1
+    connector = MockConnector(1)
+    host._omni_connector = connector
+    get = connector.get
+    calls = []
+    failures = []
+
+    def consume(src, dst, key, metadata=None):
+        calls.append(key)
+        result = get(src, dst, key, metadata)
+        if result is not None and key == "r_0_0":
+            raise PermanentTransferError("corrupt payload")
+        return result
+
+    def sink(output):
+        if output.permanent_recv_failures:
+            failures.append(output.permanent_recv_failures)
+            if broken_sink:
+                raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(connector, "get", consume)
+    host.set_omni_connector_output_sink(sink)
+    request = OmniChunkRecvHandle(request_id="r", external_req_id="r", client_index=4)
+    delayed = deepcopy(request)
+    try:
+        host.register_chunk_recv(request)
+        if mode == "timeout":
+            monkeypatch.setattr(host, "_input_wait_timeout_s", lambda: 1)
+            host._recv_wait_since()["r"] -= 5
+        else:
+            connector.put("0", "1", "r_0_0", {"corrupt": True})
+        host._poll_pending_requests_once(["r"])
+        host.register_chunk_recv(delayed)
+        host._poll_pending_requests_once(["r"])
+        expected = [] if mode == "timeout" else ["r_0_0"]
+        assert calls == expected
+        assert "r" not in host._pending_load_reqs and "r" not in host._recv_wait_since()
+        assert len(failures) == 1 and failures[0]["r"][0] == 4
+        output = host.get_omni_connector_output()
+        assert not output.chunk_ready_req_ids
+        assert output.permanent_recv_failures == (failures[0] if broken_sink else {})
+
+        host.cleanup_finished_request("r")
+        fresh = OmniChunkRecvHandle(request_id="r", external_req_id="fresh")
+        host.register_chunk_recv(fresh)
+        payload = {"embed": {"decode": [1]}, "meta": {"finished": True}}
+        connector.put("0", "1", "fresh_0_0", payload)
+        host._poll_pending_requests_once(["r"])
+        assert calls == [*expected, "fresh_0_0"]
+        assert host.get_local_stage_payload("r") == payload
+        assert len(failures) == 1
+    finally:
+        host.shutdown_omni_connectors()
+
+
+@pytest.mark.parametrize("mode", ["no_sink", "broken", "reenter", "new_delivered", "new_queued", "retained"])
+def test_recv_failure_fallback_respects_cleanup(monkeypatch, mode):
+    from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=False))
+    host._stage_id = 1
+    connector = MockConnector(1)
+    host._omni_connector = connector
+    clients = []
+    fresh_fails = mode in {"new_delivered", "new_queued"}
+
+    def get(src, dst, key, metadata=None):
+        if key == "old_0_0" or (fresh_fails and key == "fresh_0_0"):
+            raise PermanentTransferError(f"corrupt {key}")
+        return {"key": key}, 1
+
+    def replace():
+        host.cleanup_finished_request("r")
+        host.register_chunk_recv(OmniChunkRecvHandle(request_id="r", external_req_id="fresh", client_index=9))
+        host._poll_pending_requests_once(["r"])
+
+    def sink(output):
+        if host._lock.locked():
+            pytest.fail("receive failure sink called under the transport lock")
+        client, _ = output.permanent_recv_failures["r"]
+        clients.append(client)
+        if client == 9 and mode == "new_delivered":
+            return
+        if client == 4 and (mode == "reenter" or fresh_fails):
+            replace()
+        if mode == "retained" and host.get_omni_connector_output().permanent_recv_failures:
+            pytest.fail("failure was queued before the sink returned")
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(connector, "get", get)
+    if mode != "no_sink":
+        host.set_omni_connector_output_sink(sink)
+    try:
+        host.register_chunk_recv(OmniChunkRecvHandle(request_id="r", external_req_id="old", client_index=4))
+        host.register_chunk_recv(OmniChunkRecvHandle(request_id="s"))
+        host._poll_pending_requests_once(["r", "s"])
+        if mode in {"broken", "no_sink"}:
+            replace()
+        expected = {"s": {"key": "s_0_0"}}
+        if mode != "retained" and not fresh_fails:
+            expected["r"] = {"key": "fresh_0_0"}
+        assert host.recv_full_payload_inputs(None) == expected
+        assert clients == ([] if mode == "no_sink" else [4, 9] if fresh_fails else [4])
+        output = host.get_omni_connector_output()
+        assert output.stage_recv_req_ids == set(expected)
+        if mode in {"retained", "new_queued"}:
+            assert output.permanent_recv_failures["r"][0] == (9 if fresh_fails else 4)
+        else:
+            assert not output.permanent_recv_failures
+        assert not host.get_omni_connector_output().permanent_recv_failures
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_recv_cleanup_preserves_sibling_and_send_failures():
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config())
+    try:
+        host._permanent_recv_failure_map().update({"r": (1, "old"), "s": (2, "sibling")})
+        host._record_permanent_send_failure("r", 1, "send")
+        host.cleanup_finished_request("r")
+        output = host.get_omni_connector_output()
+        assert output.permanent_recv_failures == {"s": (2, "sibling")}
+        assert output.permanent_send_failures == {"r": (1, "send")}
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_sink_keeps_queued_recv_failure_for_model_output():
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=True))
+    outputs: list[Any] = []
+    try:
+        host._permanent_recv_failure_map()["r"] = (1, "receive")
+        host._record_permanent_send_failure("s", 2, "send")
+        host.set_omni_connector_output_sink(outputs.append)
+        assert host.publish_omni_connector_output_to_sink()
+        assert not host.publish_omni_connector_output_to_sink()
+        assert len(outputs) == 1 and outputs[0].permanent_send_failures == {"s": (2, "send")}
+        assert not outputs[0].permanent_recv_failures
+        output = host.get_omni_connector_output()
+        assert output.permanent_recv_failures == {"r": (1, "receive")}
+        assert not output.permanent_send_failures
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_synchronous_permanent_failure_broadcasts_missing_to_follower(monkeypatch):
+    from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+
+    connector = MockConnector()
+    gets = []
+
+    def fail(*args):
+        gets.append(args[2])
+        raise PermanentTransferError("already consumed")
+
+    monkeypatch.setattr(connector, "get", fail)
+    missing = None
+    for rank in (0, 1):
+        host = MixinHost()
+        group = _FakeTPGroup(world_size=2, rank_in_group=rank, follower_result=missing)
+        host.init_omni_connectors(_make_model_config(), SimpleNamespace(connector=connector), synchronous=True)
+        host._local_tp_group = group
+        assert host.recv_stage_payload("r", "0", "1") is None
+        assert group.broadcast_inputs == [False if rank == 0 else None]
+        missing = group.broadcast_inputs[0]
+    assert gets == ["r_0_0"] and connector.abandoned_key == "r_0_0"
 
 
 def test_permanent_recv_error_fails_on_first_get():
