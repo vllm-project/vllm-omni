@@ -22,6 +22,22 @@ from .base import OmniConnectorBase
 
 logger = get_connector_logger(__name__)
 
+_SAFE_SEGMENT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+_MAX_SEGMENT_NAME = 255 - len("shm__lockfile.lock")
+_HASHED_SEGMENT_PREFIX = "omni_shm_key_"
+
+
+def _segment_name(key: str) -> str:
+    """Map a logical transfer key to a safe POSIX name for the regular path."""
+    if (
+        key
+        and len(key) <= _MAX_SEGMENT_NAME
+        and not key.startswith((".", _HASHED_SEGMENT_PREFIX))
+        and set(key) <= _SAFE_SEGMENT_CHARS
+    ):
+        return key
+    return _HASHED_SEGMENT_PREFIX + hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+
 
 def _wakeup_enabled() -> bool:
     return os.environ.get("VLLM_OMNI_SHM_WAKEUP", "1") == "1"
@@ -49,7 +65,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         """Map a logical key to an OS segment name."""
         if self._atomic_dir:
             return os.path.basename(self._atomic_dir) + "/" + hashlib.sha256(key.encode()).hexdigest()
-        return key
+        return _segment_name(key)
 
     def _shm_exists(self, key: str) -> bool:
         """Return True while a published payload remains unread.
@@ -393,6 +409,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         put_key: str,
         data: Any,
     ) -> tuple[bool, int, dict[str, Any] | None]:
+        name = None
         try:
             if not self._peer_visible(to_stage):
                 logger.error(
@@ -431,7 +448,13 @@ class SharedMemoryConnector(OmniConnectorBase):
             return True, size, metadata
 
         except Exception as e:
-            logger.error(f"SharedMemoryConnector put failed for req {put_key}: {e}")
+            segment = name if name is not None else "<not computed>"
+            logger.error(
+                "SharedMemoryConnector put failed for req %s (segment %s): %s",
+                put_key,
+                segment,
+                e,
+            )
             return False, 0, None
 
     def _get_data_with_lock(self, lock_file: str, shm_handle: dict[str, Any]) -> tuple[Any, int] | None:
