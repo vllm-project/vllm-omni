@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit tests for lossless one-pass greedy verbatim verification."""
+"""Unit tests for one-pass greedy verbatim verification."""
 
 from __future__ import annotations
 
@@ -541,20 +541,22 @@ def _make_async_omni_for_accounting(aborted_ids: list[str], *, stages: list[Any]
     omni._resolve_transfer_replica = lambda *a, **kw: None
     omni._get_pd_separation_pair = lambda: None
     omni._submit_tracked = AsyncMock(return_value=False)
+    omni._pending_submits = {}
+    omni._stage_meta_list = ()
     omni._publish_request_gauges = MagicMock()
-    omni._cancel_input_pump = MagicMock()
     omni._drain_interaction_error_tasks = AsyncMock()
     omni._arm_idle_sleep = MagicMock()
 
-    async def _abort(req_id: str, timeout: float = 0.0) -> None:
-        aborted_ids.append(req_id)
+    async def _abort_async(request_ids: list[str], *, timeout: float | None = None) -> list[Any]:
+        aborted_ids.extend(request_ids)
+        return []
 
-    omni._abort_internal_requests = _abort
     omni.engine = SimpleNamespace(
         num_stages=len(stages),
         pipeline_config=MINICPMO_5_5_TURN_PIPELINE,
         stage_configs=stages,
         add_request_async=AsyncMock(),
+        abort_async=_abort_async,
     )
     return omni
 
@@ -681,6 +683,136 @@ async def test_turn_verify_client_disconnect_still_records_failure():
     omni.prom_metrics.request_failed.assert_called_once()
     omni.prom_metrics.inc_requests_failed.assert_called_once_with("client_disconnect")
     assert issubclass(InternalAttemptCancelled, BaseException)
+
+
+@pytest.mark.asyncio
+async def test_genuine_client_abort_records_single_failure():
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    aborted_ids: list[str] = []
+    stages = _engine_client(enabled=True).stage_configs
+    omni = _make_async_omni_for_accounting(aborted_ids, stages=stages)
+
+    async def fake_process_results(request_id, metrics, final_stage_id, req_start_ts, wall_start_ts):
+        # Pause mid-generation so the client can issue an explicit abort().
+        yield _FakeOutput(
+            prompt_token_ids=prefix,
+            outputs=[_FakeCompletion(token_ids=[ord("h")], text="h", finish_reason=None)],
+            final_output_type="text",
+            finished=False,
+        )
+        # Drain the synthetic terminal abort output enqueued by _abort().
+        state = omni.request_states[request_id]
+        terminal_msg = await state.queue.get()
+        yield terminal_msg.engine_outputs
+
+    omni._process_orchestrator_results = fake_process_results
+
+    gen = omni.generate(
+        prompt={"prompt_token_ids": list(prefix)},
+        request_id="ext-req-3",
+        sampling_params_list=[_FakeSamplingParams(), _FakeSamplingParams(), _FakeSamplingParams()],
+        output_modalities=["text", "audio"],
+    )
+    first = await anext(gen)
+    assert first.outputs[0].text == "h"
+
+    await omni.abort("ext-req-3")
+    remaining = [item async for item in gen]
+
+    assert len(remaining) == 1
+    assert remaining[0].outputs[0].finish_reason == "abort"
+    assert aborted_ids == ["ext-req-3-attempt-1"]
+    assert omni.request_states == {}
+    omni.prom_metrics.request_failed.assert_called_once()
+    omni.prom_metrics.inc_requests_failed.assert_called_once_with("client_abort")
+
+
+@pytest.mark.asyncio
+async def test_turn_verify_custom_stop_outside_turn_stops_falls_back_instead_of_missing_handoff():
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    draft = [ord("h"), ord("i")]
+    custom_stop_id = 999
+    assert custom_stop_id not in TURN_TTS_STOP_IDS
+    closed: list[bool] = []
+    calls: list[list[int]] = []
+
+    async def fake_generate(prompt, sp_list):
+        ids = list(prompt["prompt_token_ids"])
+        calls.append(ids)
+        if len(calls) == 1:
+            try:
+                # All draft tokens match rank 1, but the terminal token is a
+                # custom stop ID that llm2tts's verified-draft handoff does not recognize.
+                yield _FakeOutput(
+                    prompt_token_ids=ids,
+                    outputs=[_FakeCompletion(token_ids=[custom_stop_id])],
+                    prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+                    final_output_type="text",
+                    finished=True,
+                )
+            finally:
+                closed.append(True)
+        else:
+            yield _FakeOutput(
+                prompt_token_ids=ids,
+                outputs=[_FakeCompletion(token_ids=[*draft, custom_stop_id], text="hi")],
+                final_output_type="text",
+                finished=True,
+            )
+
+    gen = maybe_create_turn_greedy_verify_generator(
+        engine_client=_engine_client(enabled=True),
+        request=_request("hi"),
+        tokenizer=_FakeTokenizer(),
+        engine_prompt={"prompt_token_ids": list(prefix)},
+        sampling_params_list=[_FakeSamplingParams(stop_token_ids=[custom_stop_id])],
+        entry_stage_id=0,
+        generate_fn=fake_generate,
+    )
+    assert gen is not None
+    items = [item async for item in gen]
+
+    assert closed == [True]
+    assert calls == [prefix + draft, prefix]
+    assert len(items) == 1
+    assert items[0].outputs[0].token_ids == [*draft, custom_stop_id]
+    assert items[0].outputs[0].text == "hi"
+
+
+@pytest.mark.asyncio
+async def test_turn_verify_custom_stop_outside_draft_still_hits_on_turn_stop_id():
+    prefix = [1, 2, TURN_TTS_BOS_ID]
+    draft = [ord("h"), ord("i")]
+    custom_stop_id = 999
+    calls: list[list[int]] = []
+
+    async def fake_generate(prompt, sp_list):
+        ids = list(prompt["prompt_token_ids"])
+        calls.append(ids)
+        yield _FakeOutput(
+            prompt_token_ids=ids,
+            outputs=[_FakeCompletion(token_ids=[TURN_TTS_STOP_IDS[0]])],
+            prompt_logprobs=[None, None, None, _lp_rank1(draft[0]), _lp_rank1(draft[1])],
+            final_output_type="text",
+            finished=True,
+        )
+
+    gen = maybe_create_turn_greedy_verify_generator(
+        engine_client=_engine_client(enabled=True),
+        request=_request("hi"),
+        tokenizer=_FakeTokenizer(),
+        engine_prompt={"prompt_token_ids": list(prefix)},
+        sampling_params_list=[_FakeSamplingParams(stop_token_ids=[custom_stop_id])],
+        entry_stage_id=0,
+        generate_fn=fake_generate,
+    )
+    assert gen is not None
+    items = [item async for item in gen]
+
+    assert calls == [prefix + draft]
+    assert len(items) == 1
+    assert items[0].outputs[0].token_ids == [*draft, TURN_TTS_STOP_IDS[0]]
+    assert items[0].outputs[0].text == "hi"
 
 
 @pytest.mark.parametrize("raw_false", [False, 0, "false", "0", "FALSE", " false "])

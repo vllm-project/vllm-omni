@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Lossless one-pass greedy verbatim verification for MiniCPM-o 5.5 turn TTS.
+"""One-pass greedy verbatim verification for MiniCPM-o 5.5 turn TTS.
 
 When a turn-mode TTS prompt ends with ``<|tts_bos|>`` and uses deterministic
 greedy decoding (``temperature == 0``), verifying the user's text as a draft in
 a single prefill pass (``max_tokens=1, prompt_logprobs=1``) checks every token's
-exact argmax and the terminal stop token while producing the exact Thinker
-hidden states needed by ``llm2tts``. Any token mismatch or unexpected stop token
-aborts the verification request and transparently falls back to normal
-autoregressive generation.
+exact argmax and the terminal stop token while producing Thinker prefill hidden
+states for ``llm2tts``. This guarantees verified greedy text (BF16 prefill
+hidden states may differ slightly from step-by-step autoregressive decode). Any
+token mismatch or unsupported terminal stop token aborts the verification
+request and transparently falls back to normal autoregressive generation.
 """
 
 from __future__ import annotations
@@ -244,7 +245,7 @@ def maybe_create_turn_greedy_verify_generator(
     generate_fn: Callable[[Any, list[Any]], AsyncGenerator[Any, None]],
     output_modalities: Sequence[str] | None = None,
 ) -> AsyncGenerator[Any, None] | None:
-    """Return a lossless verify-with-fallback generator when eligible, else ``None``."""
+    """Return a verified-greedy-text generator with AR fallback when eligible, else ``None``."""
     if entry_stage_id != 0 or not sampling_params_list or tokenizer is None:
         return None
     if not _is_turn_tts_eligible(engine_client, output_modalities):
@@ -279,12 +280,16 @@ def maybe_create_turn_greedy_verify_generator(
     if any(tok in special_ids or tok >= 248000 for tok in draft):
         return None
 
-    stop_ids = set(TURN_TTS_STOP_IDS)
+    # Keep the broader stop set (Turn TTS stops + caller sampling stops +
+    # tokenizer EOS) when checking whether a stop occurs inside the draft,
+    # but only accept a terminal hit whose stop token llm2tts can consume
+    # via the verified-draft handoff (TURN_TTS_STOP_IDS).
+    handoff_stop_ids = set(TURN_TTS_STOP_IDS)
+    draft_stop_ids = set(handoff_stop_ids)
     for attr in ("stop_token_ids", "all_stop_token_ids"):
         extra_stops = getattr(sp0, attr, None)
         if extra_stops:
-            stop_ids.update(int(t) for t in extra_stops)
-    draft_stop_ids = set(stop_ids)
+            draft_stop_ids.update(int(t) for t in extra_stops)
     eos_id = getattr(tokenizer, "eos_token_id", None)
     if isinstance(eos_id, int):
         draft_stop_ids.add(eos_id)
@@ -327,7 +332,7 @@ def maybe_create_turn_greedy_verify_generator(
                     continue
                 if not getattr(item, "finished", True) and not getattr(item, "prompt_logprobs", None):
                     continue
-                if _verify_greedy_draft(item, prefix_len=len(prefix), draft=draft, stop_ids=stop_ids):
+                if _verify_greedy_draft(item, prefix_len=len(prefix), draft=draft, stop_ids=handoff_stop_ids):
                     verified = True
                     logger.info_once("MiniCPM-o 5.5 one-pass greedy verbatim verification active (hit).")
                     yield _patch_verified_text_output(item, prefix=prefix, draft=draft, draft_text=draft_text)

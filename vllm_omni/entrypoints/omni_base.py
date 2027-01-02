@@ -432,7 +432,11 @@ class OmniBase(PDDisaggregationMixin):
         metrics = getattr(req_state, "metrics", None)
         if req_state is None or metrics is None or prom is None:
             return
-        if str(request_id) in metrics.e2e_done or getattr(req_state, "failure_recorded", False):
+        if (
+            str(request_id) in metrics.e2e_done
+            or getattr(req_state, "failure_recorded", False)
+            or getattr(req_state, "suppress_failure_accounting", False)
+        ):
             return
 
         req_state.failure_recorded = True

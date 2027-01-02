@@ -725,3 +725,54 @@ def test_fused_batch_qualifies_padded_active_widths_individually(monkeypatch, ac
         assert runner._run_kstep_frames.call_count == 1
         assert graph.graph.replay.call_count == 2
         assert int(cache[sentinel_slot].item()) == sentinel_initial
+
+
+@pytest.mark.cpu
+def test_fused_decode_params_mismatch_falls_back_and_native_mock_compat(monkeypatch):
+    pytest.importorskip("vllm_ascend")
+    from vllm_omni.platforms.npu.models import minicpmo_talker_fused_decode as fused_decode
+
+    eos = 6561
+    params_a = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    params_b = ((eos,), eos, (), 0.8, 100, 0.8, 0.0, 1.05, 0.0, 0.0, False)
+
+    # 1. Mismatched sampler params must fall back to baseline without replaying.
+    graph = Mock(layer_names=("layer",), qualified=True, params=params_a)
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=512),
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
+        model=object(),
+        _talker_fused_graphs={128: graph},
+        _run_kstep_frames=Mock(return_value="reference"),
+    )
+    live = SimpleNamespace(
+        info={},
+        metadata={"layer": object()},
+        sampler={"params": params_b},
+        request_id="req-mismatch",
+    )
+    monkeypatch.setattr(fused_decode, "prepare_step", lambda *args: live)
+    batch = SimpleNamespace(seq_lens_np=np.array([64]))
+    assert fused_decode.run_fused_step(runner, None, {}, batch, None) == "reference"
+    graph.run.assert_not_called()
+
+    # 2. Native duplex guard fallback still executes when mock graph has no explicit tuple params.
+    native_graph = Mock(layer_names=("layer",), native_failed=False, native_checks=2)
+    native_graph.run.return_value = (None, None)
+    monkeypatch.setattr(fused_decode, "summarize", lambda _: (None, None, True, 0))
+    native_runner = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=512),
+        vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
+        model=object(),
+        _talker_fused_graphs={128: native_graph},
+        _run_kstep_frames=Mock(return_value="reference"),
+    )
+    native_live = SimpleNamespace(
+        info={"native_duplex": True},
+        metadata={"layer": object()},
+        request_id="req-native",
+    )
+    monkeypatch.setattr(fused_decode, "prepare_step", lambda *args: native_live)
+    assert fused_decode.run_fused_step(native_runner, None, {}, batch, None) == "reference"
+    native_graph.run.assert_called_once()
+    native_graph.restore_kv.assert_called_once_with(native_graph.snapshot_kv.return_value)
