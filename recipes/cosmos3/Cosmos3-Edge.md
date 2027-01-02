@@ -93,6 +93,94 @@ Action-conditioned generation uses the same shared pipeline — pass
 See the [Cosmos3-Nano action section](./Cosmos3-Nano.md) for request/response shapes. For a
 DROID-specialized policy model, use `nvidia/Cosmos3-Edge-Policy-DROID`.
 
+### Native LIBERO action schedules
+
+For a compatible LIBERO checkpoint, set `policy_profile` in `extra_params` to
+`libero10_native_nonstream_v1` for horizon-aware Euler (HAS) or
+`libero10_native_constant_v1` for constant Euler. Omitting the profile keeps
+the standard scheduler. Both profiles use one image, one output, 20 fps,
+guidance 1, ten steps and sixteen 10D actions. Set `action_mode="policy"`,
+`domain_name="libero"`, `action_chunk_size=16` and
+`native_frame_size=[height, width, content_height, content_width]`.
+Use `return_video=false` to skip video decoding. Omit `policy_profile` for
+RoboLab requests using `robot_obs` or `observation`. That route uses its own
+scheduler and rejects any supplied profile or `action_stream` before sampling.
+
+The native LIBERO prompt describes the source observation, which can be
+padded to a different canvas size. Both profiles therefore preserve the
+JSON prompt's `aspect_ratio` for conditioning. For example, a 4:3 observation
+on a 16:9 canvas keeps `"aspect_ratio": "4,3"`. Ordinary image and video
+requests still use the canonical canvas ratio.
+
+Both native schedules use a linear time grid. They default to `flow_shift=1`
+and reject other values or conflicting schedule overrides.
+For position fraction q, HAS uses hit time h = 0.9 * (1 - q^0.6) and local
+time max(0, (t - h) / (1 - h)). Each action uses its own time embedding and
+Euler step size. Once the local time is zero, subsequent updates leave the
+action unchanged. Both schedules complete the full chunk.
+
+For reproducibility, both profiles follow the [Cosmos Framework action noise
+convention](https://github.com/NVIDIA/cosmos-framework/blob/6f42be0d98a3349bb692287d6ca915894b3a5535/cosmos_framework/trainer/pipelines/mot/action_generation.py#L25-L31).
+Each modality starts a fresh NumPy `RandomState` with the same sample seed
+modulo `2**32`. The raw video and action draws share a prefix before
+conditioning and padding masks are applied. Supplying one initial latent
+tensor leaves the other modality’s seeded draws unchanged.
+
+### Progressive action delivery
+
+Set `VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL` to the receiver's trusted
+HTTP(S) origin before starting a single-rank worker. With the HAS profile,
+include `action_stream={"version": 1, "token": "<32 lowercase hex digits>"}`
+in `extra_params`. The worker posts newly finalized action rows in order to
+`/internal/action_events/{token}`. Issue a fresh unguessable token per request.
+The receiver must check the token before accepting actions and reply with a
+2xx status. Redirects and retries are disabled. The sender waits for at most
+one second after sampling for pending acknowledgements. Treat the final job
+status as authoritative; earlier callbacks cannot be retracted on failure.
+
+For a same-host client, start the worker with the origin
+`http://127.0.0.1:39661`. The following uses the existing video job API.
+The callback runs on the receiver thread: enqueue actions promptly and
+check the terminal response before declaring success. The values are raw
+model outputs, not robot commands.
+
+```python
+import json
+import time
+
+import requests
+
+from vllm_omni.entrypoints.cosmos3.action_receiver import receive_actions
+
+url = "http://127.0.0.1:8000/v1/videos"
+with receive_actions(39661, lambda i, row: print(i, row, flush=True)) as receiver:
+    extra = dict(
+        action_mode="policy", domain_name="libero", action_chunk_size=16,
+        policy_profile="libero10_native_nonstream_v1", native_frame_size=[256] * 4,
+        action_stream=receiver.channel, return_video=False,
+    )
+    fields = dict(
+        prompt="Place the bowl on the plate.", size="256x256", num_frames=17,
+        fps=20, num_inference_steps=10, guidance_scale=1, flow_shift=1, seed=0,
+        extra_params=json.dumps(extra),
+    )
+    with open("input.png", "rb") as image:
+        response = requests.post(url, data=fields, files={"input_reference": image}, timeout=60)
+    response.raise_for_status()
+    job_url = url + "/" + response.json()["id"]
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        response = requests.get(job_url, timeout=30)
+        response.raise_for_status()
+        job = response.json()
+        if job["status"] in {"completed", "failed", "cancelled"}:
+            receiver.verify(job)
+            break
+        time.sleep(0.05)
+    else:
+        raise TimeoutError(job_url)
+```
+
 ## Verification
 
 ```bash

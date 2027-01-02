@@ -2388,6 +2388,39 @@ def test_cosmos3_exact_roles_preserve_legacy_self_category(monkeypatch, override
     assert tuple(layer.attn_backend.get_name() for layer in layers) == expected
 
 
+@pytest.mark.parametrize("mask_kind", ["none", "all", "partial"])
+def test_action_timesteps_embed_each_position(monkeypatch: pytest.MonkeyPatch, mask_kind: str) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
+
+    monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
+    config = _tiny_cosmos3_config(action_gen=True, max_action_dim=3)
+    model = transformer_cosmos3.Cosmos3VFMTransformer(SimpleNamespace(tf_model_config=config, dtype=torch.float32))
+    inputs = dict(
+        hidden_states=torch.zeros(1, 2, 1, 2, 2),
+        timestep=torch.tensor([900.0]),
+        text_ids=torch.tensor([[1, 2]]),
+        text_mask=torch.ones(1, 2, dtype=torch.long),
+        video_shape=(1, 2, 2),
+        action_latents=torch.zeros(1, 16, 3),
+    )
+    mask = torch.ones(1, 16, 1)
+    if mask_kind == "partial":
+        mask[:, ::2] = 0
+    if mask_kind != "none":
+        inputs["action_noisy_mask"] = mask
+    times = torch.linspace(0, 900, 16).unsqueeze(0)
+    context = model._prepare_gen_request(**inputs, action_timesteps=times)
+    local = model._gen_preprocess(**inputs, action_timesteps=times, attention_context=context)
+    shared = model._gen_preprocess(**inputs)
+    torch.testing.assert_close(local.hidden_gen[:, : local.s_video], shared.hidden_gen[:, : shared.s_video])
+    expected = model.time_embedder(times.flatten() * model.timestep_scale).unsqueeze(0) * mask
+    actions = local.hidden_gen[:, local.s_video :]
+    torch.testing.assert_close(actions, expected)
+    assert not torch.allclose(actions, shared.hidden_gen[:, shared.s_video :])
+    with pytest.raises(ValueError, match="action_timesteps must have shape"):
+        model.forward_with_attention_layout(**inputs, action_timesteps=times[:, :-1])
+
+
 def test_shard_gen_prep_rejects_inputs_already_in_execution_layout(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
 
