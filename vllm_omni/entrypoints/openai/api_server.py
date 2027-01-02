@@ -20,12 +20,13 @@ import socket
 import time
 import uuid
 from argparse import Namespace
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
+import msgspec
 import torch
 import uvloop
 import vllm.envs as envs
@@ -100,6 +101,7 @@ from vllm_omni.config.endpoint_policy import (
 )
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.engine.messages import ReplicaDrainStatus
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.engine.stage_runtime import OmniClientConfig
 from vllm_omni.entrypoints.async_omni import ABORT_TIMEOUT_S, AsyncOmni
@@ -275,7 +277,7 @@ from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.positronic import router as positronic_router
 from vllm_omni.entrypoints.serve import weight_transfer_api
-from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
+from vllm_omni.entrypoints.serve.omni_control.protocol import OmniReplicaRequest, OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
 from vllm_omni.entrypoints.serve.profile.utils import (
     _should_enable_profiler_endpoints,
@@ -4014,6 +4016,51 @@ async def omni_wakeup(request: OmniWakeupRequest, raw_request: Request):
         "status": "SUCCESS",
         "acks": [dataclasses.asdict(a) if dataclasses.is_dataclass(a) and not isinstance(a, type) else a for a in acks],
     }
+
+
+def _replica_status_content(status: ReplicaDrainStatus) -> dict[str, object]:
+    return {**msgspec.structs.asdict(status), "safe_to_remove": status.safe_to_remove}
+
+
+@contextmanager
+def _replica_control_errors() -> Iterator[None]:
+    try:
+        yield
+    except OmniClientError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    except (RuntimeError, TimeoutError) as e:
+        raise HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE.value, detail=f"Replica control failed: {e}"
+        ) from e
+
+
+@router.get("/v1/omni/replicas")
+async def omni_replicas(raw_request: Request, stage_id: int | None = Query(default=None, ge=0)):
+    _reject_process_local_state_with_multiple_api_workers(raw_request, "Replica status")
+    with _replica_control_errors():
+        statuses = await raw_request.app.state.engine_client.get_replica_drain_statuses(stage_id)
+    return {"replicas": [_replica_status_content(status) for status in statuses]}
+
+
+@router.post("/v1/omni/replicas/drain")
+async def omni_drain_replica(request: OmniReplicaRequest, raw_request: Request):
+    return await _set_replica_draining(request, raw_request, draining=True)
+
+
+@router.post("/v1/omni/replicas/undrain")
+async def omni_undrain_replica(request: OmniReplicaRequest, raw_request: Request):
+    return await _set_replica_draining(request, raw_request, draining=False)
+
+
+async def _set_replica_draining(
+    request: OmniReplicaRequest, raw_request: Request, *, draining: bool
+) -> dict[str, object]:
+    _reject_process_local_state_with_multiple_api_workers(raw_request, "Replica draining")
+    with _replica_control_errors():
+        status = await raw_request.app.state.engine_client.set_replica_draining(
+            request.stage_id, request.replica_id, draining
+        )
+    return _replica_status_content(status)
 
 
 if __name__ == "__main__":

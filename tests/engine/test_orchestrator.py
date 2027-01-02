@@ -52,6 +52,8 @@ from vllm_omni.engine.messages import (
     InteractionMessage,
     NextStageInputMessage,
     OutputMessage,
+    ReplicaDrainMessage,
+    ReplicaDrainStatus,
     ShutdownRequestMessage,
     StageSubmissionMessage,
 )
@@ -2515,6 +2517,63 @@ async def test_handle_abort_emits_error_result_on_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_draining_replica_finishes_its_request_before_it_is_safe_to_remove(orchestrator_factory) -> None:
+    """The drained stage-0 replica stays busy until stage 1 is done with its output."""
+    draining, other = FakeStageClient(), FakeStageClient()
+    final = FakeStageClient(final_output=True, next_inputs=[{"prompt_token_ids": [7, 8]}])
+    config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=64))
+    fixture = orchestrator_factory(
+        [],
+        stage_pools=_build_stage_pools(
+            [[draining, other], [final]],
+            output_processors=[
+                FakeOutputProcessor(request_outputs=[_build_request_output("old", token_ids=[3], finished=True)]),
+                FakeOutputProcessor(request_outputs=[_build_request_output("old", token_ids=[10], finished=True)]),
+            ],
+            stage_vllm_configs=[config, config],
+        ),
+    )
+
+    async def add(request_id: str) -> None:
+        await _enqueue_add_request(
+            fixture,
+            request_id=request_id,
+            prompt=SimpleNamespace(request_id=request_id, prompt_token_ids=[1, 2]),
+            original_prompt={"prompt": request_id},
+            sampling_params_list=[_sampling_params(), _sampling_params()],
+            final_stage_id=1,
+        )
+
+    async def drain_status(draining: bool | None = None) -> ReplicaDrainStatus:
+        fixture.request_sync_q.put_nowait(
+            ReplicaDrainMessage(rpc_id="drain", stage_id=0, replica_id=0, draining=draining)
+        )
+        result = await _get_rpc_message(fixture)
+        assert result.error is None
+        return result.replicas[0]
+
+    try:
+        await add("old")
+        await _wait_for(lambda: len(draining.add_request_calls) == 1)
+        assert (await drain_status(draining=True)).in_flight_requests == 1
+
+        await add("new-0")
+        await add("new-1")
+        await _wait_for(lambda: len(other.add_request_calls) == 2)
+        assert len(draining.add_request_calls) == 1
+
+        draining.push_engine_core_outputs(_engine_core_outputs("stage-0", 1.0))
+        await _wait_for(lambda: len(final.add_request_calls) == 1)
+        assert not (await drain_status()).safe_to_remove
+
+        final.push_engine_core_outputs(_engine_core_outputs("stage-1", 2.0))
+        assert (await _get_output_message(fixture)).request_id == "old"
+        assert (await drain_status()).safe_to_remove
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
 async def test_multi_replica_round_robin_distribution(orchestrator_factory) -> None:
     """Two replicas at stage-0, single replica at stage-1.
 
@@ -3098,8 +3157,8 @@ async def test_explicit_entry_stage_replica_down_before_preselection_returns_cli
     monkeypatch.setattr(orchestrator, "_stage_input_submission", lambda _stage_id: nullcontext())
     reserve_requested_replica = stage1_pool.reserve_requested_replica
 
-    def reserve_then_drop_replica(reserved_request_id: str, replica_id: int) -> int:
-        result = reserve_requested_replica(reserved_request_id, replica_id)
+    def reserve_then_drop_replica(reserved_request_id: str, replica_id: int, **kwargs: Any) -> int:
+        result = reserve_requested_replica(reserved_request_id, replica_id, **kwargs)
         stage1_pool.mark_replica_unavailable(replica_id)
         return result
 

@@ -118,6 +118,19 @@ class UnregisterRemoteReplicaMessage(EngineQueueMessage, kw_only=True):
     input_addr: str
 
 
+class ReplicaDrainMessage(EngineQueueMessage, kw_only=True):
+    """Change whether one replica takes new work, or read replica status.
+
+    ``draining=None`` only reads: one stage, or every stage when ``stage_id`` is None.
+    """
+
+    type: Literal["replica_drain"] = "replica_drain"
+    rpc_id: str
+    stage_id: int | None = None
+    replica_id: int | None = None
+    draining: bool | None = None
+
+
 class ErrorMessage(EngineQueueMessage, kw_only=True):
     type: Literal["error"] = "error"
     error: str
@@ -267,6 +280,32 @@ class CollectiveRPCResultMessage(EngineQueueMessage, kw_only=True):
     @property
     def rpc_correlation_key(self) -> tuple[str, str]:
         return ("collective", self.rpc_id)
+
+
+class ReplicaDrainStatus(msgspec.Struct, kw_only=True, frozen=True):
+    """What the head still routes to one attached stage replica."""
+
+    stage_id: int
+    replica_id: int
+    draining: bool
+    in_flight_requests: int
+    bound_sessions: int
+
+    @property
+    def safe_to_remove(self) -> bool:
+        return self.draining and not self.in_flight_requests and not self.bound_sessions
+
+
+class ReplicaDrainResultMessage(EngineQueueMessage, kw_only=True):
+    type: Literal["replica_drain_result"] = "replica_drain_result"
+    rpc_id: str
+    replicas: list[ReplicaDrainStatus]
+    error: str | None = None
+    status_code: int | None = None
+
+    @property
+    def rpc_correlation_key(self) -> tuple[str, str]:
+        return ("replica_drain", self.rpc_id)
 
 
 def raise_for_collective_rpc_failure(

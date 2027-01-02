@@ -12,3 +12,8 @@ class OmniSleepRequest(BaseModel):
 
 class OmniWakeupRequest(BaseModel):
     stage_ids: list[int] = Field(..., min_length=1)
+
+
+class OmniReplicaRequest(BaseModel):
+    stage_id: int = Field(..., ge=0)
+    replica_id: int = Field(..., ge=0)
