@@ -187,11 +187,17 @@ recorded. Disable restores the original bits and tensor layout on the host.
 Incompressible BF16 shards and other dtypes keep their regular storage path.
 
 For direct mmap, each process retains immutable safetensors views and uses two
-bounded pinned host staging slots. Processes on the same node that map the same
+bounded host staging slots. Processes on the same node that map the same
 files share physical checkpoint pages through the OS page cache. This removes
 the persistent private full-model copy per pure-DP process, but each process
 still packs and transfers every complete block. Sharing is node-local; each
 node has its own page cache.
+
+On NPU the optional [host staging settings](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md#ascend-host-staging)
+can pin the shared slots independently of the checkpoint and split disjoint
+BF16 copies across CPU threads. The caller joins all writes before submitting
+H2D. The existing copy event still protects slot reuse. Neither setting changes
+weight residency, the source mapping or the registered direct H2D path.
 
 When direct mmap preflight fails, the regular model loader remains responsible
 for preparing each rank's weights, including TP-local tensors or HSDP-managed
