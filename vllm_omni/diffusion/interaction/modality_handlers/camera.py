@@ -88,6 +88,7 @@ class QueuedCameraEvent(InteractionEvent):
     elapsed_transition_frames: float = 0.0
     # Remaining media time for an eligible event that did not fit its window.
     deferred_offset_s: float | None = None
+    deferred_fresh_shift_s: float | None = None
 
 
 @dataclass
@@ -299,21 +300,35 @@ class SE3DeltaCameraHandler(InteractionHandler):
         mapped: list[tuple[QueuedCameraEvent, float]] = []
         backlog_shift: float | None = None
         fresh_shift: float | None = None
+        carried_shift: float | None = None
+        carried_fresh_shift: float | None = None
         last_mapped_at = window_start
         for event in timed:
             if event.deferred_offset_s is not None:
-                event_at = window_start + event.deferred_offset_s
+                event_at = max(last_mapped_at, window_start + event.deferred_offset_s)
+                carried_fresh_shift = event.deferred_fresh_shift_s
+                carried_shift = None if carried_fresh_shift is None else event_at - event.received_at
             elif event.received_at < window_start:
-                if backlog_shift is None:
-                    backlog_shift = last_mapped_at - event.received_at
-                event_at = event.received_at + backlog_shift
+                if carried_shift is not None:
+                    event_at = event.received_at + carried_shift
+                else:
+                    if backlog_shift is None:
+                        backlog_shift = last_mapped_at - event.received_at
+                    event_at = event.received_at + backlog_shift
+            elif carried_fresh_shift is not None:
+                event_at = event.received_at + carried_fresh_shift
             else:
                 if fresh_shift is None:
                     fresh_shift = max(0.0, last_mapped_at - event.received_at)
                 event_at = event.received_at + fresh_shift
+            if not _holds_velocity(event):
+                carried_shift = None
+                carried_fresh_shift = None
             event_at = max(last_mapped_at, event_at)
             last_mapped_at = event_at
             if event_at >= window_end:
+                if event.deferred_offset_s is None and event.received_at >= window_start:
+                    event.deferred_fresh_shift_s = event_at - event.received_at
                 event.deferred_offset_s = event_at - window_end
                 future.append(event)
             else:
@@ -500,6 +515,13 @@ class SE3DeltaCameraHandler(InteractionHandler):
         # Velocity: apply the held structural SE3 delta once per frame.
         session.current_pose = _compose_pose(session.current_pose, event.pose)
         return None
+
+
+def _holds_velocity(event: QueuedCameraEvent) -> bool:
+    """Return whether ``event`` is a velocity command that keeps the camera moving."""
+    if event.mode != "velocity":
+        return False
+    return any(event.pose.translation) or any(event.pose.rotation[:3])
 
 
 def _media_frame_to_latent(
