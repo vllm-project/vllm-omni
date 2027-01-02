@@ -7,6 +7,7 @@ import json
 import stat
 import zipfile
 from collections import namedtuple
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,6 +150,85 @@ class TestPipelineArgumentsHandling:
         assert isinstance(output.output, MockPipelineOutput)
         assert output.output.image is stub_image
 
+    @pytest.mark.parametrize("request_id, warmup", [("dummy_req_id", True), ("diffusers-backend", False)])
+    def test_hunyuan_sparsp_forward_fills_only_the_warmup_caption(self, mocker, request_id, warmup):
+        from vllm_omni.diffusion.models.diffusers_adapter.hunyuan_sparsp import HunyuanSparSPAdapter
+
+        adapter = DiffusersAdapterPipeline(od_config=_make_od_config())
+        adapter._sparsp_role = "hunyuan_video.video_joint"
+        adapter._hunyuan_sparsp = SimpleNamespace(
+            fill_warmup_caption=HunyuanSparSPAdapter.fill_warmup_caption,
+            caption_validation_scope=lambda kwargs: nullcontext(),
+        )
+        MockPipeline = type("MockPipeline", (DiffusionPipeline,), {})
+        adapter._pipeline = MockPipeline()
+        call = mocker.patch.object(MockPipeline, "__call__", return_value=SimpleNamespace(image=None))
+
+        adapter.forward(_make_batch(request_id=request_id, prompt="dummy run"))
+
+        prompt = call.call_args.kwargs["prompt"]
+        assert (prompt.split() == ["dummy"] * 256) if warmup else (prompt == "dummy run")
+
+    @pytest.mark.parametrize(
+        "role, placement, degree, accepted",
+        [
+            ("ltx.video_self", "none", 2, True),
+            ("ltx.video_self", "auto", 4, True),
+            ("ltx.video_self", "none", 3, False),
+            ("ltx.video_self", "interval_periodic", 2, True),
+            ("ltx.video_self", "interval_periodic", 4, False),
+            ("hunyuan_video.video_joint", "interval_periodic", 4, True),
+            ("hunyuan_video.video_joint", "none", 3, False),
+            ("hunyuan_video.video_joint", "none", 8, False),
+        ],
+    )
+    def test_sparsp_ring_degree_must_fit_the_startup_warmup(self, role, placement, degree, accepted):
+        od_config = _make_od_config(
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(ring_degree=degree),
+            diffusion_attention_config=AttentionConfig(
+                per_role={role: AttentionSpec(backend="SPARSP_ATTN", sparsp={"placement": placement})}
+            ),
+        )
+        if accepted:
+            assert DiffusersAdapterPipeline(od_config=od_config)._sparsp_role == role
+        else:
+            with pytest.raises(ValueError, match="startup warmup cannot be sharded"):
+                DiffusersAdapterPipeline(od_config=od_config)
+
+    @pytest.mark.parametrize("owner", ["pipeline", "vae"])
+    def test_adapter_load_weights_enables_vae_slicing_and_tiling(self, mocker, owner):
+        calls: list[str] = []
+
+        class VAEOnlyPipeline:
+            vae = SimpleNamespace(
+                enable_slicing=lambda: calls.append("vae.slicing"),
+                enable_tiling=lambda: calls.append("vae.tiling"),
+            )
+
+            def __call__(self, prompt=None):
+                return None
+
+            def to(self, device):
+                return self
+
+        class LegacyPipeline(VAEOnlyPipeline):
+            def enable_vae_slicing(self):
+                calls.append("pipeline.slicing")
+
+            def enable_vae_tiling(self):
+                calls.append("pipeline.tiling")
+
+        mocker.patch(
+            "vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter.DiffusionPipeline.from_pretrained",
+            return_value=LegacyPipeline() if owner == "pipeline" else VAEOnlyPipeline(),
+        )
+
+        adapter = DiffusersAdapterPipeline(od_config=_make_od_config(vae_use_slicing=True, vae_use_tiling=True))
+        adapter.load_weights()
+
+        assert calls == [f"{owner}.slicing", f"{owner}.tiling"]
+
     @staticmethod
     def _make_adapter(backend: str, set_attention_backend):
         adapter = DiffusersAdapterPipeline(
@@ -167,6 +247,15 @@ class TestPipelineArgumentsHandling:
         adapter = self._make_adapter(backend, calls.append)
 
         with pytest.raises(ValueError, match="do not provide a binding"):
+            adapter._set_attention_backend()
+
+        assert calls == []
+
+    def test_default_sparsp_points_to_per_role_config(self):
+        calls: list[str] = []
+        adapter = self._make_adapter("SPARSP_ATTN", calls.append)
+
+        with pytest.raises(ValueError, match="per_role for ltx.video_self or hunyuan_video.video_joint"):
             adapter._set_attention_backend()
 
         assert calls == []

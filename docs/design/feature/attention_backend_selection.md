@@ -117,6 +117,15 @@ a runtime substitution by the layer:
 Ring attention never takes masks, so the fallback applies to local and
 post-Ulysses calls only. `SAGE_ATTN_3` on XPU declares `FLASH_ATTN`.
 
+### Backend-owned sequence parallelism
+
+A backend class may set `owns_sequence_parallel = True`. Inside an active pure
+Ring region, `Attention.forward` then passes the rank-local Q/K/V to that
+backend's implementation instead of running the Ring strategy, and the backend
+performs the K/V exchange itself. Any other strategy, a disabled strategy or
+paged KV raises `ValueError`. `SPARSP_ATTN` is the only backend that sets it;
+see the [SparSP guide](../../user_guide/diffusion/attention_backends/sparsp.md).
+
 ## Typed backend options
 
 Backend-specific settings remain typed fields on `AttentionSpec` rather than
@@ -128,6 +137,8 @@ unstructured keyword dictionaries:
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and
 - `fastvideo_vsa_topk` is consumed by FastVideo VSA; and
 - `sparge` is consumed by the XPU SPARGE INT8 sparse attention backend.
+- `sparsp` is consumed by SparSP demand-routed Ring attention and requires
+  `backend=SPARSP_ATTN`.
 - `sla` is consumed by MindIE-SD SLA on MiniMax-H3 main DiT blocks.
 
 A backend reads only the fields it owns and rejects incompatible values. New

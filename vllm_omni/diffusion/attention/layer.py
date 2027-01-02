@@ -1686,6 +1686,10 @@ class Attention(nn.Module):
             reference_kv = attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel")
             if reference_kv is not None and getattr(reference_kv[0], "packet_io", False):
                 raise ValueError("kv_packet_io requires the MindIE distributed sparse attention path")
+        if self.attn_backend is not None and getattr(self.attn_backend, "owns_sequence_parallel", False):
+            if use_paged_attention or not strategy.enabled or strategy.name != "ring":
+                raise ValueError("Backend-owned sequence parallelism requires an active pure Ring region")
+            return self.attention.forward(query, key, value, self._with_kv_cache_dtype(attn_metadata))
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)

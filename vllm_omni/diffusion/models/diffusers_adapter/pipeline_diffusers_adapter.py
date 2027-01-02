@@ -8,7 +8,7 @@ vLLM-Omni to directly serve Diffusers models with near-zero per-model code.
 The adapter delegates full pipeline execution to diffusers' ``__call__()``.
 It does NOT support:
 - CFG parallel (diffusers handles CFG via guidance_scale internally)
-- Sequence parallel (requires model-specific attention surgery)
+- Sequence parallel outside the explicit LTX-Video and HunyuanVideo SparSP adapters
 - TeaCache / Cache-DiT (requires hooking into transformer blocks)
 - Step-wise execution (continuous batching)
 """
@@ -16,6 +16,7 @@ It does NOT support:
 import inspect
 import logging
 import re
+from contextlib import nullcontext
 from typing import Any, cast
 
 import torch
@@ -39,6 +40,7 @@ from vllm_omni.diffusion.offloader.config import (
     resolve_offload_strategy,
 )
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniPromptType, OmniTextPrompt
 from vllm_omni.platforms import current_omni_platform
@@ -109,6 +111,14 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
         self.device = device
         self._capabilities: dict[str, Any] = {}
         self._pipeline_utils: BasePipelineUtils = BasePipelineUtils()
+        roles = [
+            role
+            for role, spec in od_config.diffusion_attention_config.per_role.items()
+            if role in ("ltx.video_self", "hunyuan_video.video_joint") and spec.backend.upper() == "SPARSP_ATTN"
+        ]
+        if len(roles) > 1:
+            raise ValueError("Select the SparSP role for the Diffusers pipeline being loaded")
+        self._sparsp_role = next(iter(roles), None)
         self._raise_unsupported_features()
 
         self.setup_diffusion_pipeline_profiler(
@@ -168,24 +178,31 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
         elif strategy is OffloadStrategy.MODEL_LEVEL:
             self._pipeline.enable_model_cpu_offload()
 
-        # VAE slicing and tiling: try-catch because not all models have VAE
-        if self.od_config.vae_use_slicing:
+        # VAE slicing and tiling: try-catch because not all models have VAE. Newer Diffusers
+        # pipelines dropped enable_vae_* and leave these switches on the VAE itself.
+        for enabled, name in ((self.od_config.vae_use_slicing, "slicing"), (self.od_config.vae_use_tiling, "tiling")):
+            if not enabled:
+                continue
             try:
-                self._pipeline.enable_vae_slicing()
+                enable = getattr(self._pipeline, f"enable_vae_{name}", None)
+                if enable is None:
+                    enable = getattr(self._pipeline.vae, f"enable_{name}")
+                enable()
             except Exception as e:
                 logger.warning(
-                    f"Failed to enable VAE slicing for diffusers pipeline {self._pipeline.__class__.__name__}: {e}"
-                )
-        if self.od_config.vae_use_tiling:
-            try:
-                self._pipeline.enable_vae_tiling()
-            except Exception as e:
-                logger.warning(
-                    f"Failed to enable VAE tiling for diffusers pipeline {self._pipeline.__class__.__name__}: {e}"
+                    f"Failed to enable VAE {name} for diffusers pipeline {self._pipeline.__class__.__name__}: {e}"
                 )
 
         # Attention backend
         self._set_attention_backend()
+        if self._sparsp_role == "ltx.video_self":
+            from vllm_omni.diffusion.models.diffusers_adapter.ltx_sparsp import LTXSparSPAdapter
+
+            LTXSparSPAdapter(self._pipeline.transformer, self.od_config)
+        elif self._sparsp_role == "hunyuan_video.video_joint":
+            from vllm_omni.diffusion.models.diffusers_adapter.hunyuan_sparsp import HunyuanSparSPAdapter
+
+            self._hunyuan_sparsp = HunyuanSparSPAdapter(self._pipeline.transformer, self.od_config)
 
     def _load_pipeline_from_pretrained(
         self,
@@ -241,7 +258,12 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
         kwargs = self._build_call_kwargs(req)
         logger.debug(f"Calling diffusers pipeline with kwargs: {kwargs}")
 
-        with torch.inference_mode():
+        scope = nullcontext()
+        if self._sparsp_role == "hunyuan_video.video_joint":
+            if all(OmniDiffusionRequest.is_dummy_run_request_id(rid) for rid in req.request_ids):
+                self._hunyuan_sparsp.fill_warmup_caption(kwargs)
+            scope = self._hunyuan_sparsp.caption_validation_scope(kwargs)
+        with torch.inference_mode(), scope:
             output = self._pipeline(**kwargs)  # pyright: ignore[reportCallIssue]
 
         return self._wrap_output(output)
@@ -279,7 +301,26 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                 "CFG parallel is not supported with the diffusers backend. "
                 "Diffusers handles CFG internally via guidance_scale."
             )
-        if pc.sequence_parallel_size is not None and pc.sequence_parallel_size > 1:
+        if self._sparsp_role:
+            if (
+                pc.ring_degree < 2
+                or pc.ulysses_degree != 1
+                or pc.allgather_degree != 1
+                or not self.od_config.enforce_eager
+                or self.od_config.diffusion_attention_schedule is not None
+            ):
+                raise ValueError("SparSP requires eager pure Ring inference without attention scheduling")
+            sparsp = attention_config.per_role[self._sparsp_role].sparsp
+            periodic_ltx = (
+                self._sparsp_role == "ltx.video_self" and sparsp is not None and sparsp.placement == "interval_periodic"
+            )
+            degrees = (2,) if periodic_ltx else (2, 4)
+            if pc.ring_degree not in degrees:
+                raise ValueError(
+                    f"SparSP for {self._sparsp_role} supports Ring degree {' or '.join(map(str, degrees))}: "
+                    "the 512x512 single-frame startup warmup cannot be sharded at other degrees"
+                )
+        elif pc.sequence_parallel_size is not None and pc.sequence_parallel_size > 1:
             raise NotImplementedError(
                 "Sequence parallel is not supported with the diffusers backend. "
                 "It requires model-specific attention surgery."
@@ -290,7 +331,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                 "with the diffusers backend. TeaCache/Cache-DiT require hooking "
                 "into individual transformer blocks."
             )
-        if self.od_config.enforce_eager:
+        if self.od_config.enforce_eager and not self._sparsp_role:
             raise NotImplementedError(
                 "Eager execution is not supported with the diffusers backend. "
                 "Use a native pipeline for continuous batching mode."
@@ -411,6 +452,11 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
                 raise ValueError(
                     f"{attention_backend_config} was explicitly selected, but Diffusers adapters do not "
                     "provide a binding for this vLLM-Omni backend. Select TORCH_SDPA or a Diffusers-native backend."
+                )
+            case "SPARSP_ATTN":
+                raise ValueError(
+                    "SPARSP_ATTN cannot be the default attention backend. Set it in "
+                    "diffusion_attention_config.per_role for ltx.video_self or hunyuan_video.video_joint."
                 )
             case _:
                 raise ValueError(f"Invalid Diffusers attention backend: {attention_backend_config}.")
