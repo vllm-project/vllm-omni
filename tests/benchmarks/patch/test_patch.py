@@ -216,6 +216,114 @@ class MockResponse:
         pass
 
 
+def test_request_stage_metrics_preserve_request_alignment():
+    first = MixRequestFuncOutput(
+        stage_metrics={
+            "0": {
+                "stage_id": 0,
+                "stage_gen_time_ms": 12.5,
+            }
+        }
+    )
+    missing = MixRequestFuncOutput(stage_metrics=None)
+    multiple = MixRequestFuncOutput(
+        stage_metrics={
+            "0": {"stage_id": 0},
+            "1": {"stage_id": 1},
+        }
+    )
+
+    assert patch._request_stage_metrics([first, missing, multiple]) == [
+        {
+            "0": {
+                "stage_id": 0,
+                "stage_gen_time_ms": 12.5,
+            }
+        },
+        {},
+        {
+            "0": {"stage_id": 0},
+            "1": {"stage_id": 1},
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "daily-omni",
+        "openai-chat-omni",
+        "openai-image-edits-omni",
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/videos",
+    ],
+)
+def test_save_detailed_requests_stage_metrics(backend):
+    args = Namespace(
+        print_stage=False,
+        save_detailed=True,
+        backend=backend,
+        extra_body={},
+    )
+
+    assert patch.should_request_stage_metrics(args) is True
+
+
+def test_save_detailed_does_not_request_stage_metrics_for_unsupported_backend():
+    args = Namespace(
+        print_stage=False,
+        save_detailed=True,
+        backend="openai",
+        percentile_metrics=(),
+        extra_body={},
+    )
+
+    assert patch.should_request_stage_metrics(args) is False
+
+
+def test_save_detailed_preserves_explicit_stage_metrics_opt_out():
+    extra_body = {"return_stage_metrics": False, "temperature": 0.0}
+    args = Namespace(
+        print_stage=False,
+        save_detailed=True,
+        backend="openai-chat-omni",
+        extra_body=extra_body,
+    )
+
+    actual = patch.maybe_enable_stage_metrics(extra_body, enabled=patch.should_request_stage_metrics(args))
+
+    assert actual == {"return_stage_metrics": False, "temperature": 0.0}
+    assert actual is not extra_body
+    assert extra_body == {"return_stage_metrics": False, "temperature": 0.0}
+
+
+def test_detailed_stage_metrics_are_opt_in():
+    outputs = [
+        MixRequestFuncOutput(stage_metrics={"0": {"stage_id": 0}}),
+        MixRequestFuncOutput(stage_metrics=None),
+    ]
+
+    result: dict[str, object] = {}
+    disabled_token = patch.SAVE_DETAILED_STAGE_METRICS.set(False)
+    try:
+        patch._add_detailed_stage_metrics(result, outputs)
+    finally:
+        patch.SAVE_DETAILED_STAGE_METRICS.reset(disabled_token)
+    assert "stage_metrics" not in result
+
+    enabled_token = patch.SAVE_DETAILED_STAGE_METRICS.set(True)
+    try:
+        patch._add_detailed_stage_metrics(result, outputs)
+    finally:
+        patch.SAVE_DETAILED_STAGE_METRICS.reset(enabled_token)
+
+    assert result["stage_metrics"] == [
+        {"0": {"stage_id": 0}},
+        {},
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("save_details", [False, True])
 @pytest.mark.parametrize("missing_metrics_turn", [None, 2])
@@ -3319,7 +3427,8 @@ def test_get_samples_forwards_upstream_multimodal_backends_kwarg(mocker: MockerF
 
 
 @pytest.mark.asyncio
-async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snapshots(monkeypatch):
+@pytest.mark.parametrize("save_detailed", [False, True])
+async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snapshots(monkeypatch, save_detailed):
     """Persist ordered compact snapshots and summarize measured internal chunk intervals."""
     second_finished = asyncio.Event()
     completion_order = []
@@ -3374,38 +3483,49 @@ async def test_benchmark_preserves_stage_metrics_request_order_and_missing_snaps
         )
 
     monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-stage-metrics", request_func)
-    result = await patch.benchmark(
-        task_type=patch.TaskType.GENERATION,
-        endpoint_type="test-stage-metrics",
-        api_url="http://unused/v1/chat/completions",
-        base_url="http://unused",
-        model_id="test-model",
-        model_name="test-model",
-        tokenizer=None,
-        input_requests=[
-            patch.SampleRequest(prompt="hello", prompt_len=1, expected_output_len=900, request_id=str(i))
-            for i in range(3)
-        ],
-        logprobs=None,
-        request_rate=float("inf"),
-        burstiness=1.0,
-        disable_tqdm=True,
-        num_warmups=2,
-        profile=False,
-        selected_percentile_metrics=["icl"],
-        selected_percentiles=[95.0],
-        ignore_eos=True,
-        goodput_config_dict={},
-        max_concurrency=3,
-        lora_modules=None,
-        extra_headers=None,
-        extra_body={"return_stage_metrics": True},
-        ready_check_timeout_sec=0,
-    )
+    token = patch.SAVE_DETAILED_STAGE_METRICS.set(save_detailed)
+    try:
+        result = await patch.benchmark(
+            task_type=patch.TaskType.GENERATION,
+            endpoint_type="test-stage-metrics",
+            api_url="http://unused/v1/chat/completions",
+            base_url="http://unused",
+            model_id="test-model",
+            model_name="test-model",
+            tokenizer=None,
+            input_requests=[
+                patch.SampleRequest(prompt="hello", prompt_len=1, expected_output_len=900, request_id=str(i))
+                for i in range(3)
+            ],
+            logprobs=None,
+            request_rate=float("inf"),
+            burstiness=1.0,
+            disable_tqdm=True,
+            num_warmups=2,
+            profile=False,
+            selected_percentile_metrics=["icl"],
+            selected_percentiles=[95.0],
+            ignore_eos=True,
+            goodput_config_dict={},
+            max_concurrency=3,
+            lora_modules=None,
+            extra_headers=None,
+            extra_body={"return_stage_metrics": True},
+            ready_check_timeout_sec=0,
+        )
+    finally:
+        patch.SAVE_DETAILED_STAGE_METRICS.reset(token)
     assert completion_order.index(1) < completion_order.index(0)
     assert result["request_audio_ttfp_s"] == [None, None, 0.4]
     assert result["request_stage_metrics"] == expected
     assert result["stage_icl_ms"] == {"1": {"count": 3, "mean": 20.0, "median": 20.0, "p95": 29.0}}
+    if save_detailed:
+        assert result["stage_metrics"] == snapshots
+        serialized = json.loads(json.dumps(result))
+        assert serialized["request_stage_metrics"] == expected
+        assert serialized["stage_metrics"] == snapshots
+    else:
+        assert "stage_metrics" not in result
 
 
 @pytest.mark.asyncio

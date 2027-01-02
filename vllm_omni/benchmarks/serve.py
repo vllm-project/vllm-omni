@@ -21,6 +21,7 @@ from vllm_omni.benchmarks.c3.io import c3_output_lock
 from vllm_omni.benchmarks.omniinteract import omniinteract_output_lock
 from vllm_omni.benchmarks.patch.patch import (
     CAPTURE_AUDIO_STREAM_DETAILS,
+    SAVE_DETAILED_STAGE_METRICS,
     maybe_enable_stage_metrics,
     set_duplex_metric_aggregation,
     set_fail_fast_on_timeout,
@@ -115,7 +116,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         lock = c3_output_lock(Path(args.c3_output_dir))
     else:
         lock = contextlib.nullcontext()
-    token = CAPTURE_AUDIO_STREAM_DETAILS.set(bool(getattr(args, "save_detailed", False)))
+    save_detailed = bool(getattr(args, "save_detailed", False))
+    audio_details_token = CAPTURE_AUDIO_STREAM_DETAILS.set(save_detailed)
+    stage_details_token = SAVE_DETAILED_STAGE_METRICS.set(save_detailed)
     try:
         with lock:
             result = await vllm_main_async(args)
@@ -123,7 +126,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError(f"Failed to stop profiler: {result['profile_stop_error']}")
             return result
     finally:
-        CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
+        SAVE_DETAILED_STAGE_METRICS.reset(stage_details_token)
+        CAPTURE_AUDIO_STREAM_DETAILS.reset(audio_details_token)
 
 
 def main(args: argparse.Namespace) -> dict[str, Any]:
