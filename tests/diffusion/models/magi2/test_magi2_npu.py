@@ -10,7 +10,7 @@ import torch
 
 pytest.importorskip("torch_npu")
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.models.magi2 import modeling as model
 from vllm_omni.diffusion.models.magi2.configuration import Magi2MoEConfig
 from vllm_omni.diffusion.models.magi2.layers.npu import mh_moe, norm_rope
@@ -39,6 +39,67 @@ def test_base_npu_kernel_selection(monkeypatch):
     assert not model._use_npu_kernels(x.float())
     monkeypatch.setenv("MAGI2_DETERMINISTIC", "1")
     assert not model._use_npu_kernels(x)
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@torch.no_grad()
+def test_base_a3_mhc_post_chunking(monkeypatch):
+    active_device_name = torch.npu.get_device_name(torch.npu.current_device())
+    if not active_device_name.lower().startswith(("ascend910_93", "ascend910c")):
+        pytest.skip(f"MAGI-2 mHC post chunking requires Ascend A3, got {active_device_name}")
+
+    monkeypatch.setenv("MAGI2_MHC_FUSION", "0")
+    monkeypatch.setattr(model, "_A3_MHC_POST_MIN_ROWS", 9, raising=False)
+    monkeypatch.setattr(model, "_A3_MHC_POST_CHUNK_ROWS", 8, raising=False)
+    s = torch.randn(17, 4, 6144, device="npu", dtype=torch.bfloat16)
+    out = torch.randn(17, 6144, device="npu", dtype=torch.bfloat16)
+    post = (2 * torch.rand(17, 4, device="npu")).bfloat16()
+    res = torch.randn(17, 4, 4, device="npu").softmax(-1).bfloat16()
+    einsum = torch.einsum
+    mix_rows = []
+    spread_rows = []
+
+    def checked(equation, *operands):
+        if equation == "tij,tjc->tic":
+            mix_rows.append(len(operands[1]))
+        elif equation == "tn,tc->tnc":
+            spread_rows.append(len(operands[0]))
+        return einsum(equation, *operands)
+
+    def check(rows, chunks, branch=out, gate=post, matrix=res, streams=s):
+        x, y, p, m = streams[:rows], branch[:rows], gate[:rows], matrix[:rows]
+        spread = einsum("tn,tc->tnc", p.float(), y.float())
+        expected = (einsum("tij,tjc->tic", m.float(), x.float()) + spread).to(x.dtype)
+        mix_rows.clear()
+        spread_rows.clear()
+        actual = model.Magi2HyperConnection.post(x, y, p, m)
+        assert mix_rows == spread_rows == chunks
+        assert actual.shape == x.shape and actual.dtype == x.dtype
+        assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+    monkeypatch.setattr(torch, "einsum", checked)
+    check(8, [8])
+    check(9, [8, 1])
+    check(16, [8, 8])
+    check(17, [8, 8, 1], branch=s[:, 0])
+    check(17, [17], streams=s.transpose(0, 1).contiguous().transpose(0, 1))
+    check(17, [17], gate=post.float())
+    check(17, [17], branch=out[:1])
+    check(17, [17], matrix=res[:, :1])
+    with torch.enable_grad():
+        check(17, [17])
+    with torch.autocast("npu", dtype=torch.bfloat16):
+        check(17, [17])
+    monkeypatch.setenv("MAGI2_DETERMINISTIC", "1")
+    check(17, [17])
+    monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
+
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda device=None: "Ascend910_9362")
+    check(17, [8, 8, 1])
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda device=None: "Ascend910C")
+    check(17, [8, 8, 1])
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda device=None: "Ascend910B3")
+    check(17, [17])
 
 
 @pytest.fixture
