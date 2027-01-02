@@ -27,14 +27,14 @@ stages:
   # (about 20 ms per request on H200). Longer prompts run eager.
   - stage_id: 0
     devices: "0"
-    max_num_seqs: 1
+    max_num_seqs: 128
     gpu_memory_utilization: 0.45
     enforce_eager: false
     compilation_config:
       mode: 0
       cudagraph_mode: FULL
       cudagraph_capture_sizes: [64, 128, 192, 256, 384, 512]
-    max_num_batched_tokens: 32768
+    max_num_batched_tokens: 65536
     # AuK takes text plus at most one clip; no image or video tower is built.
     limit_mm_per_prompt: {audio: 1}
     default_sampling_params:
@@ -60,7 +60,9 @@ stages:
   # the measured latency and quality).
   - stage_id: 1
     devices: "0"
-    max_num_seqs: 1
+    max_num_seqs: 128
+    # Keep request_batch_max_wait_ms at the default (0.0) so lone c=1 requests
+    # incur no idle-queue admission wait while concurrent waves batch naturally.
     gpu_memory_utilization: 0.35
     enforce_eager: false
     model_config:
@@ -68,9 +70,19 @@ stages:
       # than the 128/256/512 defaults for the common 3-12 s requests: a
       # 3 s clip decodes in the 160 bucket instead of padding to 256.
       auk_vae_compile_shapes: [160, 320, 640]
+      # Cap VAE decode micro-batches to <=2560 latent frames (B=16/8/4 for
+      # 160/320/640) so private CUDA graph pools stay compact (~4 GiB) on 80GB GPUs.
+      auk_vae_max_batch_frames: 2560
       # Maximum number of cached DiT graphs. When the cache reaches this limit,
       # capturing a new shape retires all existing graphs before capture.
       max_dit_graphs: 32
+      # Capture whole-loop DiT CUDA graphs and warm key batch ladder tiers.
+      auk_dit_loop_graph: true
+      # Bound padded reference frames per wave (B * max_ref_frames) so a long-ref
+      # outlier splits before DiT padding (~3 GiB BF16 conv workspace cap at 32768).
+      auk_dit_max_batch_ref_frames: 32768
+      auk_vae_warmup_batches: [1, 16]
+      auk_dit_warmup_batches: [1, 64, 128]
     default_sampling_params:
       seed: 0
       num_inference_steps: 32

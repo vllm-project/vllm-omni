@@ -40,7 +40,7 @@ text, exactly as in the upstream repository's cookbook.
 | Sequence limit | reference plus target latents up to 65536 frames (about 21 minutes) |
 | Sampling knobs | `num_inference_steps` (default 32), `guidance_scale` (default 2.0), `seed`; Flash pins 4 steps, CFG 0 and its own time grid |
 | Request knobs | `gen_seconds`, `sway` (default -1.0), `t_grid`, `vae_sample` via `additional_information["auk"]` |
-| Concurrency | one request per DiT forward; the encoder stage runs with `max_num_seqs: 1`, prefix caching and chunked prefill off |
+| Concurrency | batched DiT/VAE waves up to `max_num_seqs: 128` in `auk.yaml` (`request_batch_max_wait_ms` left at default `0` ms so lone requests do not wait); the encoder stage runs with `max_num_seqs: 128`, `max_num_batched_tokens: 65536`, prefix caching and chunked prefill off |
 | Streaming | none: the ODE runs over the whole target |
 
 ## References
@@ -106,6 +106,33 @@ sf.write("out.wav", out.multimodal_output["audio"], out.multimodal_output["audio
 Text-only instruct TTS passes `None` for the audio and must set `gen_seconds`.
 Editing and enhancement requests pass the source clip and may omit
 `gen_seconds` to keep the source length.
+
+For concurrent requests on an 80GB GPU, `vllm_omni/deploy/auk.yaml` configures
+both stages with `max_num_seqs: 128`, enables whole-loop DiT CUDA graphs via
+`auk_dit_loop_graph: true`, warms key DiT/VAE batch tiers
+(`auk_dit_warmup_batches: [1, 64, 128]`, `auk_vae_warmup_batches: [1, 16]`),
+bounds padded reference frames per DiT wave (`auk_dit_max_batch_ref_frames: 32768`,
+isolating long-reference outliers before padding), and caps VAE decode micro-batches
+(`auk_vae_max_batch_frames: 2560`). Stage 1
+leaves `request_batch_max_wait_ms` at the default (`0.0`), so lone `c=1`
+requests start immediately without an idle-queue admission wait while
+concurrent requests queued during active Stage-1 passes still batch
+automatically (operators wanting idle-queue burst coalescing can set
+`request_batch_max_wait_ms` explicitly).
+Requests in the same Euler schedule and target bucket share a DiT/VAE pass;
+seeds, reference clips, target lengths, and output ordering remain
+request-local. DiT loop graphs snap wave sizes up to a power-of-two batch ladder
+(`1, 2, 4, 8, 16, 32, 64, 128`) and reuse warmed graphs up to 2× the active wave
+size; off-ladder waves just above a ladder step can lose efficiency from padding
+(for example, Base NFE=4 at `B=65` pads to the `B=128` DiT graph and measured
+`0.94×` vs serial), so operators should target on-ladder batch sizes or cap
+`max_num_seqs` to the desired ladder step (such as `64`) when serving Base
+workloads at low NFE. `AuKPipeline` executes one wave at a time without cooperative
+mid-wave cancellation (`supports_request_cancellation` is False), so client
+aborts take effect at wave boundaries (bounded by the active wave forward
+duration before aborted replies are dropped without affecting surviving peers). Larger graph buckets cost startup time
+and GPU memory; uncaptured shapes can still pay a capture cost on their first
+request.
 
 ## Verification
 
@@ -200,5 +227,5 @@ Inductor cache, about 30 s less warm).
 | Online `/v1/chat/completions` with audio | not yet qualified | `docs/serving/` |
 | `/v1/audio/speech` | supported (base and Flash, `instructions` or `task_type`) | `docs/user_guide/examples/online_serving/text_to_speech.md` |
 | Streaming / async chunk | not supported | `docs/design/feature/async_chunk.md` |
-| Batching across requests | one request per DiT forward | `docs/user_guide/diffusion/` |
+| Batching across requests | enabled in `auk.yaml` (up to `max_num_seqs: 128`; `request_batch_max_wait_ms` defaults to `0`) | `docs/user_guide/diffusion/` |
 | Tensor / sequence parallelism | not supported | `docs/configuration/composable_parallel.md` |
