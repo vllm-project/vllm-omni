@@ -878,6 +878,7 @@ def _minimax_h3_small_od_config():
         tf_model_config=arch,
         cache_config={"minimax_h3_adaln_offload": False},
         parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
+        cache_config={"minimax_h3_adaln_offload": False},
     )
 
 
