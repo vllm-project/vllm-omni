@@ -7,6 +7,8 @@ Current integrations:
 
 - `text_to_image/`: GEBench generation + local judge scoring flow.
 - `image_to_image/`: GEdit-Bench generation + local VIEScore-style scoring flow.
+- `video_segmentation/`: DAVIS 2017 foreground J for text-prompted video
+  segmentation (`/v1/videos/segmentations`).
 
 Design notes:
 
