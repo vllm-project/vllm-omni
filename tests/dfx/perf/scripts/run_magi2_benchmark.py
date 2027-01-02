@@ -186,6 +186,7 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path, help="New output directory")
     parser.add_argument("--cases", nargs="+", choices=["A01", "A07", "A08", *_SHORT], default=["A01", "A07", "A08"])
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--diffusion-attention-config", type=json.loads, help="JSON attention config as in vllm serve")
     parser.add_argument("--save", action="store_true")
     parser.add_argument("--copy-engine", action="store_true")
     parser.add_argument("--keep-encoder", action="store_true")
@@ -236,6 +237,7 @@ def main() -> None:
         dtype=torch.bfloat16,
         enforce_eager=True,
         parallel_config=parallel,
+        diffusion_attention_config=args.diffusion_attention_config,
         custom_pipeline_args={
             "magi2_dlo_retain_resident": args.dlo_retain_resident,
             "magi2_dlo_striped": args.dlo_striped,

@@ -265,6 +265,14 @@ def _validate_base_topology(od_config: OmniDiffusionConfig) -> tuple[int, RainFu
         raise ValueError("magi2_sparse_window must be a non-negative integer token radius")
     if window and (parallel.ring_degree > 1 or parallel.allgather_degree > 1):
         raise ValueError("MAGI-2 block-local video attention requires all video rows on each attention rank")
+    spec, _ = od_config.diffusion_attention_config.resolve_with_source("self")
+    if isinstance(spec, AttentionSpec) and spec.backend.upper() == "SOL_ATTN2":
+        if parallel.ring_degree > 1 or parallel.allgather_degree > 1:
+            raise ValueError("MAGI-2 SOL_ATTN2 requires pure Ulysses without Ring or AllGather-KV")
+        if od_config.diffusion_kv_cache_dtype not in (None, "auto", "float"):
+            raise ValueError("MAGI-2 SOL_ATTN2 conflicts with diffusion_kv_cache_dtype")
+        if od_config.diffusion_attention_schedule is not None:
+            raise ValueError("MAGI-2 SOL_ATTN2 does not support step scheduling")
     rainfusion = _npu_sparse_attention_config(od_config)
     if rainfusion is not None:
         if window or parallel.ring_degree > 1 or parallel.allgather_degree > 1:
@@ -496,6 +504,7 @@ class Magi2VideoPipeline(
     text_encoder: _Magi2StagedComponent | StreamedTextEncoder
     _flashinfer_packed: bool = False
     _npu_mx_packed: bool = False
+    _sol2_warmup: bool = False
     _offload_plan: OffloadPlan = OffloadPlan(
         on_demand_component_paths=frozenset({"text_encoder", "image_vae", "video_decoder", "audio_vae"}),
         block_attrs={"transformer": ("block",)},
@@ -648,11 +657,19 @@ class Magi2VideoPipeline(
                 rainfusion.sparsity,
             )
         if window or approximate is not None or rainfusion is not None:
-            for module in self.transformer.modules():
-                if isinstance(module, Magi2AttentionKernel):
-                    module.sparse_window = window
-                    module.approximate = approximate
-                    module.rainfusion_config = rainfusion
+            spec, _ = od_config.diffusion_attention_config.resolve_with_source("self")
+            self._sol2_warmup = (
+                isinstance(spec, AttentionSpec)
+                and spec.backend.upper() == "SOL_ATTN2"
+                and spec.sol_attn2_warmup is not False
+            )
+            if self._sol2_warmup:
+                logger.info("MAGI-2 Sol-Attn2 keeps the first quarter of steps and first two layers dense")
+            kernels = (m for m in self.transformer.modules() if isinstance(m, Magi2AttentionKernel))
+            for index, module in enumerate(kernels):
+                module.sparse_window = window
+                module.approximate = None if self._sol2_warmup and index < 2 else approximate
+                module.rainfusion_config = rainfusion
 
         root = Path(self.checkpoint_root)
         text_group = None
@@ -1245,6 +1262,12 @@ class Magi2VideoPipeline(
                 conditions, grid=grid, audio_len=audio_len, seed=seed, initial_noise=initial_noise, cfg=cfg
             )
         with self._resident_layers(), self.progress_bar(total=steps) as progress:
+            sequence.dense_attention = self._sol2_warmup
+
+            def on_step(index: int) -> None:
+                sequence.dense_attention = self._sol2_warmup and 4 * (index + 1) < steps
+                progress.update()
+
             return denoise(
                 lambda *args: sequence.forward(self.transformer, *args),
                 video=video,
@@ -1253,7 +1276,7 @@ class Magi2VideoPipeline(
                 steps=steps,
                 video_shift=cfg.shift,
                 audio_shift=cfg.audio_shift,
-                on_step=lambda _index: progress.update(),
+                on_step=on_step,
                 edit=edit,
             )
 
@@ -1488,6 +1511,7 @@ class Magi2VideoPipeline(
         check_request_cancellation()
         if state.step_index == 0:
             step.resident.enter_context(self._resident_layers())
+        step.sequence.dense_attention = self._sol2_warmup and 4 * state.step_index < len(step.schedule.video_delta)
         video, audio = step.schedule.advance(
             lambda *args: step.sequence.forward(self.transformer, *args),
             state.step_index,

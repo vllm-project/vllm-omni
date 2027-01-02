@@ -89,7 +89,10 @@ def _batch(state):
     )
 
 
-def test_video_grid_is_request_local_in_both_modes(pipeline):
+@pytest.mark.parametrize("warmup", [False, True])
+def test_video_grid_is_request_local_in_both_modes(pipeline, warmup):
+    pipeline._sol2_warmup = warmup
+    dense_steps = []
     seen = []
 
     class Probe(torch.nn.Module):
@@ -99,17 +102,21 @@ def test_video_grid_is_request_local_in_both_modes(pipeline):
         def forward(self, x, *args, packed_metadata, video_rows):
             ctx = packed_metadata[0]
             assert np.prod(ctx.video_grid) == ctx.video_rows == video_rows
+            dense_steps.append(ctx.dense_attention)
             seen.append(ctx)
             return x
 
     pipeline.transformer = Probe()
     pipeline(_batch(_state()))
-    state = pipeline.prepare_encode(_state(seed=43, refs=True))
-    for _ in range(3):
+    state = _state(seed=43, refs=True)
+    state.sampling.num_inference_steps = 16
+    state = pipeline.prepare_encode(state)
+    for _ in range(16):
         pipeline.denoise_step(InputBatch.make_batch([state]), states=[state])
     pipeline.post_decode(state)
-    assert len(seen) == 6
-    assert seen[0] is seen[2] and seen[3] is seen[5]
+    assert dense_steps == [warmup, False, False] + [warmup] * 4 + [False] * 12
+    assert len(seen) == 19
+    assert seen[0] is seen[2] and seen[3] is seen[-1]
     assert seen[0] is not seen[3]
 
 

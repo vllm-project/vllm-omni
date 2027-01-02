@@ -121,3 +121,54 @@ To reproduce the sparse runs, install Sol-Attn 0.5.0 and CuTe DSL.
 Append `--diffusion-attention-config.per_role.self.backend SOL_ATTN` to
 the launch command. Keep `--fa-deterministic` off. Look for
 `MAGI-2 approximate DiT self-attention enabled (sol_attention)` in the log.
+
+## Try Sol-Attn2 on Blackwell
+
+`SOL_ATTN2` enables experimental 4-bit sparse self-attention in the
+MAGI-2 transformer. Dense remains the default. This integration requires
+the **SM103a** kernel to return the normalization state for learned
+attention sinks. Use a CUDA toolkit with `nvcc` support for `sm_103a`.
+
+In the [serving environment](#install-from-source), install Ninja and
+`sol-attn` 0.6.0 from the pinned source revision. The first server start
+compiles the CUDA extension.
+
+```console
+uv pip install ninja 'sol-attn @ git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd9055352c7ea67bc2adfb9d#subdirectory=techniques/sparse_backends'
+```
+
+[Prepare the checkpoint](README.md#prepare-the-checkpoint), then start the
+server with BF16 experts and pure Ulysses sequence parallelism. Leave
+`--fa-deterministic`, `magi2_sparse_window`, `--diffusion-attention-schedule`
+and `--diffusion-kv-cache-dtype` unset.
+
+```console
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  vllm serve /models/MAGI-2 --omni --model-class-name Magi2VideoPipeline \
+  --host 127.0.0.1 --port 8000 \
+  --num-gpus 8 --tensor-parallel-size 1 \
+  --text-encoder-tp-size 8 --ulysses-degree 8 --ulysses-a2a-backend auto \
+  --vae-patch-parallel-size 8 --vae-parallel-mode tile --vae-use-tiling \
+  --dtype bfloat16 --enforce-eager --max-num-seqs 1 \
+  --init-timeout 2400 --stage-init-timeout 1800 \
+  --diffusion-attention-config.per_role.self.backend SOL_ATTN2 \
+  --diffusion-attention-config.per_role.self.sol_attn2_beta 0.85
+```
+
+Look for `MAGI-2 approximate DiT self-attention enabled (sol_attention2)`
+in the log. Run the [text request](MAGI-2-requests.md#text) and
+[check both streams](MAGI-2-requests.md#check-the-output).
+
+The routing coefficient `sol_attn2_beta` defaults to 0.85. Higher values
+generally select fewer blocks. The actual sparsity depends on the input.
+By default, each request uses dense BF16 attention for the first quarter
+of denoising steps (rounded up) and the first two layers of every step.
+For 16 steps, Sol-Attn2 runs in the last 38 layers of steps 5 through 16.
+**Keep this protection enabled.** Appending
+`--diffusion-attention-config.per_role.self.sol_attn2_warmup false`
+disables both safeguards and can cause severe artifacts late in the video.
+
+Restart the server to switch backends. For Dense, omit both
+`--diffusion-attention-config` options. The pinned package also includes
+Sol-Attn v1. To use it, install CuTe DSL and `cuda-python`, then replace
+both options with `--diffusion-attention-config.per_role.self.backend SOL_ATTN`.

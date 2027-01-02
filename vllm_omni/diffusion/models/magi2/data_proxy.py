@@ -225,6 +225,7 @@ class Magi2Sequence:
     ) -> None:
         self.cfg, self.grid, self.device = cfg, grid, device
         self._packed_metadata = None
+        self.dense_attention = False
         self.video_rows, self.audio_rows, text_len = math.prod(grid), audio_len, text.shape[0]
         chunks = [(AUDIO, audio) for audio in refs.audios]
         chunks += [(VIDEO, tokens(image)) for image in refs.images] + [(VIDEO, tokens(video)) for video in refs.videos]
@@ -292,6 +293,7 @@ class Magi2Sequence:
                 self._packed_metadata[0].video_grid = self.grid
                 self._packed_metadata[0].image_spans = self.image_spans
                 self._packed_metadata[0].ref_video_spans = self.ref_video_spans
+            self._packed_metadata[0].dense_attention = self.dense_attention
             out = model(*args, packed_metadata=self._packed_metadata, video_rows=self.video_rows)
         else:
             out = model(*args)

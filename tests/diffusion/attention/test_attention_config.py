@@ -201,6 +201,20 @@ class TestAttentionSpec:
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_topk=96)
         assert spec.backend_kwargs() == {"topk": 96}
 
+    def test_sol_attn2_beta_round_trip(self):
+        spec = AttentionSpec(backend="SOL_ATTN2", sol_attn2_beta=0.0)
+        assert spec.sol_attn2_warmup is None
+        assert AttentionSpec(**asdict(spec)).backend_kwargs() == {"beta": 0.0}
+
+    @pytest.mark.parametrize("warmup", [0, 1, "true", "false"])
+    def test_sol_attn2_warmup_requires_bool(self, warmup):
+        with pytest.raises(ValueError, match="sol_attn2_warmup must be a boolean"):
+            AttentionSpec(backend="SOL_ATTN2", sol_attn2_warmup=warmup)
+
+    def test_sol_attn2_warmup_rejected_for_other_backend(self):
+        with pytest.raises(ValueError, match="sol_attn2_warmup requires the SOL_ATTN2"):
+            AttentionSpec(backend="SOL_ATTN", sol_attn2_warmup=False)
+
     @pytest.mark.parametrize("provider", ["auto", "fastvideo", "flashinfer", "xpu"])
     def test_vsa_provider_round_trip_preserves_explicit_selection(self, provider):
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider=provider)
@@ -546,6 +560,26 @@ class TestAttentionConfig:
         )
         assert config.per_role["ltx2.audio_self"].backend == "FLASH_ATTN"
         assert config.per_role["ltx2.audio_to_video"].backend == "SAGE_ATTN"
+
+    @pytest.mark.parametrize("warmup", [True, False])
+    def test_sol_attn2_warmup_dotted_cli(self, warmup):
+        from vllm_omni.utils.tracking_parser import TrackingArgumentParser
+
+        parser = TrackingArgumentParser()
+        parser.add_argument("--diffusion-attention-config", type=json.loads)
+        args = parser.parse_args(
+            [
+                "--diffusion-attention-config.per_role.self.backend",
+                "SOL_ATTN2",
+                "--diffusion-attention-config.per_role.self.sol_attn2_warmup",
+                json.dumps(warmup),
+            ]
+        )
+        config = parse_attention_config(args.diffusion_attention_config)
+        spec = config.per_role["self"]
+        assert isinstance(spec, AttentionSpec)
+        assert spec.sol_attn2_warmup is warmup
+        assert spec.backend_kwargs() is None
 
     @pytest.mark.parametrize("json_roundtrip", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
