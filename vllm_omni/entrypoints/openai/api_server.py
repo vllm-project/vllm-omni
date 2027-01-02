@@ -693,7 +693,10 @@ async def omni_run_server_worker(
             # Scheduled before serve_http (which may not return until shutdown).
             # One frontend retries a self-connect; multiple frontends warm
             # their owned replica groups through the local engine.
-            warmup_task = asyncio.create_task(_warmup_duplex_realtime(app, args, duplex_warmup_frames))
+            sock.listen()
+            warmup_task = asyncio.create_task(
+                _warmup_duplex_realtime(app, args, duplex_warmup_frames, sock.getsockname())
+            )
 
         if getattr(app.state, "openai_serving_realtime_robot", None) is not None:
             from vllm_omni.protocol.numpy_msgpack import MAX_PAYLOAD_BYTES
