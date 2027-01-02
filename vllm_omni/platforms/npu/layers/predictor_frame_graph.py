@@ -13,6 +13,12 @@ import torch
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_omni.platforms.npu.layers.fused_code_predictor_npu import (
+    FusedPredictorFrameGraph,
+    PackedPredictorWeights,
+    can_use_fused_predictor_graph,
+)
+
 logger = init_logger(__name__)
 
 
@@ -122,14 +128,52 @@ class PredictorFrameGraph:
         self.graph.replay()
         return self.codes
 
+    @torch.inference_mode()
+    def run_frame(
+        self,
+        layer0_code: torch.Tensor,
+        layer0_embed: torch.Tensor,
+        last_talker_hidden: torch.Tensor,
+        uniforms: torch.Tensor,
+    ) -> torch.Tensor:
+        predictor = self.predictor
+        bsz = int(layer0_code.shape[0])
+        dtype = predictor._model_dtype
+        predictor._ensure_buffers(layer0_code.device, dtype, self.batch)
+        proj = predictor._proj_buf
+        proj[: self.batch].zero_()
+        projection = predictor.small_to_mtp_projection
+        proj[:bsz, 0, :] = projection(last_talker_hidden.reshape(bsz, 1, -1).to(dtype)).reshape(bsz, -1)
+        proj[:bsz, 1, :] = projection(layer0_embed.reshape(bsz, 1, -1).to(dtype)).reshape(bsz, -1)
+        self.codes[:, 0] = 0
+        self.codes[:bsz, 0] = layer0_code.reshape(bsz).to(dtype=torch.long)
+        if self.batch != bsz:
+            self.uniforms[bsz:].fill_(0.5)
+        return self.run(uniforms)[:bsz].clone()
 
-def capture_predictor_frame_graphs(predictor, top_k: int, temperature: float) -> dict[int, PredictorFrameGraph]:
+
+def capture_predictor_frame_graphs(
+    predictor, top_k: int, temperature: float
+) -> dict[int, PredictorFrameGraph | FusedPredictorFrameGraph]:
     """Capture one graph per already-warmed batch bucket. Empty on failure."""
     if temperature <= 0 or top_k < 0:
         return {}
-    graphs: dict[int, PredictorFrameGraph] = {}
+    graphs: dict[int, PredictorFrameGraph | FusedPredictorFrameGraph] = {}
     inv_temperature = 1.0 / temperature
     try:
+        if can_use_fused_predictor_graph(predictor):
+            packed = PackedPredictorWeights(predictor)
+            for batch in predictor._bucket_sizes:
+                fused_graph = FusedPredictorFrameGraph(packed, batch, top_k, inv_temperature)
+                fused_graph.capture()
+                graphs[batch] = fused_graph
+            logger.info(
+                "Qwen3-TTS fused NPU predictor frame graphs captured for batches %s (top_k=%d, temperature=%s)",
+                sorted(graphs),
+                top_k,
+                temperature,
+            )
+            return graphs
         for batch in predictor._bucket_sizes:
             graph = PredictorFrameGraph(predictor, batch, top_k, inv_temperature)
             graph.capture()

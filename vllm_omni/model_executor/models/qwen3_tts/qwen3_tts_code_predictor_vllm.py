@@ -140,19 +140,7 @@ class Qwen3TTSTalkerCodePredictorForConditionalGenerationVLLM(CodePredictorWrapp
         graph = self._frame_graphs.get(padded)
         if graph is None or sample_uniforms.dtype != torch.float32 or not sample_uniforms.is_contiguous():
             return None
-        dtype = self._model_dtype
-        device = layer0_code.device
-        self._ensure_buffers(device, dtype, padded)
-        proj = self._proj_buf
-        proj[:padded].zero_()
-        projection = self.small_to_mtp_projection
-        proj[:bsz, 0, :] = projection(last_talker_hidden.reshape(bsz, 1, -1).to(dtype)).reshape(bsz, -1)
-        proj[:bsz, 1, :] = projection(layer0_embed.reshape(bsz, 1, -1).to(dtype)).reshape(bsz, -1)
-        graph.codes[:, 0] = 0
-        graph.codes[:bsz, 0] = layer0_code.reshape(bsz).to(dtype=torch.long)
-        if padded != bsz:
-            graph.uniforms[bsz:].fill_(0.5)
-        return graph.run(sample_uniforms)[:bsz].clone()
+        return graph.run_frame(layer0_code, layer0_embed, last_talker_hidden, sample_uniforms)
 
     def _setup_compile(self) -> None:
         if self._compiled_model_fwd is not None:
