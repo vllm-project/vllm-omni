@@ -158,10 +158,9 @@ def test_explicit_native_weight_format_overrides_diffusers_class_name(monkeypatc
     monkeypatch.setattr(h3, "RowParallelLinear", _FakeLinear)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
-    model = h3.MiniMaxH3DiTModel(
-        _small_od_config(class_name="MiniMaxH3Transformer3DModel"),
-        diffusers_weights=False,
-    )
+    config = _small_od_config(class_name="MiniMaxH3Transformer3DModel")
+    config.cache_config = {"minimax_h3_adaln_cache": False}
+    model = h3.MiniMaxH3DiTModel(config, diffusers_weights=False)
 
     assert model._diffusers_weights is False
 
