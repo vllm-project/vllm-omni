@@ -1,0 +1,81 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vLive practice page</title>
+    <link rel="icon" href="data:," />
+    <style>
+      body {
+        margin: 0 auto;
+        max-width: 760px;
+        padding: 20px;
+        font: 1.6rem/1.4 system-ui, sans-serif;
+      }
+      h1 {
+        margin: 0 0 12px;
+        font-size: 2.2rem;
+      }
+      form {
+        display: grid;
+        gap: 18px;
+      }
+      fieldset {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+        margin: 0;
+        padding: 0;
+        border: 0;
+      }
+      button,
+      input {
+        padding: 10px 18px;
+        border: 2px solid #8c929e;
+        border-radius: 8px;
+        background: #fff;
+        color: #1e222a;
+        font: inherit;
+      }
+      input {
+        flex: 1;
+        min-width: 0;
+      }
+      input:focus {
+        border-color: #285ae6;
+        outline: 3px solid #285ae6;
+      }
+      button[aria-pressed='true'] {
+        background: #285ae6;
+        color: #fff;
+      }
+      ul {
+        min-height: 1.4em;
+        margin: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Picnic plan</h1>
+    <form>
+      <fieldset aria-label="Day">
+        <button type="button" aria-pressed="false">Friday</button>
+        <button type="button" aria-pressed="false">Saturday</button>
+        <button type="button" aria-pressed="false">Sunday</button>
+      </fieldset>
+      <fieldset>
+        <input id="food" aria-label="Food to bring" placeholder="Food to bring" autocomplete="off" />
+        <button id="add" type="button">Add</button>
+      </fieldset>
+      <ul id="list" aria-label="Food"></ul>
+      <fieldset>
+        <button type="submit">Send</button>
+        <button id="delete" type="button">Delete plan</button>
+      </fieldset>
+      <output id="result"></output>
+    </form>
+    <script type="module" src="practice.mjs"></script>
+  </body>
+</html>

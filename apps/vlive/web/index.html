@@ -1,0 +1,170 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vLive browser demo</title>
+    <link rel="icon" href="data:," />
+    <style>
+      body { margin: 0 auto; max-width: 1120px; padding: 20px 24px; }
+      .studio-topbar, .studio-brand { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      h1 { margin: 0; font-size: 1.15rem; }
+      .studio-subhint { margin: 2px 0 16px; }
+      main { display: grid; grid-template-columns: minmax(0, 640px) minmax(260px, 1fr); gap: 20px; align-items: start; }
+      #stage, #studio-column { min-width: 0; }
+      #view { position: relative; line-height: 0; }
+      canvas { display: block; width: 100%; border: 0; padding: 0; }
+      #marker { position: absolute; width: 22px; height: 22px; translate: -50% -50%; pointer-events: none; }
+      #words:empty, #log:empty, [hidden] { display: none; }
+      @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+    </style>
+    <link rel="stylesheet" href="studio.css" />
+  </head>
+  <body>
+    <header class="studio-topbar">
+      <div class="studio-brand">
+        <h1>vLive</h1>
+        <span id="studio-model-pill" class="model-pill">
+          <span class="model-dot" aria-hidden="true"></span>
+          <span id="studio-model-name">Qwen3-Omni-30B</span>
+        </span>
+      </div>
+      <button id="setup-toggle" class="icon-btn" type="button" aria-label="Setup" title="Quick Setup">⚙</button>
+    </header>
+    <p class="studio-subhint"><span id="hint"></span> Stop or Esc ends the model's control at once.</p>
+    <main>
+      <div id="stage">
+        <div id="view">
+          <canvas id="screen" role="img"></canvas>
+          <span id="marker" hidden></span>
+        </div>
+      </div>
+
+      <div id="studio-column">
+        <form id="controls">
+          <div id="hero-card" class="hero-card">
+            <div class="hero-head">
+              <div id="voice-orb" class="voice-orb" data-state="idle" aria-hidden="true">
+                <span class="orb-core"></span>
+              </div>
+              <div id="status" role="status" tabindex="-1">Ready</div>
+            </div>
+            <div class="hero-actions">
+              <button id="start">Start</button>
+              <button id="stop" type="button" disabled>Stop</button>
+              <button id="download" type="button" disabled>Save trace</button>
+            </div>
+            <div id="mic-controls">
+              <select id="mic-mode" autocomplete="off" aria-label="Microphone mode">
+                <option value="open">Open mic</option>
+                <option value="ptt">Push-to-talk (hold button or Space)</option>
+                <option value="patient">Patient pause (+750 ms)</option>
+              </select>
+              <button id="ptt-talk" type="button">Hold to talk</button>
+              <button id="enroll-voice" type="button">Enroll voice (3s)</button>
+            </div>
+          </div>
+
+          <p id="words" aria-live="polite"></p>
+
+          <div id="pulse-strip" class="pulse-strip">
+            <div class="pulse-items">
+              <span id="pulse-mic" class="pulse-item" data-active="false"><span class="pulse-dot"></span>Mic</span>
+              <span id="pulse-screen" class="pulse-item" data-active="false"><span class="pulse-dot"></span>Screen</span>
+              <span id="pulse-act" class="pulse-item" data-active="false"><span class="pulse-dot"></span>Act</span>
+              <span id="pulse-voice" class="pulse-item" data-active="false"><span class="pulse-dot"></span>Voice</span>
+            </div>
+            <span id="pulse-latency" class="latency-badge">—</span>
+          </div>
+
+          <div id="activity-card" class="activity-box">
+            <p id="log-empty">Actions and answers appear here</p>
+            <ul id="log" aria-label="Actions and messages"></ul>
+          </div>
+
+          <details id="settings-drawer" class="setup-drawer" open>
+            <summary id="settings-summary">Quick Setup</summary>
+            <div id="topology-box">
+              <label for="topology-spec">Model graph topology (optional JSON or role spec)</label>
+              <input id="topology-spec" autocomplete="off" placeholder="single (or JSON / grounder:http://...)" />
+            </div>
+            <fieldset id="settings">
+              <!-- 1. Task & task-specific controls -->
+              <label for="task">Task</label>
+              <select id="task" autocomplete="off">
+                <option value="squares">Moving squares</option>
+                <option value="form">Order form</option>
+                <option value="computer">Pretend computer</option>
+              </select>
+              <div id="state-ledger-box">
+                <label><input id="stateLedger" type="checkbox" autocomplete="off" aria-describedby="state-ledger-hint" /> Turn state ledger (multi-step memory)</label>
+                <small id="state-ledger-hint">Tracks confirmed page changes within the current turn once two or more edits have run.</small>
+              </div>
+              <div id="pacing">
+                <label for="pace">How soon it begins</label>
+                <select id="pace" autocomplete="off" aria-describedby="pace-hint">
+                  <option value="normal">Normal</option>
+                  <option value="automatic">Automatic (experimental)</option>
+                </select>
+                <small id="pace-hint">Automatic waits longer when a sentence sounds unfinished, but it can click before you change your mind.</small>
+              </div>
+              <div id="fixes-box" hidden>
+                <label for="fixes-spec">Help switches override (optional)</label>
+                <input id="fixes-spec" type="text" placeholder="+terse,-strictSend" autocomplete="off" />
+              </div>
+              <!-- (end of task controls) -->
+
+              <!-- 2. Speech, dictation & spoken-name controls -->
+              <div id="dictating">
+                <label><input id="dictation" type="checkbox" autocomplete="off" aria-describedby="dictation-hint" /> Dictation (experimental)</label>
+                <small id="dictation-hint">After “start dictation” every sentence is typed where the cursor is, until you say “stop dictation”.</small>
+              </div>
+              <label for="names">Names that may come up, with commas between them</label>
+              <input id="names" autocomplete="off" />
+              <div id="voice">
+                <label><input id="readAloud" type="checkbox" autocomplete="off" aria-describedby="voice-hint" /> Read aloud (experimental)</label>
+                <label><input id="talkFreely" type="checkbox" autocomplete="off" aria-describedby="voice-hint" /> Talk freely (experimental)</label>
+                <small id="voice-hint">Read aloud says what the page does and asks, word for word. Talk freely chats about it, checked against the page's record.</small>
+              </div>
+              <!-- (end of speech & dictation controls) -->
+
+              <!-- 3. Server endpoint -->
+              <label for="server">vLLM-Omni server</label>
+              <input
+                id="server"
+                type="url"
+                title="Start with ws://, wss://, http://, or https://"
+                value="ws://localhost:8091"
+                required
+              />
+              <label for="worker-server">Worker server (optional; blank uses the same server)</label>
+              <input id="worker-server" type="url" placeholder="http://localhost:8092" />
+              <label for="worker-model">Worker model (optional; blank uses the same model)</label>
+              <input id="worker-model" placeholder="Qwen/Qwen3.8-27B" />
+              <label for="worker-adapter">Worker adapter (optional; blank uses active adapter)</label>
+              <input id="worker-adapter" placeholder="optional adapter id" />
+              <!-- (end of server endpoint) -->
+
+              <!-- 4. Model selection -->
+              <label for="model">Model</label>
+              <input id="model" value="Qwen/Qwen3-Omni-30B-A3B-Instruct" required />
+              <!-- (end of model selection) -->
+              <label for="phrasebook">Model adapter</label>
+              <select id="phrasebook" autocomplete="off"></select>
+              <label><input id="bare" type="checkbox" autocomplete="off" /> Bare model (all page helps off)</label>
+            </fieldset>
+          </details>
+        </form>
+
+        <form id="typing" hidden>
+          <label for="typed">Or type the job here and press Enter</label>
+          <input id="typed" autocomplete="off" required />
+        </form>
+      </div>
+    </main>
+    <script type="module" src="main.mjs"></script>
+    <script type="module" src="studio_ui.mjs"></script>
+  </body>
+</html>
