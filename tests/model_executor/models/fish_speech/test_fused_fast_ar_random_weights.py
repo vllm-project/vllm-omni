@@ -110,15 +110,20 @@ def test_draws_follow_the_exact_probabilities(fast_ar, top_k, top_p):
     assert torch.equal(next_rows, fused.embed[codes[:, 1]])
 
 
-@torch.inference_mode()
-def test_talker_mtp_returns_and_embeds_the_fused_codes(fast_ar):
-    """Called as the runner calls it for Fish: every sampling value is None, so 0.8 / 30 / 0.9 applies."""
+def _talker(fast_ar):
     model = object.__new__(FishSpeechSlowARForConditionalGeneration)
     nn.Module.__init__(model)
     model._semantic_begin_id, model._semantic_end_id = 1000, 5095
     model._codebook_size, model._num_codebooks = 4096, 10
     model.codebook_embeddings = nn.Embedding(10 * 4096, 96, device=DEV, dtype=torch.bfloat16)
     model.fast_ar = fast_ar
+    return model
+
+
+@torch.inference_mode()
+def test_talker_mtp_returns_and_embeds_the_fused_codes(fast_ar):
+    """Called as the runner calls it for Fish: every sampling value is None, so 0.8 / 30 / 0.9 applies."""
+    model = _talker(fast_ar)
     hid, sem, _ = _inputs(MAX_BATCH, seed=41)
     embeds = _inputs(MAX_BATCH, seed=42)[0]
     token_ids = sem + 1000
@@ -167,16 +172,29 @@ def test_captured_graph_uses_reloaded_weights(fast_ar):
 
 
 def test_seeded_rows_do_not_depend_on_their_batch(fast_ar, monkeypatch):
-    """In batch invariant mode a seed gives the same codes alone and in a batch."""
+    """In batch invariant mode a seed gives the same frames alone, at any place of a batch and after others left it."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    hid, sem, _ = _inputs(MAX_BATCH, seed=51)
+    everyone = list(range(MAX_BATCH))
+    frames = [(everyone, 51), (everyone[::-1], 52), (everyone[1::2], 53)]
 
     def seeded():
-        return [torch.Generator(device=DEV).manual_seed(seed) for seed in range(MAX_BATCH)]
+        return [torch.Generator(device=DEV).manual_seed(seed) for seed in everyone]
 
-    together = fast_ar(hid, sem + 1000, generators=seeded(), **SAMPLING)
-    alone = [
-        fast_ar(hid[row : row + 1], sem[row : row + 1] + 1000, generator=generator, **SAMPLING)
-        for row, generator in enumerate(seeded())
-    ]
-    assert torch.equal(together, torch.cat(alone))
+    together, alone = seeded(), seeded()
+    for rows, seed in frames:
+        hid, sem, _ = _inputs(MAX_BATCH, seed=seed)
+        batch = fast_ar(hid[rows], sem[rows] + 1000, generators=[together[row] for row in rows], **SAMPLING)
+        single = [fast_ar(hid[[row]], sem[[row]] + 1000, generator=alone[row], **SAMPLING) for row in rows]
+        assert torch.equal(batch, torch.cat(single))
+
+
+@torch.inference_mode()
+def test_talker_mtp_takes_one_generator_per_row(fast_ar):
+    """The runner then keeps seeded requests in one call, instead of one call for each."""
+    model = _talker(fast_ar)
+    assert model.mtp_accepts_per_row_generators
+    hid, sem, _ = _inputs(2, seed=61)
+    generators = [torch.Generator(device=DEV).manual_seed(seed) for seed in (3, 4)]
+    _, codes = model.talker_mtp(sem + 1000, hid, hid, hid, generators=generators)
+    generators = [torch.Generator(device=DEV).manual_seed(seed) for seed in (3, 4)]
+    assert torch.equal(codes, fast_ar._fused.run(hid, sem, generator=generators, **SAMPLING))
