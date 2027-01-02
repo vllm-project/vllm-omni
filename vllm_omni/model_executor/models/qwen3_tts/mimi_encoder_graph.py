@@ -12,6 +12,8 @@ import torch.nn as nn
 from transformers.models.mimi.modeling_mimi import MimiConv1d
 from vllm.logger import init_logger
 
+from vllm_omni.platforms import current_omni_platform
+
 from .reference_encoder_graph import CapturedBucket, CUDAEncoderGraphRunner
 
 logger = init_logger(__name__)
@@ -147,7 +149,7 @@ class CUDAMimiEncoderGraphRunner(CUDAEncoderGraphRunner):
                             )
                         torch.accelerator.synchronize(self.device)
                         graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph, pool=pool):
+                        with current_omni_platform.guarded_graph_capture(graph, pool=pool):
                             out = self.encoder.encode(
                                 input_values=static_in,
                                 num_quantizers=self.num_quantizers,

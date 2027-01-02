@@ -17,6 +17,8 @@ from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
 
 
@@ -361,7 +363,7 @@ class CUDAGraphDecoderWrapper:
 
         graph = CUDAGraph()
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()):
                 static_output = self.decoder(static_input)
 
         self.graphs[key] = graph
@@ -381,7 +383,7 @@ class CUDAGraphDecoderWrapper:
 
         graph = CUDAGraph()
         with torch.inference_mode():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()):
                 static_output = self._compiled_decoder(static_input)
 
         self._compiled_graphs[key] = graph

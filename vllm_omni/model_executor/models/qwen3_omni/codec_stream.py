@@ -17,6 +17,8 @@ import torch.nn.functional as F
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import apply_rotary_pos_emb
 from vllm.logger import init_logger
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
 
 
@@ -170,7 +172,7 @@ class CodecStream:
                 with search:
                     self.decode(model, codes, slots, starts, cold)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool):
+                with current_omni_platform.guarded_graph_capture(graph, pool=pool):
                     out = self.decode(model, codes, slots, starts, cold)
                 self.graphs[cold, n] = Replay(graph, codes, slots, starts, out)
         logger.info("Code2Wav incremental codec ready: %d slots, %d graphs", self.capacity, len(self.graphs))
