@@ -105,11 +105,12 @@ before any capture or runtime-setting change. Eager/graph-disable overrides take
 precedence. Set environment variables before starting the worker; changing them
 after the NPU runtime has initialized is unsupported.
 
-During each forward, the graph adapter disables NPU internal formats and JIT
-compilation for the worker, including the DiT. It restores their previous effective
-values on return or exception, including when determinism is opted out. Adapter
-setup does not change these process-wide settings, so failed initialization and
-inline engine teardown leave no adapter-owned global setting behind.
+The graph adapter disables NPU internal formats and JIT compilation during
+`vae.decode_latent` and, for a reduced-precision encoder, `vae.encode_image_latent`.
+The DiT keeps its normal runtime settings unless `npu_disable_internal_format`
+or `npu_disable_jit_compile` explicitly requests a forward-wide override.
+Each setting is restored on return or exception, including when determinism
+is opted out. Adapter setup does not change these process-wide settings.
 
 To isolate VAE graph replay, set `npu_disable_internal_format=true` and
 `npu_disable_jit_compile=true` in **both** runs. This keeps the DiT weight

@@ -29,6 +29,12 @@ class FakeVAE(torch.nn.Module):
     def prepare_decoder_weights(self, dtype):
         pass
 
+    def decode_latent(self, value, **kwargs):
+        return value
+
+    def encode_image_latent(self, value, **kwargs):
+        return value
+
 
 def setup_adapter(monkeypatch, batch):
     monkeypatch.setattr(adapter.NPUExactGraphRunner, "is_supported", lambda: True)

@@ -228,16 +228,22 @@ belong to the VAE instance, and weight relocation invalidates its captures.
 User configuration and precision limits are documented in the
 [Ascend image guide](../../user_guide/diffusion/minimax_h3_image_npu.md).
 
-H3 deterministic execution defaults on and restores the caller's enabled and
-warn-only modes when forward returns or raises. NPU internal formats and JIT
-compilation are disabled for graph-enabled forwards and restored on exit as well;
-setup does not modify them. `npu_disable_internal_format` and
-`npu_disable_jit_compile` independently apply the same forward-scoped settings to
-graph-off controls. Both options default to false. All three settings apply to the
-worker's full forward, including the DiT; runtime controls also work with
-determinism disabled. This preserves caller settings after failed initialization
-and inline engine teardown. Graph replica outputs are copied on the producer
-stream before reuse, then joined to the consumer stream.
+H3 deterministic execution defaults on. After each forward it restores both
+the caller's deterministic mode and the warn-only setting, even on failure.
+With tile graphs enabled, the adapter disables NPU internal formats and JIT
+compilation for `vae.decode_latent` and, when the encoder uses reduced precision,
+for `vae.encode_image_latent`. Direct calls to these methods use the same guard.
+The DiT keeps its worker settings by default.
+
+`npu_disable_internal_format` and `npu_disable_jit_compile` independently disable
+their respective settings for the entire forward, including the DiT. Both
+default to false and work with determinism disabled. When an outer forward
+already owns a setting, a nested VAE call leaves it untouched. This avoids
+restoring it prematurely if the native getter reports stale state.
+
+Setup validates the required VAE methods before installing any wrapper and
+leaves process settings unchanged. Graph replica outputs are copied on the
+producer stream before reuse, then joined to the consumer stream.
 
 AdaLN host staging defaults on only for the NPU H3 image pipeline when its
 projection cache is enabled, weights are unquantized and DiT offload/HSDP is

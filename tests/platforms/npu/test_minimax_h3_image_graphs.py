@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3.image_vae import MiniMaxH3ImageVAE
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
 from vllm_omni.platforms.npu.models import minimax_h3_image as adapter
 
@@ -38,6 +39,12 @@ class _VAE(torch.nn.Module):
 
     def _encode_moments(self, value):
         self.encode_batches.append(value.shape[0])
+        return value * 3
+
+    def decode_latent(self, value, **kwargs):
+        return value * 2
+
+    def encode_image_latent(self, value, **kwargs):
         return value * 3
 
 
@@ -360,7 +367,7 @@ def test_invalid_configuration_does_not_mutate_model_or_runtime(graph_runtime, s
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("graphs", [False, True])
 def test_forward_restores_npu_runtime_settings(graph_runtime, monkeypatch, internal_format, jit_compile, fail, graphs):
-    """Exercise the actual forward boundary, including graph-off matching controls."""
+    """Explicit flags scope to model.forward; VAE graphs scope strictly to VAE calls."""
     npu, _ = graph_runtime
     npu.config.allow_internal_format = internal_format
     jit = [jit_compile]
@@ -372,13 +379,25 @@ def test_forward_restores_npu_runtime_settings(graph_runtime, monkeypatch, inter
     model = _model()
 
     def forward(request):
+        if graphs:
+            assert npu.config.allow_internal_format == internal_format
+            assert jit[0] == jit_compile
+            return model.vae.decode_latent(request)
         assert not npu.config.allow_internal_format
         assert not jit[0]
         if fail:
             raise RuntimeError("request failure")
         return request
 
+    def decode_latent(latent):
+        assert not npu.config.allow_internal_format
+        assert not jit[0]
+        if fail:
+            raise RuntimeError("request failure")
+        return latent
+
     model.forward = forward
+    model.vae.decode_latent = decode_latent
     adapter.apply_minimax_h3_image_graphs(
         model,
         _config(
@@ -402,6 +421,179 @@ def test_forward_restores_npu_runtime_settings(graph_runtime, monkeypatch, inter
         npu.set_compile_mode.assert_not_called()
 
 
+def test_real_vae_validates_every_entrypoint_before_install(graph_runtime):
+    model = _model()
+    model.vae = MiniMaxH3ImageVAE.__new__(MiniMaxH3ImageVAE)
+    torch.nn.Module.__init__(model.vae)
+    original_forward = model.forward
+    original_decode = model.vae.decode_latent
+    original_encode = model.vae.encode_image_latent
+    config = _config(npu_vae_encoder_precision="fp16")
+    model.vae._encode_moments = None
+    with pytest.raises(TypeError, match="_encode_moments"):
+        adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.forward == original_forward
+    assert model.vae.decode_latent == original_decode
+    assert model.vae.encode_image_latent == original_encode
+
+    del model.vae._encode_moments
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.vae.decode_latent.__wrapped__ == original_decode
+    assert model.vae.encode_image_latent.__wrapped__ == original_encode
+    installed_forward = model.forward
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.forward == installed_forward
+
+
+@pytest.mark.parametrize("encoder_precision", ["fp32", "fp16"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_vae_graph_scopes_encode_and_preserves_dit_settings(graph_runtime, monkeypatch, encoder_precision, fail):
+    """VAE tile graphs keep internal format & JIT enabled during DiT forward."""
+    npu, _ = graph_runtime
+    npu.config.allow_internal_format = True
+    jit = [True]
+    npu.set_compile_mode.side_effect = lambda *, jit_compile: jit.__setitem__(0, jit_compile)
+    npu.is_jit_compile_false = lambda: not jit[0]
+    native = SimpleNamespace(_npu_getOption=lambda name: b"enable" if npu.config.allow_internal_format else b"disable")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(_C=native))
+    model = _model()
+    observed = {}
+
+    def encode_image_latent(image):
+        observed["encode_internal_format"] = npu.config.allow_internal_format
+        observed["encode_jit"] = jit[0]
+        if fail:
+            raise RuntimeError("encode failure")
+        return image
+
+    def forward(request):
+        observed["dit_internal_format"] = npu.config.allow_internal_format
+        observed["dit_jit"] = jit[0]
+        return model.vae.encode_image_latent(request)
+
+    model.vae.encode_image_latent = encode_image_latent
+    model.forward = forward
+    adapter.apply_minimax_h3_image_graphs(
+        model,
+        _config(
+            npu_vae_tile_graph=True,
+            npu_vae_encoder_precision=encoder_precision,
+            npu_deterministic=False,
+        ),
+    )
+    if fail:
+        with pytest.raises(RuntimeError, match="encode failure"):
+            model(torch.tensor([1]))
+    else:
+        assert model(torch.tensor([1])).item() == 1
+
+    assert observed["dit_internal_format"] is True
+    assert observed["dit_jit"] is True
+    expected_in_encode = encoder_precision == "fp32"
+    assert observed["encode_internal_format"] is expected_in_encode
+    assert observed["encode_jit"] is expected_in_encode
+    assert npu.config.allow_internal_format is True
+    assert jit[0] is True
+
+
+def test_default_config_keeps_dit_settings_with_determinism_and_scopes_vae(graph_runtime, monkeypatch):
+    """Default config combines forward-scoped determinism with VAE-scoped graph disables."""
+    npu, _ = graph_runtime
+    npu.config.allow_internal_format = True
+    jit = [True]
+    npu.set_compile_mode.side_effect = lambda *, jit_compile: jit.__setitem__(0, jit_compile)
+    npu.is_jit_compile_false = lambda: not jit[0]
+    native = SimpleNamespace(_npu_getOption=lambda name: b"enable" if npu.config.allow_internal_format else b"disable")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(_C=native))
+    model = _model()
+    observed = {}
+
+    def decode_latent(latent):
+        observed["vae_deterministic"] = torch.are_deterministic_algorithms_enabled()
+        observed["vae_internal_format"] = npu.config.allow_internal_format
+        observed["vae_jit"] = jit[0]
+        return latent
+
+    def forward(request):
+        observed["dit_deterministic"] = torch.are_deterministic_algorithms_enabled()
+        observed["dit_internal_format"] = npu.config.allow_internal_format
+        observed["dit_jit"] = jit[0]
+        return model.vae.decode_latent(request)
+
+    model.vae.decode_latent = decode_latent
+    model.forward = forward
+    initial_det = torch.are_deterministic_algorithms_enabled()
+    initial_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(False)
+        adapter.apply_minimax_h3_image_graphs(model, _config())
+        assert model(torch.tensor([7])).item() == 7
+        assert observed == {
+            "dit_deterministic": True,
+            "dit_internal_format": True,
+            "dit_jit": True,
+            "vae_deterministic": True,
+            "vae_internal_format": False,
+            "vae_jit": False,
+        }
+        assert npu.config.allow_internal_format is True
+        assert jit[0] is True
+        assert torch.are_deterministic_algorithms_enabled() is False
+    finally:
+        torch.use_deterministic_algorithms(initial_det, warn_only=initial_warn)
+
+
+def test_stale_native_getter_cannot_undo_explicit_forward_settings(graph_runtime, monkeypatch):
+    """Exiting VAE calls must not re-enable explicit forward-scoped disables before DiT completes."""
+    npu, _ = graph_runtime
+    npu.config.allow_internal_format = True
+    jit = [True]
+    npu.set_compile_mode.side_effect = lambda *, jit_compile: jit.__setitem__(0, jit_compile)
+    npu.is_jit_compile_false = lambda: not jit[0]
+    native = SimpleNamespace(_npu_getOption=lambda name: b"enable")
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(_C=native))
+    model = _model()
+    stages = []
+
+    def encode_image_latent(image):
+        stages.append(("encode", npu.config.allow_internal_format, jit[0]))
+        return image
+
+    def decode_latent(latent):
+        stages.append(("decode", npu.config.allow_internal_format, jit[0]))
+        return latent
+
+    def forward(request):
+        encoded = model.vae.encode_image_latent(request)
+        stages.append(("dit_after_encode", npu.config.allow_internal_format, jit[0]))
+        decoded = model.vae.decode_latent(encoded)
+        stages.append(("post_decode", npu.config.allow_internal_format, jit[0]))
+        return decoded
+
+    model.vae.encode_image_latent = encode_image_latent
+    model.vae.decode_latent = decode_latent
+    model.forward = forward
+    adapter.apply_minimax_h3_image_graphs(
+        model,
+        _config(
+            npu_vae_tile_graph=True,
+            npu_vae_encoder_precision="fp16",
+            npu_disable_internal_format=True,
+            npu_disable_jit_compile=True,
+            npu_deterministic=False,
+        ),
+    )
+    assert model(torch.tensor([3])).item() == 3
+    assert stages == [
+        ("encode", False, False),
+        ("dit_after_encode", False, False),
+        ("decode", False, False),
+        ("post_decode", False, False),
+    ]
+    assert npu.config.allow_internal_format is True
+    assert jit[0] is True
+
+
 @pytest.mark.parametrize("eager", [False, True])
 def test_eager_override_precedes_environment_rejection(graph_runtime, monkeypatch, eager):
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "2")
@@ -414,8 +606,9 @@ def test_eager_override_precedes_environment_rejection(graph_runtime, monkeypatc
     assert model.vae._decode_tile == original_decoder
 
 
-def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkeypatch):
-    """A setter can fail after changing state, before the model is called."""
+@pytest.mark.parametrize("scope", ["forward", "vae_decode"])
+def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkeypatch, scope):
+    """A setter can fail after changing state, before the wrapped call runs."""
     npu, _ = graph_runtime
     jit = [True]
     npu.is_jit_compile_false = lambda: not jit[0]
@@ -431,9 +624,16 @@ def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkey
     model = _model()
     initial = torch.are_deterministic_algorithms_enabled()
     initial_warn = torch.is_deterministic_algorithms_warn_only_enabled()
-    adapter.apply_minimax_h3_image_graphs(model, _config())
-    with pytest.raises(RuntimeError, match="JIT setter failed"):
-        model(torch.tensor([1]))
+    if scope == "forward":
+        adapter.apply_minimax_h3_image_graphs(
+            model, _config(npu_disable_internal_format=True, npu_disable_jit_compile=True)
+        )
+        with pytest.raises(RuntimeError, match="JIT setter failed"):
+            model(torch.tensor([1]))
+    else:
+        adapter.apply_minimax_h3_image_graphs(model, _config())
+        with pytest.raises(RuntimeError, match="JIT setter failed"):
+            model.vae.decode_latent(torch.tensor([1]))
     assert jit[0]
     assert npu.config.allow_internal_format
     assert torch.are_deterministic_algorithms_enabled() == initial

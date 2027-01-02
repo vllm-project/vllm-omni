@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack
+from contextvars import ContextVar
+from functools import wraps
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -82,7 +84,19 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
-    if deterministic or enabled or disable_internal_format or disable_jit_compile:
+    if enabled:
+        vae = model.vae
+        if getattr(vae, "_h3_npu_tile_graph_installed", False):
+            return
+        required = ["decode_latent", "_decode_tile", "prepare_decoder_weights"]
+        if encoder_precision != "fp32":
+            required.extend(("encode_image_latent", "_encode_moments"))
+        for name in required:
+            if not callable(getattr(vae, name, None)):
+                raise TypeError(f"{type(vae).__name__}.{name} must be callable")
+
+    in_forward = ContextVar("h3_image_forward", default=False)
+    if deterministic or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
 
         def runtime_forward(module: nn.Module, request: DiffusionRequestBatch) -> DiffusionOutput:
@@ -95,18 +109,35 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
                 with npu_runtime_settings(
-                    disable_internal_format=enabled or disable_internal_format,
-                    disable_jit_compile=enabled or disable_jit_compile,
+                    disable_internal_format=disable_internal_format,
+                    disable_jit_compile=disable_jit_compile,
                 ):
-                    return original_forward(request)
+                    token = in_forward.set(True)
+                    try:
+                        return original_forward(request)
+                    finally:
+                        in_forward.reset(token)
 
         model.forward = MethodType(runtime_forward, model)
     if not enabled:
         return
     vae = model.vae
-    if getattr(vae, "_h3_npu_tile_graph_installed", False):
-        return
+
+    def scope_vae_call(original):
+        @wraps(original)
+        def scoped(*args, **kwargs):
+            nested = in_forward.get()
+            with npu_runtime_settings(
+                disable_internal_format=not (nested and disable_internal_format),
+                disable_jit_compile=not (nested and disable_jit_compile),
+            ):
+                return original(*args, **kwargs)
+
+        return scoped
+
+    vae.decode_latent = scope_vae_call(vae.decode_latent)
     if encoder_precision != "fp32":
+        vae.encode_image_latent = scope_vae_call(vae.encode_image_latent)
         encoder_dtype = torch.float16 if encoder_precision == "fp16" else torch.bfloat16
         encoder_runner = None
         encoder_signature = None
