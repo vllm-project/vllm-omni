@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+import weakref
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +31,9 @@ from safetensors.torch import load_file
 from torch import nn
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 MINIMAX_H3_IMAGE_VAE_RATIO = 16
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -344,12 +348,37 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
 
 
 def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
-    last_row, last_col = len(rows) - 1, len(rows[0]) - 1
+    ny, nx = len(rows), len(rows[0])
+    first = rows[0][0]
+    if ny * nx == 1:
+        return first
+    if all(tile.shape == first.shape for row in rows for tile in row):
+        th, tw = first.shape[-2:]
+        orig = torch.stack([tile for row in rows for tile in row]).view(ny, nx, *first.shape)
+        grid = orig.clone()
+        # The release blends vertically before horizontally, each against the unblended neighbor.
+        for i, raw_oy in enumerate(y_overlap, start=1):
+            oy = min(th, raw_oy)
+            if oy > 0:
+                pos = torch.arange(oy, device=first.device, dtype=first.dtype).view(-1, 1)
+                grid[i, :, ..., :oy, :] = orig[i - 1, :, ..., th - oy :, :] * (1 - pos / oy) + orig[
+                    i, :, ..., :oy, :
+                ] * (pos / oy)
+        for j, raw_ox in enumerate(x_overlap, start=1):
+            ox = min(tw, raw_ox)
+            if ox > 0:
+                pos = torch.arange(ox, device=first.device, dtype=first.dtype)
+                grid[:, j, ..., :, :ox] = orig[:, j - 1, ..., :, tw - ox :] * (1 - pos / ox) + grid[
+                    :, j, ..., :, :ox
+                ] * (pos / ox)
+        cols = torch.cat([grid[i, :, ..., : th - (y_overlap[i] if i < ny - 1 else 0), :] for i in range(ny)], dim=-2)
+        return torch.cat([cols[j, ..., :, : tw - (x_overlap[j] if j < nx - 1 else 0)] for j in range(nx)], dim=-1)
+
+    last_row, last_col = ny - 1, nx - 1
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
     width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
-    output = rows[0][0].new_empty((*rows[0][0].shape[:-2], height, width))
+    output = first.new_empty((*first.shape[:-2], height, width))
     y_offset = 0
-    # The release blends vertically before horizontally.
     for i, row in enumerate(rows):
         row_height = row[0].shape[-2] - (y_overlap[i] if i < last_row else 0)
         x_offset = 0
@@ -378,6 +407,7 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__()
+        self.assemble_tiles = _assemble_tiles
         if config.get("_class_name") != "MiniMaxH3ImageVAE" or not config.get("vit_decoder_2d"):
             raise ValueError("expected a MiniMaxH3ImageVAE config with vit_decoder_2d=true")
         channels = int(config["latent_channels"])
@@ -389,6 +419,8 @@ class MiniMaxH3ImageVAE(nn.Module):
         self.latent_channels = channels
         self.encoder_tiling = bool(config.get("vae_encoder_tiling", 1))
         self.decoder_tiling = bool(config.get("vae_decoder_tiling", 1))
+        self.decode_tile_batch_size = 1
+        self.tile_error_group: dist.ProcessGroup | None = None
         self.tile_size = int(config.get("vae_tile_size", 256))
         self.tile_overlap_min = int(config.get("vae_tile_overlap_min", 64))
         self.encoder = _EncoderFCN3d(channels)
@@ -426,12 +458,21 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     # -- encode -------------------------------------------------------------
 
-    def _tiled(self, x: torch.Tensor, fn, *, latent_in: bool, group: Any = None) -> torch.Tensor:
+    def _tiled(
+        self,
+        x: torch.Tensor,
+        fn,
+        *,
+        latent_in: bool,
+        group: Any = None,
+        tile_batch_size: int = 1,
+        rank0_only: bool = False,
+    ) -> torch.Tensor | None:
         """Run ``fn`` over the released tile grid and blend the results.
 
-        With a process group of several ranks, tiles are assigned round-robin
-        and gathered: each tile still runs alone with the same kernels, so the
-        blended output is identical to the single-rank result.
+        With a process group of several ranks, tiles are distributed across
+        ranks and gathered. When ``rank0_only`` is true, only rank 0 gathers
+        and blends the tiles; non-zero ranks return ``None``.
         """
         ratio = MINIMAX_H3_IMAGE_VAE_RATIO
         scale = ratio if latent_in else 1
@@ -443,12 +484,22 @@ class MiniMaxH3ImageVAE(nn.Module):
             for top, tile_h in zip(y_idx, y_len)
             for left, tile_w in zip(x_idx, x_len)
         ]
-        outputs = _run_tiles(tiles, fn, group)
+        outputs = _run_tiles(
+            tiles,
+            fn,
+            group,
+            tile_batch_size=tile_batch_size,
+            error_group=self.tile_error_group,
+            rank0_only=rank0_only,
+        )
+        if outputs is None:
+            return None
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
-        if latent_in:
-            return _assemble_tiles(rows, y_overlap, x_overlap)
-        return _assemble_tiles(rows, [o // ratio for o in y_overlap], [o // ratio for o in x_overlap])
+        if not latent_in:
+            y_overlap = [overlap // ratio for overlap in y_overlap]
+            x_overlap = [overlap // ratio for overlap in x_overlap]
+        return self.assemble_tiles(rows, y_overlap, x_overlap)
 
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:
         return self.quant_conv(self.encoder(x))
@@ -503,29 +554,51 @@ class MiniMaxH3ImageVAE(nn.Module):
                 if id(t) not in rope_buffers
             ) or any(m.inv_freq.dtype != torch.float32 for m in ropes)
             if stale:
+                self.release_cuda_graphs()
                 module.to(dtype)
                 for m in ropes:
                     m.restore_fp32_inv_freq()
-                self._decode_graphs = None
+
+    def release_cuda_graphs(self) -> None:
+        """Reset and drop cached single-tile decode CUDA graphs outside capture."""
+        graphs = getattr(self, "_decode_graphs", None)
+        self._decode_graphs = None
+        if graphs is not None:
+            clear = getattr(graphs, "clear", None)
+            if callable(clear):
+                clear()
 
     @torch.inference_mode()
-    def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:
+    def decode_latent(
+        self,
+        latent: torch.Tensor,
+        *,
+        group: Any = None,
+        use_cuda_graph: bool = False,
+        rank0_only: bool = False,
+    ) -> torch.Tensor | None:
         """Normalized ``[B, C, 1, h, w]`` latents to ``[B, 3, 16h, 16w]`` pixels in [0, 1].
 
-        ``group`` spreads the tiles over its ranks (every rank returns the full
-        image, decoded from the first rank's latent). ``use_cuda_graph`` replays
+        ``group`` spreads the tiles over its ranks (decoded from the first
+        rank's latent). By default every rank gathers and returns the full
+        image; when ``rank0_only`` is true with a multi-rank group, non-zero
+        ranks stream any decoded tiles directly to rank 0 (when tiled) and
+        return ``None`` without assembling or postprocessing pixels.
+        ``use_cuda_graph`` replays
         one captured graph per tile shape; the kernels are those of the eager
         single-tile decode, so the output is unchanged.
         """
         raw = latent.to(device=self.device, dtype=torch.float32)
         raw = raw * self.latents_std.to(raw.device) + self.latents_mean.to(raw.device)
-        if _group_world(group)[0] > 1:
+        world, rank = _group_world(group)
+        if world > 1:
             raw = raw.contiguous()
             dist.broadcast(raw, src=dist.get_global_rank(group, 0), group=group)
         self.prepare_decoder_weights(torch.bfloat16)
         decode_tile = self._decode_tile
         if (
-            use_cuda_graph
+            self.decode_tile_batch_size == 1
+            and use_cuda_graph
             and current_omni_platform.is_cuda_alike()
             and raw.device.type == current_omni_platform.device_type
         ):
@@ -534,9 +607,20 @@ class MiniMaxH3ImageVAE(nn.Module):
             decode_tile = self._decode_graphs
         with torch.autocast(device_type=raw.device.type, dtype=torch.bfloat16):
             if self.decoder_tiling:
-                decoded = self._tiled(raw, decode_tile, latent_in=True, group=group)
+                decoded = self._tiled(
+                    raw,
+                    decode_tile,
+                    latent_in=True,
+                    group=group,
+                    tile_batch_size=self.decode_tile_batch_size,
+                    rank0_only=rank0_only,
+                )
+            elif rank0_only and world > 1 and rank != 0:
+                return None
             else:
                 decoded = decode_tile(raw)
+            if decoded is None:
+                return None
             decoded = decoded.squeeze(2)
             pixels = decoded * self.pixel_std.to(decoded.dtype) + self.pixel_mean.to(decoded.dtype)
         return pixels.float().clamp_(0, 1)
@@ -548,21 +632,105 @@ def _group_world(group: Any) -> tuple[int, int]:
     return dist.get_world_size(group), dist.get_rank(group)
 
 
-def _run_tiles(tiles: list[torch.Tensor], fn, group: Any) -> list[torch.Tensor]:
-    """``[fn(tile) for tile in tiles]``, with tiles assigned round-robin over ``group``."""
+def _rank_tile_slice(n_tiles: int, world: int, rank: int) -> tuple[int, int]:
+    """Return balanced contiguous ``[start, end)`` tile indices for ``rank``."""
+    base, rem = divmod(n_tiles, world)
+    start = rank * base + min(rank, rem)
+    end = start + base + (1 if rank < rem else 0)
+    return start, end
+
+
+def _run_tiles(
+    tiles: list[torch.Tensor],
+    fn,
+    group: Any,
+    *,
+    tile_batch_size: int = 1,
+    error_group: dist.ProcessGroup | None = None,
+    rank0_only: bool = False,
+) -> list[torch.Tensor] | None:
+    """Execute and gather tiles in the original spatial order."""
     world, rank = _group_world(group)
-    if world == 1 or len(tiles) < world:
-        # Fewer tiles than ranks: every rank runs the whole grid locally.
-        return fn.map(tiles) if hasattr(fn, "map") else [fn(tile) for tile in tiles]
-    mine = [tiles[index] for index in range(rank, len(tiles), world)]
-    local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
-    shape, dtype = local[0].shape, local[0].dtype
-    if any(output.shape != shape or output.dtype != dtype for output in local):
-        raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
-    per_rank = -(-len(tiles) // world)
-    stacked = local[0].new_zeros((per_rank, *shape))
-    torch.stack(local, out=stacked[: len(local)])
-    gathered = stacked.new_empty((world * per_rank, *shape))
+    if rank0_only and world > 1:
+        if not tiles:
+            return None if rank != 0 else []
+        start, end = _rank_tile_slice(len(tiles), world, rank)
+        mine = tiles[start:end]
+        local_stage = (
+            sync_stage_errors(
+                "MiniMax H3 image VAE tiles",
+                error_group,
+                torch.zeros(1, dtype=torch.int32, device="cpu"),
+            )
+            if error_group is not None
+            else nullcontext()
+        )
+        gathered: torch.Tensor | None = None
+        send_buf: torch.Tensor | None = None
+        with local_stage:
+            if mine:
+                if tile_batch_size > 1:
+                    local = []
+                    for off in range(0, len(mine), tile_batch_size):
+                        batch = mine[off : off + tile_batch_size]
+                        decoded = fn(torch.cat(batch, dim=0))
+                        local.extend(decoded.split(batch[0].shape[0], dim=0))
+                else:
+                    local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
+                shape, dtype = local[0].shape, local[0].dtype
+                if any(output.shape != shape or output.dtype != dtype for output in local):
+                    raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+                if rank == 0:
+                    gathered = local[0].new_empty((len(tiles), *shape))
+                    torch.stack(local, out=gathered[: len(local)])
+                else:
+                    send_buf = torch.stack(local)
+
+        if rank == 0:
+            assert gathered is not None
+            p2p_ops = [
+                dist.P2POp(dist.irecv, gathered[p_start:p_end], dist.get_global_rank(group, peer), group)
+                for peer in range(1, world)
+                for p_start, p_end in (_rank_tile_slice(len(tiles), world, peer),)
+                if p_end > p_start
+            ]
+            if p2p_ops:
+                for req in dist.batch_isend_irecv(p2p_ops):
+                    req.wait()
+            return list(gathered.unbind(0))
+
+        if send_buf is not None:
+            p2p_ops = [dist.P2POp(dist.isend, send_buf, dist.get_global_rank(group, 0), group)]
+            for req in dist.batch_isend_irecv(p2p_ops):
+                req.wait()
+        return None
+
+    local_only = world == 1 or len(tiles) < world
+
+    mine = tiles if local_only else tiles[rank::world]
+    local_stage = (
+        sync_stage_errors("MiniMax H3 image VAE tiles", error_group, torch.zeros(1, dtype=torch.int32, device="cpu"))
+        if tile_batch_size > 1 and error_group is not None and world > 1
+        else nullcontext()
+    )
+    with local_stage:
+        if tile_batch_size > 1:
+            local = []
+            for start in range(0, len(mine), tile_batch_size):
+                batch = mine[start : start + tile_batch_size]
+                decoded = fn(torch.cat(batch, dim=0))
+                local.extend(decoded.split(batch[0].shape[0], dim=0))
+        else:
+            local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]
+        if local_only:
+            return local
+        shape, dtype = local[0].shape, local[0].dtype
+        if any(output.shape != shape or output.dtype != dtype for output in local):
+            raise ValueError("MiniMax H3 image VAE tiles must share one output shape")
+        per_rank = -(-len(tiles) // world)
+        stacked = local[0].new_zeros((per_rank, *shape))
+        torch.stack(local, out=stacked[: len(local)])
+        gathered = stacked.new_empty((world * per_rank, *shape))
     dist.all_gather_into_tensor(gathered, stacked, group=group)
     return [gathered[(index % world) * per_rank + index // world] for index in range(len(tiles))]
 
@@ -580,19 +748,44 @@ class _TileGraphs:
     # Concurrent replica replay can hang on ROCm (gfx950); one replica does not.
     replicas = 1 if torch.version.hip else 6
 
-    def __init__(self, fn, *, autocast_dtype: torch.dtype) -> None:
-        self.fn = fn
+    def __init__(self, fn: Callable[[torch.Tensor], torch.Tensor], *, autocast_dtype: torch.dtype) -> None:
+        self._fn_ref: weakref.WeakMethod[Callable[[torch.Tensor], torch.Tensor]] = weakref.WeakMethod(fn)
         self.autocast_dtype = autocast_dtype
         self.entries: dict[tuple, list[tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.cuda.Stream]]] = {}
 
+    @property
+    def fn(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Return the live decode callback or raise if its owner was collected."""
+        fn = self._fn_ref()
+        if fn is None:
+            raise RuntimeError("MiniMaxH3ImageVAE decode callback was collected before graph capture")
+        return fn
+
+    @staticmethod
+    def _reset_replicas(
+        replicas: list[tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.cuda.Stream]],
+    ) -> None:
+        for _, _, _, stream in replicas:
+            stream.synchronize()
+        for graph, _, _, _ in replicas:
+            graph.reset()
+
+    def clear(self) -> None:
+        """Reset and drop all captured CUDA graphs (call outside graph capture)."""
+        entries = list(self.entries.values())
+        self.entries.clear()
+        for replicas in entries:
+            self._reset_replicas(replicas)
+
     def _capture(self, z: torch.Tensor):
+        fn = self.fn
         static_in = z.clone()
         stream = torch.cuda.Stream(device=z.device)
         stream.wait_stream(torch.cuda.current_stream(z.device))
         with torch.cuda.stream(stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
             # Warm up outside the graph (lazy allocations, kernel selection).
             for _ in range(2):
-                self.fn(static_in)
+                fn(static_in)
         torch.cuda.current_stream(z.device).wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
         # Capture on the replica's own stream. torch.cuda.graph() otherwise
@@ -600,8 +793,12 @@ class _TileGraphs:
         # in that stream's cuBLAS workspace and race on it when replayed
         # concurrently in map() (nondeterministic pixels; NCCL hangs observed on
         # 4x RTX PRO 6000).
-        with torch.cuda.graph(graph, stream=stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
-            static_out = self.fn(static_in)
+        with (
+            pause_gc_during_capture(),
+            torch.cuda.graph(graph, stream=stream),
+            torch.autocast(z.device.type, dtype=self.autocast_dtype),
+        ):
+            static_out = fn(static_in)
         return graph, static_in, static_out, stream
 
     def _replicas(self, z: torch.Tensor, count: int):
@@ -609,7 +806,7 @@ class _TileGraphs:
         entries = self.entries.get(key)
         if entries is None:
             if len(self.entries) >= self.max_shapes:
-                self.entries.pop(next(iter(self.entries)))
+                self._reset_replicas(self.entries.pop(next(iter(self.entries))))
             entries = self.entries[key] = []
         while len(entries) < count:
             entries.append(self._capture(z))

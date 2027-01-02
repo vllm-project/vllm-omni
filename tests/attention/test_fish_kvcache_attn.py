@@ -265,9 +265,9 @@ def _vllm_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, dtype=
     # Source of truth for the paged KV cache layout the backend must unpack.
     # vLLM 0.29 removed AttentionBackend.get_kv_cache_shape; the per-layer shape
     # now comes from the spec, with the content dim expressed in bytes.
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, compute_layer_kv_cache_shape_bytes
+    from vllm.v1.kv_cache_interface import AttentionSpec, compute_layer_kv_cache_shape_bytes
 
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_size,

@@ -99,6 +99,11 @@ _requests_failed_family = Counter(
     "client_abort, client_disconnect, stage_error, and unknown.",
     labelnames=list(defs.FAILED_LABELS),
 )
+_watermark_requests_family = Counter(
+    defs.WATERMARK_REQUESTS,
+    "Finished requests by watermark status, for outputs watermarked after generation.",
+    labelnames=list(defs.WATERMARK_LABELS),
+)
 _kv_wait_s_family = Histogram(
     defs.KV_WAIT_S,
     "KV cache transfer wait time per request, sliced by connector backend.",
@@ -108,6 +113,22 @@ _kv_wait_s_family = Histogram(
 
 _duplex_families: tuple[Gauge, Counter] | None = None
 _duplex_families_lock = Lock()
+_idle_wake_wait_family: Histogram | None = None
+_idle_wake_wait_lock = Lock()
+
+
+def _idle_wake_wait_metric() -> Histogram:
+    """Register the opt-in idle wake-wait histogram only when emitted."""
+    global _idle_wake_wait_family
+    with _idle_wake_wait_lock:
+        if _idle_wake_wait_family is None:
+            _idle_wake_wait_family = Histogram(
+                defs.IDLE_WAKE_WAIT_S,
+                "Time a request waited at admission for automatic idle sleep/wake to finish, in seconds.",
+                labelnames=_labelnames,
+                buckets=defs.SECONDS_BUCKETS,
+            )
+        return _idle_wake_wait_family
 
 
 def _duplex_metric_families() -> tuple[Gauge, Counter]:
@@ -271,6 +292,25 @@ class OmniPrometheusMetrics:
             reason=reason or "unknown",
         ).inc()
 
+    def get_request_watermark_status_counter(self, modality: str, status: str) -> Counter | None:
+        """If logging stats, get the watermarking counter for a modality + status.
+
+        We also use this to initialize the watermarking counters to 0 at startup time.
+        """
+        if not self._log_stats:
+            return None
+        return _watermark_requests_family.labels(
+            model_name=self._model_name,
+            modality=modality,
+            status=status,
+        )
+
+    def count_request_watermark_status(self, modality: str, status: str) -> None:
+        """Count one finished request's watermark status for an output modality."""
+        counter = self.get_request_watermark_status_counter(modality, status)
+        if counter is not None:
+            counter.inc()
+
     def observe_kv_wait(self, connector_type: str, kv_wait_s: float) -> None:
         if not self._log_stats or kv_wait_s < 0:
             return
@@ -278,6 +318,11 @@ class OmniPrometheusMetrics:
             model_name=self._model_name,
             connector_type=connector_type or "unknown",
         ).observe(kv_wait_s)
+
+    def observe_idle_wake_wait(self, wait_s: float) -> None:
+        if not self._log_stats or wait_s < 0:
+            return
+        _idle_wake_wait_metric().labels(model_name=self._model_name).observe(wait_s)
 
 
 class OmniRequestCounter:

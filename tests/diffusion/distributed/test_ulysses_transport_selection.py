@@ -57,7 +57,7 @@ def probe(monkeypatch):
         monkeypatch.setattr(ulysses_transport, "_symmetric_memory_available", lambda: True)
         monkeypatch.setattr(ulysses_transport, "_GROUPS", {})
         monkeypatch.setattr(ulysses_transport, "_LOGGED", set())
-        messages = []
+        messages: list[str] = []
         monkeypatch.setattr(ulysses_transport.logger, "info", messages.append)
         options = dict(cuda_graphs=False, strict_pure=True) | select
         requested = options.pop("requested", "auto")
@@ -94,7 +94,12 @@ def _cpu(make):
         (4, {"requested": "copy_engine", "nvlink": False}, ValueError, None),
     ],
 )
-def test_select_transport(probe, world_size, settings, transport, log):
+def test_select_transport(probe, world_size, settings, transport, log, monkeypatch):
+    from vllm_omni.platforms import current_omni_platform
+
+    # These cases describe the CUDA transport: the overlap is ignored when auto resolves to nccl.
+    # On NPU that note is suppressed because the chunked HCCL overlap does run over nccl.
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     if transport is ValueError:
         with pytest.raises(ValueError, match="ulysses_a2a_backend='copy_engine' is not supported here"):
             probe(world_size, **settings)
@@ -113,10 +118,15 @@ def test_outside_nvidia_cuda_auto_is_nccl_without_a_probe(monkeypatch):
 
 
 def test_probe_is_cached_per_group_and_members(monkeypatch):
-    probes = []
+    probes: list[object] = []
     monkeypatch.setattr(ulysses_transport, "_GROUPS", {})
     monkeypatch.setattr(ulysses_transport, "dist", _FakeDist(2))
-    monkeypatch.setattr(ulysses_transport, "_probe", lambda group, world_size: probes.append(group) or (None, ""))
+
+    def record_probe(group, world_size):
+        probes.append(group)
+        return None, ""
+
+    monkeypatch.setattr(ulysses_transport, "_probe", record_probe)
     for group in (GROUP, GROUP, SimpleNamespace(group_name="sp0", ranks=[2, 3])):
         ulysses_transport._group_probe(group, 2)
     assert len(probes) == 2
@@ -136,12 +146,26 @@ def test_probe_is_cached_per_group_and_members(monkeypatch):
         ({"ulysses_a2a_backend": "copy_engine_overlap"}, ValueError),
     ],
 )
-def test_config(values, backend):
+def test_config(values, backend, monkeypatch):
+    # These cases describe the CUDA rule: the overlap needs the copy-engine transport. On NPU the
+    # chunked HCCL overlap works over the default transport, so pin CUDA here and cover NPU below.
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     if backend is ValueError:
         with pytest.raises(ValueError):
             DiffusionParallelConfig(ulysses_degree=2, **values)
     else:
         assert DiffusionParallelConfig(ulysses_degree=2, **values).ulysses_a2a_backend == backend
+
+
+def test_config_npu_allows_overlap_over_the_default_transport(monkeypatch):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    config = DiffusionParallelConfig(ulysses_degree=2, ulysses_a2a_backend="nccl", ulysses_overlap_chunks=7)
+    assert config.ulysses_overlap_chunks == 7
+    assert config.ulysses_a2a_backend == "nccl"
 
 
 def test_removed_permute_field_is_rejected():
@@ -159,3 +183,19 @@ def test_models_without_copy_engine_support(backend, pinned):
     else:
         ulysses_transport.require_default_ulysses_transport(parallel, "Model")
         assert parallel.ulysses_a2a_backend == pinned
+
+
+@pytest.mark.parametrize("fault", [OSError, RuntimeError])
+def test_symmetric_memory_import_error_is_optional(monkeypatch, fault):
+    import builtins
+
+    original = builtins.__import__
+
+    def unavailable(name, *args, **kwargs):
+        if name == "torch.distributed._symmetric_memory":
+            raise fault("no symmetric memory")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", unavailable)
+        assert not ulysses_transport._symmetric_memory_available()

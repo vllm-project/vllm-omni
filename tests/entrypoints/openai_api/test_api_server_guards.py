@@ -45,7 +45,7 @@ import json
 import logging
 import signal
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -55,19 +55,29 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import State
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
+from starlette.types import ASGIApp
 from starlette.websockets import WebSocketDisconnect
+from vllm.config.speech_to_text import SpeechToTextConfig
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
+from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingTranscription
 from vllm.exceptions import RetryableRequestError
+from vllm.model_executor import model_loader
+from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
-from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai import api_server, stores
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -89,6 +99,9 @@ class _FakeModels:
 
     async def init_static_loras(self):
         return None
+
+    def is_base_model(self, name: str) -> bool:
+        return any(model.name == name for model in self.base_model_paths)
 
 
 @pytest.fixture
@@ -202,8 +215,19 @@ def test_omni_api_worker_sets_parent_death_signal_before_validation(mocker):
     ],
 )
 @pytest.mark.parametrize("tracing_mode", ["enabled", "disabled", "no-engine", "no-provider"])
+@pytest.mark.parametrize(
+    "robot_enabled,configured_size,expected_size",
+    [(False, None, None), (True, None, 64 * 1024 * 1024), (True, 4096, 4096)],
+)
 async def test_omni_run_server_worker_forwards_client_config(
-    monkeypatch, tracing_mode, disable_compression, uvicorn_kwargs, expected_kwargs
+    monkeypatch,
+    tracing_mode,
+    disable_compression,
+    uvicorn_kwargs,
+    expected_kwargs,
+    robot_enabled,
+    configured_size,
+    expected_size,
 ):
     import httpx
     from opentelemetry.sdk.trace import TracerProvider
@@ -219,6 +243,7 @@ async def test_omni_run_server_worker_forwards_client_config(
     exporter = InMemorySpanExporter()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     app = FastAPI()
+    app.state.openai_serving_realtime_robot = object() if robot_enabled else None
     app.add_middleware(CORSMiddleware, allow_origins=["http://client"])
 
     @app.get("/trace")
@@ -246,13 +271,14 @@ async def test_omni_run_server_worker_forwards_client_config(
     monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
 
     async def fake_storage_start(*, on_expire) -> None:
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         return None
 
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", fake_storage_start)
 
     async def fake_serve_http(app, **kwargs):
         assert app.state.api_server_count == 2
+        assert kwargs.get("ws_max_size") == expected_size
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
             for sampled in ("01", "00"):
                 parent = f"00-12345678901234567890123456789012-1234567890123456-{sampled}"
@@ -280,13 +306,83 @@ async def test_omni_run_server_worker_forwards_client_config(
     args = _minimal_args(model="dummy", disable_websocket_compression=disable_compression)
     config = {"client_count": 2, "client_index": 1, "stage_addresses": {}}
 
-    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args, config, **uvicorn_kwargs)
+    options = dict(uvicorn_kwargs) if configured_size is None else {**uvicorn_kwargs, "ws_max_size": configured_size}
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args, config, **options)
     assert captured["client_config"] is config
     spans = exporter.get_finished_spans()
     assert len(spans) == int(tracing_enabled)
     if tracing_enabled:
         assert spans[0].parent.span_id == int("1234567890123456", 16)
     provider.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disable_compression", "uvicorn_kwargs", "expected_deflate"),
+    [
+        (False, {}, False),
+        (False, {"ws_per_message_deflate": True}, True),
+        (True, {"ws_per_message_deflate": True}, False),
+    ],
+)
+async def test_omni_run_server_worker_disables_ws_deflate_by_default_for_duplex(
+    monkeypatch,
+    disable_compression,
+    uvicorn_kwargs,
+    expected_deflate,
+):
+    app = FastAPI()
+
+    class _FakeDuplexEngineClient(api_server.DuplexOmni):
+        weight_transfer_enabled = False
+
+        def __init__(self) -> None:
+            self.engine = SimpleNamespace(
+                tracer_provider=None,
+                duplex_frontend_group_count=0,
+            )
+            self._vllm_config = _FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0))
+
+        @property
+        def stage_configs(self):
+            return []
+
+        @property
+        def endpoint_restrictions(self):
+            return {}
+
+        def get_diffusion_od_config(self):
+            return None
+
+        async def get_vllm_config(self):
+            return self._vllm_config
+
+        async def get_supported_tasks(self) -> tuple[str, ...]:
+            return ("generate",)
+
+    @asynccontextmanager
+    async def fake_build_async_omni(*_args, **_kwargs):
+        yield _FakeDuplexEngineClient()
+
+    captured_kwargs: dict[str, object] = {}
+
+    async def fake_serve_http(_app, **kwargs):
+        captured_kwargs.update(kwargs)
+        task = asyncio.create_task(asyncio.sleep(0))
+        await asyncio.sleep(0)
+        return task
+
+    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
+    monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: app)
+    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda *, on_expire: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
+
+    args = _minimal_args(model="dummy", disable_websocket_compression=disable_compression)
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args, None, **uvicorn_kwargs)
+
+    assert captured_kwargs["ws_per_message_deflate"] is expected_deflate
 
 
 @pytest.mark.asyncio
@@ -406,6 +502,9 @@ def test_profiler_endpoints_detect_typed_stage_config():
 
 # Exact Omni router census on main. Update intentionally when routes change.
 _EXPECTED_ROUTER_ROUTES = {
+    ("GET", "/api/v1/models"),
+    ("WEBSOCKET", "/api/v1/session"),
+    ("WEBSOCKET", "/api/v1/session/{model_id:path}"),
     ("POST", "/v1/chat/completions"),
     ("POST", "/v1/chat/completions/batch"),
     ("POST", "/v1/audio/speech"),
@@ -419,8 +518,8 @@ _EXPECTED_ROUTER_ROUTES = {
     ("WEBSOCKET", "/v1/realtime/video"),
     ("WEBSOCKET", "/v1/realtime"),
     ("WEBSOCKET", "/v1/realtime/robot/openpi"),
-    ("WEBSOCKET", "/v1/duplex"),
     ("POST", "/v1/run"),
+    ("WEBSOCKET", "/v1/live/sessions"),
     ("POST", "/v1/realtime/sessions"),
     ("POST", "/v1/realtime/sessions/{session_id}/step"),
     ("POST", "/v1/realtime/sessions/{session_id}/reset"),
@@ -428,11 +527,17 @@ _EXPECTED_ROUTER_ROUTES = {
     ("GET", "/v1/realtime/sessions/{session_id}/status"),
     ("GET", "/health"),
     ("GET", "/v1/models"),
+    ("POST", "/v1/images"),
+    ("GET", "/v1/images"),
+    ("GET", "/v1/images/{job_id}"),
+    ("GET", "/v1/images/{job_id}/content"),
+    ("DELETE", "/v1/images/{job_id}"),
     ("POST", "/v1/images/generations"),
     ("POST", "/v1/images/edits"),
     ("POST", "/v1/images/segmentations"),
     ("POST", "/v1/videos/segmentations"),
     ("POST", "/v1/videos/depth"),
+    ("POST", "/v1/videos/bodies"),
     ("POST", "/v1/videos"),
     ("POST", "/v1/videos/sync"),
     ("GET", "/v1/videos"),
@@ -629,6 +734,8 @@ def _minimal_args(**overrides) -> SimpleNamespace:
         shutdown_timeout=0,
         stage_configs_path=None,
         deploy_config=None,
+        stage_id=None,
+        omni_master_address=None,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -747,6 +854,81 @@ class _FakeEngineClient:
         return None
 
 
+async def _serve_assembled_app(
+    monkeypatch, engine_client: _FakeEngineClient, args: SimpleNamespace | None = None
+) -> ASGIApp:
+    """Run the real API server assembly on fakes and return the ASGI app it would serve."""
+    served: list[ASGIApp] = []
+
+    def fake_build_openai_app(args, supported_tasks):
+        # The upstream app carries vLLM's real /metrics routes.
+        app = FastAPI()
+        metrics_api_router.attach_router(app)
+        return app
+
+    @asynccontextmanager
+    async def fake_build_async_omni(*_args, **_kwargs):
+        yield engine_client
+
+    async def fake_omni_init_app_state(engine_client, state, args):
+        state.engine_client = engine_client
+
+    async def fake_serve_http(app, **_kwargs):
+        served.append(app)
+        task = asyncio.create_task(asyncio.sleep(0))
+        await asyncio.sleep(0)
+        return task
+
+    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda app, restrictions: None)
+    monkeypatch.setattr(api_server, "build_openai_app", fake_build_openai_app)
+    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
+    monkeypatch.setattr(api_server, "omni_init_app_state", fake_omni_init_app_state)
+    monkeypatch.setattr(
+        api_server,
+        "STORAGE_MANAGER",
+        SimpleNamespace(start=lambda *, on_expire: asyncio.sleep(0), stop=lambda: asyncio.sleep(0)),
+    )
+    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args or _minimal_args())
+    (app,) = served
+    return app
+
+
+_WORKER_EXIT_TIMEOUT_S = 10.0
+_TASK_CLEANUP_TIMEOUT_S = 2.0
+
+
+@asynccontextmanager
+async def _worker_watchdog(
+    worker: asyncio.Task[None],
+    *,
+    extra_tasks: Callable[[], Sequence[asyncio.Task[None] | None]] | None = None,
+    timeout: float = _WORKER_EXIT_TIMEOUT_S,
+    cleanup_timeout: float = _TASK_CLEANUP_TIMEOUT_S,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    async def await_worker() -> None:
+        done, pending = await asyncio.wait({worker}, timeout=timeout)
+        assert worker in done, f"worker task still pending after {timeout:.2f}s: {pending}"
+        await worker
+
+    try:
+        yield await_worker
+    finally:
+        tasks = [
+            task
+            for task in dict.fromkeys((worker, *(extra_tasks() if extra_tasks is not None else ())))
+            if task is not None
+        ]
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=cleanup_timeout)
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_path", ["normal", "app_init", "config", "http_start", "http_run", "cancelled"])
 async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mocker, exit_path):
@@ -754,6 +936,8 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     http_running = asyncio.Event()
     sock = _FakeSocket()
     close_socket = mocker.spy(sock, "close")
+    worker: asyncio.Task[None] | None = None
+    http_task: asyncio.Task[None] | None = None
 
     @asynccontextmanager
     async def build_engine(*_args, **_kwargs):
@@ -773,13 +957,14 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         return None
 
     async def start_storage(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         events.append("storage_started")
 
     async def stop_storage():
         events.append("storage_stopped")
 
     async def serve_http(_app, **_kwargs):
+        nonlocal http_task
         if exit_path == "http_start":
             raise RuntimeError("http_start failed")
 
@@ -788,10 +973,13 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
             if exit_path == "http_run":
                 raise RuntimeError("http_run failed")
             if exit_path == "cancelled":
+                assert worker is not None
+                asyncio.get_running_loop().call_soon(worker.cancel)
                 await asyncio.Future()
             events.append("http_finished")
 
-        return asyncio.create_task(run_http())
+        http_task = asyncio.create_task(run_http())
+        return http_task
 
     storage_start = mocker.AsyncMock(side_effect=start_storage)
     storage_stop = mocker.AsyncMock(side_effect=stop_storage)
@@ -804,16 +992,17 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     monkeypatch.setattr(api_server, "serve_http", serve_http)
 
     worker = asyncio.create_task(api_server.omni_run_server_worker("127.0.0.1:8000", sock, _minimal_args()))
-    if exit_path == "normal":
-        await asyncio.wait_for(worker, timeout=2)
-    elif exit_path == "cancelled":
-        await asyncio.wait_for(http_running.wait(), timeout=2)
-        worker.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await worker
-    else:
-        with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
-            await asyncio.wait_for(worker, timeout=2)
+    async with _worker_watchdog(worker, extra_tasks=lambda: (http_task,)) as await_worker:
+        if exit_path == "normal":
+            await await_worker()
+        elif exit_path == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await await_worker()
+            assert http_running.is_set()
+            assert http_task is not None and http_task.cancelled()
+        else:
+            with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
+                await await_worker()
 
     close_socket.assert_called_once_with()
     assert sock.closed
@@ -822,11 +1011,65 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         storage_start.assert_not_awaited()
         storage_stop.assert_not_awaited()
     else:
-        storage_start.assert_awaited_once_with(on_expire=api_server.VIDEO_STORE.remove_many)
+        storage_start.assert_awaited_once_with(on_expire=stores.JOB_STORE.remove_many)
         storage_stop.assert_awaited_once_with()
         assert events.index("storage_started") < events.index("storage_stopped") < events.index("engine_closed")
     if exit_path == "normal":
         assert events.index("http_finished") < events.index("storage_stopped")
+
+
+@pytest.mark.asyncio
+async def test_server_worker_watchdog_reports_pending_worker_within_deadline():
+    worker_started = asyncio.Event()
+    http_started = asyncio.Event()
+    cancel_started = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def hung_worker() -> None:
+        worker_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancel_started.set()
+            await release_cancel.wait()
+            raise
+
+    async def independent_http() -> None:
+        http_started.set()
+        await asyncio.Future()
+
+    worker = asyncio.create_task(hung_worker())
+    http_task = asyncio.create_task(independent_http())
+    watchdog_timeout = 0.05
+    cleanup_timeout = 0.05
+    loop = asyncio.get_running_loop()
+
+    try:
+        await asyncio.gather(worker_started.wait(), http_started.wait())
+        start = loop.time()
+        with pytest.raises(AssertionError, match="worker task still pending"):
+            async with _worker_watchdog(
+                worker,
+                extra_tasks=lambda: (http_task,),
+                timeout=watchdog_timeout,
+                cleanup_timeout=cleanup_timeout,
+            ) as await_worker:
+                await await_worker()
+
+        elapsed = loop.time() - start
+        assert elapsed < _TASK_CLEANUP_TIMEOUT_S
+        assert cancel_started.is_set()
+        assert not worker.done()
+        assert http_task.cancelled()
+    finally:
+        release_cancel.set()
+        if not cancel_started.is_set() and not worker.done():
+            worker.cancel()
+        if not http_task.done():
+            http_task.cancel()
+        await asyncio.gather(worker, http_task, return_exceptions=True)
+
+    assert worker.cancelled()
 
 
 def _marker(name: str):
@@ -971,7 +1214,7 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
         )
 
     async def fake_storage_start(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         captured["storage_started"] = True
 
     async def fake_storage_stop():
@@ -1055,15 +1298,14 @@ async def test_session_only_frontend_starts_without_prefill_generation(monkeypat
     async def serve_http(_app, **_kwargs):
         return asyncio.create_task(asyncio.sleep(0))
 
-    monkeypatch.setenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "thinker")
-    monkeypatch.setenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", "talker")
     monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: FastAPI())
     monkeypatch.setattr(api_server, "build_async_omni", build_engine)
     monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
     monkeypatch.setattr(api_server, "serve_http", serve_http)
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda **_kwargs: asyncio.sleep(0))
 
-    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args())
+    args = _minimal_args()
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args)
 
 
 @pytest.mark.asyncio
@@ -1078,48 +1320,16 @@ async def test_profiler_env_var_without_stage_config_warns_and_skips_routes(monk
     alone, or if the migration warning stops being emitted.
     """
 
-    def fake_build_openai_app(args, supported_tasks):
-        return FastAPI()
-
-    @asynccontextmanager
-    async def fake_build_async_omni(*_args, **_kwargs):
-        # No stage declares profiler_config, so the gate must stay closed.
-        yield _FakeEngineClient(
-            stage_configs=[{"engine_args": {}}],
-            vllm_config=_FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0)),
-        )
-
-    async def fake_omni_init_app_state(engine_client, state, args):
-        state.engine_client = engine_client
-
-    captured: dict[str, object] = {}
-
-    async def fake_serve_http(app, **_kwargs):
-        captured["served_app"] = app
-        task = asyncio.create_task(asyncio.sleep(0))
-        await asyncio.sleep(0)
-        return task
-
     monkeypatch.setenv("VLLM_TORCH_PROFILER_DIR", "/tmp/omni-profiler-traces")
-    monkeypatch.setattr(api_server, "build_openai_app", fake_build_openai_app)
-    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
-    monkeypatch.setattr(api_server, "omni_init_app_state", fake_omni_init_app_state)
-    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda app, restrictions: None)
-
-    async def fake_storage_start(*, on_expire):
-        captured["storage_started"] = True
-
-    monkeypatch.setattr(
-        api_server,
-        "STORAGE_MANAGER",
-        SimpleNamespace(start=fake_storage_start, stop=lambda: asyncio.sleep(0)),
+    # No stage declares profiler_config, so the gate must stay closed.
+    engine_client = _FakeEngineClient(
+        stage_configs=[{"engine_args": {}}],
+        vllm_config=_FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0)),
     )
-    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
-
     with caplog.at_level(logging.WARNING):
-        await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args())
+        served = await _serve_assembled_app(monkeypatch, engine_client)
 
-    served_app = captured["served_app"]._inner  # type: ignore[attr-defined]
+    served_app = served._inner  # type: ignore[attr-defined]
     manifest = _route_manifest(served_app.routes)
     assert ("POST", "/start_profile") not in manifest
     assert ("POST", "/stop_profile") not in manifest
@@ -1213,37 +1423,7 @@ async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch
     Fails if HTTP requests lose ``request_timestamp``, or WebSocket scopes
     start getting stamped / mutated incorrectly.
     """
-    captured: dict[str, Any] = {}
-
-    def fake_build_openai_app(args, supported_tasks):
-        return FastAPI()
-
-    @asynccontextmanager
-    async def fake_build_async_omni(*_args, **_kwargs):
-        yield _FakeEngineClient()
-
-    async def fake_omni_init_app_state(engine_client, state, args):
-        state.engine_client = engine_client
-
-    async def fake_serve_http(app, **_kwargs):
-        captured["served_app"] = app
-        task = asyncio.create_task(asyncio.sleep(0))
-        await asyncio.sleep(0)
-        return task
-
-    monkeypatch.setattr(api_server, "build_openai_app", fake_build_openai_app)
-    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
-    monkeypatch.setattr(api_server, "omni_init_app_state", fake_omni_init_app_state)
-    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        api_server,
-        "STORAGE_MANAGER",
-        SimpleNamespace(start=lambda *, on_expire: asyncio.sleep(0), stop=lambda: asyncio.sleep(0)),
-    )
-    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
-
-    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args())
-    middleware = captured["served_app"]
+    middleware = await _serve_assembled_app(monkeypatch, _FakeEngineClient())
 
     http_scope: dict[str, Any] = {"type": "http", "state": {}}
     ws_scope: dict[str, Any] = {"type": "websocket"}
@@ -1270,6 +1450,22 @@ async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch
     assert "request_timestamp" not in ws_scope.get("state", {})
 
 
+@pytest.mark.asyncio
+async def test_single_stage_server_rejects_routes_other_than_run(monkeypatch) -> None:
+    """Ensure a server that runs one stage rejects other routes before they reach a handler."""
+    served = await _serve_assembled_app(monkeypatch, _FakeEngineClient(), _minimal_args(stage_id=0))
+    client = TestClient(served)
+
+    # The fake app state has no speech handler, so a 400 rather than a 500 means it was never reached.
+    speech = client.post("/v1/audio/speech", json={"input": "hello"})
+    assert speech.status_code == 400
+    assert "/v1/run" in speech.json()["error"]["message"]
+    assert client.get("/health").status_code == 200
+    assert client.get("/metrics").status_code == 200
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/v1/realtime"):
+        pass
+
+
 @pytest.mark.parametrize(
     ("path", "payload"),
     [
@@ -1281,7 +1477,6 @@ async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch
             "/v1/realtime/robot/openpi",
             {"type": "error", "error": "Robot policy not available", "code": "unsupported"},
         ),
-        ("/v1/duplex", {"type": "error", "error": "Duplex API is not available", "code": "unsupported"}),
     ],
 )
 def test_websocket_routes_emit_stable_unavailable_frames_and_close(path: str, payload: dict[str, str]) -> None:
@@ -1341,7 +1536,7 @@ async def test_realtime_route_defaults_to_configured_duplex_handler(
     assert calls == [expected_handler]
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 @pytest.mark.parametrize(
     ("replica_policy", "resume_supported", "reason"),
     [
@@ -1384,7 +1579,7 @@ def test_multi_api_duplex_reconnect_rejected_on_each_worker(
             assert exc.value.code == 1008
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: str) -> None:
     class SessionHandler:
         async def handle_realtime_session(self, websocket) -> None:
@@ -1407,15 +1602,16 @@ def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: 
 
 
 @pytest.mark.parametrize("count", [0, -1, True, "2"])
-def test_multi_api_duplex_invalid_topology_rejected(count: object) -> None:
+def test_multi_api_duplex_invalid_topology_rejected(count: object, mocker) -> None:
     app = FastAPI()
+    app.state.openai_serving_duplex = mocker.Mock()
     app.state.api_server_count = count
     app.state.engine_client = SimpleNamespace(
         duplex_session_config=SimpleNamespace(replica_policy="least_sessions"),
         duplex_capabilities=SimpleNamespace(supports_session_resume=False),
     )
     app.include_router(api_server.router)
-    with TestClient(app) as client, client.websocket_connect("/v1/duplex") as websocket:
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime?duplex=1") as websocket:
         error = websocket.receive_json()
         assert error["code"] == "multi_api_duplex_unsupported"
         assert "initialized API worker topology" in error["error"]
@@ -1452,7 +1648,7 @@ async def test_multi_api_nonduplex_realtime_bypasses_duplex_guard(monkeypatch, d
     assert calls == ["turn_based"]
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 @pytest.mark.parametrize("replica_policy", ["legacy", "least_sessions"])
 @pytest.mark.parametrize("resume_supported", [False, True])
 def test_single_api_duplex_session_still_reaches_handler(
@@ -1623,6 +1819,68 @@ def test_chat_completion_raw_body_guards_reject_lax_types(field, value, detail) 
 def test_chat_completion_raw_body_guards_allow_null_defaults(raw_body) -> None:
     """Explicit JSON null keeps the upstream request model's default behavior."""
     api_server._validate_chat_completion_raw_body(raw_body)
+
+
+@pytest.mark.parametrize("mode", ["http", "sse", "batch"])
+@pytest.mark.parametrize(
+    ("max_tokens", "input_tokens", "parameter"),
+    [(9, 1, "max_tokens"), (1, 9, "input_tokens")],
+    ids=["output-limit", "input-limit"],
+)
+async def test_chat_completion_preprocessing_validation_returns_bad_request(
+    mocker, request: pytest.FixtureRequest, mode: str, max_tokens: int, input_tokens: int, parameter: str
+) -> None:
+    engine_client = mocker.MagicMock(errored=False, stage_configs=[])
+    engine_client.resolve_entry_stage_id.return_value = 0
+    model_config = engine_client.model_config
+    model_config.max_model_len = 8
+    model_config.multimodal_config = None
+    model_config.renderer_num_workers = 1
+    model_config.supports_multimodal_inputs = False
+    engine_client.vllm_config.model_config = model_config
+    engine_client.vllm_config.kv_transfer_config = None
+
+    renderer = HfRenderer(engine_client.vllm_config, tokenizer=None)
+    request.addfinalizer(renderer.shutdown)
+    mocker.patch.object(renderer, "get_tokenizer", return_value=mocker.Mock())
+    mocker.patch.object(renderer, "render_messages_async", return_value=([], {"prompt_token_ids": [1] * input_tokens}))
+    engine_client.renderer = renderer
+    models = OpenAIServingModels(engine_client, [BaseModelPath(name="demo-model", model_path="unused")])
+    online_renderer = mocker.Mock()
+    online_renderer.validate_chat_template.return_value = None
+
+    path = "/v1/chat/completions"
+    messages = [{"role": "user", "content": "hello"}]
+    body = {"model": "demo-model", "messages": messages, "max_tokens": max_tokens, "stream": mode == "sse"}
+    serving_class = api_server.OmniOpenAIServingChat
+    state_key = "openai_serving_chat"
+    if mode == "batch":
+        path += "/batch"
+        body["messages"] = [messages]
+        serving_class = api_server.OmniOpenAIServingChatBatch
+        state_key = "openai_serving_chat_batch"
+
+    app = FastAPI()
+    app.state.args = Namespace(log_error_stack=False)
+    handler = serving_class(
+        engine_client,
+        models,
+        response_role="assistant",
+        online_renderer=online_renderer,
+        request_logger=None,
+    )
+    setattr(app.state, state_key, handler)
+    init_exception_handler(app)
+    app.include_router(api_server.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["type"] == "BadRequestError"
+    assert error["param"] == parameter
+    assert error["code"] == 400
+    engine_client.generate.assert_not_called()
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
@@ -1960,6 +2218,34 @@ async def test_multistage_app_state_key_snapshot(
         assert state.openai_serving_responses.args[2] is state.online_renderer
     else:
         assert state.openai_serving_responses is None
+
+
+def test_hy_simulmt_realtime_activates_from_app_startup(multistage_handler, monkeypatch):
+    engine = _FakeEngineClient(stage_configs=[object()], supported_tasks=("generate",))
+    engine.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["HYV3SpeechForCausalLM"]),
+        get_diff_sampling_param=dict,
+    )
+    model = SimpleNamespace(
+        supports_segment_timestamp=False,
+        get_speech_to_text_config=lambda config, task: SpeechToTextConfig(),
+        get_streaming_post_processor_cls=lambda: None,
+    )
+    monkeypatch.setattr(model_loader, "get_model_cls", lambda config: model)
+    monkeypatch.setattr(api_server, "OpenAIServingTranscription", OpenAIServingTranscription)
+    app = FastAPI()
+    args = _minimal_args()
+    asyncio.run(api_server.omni_init_app_state(engine, app.state, args))
+    assert isinstance(app.state.openai_serving_transcription, OpenAIServingTranscription)
+    assert app.state.openai_serving_translation is None
+    app.add_api_websocket_route("/v1/realtime", api_server.realtime_websocket)
+    try:
+        with TestClient(app) as client, client.websocket_connect(f"/v1/realtime?model={args.model}") as ws:
+            assert ws.receive_json()["type"] == "session.created"
+            ws.send_json({"type": "session.update", "session": {"translation": {"language": "en"}}})
+            assert ws.receive_json()["type"] == "session.updated"
+    finally:
+        app.state.openai_serving_transcription.shutdown()
 
 
 _CHAT_HANDLERS = {"openai_serving_chat", "openai_serving_chat_batch"}

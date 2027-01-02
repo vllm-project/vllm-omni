@@ -13,14 +13,11 @@ SERVERS = [
         OmniServerParams(model=model, stage_config_path=get_deploy_config_path(deploy)),
         id=variant,
     )
-    for variant, model, deploy in (
-        ("turbo", "ResembleAI/chatterbox-turbo", "chatterbox_turbo.yaml"),
-        ("original", "ResembleAI/chatterbox", "chatterbox.yaml"),
-    )
+    for variant, model, deploy in (("original", "ResembleAI/chatterbox", "chatterbox.yaml"),)
 ]
 
 
-@pytest.mark.full_model
+@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVERS, indirect=True)

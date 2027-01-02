@@ -31,7 +31,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.protocol.duplex.errors import REALTIME_ERROR_TYPES_BY_CODE
-from vllm_omni.protocol.duplex.events import InputProcessed
+from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -90,6 +90,7 @@ def _clock(
     sent: list[InputProcessed] = []
     timer = now if now is not None else [0.0]
     clock = InputClock(
+        session_id=SESSION,
         emit=lambda events: sent.extend(e for e in events if isinstance(e, InputProcessed)),
         plugin=plugin if plugin is not None else _plugin(),
         runtime_config=dict,
@@ -1209,3 +1210,25 @@ def test_a_maximum_age_settlement_does_not_restart_the_liveness_window() -> None
     now[0] = DEFAULT_UNIT_MAX_AGE_S - 1.0 + DEFAULT_UNIT_TIMEOUT_S
     assert clock.expire() is True, "no progress since the last output, whatever the max_age settlement"
     assert _decisions(sent)[-1] == [("timed_out", "no_progress")]
+
+
+def test_passive_receipts_never_report_an_unfinished_speaking_unit():
+    now = 0.0
+    events: list[DuplexEvent] = []
+    clock = InputClock(
+        session_id=SESSION,
+        emit=events.extend,
+        plugin=_plugin(),
+        runtime_config=dict,
+        clock=lambda: now,
+        receipts_only=True,
+    )
+    for _ in range(2):
+        clock.unit_submitted(clock.new_unit(input_us=1_000_000, epoch=0))
+        _progress(clock, stage_id=0)
+    now = DEFAULT_UNIT_TIMEOUT_S
+    assert clock.expire()
+    assert clock.has_open_units()
+    clock.close("session_closed")
+    assert not clock.has_open_units()
+    assert events == []

@@ -38,8 +38,9 @@ from vllm_omni.engine.duplex.config import (
     ResponseCreateOptions,
     effective_function_call_retry_policy,
 )
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexToolExchange
 from vllm_omni.engine.duplex.events import TurnEvent
+from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
 from vllm_omni.engine.duplex.session.context_view import DuplexHistoryView
 from vllm_omni.engine.duplex.session.context_view import render_history_view as render_context_view
@@ -58,6 +59,7 @@ from vllm_omni.metrics.stats import (
     _tpot_interval_weight,
 )
 from vllm_omni.metrics.utils import _as_int, _as_optional_int
+from vllm_omni.protocol.duplex.action_records import STATUS_COMPLETED, DuplexActionRecordSet
 
 if TYPE_CHECKING:
     from vllm_omni.engine.duplex.plugin import DuplexModelSessionState
@@ -101,6 +103,7 @@ class ResponseState:
     active_response_input_commit_seq: int | None = None
     active_response_awaits_input_commit: bool = False
     last_response_id: str | None = None
+    last_response_turn_id: int | None = None
     #: Overlapped-input: prior-turn Stage2/3 request ids still draining under
     #: their own ``response_id`` after the next turn opened a new response.
     draining_response_by_request: dict[str, str] = field(default_factory=dict)
@@ -114,9 +117,12 @@ class ResponseState:
     #: Running sums behind each interval mean, keyed by (stage id, list field).
     stage_metric_interval_sums: dict[tuple[str, str], float] = field(default_factory=dict)
     request_started_at_s_by_turn: dict[int, float] = field(default_factory=dict)
+    ttft_ms_by_turn: dict[int, float] = field(default_factory=dict)
+    ttft_origin_by_turn: dict[int, str] = field(default_factory=dict)
     active_response_request_started_at_s: float | None = None
     active_response_ttft_ms: float | None = None
     active_response_ttfp_ms: float | None = None
+    active_response_ttft_origin: str | None = None
 
 
 RESPONSE_REQUEST_MEASUREMENT_ORIGIN: dict[str, str] = {
@@ -130,11 +136,19 @@ RESPONSE_REQUEST_MEASUREMENT_ORIGIN: dict[str, str] = {
     ),
 }
 
+PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN = (
+    "accepted native-append start to first non-empty text "
+    "(before protocol emission); pending turns keep the latest append before first output, "
+    "so overlapping user speech shortens TTFT"
+)
+
 
 @dataclass
 class PlaybackLedger:
     current: DuplexPlaybackCursor = field(default_factory=DuplexPlaybackCursor)
     by_response: dict[str, DuplexPlaybackCursor] = field(default_factory=dict)
+    ack_received: bool = False
+    rollback_cutoff_ms: int | None = None
 
 
 @dataclass
@@ -148,6 +162,8 @@ class HistorySource:
     # even when an L1 rendering happens to retain exactly the same text.
     # It outlives disposable playback bookkeeping.
     hard_cutoff_ms: int | None = None
+    time_s: float = 0.0
+    tool_exchanges: tuple[DuplexToolExchange, ...] = ()
 
 
 @dataclass
@@ -194,6 +210,7 @@ class DuplexRequestResource:
     fence: DuplexFence
     submitted: bool = False
     input_audio_part: dict[str, object] | None = field(default=None, repr=False)
+    tool_history_anchor: tuple[int, int | None] | None = None
 
 
 @dataclass
@@ -267,6 +284,24 @@ class DuplexEngineSession:
     #: Server-side stage work and audio by turn and chunk (RFC #8325); None when
     #: the deployment does not collect session stats.
     perf: SessionPerfLedger | None = field(default=None, repr=False)
+    # Per-session capture ledger; present when the session opened with capture on.
+    actions: SessionActionLedger | None = field(default=None, repr=False)
+    # Manager-installed spill target for sealed sets the retention window must
+    # drop before the next seal; None keeps the ledger's loud overflow.
+    capture_retention_sink: Callable[[DuplexActionRecordSet], None] | None = field(default=None, repr=False)
+    # Responses begun in this session (monotone); mixed into the capture seed.
+    capture_response_count: int = field(default=0)
+    # Listening scopes begun in this session (monotone), and whether one is taking appends.
+    capture_listening_scope_count: int = field(default=0)
+    capture_listening_scope_open: bool = field(default=False)
+    # One-shot seal status an accepted client cancel leaves for the next seal;
+    # whichever of ``_cancel_active_response`` or ``barge_in`` consumes it clears it.
+    capture_epoch_cause: str | None = field(default=None)
+    # Deferred capture failure: state methods cannot await the close path, so
+    # the next delivery fails the session with it.
+    capture_pending_error: str | None = field(default=None)
+    # The typed code of the pending capture failure.
+    capture_pending_error_code: str | None = field(default=None)
 
     def __post_init__(self) -> None:
         self.config = self.config.with_output_capabilities(self.capabilities)
@@ -508,16 +543,45 @@ class DuplexEngineSession:
         placeholders = {id(message) for message in self._conversation.history_item_placeholders.values()}
         return tuple(message for message in self._conversation.messages if id(message) not in placeholders)
 
-    def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...]]:
-        """Capture aligned prompt history/IDs, preserving nested media identity.
+    def tool_history_anchor(self, request_id: str | None = None) -> tuple[int, int | None]:
+        """Use the submitted history for calls from a non-resumable request."""
+        if request_id is not None:
+            for resource in self.request_resources.values():
+                if resource.request_id == request_id and resource.tool_history_anchor is not None:
+                    return resource.tool_history_anchor
+        messages = self._visible_history_messages()
+        return len(messages), self._history_source(messages[-1]).source_id if messages else None
+
+    def history_source_ids(self) -> set[int]:
+        """Return live source identities without copying message payloads."""
+        return {item.source_id for item in self._conversation.sources.values()}
+
+    def commit_response_tools(self, response_id: str, exchanges: tuple[DuplexToolExchange, ...]) -> None:
+        """Version the stored answer with the tool steps that produced it."""
+        answer = self._conversation.item_ids.get(f"item_{response_id}")
+        if answer is None or answer.get("role") != "assistant":
+            return
+        source = self._history_source(answer)
+        live = self.history_source_ids()
+        tools = tuple(step for step in exchanges if step.source_id is None or step.source_id in live)
+        if tools and tools != source.tool_exchanges:
+            source.tool_exchanges = tools
+            self._track_history_message(answer, changed=True)
+
+    def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...], tuple[int, ...]]:
+        """Capture aligned prompt history and item/source IDs, preserving nested media identity.
 
         Unlike ``history_snapshot``, only the top-level message dictionaries
         are copied. Callers must treat their shared nested contents as read-only.
         This runs synchronously on the owner loop, without yielding.
         """
         messages = self._visible_history_messages()
-        item_ids = tuple(self._history_source(message).item_id for message in messages)
-        return tuple(dict(message) for message in messages), item_ids
+        sources = tuple(self._history_source(message) for message in messages)
+        return (
+            tuple(dict(message) for message in messages),
+            tuple(source.item_id for source in sources),
+            tuple(source.source_id for source in sources),
+        )
 
     @property
     def history_revision(self) -> int:
@@ -532,6 +596,8 @@ class DuplexEngineSession:
             item_ids=tuple(source.item_id for source in sources),
             source_ids=tuple(source.source_id for source in sources),
             source_revisions=tuple(source.revision for source in sources),
+            source_times_s=tuple(source.time_s for source in sources),
+            tool_exchanges=tuple(source.tool_exchanges for source in sources),
             history_revision=self.history_revision,
         )
 
@@ -561,6 +627,7 @@ class DuplexEngineSession:
         if source is None:
             source = HistorySource(
                 source_id=self._conversation.next_source_id,
+                time_s=max(0.0, self._clock() - self.created_monotonic),
                 message=message,
                 item_id=item_id,
                 hard_cutoff_ms=self._conversation.hard_truncations_ms.get(item_id) if item_id is not None else None,
@@ -575,6 +642,8 @@ class DuplexEngineSession:
                 changed = True
             if not changed:
                 return
+            if message.get("role") != "assistant":
+                source.tool_exchanges = ()
             source.revision += 1
         if message.get("role") != "user":
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
@@ -586,6 +655,12 @@ class DuplexEngineSession:
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
             del self._conversation.sources[id(message)]
             self._conversation.revision += 1
+            for owner in self._conversation.sources.values():
+                if owner.tool_exchanges:
+                    kept = tuple(step for step in owner.tool_exchanges if step.source_id != source.source_id)
+                    if len(kept) != len(owner.tool_exchanges):
+                        owner.tool_exchanges = kept
+                        self._track_history_message(owner.message, changed=True)
 
     def _history_item_metadata_changed(self, item_id: str) -> None:
         message = self._conversation.item_ids.get(item_id)
@@ -621,6 +696,19 @@ class DuplexEngineSession:
     @property
     def last_response_id(self) -> str | None:
         return self._response.last_response_id
+
+    @property
+    def last_response_turn_id(self) -> int | None:
+        return self._response.last_response_turn_id
+
+    @property
+    def playback_ack_received(self) -> bool:
+        return self._playback.ack_received
+
+    @property
+    def playback_rollback_cutoff_ms(self) -> int | None:
+        """The latest response's hard playback limit, retained until its resident interruption."""
+        return self._playback.rollback_cutoff_ms
 
     @property
     def overlap_speech_ms(self) -> int:
@@ -822,6 +910,8 @@ class DuplexEngineSession:
 
     def bind_response_turn(self, turn_id: int | None) -> None:
         self._response.active_response_turn_id = turn_id
+        if turn_id is not None:
+            self._response.last_response_turn_id = turn_id
 
     def active_response_accepts_model_turn(self, turn_id: int | None) -> bool:
         if self._response.active_response_id is None:
@@ -971,7 +1061,6 @@ class DuplexEngineSession:
         """Drop processed input reservations, not appends still queued in the mailbox."""
         cancelled = {"text_chunks": 0, "audio_chunks": 0}
         self.release_buffered_input_bytes()
-        self._input.pending_turns = 0
         self.turn_state = DuplexTurnState.IDLE
         return cancelled
 
@@ -1058,7 +1147,7 @@ class DuplexEngineSession:
         self._track_history_message(message, changed=True)
         return True
 
-    def complete_model_turn(self, turn_id: int) -> None:
+    def complete_model_turn(self, turn_id: int, *, advance_input_fence: bool = True) -> None:
         """Advance the model-owned output identity after its terminal signal."""
         completed_turn_id = int(turn_id)
         self._response.request_started_at_s_by_turn = {
@@ -1066,9 +1155,20 @@ class DuplexEngineSession:
             for pending_turn_id, started_at_s in self._response.request_started_at_s_by_turn.items()
             if pending_turn_id > completed_turn_id
         }
+        self._response.ttft_ms_by_turn = {
+            pending_turn_id: ttft_ms
+            for pending_turn_id, ttft_ms in self._response.ttft_ms_by_turn.items()
+            if pending_turn_id > completed_turn_id
+        }
+        self._response.ttft_origin_by_turn = {
+            pending_turn_id: origin
+            for pending_turn_id, origin in self._response.ttft_origin_by_turn.items()
+            if pending_turn_id > completed_turn_id
+        }
         if completed_turn_id >= self.turn_id:
             self.turn_id = completed_turn_id + 1
-            self.sync_fence()
+            if advance_input_fence:
+                self.sync_fence()
         if self.perf is not None:
             self.perf.close_turns(epoch=self.epoch, up_to_turn_id=completed_turn_id)
 
@@ -1160,17 +1260,24 @@ class DuplexEngineSession:
         response_id = f"resp-{self.session_id}-{self.epoch}-{uuid4().hex[:8]}"
         self._response.active_response_id = response_id
         self._response.active_response_turn_id = self.turn_id if turn_id is None else int(turn_id)
+        pending_ttft_ms = self._response.ttft_ms_by_turn.pop(self._response.active_response_turn_id, None)
+        pending_ttft_origin = self._response.ttft_origin_by_turn.pop(self._response.active_response_turn_id, None)
+        self._response.last_response_turn_id = self._response.active_response_turn_id
         self._clear_response_request_timing()
         self._response.active_response_request_started_at_s = self._response.request_started_at_s_by_turn.pop(
             self._response.active_response_turn_id,
             None,
         )
+        if pending_ttft_ms is not None:
+            self._response.active_response_ttft_ms = pending_ttft_ms
+            self._response.active_response_ttft_origin = pending_ttft_origin or PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN
         self._response.active_response_input_commit_seq = self.input_commit_seq
         self._response.active_response_awaits_input_commit = self.turn_state == DuplexTurnState.USER_SPEAKING
         self._response.last_response_id = response_id
         self._response.assistant_text_buffer.clear()
         self._response.assistant_audio_text_marks.clear()
         self._clear_response_metrics()
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         self._playback.by_response[response_id] = self._playback.current
         self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
@@ -1183,7 +1290,44 @@ class DuplexEngineSession:
             # Input may continue while text is emitted. Reserve its position
             # before a later user commit, without waiting for playback.
             self.reserve_history_item(f"item_{response_id}")
+        if self.actions is not None:
+            self.capture_response_count += 1
+            self.capture_listening_scope_open = False
+            try:
+                # Binding the response seals the listening scope; make retention
+                # room first. A re-bind of the same response seals nothing.
+                if self.actions.open_scope_response_id != response_id:
+                    self.ensure_capture_retention_room()
+                self.actions.bind_response(
+                    response_id,
+                    epoch=self.epoch,
+                    turn_id=self._response.active_response_turn_id,
+                    response_index=self.capture_response_count,
+                )
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         return response_id
+
+    def capture_scope_index(self) -> int:
+        """The capture envelope's scope index of an append submitted now, capture on only.
+
+        A response's appends carry its bind count. The appends submitted while no
+        response is bound belong to one listening scope, from the first of them
+        until a response binds or the epoch advances; they carry ``-(scope + 1)``
+        for the session's ``scope``-th listening scope, so no two scopes of a
+        session share a derived seed. The first of them opens the scope in the
+        ledger, so a bind that precedes its payload seals it with its index.
+        """
+        if self.active_response_id is not None:
+            return self.capture_response_count
+        if not self.capture_listening_scope_open:
+            self.capture_listening_scope_count += 1
+            self.capture_listening_scope_open = True
+            if self.actions is not None:
+                self.actions.open_listening_scope(
+                    -self.capture_listening_scope_count, epoch=self.epoch, turn_id=self.turn_id
+                )
+        return -self.capture_listening_scope_count
 
     def pop_ended_response_stage_metrics(self, response_id: object) -> dict[str, dict[str, object]] | None:
         if not isinstance(response_id, str):
@@ -1264,12 +1408,16 @@ class DuplexEngineSession:
         self._response.active_response_request_started_at_s = None
         self._response.active_response_ttft_ms = None
         self._response.active_response_ttfp_ms = None
+        self._response.active_response_ttft_origin = None
 
     def mark_model_turn_request_started(self, turn_id: int, started_at_s: float) -> None:
         """Record the native request start that can own one model turn.
 
         Pending turns keep the latest accepted append. After ``begin_response``
         the first accepted append wins; later appends must not rebind.
+        First pre-protocol text on a pending turn also freezes that origin so
+        overlapping speech after the model has started generating does not
+        move TTFT/TTFP.
         """
         turn_id = int(turn_id)
         started_at_s = float(started_at_s)
@@ -1277,7 +1425,46 @@ class DuplexEngineSession:
             if self._response.active_response_request_started_at_s is None:
                 self._response.active_response_request_started_at_s = started_at_s
             return
+        if turn_id in self._response.ttft_ms_by_turn:
+            return
         self._response.request_started_at_s_by_turn[turn_id] = started_at_s
+
+    def mark_turn_first_text(
+        self,
+        turn_id: int | None,
+        *,
+        observed_at_s: float,
+        origin: str | None = None,
+    ) -> dict[str, object]:
+        """Stamp TTFT from text that is not yet on the protocol wire.
+
+        Plugins report the observation; this records it against the pending
+        turn clock so ``begin_response`` can attach it without emitting a
+        text delta. ``origin`` is the plugin's measurement label; omitted
+        values use the generic pre-protocol origin.
+        """
+        resolved_origin = origin if isinstance(origin, str) and origin else PRE_PROTOCOL_FIRST_TEXT_TTFT_ORIGIN
+        if turn_id is None:
+            turn_id = self.active_response_turn_id
+        if turn_id is None:
+            turn_id = self.turn_id
+        turn_id = int(turn_id)
+        if self.active_response_turn_id == turn_id and self._response.active_response_request_started_at_s is not None:
+            if self._response.active_response_ttft_ms is None:
+                self._response.active_response_ttft_origin = resolved_origin
+            return self.mark_response_first_outputs(
+                observed_at_s=observed_at_s,
+                has_text=True,
+                has_audio=False,
+            )
+        if turn_id in self._response.ttft_ms_by_turn:
+            return {}
+        started_at_s = self._response.request_started_at_s_by_turn.get(turn_id)
+        if started_at_s is None:
+            return {}
+        self._response.ttft_ms_by_turn[turn_id] = max(0.0, (float(observed_at_s) - started_at_s) * 1000.0)
+        self._response.ttft_origin_by_turn[turn_id] = resolved_origin
+        return {}
 
     def mark_response_first_outputs(
         self,
@@ -1300,9 +1487,15 @@ class DuplexEngineSession:
             newly_observed = True
         if not newly_observed:
             return {}
+        return self._response_request_metrics()
+
+    def _response_request_metrics(self) -> dict[str, object]:
+        origin = dict(RESPONSE_REQUEST_MEASUREMENT_ORIGIN)
+        if self._response.active_response_ttft_origin:
+            origin["ttft"] = self._response.active_response_ttft_origin
         metrics: dict[str, object] = {
             "source": "server_monotonic_request_start",
-            "measurement_origin": dict(RESPONSE_REQUEST_MEASUREMENT_ORIGIN),
+            "measurement_origin": origin,
         }
         if self._response.active_response_ttft_ms is not None:
             metrics["ttft_ms"] = self._response.active_response_ttft_ms
@@ -1568,6 +1761,7 @@ class DuplexEngineSession:
         *,
         response_id: str | None = None,
     ) -> DuplexPlaybackView:
+        self._playback.ack_received = True
         playback = self._playback_cursor_for_response(response_id)
         playback.acknowledge(played_ms, committed_ms)
         return playback.snapshot()
@@ -1580,6 +1774,10 @@ class DuplexEngineSession:
     ) -> DuplexPlaybackView:
         playback = self._playback_cursor_for_response(response_id)
         playback.truncate_committed(committed_ms)
+        if response_id == self.last_response_id and self.last_response_turn_id is not None:
+            prior = self._playback.rollback_cutoff_ms
+            cutoff = playback.committed_ms if playback.sent_ms or playback.generated_ms else max(0, int(committed_ms))
+            self._playback.rollback_cutoff_ms = cutoff if prior is None else min(prior, cutoff)
         return playback.snapshot()
 
     def release_response_playback(self, response_id: str | None) -> None:
@@ -1703,9 +1901,12 @@ class DuplexEngineSession:
         return self.finalize_response_playback(response_id, require_audio_complete=require_audio_complete)
 
     def clear_playback_cursor(self) -> None:
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         if self.active_response_id is not None:
             self._playback.by_response[self.active_response_id] = self._playback.current
+        else:
+            self._response.last_response_turn_id = None
 
     def end_response(
         self,
@@ -1713,6 +1914,7 @@ class DuplexEngineSession:
         commit_text: bool = True,
         playback_commit_policy: str | None = None,
         preserve_request: bool = False,
+        seal_status: str = STATUS_COMPLETED,
     ) -> dict[str, object] | None:
         self._log_response_aggregator()
         response_id = self._response.active_response_id
@@ -1722,6 +1924,15 @@ class DuplexEngineSession:
                 self._ended_response_stage_metrics[response_id] = ended_metrics
         if self.perf is not None and response_id is not None:
             self.perf.end_response(response_id)
+        if self.actions is not None and response_id is not None:
+            # The response boundary seals with the terminating funnel's status;
+            # another response's open scope seals nothing and needs no room.
+            try:
+                if self.actions.open_scope_response_id == response_id:
+                    self.ensure_capture_retention_room()
+                self.actions.seal_active_response(response_id, seal_status)
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         response_input_commit_seq = self._response.active_response_input_commit_seq
         if response_input_commit_seq is None:
             response_input_commit_seq = self.input_commit_seq
@@ -2180,10 +2391,53 @@ class DuplexEngineSession:
             return None
         return self._playback.by_response.get(item_id.removeprefix("item_"))
 
+    def _defer_capture_failure(self, exc: ActionLedgerError) -> None:
+        """Record a capture-ledger failure for the runner to fail the session with."""
+        if self.capture_pending_error is None:
+            self.capture_pending_error = str(exc)
+            self.capture_pending_error_code = exc.code
+
+    def ensure_capture_retention_room(self) -> None:
+        """Spill sealed sets past the retention window into the terminal cache.
+
+        A live episode seals the next scope before any client collect can
+        land, so the engine — not the client — makes room before every
+        non-forced seal. Without a manager-installed sink the ledger's loud
+        ``action_capture_retention_overflow`` stays the contract.
+        """
+        actions = self.actions
+        sink = self.capture_retention_sink
+        if actions is None or sink is None:
+            return
+        while True:
+            oldest = actions.pop_oldest_sealed()
+            if oldest is None:
+                return
+            sink(oldest)
+
     def barge_in(self) -> int:
         self._log_response_aggregator()
         if self.perf is not None:
             self.perf.cancel_epoch(self.epoch)
+        if self.actions is not None:
+            self.capture_listening_scope_open = False
+            # Seal before the epoch bump — stale-epoch outputs are dropped below.
+            cause = self.capture_epoch_cause
+            self.capture_epoch_cause = None
+            try:
+                # A seal only happens when a scope is open; make retention room first.
+                if self.actions.has_open_scope:
+                    self.ensure_capture_retention_room()
+                if cause is not None:
+                    (
+                        self.actions.seal_for_cancel()
+                        if cause == "truncated_cancel"
+                        else self.actions.seal_for_interruption()
+                    )
+                else:
+                    self.actions.seal_for_interruption()
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         self.epoch += 1
         self.sync_fence()
         self._response.assistant_text_buffer.clear()
@@ -2192,6 +2446,8 @@ class DuplexEngineSession:
         self._response.active_response_id = None
         self._response.active_response_turn_id = None
         self._response.request_started_at_s_by_turn.clear()
+        self._response.ttft_ms_by_turn.clear()
+        self._response.ttft_origin_by_turn.clear()
         self._clear_response_request_timing()
         self._response.active_response_input_commit_seq = None
         self._response.active_response_awaits_input_commit = False
@@ -2209,12 +2465,20 @@ class DuplexEngineSession:
         self._log_response_aggregator()
         if self.perf is not None:
             self.perf.close_all()
+        if self.actions is not None:
+            # Close bypasses the retention guard: the terminal cache drains all.
+            try:
+                self.actions.seal_for_close()
+            except ActionLedgerError as exc:
+                self._defer_capture_failure(exc)
         self.state = DuplexSessionState.CLOSED
         self.release_buffered_input_bytes()
         self._input.queued_input_bytes = 0
         self.turn_state = DuplexTurnState.IDLE
         self._response.active_response_turn_id = None
         self._response.request_started_at_s_by_turn.clear()
+        self._response.ttft_ms_by_turn.clear()
+        self._response.ttft_origin_by_turn.clear()
         self._clear_response_request_timing()
         self._response.active_response_input_commit_seq = None
         self._response.active_response_awaits_input_commit = False
@@ -2260,6 +2524,8 @@ class DuplexEngineSession:
             "voice": self.config.voice,
             "response_format": self.config.response_format,
             "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+            "top_k": self.config.top_k,
             "max_tokens": self.config.max_tokens,
             "speed": self.config.speed,
             "idle_timeout_s": self.config.idle_timeout_s,

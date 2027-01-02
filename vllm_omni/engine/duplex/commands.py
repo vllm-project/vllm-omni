@@ -26,9 +26,10 @@ the classes being relocated wholesale.
 from __future__ import annotations
 
 import base64
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from vllm_omni.protocol.duplex import RealtimeProtocolError
 from vllm_omni.protocol.duplex import commands as _duplex_wire
@@ -93,15 +94,38 @@ class UpdateSession(DuplexCommand, _duplex_wire.UpdateSession):
     def payload(self) -> dict[str, object]:
         data = DuplexCommand.payload(self)
         data["event"] = "session.update"
-        data["payload"] = dict(data.pop("patch", {}) or {})
+        data["payload"] = dict(cast("dict[str, object]", data.pop("patch", {}) or {}))
         return data
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AppendAudio(DuplexCommand, _duplex_wire.AppendAudio):
+    """One append on its way to the session.
+
+    ``silence_rms`` marks audio the front end left at its own rate for the
+    session to resample. The session then also decides ``is_speech``: unless
+    the hints say otherwise, audio quieter than this is silence.
+    ``new_connection`` marks the first append after a client resumed the session.
+    """
+
     type: ClassVar[str] = "input_audio_buffer.append"
     #: Empty ``audio`` with ``video_frames`` is legal when capabilities allow video without audio.
     audio: bytes = b""
+    silence_rms: float | None = None
+    new_connection: bool | None = None
+
+    @property
+    def pending_bytes(self) -> int:
+        """What admission charges for the audio and the frames.
+
+        Audio that the front end left to resample counts at its size here or
+        its size at 16 kHz, whichever is larger.
+        """
+        audio_bytes = len(self.audio)
+        if self.silence_rms is not None:
+            decoded_bytes = 4 * math.ceil(audio_bytes // 2 * 16_000 / (self.sample_rate_hz or 16_000))
+            audio_bytes = max(audio_bytes, decoded_bytes)
+        return audio_bytes + sum(len(frame) for frame in self.video_frames)
 
     def payload(self, *, encode_audio: bool = True) -> dict[str, object]:
         """The legacy append dict; ``encode_audio=False`` keeps ``audio`` as the decoded bytes."""
@@ -171,7 +195,7 @@ class CreateItem(DuplexCommand, _duplex_wire.CreateItem):
     def payload(self) -> dict[str, object]:
         data = DuplexCommand.payload(self)
         data["event"] = "conversation.item.create"
-        payload: dict[str, object] = {"item": dict(data.pop("item"))}
+        payload: dict[str, object] = {"item": dict(cast("dict[str, object]", data.pop("item")))}
         previous = data.pop("previous_item_id", None)
         if previous is not None:
             payload["previous_item_id"] = previous

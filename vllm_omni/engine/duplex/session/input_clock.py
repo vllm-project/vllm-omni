@@ -94,7 +94,7 @@ from vllm_omni.engine.duplex.plugin import (
     DuplexUnitDecision,
     DuplexUnitOutputs,
 )
-from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed
+from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed, InputUnitDone
 
 logger = init_logger(__name__)
 
@@ -146,6 +146,10 @@ def unit_max_age_s(extra_body: object) -> float:
     return _positive_seconds(extra_body, UNIT_MAX_AGE_KEY, DEFAULT_UNIT_MAX_AGE_S)
 
 
+def unit_receipts_enabled(extra_body: object) -> bool:
+    return isinstance(extra_body, Mapping) and extra_body.get("unit_receipts") is True
+
+
 def check_input_clock_supported(plugin: DuplexModelPlugin, extra_body: object) -> None:
     """Refuse ``clock: "input"`` on a model whose plugin has not opted in, or with an invalid timeout.
 
@@ -154,6 +158,13 @@ def check_input_clock_supported(plugin: DuplexModelPlugin, extra_body: object) -
     value that is not a positive number of seconds is refused
     (``invalid_duplex_runtime_config``) rather than replaced by the default.
     """
+    if isinstance(extra_body, Mapping) and not isinstance(extra_body.get("unit_receipts", False), bool):
+        raise DuplexRuntimeConfigError("unit_receipts must be a boolean", code="invalid_duplex_runtime_config")
+    if unit_receipts_enabled(extra_body) and (input_clocked(extra_body) or not plugin.supports_input_clock):
+        raise DuplexRuntimeConfigError(
+            "unit_receipts requires the default clock and a model supporting unit completion",
+            code="invalid_duplex_runtime_config",
+        )
     if not input_clocked(extra_body):
         return
     if not plugin.supports_input_clock:
@@ -177,7 +188,10 @@ def check_input_clock_unchanged(current: Mapping[str, object], candidate: Mappin
     The timeouts are only compared for an input-clocked session; a session
     without the clock is unaffected by them.
     """
-    settings: list[tuple[str, Callable[[object], object]]] = [(INPUT_CLOCK_KEY, input_clocked)]
+    settings: list[tuple[str, Callable[[object], object]]] = [
+        (INPUT_CLOCK_KEY, input_clocked),
+        ("unit_receipts", unit_receipts_enabled),
+    ]
     if input_clocked(current):
         settings += [(UNIT_TIMEOUT_KEY, unit_timeout_s), (UNIT_MAX_AGE_KEY, unit_max_age_s)]
     for key, effective in settings:
@@ -202,6 +216,19 @@ class StageProgress:
     #: The final-stage output and its context (``None`` for other stages).
     output: object | None = None
     context: DuplexOutputContext | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptTrace:
+    """Join a client's unit receipt to the clock unit it reported.
+
+    Passed to ``InputClock.on_receipt_trace`` on the session's event loop, so an
+    observer should enqueue it without blocking.
+    """
+
+    session_id: str
+    unit_seq: int
+    audio_end_us: int
 
 
 @dataclass(slots=True, eq=False)
@@ -277,14 +304,18 @@ class InputClock:
     def __init__(
         self,
         *,
+        session_id: str,
         emit: Callable[[list[DuplexEvent]], None],
         plugin: DuplexModelPlugin,
         runtime_config: Callable[[], Mapping[str, object]],
         unit_timeout_s: float = DEFAULT_UNIT_TIMEOUT_S,
         unit_max_age_s: float = DEFAULT_UNIT_MAX_AGE_S,
+        receipts_only: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._session_id = session_id
         self._emit = emit
+        self._receipts_only = receipts_only
         self._plugin = plugin
         self._runtime_config = runtime_config
         self._clock = clock
@@ -334,6 +365,8 @@ class InputClock:
         self._failed_hooks: set[str] = set()
         self._last_warning_at: float | None = None
         self._suppressed_warnings = 0
+        self.dropped_receipt_traces = 0
+        self.on_receipt_trace: Callable[[ReceiptTrace], None] | None = None
 
     @property
     def audio_end_us(self) -> int:
@@ -956,6 +989,16 @@ class InputClock:
             head = self._units.popleft()
             self._units_completed += 1
             self._unit_end += head.input_us
+            if self._receipts_only:
+                if head.input_us and head.decision in ("listen", "speak"):
+                    audio_end_us = self.unit_end_us
+                    self._emit([InputUnitDone(audio_end_us=audio_end_us, decision=head.decision)])
+                    if self.on_receipt_trace is not None:
+                        try:
+                            self.on_receipt_trace(ReceiptTrace(self._session_id, head.seq, audio_end_us))
+                        except Exception:
+                            self.dropped_receipt_traces += 1
+                continue
             entry: dict[str, object] = {"end_ms": self.unit_end_us // 1000, "decision": head.decision}
             if head.reason is not None:
                 entry["reason"] = head.reason

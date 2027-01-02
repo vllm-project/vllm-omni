@@ -169,6 +169,27 @@ def test_musa_package_version_uses_distribution_metadata(monkeypatch):
     assert collect_env.get_musa_package_version() == "2.11.0.post1+musa5.2.0"
 
 
+@pytest.mark.parametrize(
+    ("pip_available", "uv_environment"),
+    [(False, False), (True, False), (False, True)],
+    ids=["no-package-manager", "pip-list-fails", "uv-pip-list-fails"],
+)
+def test_pip_inventory_unavailable(monkeypatch, pip_available, uv_environment):
+    collect_env = load_collect_env(monkeypatch)
+    pip_spec = object() if pip_available else None
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: pip_spec)
+    monkeypatch.setattr(collect_env, "is_uv_venv", lambda: uv_environment)
+
+    assert collect_env.get_pip_packages(lambda _: (1, "", "command failed")) == ("pip3", None)
+
+
+def test_empty_pip_inventory_is_available(monkeypatch):
+    collect_env = load_collect_env(monkeypatch)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: object())
+
+    assert collect_env.get_pip_packages(lambda _: (0, "", "")) == ("pip3", "")
+
+
 def test_pip_inventory_excludes_musa_specific_packages_by_default(monkeypatch):
     collect_env = load_collect_env(monkeypatch)
     package_output = "\n".join(

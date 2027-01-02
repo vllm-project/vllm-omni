@@ -13,10 +13,10 @@ from typing import Literal
 
 import pytest
 import torch
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.model_executor.models.utils import PPMissingLayer, make_empty_intermediate_tensors_factory, make_layers
 from vllm.sequence import IntermediateTensors
 from vllm.utils.network_utils import get_file_store_init_method
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 
 import vllm_omni.diffusion.distributed.pipeline_parallel as pp_module
 from tests.helpers.distributed import collective_context, start_collective_workers
@@ -33,7 +33,7 @@ from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, Pipe
 from vllm_omni.platforms import current_omni_platform
 
 _TWO_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=2)
-_L4_THREE_GPU = hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=3)
+_THREE_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=3)
 _FOUR_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=4)
 
 DeviceKind = Literal["cpu", "cuda"]
@@ -829,7 +829,7 @@ _GPU_PREDICT_NOISE_CASES = [
         100,
         1e-2,
         1e-2,
-        marks=_L4_THREE_GPU,
+        marks=_THREE_GPU,
         id="pp3-no_cfg-bfloat16",
     ),
 ]

@@ -24,11 +24,15 @@ import uuid
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 
 import numpy as np
 import soundfile as sf
+import torch
 from PIL import Image
+
+if TYPE_CHECKING:
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -367,12 +371,14 @@ def generate_synthetic_video(
     embed_audio: bool = False,
     force_regenerate: bool = False,
     cache_dir: Path | str | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """
     Generate synthetic MP4 (optional AAC audio). Caches final bytes by
     ``width`` / ``height`` / ``num_frames`` / ``embed_audio`` unless
     ``force_regenerate`` is true. Cache root: ``cache_dir`` if given, else the
-    default temp subdirectory.
+    default temp subdirectory. A seed selects a reproducible scene with its
+    own cache entry, without changing the caller's random state.
 
     ``embed_audio=True`` requires successful TTS generation and FFmpeg muxing.
     Cached MP4s with corrupt/incomplete media or without the requested audio
@@ -380,7 +386,8 @@ def generate_synthetic_video(
     """
     root = _resolve_synthetic_media_cache_dir(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
-    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}.mp4"
+    suffix = "" if seed is None else f"_seed{seed}"
+    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}{suffix}.mp4"
 
     if not force_regenerate and cache_path.is_file():
         video_bytes = cache_path.read_bytes()
@@ -428,19 +435,24 @@ def generate_synthetic_video(
         radius: int
         color_bgr: tuple[int, int, int]
 
-    num_balls = random.randint(3, 8)
+    if seed is None:
+        randint, uniform = random.randint, random.uniform
+    else:
+        rng = random.Random(seed)
+        randint, uniform = rng.randint, rng.uniform
+    num_balls = randint(3, 8)
     balls: list[_BouncingBall] = []
     for _ in range(num_balls):
         radius = min(width, height) // 8
         if radius < 1:
             raise ValueError(f"Video dimensions ({width}x{height}) too small")
-        x = random.randint(radius, width - radius)
-        y = random.randint(radius, height - radius)
-        speed = random.uniform(3.0, 8.0)
-        angle = random.uniform(0, 2 * math.pi)
+        x = randint(radius, width - radius)
+        y = randint(radius, height - radius)
+        speed = uniform(3.0, 8.0)
+        angle = uniform(0, 2 * math.pi)
         vx = speed * math.cos(angle)
         vy = speed * math.sin(angle)
-        color_bgr = (random.randint(50, 255), random.randint(50, 255), random.randint(50, 255))
+        color_bgr = (randint(50, 255), randint(50, 255), randint(50, 255))
         balls.append(
             {
                 "x": float(x),
@@ -631,8 +643,6 @@ def concat_audio(audio_val) -> np.ndarray:
     in order and return a 1-D ``np.float32`` array (empty when a list has
     no tensors).
     """
-    import torch
-
     if isinstance(audio_val, list):
         tensors = [t.detach().cpu().float().reshape(-1) for t in audio_val if isinstance(t, torch.Tensor)]
         if not tensors:
@@ -716,13 +726,19 @@ class _AudioBuffer:
 
 
 def _merge_base64_audio_to_segment(base64_list: list[str]) -> _AudioBuffer:
+    raw_chunks = [base64.b64decode(b64.split(",", 1)[-1]) for b64 in base64_list]
+    if raw_chunks and raw_chunks[0].startswith(b"RIFF"):
+        # Chat WAV streams have one header, followed by raw PCM chunks.
+        # Decode the complete stream to preserve its native rate and channels.
+        waveform, sr = sf.read(io.BytesIO(b"".join(raw_chunks)), dtype="float32")
+        return _AudioBuffer(waveform, int(sr))
+
     from vllm.multimodal.media.audio import AudioMediaIO
 
     io_ = AudioMediaIO()
     chunks: list[np.ndarray] = []
     sample_rate: int | None = None
-    for b64 in base64_list:
-        raw = base64.b64decode(b64.split(",", 1)[-1])
+    for raw in raw_chunks:
         waveform, sr = io_.load_bytes(raw)
         if sample_rate is None:
             sample_rate = int(sr)
@@ -753,8 +769,12 @@ def _serialize_whisper_model_download(model_size: str = "small"):
 
 def _select_whisper_device() -> str:
     device_index = None
+    # NOTE: This is inline so that we can keep this import in the parent process
+    # and just pass the selected device information to the transcription worker,
+    # because the parent usually has Omni imported already.
     from vllm_omni.platforms import current_omni_platform
 
+    # Resolves to torch.<platform>.is_available() because of __getattr__ override in vLLM's platform
     if current_omni_platform.is_available():
         n = current_omni_platform.get_device_count()
         # Prefer the highest-index device with enough room for Whisper. The
@@ -771,35 +791,97 @@ def _select_whisper_device() -> str:
     if device_index is None:
         return "cpu"
 
-    torch_device = current_omni_platform.get_torch_device(device_index)
-    current_omni_platform.set_device(torch_device)
-    return str(torch_device)
+    return str(current_omni_platform.get_torch_device(device_index))
 
 
 # Populated in the transcription worker, not in the pytest process.
 _WHISPER_MODELS: dict[str, Any] = {}
-# Pinned on the first ``whisper.load_model`` in this worker. Later sizes reuse
-# it so a CPU fallback cannot be mixed with a later GPU load in the same pool.
-_WHISPER_LOADED_DEVICE: str | None = None
+# If the whisper model is loaded through Transformers, since we need the processor too.
+_HF_WHISPER_MODELS: dict[str, tuple["WhisperForConditionalGeneration", "WhisperProcessor"]] = {}
+
+# Pinned when this worker starts. Later sizes reuse it so a CPU fallback cannot
+# be mixed with a later GPU load in the same pool.
+_WHISPER_LOADED_DEVICE: str = "cpu"
+
+
+def _init_whisper_worker(device: str) -> None:
+    """Pin the device chosen by the parent process, so the worker never imports vllm_omni."""
+    global _WHISPER_LOADED_DEVICE
+    _WHISPER_LOADED_DEVICE = device
+
+
+def _activate_whisper_device(device: str) -> None:
+    if device == "cpu":
+        return
+
+    device_type = device.split(":")[0]
+    # Ensure TORCH_DEVICE_BACKEND_AUTOLOAD isn't forced to 0 for out of tree
+    # extensions, otherwise devices like NPU will run into issues
+    if os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") == "0" and not hasattr(torch, device_type):
+        raise RuntimeError(f"Whisper cannot use {device} (TORCH_DEVICE_BACKEND_AUTOLOAD is 0)")
+
+    # Set the device on the corresponding device module, e.g., torch.cuda
+    torch.get_device_module(device).set_device(device)
 
 
 def _get_whisper_model(model_size: str) -> Any:
-    global _WHISPER_LOADED_DEVICE
+    """Import whisper and download + init the whisper model if it's not initialized already."""
+    import whisper
+
     model = _WHISPER_MODELS.get(model_size)
     if model is None:
-        import whisper
-
-        # The device is picked on first load and the model stays on it for the
+        # The device is picked at worker start and the model stays on it for the
         # worker's lifetime: the current server or runner fixture instance, or
         # the test module for callers that transcribe without those fixtures.
         device = _WHISPER_LOADED_DEVICE
-        if device is None:
-            device = _select_whisper_device()
-            _WHISPER_LOADED_DEVICE = device
+        _activate_whisper_device(device)
+
         with _serialize_whisper_model_download(model_size):
             model = whisper.load_model(model_size, device=device)
         _WHISPER_MODELS[model_size] = model
     return model
+
+
+def _get_hf_whisper_model(model_id: str) -> tuple["WhisperForConditionalGeneration", "WhisperProcessor"]:
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
+    cached = _HF_WHISPER_MODELS.get(model_id)
+    if cached is None:
+        # The device is picked at worker start and the model stays on it for the
+        # worker's lifetime: the current server or runner fixture instance, or
+        # the test module for callers that transcribe without those fixtures.
+        device = _WHISPER_LOADED_DEVICE
+        _activate_whisper_device(device)
+
+        processor = WhisperProcessor.from_pretrained(model_id)
+        model = WhisperForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32).to(device)
+        model.eval()
+        cached = (model, processor)
+        _HF_WHISPER_MODELS[model_id] = cached
+    return cached
+
+
+def _load_audio_16k_mono(output_path: str) -> np.ndarray:
+    """Decode to 16 kHz mono float32, as Whisper's input features require."""
+    from vllm.multimodal.audio import AudioResampler
+
+    data, sample_rate = sf.read(output_path, dtype="float32", always_2d=True)
+    waveform = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
+    waveform = np.ascontiguousarray(waveform, dtype=np.float32)
+    if int(sample_rate) != 16000:
+        waveform = AudioResampler(target_sr=16000).resample(waveform, orig_sr=int(sample_rate))
+    return np.asarray(waveform, dtype=np.float32).reshape(-1)
+
+
+def _hf_whisper_transcribe(output_path: str, model_id: str, language: str | None) -> str:
+    model, processor = _get_hf_whisper_model(model_id)
+    audio = _load_audio_16k_mono(output_path)
+    inputs = processor(audio, sampling_rate=16000, return_tensors="pt")
+    input_features = inputs.input_features.to(model.device)
+    generate_kwargs: dict[str, Any] = {"language": language} if language else {}
+    with torch.no_grad():
+        predicted_ids = model.generate(input_features, **generate_kwargs)
+    return (processor.batch_decode(predicted_ids, skip_special_tokens=True)[0] or "").strip()
 
 
 def _whisper_process_reserved_gib() -> float:
@@ -814,12 +896,7 @@ def _whisper_process_reserved_gib() -> float:
     if index is None:
         return 0.0
     try:
-        from vllm_omni.platforms import current_omni_platform
-
-        if not current_omni_platform.is_available():
-            return 0.0
-        device = current_omni_platform.get_torch_device(index)
-        return current_omni_platform.memory_reserved(device) / 1024**3
+        return torch.get_device_module(_WHISPER_LOADED_DEVICE).memory_reserved(index) / 1024**3
     except Exception:
         return 0.0
 
@@ -830,23 +907,20 @@ def _whisper_transcribe_in_current_process(
     language: str | None = None,
     temperature_fallback: bool = False,
 ) -> tuple[str, str, float]:
-    model = _get_whisper_model(model_size)
-    if temperature_fallback:
-        import torch
-
-        # Seed only the isolated ASR worker. This keeps fallback sampling
-        # reproducible without modifying the model server or pytest RNG state.
-        torch.manual_seed(WHISPER_TEMPERATURE_FALLBACK_SEED)
-    text = model.transcribe(
-        output_path,
-        temperature=WHISPER_TEMPERATURE_FALLBACK if temperature_fallback else 0.0,
-        word_timestamps=True,
-        condition_on_previous_text=False,
-        # None keeps whisper's auto-detection. Do not default this to a
-        # language: callers include non-English audio tests.
-        language=language,
-    )["text"]
-    device = _WHISPER_LOADED_DEVICE or "cpu"
+    if "/" in model_size:
+        text = _hf_whisper_transcribe(output_path, model_size, language)
+    else:
+        model = _get_whisper_model(model_size)
+        if temperature_fallback:
+            torch.manual_seed(WHISPER_TEMPERATURE_FALLBACK_SEED)
+        text = model.transcribe(
+            output_path,
+            temperature=WHISPER_TEMPERATURE_FALLBACK if temperature_fallback else 0.0,
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            language=language,
+        )["text"]
+    device = _WHISPER_LOADED_DEVICE
     reserved = _whisper_process_reserved_gib() if _accelerator_index_from_device(device) is not None else 0.0
     return text or "", device, reserved
 
@@ -912,7 +986,12 @@ def _get_transcriber() -> concurrent.futures.ProcessPoolExecutor:
     with _TRANSCRIBER_LOCK:
         if _TRANSCRIBER is None:
             ctx = multiprocessing.get_context("spawn")
-            _TRANSCRIBER = concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=ctx)
+            _TRANSCRIBER = concurrent.futures.ProcessPoolExecutor(
+                max_workers=1,
+                mp_context=ctx,
+                initializer=_init_whisper_worker,
+                initargs=(_select_whisper_device(),),
+            )
         return _TRANSCRIBER
 
 

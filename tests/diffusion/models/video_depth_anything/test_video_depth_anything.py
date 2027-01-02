@@ -65,13 +65,16 @@ def test_network_size_follows_the_reference_resize(height, width, input_size, ex
 
 
 def test_options_are_validated():
+    """Defaults and rejected options; another depth model's ``return_confidence`` hint is ignored."""
     assert P.parse_options({}) == (518, 1280)
     assert P.parse_options({"input_size": 392, "max_res": -1}) == (392, -1)
+    assert P.parse_options({"return_confidence": False}) == (518, 1280)
     for extra, message in (
         ({"input_size": 500}, "multiple of 14"),
         ({"input_size": 1036}, "multiple of 14"),
         ({"input_size": True}, "integer"),
         ({"max_res": 0}, "max_res"),
+        ({"frame_stride": 2}, "does not support frame_stride"),
     ):
         with pytest.raises(ValueError, match=message):
             P.parse_options(extra)
@@ -168,11 +171,13 @@ def test_oversized_stream_is_rejected_while_decoding(monkeypatch):
     frames = [np.zeros((4, 6, 3), np.uint8)] * 60
     monkeypatch.setattr(P, "_video_frames", lambda video: (iter(frames), None, None))
     calls = []
-    monkeypatch.setattr(
-        pipeline,
-        "_window_depth",
-        lambda inputs, height, width: calls.append(1) or np.ones((32, height, width), np.float32),
-    )
+
+    def window_depth(inputs, height, width):
+        """Count the window and return a constant depth."""
+        calls.append(1)
+        return np.ones((32, height, width), np.float32)
+
+    monkeypatch.setattr(pipeline, "_window_depth", window_depth)
     with pytest.raises(ValueError, match="54 frames at 6x4 exceed it"):
         pipeline.estimate("stream.mkv", input_size=14, max_res=-1)
     assert len(calls) == 1
@@ -192,10 +197,12 @@ def test_importing_checkpoints_does_not_load_the_pipeline():
 
 
 def test_pipeline_runs_end_to_end_on_random_weights():
+    """A relative checkpoint returns inverse depth for every input frame."""
     pipeline = _pipeline()
     video = np.random.default_rng(0).integers(0, 255, (35, 20, 30, 3), dtype=np.uint8)
     result = pipeline.estimate(video, input_size=28, max_res=-1)
     assert result["depth"].shape == (35, 20, 30) and result["metric"] is False
+    assert result["inverse"] is True and result["frame_indices"] == list(range(35))
     assert np.isfinite(result["depth"]).all() and (result["depth"] >= 0).all()
 
 

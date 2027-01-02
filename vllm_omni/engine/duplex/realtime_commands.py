@@ -121,10 +121,11 @@ def build_append_audio(
     *,
     defaults: RealtimeInputDefaults,
     hints_source: Mapping[str, object] | None = None,
+    resample: bool = True,
 ) -> AppendAudio:
     """Decode one audio append (shared codec) and pack it as the duplex command."""
     try:
-        decoded = decode_audio_append(event, defaults=defaults, hints_source=hints_source)
+        decoded = decode_audio_append(event, defaults=defaults, hints_source=hints_source, resample=resample)
     except RealtimeProtocolError as exc:
         raise DuplexCommandError(str(exc), code=exc.code, event_id=exc.event_id) from exc
     return AppendAudio(
@@ -133,6 +134,7 @@ def build_append_audio(
         format=decoded.format,
         sample_rate_hz=decoded.sample_rate_hz,
         is_speech=decoded.is_speech,
+        silence_rms=defaults.overlap_silence_rms if decoded.is_speech is None else None,
         video_frames=decoded.video_frames,
         duration_ms=decoded.duration_ms,
         audio_end_ms=decoded.audio_end_ms,
@@ -210,7 +212,7 @@ def translate_realtime_command(
         )
 
     if event_type == "input_audio_buffer.append":
-        return build_append_audio(dict(payload), defaults=defaults)
+        return build_append_audio(dict(payload), defaults=defaults, resample=False)
 
     if event_type in {"input_audio_buffer.commit", "input.commit"}:
         final = payload.get("final", True)

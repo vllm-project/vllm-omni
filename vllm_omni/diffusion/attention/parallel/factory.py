@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Build attention parallelism strategies from the diffusion config and active process groups."""
+
 from __future__ import annotations
 
 from vllm.logger import init_logger
@@ -25,8 +27,30 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 )
 from vllm_omni.diffusion.distributed.ulysses_transport import AUTO, COPY_ENGINE, select_transport
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
+
+
+def _npu_chunk_sizes(chunk_sizes: object, chunks: int, degree: int) -> tuple[int, ...] | None:
+    """Freeze the configured NPU chunk sizes in order, or return None for equal chunks.
+
+    Explicit chunk sizes raise ValueError unless NPU overlap is enabled and each
+    chunk has a positive integer head count. Each layer checks its own head count.
+    """
+    if chunk_sizes is None:
+        return None
+    if not current_omni_platform.is_npu():
+        raise ValueError("Explicit Ulysses chunk sizes require NPU")
+    if degree <= 1 or chunks <= 0:
+        raise ValueError("Set ulysses_overlap_chunks and a Ulysses degree greater than one")
+    if (
+        not isinstance(chunk_sizes, list)
+        or len(chunk_sizes) != chunks
+        or any(type(w) is not int or w <= 0 for w in chunk_sizes)
+    ):
+        raise ValueError("ulysses_overlap_chunk_sizes must have one positive integer per chunk")
+    return tuple(chunk_sizes)
 
 
 def build_parallel_attention_strategy(
@@ -56,7 +80,17 @@ def build_parallel_attention_strategy(
     ulysses_degree = getattr(p, "ulysses_degree", 1)
     ring_degree = getattr(p, "ring_degree", 1)
     allgather_degree = getattr(p, "allgather_degree", 1)
+    ulysses_mode = getattr(p, "ulysses_mode", "strict")
     ulysses_overlap_chunks = int(getattr(p, "ulysses_overlap_chunks", 0) or 0)
+    options = getattr(cfg, "additional_config", None) or {}
+    chunk_sizes = _npu_chunk_sizes(options.get("ulysses_overlap_chunk_sizes"), ulysses_overlap_chunks, ulysses_degree)
+    strict_pure_ulysses = ulysses_mode == "strict" and ring_degree == 1 and allgather_degree == 1
+    if chunk_sizes is not None and not strict_pure_ulysses:
+        raise ValueError(
+            "ulysses_overlap_chunk_sizes requires strict pure Ulysses "
+            "(ulysses_mode='strict', ring_degree=1, allgather_degree=1)"
+        )
+
     ulysses_a2a_backend = getattr(p, "ulysses_a2a_backend", AUTO)
     ulysses_a2a_permute = ulysses_a2a_backend == COPY_ENGINE
     if ulysses_a2a_permute:
@@ -64,7 +98,7 @@ def build_parallel_attention_strategy(
 
         validate_a2a_permute_config(
             enforce_eager=getattr(cfg, "enforce_eager", False),
-            ulysses_mode=getattr(p, "ulysses_mode", "strict"),
+            ulysses_mode=ulysses_mode,
             ulysses_degree=ulysses_degree,
             ring_degree=ring_degree,
             allgather_degree=allgather_degree,
@@ -123,12 +157,7 @@ def build_parallel_attention_strategy(
     # Ulysses (or Hybrid Ulysses+Ring)
     if ulysses_degree > 1:
         logger.debug(f"Using UlyssesParallelAttention (ulysses_degree={ulysses_degree})")
-        strict_pure = (
-            ring_degree == 1
-            and getattr(p, "ulysses_mode", "strict") == "strict"
-            and (scatter_idx, gather_idx) == (2, 1)
-            and not causal
-        )
+        strict_pure = strict_pure_ulysses and (scatter_idx, gather_idx) == (2, 1) and not causal
         transport = select_transport(
             ulysses_a2a_backend,
             sp_group.ulysses_group,
@@ -138,14 +167,19 @@ def build_parallel_attention_strategy(
             overlap_chunks=ulysses_overlap_chunks,
         )
         ulysses_a2a_permute = transport == COPY_ENGINE
+        # On NPU the overlap is a chunked HCCL pipeline that does its own permute, so it does not
+        # depend on the copy-engine (symmetric-memory) transport being selected.
+        npu_overlap = ulysses_overlap_chunks > 0 and current_omni_platform.is_npu()
         return UlyssesParallelAttention(
             sp_group=sp_group,
             scatter_idx=scatter_idx,
             gather_idx=gather_idx,
             use_sync=use_sync,
             ulysses_a2a_permute=ulysses_a2a_permute,
-            # The overlap runs on the copy-engine exchange only.
-            ce_overlap_chunks=ulysses_overlap_chunks if ulysses_a2a_permute else 0,
+            strict_pure=strict_pure,
+            # On CUDA the overlap runs on the copy-engine exchange only.
+            ce_overlap_chunks=ulysses_overlap_chunks if (ulysses_a2a_permute or npu_overlap) else 0,
+            ce_overlap_chunk_sizes=chunk_sizes,
         )
 
     # Pure Ring Attention

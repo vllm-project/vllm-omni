@@ -77,7 +77,7 @@ def test_deploy_is_one_duplex_stage_without_unsupported_engine_options() -> None
 
     assert deploy.session_mode == "duplex"
     assert deploy.duplex_session.max_sessions == stage.yaml_engine_args["max_num_seqs"] == 2
-    # HaruForConditionalGeneration refuses both at startup (_check_supported).
+    # Haru-4B default deploy keeps async_scheduling disabled (CPU/generic fallback) and prefix caching off.
     assert stage.yaml_engine_args["async_scheduling"] is False
     assert stage.yaml_engine_args["enable_prefix_caching"] is False
     assert stage.yaml_engine_args["skip_tokenizer_init"] is True

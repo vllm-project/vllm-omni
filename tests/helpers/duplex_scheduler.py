@@ -16,12 +16,17 @@ from vllm_omni.config import OmniModelConfig
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import EngineCoreOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+
+# Upstream #61452 moved the allocation policy out of KVCacheSpecs: the group
+# now carries the manager explicitly (the window reach lives in
+# ``SlidingWindowManager.Params``), and ``Scheduler.__init__`` reads
+# ``group.prefix_replay_tokens`` off every group.
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 # isort: on
 
@@ -37,11 +42,12 @@ def make_engine_duplex_scheduler(
     *,
     max_model_len: int = DUPLEX_MAX_MODEL_LEN,
     sliding_window: int = DUPLEX_MAX_MODEL_LEN,
+    max_num_seqs: int = DUPLEX_MAX_NUM_SEQS,
 ) -> OmniARScheduler:
     """A Stage-0 duplex scheduler built from real vLLM configs with a real KV
     cache manager, so admission, chunked prefill, the resumable stop and the
     streaming update all run production code. The KV spec mirrors Helium's
-    per-layer sliding window; the pool holds ``DUPLEX_MAX_NUM_SEQS`` full contexts."""
+    per-layer sliding window; the pool holds ``max_num_seqs`` full contexts."""
     LlamaConfig(
         hidden_size=64,
         intermediate_size=128,
@@ -58,7 +64,7 @@ def make_engine_duplex_scheduler(
         model_config=OmniModelConfig.from_vllm_model_config(model_config, stage_id=0, session_mode="duplex"),
         # PersonaPlex Stage 0: synchronous scheduling, 512-token budget.
         scheduler_config=SchedulerConfig(
-            max_num_seqs=DUPLEX_MAX_NUM_SEQS,
+            max_num_seqs=max_num_seqs,
             max_num_batched_tokens=512,
             max_model_len=max_model_len,
             enable_chunked_prefill=True,
@@ -67,40 +73,50 @@ def make_engine_duplex_scheduler(
         ),
         cache_config=CacheConfig(block_size=DUPLEX_BLOCK_SIZE, enable_prefix_caching=False),
     )
-    num_blocks = DUPLEX_MAX_NUM_SEQS * (max_model_len // DUPLEX_BLOCK_SIZE + 2)
+    num_blocks = max_num_seqs * (max_model_len // DUPLEX_BLOCK_SIZE + 2)
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    spec = SlidingWindowSpec(
+    spec = AttentionSpec(
         block_size=DUPLEX_BLOCK_SIZE,
         num_kv_heads=2,
         head_size=32,
         dtype=torch.float16,
-        sliding_window=sliding_window,
     )
+    layer = SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["layers.0.attn"], spec)],
+        kv_cache_groups=[
+            KVCacheGroup(
+                dict.fromkeys(["layers.0.attn"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
+            )
+        ],
     )
-    # vLLM fills in its built-in KV managers only while the spec registry is
-    # empty, and a test module may already have imported a model package that
-    # registers its own spec. Registering the built-ins again is idempotent.
-    register_all_kvcache_specs(vllm_config)
     return OmniARScheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=DUPLEX_BLOCK_SIZE,
-        log_stats=False,
+        collect_stats=False,
     )
 
 
-def duplex_append(request_id: str, num_tokens: int) -> Request:
+def duplex_append(
+    request_id: str,
+    num_tokens: int,
+    *,
+    seed: int | None = None,
+    seeded_isolation: bool = False,
+) -> Request:
     """One PersonaPlex append: ``num_tokens`` placeholder slots (the join also
     carries the persona prefill) and one greedy token per frame."""
+    extra_args = {"omni_user_seed": True} if seeded_isolation else None
     return Request(
         request_id=request_id,
         prompt_token_ids=[0] * num_tokens,
-        sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+        sampling_params=SamplingParams(max_tokens=1, temperature=0.0, seed=seed, extra_args=extra_args),
         pooling_params=None,
         arrival_time=0.0,
         block_hasher=None,

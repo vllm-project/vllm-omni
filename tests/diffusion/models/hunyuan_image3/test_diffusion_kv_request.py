@@ -6,16 +6,16 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-import vllm.v1.core.single_type_kv_cache_manager as native_kv_managers
 from transformers.utils.generic import ModelOutput
 from vllm.lora.request import LoRARequest
 from vllm.utils.hashing import get_hash_fn_by_name
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 import vllm_omni.diffusion.diffusion_engine as engine_module
 import vllm_omni.diffusion.diffusion_kv.kv_cache_utils as kv_utils
 import vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 as pipeline_module
 import vllm_omni.diffusion.models.hunyuan_image3.request_layout as layout_module
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -450,13 +450,12 @@ def test_text_prefix_hashes_include_lora_identity_and_scale(guidance_scale: floa
 
 @pytest.fixture
 def prefix_cache_manager(request):
-    native_kv_managers.register_all_kvcache_specs(None)
-    spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
     num_blocks = 64
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[build_kv_cache_tensor(spec, num_blocks, ["layer0"])],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer0"], kv_cache_spec=spec)],
+        kv_cache_groups=[full_attention_group(["layer0"], spec)],
     )
     manager = DiffusionKVCacheManager(
         config,

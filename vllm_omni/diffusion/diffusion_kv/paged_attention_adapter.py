@@ -16,7 +16,8 @@ from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.selector import get_attn_backend
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 
@@ -181,6 +182,15 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AttentionSpec:
         del vllm_config
         return self.spec
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        # Upstream #61452 retired the spec-only contract: AttentionLayerBase
+        # now requires the layer config (manager policy + spec) instead. The
+        # diffusion paged adapter pages full attention, so its pages are
+        # allocated by the full-attention manager over the same spec; omni's
+        # own diffusion runners keep consuming get_kv_cache_spec directly.
+        del vllm_config
+        return FullAttentionManager.layer_config(self.spec)
 
 
 @dataclass(frozen=True)

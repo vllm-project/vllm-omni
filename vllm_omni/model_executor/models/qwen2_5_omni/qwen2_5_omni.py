@@ -6,13 +6,11 @@ from __future__ import annotations
 import glob
 import os
 from collections.abc import Iterable
-from functools import cached_property
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 import torch.nn as nn
-from transformers import PretrainedConfig
+from transformers import AutoConfig, PretrainedConfig
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
     Qwen2_5OmniConfig,
     Qwen2_5OmniTalkerConfig,
@@ -30,7 +28,6 @@ from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_p
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.data_entry_keys import OmniPayload
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
@@ -40,15 +37,13 @@ from vllm_omni.model_executor.layers.rotary_embedding.mrope import (
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
+    Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniThinkerDummyInputsBuilder,
     Qwen2_5OmniThinkerMultiModalProcessor,
     Qwen2_5OmniThinkerProcessingInfo,
 )
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights, split_list_into_ranges
 from vllm_omni.platforms import current_omni_platform
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 # `get_llm_pos_ids_for_vision` was removed from upstream vLLM (commit
 # 0cf49a5d15); vllm-omni keeps an identical copy as a static method on
@@ -87,13 +82,31 @@ def resolve_speaker(requested: object) -> str:
     dummy_inputs=Qwen2_5OmniThinkerDummyInputsBuilder,
 )
 class Qwen2_5OmniForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE, Qwen2_5OmniConditionalGenerationMixin, CustomProcessMixin
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsMRoPE,
+    Qwen2_5OmniEagle3Mixin,
+    Qwen2_5OmniConditionalGenerationMixin,
+    CustomProcessMixin,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.has_preprocess = False
         self.have_multimodal_outputs = True
+        self._returns_aux_hidden_states = False
+        self._num_aux_hidden_states = 0
         config: Qwen2_5OmniConfig = vllm_config.model_config.hf_config
+        if not hasattr(config, "thinker_config"):
+            # Upstream get_config unwraps the checkpoint to the bare thinker config;
+            # reload the top-level config for the talker and token2wav sub-configs.
+            name_or_path = getattr(config, "name_or_path", None)
+            if name_or_path:
+                config = AutoConfig.from_pretrained(
+                    name_or_path,
+                    trust_remote_code=bool(vllm_config.model_config.trust_remote_code),
+                    revision=vllm_config.model_config.revision,
+                )
         multimodal_config = vllm_config.model_config.multimodal_config
         # keep vllm_config for later submodule init
         self.vllm_config = vllm_config
@@ -115,8 +128,6 @@ class Qwen2_5OmniForConditionalGeneration(
         # else-branch below, so an unset stage would otherwise build no submodule
         # at all and fail later at self.thinker.
         self.model_stage = getattr(vllm_config.model_config, "model_stage", None) or "thinker"
-        # AR forwards return tensors; only Code2Wav returns OmniOutput.
-        self.mrv2_forward_returns_tensor = self.model_stage in ("thinker", "talker")
         if self.model_stage == "thinker":
             # Initialize thinker model (multimodal processing)
             self.thinker = init_vllm_registered_model(
@@ -236,14 +247,6 @@ class Qwen2_5OmniForConditionalGeneration(
         if token2wav_device is not None and self.token2wav is not None:
             self.token2wav.to(token2wav_device)
 
-    @cached_property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -273,12 +276,12 @@ class Qwen2_5OmniForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         generate_audio: bool = True,
         codec: torch.Tensor | None = None,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         sampler=None,
         additional_information: dict[str, object] | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors | OmniOutput:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors | OmniOutput:
         """
         Workflow:
         1) Thinker: multimodal understanding → text hidden states.
@@ -351,13 +354,42 @@ class Qwen2_5OmniForConditionalGeneration(
                 **kwargs,
             )
 
-            if isinstance(thinker_output, tuple):
+            aux_hidden_states = None
+            if self._returns_aux_hidden_states:
+                if not isinstance(thinker_output, tuple) or len(thinker_output) != 2:
+                    returned_desc = (
+                        f"tuple of length {len(thinker_output)}"
+                        if isinstance(thinker_output, tuple)
+                        else type(thinker_output).__name__
+                    )
+                    raise RuntimeError(
+                        f"Qwen2.5-Omni Thinker returned {returned_desc} instead of "
+                        "(hidden_states, aux_hidden_states) for the drafter's "
+                        f"{self._num_aux_hidden_states} target layers"
+                    )
+                text_hidden_states, aux_hidden_states = thinker_output
+                if not isinstance(aux_hidden_states, (list, tuple)) or len(aux_hidden_states) != (
+                    self._num_aux_hidden_states
+                ):
+                    actual_desc = (
+                        f"{type(aux_hidden_states).__name__} of length {len(aux_hidden_states)}"
+                        if isinstance(aux_hidden_states, (list, tuple))
+                        else type(aux_hidden_states).__name__
+                    )
+                    raise RuntimeError(
+                        f"Qwen2.5-Omni Thinker returned {actual_desc} for the drafter's "
+                        f"{self._num_aux_hidden_states} target layers"
+                    )
+            elif isinstance(thinker_output, tuple):
                 embeds, text_hidden_states = thinker_output
             else:
                 text_hidden_states = thinker_output
 
             # AR stages expose tensors to native CUDA graph capture/replay.
-            return text_hidden_states.reshape(-1, text_hidden_states.shape[-1])
+            text_hidden_states = text_hidden_states.reshape(-1, text_hidden_states.shape[-1])
+            if aux_hidden_states is not None:
+                return text_hidden_states, aux_hidden_states
+            return text_hidden_states
 
         # 2) Talker (if codec not provided)
         if self.model_stage == "talker":
@@ -843,33 +875,27 @@ class Qwen2_5OmniForConditionalGeneration(
             mask_multimodal_tokens=False,
         )
 
+        reply_conditioning = torch.cat(
+            [
+                reply_conditioning,
+                self.embed_text_eos_token.to(reply_conditioning),
+                self.embed_text_pad_token.to(reply_conditioning),
+            ],
+            dim=0,
+        )
         req_input_ids, req_embeds = self._thinker_to_talker_prefill(
             speaker=resolve_speaker(payload.get("speaker")),
             output_prompt_embeds=reply_conditioning,
-            output_token_ids=thinker_output_token_ids,
             thinker_prompt_embeds=prompt_conditioning,
             prompt_token_ids=prompt_token_ids,
         )
-
-        if reply_conditioning.shape[0] > 0:
-            terminal_conditioning = torch.cat(
-                [
-                    self.embed_text_eos_token.to(dtype=input_embeds.dtype, device=reply_conditioning.device),
-                    self.embed_text_pad_token.to(dtype=input_embeds.dtype, device=reply_conditioning.device),
-                ],
-                dim=0,
-            )
-            update_dict.setdefault("embed", {})["thinker_reply"] = (
-                torch.cat([reply_conditioning[1:], terminal_conditioning], dim=0).detach().to("cpu").contiguous()
-            )
-
+        update_dict.setdefault("embed", {})["thinker_reply"] = reply_conditioning[1:].detach().to("cpu").contiguous()
         return req_input_ids, req_embeds, update_dict
 
     def _thinker_to_talker_prefill(
         self,
         speaker: str,
         output_prompt_embeds,
-        output_token_ids,
         thinker_prompt_embeds,
         prompt_token_ids,
     ):
@@ -877,8 +903,6 @@ class Qwen2_5OmniForConditionalGeneration(
         if hasattr(talker_hf_config, "talker_config"):
             talker_hf_config = talker_hf_config.talker_config
 
-        # if len(output.outputs[0].token_ids) == 2:
-        # issue request
         prompt_embeds = torch.cat(
             [
                 thinker_prompt_embeds,
@@ -888,26 +912,11 @@ class Qwen2_5OmniForConditionalGeneration(
             dim=0,
         )
 
-        prompt_token_ids_processed = prompt_token_ids + [
+        codec_ids = [talker_hf_config.tts_codec_mask_token_id] * len(prompt_token_ids) + [
             talker_hf_config.tts_codec_pad_token_id,
-            output_token_ids[0],
+            talker_hf_config.tts_codec_start_token_id,
         ]
-        input_tokens_len = len(prompt_token_ids_processed)
-        # the code below is from model runner in Qwen, may need to further discuss later
-        if input_tokens_len > 2:
-            prompt_token_ids_processed = [self.talker_config.tts_codec_mask_token_id] * (input_tokens_len - 2) + [
-                self.talker_config.tts_codec_pad_token_id,
-                self.talker_config.tts_codec_start_token_id,
-            ]
-        else:
-            prompt_token_ids_processed = [
-                self.talker_config.tts_codec_pad_token_id,
-                self.talker_config.tts_codec_start_token_id,
-            ][-input_tokens_len:]
-        if isinstance(prompt_token_ids_processed, list):
-            prompt_token_ids_processed = (
-                torch.Tensor(prompt_token_ids_processed).to(torch.int64).to(self._module_device(self.talker))
-            )
+        prompt_token_ids_processed = torch.tensor(codec_ids, dtype=torch.long, device=self._module_device(self.talker))
         return prompt_token_ids_processed, prompt_embeds
 
     def thinker_to_talker_decode(self, input_ids, input_embeds, thinker_reply, offset: int):
@@ -946,14 +955,6 @@ class Qwen2_5OmniForConditionalGeneration(
 
         # Use thinker model for logits computation
         return self.model.compute_logits(hidden_states)
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput | None:
-        # Use thinker model for sampling
-        return self.model.sample(logits, sampling_metadata)
 
     def _init_token2wav_model(self, hf_model_folder):
         """Initialize speaker resources if provided; model is constructed in

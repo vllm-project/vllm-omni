@@ -50,11 +50,10 @@ class OmniNPUWorkerBase(NPUWorker):
     def _capture_auxiliary_graphs(self) -> None:
         """Let opt-in models warm valid inputs before the worker becomes ready.
 
-        Mirrors ``OmniGPUWorkerBase._capture_auxiliary_graphs``: the CUDA base
-        has called this from ``compile_or_warm_up_model`` for a while, the NPU
-        base did not, so a model that relies on the hook (e.g. capturing its
-        audio graphs at startup rather than on the first request) silently
-        skipped it on Ascend.
+        Mirrors ``OmniGPUWorkerBase._capture_auxiliary_graphs``, which the CUDA
+        base calls at the end of vLLM's warmup. Without this call, a model that
+        captures its audio graphs at startup would defer them to the first
+        request on Ascend.
         """
         capture = getattr(self.model_runner.model, "capture_auxiliary_graphs", None)
         if callable(capture):

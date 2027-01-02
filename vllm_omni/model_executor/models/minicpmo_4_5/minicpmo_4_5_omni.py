@@ -19,8 +19,7 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -37,13 +36,34 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
 
+from vllm_omni.model_executor.common.streaming_slice import (
+    VirtualPaddedPrompt,
+    optional_int,
+    resolve_preprocess_phase,
+    slice_streaming_step_inputs,
+)
+from vllm_omni.model_executor.duplex_action_capture import (
+    CaptureStep,
+    DuplexActionCaptureProducer,
+    capture_log,
+    capture_log1m,
+    masked_log_softmax,
+)
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     APPEND_TEXT_TOKEN_IDS_KEY,
+    INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
     record_turn_sample,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
+from vllm_omni.model_executor.models.minicpmo_4_5.live.encoder import (
+    LIVE_AUDIO_KEY,
+    LIVE_ENCODER_KEY,
+    LiveEncoderState,
+    apply_live_audio,
+    live_preempted_rows,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMDummyInputsBuilder,
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -54,12 +74,31 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.npu.graph_tools import NPUGraphCaptureError
+from vllm_omni.protocol.duplex.action_records import ACTION_FORCED, ACTION_REEMIT, ACTION_SAMPLED, build_unit_payload
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
+
+from .duplex.duplex_prompt_snapshot import pack_duplex_prompt_ids
 
 logger = init_logger(__name__)
 
+# The Thinker stage, where the duplex action-capture payloads are sampled.
+_CAPTURE_STAGE_ID = 0
+_CAPTURE_STREAMS = (
+    {"name": "boundary", "stage": _CAPTURE_STAGE_ID, "modality": "audio"},
+    {"name": "content", "stage": _CAPTURE_STAGE_ID, "modality": "audio"},
+)
+# Stage-0 repetition penalty, applied to the history window after the forbidden mask.
+_REPETITION_PENALTY = 1.05
 
-def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
+
+def _duplex_row_outputs(
+    request_infos: list[Any],
+    *,
+    completes_prefill: Iterable[bool],
+    pack_prompt_ids: bool = False,
+    include_prompt_token_ids: bool = True,
+) -> dict[str, Any]:
     """Build the per-row duplex handoff metadata for Thinker outputs."""
     duplex_rows = []
     for req_info in request_infos:
@@ -71,16 +110,36 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
     # audio follows text on the same resumable scheduler request.
     outputs["duplex_text_input"] = [info.get("text_input") is True for info in duplex_rows]
     outputs["duplex_explicit_reply"] = [info.get("duplex_explicit_reply") is True for info in duplex_rows]
-    prompt_rows = []
-    for duplex_info in duplex_rows:
-        prompt_token_ids = duplex_info.get("duplex_prompt_token_ids")
-        # This is a complete per-handoff snapshot, not a generated
-        # tensor delta. Keep it as row-local metadata so output
-        # accumulation replaces the previous value instead of
-        # attempting to concatenate variable-length prompts.
-        prompt_rows.append(list(prompt_token_ids) if isinstance(prompt_token_ids, list) else None)
-    if any(row is not None for row in prompt_rows):
-        outputs["duplex_prompt_token_ids"] = prompt_rows
+    outputs[INTERRUPTION_KEY] = [info.get(INTERRUPTION_KEY) is True for info in duplex_rows]
+    # Wire multimodal metadata accepts tensors only. Publish the host identity
+    # with prefill; the orchestrator retains it until this unit finishes.
+    if any(info.get("data_plane") is True for info in duplex_rows):
+        outputs["meta"] = {
+            "duplex_input_item_id_utf8": [
+                torch.tensor(
+                    list(str(payload.get("realtime_item_id") or "").encode("utf-8"))
+                    if row_finished_prefill and isinstance(payload := duplex_info.get("payload"), dict)
+                    else [],
+                    dtype=torch.uint8,
+                )
+                for duplex_info, row_finished_prefill in zip(duplex_rows, completes_prefill, strict=True)
+            ]
+        }
+    if include_prompt_token_ids:
+        prompt_rows = []
+        for duplex_info in duplex_rows:
+            prompt_token_ids = duplex_info.get("duplex_prompt_token_ids")
+            # This is a complete per-handoff snapshot, not a generated
+            # tensor delta. Keep it as row-local metadata so output
+            # accumulation replaces the previous value instead of
+            # attempting to concatenate variable-length prompts.
+            if isinstance(prompt_token_ids, list):
+                snapshot = pack_duplex_prompt_ids(prompt_token_ids) if pack_prompt_ids else list(prompt_token_ids)
+            else:
+                snapshot = None
+            prompt_rows.append(snapshot)
+        if any(row is not None for row in prompt_rows):
+            outputs["duplex_prompt_token_ids"] = prompt_rows
 
     special_rows = [
         info if isinstance(info := duplex_info.get("special_token_ids"), dict) else {} for duplex_info in duplex_rows
@@ -96,13 +155,15 @@ def _duplex_row_outputs(request_infos: list[Any]) -> dict[str, Any]:
         # accumulated metadata over the values later appends publish.
         # Host tensors: every consumer reads them on the host, and a pageable
         # host->device copy per row and key would wait for the whole forward.
-        outputs["meta"] = {
-            key: [
-                torch.tensor([value if isinstance(value, int) and value >= 0 else constant], dtype=torch.long)
-                for value in (special.get(key) for special in special_rows)
-            ]
-            for key, constant in sorted(special_values.items())
-        }
+        outputs.setdefault("meta", {}).update(
+            {
+                key: [
+                    torch.tensor([value if isinstance(value, int) and value >= 0 else constant], dtype=torch.long)
+                    for value in (special.get(key) for special in special_rows)
+                ]
+                for key, constant in sorted(special_values.items())
+            }
+        )
     return outputs
 
 
@@ -128,6 +189,185 @@ def _generator_rewind(generator: torch.Generator) -> Callable[[], None]:
     except RuntimeError:  # not a Philox generator (CPU)
         state = generator.get_state()
         return lambda: generator.set_state(state)
+
+
+def _side_channel_column(chunks: dict[int, torch.Tensor], count: int) -> list[Any]:
+    """The per-position slices a draw filled its side channel with, as one host read."""
+    return torch.stack([chunks[position] for position in range(count)]).reshape(-1).tolist()
+
+
+def _passthrough_preprocess(
+    model: Any,
+    input_ids: torch.Tensor,
+    input_embeds: torch.Tensor | None,
+    updates: dict[str, object] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
+    embeds = input_embeds if input_embeds is not None else model.get_input_embeddings(input_ids)
+    return input_ids, embeds, updates if updates is not None else {}
+
+
+def _preprocess_duplex_append(
+    model: Any,
+    *,
+    input_ids: torch.Tensor,
+    input_embeds: torch.Tensor | None,
+    duplex: dict[str, Any],
+    req_id: Any,
+    prompt_len_meta: int | None,
+    token_offset: int,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+        _UnrecoverableWindowError,
+        align_first_stage0_header,
+        record_stage0_replay_snapshot,
+        recover_preempted_stage0_prompt,
+    )
+
+    helper = model._duplex_data_plane_helper()
+    session_id = str(duplex.get("session_id") or "")
+    payload = duplex.get("payload")
+    if not session_id or not isinstance(payload, dict):
+        return _passthrough_preprocess(
+            model, input_ids, input_embeds, {"duplex": {"prefill_success": False, "reason": "bad_duplex_payload"}}
+        )
+
+    # A deferred sample of this session updates the latches its append reads.
+    model._commit_minicpmo45_duplex_pending_samples(session_ids={session_id})
+    state = model._minicpmo45_duplex_session_state(helper, session_id, duplex)
+    if req_id is not None:
+        # Own the session from its first append: MRv2 samples no partial
+        # prefill row, so a request cancelled mid-prefill never reaches
+        # prepare_duplex_sampling and on_requests_finished must still free it.
+        model._minicpmo45_duplex_request_session_map()[str(req_id)] = session_id
+
+    prefill_kwargs = model._minicpmo45_duplex_prefill_kwargs(duplex, payload)
+    seq = prefill_kwargs["seq"]
+    result = helper.take_staged_prefill(state, prefill_kwargs["epoch"], seq)
+    if result is None:  # not built by this step's preprocess_batch
+        audio_waveform = helper._decode_audio_payload(payload)
+        try:
+            prefill_kwargs.update(helper.frame_kwargs(duplex, payload))
+        except ValueError as exc:
+            return _passthrough_preprocess(
+                model, input_ids, input_embeds, {"duplex": {"prefill_success": False, "reason": str(exc)}}
+            )
+        result = helper._stage_prefill_embeddings_only(state, audio_waveform, **prefill_kwargs)
+
+    update_result = dict(result)
+    update_result["duplex_explicit_reply"] = (
+        duplex.get("final") is True and payload.get("_native_explicit_reply") is True
+    )
+    if result.get("stage0_window_replaced") is True:
+        window = duplex.get("stage0_window", {})
+        logger.info(
+            "MiniCPM-o Stage-0 window replaced: mode=%s drop_units=%s tokens=%s seq=%s",
+            window.get("mode"),
+            window.get("drop_units"),
+            result.get("num_input_tokens"),
+            seq,
+        )
+    update_result.pop("inputs_embeds", None)
+    if result.get("success") is not True:
+        failure_updates: dict[str, object] = {"duplex": update_result}
+        if error := result.get("request_error"):
+            failure_updates["request_error"] = error
+        return _passthrough_preprocess(model, input_ids, input_embeds, failure_updates)
+
+    target_dtype = input_embeds.dtype if input_embeds is not None else model.get_input_embeddings(input_ids[:1]).dtype
+    suffix_embeds = result["inputs_embeds"].to(device=input_ids.device, dtype=target_dtype)
+    suffix_token_ids = list(result.get("input_token_ids") or [])
+    prompt_len = prompt_len_meta if prompt_len_meta is not None else int(suffix_embeds.shape[0])
+
+    if (
+        token_offset == 0
+        and seq is not None
+        and seq > 1
+        and (state.replay_inputs or duplex.get("stage0_window", {}).get("tail_rollback", {}).get("in_place"))
+        and suffix_embeds.shape[0] < prompt_len
+        and not result.get("stage0_window_replaced")
+    ):
+        try:
+            recovered = recover_preempted_stage0_prompt(
+                helper,
+                state,
+                duplex,
+                prompt_len=prompt_len,
+                device=input_ids.device,
+                dtype=target_dtype,
+            )
+        except _UnrecoverableWindowError as exc:
+            return _passthrough_preprocess(model, input_ids, input_embeds, {"request_error": str(exc)})
+        if recovered is not None:
+            suffix_embeds, suffix_token_ids = recovered
+
+    pad_token_id = helper.stage_padding_token_id()
+    cached_pad: torch.Tensor | None = None
+
+    def pad_embed_fn() -> torch.Tensor:
+        nonlocal cached_pad
+        if cached_pad is None:
+            pad_id = torch.tensor([pad_token_id], dtype=input_ids.dtype, device=input_ids.device)
+            cached_pad = model.get_input_embeddings(pad_id).to(dtype=suffix_embeds.dtype)
+        return cached_pad
+
+    raw_start = duplex.get("open_input_start")
+    start = raw_start if isinstance(raw_start, int) and not isinstance(raw_start, bool) else None
+    first_header = (
+        seq == 1
+        and state.window_enabled
+        and start is not None
+        and not duplex.get("stage0_window", {}).get("replay_cut")
+    )
+    header_padding = 0
+    if first_header:
+        suffix_embeds, suffix_token_ids, header_padding = align_first_stage0_header(
+            state,
+            embeds=suffix_embeds,
+            token_ids=suffix_token_ids,
+            prompt_len=prompt_len,
+            start=start,
+            pad_token_id=pad_token_id,
+            pad_embed_fn=pad_embed_fn,
+        )
+    if prompt_len < int(suffix_embeds.shape[0]):
+        logger.warning(
+            "MiniCPM-o duplex append produced %d embeddings but the scheduler "
+            "reserved only %d prompt slots; the tail will be truncated. "
+            "Increase the duplex scheduler token budget.",
+            int(suffix_embeds.shape[0]),
+            prompt_len,
+        )
+
+    prompt = VirtualPaddedPrompt(
+        suffix_embeds=suffix_embeds,
+        suffix_token_ids=suffix_token_ids,
+        prompt_len=prompt_len,
+        pad_token_id=pad_token_id,
+    )
+    record_stage0_replay_snapshot(
+        state,
+        duplex,
+        prompt,
+        seq=seq,
+        start=start,
+        first_header=first_header,
+        header_padding=header_padding,
+        pad_embed_fn=pad_embed_fn,
+    )
+
+    sliced = slice_streaming_step_inputs(
+        prompt,
+        input_ids=input_ids,
+        token_offset=token_offset,
+        pad_embed_fn=pad_embed_fn,
+        embed_tokens=model.get_input_embeddings,
+    )
+    if sliced is None:
+        return _passthrough_preprocess(model, input_ids, input_embeds, {"duplex": update_result})
+    req_input_ids, req_embeds = sliced
+    if getattr(model, "_emits_downstream_latent", True):
+        update_result["duplex_prompt_token_ids"] = prompt.materialize_token_ids()
+    return req_input_ids, req_embeds, {"duplex": update_result}
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -166,12 +406,50 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self.config = config
         self.multimodal_config = multimodal_config
         from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+            has_colocated_npu_duplex_placement,
             patch_minicpmo_remote_config,
+            supports_colocated_npu_duplex_preparation,
         )
 
         patch_minicpmo_remote_config(config)
-
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
         self.model_stage = vllm_config.model_config.model_stage
+        is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+        early_cpu_preprocessing = additional_config.get("minicpmo_duplex_early_cpu_preprocessing", False)
+        if not isinstance(early_cpu_preprocessing, bool):
+            raise ValueError("minicpmo_duplex_early_cpu_preprocessing must be a boolean")
+        self._duplex_early_cpu_preprocessing = False
+        if early_cpu_preprocessing:
+            if self.model_stage == "llm" and is_duplex:
+                from vllm.v1.executor import Executor
+                from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+                self._duplex_early_cpu_preprocessing = issubclass(Executor.get_class(vllm_config), UniProcExecutor)
+                if not self._duplex_early_cpu_preprocessing:
+                    logger.warning_once(
+                        "minicpmo_duplex_early_cpu_preprocessing requires UniProcExecutor. "
+                        "Using scheduled CPU frame preparation instead."
+                    )
+            else:
+                logger.warning_once(
+                    "minicpmo_duplex_early_cpu_preprocessing applies only to the MiniCPM-o 4.5 "
+                    "native-duplex Thinker (model_stage='llm', session_mode='duplex'); ignoring option."
+                )
+        paging = getattr(vllm_config.model_config, "enable_whisper_paged_kv", False)
+        if not isinstance(paging, bool):
+            raise ValueError("enable_whisper_paged_kv must be a boolean")
+        self._whisper_paged_kv = paging and has_colocated_npu_duplex_placement(additional_config)
+        dedicated = additional_config.get("duplex_dedicated_preparation", False)
+        if not isinstance(dedicated, bool):
+            raise ValueError("duplex_dedicated_preparation must be a boolean")
+        self._colocated_npu_duplex = False
+        if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
+            if has_colocated_npu_duplex_placement(additional_config) or (
+                dedicated and getattr(vllm_config.model_config, "use_v2_model_runner", False)
+            ):
+                self._colocated_npu_duplex = supports_colocated_npu_duplex_preparation()
+            else:
+                logger.info("MiniCPM-o Thinker duplex preparation disabled by the resolved deployment")
         # Turn-mode Thinker outputs (latent, token ids and positions) are all
         # token-aligned, so MRv2 can restore them together on prefix hits.
         # Duplex uses a mutable KV window; Talker owns sampled codec outputs.
@@ -200,6 +478,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 hf_config=config,
                 # Use registry architecture key
                 architectures=["MiniCPMO45OmniLLMForConditionalGeneration"],
+            )
+            self.thinker._colocated_npu_duplex = self._colocated_npu_duplex and not getattr(
+                vllm_config.model_config, "enforce_eager", False
             )
             self.model = self.thinker
             self.talker = None
@@ -295,18 +576,30 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # preprocess for duplex audio, while the Talker converts the
         # tts_token_ids/tts_hidden_states handoff into its conditioning
         # embeddings and initializes request-local codec generation state.
-        is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
-        self.has_preprocess = self.model_stage == "tts" or (self.model_stage == "llm" and is_duplex)
+        # Live sessions keep turn-mode request lifecycles but stream unit audio
+        # through the same ``model_intermediate_buffer`` hook, so the Thinker
+        # must run ``preprocess`` on every resumable update.
+        is_live = bool(getattr(vllm_config.model_config, "supports_live_sessions", False))
+        self.has_preprocess = self.model_stage == "tts" or (self.model_stage == "llm" and (is_duplex or is_live))
+        if self.model_stage == "llm" and (is_duplex or is_live):
+            # Thinker preprocess only builds/replaces prompt-unit embeddings;
+            # decode rows already hold standard token embeddings from MRv2.
+            self.mrv2_decode_preprocess_is_identity = True
         # The duplex Thinker also serves media chat requests, whose image,
         # audio and video features come from the native MRv2 encoder.
-        self.preprocess_keeps_mm_inputs = self.model_stage == "llm" and is_duplex
+        self.preprocess_keeps_mm_inputs = self.model_stage == "llm" and (is_duplex or is_live)
         # Neither AR stage has a postprocess, so step outputs can use the
         # runner's async snapshot instead of a blocking per-step D2H.
         self.use_async_omni_output = self.model_stage in {"llm", "tts"}
-        # Code2Wav consumes codec codes and metadata, not Talker hidden states.
-        # Keep the Thinker hidden-state handoff, but avoid snapshotting and
-        # transporting an unused hidden tensor on every Talker decode step.
-        self.omni_pooler_payload_include_hidden = self.model_stage != "tts"
+        # Code2Wav consumes codec codes and metadata, not Talker hidden states,
+        # and a standalone Thinker-only deployment has no downstream llm2tts stage.
+        # Keep the Thinker hidden-state handoff only when a downstream stage
+        # consumes it; otherwise avoid snapshotting and copying unused latent
+        # tensors on every step while preserving control metadata (``meta.*``).
+        self._emits_downstream_latent = self.model_stage == "llm" and bool(
+            getattr(vllm_config.model_config, "has_downstream_stages", True)
+        )
+        self.omni_pooler_payload_include_hidden = self._emits_downstream_latent
 
         if self.model_stage == "llm" and is_duplex:
             # Only the duplex Thinker exposes the MRv2 batch-preprocess hook.
@@ -320,7 +613,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # constructs the model under the target-device context; the
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
-                self._duplex_data_plane_helper()
+                helper = self._duplex_data_plane_helper()
+            external_encoder = getattr(self.thinker, "uses_encoder_engine", False) is True
+            if external_encoder:
+                self.create_omni_model_state = self._create_encoder_model_state
+            if (
+                self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing or external_encoder
+            ) and helper._vision_prefetch_workers:
+                self.early_input_prefetch = helper.prefetch_vision_cpu
+            if external_encoder and getattr(helper, "pipelines_audio", False) is True:
+                self.input_ready = helper.input_ready
+                self.flush_encoder_inputs = helper.flush_encoder_inputs
 
     @property
     def tts_model(self) -> nn.Module | None:
@@ -359,9 +662,19 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             {row.request_id: row.session_id for row in rows if row.session_id is not None}
         )
         self._minicpmo45_duplex_row_payloads = {row.row_idx: row.payload for row in rows if row.payload is not None}
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        helper_sessions = getattr(helper, "sessions", None) if helper is not None else None
+        for row in rows:
+            state = helper_sessions.get(row.session_id) if isinstance(helper_sessions, dict) else None
+            if state is not None:
+                state.keep_listen_this_step = self._keeps_listen_this_step(state, row.payload)
         self._minicpmo45_duplex_row_max_tokens = {
             row.row_idx: row.max_tokens for row in rows if row.max_tokens is not None
         }
+        self._minicpmo45_capture_step = self._action_capture().begin_step(rows, logits.device)
+        # Rows whose logits a policy mask pinned to one token this step: engine-forced, not a decision.
+        pinned_rows: dict[int, str] = {}
+        self._minicpmo45_duplex_pinned_rows = pinned_rows
         if self.model_stage != "llm" or not rows or logits.ndim != 2:
             return
 
@@ -379,8 +692,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if not isinstance(force_listen_segments, set):
             force_listen_segments = set()
             self._minicpmo45_force_listen_applied_segments = force_listen_segments
-        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-        helper_sessions = getattr(helper, "sessions", None) if helper is not None else None
         for row in rows:
             row_idx = row.row_idx
             if row_idx < 0 or row_idx >= logits.shape[0]:
@@ -397,6 +708,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 pending_speech_context = (
                     bool(getattr(state, "pending_speech_context", False)) if state is not None else False
                 )
+                if payload.get("type") == "text" and not force_listen and getattr(state, "interrupted_turn", False):
+                    # An unforced text append explicitly requests a new answer.
+                    # After interruption, sampling a continuation marker or EOS
+                    # here can resume the old answer or finish without content.
+                    # Frame this reply with BOS; recording that sample consumes
+                    # the latch. Audio keeps its native listen/speak decision.
+                    bos_id = token_ids.get("tts_bos_token_id", -1)
+                    if 0 <= bos_id < logits.shape[-1]:
+                        logits[row_idx].fill_(float("-inf"))
+                        logits[row_idx].narrow(0, bos_id, 1).fill_(0.0)
+                        pinned_rows[row_idx] = "interrupt_reply_frame"
+                        continue
                 if is_speech is True:
                     if state is not None:
                         with suppress(Exception):
@@ -428,6 +751,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 logits[row_idx].fill_(float("-inf"))
                 logits[row_idx].narrow(0, listen_id, 1).fill_(0.0)
                 force_listen_segments.add(segment_key)
+                pinned_rows[row_idx] = "force_listen"
 
     # -------------------- Device utilities --------------------
     @staticmethod
@@ -492,228 +816,80 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             return self.get_input_embeddings(input_ids)
         return super().embed_input_ids(input_ids, multimodal_embeddings, is_multimodal=is_multimodal)
 
+    def _live_encoder_state(self, req_id: Any) -> LiveEncoderState | None:
+        """The request's streaming audio encoder cache, kept across resumable appends.
+
+        MRv2 rebuilds a streaming session's intermediate buffer from each
+        update, so the cache cannot live there: the next unit's audio must
+        attend to every unit before it, as the official ``streaming_prefill``
+        does. The state is dropped with the request (``on_requests_finished``).
+        """
+        if req_id is None:
+            return None
+        states = getattr(self, "_live_encoder_states", None)
+        if not isinstance(states, dict):
+            states = {}
+            self._live_encoder_states = states
+        key = str(req_id)
+        state = states.get(key)
+        if state is None:
+            state = states[key] = LiveEncoderState()
+        return state
+
     def preprocess(
         self,
         input_ids: torch.Tensor,
         input_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
-        """Model-runner data-plane hook for MiniCPM-o 4.5 duplex audio.
+        """Model-runner data-plane hook for MiniCPM-o 4.5 duplex and live audio.
 
         The scheduler owns the request, block table, attention metadata, KV,
-        and sampler. This hook only turns the current duplex audio append into
-        the prompt embeddings consumed by the normal runner forward.
+        and sampler. This hook only turns the current audio/vision/text append
+        into the scheduled prompt slice consumed by the normal runner forward.
         """
         if self.model_stage == "tts":
             return self.talker.preprocess(input_ids=input_ids, input_embeds=input_embeds, **kwargs)
         if self.model_stage != "llm":
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {}
+            return _passthrough_preprocess(self, input_ids, input_embeds)
 
-        if self.model_stage == "llm":
-            req_id = kwargs.get("req_id")
-            if req_id is not None:
-                if not hasattr(self, "_mrv2_sampling_infos"):
-                    self._mrv2_sampling_infos = {}
-                self._mrv2_sampling_infos[str(req_id)] = kwargs
+        req_id = kwargs.get("req_id")
+        if req_id is not None:
+            sampling_infos = getattr(self, "_mrv2_sampling_infos", None)
+            if sampling_infos is None:
+                sampling_infos = {}
+                self._mrv2_sampling_infos = sampling_infos
+            sampling_infos[str(req_id)] = kwargs
+
+        if isinstance(kwargs.get(LIVE_AUDIO_KEY), dict):
+            # /v1/live/sessions: streaming-encoded unit audio (live/encoder.py).
+            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
+            live_state = self._live_encoder_state(req_id)
+            if live_state is not None:
+                kwargs[LIVE_ENCODER_KEY] = live_state
+            applied = apply_live_audio(self.thinker, input_ids, embeds, kwargs)
+            return (input_ids, applied[0], applied[1]) if applied is not None else (input_ids, embeds, {})
 
         duplex = kwargs.get("duplex")
         if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {}
+            return _passthrough_preprocess(self, input_ids, input_embeds)
 
-        prompt_len_meta = kwargs.get("_omni_prompt_len")
-        if prompt_len_meta is None:
-            prompt_len_meta = kwargs.get("duplex_prompt_len")
-        token_offset_meta = kwargs.get("_omni_num_computed_tokens")
-        if token_offset_meta is None:
-            token_offset_meta = kwargs.get("duplex_token_offset", 0)
-        if (
-            isinstance(prompt_len_meta, int)
-            and isinstance(token_offset_meta, int)
-            and token_offset_meta >= prompt_len_meta
-        ):
+        prompt_len_meta, token_offset, is_decode = resolve_preprocess_phase(kwargs)
+        if is_decode:
             # Decode step of the resumable duplex request: input_ids are the
             # runner-sampled tokens and the normal embedding lookup is the
-            # correct input. Slicing the (prompt-only) duplex embeddings here
-            # would come up empty and pad-fill, feeding a </unit> embedding in
-            # place of every sampled token and corrupting generation.
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {}
+            # correct input.
+            return _passthrough_preprocess(self, input_ids, input_embeds)
 
-        helper = self._duplex_data_plane_helper()
-        session_id = str(duplex.get("session_id") or "")
-        payload = duplex.get("payload")
-        if not session_id or not isinstance(payload, dict):
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, embeds, {"duplex": {"prefill_success": False, "reason": "bad_duplex_payload"}}
-
-        # A deferred sample of this session updates the latches its append reads.
-        self._commit_minicpmo45_duplex_pending_samples(session_ids={session_id})
-        state = self._minicpmo45_duplex_session_state(helper, session_id, duplex)
-        req_id = kwargs.get("req_id")
-        if req_id is not None:
-            # Own the session from its first append: MRv2 samples no partial
-            # prefill row, so a request cancelled mid-prefill never reaches
-            # prepare_duplex_sampling and on_requests_finished must still free it.
-            self._minicpmo45_duplex_request_session_map()[str(req_id)] = session_id
-        prefill_kwargs = self._minicpmo45_duplex_prefill_kwargs(duplex, payload)
-        seq = prefill_kwargs["seq"]
-        result = helper.take_staged_prefill(state, prefill_kwargs["epoch"], seq)
-        if result is None:  # not built by this step's preprocess_batch
-            audio_waveform = helper._decode_audio_payload(payload)
-            try:
-                prefill_kwargs.update(helper.frame_kwargs(duplex, payload))
-            except ValueError as exc:
-                embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-                return input_ids, embeds, {"duplex": {"prefill_success": False, "reason": str(exc)}}
-            result = helper._stage_prefill_embeddings_only(state, audio_waveform, **prefill_kwargs)
-        update_result = dict(result)
-        update_result["duplex_explicit_reply"] = (
-            duplex.get("final") is True and payload.get("_native_explicit_reply") is True
+        return _preprocess_duplex_append(
+            self,
+            input_ids=input_ids,
+            input_embeds=input_embeds,
+            duplex=duplex,
+            req_id=req_id,
+            prompt_len_meta=prompt_len_meta,
+            token_offset=token_offset,
         )
-        if result.get("stage0_window_replaced") is True:
-            window = duplex.get("stage0_window", {})
-            logger.info(
-                "MiniCPM-o Stage-0 window replaced: mode=%s drop_units=%s tokens=%s seq=%s",
-                window.get("mode"),
-                window.get("drop_units"),
-                result.get("num_input_tokens"),
-                seq,
-            )
-        update_result.pop("inputs_embeds", None)
-        if result.get("success") is not True:
-            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            if error := result.get("request_error"):
-                return input_ids, embeds, {"request_error": error, "duplex": update_result}
-            return input_ids, embeds, {"duplex": update_result}
-
-        target_dtype = (
-            input_embeds.dtype if input_embeds is not None else self.get_input_embeddings(input_ids[:1]).dtype
-        )
-        full_req_embeds = result["inputs_embeds"].to(device=input_ids.device, dtype=target_dtype)
-        full_input_token_ids = list(result.get("input_token_ids") or [])
-        prompt_len = kwargs.get("_omni_prompt_len")
-        if prompt_len is None:
-            prompt_len = kwargs.get("duplex_prompt_len")
-        try:
-            prompt_len = int(prompt_len) if prompt_len is not None else int(full_req_embeds.shape[0])
-        except (TypeError, ValueError):
-            prompt_len = int(full_req_embeds.shape[0])
-        if (
-            token_offset_meta == 0
-            and seq is not None
-            and seq > 1
-            and state.replay_inputs
-            and full_req_embeds.shape[0] < prompt_len
-            and not result.get("stage0_window_replaced")
-        ):
-            # Preemption restarts a persistent request at row zero. A normal
-            # append only supplies its suffix because prior KV usually exists.
-            # Recover the complete physical prompt before processing any slice.
-            cfg = duplex["runtime_config"]["duplex_window_config"]
-            rebuild = {
-                "replace": True,
-                "mode": cfg["sliding_window_mode"],
-                "previous_token_ids": state.window_previous_ids,
-                "previous_marker_token_ids": state.window_previous_marker,
-            }
-            # Reserve surplus rows at the start of the pending unit. Rows of
-            # the already accepted prefix must remain in their original positions.
-            rebuild.update(recompute=True, replacement_prompt_len=prompt_len)
-            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _UnrecoverableWindowError
-
-            try:
-                parts = helper._window_replacement_parts(state, rebuild)
-            except _UnrecoverableWindowError as exc:
-                embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-                return input_ids, embeds, {"request_error": str(exc)}
-            if parts is not None:
-                parts_embeds, rebuilt_ids = parts
-                restored = torch.cat(parts_embeds, dim=0).to(device=input_ids.device, dtype=target_dtype)
-                full_req_embeds = state.prepared_inputs_embeds = restored
-                full_input_token_ids = state.prepared_input_token_ids = rebuilt_ids
-        pad_token_id = helper.stage_padding_token_id()
-        if prompt_len > int(full_req_embeds.shape[0]):
-            pad_len = prompt_len - int(full_req_embeds.shape[0])
-            pad_ids = torch.full(
-                (pad_len,),
-                pad_token_id,
-                dtype=input_ids.dtype,
-                device=input_ids.device,
-            )
-            pad_embeds = self.get_input_embeddings(pad_ids).to(dtype=full_req_embeds.dtype)
-            # The appended duplex tokens occupy the tail of the request prompt
-            # and the runner schedules the span [num_computed_tokens, prompt_len).
-            # Padding must therefore sit in front of the real chunk embeddings;
-            # otherwise the audio lands outside the scheduled span, is never
-            # forwarded, and generation runs on pad tokens only. Keeping the
-            # embeddings last also places the decode position directly after the
-            # final audio embedding, matching the official listen/speak decision
-            # point.
-            full_req_embeds = torch.cat([pad_embeds, full_req_embeds], dim=0)
-            full_input_token_ids = [pad_token_id] * pad_len + full_input_token_ids
-        elif prompt_len < int(full_req_embeds.shape[0]):
-            logger.warning(
-                "MiniCPM-o duplex append produced %d embeddings but the scheduler "
-                "reserved only %d prompt slots; the tail will be truncated. "
-                "Increase the duplex scheduler token budget.",
-                int(full_req_embeds.shape[0]),
-                prompt_len,
-            )
-
-        start = duplex.get("open_input_start")
-        if seq is not None and state.window_enabled and isinstance(start, int) and seq not in state.replay_inputs:
-            # Use the positions the runner actually consumes, including reserved
-            # padding. A single physical slice can end inside an audio tensor.
-            if seq == 1 and not duplex.get("stage0_window", {}).get("replay_cut"):
-                # Surplus slots sit *before* the model template. Retain exactly
-                # what reached these positions, including the real left padding.
-                prefix_len = duplex["runtime_config"]["duplex_window_prefix_tokens"]
-                state.context_prefix_embeds = [full_req_embeds[:prefix_len].clone()]
-                state.context_prefix_token_ids = full_input_token_ids[:prefix_len]
-                state.context_suffix_embeds = [full_req_embeds[prefix_len:start].clone()]
-                state.context_suffix_token_ids = full_input_token_ids[prefix_len:start]
-                state.context_embeds = [*state.context_prefix_embeds, *state.context_suffix_embeds]
-                state.context_token_ids = state.context_prefix_token_ids + state.context_suffix_token_ids
-            rows = max(0, prompt_len - start)
-            ids = full_input_token_ids[start:prompt_len]
-            tensor = full_req_embeds[start:prompt_len]
-            if rows == len(ids) == tensor.shape[0] and rows and state.pending_window_unit is not None:
-                if tensor.untyped_storage().nbytes() > 2 * tensor.numel() * tensor.element_size():
-                    tensor = tensor.clone()
-                state.pending_window_unit.embeds = [tensor]
-                state.pending_window_unit.token_ids = ids
-                state.replay_inputs[seq] = (list(state.window_units), start, ids, tensor)
-                state.replay_samples[seq] = (list(state.generated_tokens), [])
-                if len(state.replay_samples) > 2:
-                    del state.replay_samples[min(state.replay_samples)]
-                if len(state.replay_inputs) > 2:
-                    del state.replay_inputs[min(state.replay_inputs)]
-        span_len = int(input_ids.shape[0])
-        token_offset = kwargs.get("_omni_num_computed_tokens")
-        if token_offset is None:
-            token_offset = kwargs.get("duplex_token_offset", 0)
-        try:
-            token_offset = max(0, int(token_offset))
-        except (TypeError, ValueError):
-            token_offset = 0
-        prompt_rows = min(span_len, max(0, prompt_len - token_offset))
-        if prompt_rows == 0:
-            req_embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
-            return input_ids, req_embeds, {"duplex": update_result}
-        req_embeds = full_req_embeds[token_offset : token_offset + prompt_rows]
-        input_token_ids = full_input_token_ids[token_offset : token_offset + prompt_rows]
-        req_input_ids = index_to_device(input_token_ids, input_ids.device, input_ids.dtype)
-        update_result["duplex_prompt_token_ids"] = full_input_token_ids
-        if prompt_rows < span_len:
-            # A resumed request can schedule both the end of its prompt and
-            # already-generated tokens in a single prefill. Preserve the actual
-            # sampled IDs from the runner for that suffix.
-            suffix_ids = input_ids[prompt_rows:]
-            req_input_ids = torch.cat((req_input_ids, suffix_ids))
-            req_embeds = torch.cat((req_embeds, self.get_input_embeddings(suffix_ids).to(req_embeds.dtype)))
-        return req_input_ids, req_embeds, {"duplex": update_result}
 
     def preprocess_batch(
         self,
@@ -740,6 +916,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             try:
                 helper = self._duplex_data_plane_helper()
                 helper.prefetch_vision(frame_appends)
+            except NPUGraphCaptureError:
+                raise
             except Exception:  # noqa: BLE001 - preprocess encodes each append itself instead
                 logger.warning("MiniCPM-o duplex frame prefetch failed; encoding per request", exc_info=True)
         elif helper is not None:
@@ -825,8 +1003,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     @staticmethod
     def _minicpmo45_duplex_prefill_kwargs(duplex: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
         """Keyword arguments of ``_stage_prefill_embeddings_only`` for one append, frames aside."""
-        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _optional_int
-
         window = duplex.get("stage0_window")
         runtime_config = duplex.get("runtime_config")
         text_token_ids = runtime_config.get(APPEND_TEXT_TOKEN_IDS_KEY) if isinstance(runtime_config, dict) else None
@@ -837,15 +1013,34 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             else None
         )
         return {
-            "epoch": _optional_int(duplex.get("epoch")),
-            "seq": _optional_int(duplex.get("seq")),
+            "epoch": optional_int(duplex.get("epoch")),
+            "seq": optional_int(duplex.get("seq")),
             "is_speech": bool(payload.get("is_speech", False)),
             "input_text_token_ids": payload.get("text_token_ids"),
+            "text_before_unit": payload.get("text_before_unit") is True,
             "force_listen": payload.get("force_listen") is True,
+            "interruption": payload.get(INTERRUPTION_KEY) is True,
+            "interruption_turn_closed": duplex.get("interruption_turn_closed") is True,
+            "track_playback_history": "playback_rollback_floor_seq" in duplex,
             "stage0_window": window if isinstance(window, dict) else None,
             "text_token_ids": text_token_ids if isinstance(text_token_ids, list) else None,
+            "tool_frame_lengths": tuple(runtime_config.get("duplex_tool_frame_lengths", ()))
+            if isinstance(runtime_config, dict)
+            else (),
             "prepend_text_token_ids": prepend_ids,
         }
+
+    def _create_encoder_model_state(self, vllm_config, encoder_cache, device):
+        from .duplex.encoder_model_state import MiniCPMOEncoderModelState
+
+        return MiniCPMOEncoderModelState(vllm_config, self, encoder_cache, device)
+
+    def close(self) -> None:
+        """Release the encoder before the runner tears down its device."""
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        close = getattr(helper, "close", None)
+        if callable(close):
+            close()
 
     def _duplex_data_plane_helper(self):
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
@@ -855,7 +1050,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
-        helper = MiniCPMO45Stage0DuplexRuntime(self, model_path=model_path, device=device)
+        runtime = MiniCPMO45Stage0DuplexRuntime
+        if getattr(self.thinker, "uses_encoder_engine", False) is True:
+            from .duplex.encoder_client import ExternalEncoderRuntime
+
+            runtime = ExternalEncoderRuntime
+        helper = runtime(
+            self,
+            model_path=model_path,
+            device=device,
+            colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False),
+            early_cpu_preprocessing=getattr(self, "_duplex_early_cpu_preprocessing", False),
+        )
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper
 
@@ -876,9 +1082,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage != "llm":
             raise NotImplementedError(
                 "MiniCPM-o 4.5 drafters that read target hidden layers (EAGLE-3, DFlash, DSpark) "
-                "need the Thinker stage on model_runner: v2"
+                "need the native Thinker runner"
             )
-        super().set_aux_hidden_state_layers(layers)
+        super().set_aux_hidden_state_layers(tuple(sorted(set(layers))))
         language_model = self.get_language_model()
         decoder = getattr(language_model, "model", language_model)
         stored = getattr(decoder, "aux_hidden_state_layers", None)
@@ -887,11 +1093,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 f"MiniCPM-o Thinker decoder {type(decoder).__name__} keeps no aux_hidden_state_layers "
                 "for the drafter's target layers"
             )
-        self._returns_aux_hidden_states = True
         # The decoder returns one tensor per layer it stored (vLLM dedupes them).
         self._num_aux_hidden_states = len(stored)
+        self._returns_aux_hidden_states = self._num_aux_hidden_states > 0
 
     def get_multimodal_embeddings(self, **kwargs):
+        if getattr(self.thinker, "uses_encoder_engine", False) is True:
+            return self._duplex_data_plane_helper().multimodal_embeddings(kwargs)
         # Delegate to the active stage submodule when it implements MM encoding.
         mm_fn = getattr(self.model, "get_multimodal_embeddings", None)
         if mm_fn is not None:
@@ -1026,12 +1234,14 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 req_states=req_states,
                 model_intermediate_buffer=model_intermediate_buffer,
             )
-        num_tokens = model_outputs.shape[0]
-        multimodal_outputs: dict[str, Any] = {
-            "latent": model_outputs,
-            "latent_input_ids": input_batch.input_ids[:num_tokens].reshape(-1, 1),
-            "latent_positions": input_batch.positions[:num_tokens].reshape(-1, 1),
-        }
+        emit_latent = getattr(self, "_emits_downstream_latent", True)
+        multimodal_outputs: dict[str, Any] = {}
+        if emit_latent:
+            num_tokens = model_outputs.shape[0]
+            multimodal_outputs["latent"] = model_outputs
+            multimodal_outputs["latent_input_ids"] = input_batch.input_ids[:num_tokens].reshape(-1, 1)
+            multimodal_outputs["latent_positions"] = input_batch.positions[:num_tokens].reshape(-1, 1)
+        multimodal_outputs.update(live_preempted_rows(model_intermediate_buffer))
         if model_intermediate_buffer and any(
             isinstance(info, dict) and info.get("duplex") for info in model_intermediate_buffer
         ):
@@ -1045,7 +1255,19 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 >= input_batch.prefill_len_np[:num_reqs]
             )
             if completes_prefill.any():
-                multimodal_outputs.update(_duplex_row_outputs(model_intermediate_buffer))
+                packed = getattr(self, "_colocated_npu_duplex", False)
+                handoff = _duplex_row_outputs(
+                    model_intermediate_buffer,
+                    completes_prefill=completes_prefill,
+                    pack_prompt_ids=packed,
+                    include_prompt_token_ids=emit_latent,
+                )
+                if packed and not getattr(self, "_duplex_packed_prompt_logged", False):
+                    prompts = handoff.get("duplex_prompt_token_ids", ())
+                    if any(isinstance(prompt, bytes) for prompt in prompts):
+                        self._duplex_packed_prompt_logged = True
+                        logger.info("[duplex-packed-prompt] emitted native prompt metadata as bytes")
+                multimodal_outputs.update(handoff)
 
         return OmniOutput(
             text_hidden_states=model_outputs,
@@ -1061,7 +1283,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage == "tts":
             return self.talker.mrv2_custom_sampler(sampler)
         if self.model_stage == "llm" and getattr(self.vllm_config.model_config, "session_mode", "turn") == "duplex":
-            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.mrv2_sampling import (
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
                 MiniCPMO45DuplexSampler,
             )
 
@@ -1072,27 +1294,23 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if spec is None:
                 return duplex_sampler, None
 
-            if current_omni_platform.is_npu() and spec.method == "dspark":
-                if self.vllm_config.scheduler_config.async_scheduling:
-                    raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
-                if os.environ.get("MINICPMO_NPU_DSPARK_NATIVE_GATHER") == "1":
-                    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rejection_module
-
-                    def gather_draft_sampled(
-                        input_ids, positions, logits_indices, expanded_idx_mapping, expanded_local_pos, prefill_len
-                    ):
-                        rows = logits_indices.long()
-                        ids = input_ids.index_select(0, rows)
-                        pos = positions.index_select(0, rows)
-                        prefill = prefill_len.index_select(0, expanded_idx_mapping.long())
-                        placeholders = (expanded_local_pos > 0) & (pos - expanded_local_pos < prefill)
-                        return ids.masked_fill(placeholders, -1), pos
-
-                    rejection_module.gather_draft_sampled = gather_draft_sampled
-                    logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
             from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
-            return duplex_sampler, RejectionSampler(sampler, spec, sampler.req_states.draft_tokens.device)
+            verifier_cls = RejectionSampler
+            if spec.method == "dspark" and self.vllm_config.scheduler_config.async_scheduling:
+                raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
+            if current_omni_platform.is_npu() and spec.method == "dspark":
+                from vllm_omni.platforms.npu.models.minicpmo_dspark_sampler import MiniCPMONPUDSparkRejectionSampler
+
+                verifier_cls = MiniCPMONPUDSparkRejectionSampler
+                logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
+
+            verifier = verifier_cls(sampler, spec, sampler.req_states.draft_tokens.device)
+            if spec.method == "dspark":
+                from .duplex.sampling import DuplexDSparkVerifier
+
+                verifier = DuplexDSparkVerifier(duplex_sampler, verifier, spec.num_speculative_tokens)
+            return duplex_sampler, verifier
         # Keep the runner's defaults, including the rejection sampler that
         # verifies draft tokens.
         return None
@@ -1117,21 +1335,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         talker = getattr(self, "talker", None)
         return talker is not None and bool(getattr(talker, "requires_request_sample_eligibility", False))
 
-    # Runner-side forwards for multi-frame decode. The baseline declares these
-    # four methods on this outer wrapper class; the runner only ever sees the
-    # wrapper (talker_multiframe.applies / is_multi_token_decode /
-    # ensure_stop_token_vocab all resolve through getattr(model, ...)), so
-    # without them:
+    # Runner-side forwards for multi-frame decode. The runner only ever sees
+    # this outer wrapper (talker_multiframe.applies and the runner's stop-row
+    # hooks all resolve through getattr(model, ...)), so without them:
     #   * missing supports_multi_frame_decode -> the check silently reads False,
     #     the multi-frame loop never runs and no reason is logged;
     #   * missing take/set_batch_stop_logits -> per-frame stop rows unavailable;
     #   * missing batch_stop_logits -> the runner's gate probe reads None and
     #     always falls back to text_hidden_states;
     #   * missing merge_frame_outputs -> multi-frame results cannot be merged.
-    # The speculative config alone is not enough: the runner-side loop and its
-    # vocab-width correction (ensure_stop_token_vocab) stay dormant, the
-    # rejection sampler consumes width-0 rows, AIV goes out of bounds (507035)
-    # and the stage-1 engine dies with empty audio.
     @property
     def supports_multi_frame_decode(self) -> bool:
         # "This wrapper implements the multi-frame path", not "the loop is
@@ -1147,7 +1359,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     @property
     def batch_stop_logits(self):
         # The runner probes this attribute on the registered architecture
-        # (getattr in npu_model_runner); without the forward it reads None and
+        # (getattr in the runner); without the forward it reads None and
         # the gate always falls back to text_hidden_states.
         if self.model_stage != "tts":
             return None
@@ -1211,15 +1423,29 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
         sessions = getattr(helper, "sessions", None) if helper is not None else None
         forget_handed = getattr(helper, "forget_handed_window_units", None) if helper is not None else None
+        finished_sessions: set[str] = set()
         if isinstance(request_sessions, dict):
             from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import duplex_stage0_session_id
 
             for request_id in finished_req_ids:
                 session_key = request_sessions.pop(request_id, None)
-                if session_key is not None and isinstance(sessions, dict):
-                    sessions.pop(session_key, None)
+                if session_key is not None:
+                    finished_sessions.add(session_key)
+                    if isinstance(sessions, dict):
+                        state = sessions.pop(session_key, None)
+                        cache = getattr(state, "audio_past_key_values", None)
+                        if cache is not None:
+                            from .minicpmo_whisper_paged import PagedWhisperSession
+
+                            if isinstance(cache, PagedWhisperSession):
+                                cache.pool.release(cache)
+                    if (ingress := getattr(helper, "_ingress", None)) is not None:
+                        ingress.release(session_key)
                 if forget_handed is not None and (stage0_session := duplex_stage0_session_id(request_id)) is not None:
                     forget_handed(stage0_session, request_id)
+        producer = getattr(self, "_action_capture_producer", None)
+        if producer is not None and finished_sessions:
+            producer.forget_sessions(finished_sessions)
         forced_segments = getattr(self, "_minicpmo45_force_listen_applied_segments", None)
         if isinstance(forced_segments, set):
             finished = set(finished_req_ids)
@@ -1228,8 +1454,23 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         mrv2_sampler = getattr(self, "_mrv2_duplex_sampler", None)
         if mrv2_sampler is not None and hasattr(mrv2_sampler, "forget_requests"):
             mrv2_sampler.forget_requests(finished_req_ids)
+        live_states = getattr(self, "_live_encoder_states", None)
+        if isinstance(live_states, dict):
+            for request_id in finished_req_ids:
+                live_states.pop(str(request_id), None)
         if hasattr(self.model, "on_requests_finished"):
             self.model.on_requests_finished(finished_req_ids)
+        release_encoder = getattr(helper, "release_encoder_state", None)
+        if release_encoder is not None and finished_sessions:
+            for session_key in finished_sessions:
+                try:
+                    release_encoder(session_key)
+                except Exception:
+                    logger.warning(
+                        "Failed to release MiniCPM-o encoder state for session %s",
+                        session_key,
+                        exc_info=True,
+                    )
 
     def sample(
         self,
@@ -1276,11 +1517,14 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # Lookahead after a chunk terminator: re-emit it and skip sampling.
         sampled_ids: list[int] = [-1] * num_rows
         pending_rows: list[int] = []
+        capture_rows = set(self._minicpmo45_duplex_capture_targets(range(num_rows)))
         for row_idx in range(num_rows):
             accepted = output_token_ids[row_idx] if row_idx < len(output_token_ids) else []
             last_accepted = next((int(t) for t in reversed(accepted) if isinstance(t, int) and t >= 0), None)
             if last_accepted in chunk_terminators:
                 sampled_ids[row_idx] = last_accepted
+                if row_idx in capture_rows:
+                    self._minicpmo45_duplex_capture_reemit(row_idx, last_accepted, token_ids)
             else:
                 pending_rows.append(row_idx)
 
@@ -1348,8 +1592,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
     def _minicpmo45_duplex_capped_rows(
         self, row_idxs: list[int], recent: dict[int, list[int]], token_ids: dict[str, int]
-    ) -> set[int]:
+    ) -> dict[int, str]:
         """End an exhausted chunk before sampling, without discarding a sampled token.
+
+        Returns the capped rows with the forcing reason each: the request cap,
+        the chunk token cap and the soft character target are distinct forced
+        classes, all resolved without a draw.
 
         The character budget is a soft chunk target: a whole token may cross
         it. Only a complete accepted prefix ends the next step; a trailing
@@ -1378,7 +1626,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 speak_cap = getattr(state, "max_speak_tokens_per_chunk", None)
                 effective = speak_cap if isinstance(speak_cap, int) and speak_cap > 0 else limit
                 row_limit[row] = effective if request is None else min(effective, request)
-        capped = {row for row, row_cap in row_limit.items() if len(recent[row]) >= max(1, row_cap - 1)}
+        capped: dict[int, str] = {}
+        for row, row_cap in row_limit.items():
+            if len(recent[row]) >= max(1, row_cap - 1):
+                request = request_max[row]
+                capped[row] = "request_token_cap" if request is not None and request <= row_cap else "chunk_token_cap"
         max_chars = self._minicpmo45_policy_limit(
             "max_speak_chars_per_chunk", MiniCPMO45DuplexPolicy.DEFAULT_MAX_SPEAK_CHARS_PER_CHUNK
         )
@@ -1408,24 +1660,41 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 continue
             # Invalid UTF-8 may also leave U+FFFD; hard token/request caps bound this fallback.
             if isinstance(text, str) and not text.endswith("\ufffd") and len(text) >= max_chars:
-                capped.add(row)
+                capped[row] = "chunk_char_cap"
         return capped
 
     def _minicpmo45_duplex_boundary_hits(
-        self, logits: torch.Tensor, rows: list[int], chunk_eos_id: int, sampling_metadata: SimpleNamespace
+        self,
+        logits: torch.Tensor,
+        rows: list[int],
+        chunk_eos_id: int,
+        sampling_metadata: SimpleNamespace,
+        *,
+        probs_out: dict[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Whether each row's boundary draw (the released StreamDecoder's first pass) picks chunk_eos.
 
         The drawn token only matters when it is chunk_eos, so a Bernoulli at
         ``P(sample == chunk_eos)`` drawn with the row's generator is the same
         decision, using a batched softmax without a multinomial per row.
+
+        ``probs_out`` (capture only) receives, per row position, that Bernoulli
+        parameter recomputed in fp32; the draw keeps the logits' dtype, so a
+        BF16 row whose probability rounds to 1.0 still records ``log p0 < 0``.
+        ``None`` computes no probability a greedy decision does not need.
         """
         rows_logits = logits[index_to_device(rows, logits.device)]
-        if getattr(sampling_metadata, "all_greedy", False):
+        all_greedy = bool(getattr(sampling_metadata, "all_greedy", False))
+        if probs_out is not None:
+            capture_probs = self._duplex_boundary_chunk_eos_probs(rows_logits.float(), chunk_eos_id)
+            for local_idx in range(len(rows)):
+                probs_out[local_idx] = capture_probs[local_idx : local_idx + 1]
+        if all_greedy:
             return torch.argmax(rows_logits, dim=-1) == chunk_eos_id
-        generators = getattr(sampling_metadata, "generators", {}) or {}
+        probs = self._duplex_boundary_chunk_eos_probs(rows_logits, chunk_eos_id)
+        generators = self._minicpmo45_duplex_effective_generators(sampling_metadata)
         draws = [torch.rand((), generator=generators.get(row_idx), device=logits.device) for row_idx in rows]
-        return torch.stack(draws) < self._duplex_boundary_chunk_eos_probs(rows_logits, chunk_eos_id)
+        return torch.stack(draws) < probs
 
     def _minicpmo45_duplex_stage2_draws(
         self,
@@ -1436,6 +1705,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         row_params: list[tuple[float, float, float]],
         sampling_metadata: SimpleNamespace,
         rewinds: dict[int, Callable[[], None]] | None = None,
+        *,
+        logprobs_out: dict[int, torch.Tensor] | None = None,
+        raw_out: dict[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Each row's stage-2 token: forbidden ids masked, repetition penalty, then greedy or a candidate draw.
 
@@ -1451,11 +1723,19 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         early row — matching the reference, which returns before sampling.
         The second return is that early-return mask, ``None`` when no row
         asked for ``listen_top_k``.
+
+        ``logprobs_out`` (capture only) receives, per row position, the
+        pre-truncation measure of the row's draw: the forbidden-masked logits
+        before the repetition penalty and the listen logit scale, at the row's
+        temperature (greedy rows: 1). ``raw_out`` receives that draw itself,
+        before the early return overrides it. Both stay ``None`` with capture
+        off, and then no probability is computed.
         """
         device, vocab = logits.device, logits.shape[-1]
         all_greedy = bool(getattr(sampling_metadata, "all_greedy", False))
-        generators = getattr(sampling_metadata, "generators", {}) or {}
-        stage2_logits = logits[index_to_device(rows, device)].clone()
+        generators = self._minicpmo45_duplex_effective_generators(sampling_metadata)
+        rows_logits = logits[index_to_device(rows, device)]
+        stage2_logits = rows_logits.clone()
         forbidden_index = self._minicpmo45_duplex_forbidden_index(token_ids, vocab, device)
         if forbidden_index is not None:
             stage2_logits.index_fill_(1, forbidden_index, float("-inf"))
@@ -1471,7 +1751,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if penalty_rows:
             # Distinct (row, col) pairs, so one indexed division equals dividing each once.
             rows_t, cols_t = index_to_device(penalty_rows, device), index_to_device(penalty_cols, device)
-            stage2_logits[rows_t, cols_t] = stage2_logits[rows_t, cols_t] / 1.05
+            stage2_logits[rows_t, cols_t] = stage2_logits[rows_t, cols_t] / _REPETITION_PENALTY
 
         listen_id = int(token_ids.get("listen_token_id", -1))
         early_mask: torch.Tensor | None = None
@@ -1542,12 +1822,33 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 # pageable host copy and block the host on queued GPU work.
                 members_t = index_to_device(members, device)
                 group_logits = stage2_logits[members_t] / temps[members_t]
-                candidates = self._duplex_top_k_top_p_candidates(group_logits, top_k=top_k, top_p=top_p)
                 group_uniforms = torch.stack([uniforms[local_idx] for local_idx in members])
-                draws = self._duplex_draw_candidates(group_logits, candidates, group_uniforms)
+                graph = getattr(self, "_duplex_thinker_sampling_graph", None)
+                draws = graph.maybe_sample(group_logits, group_uniforms, top_k, top_p) if graph is not None else None
+                if draws is None:
+                    candidates = self._duplex_top_k_top_p_candidates(group_logits, top_k=top_k, top_p=top_p)
+                    draws = self._duplex_draw_candidates(group_logits, candidates, group_uniforms)
                 for i, local_idx in enumerate(members):
                     samples[local_idx] = draws[i : i + 1]
         tokens = torch.cat(samples)  # type: ignore[arg-type]
+        if raw_out is not None:
+            for local_idx in range(len(rows)):
+                raw_out[local_idx] = tokens[local_idx : local_idx + 1]
+        if logprobs_out is not None:
+            greedy_rows = set(greedy)
+            temperatures = [
+                1.0 if local_idx in greedy_rows else float(row_params[row_idx][0])
+                for local_idx, row_idx in enumerate(rows)
+            ]
+            logprobs = (
+                masked_log_softmax(
+                    rows_logits, forbidden_index, to_device_nonblocking(torch.tensor(temperatures), device)
+                )
+                .gather(1, tokens.view(-1, 1))
+                .squeeze(-1)
+            )
+            for local_idx in range(len(rows)):
+                logprobs_out[local_idx] = logprobs[local_idx : local_idx + 1]
         if early_mask is not None:
             # The early return is an override: the draw above consumed its
             # uniform, so both sampling paths rewind the row's generator
@@ -1570,25 +1871,57 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         the stage-2 draw and the listen->tts_bos rewrite. Each
         row's own generator draws as it would one row at a time; rows sharing
         the process-wide generator draw every boundary before any stage-2 token.
+
+        Capture rows stash one payload each: the kind, reason and logprob of
+        how the row was resolved.
         """
         chunk_eos_id = token_ids.get("chunk_eos_token_id", -1)
         recent = self._minicpmo45_duplex_recent_tokens(sampling_metadata, row_idxs)
+        capture_targets = self._minicpmo45_duplex_capture_targets(row_idxs)
+        capture_rows = set(capture_targets)
         resolved: dict[int, int] = {}
+        capped_reasons: dict[int, str] = {}
+        boundary_probs: dict[int, float] = {}
         if 0 <= chunk_eos_id < logits.shape[-1]:
-            resolved = dict.fromkeys(self._minicpmo45_duplex_capped_rows(row_idxs, recent, token_ids), chunk_eos_id)
+            capped_reasons = self._minicpmo45_duplex_capped_rows(row_idxs, recent, token_ids)
+            resolved = dict.fromkeys(capped_reasons, chunk_eos_id)
             boundary = [row_idx for row_idx in row_idxs if row_idx not in resolved]
             if boundary:
-                hits = self._minicpmo45_duplex_boundary_hits(logits, boundary, chunk_eos_id, sampling_metadata)
+                probs_out: dict[int, torch.Tensor] | None = {} if capture_rows else None
+                hits = self._minicpmo45_duplex_boundary_hits(
+                    logits, boundary, chunk_eos_id, sampling_metadata, probs_out=probs_out
+                )
+                if probs_out is not None:
+                    boundary_probs = dict(zip(boundary, _side_channel_column(probs_out, len(boundary)), strict=True))
                 resolved.update(
                     (row_idx, chunk_eos_id) for row_idx, hit in zip(boundary, hits.tolist(), strict=True) if hit
                 )
         stage2_rows = [row_idx for row_idx in row_idxs if row_idx not in resolved]
+        raw_sampled: dict[int, int] = {}
+        stage2_logprobs: dict[int, float] = {}
+        early_rows: set[int] = set()
+        rewritten_rows: set[int] = set()
         if stage2_rows:
             rewinds: dict[int, Callable[[], None]] = {}
+            logprobs_out: dict[int, torch.Tensor] | None = {} if capture_rows else None
+            raw_out: dict[int, torch.Tensor] | None = {} if capture_rows else None
             draws, early_mask = self._minicpmo45_duplex_stage2_draws(
-                logits, stage2_rows, recent, token_ids, row_params, sampling_metadata, rewinds
+                logits,
+                stage2_rows,
+                recent,
+                token_ids,
+                row_params,
+                sampling_metadata,
+                rewinds,
+                logprobs_out=logprobs_out,
+                raw_out=raw_out,
             )
             early_flags = early_mask.tolist() if early_mask is not None else [False] * len(stage2_rows)
+            if logprobs_out is not None and raw_out is not None:
+                raw_sampled = dict(zip(stage2_rows, _side_channel_column(raw_out, len(stage2_rows)), strict=True))
+                stage2_logprobs = dict(
+                    zip(stage2_rows, _side_channel_column(logprobs_out, len(stage2_rows)), strict=True)
+                )
             for position, (row_idx, sampled, early) in enumerate(
                 zip(stage2_rows, draws.tolist(), early_flags, strict=True)
             ):
@@ -1597,9 +1930,26 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     # an early listen consumes no random number: put the row's
                     # generator back where the reference leaves it.
                     rewinds.get(position, lambda: None)()
+                    early_rows.add(row_idx)
                 else:
                     self._record_minicpmo45_duplex_generation_token(row_idx, sampled)
                 resolved[row_idx] = self._finalize_minicpmo45_native_duplex_sample(row_idx, sampled, token_ids)
+                if resolved[row_idx] != sampled:
+                    rewritten_rows.add(row_idx)
+        pinned = getattr(self, "_minicpmo45_duplex_pinned_rows", None) or {}
+        for row_idx in capture_targets:
+            self._minicpmo45_duplex_capture_row(
+                row_idx,
+                resolved[row_idx],
+                token_ids,
+                row_params,
+                reason=capped_reasons.get(row_idx) or pinned.get(row_idx),
+                boundary_prob=boundary_probs.get(row_idx),
+                stage2_logprob=stage2_logprobs.get(row_idx),
+                raw_sampled=raw_sampled.get(row_idx),
+                early=row_idx in early_rows,
+                rewritten=row_idx in rewritten_rows,
+            )
         return [int(resolved[row_idx]) for row_idx in row_idxs]
 
     def _sample_minicpmo45_native_duplex_rows_deferred(
@@ -1617,14 +1967,20 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         is drawn for every uncapped row; a row the boundary resolves has its generator rewound at
         commit, so generators advance as on the synchronous path. Process-wide generator rows can not
         be rewound alone and keep the step synchronous.
+
+        Capture rows never take this path: their payloads must arrive at step
+        time, and a commit one sampling step later would ride the next unit's
+        delivery. Capture sessions pay the synchronous host read instead.
         """
+        if self._minicpmo45_duplex_capture_targets(row_idxs):
+            return None
         device, vocab = logits.device, logits.shape[-1]
         chunk_eos_id = token_ids.get("chunk_eos_token_id", -1)
         has_chunk_eos = 0 <= chunk_eos_id < vocab
         all_greedy = bool(getattr(sampling_metadata, "all_greedy", False))
         generators = getattr(sampling_metadata, "generators", {}) or {}
         recent = self._minicpmo45_duplex_recent_tokens(sampling_metadata, row_idxs)
-        capped = self._minicpmo45_duplex_capped_rows(row_idxs, recent, token_ids) if has_chunk_eos else set()
+        capped = self._minicpmo45_duplex_capped_rows(row_idxs, recent, token_ids) if has_chunk_eos else {}
         stage2_rows = [row_idx for row_idx in row_idxs if row_idx not in capped]
         drawn_rows = [row_idx for row_idx in stage2_rows if not (all_greedy or float(row_params[row_idx][0]) <= 0)]
         if any(generators.get(row_idx) is None for row_idx in drawn_rows):
@@ -1669,9 +2025,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             packed[positions_t, 2] = hit.long()
             if early_mask is not None:
                 packed[positions_t, 3] = early_mask.long()
-        host = torch.empty(packed.shape, dtype=packed.dtype, pin_memory=device.type == "cuda")
+        use_npu = device.type == "npu" and getattr(self, "_colocated_npu_duplex", False)
+        host = torch.empty(packed.shape, dtype=packed.dtype, pin_memory=device.type == "cuda" or use_npu)
         host.copy_(packed, non_blocking=True)
         event = torch.cuda.Event() if device.type == "cuda" else None
+        if use_npu:
+            event = torch.npu.Event()
         if event is not None:
             event.record()
         self._minicpmo45_duplex_pending_samples = _MiniCPMO45PendingSamples(
@@ -1766,6 +2125,151 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             return None
         return max_tokens if max_tokens > 0 else None
 
+    def _action_capture(self) -> DuplexActionCaptureProducer:
+        """The model's capture producer, created on first use: ``__init__`` may not have run."""
+        producer = getattr(self, "_action_capture_producer", None)
+        if producer is None:
+            producer = self._action_capture_producer = DuplexActionCaptureProducer()
+        return producer
+
+    def _minicpmo45_duplex_capture_targets(self, row_idxs: Iterable[int]) -> list[int]:
+        """The rows among ``row_idxs`` whose sessions have capture on this step; empty when off."""
+        step: CaptureStep | None = getattr(self, "_minicpmo45_capture_step", None)
+        return step.targets(row_idxs) if step is not None else []
+
+    def _minicpmo45_duplex_effective_generators(self, sampling_metadata: SimpleNamespace) -> dict[int, Any]:
+        """The generator map this step's draws consume: the metadata's, the capture rows' derived ones overriding."""
+        producer = getattr(self, "_action_capture_producer", None)
+        if producer is None:
+            return getattr(sampling_metadata, "generators", {}) or {}
+        return producer.effective_generators(sampling_metadata)
+
+    def _minicpmo45_duplex_capture_unit_index(self, row_idx: int) -> int:
+        """The row's capture ``unit_index``: its session's unit counter, constant across a unit's decode steps."""
+        return getattr(self._minicpmo45_duplex_state_for_row(row_idx), "audio_chunk_idx", 0)
+
+    @staticmethod
+    def _minicpmo45_terminator_kind(token: int, token_ids: dict[str, int]) -> str:
+        """The name of the chunk terminator ``token``, ``"unknown"`` when it is none of them."""
+        for name, key in (
+            ("listen", "listen_token_id"),
+            ("chunk_eos", "chunk_eos_token_id"),
+            ("chunk_tts_eos", "chunk_tts_eos_token_id"),
+            ("turn_eos", "turn_eos_token_id"),
+        ):
+            if token_ids.get(key) == token:
+                return name
+        return "unknown"
+
+    def _minicpmo45_duplex_capture_row(
+        self,
+        row_idx: int,
+        token: int,
+        token_ids: dict[str, int],
+        row_params: list[tuple[float, float, float]],
+        *,
+        reason: str | None,
+        boundary_prob: float | None,
+        stage2_logprob: float | None,
+        raw_sampled: int | None,
+        early: bool,
+        rewritten: bool,
+    ) -> None:
+        """Stash a capture row's unit payload: kind, reason and logprob by how the row was resolved.
+
+        Args:
+            row_idx: A capture row of this step.
+            token: The emitted token.
+            token_ids: The duplex special-token ids.
+            row_params: Per-row ``(temperature, top_k, top_p)``.
+            reason: The forcing class when a budget cap or a policy mask resolved
+                the row before any draw (a cap outranks a mask), else ``None``.
+            boundary_prob: ``P(chunk_eos)`` of the raw-softmax boundary draw;
+                ``None`` when the row was capped or has no boundary stage.
+            stage2_logprob: The pre-truncation measure of the policy's stage-2
+                draw; ``None`` when the boundary hit or the row was capped.
+            raw_sampled: That draw, before the listen early return replaced it;
+                ``None`` when the boundary hit or the row was capped.
+            early: The listen early return replaced the draw (its uniform was rewound).
+            rewritten: The listen -> tts_bos rewrite replaced the token.
+        """
+        producer = self._action_capture()
+        capture_row = producer.step.rows.get(row_idx)
+        if capture_row is None:
+            raise KeyError(f"row {row_idx} is not a capture row of this step")
+        kind, action_reason, logprob = ACTION_SAMPLED, None, None
+        extension: dict[str, Any] = {"repetition_penalty": _REPETITION_PENALTY}
+        model_actions: list[Mapping[str, Any] | None] | None = None
+        payload = self._minicpmo45_duplex_payload_for_row(row_idx)
+        for name in ("listen_prob_scale", "listen_top_k"):
+            if isinstance(payload, dict) and name in payload:
+                extension[name] = payload[name]
+        if reason is not None:
+            kind, action_reason = ACTION_FORCED, reason
+        elif raw_sampled is None:
+            # Boundary hit: the raw-softmax Bernoulli parameter the draw was compared against.
+            logprob = capture_log(boundary_prob) if boundary_prob is not None else None
+        else:
+            # The policy's own draw, kept or replaced: the two-stage joint.
+            logprob = stage2_logprob if boundary_prob is None else capture_log1m(boundary_prob) + stage2_logprob
+            if rewritten or early:
+                kind, action_reason = ACTION_FORCED, "mid_turn_listen_rewrite" if rewritten else "listen_top_k_early"
+                action_model: dict[str, Any] = {"sampled_token": int(raw_sampled)}
+                if early:
+                    action_model["listen_top_k_early"] = True
+                model_actions = [{"minicpmo_duplex": action_model}]
+        terminators: list[dict[str, Any]] = []
+        if token in self._minicpmo45_chunk_terminator_token_ids(token_ids):
+            terminators.append({"token_id": int(token), "kind": self._minicpmo45_terminator_kind(token, token_ids)})
+        temperature, top_k, top_p = row_params[row_idx]
+        producer.stash(
+            row_idx,
+            build_unit_payload(
+                session_id=capture_row.session_id,
+                stage_id=_CAPTURE_STAGE_ID,
+                unit_index=self._minicpmo45_duplex_capture_unit_index(row_idx),
+                seq=producer.next_seq(capture_row.session_id, capture_row.epoch, capture_row.envelope_seq),
+                epoch=capture_row.epoch,
+                token_ids=[int(token)],
+                logprobs=[logprob],
+                action_kinds=[kind],
+                reason_codes=[action_reason],
+                stream_names=["boundary" if terminators else "content"],
+                streams=_CAPTURE_STREAMS,
+                terminators=terminators,
+                sampling_params={"temperature": float(temperature), "top_k": int(top_k), "top_p": float(top_p)},
+                effective_seed=producer.effective_seed(row_idx),
+                response_index=producer.response_index(row_idx),
+                model={"minicpmo_duplex": extension},
+                model_actions=model_actions,
+            ),
+        )
+
+    def _minicpmo45_duplex_capture_reemit(self, row_idx: int, token: int, token_ids: dict[str, int]) -> None:
+        """Stash the terminator lookahead's re-emission under the terminator's unit: the same action, no draw."""
+        producer = self._action_capture()
+        capture_row = producer.step.rows.get(row_idx)
+        if capture_row is None:
+            raise KeyError(f"row {row_idx} is not a capture row of this step")
+        producer.stash(
+            row_idx,
+            build_unit_payload(
+                session_id=capture_row.session_id,
+                stage_id=_CAPTURE_STAGE_ID,
+                unit_index=self._minicpmo45_duplex_capture_unit_index(row_idx),
+                seq=producer.next_seq(capture_row.session_id, capture_row.epoch, capture_row.envelope_seq),
+                epoch=capture_row.epoch,
+                token_ids=[int(token)],
+                logprobs=[None],
+                action_kinds=[ACTION_REEMIT],
+                reason_codes=["terminator_reemit"],
+                stream_names=["boundary"],
+                streams=_CAPTURE_STREAMS,
+                terminators=[{"token_id": int(token), "kind": self._minicpmo45_terminator_kind(token, token_ids)}],
+                response_index=producer.response_index(row_idx),
+            ),
+        )
+
     def _finalize_minicpmo45_native_duplex_sample(
         self,
         row_idx: int,
@@ -1777,11 +2281,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         state = self._minicpmo45_duplex_state_for_row(row_idx)
         payload = self._minicpmo45_duplex_payload_for_row(row_idx)
         force_listen = isinstance(payload, dict) and payload.get("force_listen") is True
+        keep_listen = self._keeps_speech_listen(state, payload)
         if (
             sampled == listen_id
             and 0 <= tts_bos_id
             and state is not None
             and not force_listen
+            and not keep_listen
             and not getattr(state, "explicit_response_awaiting_content", False)
             and (
                 (
@@ -1799,6 +2305,25 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         ):
             return int(tts_bos_id)
         return int(sampled)
+
+    @staticmethod
+    def _keeps_speech_listen(state: Any, payload: dict[str, Any] | None) -> bool:
+        """An opted-in session keeps a sampled listen when its unit carries the user's speech."""
+        return (
+            getattr(state, "keep_listen_on_speech", False)
+            and isinstance(payload, dict)
+            and payload.get("is_speech") is True
+        )
+
+    @classmethod
+    def _keeps_listen_this_step(cls, state: Any, payload: dict[str, Any] | None) -> bool:
+        """A listen this step returns is a kept speech yield: open turn, opted in, user speech, nothing forced."""
+        return (
+            not getattr(state, "current_turn_ended", True)
+            and cls._keeps_speech_listen(state, payload)
+            and isinstance(payload, dict)
+            and payload.get("force_listen") is not True
+        )
 
     def _record_minicpmo45_duplex_generation_token(self, row_idx: int, sampled: int) -> None:
         """Track tokens returned by the model-policy decoder.
@@ -1986,7 +2511,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
     @staticmethod
     def _duplex_top_k_top_p_candidates(
-        logits: torch.Tensor, *, top_k: int, top_p: float
+        logits: torch.Tensor, *, top_k: int, top_p: float, cutoff_tiles: list[torch.Tensor] | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``softmax(_top_k_top_p_filter(logits))`` on its support as ``(probs, indices, kth, ties)``, no host read.
 
@@ -1999,11 +2524,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if 0 < k < vocab:
             values, indices = torch.topk(logits, k, dim=-1)
             kth = values[..., -1:]
-            values = values.masked_fill(values <= kth, float("-inf"))
-            perm = torch.argsort(indices, dim=-1)
-            values, order = torch.sort(values.gather(-1, perm), descending=True, dim=-1, stable=True)
-            indices = indices.gather(-1, perm).gather(-1, order)
-            tied = (logits == kth).sum(dim=-1, keepdim=True)
+            if cutoff_tiles is not None:
+                from .duplex.duplex_thinker_sampling_tiles import count_cutoff_ties, stable_order_candidates
+
+                values, indices = stable_order_candidates(values, indices)
+                tied, tiles = count_cutoff_ties(logits, kth)
+                cutoff_tiles.append(tiles)
+            else:
+                values = values.masked_fill(values <= kth, float("-inf"))
+                perm = torch.argsort(indices, dim=-1)
+                values, order = torch.sort(values.gather(-1, perm), descending=True, dim=-1, stable=True)
+                indices = indices.gather(-1, perm).gather(-1, order)
+                tied = (logits == kth).sum(dim=-1, keepdim=True)
         else:
             values, indices = torch.sort(logits, descending=True, dim=-1, stable=True)
             kth = torch.full_like(values[..., :1], float("-inf"))
@@ -2038,6 +2570,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         logits: torch.Tensor,
         candidates: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         uniforms: torch.Tensor,
+        *,
+        cutoff_tiles: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Per row, the inverse-CDF draw of ``_duplex_top_k_top_p_candidates(logits)`` at a uniform in [0, 1)."""
         probs, indices, kth, ties = candidates
@@ -2049,6 +2583,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         block = probs[..., -1:]
         share = (target - (cdf[..., -1:] - block)) / block.clamp(min=torch.finfo(cdf.dtype).tiny) * ties
         j = torch.minimum(share.floor().clamp(min=0), (ties - 1).clamp(min=0).to(share.dtype)).long()
+        if cutoff_tiles is not None:
+            from .duplex.duplex_thinker_sampling_tiles import select_cutoff_tie
+
+            return select_cutoff_tie(logits, kth, cutoff_tiles, j, slot, token, probs.shape[-1] - 1)
         tied = logits == kth
         tie_token = (tied & (tied.cumsum(dim=-1) == j + 1)).int().argmax(dim=-1, keepdim=True)
         return torch.where(slot == probs.shape[-1] - 1, tie_token, token).squeeze(-1)
@@ -2061,6 +2599,30 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # even when every logit is shifted by the same constant.
         return torch.softmax(logits, dim=-1)[:, chunk_eos_id]
 
+    def process_weights_after_loading(self) -> None:
+        if not self._colocated_npu_duplex:
+            if (
+                self.model_stage == "llm"
+                and (self.vllm_config.additional_config or {}).get("enable_prefill_w8a8") is True
+            ):
+                logger.warning_once("Ignoring enable_prefill_w8a8 because colocated NPU duplex is inactive.")
+            return
+        if getattr(self, "_duplex_weights_loaded", False):
+            if self.thinker.vpm is not None:
+                self.thinker._disable_grouped_vision()
+            helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+            if helper is not None and helper._whisper_paged_kv:
+                helper._batched_audio_encoder_fn = None
+        self._duplex_weights_loaded = True
+        if (
+            self.vllm_config.lora_config is None
+            and (self.vllm_config.additional_config or {}).get("enable_prefill_w8a8") is True
+        ):
+            from vllm_omni.platforms.npu.worker.thinker_prefill_w8a8 import enable_thinker_prefill_w8a8
+
+            layers = enable_thinker_prefill_w8a8(self, self.vllm_config.parallel_config)
+            logger.info("MiniCPM-o duplex W8A8 prefill layers=%d", layers)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights for all components of the omni model."""
         loaded_weights = set()
@@ -2070,9 +2632,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # MiniCPM-o checkpoint prefixes → stage mapping:
         #   thinker: vpm, resampler, llm, apm, audio_projection_layer
         #   talker:  tts (native MiniCPMTTS AR codec producer)
+        skip_thinker_encoders = getattr(self.thinker, "uses_encoder_engine", False) is True
         for k, v in weights:
-            if k.startswith(("vpm.", "resampler.", "llm.", "apm.", "audio_projection_layer.")):
+            if k.startswith("llm."):
                 thinker_weights.append((k, v))
+            elif k.startswith(("vpm.", "resampler.", "apm.", "audio_projection_layer.")):
+                if not skip_thinker_encoders:
+                    thinker_weights.append((k, v))
             elif k.startswith("tts."):
                 talker_weights.append((k, v))
             else:
@@ -2091,7 +2657,102 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             loaded_weights.update(talker_loaded)
 
         self._capture_duplex_audio_graphs()
+        if getattr(self, "_colocated_npu_duplex", False):
+            self._capture_duplex_thinker_sampling_graph()
         return loaded_weights
+
+    @torch.inference_mode()
+    def prepare_duplex_audio_before_kv_sizing(self) -> int:
+        """Keep the actual pool, packed projections and replay buffers in the model budget."""
+        if (
+            not self._colocated_npu_duplex
+            or not self._whisper_paged_kv
+            or getattr(self.thinker, "uses_encoder_engine", False)
+        ):
+            return 0
+        device = self._module_device(self.thinker)
+        before = torch.npu.memory_allocated(device)
+        self._duplex_data_plane_helper()._batched_audio_encoder()
+        allocated = max(0, torch.npu.memory_allocated(device) - before)
+        logger.info("MiniCPM-o duplex preparation before KV sizing: %.1f MiB", allocated / (1 << 20))
+        return allocated
+
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self) -> None:
+        if not self._colocated_npu_duplex:
+            return
+        from time import perf_counter
+
+        from .encoder_graph import EncoderNPUGraph
+
+        thinker = self.thinker
+        vision = thinker.vpm
+        if vision is None or vision.training or thinker.vision_packed_encode:
+            return
+        graph = vision._encoder_graph
+        if not isinstance(graph, EncoderNPUGraph) or graph.max_graphs == 0:
+            return
+        weight = vision.embeddings.patch_embedding.weight
+        if weight.device.type != "npu" or weight.dtype != torch.bfloat16 or vision.config.hidden_size != 1152:
+            return
+        started = perf_counter()
+        allocated = torch.npu.memory_allocated(weight.device)
+        reserved = torch.npu.memory_reserved(weight.device)
+        batches = (1,) if thinker.config.vision_batch_size <= 1 or thinker.resampler_max_frames == 1 else (1, 2)
+        # Fixed-grid replay already covers the single-frame encoder and resampler.
+        if getattr(vision, "_grouped_vision_weights", None) is not None:
+            batches = batches[1:]
+            if not batches:
+                return
+        shapes = tuple((batch, 1032) for batch in batches)
+        captures = graph.precapture_unmasked(weight, vision.config.hidden_size, shapes)
+        logger.info(
+            "MiniCPM-o Ascend vision prepared %d encoder graphs in %.2fs (%.1f MiB allocated, %.1f MiB reserved)",
+            captures,
+            perf_counter() - started,
+            (torch.npu.memory_allocated(weight.device) - allocated) / (1 << 20),
+            (torch.npu.memory_reserved(weight.device) - reserved) / (1 << 20),
+        )
+
+    def _capture_duplex_thinker_sampling_graph(self) -> None:
+        if (
+            self.model_stage != "llm"
+            or self.vllm_config.model_config.enforce_eager
+            or getattr(self.vllm_config.model_config, "session_mode", "turn") != "duplex"
+            or self.thinker is None
+        ):
+            return
+        device = self._module_device(self.thinker)
+        speculation = self.vllm_config.speculative_config
+        if device.type != "npu" or (speculation is not None and speculation.method != "ngram"):
+            return
+        from vllm.triton_utils import HAS_TRITON, triton
+
+        if not HAS_TRITON or triton is None:
+            return
+        from .duplex.duplex_thinker_sampling_tiles import DuplexSamplingGraph
+
+        vocab = int(self.thinker.llm.logits_processor.org_vocab_size)
+        current = getattr(self, "_duplex_thinker_sampling_graph", None)
+        if current is not None and current.device == device and current.vocab == vocab:
+            return
+        if vocab <= DuplexSamplingGraph.TOP_K:
+            return
+        from time import perf_counter
+
+        started = perf_counter()
+        graph = DuplexSamplingGraph(
+            self._duplex_top_k_top_p_candidates,
+            self._duplex_draw_candidates,
+            device,
+            vocab,
+        )
+        self._duplex_thinker_sampling_graph = graph
+        logger.info(
+            "[duplex-thinker-sampling] captured %d graphs in %.3fs",
+            graph.runner.stats["captures"],
+            perf_counter() - started,
+        )
 
     def _capture_duplex_audio_graphs(self) -> None:
         """Capture the duplex streaming audio encoder graphs while the model loads.

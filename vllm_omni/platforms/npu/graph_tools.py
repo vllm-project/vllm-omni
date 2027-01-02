@@ -14,6 +14,10 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
+class NPUGraphCaptureError(RuntimeError):
+    """The stage must restart before executing more device work."""
+
+
 class _ReplayGraph(Protocol):
     def replay(self) -> None: ...
 
@@ -148,7 +152,7 @@ class NPUExactGraphRunner:
         compute: Callable[..., tuple[torch.Tensor, ...]],
     ) -> tuple[torch.Tensor, ...]:
         if self._failed_keys:
-            raise RuntimeError(
+            raise NPUGraphCaptureError(
                 f"{self.component_name} cannot continue after a failed NPUGraph capture; "
                 f"restart the stage process and {self.disable_config_hint} before retrying."
             )
@@ -200,7 +204,7 @@ class NPUExactGraphRunner:
                 self.component_name,
                 operation,
             )
-            raise RuntimeError(
+            raise NPUGraphCaptureError(
                 f"{self.component_name} NPUGraph capture failed for {operation}; "
                 f"restart the stage process. To run eagerly, {self.disable_config_hint}."
             ) from exc

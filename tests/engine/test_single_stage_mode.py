@@ -468,6 +468,8 @@ class TestSingleStageModeDetection:
             mocker,
             stage_cfgs=[_make_stage_cfg(0), _make_stage_cfg(1)],
             stage_id=stage_id,
+            omni_master_address="127.0.0.1",
+            omni_master_port=20002,
         )
         assert engine._single_stage_id_filter == stage_id
 
@@ -500,6 +502,58 @@ class TestSingleStageModeDetection:
             )
 
         assert {replica.launch_mode for plan in stage_plans for replica in plan.replicas} == {"remote"}
+
+    def test_stage_id_without_master_plans_only_that_stage(self, mocker: MockerFixture):
+        """Ensure that launching one stage without a master plans no replicas for the other stages."""
+        stage_plans = []
+
+        def capture_plans_and_stop(runtime, plans):
+            stage_plans.extend(plans)
+            raise RuntimeError("stage plans captured")
+
+        mocker.patch.object(
+            StageRuntime, "_before_initialize_stage_replicas", autospec=True, side_effect=capture_plans_and_stop
+        )
+        with pytest.raises(RuntimeError, match="stage plans captured"):
+            AsyncOmniEngine(model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", stage_id=1, async_chunk=False)
+
+        # Since we have no master, we should only have plans for the selected stage id.
+        assert [[replica.launch_mode for replica in plan.replicas] for plan in stage_plans] == [[], ["local"]]
+
+    def test_stage_id_without_master_rejects_async_chunk(self, mocker: MockerFixture):
+        """Ensure a stage served without a master rejects async_chunk, since /v1/run does not support it."""
+        mocker.patch.object(
+            StageRuntime, "_before_initialize_stage_replicas", side_effect=RuntimeError("stages should not start")
+        )
+        with pytest.raises(ValueError, match="does not support async_chunk"):
+            AsyncOmniEngine(model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", stage_id=1, async_chunk=True)
+
+    def test_stage_id_without_master_ignores_inactive_stage_device_layout(self, mocker: MockerFixture):
+        """Ensure an inactive replicated stage's device layout does not block starting the selected stage."""
+        stage_plans = []
+
+        def capture_plans_and_stop(runtime, plans):
+            stage_plans.extend(plans)
+            raise RuntimeError("stage plans captured")
+
+        mocker.patch.object(
+            StageRuntime, "_before_initialize_stage_replicas", autospec=True, side_effect=capture_plans_and_stop
+        )
+        with pytest.raises(RuntimeError, match="stage plans captured"):
+            AsyncOmniEngine(
+                model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+                stage_id=0,
+                async_chunk=False,
+                # The replicas / devices here are forced to 0 since we are only running stage 0
+                stage_overrides={"1": {"num_replicas": 2, "devices": "0,0"}},
+            )
+
+        assert [[replica.launch_mode for replica in plan.replicas] for plan in stage_plans] == [["local"], []]
+        # Stage 1 runs nowhere on this server, so it keeps no placement.
+        stage1_runtime = stage_plans[1].metadata.runtime_cfg
+        assert stage1_runtime.num_replicas == 0
+        assert stage1_runtime.devices is None
+        assert stage_plans[1].stage_vllm_config is not None
 
     def test_no_stage_id_no_single_stage_mode(self, mocker: MockerFixture):
         engine = self._make_engine_no_thread(mocker)
@@ -727,7 +781,7 @@ class TestSingleStageInitialization:
         [("0,1", 1, ["0", "1", None]), ("0,1,2,3", 2, ["0,1", "2,3", None]), ("0", 1, ["0", "1", None])],
     )
     def test_prepare_stage_plans_splits_only_local_device_pool(
-        self, mocker: MockerFixture, devices, tp_size, expected_devices
+        self, mocker: MockerFixture, tmp_path, devices, tp_size, expected_devices
     ):
         import vllm_omni.engine.stage_runtime as runtime_mod
 
@@ -744,7 +798,7 @@ class TestSingleStageInitialization:
         stage_cfgs[1].runtime_config.devices = "4,5,6"
         runtime = DistStageRuntime(
             stage_configs=stage_cfgs,
-            model="fake-model",
+            model=str(tmp_path),
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
             async_chunk=False,
@@ -1038,6 +1092,20 @@ class TestSingleStageInitialization:
         assert [replica.replica_id for replica in replicas] == [0, 1]
         assert [replica.stage_cfg.runtime.devices for replica in replicas] == ["0", "1"]
         assert [replica.metadata.runtime_cfg for replica in replicas] == [{"devices": "0"}, {"devices": "1"}]
+
+    def test_distributed_llm_allows_intra_replica_dp(self, mocker: MockerFixture):
+        runtime = self._build_runtime([_make_stage_cfg(0)], stage_id_filter=0)
+        config = mocker.Mock()
+        config.parallel_config.data_parallel_size = 2
+        plan = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=config)
+        mocker.patch.object(runtime, "_prepare_stage_plans", return_value=[plan])
+        mocker.patch.object(runtime, "_start_omni_master_server")
+        initialize = mocker.patch.object(runtime, "_initialize_stage_replicas", return_value={})
+        mocker.patch.object(runtime, "_finalize_initialized_stages")
+
+        runtime.initialize()
+
+        initialize.assert_called_once()
 
     def test_initialize_stages_calls_master_server_only_in_single_stage_mode(self, mocker: MockerFixture):
         import vllm_omni.engine.stage_runtime as runtime_mod
@@ -1750,6 +1818,9 @@ class TestLaunchOmniCoreEngines:
         assert manager_kwargs["start_index"] == 3
         assert manager_kwargs["local_start_index"] == 0
         assert manager_kwargs["handshake_address"] == "tcp://127.0.0.1:26001"
+        # Upstream CoreEngineProcManager takes collect_stats since vLLM v0.35.
+        assert manager_kwargs["collect_stats"] is False
+        assert "log_stats" not in manager_kwargs
 
     def test_registers_stage_with_coordinator_when_started(self, mocker: MockerFixture):
         parallel_config = mocker.Mock(

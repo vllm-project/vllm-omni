@@ -11,7 +11,6 @@ Requirements:
 """
 
 import gc
-import math
 import os
 
 import numpy as np
@@ -25,6 +24,7 @@ from tests.helpers.monitor import DeviceMemoryMonitor
 from tests.helpers.runtime import OfflineOmniClient
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_executor.stage_input_processors.glm_image import compute_max_tokens
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
@@ -59,20 +59,6 @@ stage_config = _get_stage_config()
 
 # (model, stage_config_path) for ``omni_runner`` indirect parametrize
 _OMNI_RUNNER_PARAM = (QUANTIZED_MODEL, stage_config)
-
-
-def compute_max_tokens(height: int, width: int, factor: int = 32) -> int:
-    """Compute max_new_tokens for GLM-Image AR text-to-image generation."""
-    token_h = height // factor
-    token_w = width // factor
-    large_tokens = token_h * token_w
-
-    ratio = token_h / token_w if token_w > 0 else 1.0
-    small_token_h = max(1, int(math.sqrt(ratio) * (factor // 2)))
-    small_token_w = max(1, int(math.sqrt(1 / ratio) * (factor // 2)))
-    small_tokens = small_token_h * small_token_w
-
-    return small_tokens + large_tokens + 1
 
 
 def _ar_sampling_params(max_tokens: int, height: int, width: int, seed: int = 42) -> SamplingParams:
@@ -205,7 +191,7 @@ def test_glm_image_autoround_w4a16_image_to_image(offline_client: OfflineOmniCli
         },
     }
     ar_params = _ar_sampling_params(
-        max_tokens=compute_max_tokens(HEIGHT, WIDTH),
+        max_tokens=compute_max_tokens(HEIGHT, WIDTH, is_i2i=True),
         height=HEIGHT,
         width=WIDTH,
         seed=42,

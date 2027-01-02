@@ -6,7 +6,6 @@
 # weights, and the flow-matching solver no longer competes with AR decode for
 # SMs. Everything else (window geometry, CFG contract, sampling defaults)
 # matches minimax_music3.yaml, so the two files stay behaviorally identical.
-# Both stages inherit the vLLM 0.34 Model Runner V2 default.
 pipeline: minimax_music3
 async_chunk: true
 

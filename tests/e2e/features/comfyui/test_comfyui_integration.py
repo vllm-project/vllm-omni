@@ -48,6 +48,7 @@ from comfyui_vllm_omni.utils.types import (
     MiniMaxH3ModelSpecificParams,
     WanModelSpecificParams,
 )
+from numpy.typing import NDArray
 from PIL import Image
 from pytest_mock import MockerFixture
 from vllm import SamplingParams
@@ -283,7 +284,7 @@ def _build_diffusion_video_output() -> OmniRequestOutput:
 
 def _build_test_video_bytes() -> bytes:
     output = BytesIO()
-    frames = np.zeros((2, VIDEO_HEIGHT, VIDEO_WIDTH, 3), dtype=np.uint8)
+    frames: NDArray[np.uint8] = np.zeros((2, VIDEO_HEIGHT, VIDEO_WIDTH, 3), dtype=np.uint8)
     with av.open(output, mode="w", format="mp4") as container:
         stream = container.add_stream("h264", rate=VIDEO_FPS)
         stream.width = VIDEO_WIDTH
@@ -650,6 +651,10 @@ def _build_mock_outputs(
             assert h3_control_paths is not None
             assert len(received_sampling_params_list) == 1
             received = received_sampling_params_list[0]
+            _assert_sampling_param_values(
+                received,
+                {"num_frames": VIDEO_NUM_FRAMES, "fps": 24 if h3_control_case.mode is not None else VIDEO_FPS},
+            )
             expected_path_keys = {
                 key
                 for key, present in (
@@ -810,6 +815,7 @@ def mock_async_omni(
     mock_instance.get_vllm_config = mocker.AsyncMock(return_value=None)
     mock_instance.get_supported_tasks = mocker.AsyncMock(return_value=server_case.supported_tasks)
     mock_instance.get_tokenizer = mocker.AsyncMock(return_value=server_case.tokenizer)
+    mock_instance.get_diffusion_od_config.return_value.additional_config = {}
 
     mock_async_omni_cls.return_value = mock_instance
     yield mock_async_omni_cls
@@ -1870,6 +1876,7 @@ async def test_video_generation_node_minimax_h3_control_route(
             kwargs["mask_video"] = _EncodedVideoInput(payload)
         (control,) = VLLMOmniMiniMaxH3Control().get_control(**kwargs)
 
+    fps = 24 if control is not None else VIDEO_FPS
     result = await VLLMOmniGenerateVideo().generate(
         url=api_server,
         model="MiniMaxAI/MiniMax-H3",
@@ -1877,8 +1884,8 @@ async def test_video_generation_node_minimax_h3_control_route(
         negative_prompt="",
         width=VIDEO_WIDTH,
         height=VIDEO_HEIGHT,
-        fps=VIDEO_FPS,
-        duration=VIDEO_DURATION,
+        fps=fps,
+        duration=VIDEO_NUM_FRAMES / fps,
         model_params=H3_MODEL_PARAMS,
         control=control,
     )

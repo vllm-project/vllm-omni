@@ -110,6 +110,24 @@ outputs were byte-identical and full decode passed. This is evidence for host
 CPU response encoding. Actual gains depend on the CPU and runtime, and should
 not be interpreted as GPU, DiT, or stage 0 speedups.
 
+## FP32 VAE construction
+
+The loader constructs the pipeline under the engine's BF16 default dtype, so the
+video and audio VAEs, whose checkpoint contract is FP32, are first built in BF16
+and only then cast to FP32: their FP32 weights and construction-time constants,
+such as the audio VAE's BigVGAN anti-aliasing filters, are rounded on the way.
+`--additional-config '{"minimax_h3_vae_build_fp32": true}'` builds both VAEs
+under an FP32 default dtype instead, for reference encoding and for video and
+audio decoding. It is off by default, which keeps existing outputs unchanged.
+A separate encoder stage and file-backed VAE offload already encode references
+with encode-only VAEs built in FP32, so there the option only changes decoding.
+In the disaggregated pipelines it acts in the stage that builds the VAE
+decoders: stage 1 of `minimax_h3_disaggregated`, stage 2 of
+`minimax_h3_disaggregated_decode`. Video decoding does not use the native
+decoder weights when an NVFP4 decoder (`video_vae_decoder`, or
+`vae_decoder_nvfp4/decoder-nvfp4.safetensors` in the model directory) or
+`lightvae_decoder_path` replaces them.
+
 ## Start a server
 
 Pass the repository ID directly. The pipeline uses `FL2VA` for model discovery
@@ -788,8 +806,17 @@ curl -sS -X POST "${API_URL}" \
 ### 3. Ref2VA: image-only, image/audio, or mixed references
 
 Run these requests against the combined service or a Ref2VA-only service.
-Reference images keep their original resolution, with dimensions aligned to
-32 pixels. No additional request or server setting is needed.
+By default, reference images keep their input resolution. To resize them
+per request, set `reference_resize_mode` in `extra_params` (offline: `extra_args`):
+
+- `"max"` caps each image's short edge at 2048 pixels without upscaling smaller images.
+- `"diffusers"` scales each image's short edge to 2048 pixels, including smaller images.
+
+For example, use `-F 'extra_params={"task":"ref2va","reference_resize_mode":"max"}'`.
+Both modes preserve aspect ratio before rounding each dimension to the nearest
+multiple of 32. The same rounding applies when the field is omitted. Timeline
+guides still limit the reference area to the output canvas. This option does
+not change the output video size or FL2VA keyframes.
 
 Image-only Ref2VA omits `audio_reference`; adding one or more audio references
 is optional. The typed fields accept one object or an ordered JSON list.
@@ -874,7 +901,24 @@ The server stores uploaded references only for the lifetime of the request and
 deletes temporary files after generation. A video may use its embedded
 soundtrack, a separate `audio_reference`, or both. To send a mixed multipart
 request, repeat `input_references` for each image, video, or audio file; the
-server classifies them by MIME type and preserves the per-type order.
+server classifies them by MIME type and keeps their upload order.
+
+Ref2VA packs its references in request order: multipart `input_references`
+are packed in their upload order across images, videos and audio, followed by
+any `audio_reference` sent with them. Offline requests give that order as
+`multi_modal_data["reference_order"]`, one `"image"`, `"video"` or `"audio"`
+per reference. Without it, and for the typed
+`image_reference`/`video_reference`/`audio_reference` fields, which carry no
+order across kinds, all reference images come first, then the videos, then
+standalone audio. Within one kind the request's order is kept, which is what
+`Picture 1`, `Video 1`, ... in the prompt refer to. A video's embedded
+soundtrack is numbered as an audio at the video's place in the order, so an
+audio upload ahead of a video with sound is `Audio 1` and that soundtrack
+`Audio 2`. The order sets both the prompt presentation and the packed DiT
+sequence. A `lock_source` driving audio is not a reference and does not take
+part in the order. The `keep_steps` timings and the validated `keep_steps=5`
+in [the video API docs](../../docs/serving/videos_api.md) were measured with
+the image packed ahead of the video.
 
 Reference videos must be MP4/MOV with H.264/H.265 video, optional AAC/MP3
 audio, 2–15 seconds each, and at most 15 seconds combined. They may still be
@@ -910,7 +954,7 @@ vllm serve "$MODEL" --omni --task-type fl2va --trust-remote-code \
 ```
 
 The initial control path uses resident BF16 weights and tensor parallelism.
-Keyframe conditioning, visual timeline guides, continuation (`continue_from` and long-video), sequence parallelism,
+Keyframe conditioning, visual timeline guides, continuation (`continue_from`, `continue_into` and long-video), sequence parallelism,
 approximate cache acceleration and quantized control execution require separate support; do not combine them with
 this configuration. The branch hints the task its DiT serves: an FL2VA server (`--task-type fl2va`) takes control on
 T2VA requests without references, and a Ref2VA server (`--task-type ref2va`) takes it on Ref2VA requests with their
@@ -1171,6 +1215,12 @@ in every window. Both window and overlap use the `17n+5` frame grid; the window
 must be 107..345 frames and larger than the overlap. A final window may be shorter.
 Audio boundaries are rounded on the cumulative 24 FPS / 40 Hz timeline to avoid
 drift; a locked driving track is sliced separately for each stereo channel.
+With `continuation_pin` set to `video` or `all`, each window's hidden overlap is
+also held to the preceding tail at every step, as for
+[`continue_from`](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests).
+A window's overlap is returned once, as the end of the window before it, so
+`continue_return_overlap` only adds the hidden overlap of a `continue_from`
+request in front of its first window.
 
 Before RoPE evaluation, every window adds `start_frame * 40 / 24` to the temporal
 position IDs of its target audio/video, reference audio/video, and latent-tail
@@ -1447,6 +1497,24 @@ existing weight placement. Disabling the result cache also disables automatic
 AdaLN offload. Explicitly enabling it in an incompatible configuration raises
 an error.
 
+`minimax_h3_adaln_cache_mb` bounds the resident projection cache in MiB
+(default 256). The cache holds one entry per block and timestep, so a long
+schedule keeps more of it when the budget is larger:
+
+```bash
+--cache-config '{"minimax_h3_adaln_offload": true, "minimax_h3_adaln_cache_mb": 1024}'
+```
+
+A 50-step schedule alone fills about 970 MiB. With the default 256 MiB budget, a
+server that serves both the 8-step and 50-step schedules cannot keep both: once
+the budget is full, later entries are not stored, so every request recomputes
+the steps outside the retained subset, adding roughly 2.8-3.3 s per request.
+Size the budget for both schedules:
+
+```bash
+--cache-config '{"minimax_h3_adaln_cache_mb": 2048}'
+```
+
 ### Optional offline sidecar
 
 An offline sidecar can seed the first projection results; it is not required to
@@ -1541,9 +1609,13 @@ rejected.
 | `minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors` | T2VA / FL2VA | 4 | 4 | 6 | 8 |
 | `minimax_h3_fl2v_turbo_8step_v1.0_bf16.safetensors` | T2VA / FL2VA | 8 | 8 | 12 | 8 |
 | `minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors` | T2VA / FL2VA | 8 | 8 | 6 | 8 |
-| `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` | T2VA / FL2VA | 8 | 8 | 12 | 128 |
+| `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` | T2VA / FL2VA / Ref2VA | 8 | 8 | 12 | 128 |
 | `minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors` | Ref2VA | 4 | 4 | 12 | 8 |
 | `minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors` | Ref2VA | 8 | 8 | 6 | 8 |
+
+The 8-step v1.2 row also serves Ref2VA, but only on a server started with
+`--task-type ref2va`. The combined partition still cannot serve Ref2VA with
+this adapter.
 
 `audio_flow_shift` is `3.0` across the family. Each row is the complete
 published filename; use it verbatim as `TURBO_FILE` below.
@@ -1574,7 +1646,8 @@ Diffusers file. The filename is the contract, so do not rename an artifact
 either -- a renamed file is rejected rather than served on a guess.
 
 FL2VA artifacts serve `t2va` and `fl2va` on any FL2VA or combined server.
-Ref2VA artifacts require
+The 8-step v1.2 FL2VA artifact also serves `ref2va`, but only on a server
+started with `--task-type ref2va`. Dedicated Ref2VA artifacts likewise require
 `--task-type ref2va`: a combined server serves `ref2va` from a second DiT that
 the adapter cannot bind to, so loading one there is refused rather than silently
 running an undistilled model on the few-step schedule.
@@ -1615,7 +1688,8 @@ both `--lora-path` and the request's `lora.path`, and carrying that row's
 and `12` for the 544p `8step_v1.0`. A request that does not match the loaded
 artifact is rejected, so a mismatch cannot silently degrade output.
 
-The two `ref2v` rows are not served by this FL2VA command. Start a
+The two `ref2v` rows, and Ref2VA with the 8-step v1.2 FL2VA artifact, are not
+served by this FL2VA command. Start a
 `--task-type ref2va` server, take a request from
 [Ref2VA](#3-ref2va-image-only-imageaudio-or-mixed-references) and override
 `num_inference_steps` and `flow_shift` with that row's values; those examples
@@ -1792,8 +1866,10 @@ the linear branch's output projection.
 
 `VDNH3_ATTN` and the checkpoint must be selected together, and the server must
 use `--task-type fl2va`. VDN-H3 scales with tensor parallelism only: `--usp`
-and `--ring` are rejected. Distributed layerwise offload is rejected because it
-installs the DiT without the load-time fusion. The startup log confirms the
+and `--ring` are rejected. DLO is supported with rank-local weight transfer:
+the loader runs VDN-H3's ordinary fused loader first, then DLO streams the
+resulting TP-local blocks. Add `--enable-distributed-layerwise-offload
+--dlo-no-use-allgather` to the serve command. The startup log confirms the
 fusion:
 
 ```text
@@ -1855,6 +1931,72 @@ files carry no metadata; as with Turbo, the filename is the contract and must no
 file or a directory holding only that file. The full files are rank 768 on
 the packed QKV projection, which sets the per-layer LoRA buffer rank to 768 for the whole server; the `_lite_r32`
 files stay at rank 96.
+
+### Pika H3 Flex six-step adapter
+
+[Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) ships one adapter directory per task
+(`ref2va/`, `fl2va/`), each holding a `manifest.json` and an `adapter.safetensors`. A server whose `--lora-path` names
+one of them runs the release's own sampling contract for every request: `ref2va/` on a Ref2VA server for Ref2VA
+requests, `fl2va/` on an FL2VA server for T2VA requests:
+
+```bash
+vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
+  --omni --task-type ref2va --trust-remote-code \
+  --lora-backend peft --lora-path /models/Pika-H3-Flex/ref2va
+```
+
+```bash
+vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
+  --omni --task-type fl2va --trust-remote-code \
+  --lora-backend peft --lora-path /models/Pika-H3-Flex/fl2va
+```
+
+- The manifest and the adapter's SHA-256 are checked at startup. The adapter is the server's fixed dynamic LoRA at
+  scale 1, so requests carry no `lora` field. An `adapter.safetensors` whose `manifest.json` cannot be read loads
+  as a plain LoRA, with a warning.
+- Each request runs six transformer forwards on the release's knots `1000/750/500/250/100/40/0`, shifted by 12
+  (video) and 3 (audio), with the release's re-noising sampler, its three noise streams (`seed`, `seed + 1`,
+  `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and
+  `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
+  `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, request timeline guides,
+  control, latent-mask editing (a `source_video` or `source_audio`, whatever its mask), `audio_mode=lock_source`
+  and `long_video_mode=continuation` are refused. A Ref2VA request with `long_video: true` must also send
+  `long_video_mode: full`.
+- `continue_from` and `continue_into` chains, of Ref2VA requests under `ref2va/` and of T2VA requests under
+  `fl2va/`, run under the same sampler. They carry their prefix and suffix as internal timeline guides, and the
+  rows that `continuation_pin` and `continue_into` hold are replaced in every step's x0 before re-noising.
+  `continue_from` runs in request and step execution; `continue_into` needs request execution, as on every H3
+  server (`--step-execution` refuses it). A continued clip can cut to a new shot at its first new frame, most often
+  when `continue_into` regenerates a clip.
+- `ref2va/` requires `--task-type ref2va` and `fl2va/` requires `--task-type fl2va`. Both run their encoders in the
+  diffusion stage (`ref2va/` for text and references, `fl2va/` for text), and both refuse a separate encoder stage
+  (`text_encoder: false` or `vae_encoder: false`).
+  Leave `--cache-backend` at `none`, and set neither `--lora-scale` nor a `latent_refine` default in
+  `--additional-config`.
+- `fl2va/` serves `task=t2va` only; a request without `task` and without image, video or audio inputs is T2VA. The
+  release's first- and last-frame conditioning (its i2va, l2va and fl2va modes) is not ported, so a `task=fl2va`
+  request, or one that sends images without a `task`, gets a 400.
+- Visual condition latents stay FP32 under `ref2va/` (`fp32_conditioning_v1`). Under `fl2va/` they are rounded to
+  BF16 (`bf16_conditioning_v1`), as its manifest specifies. A plain T2VA request carries no visual condition, so
+  the T2VA requests that reach that rounding are `continue_from` and `continue_into` chains: the overlap they carry
+  as internal timeline guides, the cached FP32 tail of the source clip (and, for `continue_into`, the head of the
+  next clip), is rounded to BF16 before its condition augmentation. Rows that `continuation_pin` and
+  `continue_into` hold in x0 keep their cached FP32 values.
+- Under `ref2va/`, image references are resized as the release does: short edge 1024 on canvases whose short edge
+  is at most 544, 2048 otherwise, upscaling included, both axes rounded to 32. Both adapters refuse
+  `reference_resize_mode`.
+- Under `ref2va/`, image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to
+  5760 pixels), which are narrower than the release's 1:4 to 4:1; a request outside them gets a 400.
+- Under `ref2va/`, the release encodes references in upload order, and this server packs them as described for
+  Ref2VA references above. When comparing a request with the release, upload the references to the release in the
+  order this server packs them.
+- The server sets `torch.backends.cuda.matmul.allow_tf32 = False` and `torch.backends.cudnn.allow_tf32 = True`
+  (PyTorch's defaults) for the whole diffusion worker process. Under `ref2va/` it encodes image references with
+  cuDNN TF32 allowed.
+- `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1` is refused at startup.
+- The manifest pins the base revision `42ed227ee7df40d41602854ae760620d6eb651fe`; a server started with another
+  `--revision`, or from another Hub snapshot, logs a warning.
+- Adjacent seeds share noise streams; space the seeds of a batch apart, for example `base + k * 10007`.
 
 ### PDD acceleration LoRA
 
@@ -2162,7 +2304,11 @@ reused as they are.
 | `latent_refine_max_tokens_per_rank` | `65536` | Reject larger refine layouts before denoising. Set `0` only after validating a larger deployment. |
 | `latent_upscale` | unset | A default target applied to every request, in the request's own format. A request overrides it, and `false` opts out. |
 | `latent_refine` | unset | A default refine strength applied to every request. A request overrides it, and `false` opts out. |
-| `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from`. `0` disables continuation. |
+| `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from` and `continue_into`. `0` disables continuation. |
+| `latent_cache_dir` | unset | Absolute directory that keeps `continue_from` and `continue_into` sources across evictions and restarts. Rank 0 writes the clip of each `POST /v1/videos` job to `<dir>/<job id>.pt`, every DiT rank reloads a clip it no longer holds from there, and `DELETE` removes it, also after a restart. Not supported with rank-local data parallelism (`hsdp_data_parallel` or an allgather layerwise offload). |
+| `latent_cache_ttl` | `86400` | Seconds a completed clip in `latent_cache_dir` is kept after its last use (completion, or a request naming it as `continue_from` or `continue_into`). The API server then removes it, except while a queued or running `POST /v1/videos` job names it as `continue_from` or `continue_into`, and a request naming it as either then returns 400. `0` or `null` keeps clips until `DELETE`. |
+| `latent_cache_sweep_interval` | `300` | Seconds between the API server's sweeps of `latent_cache_dir`, which also runs once at startup. |
+| `latent_cache_orphan_age` | `3600` | Seconds after which a sweep removes files no completed clip owns (`.pending`, a lone `.pt` or `.done`, a temporary `.pt`), such as those of a server killed mid-job. Set it above the longest job; the files of this server's queued and running jobs are never removed. |
 
 The `latent_upscale` request value is a multiplier (`2.0`), `false`, or an
 object naming one mode: `{"scale": 2.0}`, `{"width": …, "height": …}` or

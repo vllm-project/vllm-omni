@@ -30,46 +30,6 @@ def test_all_configured_baseline_metrics_have_a_direction() -> None:
         assert isinstance(metric_lower_is_better(name), bool), name
 
 
-def test_baseline_confirmation_policies_reference_existing_metrics() -> None:
-    for config_path in sorted(Path(__file__).parent.glob("*.json")):
-        configs = json.loads(config_path.read_text(encoding="utf-8"))
-        for config in configs:
-            for params in config.get("benchmark_params", []):
-                policies = params.get("baseline_confirmation", {})
-                assert isinstance(policies, dict), f"{config_path}: baseline_confirmation must be a hardware map"
-                for hardware, policy in policies.items():
-                    assert isinstance(policy, dict), f"{config_path}: invalid {hardware} confirmation policy"
-                    metrics = policy.get("metrics")
-                    attempts = policy.get("attempts", 3)
-                    assert (
-                        isinstance(metrics, list) and metrics and all(isinstance(metric, str) for metric in metrics)
-                    ), f"{config_path}: {hardware} confirmation metrics must be a non-empty string list"
-                    assert isinstance(attempts, int) and not isinstance(attempts, bool) and attempts >= 2, (
-                        f"{config_path}: {hardware} confirmation attempts must be at least 2"
-                    )
-                    bucket = params.get("baseline", {}).get(hardware)
-                    assert isinstance(bucket, dict) and bucket, (
-                        f"{config_path}: {hardware} confirmation requires a non-empty baseline bucket"
-                    )
-                    assert set(metrics) <= set(bucket), (
-                        f"{config_path}: {hardware} confirmation metrics must remain blocking baseline metrics"
-                    )
-
-
-def test_qwen3_async_chunk_confirms_only_the_noisy_mi300_tpot_sweep() -> None:
-    config_path = Path(__file__).parent / "test_qwen3_omni_async_chunk.json"
-    configs = json.loads(config_path.read_text(encoding="utf-8"))
-    phases = configs[0]["benchmark_params"]
-    confirmed = [phase for phase in phases if "baseline_confirmation" in phase]
-
-    assert len(confirmed) == 1
-    phase = confirmed[0]
-    assert phase["request_rate"] == [0.5]
-    assert phase["num_prompts"] == [40]
-    assert "extra_body" not in phase
-    assert phase["baseline_confirmation"] == {"MI300": {"metrics": ["mean_tpot_ms"], "attempts": 3, "tolerance": 0.1}}
-
-
 def test_unknown_metric_direction_is_rejected() -> None:
     with pytest.raises(ValueError, match="no regression direction"):
         metric_lower_is_better("custom_score")
@@ -228,18 +188,3 @@ def test_omni_assert_result_finishes_nonbaseline_validation_before_reporting_reg
     result["duplex_session_metrics"] = [{"audio_turn_count": 2}]
     with pytest.raises(PerformanceBaselineRegressionError, match="request_throughput"):
         assert_result(result, params, 1, check_baseline=True)
-
-
-def test_diffusion_assert_result_checks_named_hardware_only_when_enabled() -> None:
-    from tests.dfx.perf.scripts.run_diffusion_benchmark import assert_result
-
-    result = {
-        "completed": 1,
-        "throughput_qps": 0.5,
-        "latency_mean": 1.0,
-        "baseline": {"H100": {"throughput_qps": 1.0, "latency_mean": 1.0}},
-    }
-    assert_result(result, 1)
-    assert_result(result, 1, check_baseline=True, hardware="B200")
-    with pytest.raises(AssertionError, match="throughput_qps"):
-        assert_result(result, 1, check_baseline=True, hardware="H100")

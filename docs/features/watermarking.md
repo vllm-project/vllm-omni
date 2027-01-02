@@ -71,6 +71,20 @@ In addition, production instances may have different requirements; in some cases
 
 To this end, we allow setting `"strict": true` in the watermarking config to fail requests where post-processing time watermarking did not succeed.
 
+## Monitoring
+
+With stats logging on (the default when serving unless `--disable-log-stats` is passed, or `log_stats=True` offline), watermarking is reported with the same counter and statuses as vLLM, with an additional `no_media` status for post-processing watermarks. Text, which is watermarked at sampling time, uses vLLM's `vllm:watermark_requests_total` (see vLLM's [text watermarking docs](https://docs.vllm.ai/en/latest/features/watermarking/)). Other modalities use `vllm_omni:watermark_requests_total`, which is counted only on stages with a configured watermarker and has a `modality` label for the watermarked output.
+
+Note that a request is `skipped` if any of its outputs could not be watermarked, including strict-mode failures for post-processing watermarks. A request is `no_media` if it opted in to a post-processing watermark, but none of its outputs had media to watermark. Each finished request is counted once. Client aborts are not counted.
+
+### Additional Monitoring Details for Full Duplex
+
+In full-duplex sessions watermarking metrics are typically counted for each model response, and a cancelled or failed reply publishes any pending `skipped` status before clearing the period. Note that some models stream one continuous response without turn boundaries, and as a result, may produce limited metrics. Strict-mode failures are counted when they fail the request.
+
+For non-strict watermarking, the engine uses producer tags for epoch and turn ID to exclude late audio from reply accounting. If late audio fails watermarking, we immediately increment `skipped` for the affected request in that poll. Doing so ensures that we don't need to modify past emitted metrics for audio arriving late and also avoid swallowing failing calls to the watermarker.
+
+Note that full duplex watermarking metrics should be taken as a rough count using the guidelines above, as it's difficult to define clear metrics that apply to all models. As a general rule, we always try to emit failure cases, even in cases such as when the audio was cancelled and drained (i.e., watermarking failed but the unwatermarked audio was never emitted), since it allows us to identify brittleness in the model agnostic watermarker.
+
 ## Detection
 
 vLLM Omni does not make guarantees regarding full support for a detection API since it's not necessary at inference time; in such cases, please refer to the documentation of the underlying library being used for how to check its applied watermark.

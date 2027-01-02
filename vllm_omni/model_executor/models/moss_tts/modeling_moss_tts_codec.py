@@ -670,7 +670,6 @@ class MossTTSCodecDecoder(nn.Module):
         self._async_chunk = bool(getattr(self.vllm_config.model_config, "async_chunk", False))
         self._gpu_stream_output = (
             self._async_chunk
-            and bool(getattr(vllm_config.model_config, "use_v2_model_runner", False))
             and getattr(cfg, "model_type", None) == "moss_tts_local"
             # Diagnostic switch: 0 copies each decode group's batch to the host synchronously.
             and bool(self._connector_int("codec_gpu_stream_output", default=1))
@@ -756,7 +755,7 @@ class MossTTSCodecDecoder(nn.Module):
         """Decode audio VQ codes to waveform.
 
         Stage 0 emits flat codebook-major ``[NQ * T_chunk]`` audio codes. The
-        chunk transfer adapter assigns those to ``request.prompt_token_ids``,
+        runner assigns those to ``request.prompt_token_ids``,
         which arrives here as ``input_ids`` concatenated across all requests.
         Per-request slice boundaries are computed from
         ``kwargs["seq_token_counts"]`` (token counts, one per request).

@@ -3,6 +3,7 @@
 """Unit tests for OpenAI-compatible video API encoding helpers."""
 
 import base64
+import shutil
 import threading
 from io import BytesIO
 from typing import Any
@@ -41,6 +42,21 @@ class _ChunkedStream(httpx.AsyncByteStream):
 
     async def aclose(self) -> None:
         pass
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+@pytest.mark.parametrize("enable_borrowed_frames", [False, True])
+def test_encode_video_bytes_selects_portable_ffmpeg_default(enable_borrowed_frames) -> None:
+    encoded = video_api_utils._encode_video_bytes(
+        np.zeros((2, 16, 16, 3), dtype=np.uint8),
+        fps=12,
+        backend="ffmpeg",
+        enable_borrowed_frames=enable_borrowed_frames,
+        video_codec_options={"preset": "ultrafast", "threads": "1"},
+    )
+
+    with av.open(BytesIO(encoded)) as container:
+        assert len(list(container.decode(video=0))) == 2
 
 
 def _install_http_transport(monkeypatch, handler, client_kwargs):
@@ -367,7 +383,7 @@ async def test_decode_input_reference_preserves_image_pixel_limit_error(monkeypa
 
 
 def _install_fake_video_mux(monkeypatch, mux_calls):
-    def _fake_mux_video_audio_bytes(frames, audio, fps, audio_sample_rate, video_codec_options=None):
+    def _fake_mux_video_audio_bytes(frames, audio, fps, audio_sample_rate, video_codec_options=None, backend="pyav"):
         mux_calls.append(
             {
                 "frames": frames,
@@ -375,6 +391,7 @@ def _install_fake_video_mux(monkeypatch, mux_calls):
                 "fps": fps,
                 "audio_sample_rate": audio_sample_rate,
                 "video_codec_options": video_codec_options,
+                "backend": backend,
             }
         )
         return b"fake-video"
@@ -400,6 +417,7 @@ def test_encode_video_bytes_exports_frames_without_interpolation(monkeypatch):
     assert mux_calls[0]["frames"].dtype == np.uint8
     assert mux_calls[0]["fps"] == 8.0
     assert mux_calls[0]["audio"] is None
+    assert mux_calls[0]["backend"] == "pyav"
 
 
 def test_float_frames_are_converted_without_stacking_full_video(monkeypatch):
@@ -465,6 +483,67 @@ def test_channel_first_video_tensor_is_converted_to_channel_last():
 
     assert frames.shape == (5, 2, 6, 3)
     np.testing.assert_array_equal(frames, video.permute(1, 2, 3, 0).numpy())
+
+
+@pytest.mark.parametrize("as_torch", [False, True], ids=["numpy", "torch"])
+@pytest.mark.parametrize("channels", [3, 4])
+@pytest.mark.parametrize("layout", ["chw", "hwc", "ambiguous"])
+def test_single_frame_encoder_input(as_torch, channels, layout):
+    height = 4 if layout == "ambiguous" else 12
+    hwc = np.arange(height * 16 * channels).astype(np.uint8).reshape(height, 16, channels)
+    frame = hwc.transpose(2, 0, 1).copy() if layout == "chw" else hwc
+    video = torch.from_numpy(frame) if as_torch else frame
+
+    frames = video_api_utils._coerce_video_to_uint8_frames(video)
+
+    assert frames.shape == (1, height, 16, 3)
+    np.testing.assert_array_equal(frames[0], hwc[..., :3])
+
+
+def test_bfloat16_frame_list_coerces_and_matches_float32():
+    bf16_frames = [
+        torch.zeros((8, 8, 3), dtype=torch.bfloat16),
+        torch.ones((8, 8, 3), dtype=torch.bfloat16),
+    ]
+
+    coerced = video_api_utils._coerce_video_to_frames(bf16_frames)
+    assert len(coerced) == 2
+    assert all(frame.dtype == np.float32 and frame.shape == (8, 8, 3) for frame in coerced)
+    np.testing.assert_array_equal(coerced[0], np.zeros((8, 8, 3), dtype=np.float32))
+    np.testing.assert_array_equal(coerced[1], np.ones((8, 8, 3), dtype=np.float32))
+
+    uint8_frames = video_api_utils._coerce_video_to_uint8_frames(bf16_frames)
+    assert uint8_frames.dtype == np.uint8
+    assert uint8_frames.shape == (2, 8, 8, 3)
+    np.testing.assert_array_equal(uint8_frames[0], np.zeros((8, 8, 3), dtype=np.uint8))
+    np.testing.assert_array_equal(uint8_frames[1], np.full((8, 8, 3), 255, dtype=np.uint8))
+
+
+def test_bfloat16_signed_channel_first_frame_list_matches_float32():
+    signed_frame = torch.tensor(
+        [[[-1.0, 0.0], [0.5, 1.0]]] * 3,
+        dtype=torch.bfloat16,
+    )
+    bf16_frames = [signed_frame]
+    fp32_frames = [signed_frame.float()]
+
+    coerced_bf16 = video_api_utils._coerce_video_to_frames(bf16_frames)
+    coerced_fp32 = video_api_utils._coerce_video_to_frames(fp32_frames)
+
+    assert coerced_bf16[0].dtype == np.float32
+    assert coerced_bf16[0].shape == (2, 2, 3)
+    np.testing.assert_allclose(coerced_bf16[0], coerced_fp32[0])
+
+    uint8_frame = torch.full((4, 4, 3), 128, dtype=torch.uint8)
+    coerced_uint8 = video_api_utils._coerce_video_to_frames([uint8_frame])
+    assert coerced_uint8[0].dtype == np.uint8
+    np.testing.assert_array_equal(coerced_uint8[0], uint8_frame.numpy())
+
+    for torch_dtype, np_dtype in ((torch.float16, np.float16), (torch.float64, np.float64)):
+        native_frame = torch.zeros((4, 4, 3), dtype=torch_dtype)
+        coerced_native = video_api_utils._coerce_video_to_frames([native_frame])
+        assert coerced_native[0].dtype == np_dtype
+        assert np.shares_memory(coerced_native[0], native_frame.numpy())
 
 
 def test_contiguous_uint8_video_reaches_mux_without_conversion(monkeypatch):
@@ -1223,14 +1302,24 @@ def test_finalize_streaming_mp4_bytes_produces_progressive_mp4():
     assert streamed_info[2] == pytest.approx(expected_duration, rel=0.05)
 
 
-def test_rife_model_inference_runs_on_dummy_tensors():
+@pytest.mark.parametrize(
+    ("height", "width", "scale"),
+    [
+        (32, 32, 1.0),
+        (32, 32, 0.5),
+        (63, 95, 0.5),  # Padded to 64x96, only the width needs correction.
+        (32, 64, 0.75),
+        (32, 32, 0.125),  # The coarsest scale would round down to zero.
+    ],
+)
+def test_rife_model_inference_runs_on_dummy_tensors(height, width, scale):
     model = rife_interpolator.Model().eval()
-    img0 = torch.rand(1, 3, 32, 32)
-    img1 = torch.rand(1, 3, 32, 32)
+    img0 = torch.rand(1, 3, height, width)
+    img1 = torch.rand_like(img0)
 
-    output = model.inference(img0, img1, scale=1.0)
+    output = model.inference(img0, img1, scale=scale)
 
-    assert output.shape == (1, 3, 32, 32)
+    assert output.shape == img0.shape
     assert torch.isfinite(output).all()
 
 

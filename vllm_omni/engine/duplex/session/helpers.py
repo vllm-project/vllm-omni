@@ -111,6 +111,10 @@ def assistant_playback_active(session: DuplexEngineSession) -> bool:
 
 def audio_payload_size_bytes(payload: Mapping[str, object]) -> int:
     audio = payload.get("audio") or payload.get("data")
+    if isinstance(audio, memoryview):
+        return audio.nbytes
+    if isinstance(audio, (bytes, bytearray)):
+        return len(audio)
     if not isinstance(audio, str):
         return 0
     # Measured, not decoded: by here the audio is base64 this process encoded.
@@ -128,9 +132,9 @@ def pcm_sample_count(audio: object, fmt: object) -> int:
     """Mono samples in an engine-side PCM payload: the decoded bytes of a client append, or base64 text.
 
     The input clock counts the client's audio from this. A client append
-    arrives as decoded bytes (``payload(encode_audio=False)``); what the
-    converter hands back for pcm16 / G.711 is base64 text. Anything else
-    would count nothing, so that is an error here rather than a silently
+    arrives as decoded bytes (``payload(encode_audio=False)``) and stays that
+    way through the converter; internal payloads carry base64 text. Anything
+    else would count nothing, so that is an error here rather than a silently
     stalled ``audio_end_ms``.
     """
     if isinstance(audio, bytes):
@@ -218,6 +222,9 @@ def audio_committed_payload(
     committed: DuplexCommittedInput | None = None,
     realtime_item_id: object | None = None,
     transcript: object | None = None,
+    submitted_payload: Mapping[str, object] | None = None,
+    realtime_event_id: object | None = None,
+    input_event_id: object | None = None,
 ) -> dict[str, object]:
     message = committed.message if committed is not None else None
     if not isinstance(message, dict):
@@ -241,4 +248,14 @@ def audio_committed_payload(
         payload["transcript"] = transcript
     if isinstance(realtime_item_id, str) and realtime_item_id:
         payload["realtime_item_id"] = realtime_item_id
+        if (
+            session.capabilities.supports_input_processing_ack
+            and submitted_payload is not None
+            and submitted_payload.get("realtime_item_id") == realtime_item_id
+        ):
+            payload["processing_required"] = True
+    if isinstance(realtime_event_id, str) and realtime_event_id:
+        payload["realtime_event_id"] = realtime_event_id
+    if isinstance(input_event_id, str) and input_event_id:
+        payload["input_event_id"] = input_event_id
     return payload

@@ -83,6 +83,12 @@ Zero and missing values have different meanings. Valid zero-duration queue obser
 
 #### Path 3: Audio modality metrics (`vllm_omni:audio_*`)
 
+Stage diagnostics count one audio frame per sample time, across all
+channels. A single sample-major waveform such as MAGI-2 stereo may
+provide `metadata.audio.num_frames`. The counter uses it only when the
+two-dimensional waveform has that many rows. Other layouts and lists of
+audio chunks retain the last-axis convention.
+
 `OmniModalityMetrics` registers seven audio families with `{model_name, stage, replica}` (plus an extra `threshold_ms` / `reason` label on the two extra-cardinality Counters). Three observation sites:
 
 - `observe_modality_at_finalize(...)` — called from `omni_base._process_single_result` inside the existing `e2e_done` finalize guard. For `output_type == "audio"` it emits `audio_frames_total`, `audio_duration_s`, `audio_rtf` (or `audio_skipped_requests_total{reason="no_audio_data"}` when no audio was produced). Sample rate is resolved from `engine_outputs.multimodal_output` via `definitions.resolve_audio_sample_rate(...)` (fallback chain mirrors `serving_chat.py`'s audio response path).
@@ -225,7 +231,7 @@ Labels: `{model_name, stage, replica}`.
 | `vllm_omni:diffusion_exec_per_step_s` | Histogram | Core diffusion execution divided by inference-step count |
 | `vllm_omni:diffusion_preprocess_s` | Histogram | Diffusion input preprocessing time |
 | `vllm_omni:diffusion_postprocess_s` | Histogram | Diffusion output postprocessing time |
-| `vllm_omni:vae_decode_s` | Histogram | VAE decode time when the engine reports it |
+| `vllm_omni:vae_decode_s` | Histogram | VAE decode time when the engine reports it; for MiniMax-H3 MP4 output it is a profiler-on wall-clock residual (`video_vae.decode_chunks`: the chunked decode span minus the MP4 writer calls, with the device synchronized around each writer call and decoder residency transitions included), not kernel time |
 | `vllm_omni:diffusion_forward_s` | Histogram | Forward-only denoise-loop time when pipeline profiling is enabled |
 | `vllm_omni:diffusion_kv_load_s` | Histogram | Diffusion-side KV receive/load time when upstream KV is used |
 | `vllm_omni:image_ttfp_s` | Histogram | Image-stage submit to first materialized image output |
@@ -389,7 +395,7 @@ These intervals can overlap with other timings of the same request: the upstream
 Two more cases where an interval covers more than its name suggests:
 
 - A KV-transfer sender (a stage with `kv_transfer_criteria`) keeps the request running until the KV extraction is acknowledged, and the token-less `kv_ready` output it emits still advances the last-token timestamp. `vllm_decode_ms` therefore includes the wait for that acknowledgement.
-- `vllm_num_preemptions` counts `PREEMPTED` events. In the default (non-windowed) path, when the chunk transfer adapter moves running requests over `max_num_seqs` back to the waiting queue, it sets `PREEMPTED` without recording an event, so that wait is not counted as a preemption and stays inside prefill or decode.
+- `vllm_num_preemptions` counts `PREEMPTED` events. When the chunk coordinator moves excess running requests back to the waiting queue to respect `max_num_seqs`, it retains their KV blocks and sets their status to `WAITING`. This wait counts toward prefill or decode time without adding a preemption.
 
 The per-request `[StageRequestStats]` table is logged at `DEBUG` (for example `VLLM_LOGGING_LEVEL=DEBUG`); at `INFO` only the `[OmniTiming]` line is printed.
 

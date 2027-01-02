@@ -189,9 +189,9 @@ def test_custom_pipeline_preserves_native_process_hooks(model_class_name, get_pr
 class TestWorkerUsesHook:
     """Test that DiffusionWorker resolves model runner via platform hook."""
 
-    @patch("vllm_omni.diffusion.worker.diffusion_worker.resolve_obj_by_qualname")
-    @patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
-    def test_model_runner_resolved_via_platform(self, mock_platform, mock_resolve):
+    @patch("vllm_omni.platforms.current_omni_platform")
+    @patch("vllm_omni.diffusion.diffusion_engine.resolve_obj_by_qualname")
+    def test_model_runner_resolved_via_platform(self, mock_resolve, mock_platform):
         """Test model runner class is resolved from platform hook return value."""
         from unittest.mock import Mock
 
@@ -202,8 +202,9 @@ class TestWorkerUsesHook:
         mock_platform.get_diffusion_model_runner_cls.return_value = "custom.path"
         mock_resolve.return_value = mock_runner_cls
 
+        config = Mock(engine_backend="default", diffusion_model_runner_cls=None)
         with patch.object(DiffusionWorker, "init_device"):
-            worker = DiffusionWorker(local_rank=0, rank=0, od_config=Mock(), skip_load_model=True)
+            worker = DiffusionWorker(local_rank=0, rank=0, od_config=config, skip_load_model=True)
 
         assert worker.model_runner is mock_runner_instance
         mock_platform.get_diffusion_model_runner_cls.assert_called_once()

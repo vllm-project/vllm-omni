@@ -9,6 +9,7 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ import janus
 import msgspec
 import pytest
 import torch
+from prometheus_client import REGISTRY
 from pytest_mock import MockerFixture
 from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput, RequestError, RequestOutput
@@ -27,6 +29,7 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, EngineCoreReques
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
 
+from tests.helpers.stage_metadata import make_stage_metadata, stage_metadata_for_client
 from vllm_omni.data_entry_keys import returns_stage_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_COUNT_KEY
 from vllm_omni.distributed.omni_coordinator import (
@@ -60,14 +63,18 @@ from vllm_omni.engine.orchestrator import (
 )
 from vllm_omni.engine.orchestrator_monitor import OrchestratorMonitorBase
 from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
+from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
+from vllm_omni.metrics import OmniPrometheusMetrics
+from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
-from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
+from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase, Watermarker
+from vllm_omni.watermarking.metrics import WatermarkStatus
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -101,6 +108,7 @@ async def test_engine_dead_broadcasts_fatal_to_rpc_waiters(monkeypatch: pytest.M
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=rpc_queue,
         stage_pools=[],
+        stage_metadata=[],
     )
 
     async def wait_for_requests() -> None:
@@ -151,6 +159,7 @@ class FakeStageClient:
         is_comprehension: bool = False,
         model_stage: str | None = None,
         kv_sender_info: dict[str, Any] | None = None,
+        custom_process_input_func: Callable[..., list[dict]] | None = None,
     ) -> None:
         self.stage_id = 0
         self.replica_id = 0
@@ -164,7 +173,9 @@ class FakeStageClient:
         self.is_comprehension = is_comprehension
         self.model_stage = model_stage
         self.next_inputs = list(next_inputs or [])
-        self.custom_process_input_func = None
+        if custom_process_input_func is None and stage_type != "diffusion":
+            custom_process_input_func = self._return_next_inputs
+        self.custom_process_input_func = custom_process_input_func
         self._kv_sender_info = dict(kv_sender_info) if kv_sender_info is not None else None
         self.add_request_calls: list[tuple] = []
         self.abort_calls: list[list[str]] = []
@@ -192,7 +203,7 @@ class FakeStageClient:
     def set_engine_outputs(self, outputs) -> None:
         return None
 
-    def process_engine_inputs(self, source_outputs, prompt=None, streaming_context=None):
+    def _return_next_inputs(self, *_args, **_kwargs) -> list[dict]:
         return list(self.next_inputs)
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
@@ -466,12 +477,15 @@ def _build_harness(
     async_chunk: bool = False,
     log_stats: bool = False,
     stage_pools: list[StagePool] | None = None,
+    stage_metadata: list[StageMetadata] | None = None,
     weight_sharing: SharingRuntime | None = None,
+    dit_load_aware_config: list[dict[str, Any]] | None = None,
 ) -> OrchestratorFixture:
     """Build an Orchestrator test harness.
 
     Accepts either pre-built ``stage_pools`` or flat lists of single-replica
-    clients/processors.
+    clients/processors. ``dit_load_aware_config`` enables the DTPS pair
+    wiring at construction time (same path as production startup).
     """
     if stage_pools is None:
         # Wrap flat lists into per-stage single-replica lists.
@@ -500,8 +514,13 @@ def _build_harness(
                 output_async_queue=output_queue.async_q,
                 rpc_async_queue=rpc_queue.async_q,
                 stage_pools=stage_pools,
+                stage_metadata=stage_metadata
+                or [
+                    stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(stage_pools)
+                ],
                 async_chunk=async_chunk,
                 log_stats=log_stats,
+                dit_load_aware_config=dit_load_aware_config,
             )
             orchestrator.weight_sharing = weight_sharing
             ready_future.set_result((orchestrator, request_queue, output_queue, rpc_queue))
@@ -850,6 +869,43 @@ async def test_run_chain_yields_at_each_stage_until_final_output(orchestrator_fa
         assert msg.engine_outputs.outputs[0].token_ids == list(_STAGE2_OUTPUT_TOKEN_IDS)
         assert msg.finished is True
         assert _CALL3_REQUEST_ID not in request_states
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_run_yields_to_stage_without_replicas(orchestrator_factory) -> None:
+    """Ensure a run call yields the next stage input when that stage has no replicas here."""
+    stage0 = FakeStageClient(stage_type="llm", final_output=False)
+    stage0_processor = FakeOutputProcessor(request_outputs=_finished_outputs(_CALL1_REQUEST_ID))
+    (stage0_pool,) = _build_stage_pools([[stage0]], output_processors=[stage0_processor])
+    # Stage 1 runs on another server, so its pool has no clients.
+    stage1_pool = StagePool(
+        1,
+        clients=[],
+        output_processor=FakeOutputProcessor(),
+        stage_vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+    )
+    assert not stage1_pool.live_replica_ids()
+    stage1_metadata = make_stage_metadata(
+        stage_id=1,
+        final_output=True,
+        custom_process_input_func=lambda *_args, **_kwargs: [{"prompt_token_ids": list(_STAGE1_INPUT_TOKEN_IDS)}],
+    )
+    orchestrator_fixture = orchestrator_factory(
+        [],
+        stage_pools=[stage0_pool, stage1_pool],
+        stage_metadata=[stage_metadata_for_client(0, stage0), stage1_metadata],
+    )
+
+    try:
+        await _enqueue_run_request(orchestrator_fixture)
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+        stage0.push_engine_core_outputs(_engine_core_outputs("stage0-raw", 1.0))
+
+        msg = _get_messages_until_response(orchestrator_fixture)[-1]
+        assert isinstance(msg, NextStageInputMessage)
+        assert msg.receiver_stage_id == 1
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
 
@@ -1332,13 +1388,34 @@ class _OffsetAudioWatermarker(AudioWatermarkerBase[None]):
         raise NotImplementedError("detection is not exercised in these tests")
 
 
-def _audio_stage_pool(client: FakeStageClient, *, output_processor: FakeOutputProcessor | None = None) -> StagePool:
+class _FailingAudioWatermarker(_OffsetAudioWatermarker):
+    """A fake watermarker whose backend fails while fail is set."""
+
+    def __init__(self, fail: bool = True) -> None:
+        super().__init__()
+        self.fail = fail
+
+    def _watermark_audio(self, data: AudioTensor, state: None) -> AudioTensor:
+        if self.fail:
+            raise RuntimeError("watermarking failed")
+        return super()._watermark_audio(data, state)
+
+
+def _audio_stage_pool(
+    client: FakeStageClient,
+    *,
+    output_processor: FakeOutputProcessor | MultimodalOutputProcessor | None = None,
+    watermarker: Watermarker | None = None,
+    strict: bool = True,
+    prom_metrics: OmniPrometheusMetrics | None = None,
+) -> StagePool:
     return StagePool(
         0,
         client,
         output_processor=output_processor,
-        watermarkers={"audio": _OffsetAudioWatermarker()},
-        strict_watermarking=True,
+        watermarkers={"audio": watermarker or _OffsetAudioWatermarker()},
+        strict_watermarking=strict,
+        prom_metrics=prom_metrics,
     )
 
 
@@ -1353,6 +1430,71 @@ def _diffusion_audio_output(request_id: str, sample_rate: int | None) -> OmniReq
         multimodal_output={"audio": torch.zeros(1, 1, 8), "audio_sample_rate": sample_rate},
         final_output_type="audio",
     )
+
+
+async def _llm_audio_pool_with_request(
+    watermarker: Watermarker,
+    *,
+    strict: bool = True,
+    req_id: str,
+    prom_metrics: OmniPrometheusMetrics | None = None,
+) -> StagePool:
+    """Build an LLM audio stage pool with the real output processor, and submit a request to it."""
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False)
+    pool = _audio_stage_pool(
+        _audio_stage_client("llm"),
+        output_processor=processor,
+        watermarker=watermarker,
+        strict=strict,
+        prom_metrics=prom_metrics,
+    )
+    params = SamplingParams(detokenize=False)
+    request = _processed_request(req_id, params)
+    request.external_req_id = req_id
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, request)
+    return pool
+
+
+def _llm_audio_chunk(*, req_id: str, finished: bool) -> OmniEngineCoreOutputs:
+    """Build one audio chunk of a request, which may or may not be the last one."""
+    output = OmniEngineCoreOutput(
+        request_id=req_id,
+        new_token_ids=[1],
+        multimodal_output={"model_outputs": torch.zeros(8), "sr": 24_000},
+        finish_reason=FinishReason.STOP if finished else None,
+    )
+    return OmniEngineCoreOutputs(outputs=[output], timestamp=1.0)
+
+
+def _watermark_counts(model_name: str) -> dict[str, float]:
+    """Get the non-zero audio watermark request counts for a model, by status."""
+    counts = {}
+    for status in WatermarkStatus:
+        labels = {"model_name": model_name, "modality": "audio", "status": status.value}
+        if count := REGISTRY.get_sample_value(metric_defs.WATERMARK_REQUESTS + "_total", labels):
+            counts[status.value] = count
+    return counts
+
+
+async def _start_failing_stream(
+    model_name: str,
+    prom_metrics: OmniPrometheusMetrics,
+    watermarker: _FailingAudioWatermarker,
+    *,
+    strict: bool,
+    req_id: str,
+) -> StagePool:
+    pool = await _llm_audio_pool_with_request(watermarker, strict=strict, req_id=req_id, prom_metrics=prom_metrics)
+
+    # The first chunk is watermarked, and nothing is counted before the request ends
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    assert _watermark_counts(model_name) == {}
+
+    # The second chunk fails. Note that the error output ends the request if strict is True
+    watermarker.fail = True
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    return pool
 
 
 @pytest.mark.asyncio
@@ -1414,6 +1556,284 @@ async def test_strict_watermark_failure_is_request_scoped(orchestrator_factory) 
         assert orchestrator_fixture.thread.is_alive()
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("watermarker_cls", "watermarking", "inc_status"),
+    [
+        (_OffsetAudioWatermarker, None, "watermarked"),
+        (_FailingAudioWatermarker, None, "skipped"),
+        (_OffsetAudioWatermarker, False, "not_watermarked"),
+    ],
+)
+async def test_finished_request_watermark_status_is_counted(
+    orchestrator_factory,
+    request: pytest.FixtureRequest,
+    watermarker_cls: type[Watermarker],
+    watermarking: bool | None,
+    inc_status: str,
+) -> None:
+    """Ensure a finished request is counted by whether its output was watermarked."""
+    # We use this tests's ID as model name to ensure Prometheus metrics don't pollute other tests
+    model_name = request.node.nodeid
+    stage0 = _audio_stage_client("diffusion")
+    pool = _audio_stage_pool(
+        stage0, watermarker=watermarker_cls(), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    orchestrator_fixture = orchestrator_factory([stage0], stage_pools=[pool])
+    req_id = "wm-req"
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id=req_id,
+            prompt={"prompt": "a drum loop"},
+            original_prompt={"prompt": "a drum loop"},
+            sampling_params_list=[OmniDiffusionSamplingParams(watermarking=watermarking)],
+            final_stage_id=0,
+        )
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+        stage0.push_diffusion_output(_diffusion_audio_output(req_id, sample_rate=16_000))
+
+        orchestrator_fixture.output_sync_q.get(timeout=2.0)
+        # Ensure that Audio watermarking metrics are incremented for the correct status
+        assert _watermark_counts(model_name) == {inc_status: 1}
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_diffusion_engine_error_is_counted_as_no_media(request: pytest.FixtureRequest) -> None:
+    """Ensure a diffusion engine error is counted as no media, since it has no output to watermark."""
+    model_name = request.node.nodeid
+    req_id = "error-req"
+    pool = _audio_stage_pool(
+        _audio_stage_client("diffusion"), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    params = OmniDiffusionSamplingParams()
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
+
+    error_output = OmniRequestOutput.from_error(req_id, "This request failed!")
+    await pool.process_diffusion_output(error_output)
+
+    assert _watermark_counts(model_name) == {"no_media": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio", [None, []], ids=["no audio", "empty audio"])
+async def test_diffusion_output_without_audio_is_counted_as_no_media(
+    request: pytest.FixtureRequest, audio: list | None
+) -> None:
+    """Ensure a finished request without audio to watermark is labeled as no_media."""
+    model_name = request.node.nodeid
+    req_id = "no-media-req"
+    pool = _audio_stage_pool(
+        _audio_stage_client("diffusion"), prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    params = OmniDiffusionSamplingParams()
+    state = OrchestratorRequestState(request_id=req_id, sampling_params_list=[params], final_stage_id=0)
+    await pool.submit_initial(req_id, state, {"prompt": "a drum loop"})
+
+    # Get a valid audio output, and patch the parametrized bad value over it
+    output = _diffusion_audio_output(req_id, sample_rate=16_000)
+    output.multimodal_output["audio"] = audio
+    await pool.process_diffusion_output(output)
+
+    assert _watermark_counts(model_name) == {"no_media": 1}
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_strict_watermark_increments_skipped(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Ensure a stream whose watermarking fails midway is counted once, as skipped, when it ends."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    watermarker = _FailingAudioWatermarker(fail=False)
+    await _start_failing_stream(model_name, prom_metrics, watermarker, strict=True, req_id=req_id)
+    assert _watermark_counts(model_name) == {"skipped": 1}
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_with_non_strict_watermark_increments_skipped(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Ensure a stream whose watermarking fails midway is counted once, as skipped, when it ends."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    watermarker = _FailingAudioWatermarker(fail=False)
+    pool = await _start_failing_stream(model_name, prom_metrics, watermarker, strict=False, req_id=req_id)
+
+    # Since the request is not finished, we have no counts yet
+    assert _watermark_counts(model_name) == {}
+    watermarker.fail = False
+    # Even though the final chunk was successful, this is a skip because of earlier failures
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=True))
+    assert _watermark_counts(model_name) == {"skipped": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("audio_chunks", "counts"),
+    [
+        pytest.param(1, {"watermarked": 1}, id="audio then empty chunk"),
+        pytest.param(0, {"no_media": 1}, id="only empty chunk"),
+    ],
+)
+async def test_stream_ending_with_empty_chunk_is_counted_by_its_audio(
+    request: pytest.FixtureRequest, audio_chunks: int, counts: dict[str, float]
+) -> None:
+    """Ensure a stream ending with an empty chunk is counted by whether any of its chunks had audio."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "stream-req"
+    pool = await _llm_audio_pool_with_request(_OffsetAudioWatermarker(), req_id=req_id, prom_metrics=prom_metrics)
+    for _ in range(audio_chunks):
+        await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+
+    final_chunk = _llm_audio_chunk(req_id=req_id, finished=True)
+    final_chunk.outputs[0].multimodal_output["model_outputs"] = []
+    await pool.process_llm_raw_outputs(0, final_chunk)
+    assert _watermark_counts(model_name) == counts
+
+
+@pytest.mark.asyncio
+async def test_request_aborted_during_watermarking_is_not_counted(request: pytest.FixtureRequest) -> None:
+    """Ensure a request aborted while its output is being watermarked isn't counted as finished."""
+    model_name = request.node.nodeid
+    watermark_started = threading.Event()
+    release_watermark = threading.Event()
+    # Timeout is just to make sure this test doesn't hang the CI if it fails
+    timeout_sec = 5
+    req_id = "abort-req"
+
+    def watermark_output(_request_id, samples, _metadata):
+        # Runs in the watermark worker thread, and blocks until the test releases it
+        watermark_started.set()
+        release_watermark.wait(timeout=timeout_sec)
+        return samples
+
+    watermarker = MagicMock()
+    watermarker.watermark_output.side_effect = watermark_output
+    pool = await _llm_audio_pool_with_request(
+        watermarker, req_id=req_id, prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+    processing = asyncio.create_task(pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False)))
+    # Wait until processing is paused mid-watermark, holding the watermark lock, with the req still in the processor
+    assert await asyncio.to_thread(watermark_started.wait, timeout_sec)
+
+    # The abort drops the req from the output processor, but blocks on the watermark lock
+    aborting = asyncio.create_task(pool.abort_requests([req_id]))
+    await _wait_for(lambda: req_id not in pool.output_processor.request_states)
+
+    # Release and ensure the req isn't counted in watermarking metrics due to abort
+    release_watermark.set()
+    await asyncio.gather(processing, aborting)
+    assert _watermark_counts(model_name) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("watermark_failed", "late_counts"),
+    [
+        pytest.param(False, {}),
+        pytest.param(True, {"skipped": 1}),
+    ],
+)
+async def test_output_that_becomes_late_counts_only_watermark_failures(
+    watermark_failed: bool, late_counts: dict[str, int], request: pytest.FixtureRequest
+) -> None:
+    """Check lateness after the watermark worker completes."""
+    model_name = request.node.nodeid
+    req_id = "resumable-req"
+    became_late = threading.Event()
+
+    def watermark_output(_request_id, samples, _metadata):
+        # Runs in the watermark worker thread
+        became_late.set()
+        if watermark_failed:
+            raise ValueError("watermark failed")
+        return samples
+
+    watermarker = MagicMock()
+    watermarker.watermark_output.side_effect = watermark_output
+    pool = await _llm_audio_pool_with_request(
+        watermarker, strict=False, req_id=req_id, prom_metrics=OmniPrometheusMetrics(model_name=model_name)
+    )
+
+    await pool.process_llm_raw_outputs(
+        0, _llm_audio_chunk(req_id=req_id, finished=False), late_output=lambda _output: became_late.is_set()
+    )
+    assert _watermark_counts(model_name) == late_counts
+
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == late_counts | {"no_media": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("watermark_failed", "count_all_statuses", "first_period_counts"),
+    [
+        pytest.param(True, True, {"skipped": 1}, id="completed-failure"),
+        pytest.param(True, False, {"skipped": 1}, id="cancelled-failure"),
+        pytest.param(False, False, {}, id="cancelled-success"),
+    ],
+)
+async def test_watermark_period_is_counted_by_its_own_chunks(
+    request: pytest.FixtureRequest,
+    watermark_failed: bool,
+    count_all_statuses: bool,
+    first_period_counts: dict[str, float],
+) -> None:
+    """Count failures even when a long-running request's reply is cancelled."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "resumable-req"
+    watermarker = _FailingAudioWatermarker(fail=watermark_failed)
+    pool = await _llm_audio_pool_with_request(watermarker, strict=False, req_id=req_id, prom_metrics=prom_metrics)
+
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    pool.end_watermark_period([req_id], count_all_statuses=count_all_statuses)
+    assert _watermark_counts(model_name) == first_period_counts
+
+    # Run a successful watermarking and ensure the previous fail count doesn't carry forward too
+    watermarker.fail = False
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=False))
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == first_period_counts | {"watermarked": 1}
+
+    # A period without output (e.g., a response without audio) doesn't carry forward the previous success either
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == first_period_counts | {"watermarked": 1, "no_media": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "finished", "counts"),
+    [
+        pytest.param(False, True, {"watermarked": 1}),
+        pytest.param(True, False, {"skipped": 1}),
+    ],
+)
+async def test_ended_request_is_not_counted_again_at_watermark_period_end(
+    request: pytest.FixtureRequest, strict: bool, finished: bool, counts: dict[str, float]
+) -> None:
+    """Ensure a request that ended, by finishing or failing strict watermarking, isn't counted again at its period end."""
+    model_name = request.node.nodeid
+    prom_metrics = OmniPrometheusMetrics(model_name=model_name)
+    req_id = "resumable-req"
+    # Watermarking only fails with strict set here, which ends the request
+    pool = await _llm_audio_pool_with_request(
+        _FailingAudioWatermarker(fail=strict), strict=strict, req_id=req_id, prom_metrics=prom_metrics
+    )
+
+    await pool.process_llm_raw_outputs(0, _llm_audio_chunk(req_id=req_id, finished=finished))
+    assert _watermark_counts(model_name) == counts
+    pool.end_watermark_period([req_id], count_all_statuses=True)
+    assert _watermark_counts(model_name) == counts
 
 
 @pytest.mark.asyncio
@@ -2049,6 +2469,7 @@ async def test_abort_marks_only_last_final_stage_output_finished() -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     orchestrator.request_states["req-two"] = OrchestratorRequestState(
         request_id="req-two",
@@ -2070,6 +2491,7 @@ async def test_handle_abort_emits_error_result_on_failure() -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=rpc_queue,
         stage_pools=[],
+        stage_metadata=[],
     )
 
     async def boom(_request_ids, *, abort=False):
@@ -2221,6 +2643,29 @@ async def test_multi_replica_shutdown_all_replicas(orchestrator_factory) -> None
     assert not orchestrator_fixture.thread.is_alive()
     for client in [stage0_r0, stage0_r1, stage1]:
         assert client.shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_identity_covers_initial_update_abort_and_release(monkeypatch):
+    client = FakeStageClient(stage_type="llm", final_output=False)
+    processor = FakeOutputProcessor()
+    pool = StagePool(0, [client], output_processor=processor)
+    released: list[str] = []
+    monkeypatch.setattr(pool, "schedule_release_request_resources", released.extend)
+    state = OrchestratorRequestState(request_id="session", sampling_params_list=[_sampling_params()])
+    pool.bind_worker_request_id("session", "physical")
+    for submit in (pool.submit_initial, pool.submit_update):
+        request = SimpleNamespace(request_id="session", external_req_id="session", prompt_token_ids=[1])
+        await submit("session", state, request)
+        wire = client.add_request_calls[-1][0]
+        assert wire.request_id == wire.external_req_id == "physical"
+        assert processor.add_request_calls[-1][1]["request"].request_id == "session"
+    await pool.abort_requests(["session"])
+    assert processor.abort_calls == [["session"]]
+    assert client.abort_calls == [["physical"]]
+    pool.release_binding("session")
+    assert released == ["physical"]
+    assert pool._worker_request(request) is request
 
 
 @pytest.mark.asyncio
@@ -2547,6 +2992,7 @@ async def test_explicit_run_request_detached_before_admission_returns_client_err
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
     await orchestrator._handle_add_request(
         StageSubmissionMessage(
@@ -2588,6 +3034,7 @@ async def test_explicit_run_rejected_before_admission_releases_reservation(tmp_p
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
         async_chunk=True,
     )
 
@@ -2641,6 +3088,10 @@ async def test_explicit_entry_stage_replica_down_before_preselection_returns_cli
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[stage0_pool, stage1_pool],
+        stage_metadata=[
+            stage_metadata_for_client(0, stage0_pool.stage_client),
+            stage_metadata_for_client(1, stage1_pool.stage_client),
+        ],
     )
     # Input-cache rollback has dedicated coverage; this test isolates the
     # preselection error mapping and reservation cleanup.
@@ -2692,6 +3143,7 @@ async def test_explicit_replica_cfg_companion_inherits_parent_affinity() -> None
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
 
     await orchestrator._handle_add_request(
@@ -3034,6 +3486,10 @@ async def test_add_request_attaches_native_kv_ticket_before_dispatch(mocker, nat
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[source, target],
+        stage_metadata=[
+            stage_metadata_for_client(0, source.stage_client),
+            stage_metadata_for_client(1, target.stage_client),
+        ],
     )
 
     async def check_dispatch(request_id, req_state, request, **kwargs):
@@ -3398,6 +3854,7 @@ async def test_disabled_stage_metrics_drain_native_cache_on_completion(mocker) -
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
         log_stats=False,
         collect_stage_metrics=False,
     )
@@ -3488,6 +3945,50 @@ def test_disabled_stage_metrics_preserve_native_usage_and_finish_reason(mocker) 
     assert next_metrics.stage_stats.total_token == 382
     assert next_metrics.stage_stats.total_gen_time_ms == 3000.0
     assert metrics.stage_stats.total_token == 191
+
+
+def test_stage_metrics_count_prompt_tokens_at_entry_stage(mocker) -> None:
+    processor = mocker.Mock(spec=MultimodalOutputProcessor)
+    processor.pop_native_text_metrics.return_value = {}
+    pool = StagePool(1, [FakeStageClient(stage_type="llm", final_output=True)], output_processor=processor)
+    pool.collect_stage_metrics = False
+    output = OmniRequestOutput(
+        request_id="req-entry-stage",
+        prompt_token_ids=[1, 2],
+        outputs=[
+            CompletionOutput(
+                index=0, text="", token_ids=[3, 4], cumulative_logprob=None, logprobs=None, finish_reason="length"
+            ),
+        ],
+    )
+
+    metrics = pool.build_stage_metrics([output], submit_ts=1.0, request_timestamp=1.0, replica_id=0, entry_stage_id=1)
+
+    assert metrics.num_tokens_in == 2
+    assert metrics.finish_reason == "length"
+
+
+def test_attach_finished_stage_metrics_forwards_entry_stage_id(mocker) -> None:
+    orchestrator = Orchestrator.__new__(Orchestrator)
+    pool = mocker.Mock()
+    built = SimpleNamespace(scheduler_queue_wait_ms=None)
+    pool.build_stage_metrics.return_value = built
+    orchestrator.stage_pools = [None, pool]
+    orchestrator.collect_stage_metrics = False
+    req_state = SimpleNamespace(
+        stage_submit_ts={1: 1.0},
+        stage_submit_perf={},
+        request_timestamp=1.0,
+        sampling_params_list=[None, None],
+        entry_stage_id=1,
+        pipeline_timings={},
+        dispatch_batches={},
+    )
+
+    result = orchestrator._attach_finished_stage_metrics(1, 0, object(), req_state)
+
+    assert result is built
+    assert pool.build_stage_metrics.call_args.kwargs["entry_stage_id"] == 1
 
 
 def test_build_stage_metrics_subtracts_scheduler_queue_wait(mocker) -> None:
@@ -3601,6 +4102,7 @@ def test_orchestrator_rejects_logging_without_stage_metrics() -> None:
             output_async_queue=None,
             rpc_async_queue=None,
             stage_pools=[],
+            stage_metadata=[],
             log_stats=True,
             collect_stage_metrics=False,
         )
@@ -3887,6 +4389,7 @@ async def test_submit_and_abort_engine_death_evicts_replica_and_fails_request_on
         output_async_queue=output,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
         running_counter=counter,
     )
 
@@ -3975,6 +4478,109 @@ async def test_stage_pool_abort_requests_logs_when_binding_is_missing(caplog) ->
 
     assert not stage0.abort_calls
     assert "abort: no live binding for req=missing-req in stage-0" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weight_method", ["reload_weights", "reset_weights"])
+@pytest.mark.parametrize(
+    ("targets", "codec_stage_id", "ack", "expected"),
+    [
+        ([2], 2, [True], [(1, "prepare"), (2, "mutate")]),
+        ([1], 2, [True], [(1, "prepare"), (1, "mutate")]),
+        (None, 2, [True], [(1, "prepare"), (0, "mutate"), (1, "mutate"), (2, "mutate")]),
+        ([0], 2, [True], [(0, "mutate")]),
+        ([0, 2], 2, {"supported": False, "error": "timeout"}, [(1, "prepare")]),
+        ([2], None, None, [(2, "mutate")]),
+    ],
+)
+async def test_weight_change_retires_first_frame_before_mutating_either_stage(
+    orchestrator_factory, targets, codec_stage_id, ack, expected, weight_method
+) -> None:
+    expected_kwargs = {"weights_path": "/next"} if weight_method == "reload_weights" else {}
+    calls = []
+
+    class Client(FakeCollectiveRpcStageClient):
+        async def collective_rpc_async(self, *, method, timeout=None, args=(), kwargs=None):
+            if method == "prepare_first_frame_weight_change":
+                assert args == (False,)
+                calls.append((self.stage_id, "prepare"))
+                return ack
+            assert method == weight_method
+            assert kwargs == expected_kwargs
+            calls.append((self.stage_id, "mutate"))
+            return [None]
+
+    clients = [Client() for _ in range(3)]
+    for stage_id, client in enumerate(clients):
+        client.stage_id = stage_id
+    pools = _build_stage_pools([[client] for client in clients])
+    pools[1].first_frame_codec_stage_id = codec_stage_id
+    fixture = orchestrator_factory([], stage_pools=pools)
+    try:
+        fixture.request_sync_q.put_nowait(
+            CollectiveRPCRequestMessage(
+                rpc_id="weights", method=weight_method, args=(), kwargs=expected_kwargs, stage_ids=targets
+            )
+        )
+        msg = await _get_rpc_message(fixture)
+        assert calls == expected
+        assert msg.stage_ids == (list(range(3)) if targets is None else targets)
+        if isinstance(ack, dict):
+            assert all(result["supported"] is False and "timeout" in result["error"] for result in msg.results)
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weight_method", ["reload_weights", "reset_weights"])
+@pytest.mark.parametrize("targets", [[1], [2], None])
+async def test_shared_talker_rejects_weight_change_from_idle_frontend(targets, mocker, weight_method):
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    decoder = SimpleNamespace(release=Mock())
+    model = SimpleNamespace(first_frame_decoder=decoder)
+    worker = SimpleNamespace(
+        parallel_config=SimpleNamespace(_api_process_count=2),
+        model_runner=SimpleNamespace(get_model=lambda: model),
+    )
+    clients = [FakeCollectiveRpcStageClient(rpc_result=[None]) for _ in range(3)]
+
+    def talker_rpc(*, method, args, **kwargs):
+        if method == "prepare_first_frame_weight_change":
+            return [OmniWorkerMixin.prepare_first_frame_weight_change(worker, *args)]
+        return [None]
+
+    talker_calls = mocker.patch.object(clients[1], "collective_rpc_async", side_effect=talker_rpc)
+
+    def frontend():
+        pools = _build_stage_pools([[client] for client in clients])
+        pools[1].first_frame_codec_stage_id = 2
+        return Orchestrator(
+            asyncio.Queue(),
+            asyncio.Queue(),
+            asyncio.Queue(),
+            pools,
+            async_chunk=True,
+            stage_metadata=[
+                stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)
+            ],
+        )
+
+    busy, idle = frontend(), frontend()
+    busy.request_states["stream"] = OrchestratorRequestState("stream", final_stage_id=2, upstream_first_audio=True)
+    await idle._handle_collective_rpc(
+        CollectiveRPCRequestMessage(rpc_id="weights", method=weight_method, stage_ids=targets, args=(), kwargs={})
+    )
+
+    result = await idle.rpc_async_queue.get()
+    assert result.stage_ids == (list(range(3)) if targets is None else targets)
+    assert all(isinstance(r, dict) and r["supported"] is False and "multiple API" in r["error"] for r in result.results)
+    talker_calls.assert_awaited_once_with(
+        method="prepare_first_frame_weight_change", timeout=None, args=(False,), kwargs={}
+    )
+    assert not clients[0].collective_rpc_calls and not clients[2].collective_rpc_calls
+    assert model.first_frame_decoder is decoder
+    decoder.release.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -4389,6 +4995,7 @@ async def test_raw_stage_error_reaches_caller_before_normal_terminal_routing(moc
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     orchestrator.stage_pools = pools
     orchestrator.request_states["stuck"] = OrchestratorRequestState(request_id="stuck", final_stage_id=1)
@@ -4431,6 +5038,7 @@ async def test_duplex_session_request_error_finish_is_delivered_as_request_error
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     duplex_state = OrchestratorRequestState(request_id="duplex-req", session_owned=True)
     plain_state = OrchestratorRequestState(request_id="plain-req")
@@ -4480,6 +5088,76 @@ _PAUSE_MESSAGE = "Generation is paused. Please retry after it resumes."
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("session_owned", "stage_id"), [(True, 0), (False, 0), (True, 1)])
+async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment(mocker, session_owned, stage_id):
+    pools = _build_stage_pools([[FakeStageClient()] for _ in range(stage_id + 1)])
+    mocker.patch.object(pools[stage_id], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[])
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(i, pool.stage_client) for i, pool in enumerate(pools)],
+    )
+    orchestrator.stage_pools = pools
+    state = OrchestratorRequestState(request_id="speaking", session_owned=session_owned)
+    state.streaming.enabled = True
+    orchestrator.request_states[state.request_id] = state
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+    mocker.patch.object(
+        orchestrator, "_apply_raw_terminal_stage_finish", new_callable=mocker.AsyncMock, return_value=False
+    )
+    key = "meta.duplex_input_item_id_utf8"
+    identity = torch.tensor(list(b"committed-input"), dtype=torch.uint8)
+
+    async def deliver(metadata, *, finished=False, pooling=None, generation_tokens=None):
+        raw = EngineCoreOutputs(
+            outputs=[
+                OmniEngineCoreOutput(
+                    request_id=state.request_id,
+                    new_token_ids=[1],
+                    multimodal_output=metadata,
+                    pooling_output=pooling,
+                    is_segment_finished=finished,
+                    num_generation_tokens=generation_tokens,
+                )
+            ]
+        )
+        await orchestrator._process_llm_stage_outputs(stage_id, 0, raw, set())
+        return state.streaming.segment(stage_id).output_metadata
+
+    prefill = await deliver({key: identity, "latent": torch.ones(16, 8)})
+    if not session_owned or stage_id != 0:
+        assert prefill == {}
+        assert await deliver({"ordinary": 1}, finished=True, generation_tokens=7) == {"ordinary": 1}
+        return
+    assert set(prefill) == {key}  # Do not retain the model's activation buffer.
+    assert (await deliver({}))[key] is identity
+    finished = await deliver({}, finished=True, generation_tokens=7)
+    assert finished[key] is identity
+    assert finished["segment_output_token_count"] == 7
+    assert await deliver({}, finished=True, generation_tokens=1) == {"segment_output_token_count": 1}
+
+    # A batched step republishes this decoding row's buffer payload, which
+    # may be empty or describe a later append; the unit keeps its identity.
+    await deliver({key: identity})
+    cleared = torch.empty(0, dtype=torch.uint8)
+    later = torch.tensor(list(b"later-input"), dtype=torch.uint8)
+    assert (await deliver({key: cleared}))[key] is identity
+    assert (await deliver({key: later}, finished=True))[key] is identity
+    # The next unit starts a new segment and may clear the identity.
+    assert (await deliver({key: cleared}, finished=True))[key] is cleared
+
+    # A placeholder can arrive before the new unit's actual prefill.
+    await deliver({key: cleared})
+    assert (await deliver(None, pooling={key: later}))[key] is later
+    assert (await deliver({key: identity}, finished=True))[key] is later
+
+    # An empty client-side value can also coincide with a valid MRv2 pooling ID.
+    assert (await deliver({key: cleared}, pooling={key: later}, finished=True))[key] is later
+
+
+@pytest.mark.asyncio
 async def test_raw_stage_error_prefers_request_error_message(mocker):
     pools = _build_stage_pools([[FakeStageClient()], [FakeStageClient()]])
     for pool in pools:
@@ -4490,6 +5168,7 @@ async def test_raw_stage_error_prefers_request_error_message(mocker):
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     orchestrator.stage_pools = pools
     orchestrator.request_states["stuck"] = OrchestratorRequestState(request_id="stuck", final_stage_id=1)
@@ -4527,6 +5206,7 @@ async def test_duplex_session_error_is_not_emitted_twice(mocker):
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     orchestrator.stage_pools = pools
     orchestrator.request_states["duplex-req"] = OrchestratorRequestState(
@@ -4563,6 +5243,7 @@ async def test_interaction_wait_does_not_block_playback_or_abort(monkeypatch: py
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -4620,6 +5301,7 @@ async def test_interaction_worker_shutdown_cancels_inflight_rpc(monkeypatch: pyt
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     entered = asyncio.Event()
     cancelled = asyncio.Event()
@@ -4652,6 +5334,7 @@ async def test_interaction_backlog_is_bounded_without_blocking_dispatch() -> Non
         output_async_queue=errors,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     for index in range(65):
         await orchestrator._dispatch_message(
@@ -4822,6 +5505,7 @@ async def test_failed_parallel_sample_fails_its_parent_once(cache_miss: bool) ->
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
     request = _parallel_sample_request(2)
     request.sampling_params.detokenize = False
@@ -4886,6 +5570,7 @@ async def test_add_request_rejects_parallel_samples_beyond_the_entry_stage(
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
     dispatch = mocker.patch.object(pools[0], "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
@@ -4926,6 +5611,7 @@ def test_per_sample_kv_is_not_used_with_async_chunk(async_chunk: bool, feeds: bo
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     # Async-chunk prewarm submits the diffusion stage before the sample count is set.
     orchestrator.async_chunk = async_chunk
@@ -4946,6 +5632,7 @@ async def test_add_request_bounds_per_sample_n_by_max_num_seqs(mocker, n: int, a
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
     dispatch = mocker.patch.object(pools[0], "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
@@ -4981,6 +5668,7 @@ async def test_add_request_drops_a_client_per_sample_kv_count(mocker) -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     dispatch = mocker.patch.object(pools[0], "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
     request = _parallel_sample_request(1)
@@ -5016,6 +5704,7 @@ def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, co
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     params = OmniDiffusionSamplingParams(extra_args={PER_SAMPLE_KV_COUNT_KEY: 9})  # a client-supplied count
     state = OrchestratorRequestState(request_id="req", sampling_params_list=[SamplingParams(n=n), params])
@@ -5028,29 +5717,32 @@ def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("resumable", "model_type", "method", "final_stage_id", "async_chunk", "runner", "accepted"),
+    ("resumable", "capable", "method", "final_stage_id", "async_chunk", "runner", "prefix_cache", "accepted"),
     [
-        (True, "qwen3_omni_moe", "dflash", 1, False, "v1", False),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v1", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-scheduler", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", True),
-        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-mixed", False),
-        (True, "qwen3_omni_moe", "dflash", 0, False, "v1", True),
-        (False, "qwen3_omni_moe", "dflash", 1, False, "v1", True),
-        (True, "qwen3_omni_moe", None, 1, False, "v1", True),
-        (True, "qwen3_omni_moe", "mtp", 1, False, "v1", True),
-        (True, "other_model", "dflash", 1, False, "v1", True),
+        (True, True, "dflash", 1, False, "orchestrator", False, False),
+        (True, True, "dflash", 1, True, "native", False, True),
+        (True, True, "dflash", 1, True, "native", True, False),
+        (True, True, "dflash", 1, True, "duplex", False, False),
+        (True, True, "dflash", 1, True, "async-scheduling", False, False),
+        (True, True, "dflash", 1, True, "no-receiver", False, False),
+        (True, True, "dflash", 1, True, "undeclared-receiver", False, False),
+        (True, True, "dflash", 0, False, "orchestrator", True, True),
+        (False, True, "dflash", 1, False, "orchestrator", False, True),
+        (True, True, None, 1, False, "orchestrator", False, True),
+        (True, True, "mtp", 1, False, "orchestrator", False, True),
+        (True, False, "dflash", 1, False, "orchestrator", False, True),
     ],
 )
-async def test_qwen3_omni_dflash_resumable_admission(
+async def test_dflash_resumable_speech_admission(
     mocker,
     tmp_path,
     resumable: bool,
-    model_type: str,
+    capable: bool,
     method: str | None,
     final_stage_id: int,
     async_chunk: bool,
     runner: str,
+    prefix_cache: bool,
     accepted: bool,
 ) -> None:
     artifact_dir = tmp_path / "request-artifacts"
@@ -5060,26 +5752,36 @@ async def test_qwen3_omni_dflash_resumable_admission(
         FakeStageClient(),
         stage_vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type=model_type),
-                use_v2_model_runner=runner.startswith("v2"),
-                supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
+                supports_resumable_speech=capable,
+                session_mode="duplex" if runner == "duplex" else "turn",
+                supports_native_mrv2_data_plane=runner != "orchestrator",
                 async_chunk=async_chunk,
             ),
-            speculative_config=SimpleNamespace(use_dflash=lambda: method == "dflash") if method else None,
+            scheduler_config=SimpleNamespace(async_scheduling=runner == "async-scheduling"),
+            cache_config=SimpleNamespace(enable_prefix_caching=prefix_cache),
+            speculative_config=SimpleNamespace(method=method) if method else None,
         ),
     )
-    downstream_config = (
-        SimpleNamespace(model_config=pool.stage_vllm_config.model_config) if runner == "v2-native" else None
+    downstream_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            supports_resumable_speech=capable and runner != "undeclared-receiver",
+            supports_native_mrv2_data_plane=runner != "orchestrator",
+            async_chunk=async_chunk,
+        )
     )
     output_queue: asyncio.Queue = asyncio.Queue()
+    pools = [pool, StagePool(1, FakeStageClient(), stage_vllm_config=downstream_config)]
     orchestrator = Orchestrator(
         request_async_queue=asyncio.Queue(),
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
-        stage_pools=[pool, StagePool(1, FakeStageClient(), stage_vllm_config=downstream_config)],
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
         async_chunk=async_chunk,
     )
     mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", new_callable=mocker.AsyncMock)
+    if runner == "no-receiver":
+        mocker.patch.object(orchestrator, "_stage_receives_async_chunks", return_value=False)
     dispatch = mocker.patch.object(pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
     await orchestrator._handle_add_request(
         StageSubmissionMessage(
@@ -5107,9 +5809,80 @@ async def test_qwen3_omni_dflash_resumable_admission(
         error = output_queue.get_nowait()
         assert isinstance(error, ErrorMessage)
         assert error.status_code == 400 and error.fatal is False
-        assert "streaming (resumable) input is not supported with Qwen3-Omni DFlash" in error.error
+        assert "streaming (resumable) input is not supported with DFlash" in error.error
         assert "req" not in orchestrator.request_states
         assert pool.get_bound_replica_id("req") is None
+        assert not artifact_dir.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_duplex_mrv2", [True, False])
+async def test_resumable_admission_requires_native_streaming_receiver(
+    mocker, tmp_path, supports_duplex_mrv2: bool
+) -> None:
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
+    entry_pool = StagePool(
+        0,
+        FakeStageClient(),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="minicpmo"),
+                use_v2_model_runner=True,
+                supports_native_mrv2_data_plane=True,
+                async_chunk=True,
+            ),
+            speculative_config=None,
+        ),
+    )
+    downstream_pool = StagePool(
+        1,
+        FakeStageClient(),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="minicpmo"),
+                use_v2_model_runner=True,
+                supports_native_mrv2_data_plane=True,
+                supports_duplex_mrv2=supports_duplex_mrv2,
+                async_chunk=True,
+            )
+        ),
+    )
+    output_queue: asyncio.Queue = asyncio.Queue()
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=output_queue,
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[entry_pool, downstream_pool],
+        stage_metadata=[],
+        async_chunk=True,
+    )
+    mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", new_callable=mocker.AsyncMock)
+    dispatch = mocker.patch.object(entry_pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
+    await orchestrator._handle_add_request(
+        StageSubmissionMessage(
+            type="add_request",
+            request_id="req",
+            prompt=SimpleNamespace(sampling_params=SamplingParams(), resumable=True),
+            original_prompt={},
+            output_prompt_text=None,
+            sampling_params_list=[SamplingParams(), SamplingParams()],
+            final_stage_id=1,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
+        )
+    )
+    if supports_duplex_mrv2:
+        dispatch.assert_awaited_once()
+        assert artifact_dir.exists()
+    else:
+        dispatch.assert_not_awaited()
+        error = output_queue.get_nowait()
+        assert isinstance(error, ErrorMessage)
+        assert error.status_code == 400 and error.fatal is False
+        assert "supports turn-based requests only" in error.error
         assert not artifact_dir.exists()
 
 
@@ -5126,6 +5899,7 @@ async def test_add_request_rejects_parallel_samples_on_a_watermarking_stage(
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
     fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
     dispatch = mocker.patch.object(pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
@@ -5181,6 +5955,7 @@ async def test_add_request_rejects_parallel_samples_on_a_later_stage_before_subm
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
     submits = [
@@ -5371,6 +6146,7 @@ async def test_empty_next_input_aborts_only_prewarmed_downstream(prewarmed: bool
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     req_state = OrchestratorRequestState(
         request_id="req-empty-bridge",

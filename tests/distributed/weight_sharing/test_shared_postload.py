@@ -169,6 +169,9 @@ def moe_block_cls():
             "torch": torch,
             "ReplicatedLinear": Router,
             "FusedMoE": Experts,
+            "current_omni_platform": SimpleNamespace(
+                resolve_expert_quant_config=lambda quant_config, prefix: quant_config
+            ),
             "get_tensor_model_parallel_world_size": lambda: 1,
             "get_current_vllm_config": lambda: SimpleNamespace(
                 parallel_config=SimpleNamespace(enable_expert_parallel=False)
@@ -284,6 +287,7 @@ def test_pipeline_router_dtype_is_fp32_regardless_of_sharing_or_meta(monkeypatch
         revision="revision",
         quantization_config=None,
         weight_sharing=SimpleNamespace(role="consumer") if shared else None,
+        additional_config={},
     )
     with pytest.raises(RuntimeError, match="backbone constructor reached"):
         cls(od_config, backbone_meta=meta)
