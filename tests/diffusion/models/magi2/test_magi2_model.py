@@ -333,3 +333,42 @@ def test_base_cache_hits_nested_dit_and_releases_state():
             hook.remove()
         cache_dit.disable_cache(result.targets[0])
     assert not getattr(model.block, "_is_cached", False)
+
+
+@pytest.mark.parametrize(("rows", "cap"), [(0, 64), (1, 1), (17, 1), (17, 1024), (17, 0)])
+def test_scale_rows_chunked_matches_eager_bit_exact(rows, cap):
+    heads, dim = 4, 16
+    src = torch.randn(rows, heads, dim, dtype=torch.bfloat16)
+    scale = torch.randn(rows, heads, dtype=torch.float32)
+    perm = torch.randperm(rows)
+
+    expected = (src.float() * scale[..., None]).to(torch.bfloat16)
+    actual = modeling_module._scale_rows_chunked(src, scale, max_workspace_bytes=cap)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    expected_idx = (src[perm].float() * scale[..., None]).to(torch.bfloat16)
+    actual_idx = modeling_module._scale_rows_chunked(
+        src, scale, perm, out_dtype=torch.bfloat16, max_workspace_bytes=cap
+    )
+    assert torch.equal(actual_idx.view(torch.int16), expected_idx.view(torch.int16))
+
+    src_fp32 = src.float()
+    src_fp32_before = src_fp32.clone()
+    actual_cast = modeling_module._scale_rows_chunked(
+        src_fp32, scale, perm, out_dtype=torch.bfloat16, max_workspace_bytes=cap
+    )
+    assert actual_cast.dtype == torch.bfloat16
+    assert torch.equal(actual_cast.view(torch.int16), expected_idx.view(torch.int16))
+    assert torch.equal(src_fp32, src_fp32_before)
+
+    actual_fp32_no_index = modeling_module._scale_rows_chunked(
+        src_fp32, scale, out_dtype=torch.bfloat16, max_workspace_bytes=cap
+    )
+    assert torch.equal(actual_fp32_no_index.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(src_fp32, src_fp32_before)
+
+    buf = torch.full((rows + 3, heads, dim), 7.0, dtype=torch.bfloat16)
+    out = modeling_module._scale_rows_chunked(src, scale, out=buf, max_workspace_bytes=cap)
+    assert out is buf
+    assert torch.equal(buf[:rows].view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(buf[rows:], torch.full((3, heads, dim), 7.0, dtype=torch.bfloat16))

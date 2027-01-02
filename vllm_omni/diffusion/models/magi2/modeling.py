@@ -479,6 +479,38 @@ def attention_with_sinks(
     return _scale_sink(out, lse, sinks, q)
 
 
+_NPU_SCALE_CHUNK_BYTES = 64 << 20
+
+
+def _scale_rows_chunked(
+    src: torch.Tensor,
+    scale: torch.Tensor,
+    index: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    max_workspace_bytes: int | None = None,
+) -> torch.Tensor:
+    valid = len(src) if index is None else len(index)
+    dtype = out.dtype if out is not None else (out_dtype or src.dtype)
+    if out is None:
+        out = src.new_empty((valid, *src.shape[1:]), dtype=dtype)
+    if valid == 0:
+        return out
+    cap = _NPU_SCALE_CHUNK_BYTES if max_workspace_bytes is None else max_workspace_bytes
+    row_workspace_bytes = math.prod(src.shape[1:]) * (4 + max(src.element_size(), out.element_size()))
+    chunk = max(1, cap // row_workspace_bytes) if cap > 0 and row_workspace_bytes > 0 else valid
+    for start in range(0, valid, chunk):
+        stop = min(valid, start + chunk)
+        part = src[start:stop] if index is None else src[index[start:stop]]
+        scaled = part.to(torch.float32, copy=True)
+        del part
+        scaled.mul_(scale[start:stop, ..., None])
+        out[start:stop] = scaled.to(dtype)
+        del scaled
+    return out
+
+
 def _scale_sink(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     rows, heads, dim = q.shape
     valid = len(out)
@@ -489,6 +521,12 @@ def _scale_sink(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, q: to
         result = q.new_empty(rows, heads, dim)
         scale_rows(out, weight, out=result)
         result[valid:] = 0
+        return result
+    if out.device.type == "npu" and not torch.compiler.is_compiling():
+        result = q.new_empty(rows, heads, dim)
+        _scale_rows_chunked(out, weight, out=result)
+        if valid < rows:
+            result[valid:] = 0
         return result
     out = (out.float() * weight[..., None]).to(q.dtype)
     if valid == rows:
@@ -768,6 +806,8 @@ class Magi2Attention(nn.Module):
             from .layers.cuda.row_kernels import scale_rows
 
             out = scale_rows(out, gate, ctx.perm).flatten(1)
+        elif out.device.type == "npu" and not torch.compiler.is_compiling():
+            out = _scale_rows_chunked(out, gate, ctx.perm, out_dtype=torch.bfloat16).flatten(1)
         else:
             out = (out[ctx.perm].float() * gate[..., None]).flatten(1).bfloat16()
         return self.linear_proj(out, ctx.sizes)
@@ -1520,13 +1560,7 @@ class Magi2PostAdapter(nn.Module):
                 continue
             rows, target = inputs[kind], indices[kind]
             weight = linear.weight.float()
-            chunk = rows.shape[0]
-            if (
-                rows.is_cuda
-                and current_omni_platform.is_cuda()
-                and current_omni_platform.get_device_total_memory(rows.get_device()) < (200 << 30)
-            ):
-                chunk = _POST_ADAPTER_ROW_CHUNK
+            chunk = _POST_ADAPTER_ROW_CHUNK if _use_post_adapter_row_chunk(rows) else rows.shape[0]
             for start in range(0, rows.shape[0], chunk):
                 stop = min(rows.shape[0], start + chunk)
                 y = F.linear(rms_norm(rows[start:stop], None, [], 1e-6, torch.float32), weight)
@@ -1537,6 +1571,14 @@ class Magi2PostAdapter(nn.Module):
 # Rows per FP32 RMSNorm tile in the post adapter so the full residual width
 # never materializes as one FP32 tensor on a low-headroom device.
 _POST_ADAPTER_ROW_CHUNK = 16384
+
+
+def _use_post_adapter_row_chunk(rows: torch.Tensor) -> bool:
+    return (
+        rows.device.type == current_omni_platform.device_type
+        and (current_omni_platform.is_cuda() or current_omni_platform.is_npu())
+        and current_omni_platform.get_device_total_memory(rows.get_device()) < (200 << 30)
+    )
 
 
 # ---------------------------------------------------------------------------
