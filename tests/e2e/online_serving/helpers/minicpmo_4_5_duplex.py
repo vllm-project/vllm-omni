@@ -133,8 +133,9 @@ def duplex_camera_frames(*, seconds: int, cache_dir: Path) -> list[str]:
     return frames
 
 
-def realtime_url(omni_server) -> str:
-    return f"ws://{omni_server.host}:{omni_server.port}/v1/realtime?duplex=1"
+def realtime_url(omni_server, *, autostart: bool | None = None) -> str:
+    url = f"ws://{omni_server.host}:{omni_server.port}/v1/realtime?duplex=1"
+    return url if autostart is None else f"{url}&autostart={int(autostart)}"
 
 
 def demo_args(
@@ -146,7 +147,7 @@ def demo_args(
     watermarking: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        url=realtime_url(omni_server),
+        url=realtime_url(omni_server, autostart=False),
         model=omni_server.model,
         session_id=f"duplex-ci-single-{uuid.uuid4().hex}",
         input_wav=str(input_wav),
@@ -187,7 +188,7 @@ def multi_session_args(
     watermarking: bool = False,
 ) -> Namespace:
     return Namespace(
-        url=realtime_url(omni_server),
+        url=realtime_url(omni_server, autostart=False),
         model=omni_server.model,
         sessions=2,
         input_wav=str(input_wav),
