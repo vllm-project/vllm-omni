@@ -172,9 +172,13 @@ class StageWindowPenaltyLogitsProcessor(LogitsProcessor):
 
     def __init__(self, vllm_config: Any, req_states: Any) -> None:
         import torch
+        from vllm.triton_utils import HAS_TRITON
+
+        from vllm_omni.platforms import current_omni_platform
 
         self.requests = req_states
         self.device = req_states.device
+        self._use_cuda_kernel = self.device.type == "cuda" and HAS_TRITON and current_omni_platform.is_cuda()
         self._use_pinned = self.device.type == "cuda"
         self.width = MAX_WINDOW_PENALTY_WIDTH
         self.offsets = torch.arange(self.width, device=self.device, dtype=torch.int64)
@@ -233,6 +237,21 @@ class StageWindowPenaltyLogitsProcessor(LogitsProcessor):
         eff_width = int(active_windows.max()) if active_windows.size else 0
         if eff_width <= 0:
             return logits
+        store = self.requests.all_token_ids.gpu
+        if self._use_cuda_kernel and logits.is_contiguous():
+            from .window_penalty import apply_cuda_window_penalty
+
+            return apply_cuda_window_penalty(
+                logits,
+                ctx.expanded_idx_mapping,
+                ctx.pos,
+                ctx.expanded_local_pos,
+                self.settings,
+                self.factors,
+                store,
+                ctx.input_ids,
+                eff_width,
+            )
         slots = ctx.expanded_idx_mapping.long()
         position = ctx.pos.long()
         windows = self.settings[slots, 0]
@@ -243,7 +262,6 @@ class StageWindowPenaltyLogitsProcessor(LogitsProcessor):
         positions = position[:, None] + 1 - eff_width + offsets
         valid = positions >= torch.maximum(starts, position + 1 - windows)[:, None]
 
-        store = self.requests.all_token_ids.gpu
         previous = store[slots[:, None], positions.clamp(0, store.shape[1] - 1)]
 
         # Speculative draft tokens reside in ctx.input_ids until verified.
@@ -257,6 +275,7 @@ class StageWindowPenaltyLogitsProcessor(LogitsProcessor):
         current = ctx.input_ids[input_row.clamp(0, num_rows - 1)]
 
         tokens = torch.where(positions >= draft_start[:, None], current, previous).long()
+        valid = valid & (tokens >= 0) & (tokens < logits.shape[-1])
         # Avoid indexing sentinel/padding IDs; invalid positions are masked out in count.
         tokens = torch.where(valid, tokens, 0)
         return apply_window_penalty(logits, tokens, valid, self.factors[slots])
