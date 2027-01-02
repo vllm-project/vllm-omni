@@ -44,38 +44,49 @@ def test_duplex_kstep_returns_no_speculator(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("device_type", "spec_method", "expected"),
+    ("device_type", "spec_method", "turn_end", "expected"),
     [
-        ("cuda", None, None),
-        ("npu", None, None),
-        ("cuda", "ngram", "stock"),
-        ("npu", "ngram", "stock"),
-        ("cuda", "dspark", "stock"),
-        ("npu", "dspark", "native"),
+        ("cuda", None, False, None),
+        ("npu", None, False, None),
+        ("cuda", "ngram", False, "stock"),
+        ("cuda", "ngram", True, "stock"),
+        ("npu", "ngram", False, "stock"),
+        ("cuda", "dspark", False, "stock"),
+        ("npu", "dspark", False, "native"),
     ],
 )
-def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_type, spec_method, expected):
+def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_type, spec_method, turn_end, expected):
     from vllm.v1.worker.gpu.spec_decode import rejection_sampler
 
     from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni_mod
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
     from vllm_omni.platforms.npu.models import minicpmo_dspark_sampler
 
-    spec = SimpleNamespace(method=spec_method, num_speculative_tokens=7) if spec_method else None
+    width = 1 if turn_end else 7
+    spec = (
+        SimpleNamespace(
+            method=spec_method, num_speculative_tokens=width, uses_dynamic_speculative_decoding=lambda: False
+        )
+        if spec_method
+        else None
+    )
     model = SimpleNamespace(
         model_stage="llm",
         vllm_config=SimpleNamespace(
+            additional_config={"minicpmo_duplex_turn_end": turn_end},
+            device_config=SimpleNamespace(device_type=device_type),
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
             model_config=SimpleNamespace(
+                enforce_eager=True,
+                duplex_max_sessions=1,
                 model_stage="llm",
                 session_mode="duplex",
                 architecture="MiniCPMO45OmniForConditionalGeneration",
                 use_v2_model_runner=True,
             ),
             speculative_config=spec,
-            scheduler_config=SimpleNamespace(async_scheduling=False),
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
-            ),
+            scheduler_config=SimpleNamespace(async_scheduling=False, max_num_seqs=1),
+            parallel_config=SimpleNamespace(world_size=1, data_parallel_size=1, decode_context_parallel_size=1),
             kv_transfer_config=None,
         ),
     )
@@ -89,11 +100,12 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
     sampler, verifier = omni_mod.MiniCPMO45OmniForConditionalGeneration.mrv2_custom_sampler(model, base_sampler)
 
     assert isinstance(sampler, MiniCPMO45DuplexSampler)
-    if spec_method == "dspark":
+    assert sampler.turn_end_enabled is turn_end
+    if spec_method == "dspark" or turn_end:
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import DuplexDSparkVerifier
 
         assert isinstance(verifier, DuplexDSparkVerifier)
-        assert verifier.policy is sampler and verifier.width == 7
+        assert verifier.policy is sampler and verifier.width == width
         verifier = verifier.ordinary
     assert verifier == ((expected, base_sampler, spec, device) if expected is not None else None)
     assert rejection_sampler.gather_draft_sampled is original_gather
@@ -139,3 +151,53 @@ def test_native_dspark_verifier_masks_only_prefill_placeholders(monkeypatch):
     monkeypatch.setattr(minicpmo_dspark_sampler, "get_num_sampled_and_rejected", count_sampled)
     result = verifier(torch.empty(5, 16), batch)
     torch.testing.assert_close(result.sampled_token_ids, torch.tensor([-1, 10, 15, 13, 11], dtype=torch.int32))
+
+
+@pytest.mark.parametrize(("last_token", "expected"), [(3, 19), (4, None), (5, None), (6, 19)])
+def test_turn_end_proposal_reaches_worker_buffer(last_token, expected):
+    import numpy as np
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+
+    request_id = "speech"
+    model = SimpleNamespace(
+        _mrv2_sampling_infos={
+            request_id: {
+                "duplex": {"data_plane": True, "payload": {}},
+                "sampling_params": SamplingParams(temperature=0),
+            },
+        },
+        _minicpmo45_duplex_data_plane_helper=SimpleNamespace(
+            sessions={"session": SimpleNamespace(current_turn_ended=False, in_delegate_unit=False)},
+        ),
+        _minicpmo45_duplex_request_sessions={request_id: "session"},
+        _minicpmo45_tokenizer=lambda: SimpleNamespace(
+            all_special_ids=[5],
+            decode=lambda ids, **kwargs: {3: "!", 4: " hello", 5: ".", 6: "\u3002"}[ids[0]],
+        ),
+        _minicpmo45_native_duplex_token_ids=lambda: {"turn_eos_token_id": 19},
+        _commit_minicpmo45_duplex_pending_samples=lambda: None,
+    )
+    buffer = torch.full((4, 1), 99, dtype=torch.int32)
+    states = SimpleNamespace(draft_tokens=buffer)
+    policy = MiniCPMO45DuplexSampler(SimpleNamespace(req_states=states), model)
+    policy.turn_end_enabled = True
+    policy._histories[request_id] = ((2, 10, None), [last_token])
+    emitted = []
+    runner = SimpleNamespace(
+        sampler=policy,
+        req_states=states,
+        _model_state_drafts=False,
+        _kstep_frames=0,
+        draft_tokens_handler=SimpleNamespace(set_draft_tokens=lambda batch, tokens: emitted.extend(tokens.tolist())),
+    )
+    batch = SimpleNamespace(
+        num_reqs=1, req_ids=[request_id], idx_mapping=torch.tensor([2]), is_prefilling_np=np.array([False])
+    )
+    OmniARModelRunner._propose_draft_tokens(
+        runner, batch, SimpleNamespace(num_spec_tokens=1), torch.tensor([1]), torch.tensor([0]), None
+    )
+    assert emitted == ([[]] if expected is None else [[expected]])
+    assert buffer[:, 0].tolist() == [99, 99, -1 if expected is None else expected, 99]

@@ -26,6 +26,57 @@ def is_thinker_ngram(config: VllmConfig) -> bool:
     )
 
 
+def use_duplex_turn_end(config: VllmConfig) -> bool:
+    options = getattr(config, "additional_config", None)
+    if not isinstance(options, dict) or options.get("minicpmo_duplex_turn_end") is not True:
+        return False
+
+    model = config.model_config
+    spec = config.speculative_config
+    parallel = config.parallel_config
+    if (
+        not is_thinker_ngram(config)
+        or spec.method != "ngram"
+        or spec.num_speculative_tokens != 1
+        or spec.uses_dynamic_speculative_decoding()
+        or model.session_mode != "duplex"
+        or model.duplex_max_sessions != 1
+        or not model.use_v2_model_runner
+        or not model.enforce_eager
+        or config.device_config.device_type != "cuda"
+        or config.cache_config.enable_prefix_caching
+        or config.scheduler_config.async_scheduling
+        or config.scheduler_config.max_num_seqs != 1
+        or parallel.world_size != 1
+        or parallel.data_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or config.kv_transfer_config is not None
+    ):
+        raise ValueError(
+            "MiniCPM-o duplex turn-end proposals require single-device, single-session CUDA MRv2 "
+            "with synchronous eager execution, prefix caching disabled, and one fixed N-gram candidate."
+        )
+    return True
+
+
+def duplex_turn_end_allowed(duplex: object) -> bool:
+    if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
+        return False
+    capture = duplex.get("action_capture")
+    payload = duplex.get("payload")
+    window = duplex.get("stage0_window")
+    session = duplex.get("session_config")
+    return (
+        isinstance(payload, dict)
+        and not payload.get("force_listen")
+        and not payload.get("tools")
+        and not (isinstance(session, dict) and session.get("tools"))
+        and not payload.get("duplex_interruption")
+        and not (isinstance(capture, dict) and capture.get("enabled"))
+        and not (isinstance(window, dict) and window.get("replay_cut"))
+    )
+
+
 def use_scheduler_ngram(config: VllmConfig) -> bool:
     if not is_thinker_ngram(config) or config.device_config.device_type != "npu":
         return False

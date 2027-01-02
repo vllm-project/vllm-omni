@@ -48,6 +48,44 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         self._pending_history: Any = None
         model._mrv2_duplex_sampler = self
 
+    turn_end_enabled = False
+
+    def propose_turn_end(self, row, info: dict[str, Any]) -> int | None:
+        """Return one candidate from the text just committed by the native sampler."""
+        from vllm_omni.worker.ngram_adapter import duplex_turn_end_allowed
+
+        params = info["sampling_params"]
+        if (
+            not duplex_turn_end_allowed(info.get("duplex"))
+            or row.temperature != 0
+            or params.logprobs is not None
+            or params.prompt_logprobs is not None
+            or params.structured_outputs is not None
+        ):
+            return None
+        self._commit_history()
+        entry = self._histories.get(row.request_id)
+        if entry is None or not entry[1]:
+            return None
+        self.model._commit_minicpmo45_duplex_pending_samples()
+        helper = getattr(self.model, "_minicpmo45_duplex_data_plane_helper", None)
+        sessions = getattr(helper, "sessions", {})
+        request_sessions = getattr(self.model, "_minicpmo45_duplex_request_sessions", {})
+        state = sessions.get(request_sessions.get(row.request_id))
+        if state is None or state.current_turn_ended or state.in_delegate_unit:
+            return None
+        tokenizer = self.model._minicpmo45_tokenizer()
+        if tokenizer is None:
+            return None
+        token = entry[1][-1]
+        if token in tokenizer.all_special_ids:
+            return None
+        text = tokenizer.decode([token], skip_special_tokens=True).rstrip()
+        turn_end = self.model._minicpmo45_native_duplex_token_ids().get("turn_eos_token_id", -1)
+        if turn_end < 0 or turn_end in params.all_stop_token_ids:
+            return None
+        return turn_end if text.endswith((".", "!", "?", "\u3002", "\uff01", "\uff1f")) else None
+
     def forget_requests(self, request_ids) -> None:
         for request_id in request_ids:
             self.generators.pop(request_id, None)
@@ -250,7 +288,7 @@ class DuplexDSparkVerifier:
             # native sampling for duplex rows and stock sampling for chat.
             if not b.num_draft_tokens:
                 return policy(logits, b)
-            raise RuntimeError("Mixed duplex and chat batches must not carry DSpark drafts")
+            raise RuntimeError("Mixed duplex and chat batches must not carry drafts")
         offsets = b.cu_num_logits_np
         widths = offsets[1:] - offsets[:-1] - 1
         base = copy(b)
@@ -290,7 +328,7 @@ class DuplexDSparkVerifier:
             model.prepare_duplex_sampling(step, m, tuple(replace(r, row_idx=j) for j, r in enumerate(active)))
             output = model.sample(step, m)
             if output is None:
-                raise RuntimeError("MiniCPM-o duplex policy declined a DSpark verification draw")
+                raise RuntimeError("MiniCPM-o duplex policy declined a verification draw")
             sampled = output.sampled_token_ids.flatten().tolist()
             onward = []
             for r, token, pos in zip(active, sampled, indices, strict=True):

@@ -785,6 +785,21 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 drafts = buffer.new_empty((input_batch.num_reqs, 0))
             self.draft_tokens_handler.set_draft_tokens(input_batch, drafts)
             return
+        if getattr(self.sampler, "turn_end_enabled", False) is True:
+            policy = self.sampler
+            infos, native_rows = policy._sampling_rows(input_batch)
+            if native_rows:
+                token = None
+                if num_spec_tokens and input_batch.num_reqs == 1 and not input_batch.is_prefilling_np[0]:
+                    row = native_rows[0]
+                    token = policy.propose_turn_end(row, infos[row.request_id])
+                buffer = self.req_states.draft_tokens
+                drafts = buffer.new_full((input_batch.num_reqs, buffer.shape[1]), -1)
+                if token is not None:
+                    drafts[0, 0] = token
+                buffer[input_batch.idx_mapping] = drafts
+                self.draft_tokens_handler.set_draft_tokens(input_batch, drafts[:, : int(token is not None)])
+                return
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
