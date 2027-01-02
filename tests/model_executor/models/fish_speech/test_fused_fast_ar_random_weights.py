@@ -164,3 +164,19 @@ def test_captured_graph_uses_reloaded_weights(fast_ar):
     after = captured.clone()
     torch.testing.assert_close(after, fused_logits(fused, *inputs), rtol=0, atol=1e-3)
     assert float((after.float() - before.float()).abs().mean()) > 0.1
+
+
+def test_seeded_rows_do_not_depend_on_their_batch(fast_ar, monkeypatch):
+    """In batch invariant mode a seed gives the same codes alone and in a batch."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    hid, sem, _ = _inputs(MAX_BATCH, seed=51)
+
+    def seeded():
+        return [torch.Generator(device=DEV).manual_seed(seed) for seed in range(MAX_BATCH)]
+
+    together = fast_ar(hid, sem + 1000, generators=seeded(), **SAMPLING)
+    alone = [
+        fast_ar(hid[row : row + 1], sem[row : row + 1] + 1000, generator=generator, **SAMPLING)
+        for row, generator in enumerate(seeded())
+    ]
+    assert torch.equal(together, torch.cat(alone))

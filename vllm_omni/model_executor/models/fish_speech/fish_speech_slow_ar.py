@@ -636,6 +636,11 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
     def mtp_frame_valid(self, semantic_ids: torch.Tensor) -> torch.Tensor:
         return (semantic_ids >= self._semantic_begin_id) & (semantic_ids <= self._semantic_end_id)
 
+    @property
+    def mtp_accepts_per_row_generators(self) -> bool:
+        """The fused Fast AR draws the noise of each row from its own generator."""
+        return self.fast_ar._fused is not None
+
     @torch.inference_mode()
     def talker_mtp(
         self,
@@ -678,6 +683,7 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
             top_p=0.9 if top_p is None else float(top_p),
             seed=seed,
             generator=kwargs.get("generator"),
+            generators=kwargs.get("generators"),
         )  # [B, num_codebooks]
 
         # Add codebook embeddings to the input embedding (from preprocess).

@@ -15,7 +15,7 @@ default) means the original code runs unchanged.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -453,19 +453,23 @@ class FusedFastAR:
         temperature: float,
         top_k: int,
         top_p: float,
-        generator: torch.Generator | None,
+        generator: torch.Generator | Sequence[torch.Generator | None] | None,
     ) -> torch.Tensor:
-        """Predict the codes [B, groups] of one frame; ``semantic_code`` (a codebook index) is code 0."""
+        """Predict the codes [B, groups] of one frame; ``semantic_code`` (a codebook index) is code 0.
+
+        ``generator`` draws the noise of the whole batch. A list has one per row, so that the noise of a request
+        does not depend on its batch.
+        """
         batch = int(slow_ar_hidden.shape[0])
         codes = torch.empty(batch, self.groups, device=self.device, dtype=torch.long)
         codes[:, 0] = semantic_code
-        uniforms = torch.rand(
-            batch,
-            self.groups - 1,
-            self.RESIDUAL_CODEBOOK_SIZE,
-            device=self.device,
-            dtype=torch.float32,
-            generator=generator,
+        per_row = isinstance(generator, Sequence)
+        shape = (1 if per_row else batch, self.groups - 1, self.RESIDUAL_CODEBOOK_SIZE)
+        uniforms = torch.cat(
+            [
+                torch.rand(shape, device=self.device, dtype=torch.float32, generator=gen)
+                for gen in (generator if per_row else [generator])
+            ]
         )
         step_logits = []
         x = self._first_rows(slow_ar_hidden, semantic_code)
