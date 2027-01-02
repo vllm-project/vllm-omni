@@ -9,6 +9,7 @@ publication or model execution occurs here.
 
 from __future__ import annotations
 
+import json
 from bisect import bisect_right
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
@@ -33,6 +34,10 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     has_audio,
     is_camera_observation,
 )
+
+MAX_FINISHED_TOOL_CHARS = 8192
+MAX_WHOLE_RESULT_CHARS = 256
+CUT_RESULT_CHARS = 64
 
 
 def tool_turns(config: Mapping[str, object], key: str | None = None) -> list[dict]:
@@ -68,6 +73,17 @@ def tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
             calls.append({"id": call.call_id, "type": "function", "function": function})
             results.append({"role": "tool", "tool_call_id": call.call_id, "content": exchange.output})
         messages += [{"role": "assistant", "tool_calls": calls}, *results]
+    return messages
+
+
+def finished_tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
+    """Render answered exchanges together and shorten only their historical results."""
+    messages = tool_messages(exchanges)
+    for message in messages:
+        if message["role"] == "tool" and len(message["content"]) > MAX_WHOLE_RESULT_CHARS:
+            output = message["content"]
+            left_out = len(output) - CUT_RESULT_CHARS
+            message["content"] = f"{output[:CUT_RESULT_CHARS]} [{left_out} more characters left out]"
     return messages
 
 
@@ -126,7 +142,7 @@ def dialogue_call(call: object) -> DuplexToolCall:
     return DuplexToolCall(call_id, name, arguments)
 
 
-def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[tuple[int, DuplexToolExchange]]]:
+def tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list[tuple[int, DuplexToolExchange]]]:
     """Replay each answer's pairs in prompt order within the turn that consumed them.
 
     Calls from earlier turns fall back to the answer. Keep each following
@@ -144,13 +160,34 @@ def _tool_steps(state: QwenHistoryState, start: int, end: int) -> dict[int, list
         positions: dict[int, int] = {}
         position = max(start, left)
         for answer in range(position, min(end, right)):
-            for exchange in snapshot.tool_exchanges[answer]:
+            exchanges = snapshot.tool_exchanges[answer]
+            for exchange in exchanges:
                 source = exchange.source_id
                 origin = positions.get(source, answer) if source is not None else answer
                 position = max(position, origin)
                 steps.setdefault(min(position + 1, answer), []).append((position, exchange))
+            if exchanges:
+                position = answer
             positions[snapshot.source_ids[answer]] = answer
     return steps
+
+
+def finished_tools_start(state: QwenHistoryState) -> int:
+    """Count back from the newest answer to where finished tool calls still fit.
+
+    The calls behind the newest such answer stay in any case.
+    """
+    exchanges = state.snapshot.tool_exchanges if state.snapshot is not None else ()
+    size = 0
+    for answer in range(len(exchanges) - 1, -1, -1):
+        if not exchanges[answer]:
+            continue
+        messages = finished_tool_messages(exchanges[answer])
+        cost = len(json.dumps(messages, ensure_ascii=False))
+        if size and size + cost > MAX_FINISHED_TOOL_CHARS:
+            return answer + 1
+        size += cost
+    return 0
 
 
 def _camera_seconds(message: Message) -> str:
@@ -214,7 +251,7 @@ class PromptGroup:
         messages, audio, seen, images = [], [], set(), []
         positions: list[int] = []
         next_tool_position = 0
-        steps = _tool_steps(state, start, end)
+        steps = tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
             for position, group in groupby(steps.get(index, ()), key=lambda step: step[0]):
                 paired = tool_messages(exchange for _, exchange in group)

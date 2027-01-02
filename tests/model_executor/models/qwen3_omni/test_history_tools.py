@@ -233,14 +233,25 @@ def test_interleaved_results_stay_together_only_at_the_same_history_position():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("history_policy", ["full_history", "recent"])
-@pytest.mark.parametrize("interrupt", [False, True], ids=["completed", "interrupted"])
-async def test_keep_groups_interleaved_results_by_response(history_policy, interrupt):
+@pytest.mark.parametrize("history_policy", ["full_history", "recent", "incremental"])
+@pytest.mark.parametrize("delivery", ["completed", "interrupted", "split_answers"])
+async def test_keep_groups_interleaved_results_by_response(history_policy, delivery):
     h = await open_qwen(
         modalities=["text"],
-        history_policy=history_policy,
+        history_policy=None if history_policy == "incremental" else history_policy,
+        playback_commit_policy="commit_all_on_done",
         extra_body={"function_call_interrupt_policy": "keep"},
     )
+
+    def prompt():
+        text = h.port.submissions[-1].prompt["prompt"]
+        return json.loads(text) if history_policy == "incremental" else ast.literal_eval(text)
+
+    async def answer(text):
+        await h.run(CreateResponse())
+        rid = h.port.submissions[-1].context.request_id
+        await h.deliver_and_settle(tts_output(rid, samples=0, text=text, finished=True), stage_id=0)
+        await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
 
     async def publish(*cities, finish=True):
         await h.run(CreateResponse())
@@ -260,24 +271,40 @@ async def test_keep_groups_interleaved_results_by_response(history_policy, inter
         await h.run(CreateItem(item=normalize_conversation_item(item)))
 
     try:
+        if history_policy == "incremental":
+            h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
         content = [{"type": "input_text", "text": "Compare the weather in Paris, Tokyo and Oslo."}]
         question = {"type": "message", "role": "user", "content": content}
         await h.run(CreateItem(item=normalize_conversation_item(question)))
         a1, a2 = await publish("Paris", "Tokyo")
         await result(a1)
         # A1 opens a follow-up at the same history position while A2 is still pending.
-        (b1,) = await publish("Oslo", finish=not interrupt)
-        assert _calls(ast.literal_eval(h.port.submissions[-1].prompt["prompt"])) == [[a1], a1]
-        if interrupt:
+        (b1,) = await publish("Oslo", finish=delivery != "interrupted")
+        assert _calls(prompt()) == [[a1], a1]
+        if delivery == "interrupted":
             epoch = h.session.epoch
             await h.run(CancelResponse())
             assert h.session.epoch > epoch
 
         await result(b1)
-        await result(a2)
-        await h.run(CreateResponse())
+        if delivery == "split_answers":
+            await answer("Paris and Oslo are sunny.")
+            await result(a2)
+            await answer("Tokyo is cloudy.")
+            followup = {"role": "user", "type": "message", "content": [{"type": "input_text", "text": "Thanks."}]}
+            await h.run(CreateItem(item=normalize_conversation_item(followup)))
+            await h.run(CreateResponse())
+            messages = prompt()
+            first = next(i for i, m in enumerate(messages) if "Paris and Oslo are sunny." in str(m.get("content")))
+            second = next(i for i, m in enumerate(messages) if "Tokyo is cloudy." in str(m.get("content")))
+            assert _calls(messages[:first]) == [[a1], a1, [b1], b1]
+            assert _calls(messages[first + 1 : second]) == [[a2], a2]
+            assert not _calls(messages[second + 1 :])
+        else:
+            await result(a2)
+            await h.run(CreateResponse())
+            assert _calls(prompt()) == [[a1, a2], a1, a2, [b1], b1]
         assert not any(event.type == "error" for event in h.events)
-        assert _calls(ast.literal_eval(h.port.submissions[-1].prompt["prompt"])) == [[a1, a2], a1, a2, [b1], b1]
     finally:
         await h.manager.shutdown()
 
@@ -340,11 +367,10 @@ async def test_calls_of_one_response_stay_in_one_assistant_message(policy):
         rid = h.port.submissions[-1].context.request_id
         await h.deliver_and_settle(tts_output(rid, samples=0, text="All sunny.", finished=True), stage_id=0)
         await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
-        if policy == "incremental":
-            await user("Thanks.")
-            await h.run(CreateResponse())
-            first, third = first[::2], third[:1]
-            assert _calls(prompt()) == [first, *first, second, *second, third, *third]
+        await user("Thanks.")
+        await h.run(CreateResponse())
+        first, third = first[::2], third[:1]
+        assert _calls(prompt()) == [first, *first, second, *second, third, *third]
         assert not any(event.type == "error" for event in h.events)
     finally:
         await h.manager.shutdown()
