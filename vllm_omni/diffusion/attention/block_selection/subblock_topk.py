@@ -181,8 +181,12 @@ def _pool_kernel(
     scale,
 ):
     """Mean-pool token sub-blocks in the input dtype, masking token and head tails."""
-    cell = tl.program_id(0)
-    batch_head = tl.program_id(1)
+    # Widen the program ids before the offset multiply. With int32 program ids the whole
+    # expression b * stride_xb + offs_t * stride_xt + h * stride_xh + offs_d * stride_xd is
+    # evaluated in 32 bits, so a token position past 2**31 elements wraps negative and the
+    # load reads the wrong address (#12295).
+    cell = tl.program_id(0).to(tl.int64)
+    batch_head = tl.program_id(1).to(tl.int64)
     b = batch_head // heads
     h = batch_head % heads
     offs_t = cell * subblock_size + tl.arange(0, subblock_size)
