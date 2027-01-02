@@ -8,6 +8,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context
 
@@ -112,6 +113,47 @@ def test_default_dtype_context_does_not_materialize_registered_parameters():
             assert model.buffer.device.type == "cpu" and model.buffer.dtype == torch.float64
     finally:
         torch.set_default_dtype(original)
+
+
+@pytest.mark.parametrize("preserve_vllm", [False, True])
+def test_transformers_helpers_materialize_only_outside_structure(preserve_vllm, tmp_path):
+    from vllm_omni.diffusion.models.utils import (
+        create_transformers_model,
+        create_transformers_model_with_vllm_linears,
+    )
+
+    class ConfigurableEmbedding:
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            model = nn.Embedding(4, 2, dtype=torch.float32)
+            model.register_buffer("scale", torch.ones(2, dtype=torch.float32))
+            return model
+
+    od_config = OmniDiffusionConfig(
+        model=str(tmp_path), model_class_name="TinyPipeline", dtype=torch.float32, quantization_config=None
+    )
+
+    def construct():
+        if preserve_vllm:
+            return create_transformers_model_with_vllm_linears(
+                ConfigurableEmbedding, None, None, torch.bfloat16, torch.device("cpu")
+            )
+        return create_transformers_model(
+            ConfigurableEmbedding,
+            od_config,
+            None,
+            dtype=torch.bfloat16,
+            device=torch.device("cpu"),
+        )
+
+    with StructureContext() as context:
+        model = construct()
+        assert model.weight.is_meta and model.weight.dtype == torch.bfloat16
+        assert model.scale.device.type == "cpu" and model.scale.dtype == torch.float32
+        context.seal()
+        assert construct().weight.device.type == "cpu"
+    materialized = construct()
+    assert materialized.weight.device.type == "cpu" and materialized.weight.dtype == torch.bfloat16
 
 
 def test_saved_module_methods_follow_current_construction_phase():

@@ -1,20 +1,89 @@
 # CPU Offloading for Diffusion Models
 
+The default weight backend is `legacy`. The [strategy guides](#choose-a-strategy)
+and [model table](#supported-models) below describe that backend. Supported pipelines
+can opt into unified loading and CPU offload. Workers in the same process
+must use the same backend.
+
+## Unified weight management
+
+Set `--weight-backend unified` and choose a preset with `--diffusion-offload`
+or supply JSON with `--diffusion-offload-policy`. Python and stage YAML use
+`weight_backend`, `diffusion_offload` and `diffusion_offload_policy`.
+Supply at most one preset or policy per source. A selection from a source
+with higher priority replaces the entire earlier selection. Use `none` to
+disable offload explicitly.
+
+| Preset | What moves to the CPU |
+| --- | --- |
+| `none` | Nothing. All components stay on the device. |
+| `module` | Whole DiT, text encoder and image encoder components where present |
+| `layerwise` | DiT blocks, with each rank streaming its own weights |
+| `distributed-layerwise` | DiT layers use AllGather among replicas of the same shard. Unique shards transfer locally. |
+
+**All presets leave VAEs on the device.** To stream the DiT and move the
+text encoder and codecs as whole modules, use the following policy.
+
+```bash
+--weight-backend unified \
+--diffusion-offload-policy '{"components":{"dit":{"mode":"layer"},"text_encoder":{"mode":"module"},"vae":{"mode":"module"}}}'
+```
+
+For native MAGI-2 and MAGI-2 Preview, see the [migration guide](weight_management_migration.md)
+for launch settings and the released model’s separate dense and expert groups.
+
+### Custom policy reference
+
+| JSON field | Meaning |
+| --- | --- |
+| `components` | Nonempty object keyed by role or exact component name |
+| `mode` | `module` or `layer`. A top-level value supplies the default for each component. |
+| `weight_transfer` | `rank-local` by default. Only layer mode accepts `allgather`. |
+| `resident_layers` | Nonnegative integer. Keep the first N blocks of a role on the device while it runs. Positive counts require rank-local layer mode. |
+| `units` | A group name or list of names declared by the model. Named groups require layer mode and zero resident layers. |
+
+Each selected component needs a mode. Exact names override the entire role
+setting. For example, `"vae":{"mode":"module"}` with `"image_vae":null`
+leaves the image VAE resident. Unselected components also stay resident.
+Omitting `units` or using `[]` selects the usual repeated blocks in layer
+mode. The [JSON schema](diffusion-offload-policy.schema.json) describes the
+format. Startup checks names and groups against the pipeline.
+
+### Host memory controls
+
+The server enables `--pin-cpu-memory` by default. Use `--no-pin-cpu-memory`
+to skip registration and use unpinned staging. To bound registration per
+worker, enable pinning and offload and set `--diffusion-host-registration-limit-gib`
+to a value representing at least one byte. The default of zero leaves registration
+uncapped. The limit counts merged page-aligned ranges and does not cap
+total host memory. Transfers use staging when a range exceeds the budget
+or registration is unavailable. Check the
+[startup log](startup_and_loading.md#unified-startup) for the transfer path.
+
+### Legacy flag translation
+
+When you opt into `unified` without a new selection, the backend translates
+existing offload flags. Remove these flags when supplying a new policy to
+avoid conflicts.
+
+| Existing option | Unified selection |
+| --- | --- |
+| `--enable-cpu-offload` | Same components as the `module` preset |
+| `--enable-layerwise-offload` | Rank-local DiT and text encoder blocks where available |
+| `--enable-distributed-layerwise-offload` | Same blocks, with AllGather for the DiT unless `--dlo-no-use-allgather` is set |
+| `--diffusion-offload-config` | Component roles and settings from the legacy configuration |
+
+When multiple enable flags are set, distributed layerwise takes precedence,
+followed by layerwise, then module. Neither layerwise flag adds VAE offload.
+
+## Legacy CPU offloading
+
 vLLM-Omni provides three CPU-offload strategies for diffusion models. Choose
 the coarsest strategy that meets your memory target: finer-grained streaming
 saves more device memory but adds more transfer and setup overhead.
 
 For the shared factory, discovery, and lifecycle contract, see the
 [CPU Offloading design](../../design/feature/offloader/README.md).
-
-## Weight backend during rollout
-
-The default diffusion weight backend is `legacy`. The CLI accepts
-`--weight-backend legacy` and its alias `--weight_backend legacy`. Python
-and stage YAML also accept `weight_backend: unified` for integration work.
-The selector alone does not install the unified loader. Keep `legacy` for
-serving until your build provides the unified implementations. Workers in
-the same process must select the same backend.
 
 ## Choose a strategy
 

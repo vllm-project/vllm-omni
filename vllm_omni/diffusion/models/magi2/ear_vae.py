@@ -35,6 +35,7 @@
 """The εar-VAE audio VAE: 44.1 kHz stereo waveforms <-> 64-channel latents at 1/1024 of the sample rate."""
 
 import math
+from collections.abc import Iterable
 from functools import reduce
 from pathlib import Path
 
@@ -47,6 +48,12 @@ from torch.nn.utils.parametrizations import weight_norm
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion.model_loader.construct import (
+    BufferSource,
+    WeightSource,
+    declare_weights,
+    is_building_structure,
+)
 from vllm_omni.platforms import current_omni_platform
 
 from . import execution_policy
@@ -330,6 +337,28 @@ class EAR_VAE(nn.Module):
         return self.decoder(z)
 
 
+def _write_ear_vae(module: nn.Module, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+    """Bind the original weight-norm checkpoint and the per-channel MAGI-2 statistics."""
+    targets = dict(module.named_parameters(remove_duplicate=False))
+    targets.update(module.named_buffers())
+    written: dict[int, str] = {}
+    for key, tensor in weights:
+        if key in ("latent_mean", "latent_std"):
+            tensor = tensor.reshape(1, -1, 1)
+        elif key.endswith((".weight_g", ".weight_v")):
+            original = "original0" if key.endswith(".weight_g") else "original1"
+            key = key.rsplit(".", 1)[0] + ".parametrizations.weight." + original
+        target = targets[key]
+        if target.shape != tensor.shape:
+            raise ValueError(f"εar-VAE shape mismatch for {key}: {tensor.shape} != {target.shape}")
+        first = written.setdefault(id(target), key)
+        if first != key:
+            if not target.is_meta and not torch.equal(target, tensor):
+                raise ValueError(f"Conflicting εar-VAE aliases: {first} and {key}")
+            continue
+        target.copy_(tensor)
+
+
 class Magi2EarVAE(nn.Module):
     """εar-VAE between stereo 44.1 kHz waveforms and the normalized audio latents of MAGI-2.
 
@@ -349,10 +378,19 @@ class Magi2EarVAE(nn.Module):
         # The loader builds pipelines under its configured default dtype; εar-VAE is an fp32 model.
         with set_default_torch_dtype(torch.float32):
             self.vae = EAR_VAE()
-        self.vae.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
-        stats = load_file(str(stats_path), device="cpu")
-        self.register_buffer("latent_mean", stats["mean"].float().view(1, -1, 1), persistent=False)
-        self.register_buffer("latent_std", stats["std"].float().view(1, -1, 1), persistent=False)
+        if is_building_structure():
+            stats_path = Path(stats_path)
+            sources: list[WeightSource | BufferSource] = [WeightSource(str(weights), format="torch", add_prefix="vae.")]
+            for key in ("mean", "std"):
+                name = f"latent_{key}"
+                self.register_buffer(name, torch.empty(1, 64, 1, dtype=torch.float32, device="meta"), persistent=False)
+                sources.append(BufferSource(name, str(stats_path), stats_path.name, key=key))
+            declare_weights(self, sources=sources, writer=_write_ear_vae)
+        else:
+            self.vae.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
+            stats = load_file(str(stats_path), device="cpu")
+            self.register_buffer("latent_mean", stats["mean"].float().view(1, -1, 1), persistent=False)
+            self.register_buffer("latent_std", stats["std"].float().view(1, -1, 1), persistent=False)
         self.to(device).eval().requires_grad_(False)
 
     def retain_encoder_only(self) -> None:

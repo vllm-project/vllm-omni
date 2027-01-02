@@ -137,6 +137,13 @@ optional `/tokenizer_info` routes when no tokenization handler is configured
 (including pure diffusion mode). These endpoints return HTTP 404 and are absent
 from OpenAPI in that mode; configured handlers retain upstream vLLM routing.
 
+Omni app assembly also replaces the inherited `/metrics` routes with one ASGI
+mount for both `/metrics` and `/metrics/`. It combines the current diffusion
+weight-memory snapshot with the existing Prometheus registry, including its
+multiprocess collector. HTTP instrumentation remains attached once. See
+[diffusion weight memory](../metrics.md#path-6-diffusion-weight-memory)
+for publication ownership, labels, and lifecycle.
+
 The server uses the deployed model's generation tasks to initialize its speech,
 audio generation, and video handlers. Unsupported speech and audio generation
 requests return HTTP 404, and unsupported image and video generation requests

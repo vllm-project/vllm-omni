@@ -26,6 +26,14 @@ class DiffusionExecutor(ABC):
     """Abstract base class for Diffusion executors."""
 
     uses_multiproc: bool = False
+    shutdown_grace_s: float = 0.0
+
+    @staticmethod
+    def needs_weight_cleanup(od_config: OmniDiffusionConfig) -> bool:
+        """Large host mappings can take longer to release than ordinary worker state."""
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        return is_unified(od_config) or getattr(od_config, "enable_distributed_layerwise_offload", False)
 
     @staticmethod
     def get_class(od_config: OmniDiffusionConfig) -> type[DiffusionExecutor]:

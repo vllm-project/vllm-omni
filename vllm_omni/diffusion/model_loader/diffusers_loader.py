@@ -228,6 +228,14 @@ class _PreShardedHSDPLoadPlan:
     bindings: dict[str, TensorBinding]
     binding_names: frozenset[str]
 
+    def checkpoint_files(self) -> dict[Path, dict[str, str]]:
+        """Restrict each DCP reader to the files and keys selected at preflight."""
+        checkpoint_files: dict[Path, dict[str, str]] = {}
+        for binding in self.bindings.values():
+            checkpoint_dir = Path(binding.file_path).parent
+            checkpoint_files.setdefault(checkpoint_dir, {})[binding.checkpoint_key] = binding.file_path
+        return checkpoint_files
+
 
 def _dit_modules_for_mmap_plan(
     modules: PipelineModules, plan: OffloadPlan | None, *, selected: bool = True
@@ -341,7 +349,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
     @staticmethod
     def _repo_relative_path(subfolder: str | None, filename: str) -> str:
-        if subfolder is None:
+        if not subfolder:
             return filename
         prefix = f"{subfolder.rstrip('/')}/"
         return filename if filename.startswith(prefix) else f"{prefix}{filename.lstrip('/')}"
@@ -1928,10 +1936,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 thread_count,
             )
 
-        checkpoint_files: dict[Path, dict[str, str]] = {}
-        for binding in load_plan.bindings.values():
-            checkpoint_dir = Path(binding.file_path).parent
-            checkpoint_files.setdefault(checkpoint_dir, {})[binding.checkpoint_key] = binding.file_path
+        checkpoint_files = load_plan.checkpoint_files()
 
         for checkpoint_dir in sorted(checkpoint_states, key=str):
             reader = _PlannedFilesReader(checkpoint_dir, checkpoint_files[checkpoint_dir], thread_count)
@@ -1959,8 +1964,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         return model
 
     @staticmethod
-    def _validate_pre_sharded_hsdp_bindings(load_plan: _PreShardedHSDPLoadPlan) -> None:
-        unsupported = [name for name, binding in load_plan.bindings.items() if binding.transform is not None]
+    def _validate_pre_sharded_hsdp_bindings(load_plan: _PreShardedHSDPLoadPlan | HostWeightPlan) -> None:
+        """Reject transforms and files unsupported by the existing DCP consumer."""
+        unsupported = [
+            name
+            for name, binding in load_plan.bindings.items()
+            if not isinstance(binding, TensorBinding) or binding.transform is not None
+        ]
         if unsupported:
             raise ValueError(
                 "Pre-sharded HSDP requires checkpoint tensors in runtime layout; "
@@ -1970,7 +1980,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             {
                 binding.file_path
                 for binding in load_plan.bindings.values()
-                if not binding.file_path.endswith(".safetensors")
+                if isinstance(binding, TensorBinding) and not binding.file_path.endswith(".safetensors")
             }
         )
         if non_safetensors:
@@ -2177,29 +2187,36 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         discovered_modules: PipelineModules,
         hsdp_config: HSDPInferenceConfig,
         target_device: torch.device,
+        *,
+        checkpoint_plan: HostWeightPlan | None = None,
     ) -> _PreShardedHSDPLoadPlan:
+        """Prepare existing shard groups from legacy sources or a validated Reader plan."""
         outer_dit_names, outer_dits = discovered_modules.outermost_dits()
         if not outer_dits:
             raise ValueError("No DiT modules discovered for HSDP sharding")
 
-        sources = self._get_weight_sources(model)
-        plan_result = build_checkpoint_binding_plan(
-            model,
-            dit_modules=tuple(zip(outer_dit_names, outer_dits)),
-            sources=sources,
-            model_path=str(self.od_config.model) or None,
-            tensor_parallel_size=int(self.parallel_config.tensor_parallel_size),
-            online_quantization=False,
-        )
-        if plan_result.plan is None:
-            raise ValueError(f"Pre-sharded HSDP checkpoint loading is incompatible: {plan_result.fallback_reason}")
-        plan = plan_result.plan
-        unsupported_sources = [source.prefix for source in sources if source.prefix not in plan.planned_source_prefixes]
-        if unsupported_sources:
-            raise ValueError(
-                "Pre-sharded HSDP checkpoint loading requires dedicated DiT sources; "
-                f"unsupported source prefixes: {unsupported_sources}"
+        plan = checkpoint_plan
+        if plan is None:
+            sources = self._get_weight_sources(model)
+            plan_result = build_checkpoint_binding_plan(
+                model,
+                dit_modules=tuple(zip(outer_dit_names, outer_dits)),
+                sources=sources,
+                model_path=str(self.od_config.model) or None,
+                tensor_parallel_size=int(self.parallel_config.tensor_parallel_size),
+                online_quantization=False,
             )
+            if plan_result.plan is None:
+                raise ValueError(f"Pre-sharded HSDP checkpoint loading is incompatible: {plan_result.fallback_reason}")
+            plan = plan_result.plan
+            unsupported_sources = [
+                source.prefix for source in sources if source.prefix not in plan.planned_source_prefixes
+            ]
+            if unsupported_sources:
+                raise ValueError(
+                    "Pre-sharded HSDP checkpoint loading requires dedicated DiT sources; "
+                    f"unsupported source prefixes: {unsupported_sources}"
+                )
 
         roots: list[_HSDPLoadRoot] = []
         groups: list[_HSDPModuleLoadGroup] = []

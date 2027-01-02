@@ -14,9 +14,9 @@ activation. PyTorch computes the channel reduction.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -28,6 +28,12 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     DistributedVaeMixin,
     GridSpec,
     TileTask,
+)
+from vllm_omni.diffusion.model_loader.construct import (
+    WeightSource,
+    declare_weights,
+    inspect_checkpoint,
+    is_building_structure,
 )
 
 _WAN22_LATENT_MEAN = (
@@ -591,21 +597,31 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
         checkpoint_path = Path(checkpoint_path)
         if not checkpoint_path.is_file():
             raise FileNotFoundError(f"TurboVAED checkpoint does not exist: {checkpoint_path}")
-        if checkpoint_path.suffix == ".safetensors":
-            # The MAGI-2 release ships the decoder as plain safetensors; the
-            # Preview release ships a training checkpoint with an EMA state.
-            from safetensors.torch import load_file
-
-            checkpoint = load_file(str(checkpoint_path), device="cpu")
-        else:
-            checkpoint = torch.load(
-                checkpoint_path,
-                map_location="cpu",
-                weights_only=True,
-                mmap=True,
+        if is_building_structure():
+            path = str(checkpoint_path)
+            format: Literal["safetensors", "torch"] = (
+                "safetensors" if checkpoint_path.suffix == ".safetensors" else "torch"
             )
-        state = extract_turbo_decoder_state_dict(checkpoint)
-        self.load_state_dict(state, strict=True)
+            header = inspect_checkpoint(path, format=format)
+            nested = next((k for k in ("ema_state_dict", "state_dict") if k in header.mapping_keys), None)
+            if nested:
+                header = inspect_checkpoint(path, format="torch", nested_key=nested)
+            prefix = "module." if any(k.startswith("module.decoder.") for k in header.tensors) else ""
+            declare_weights(
+                self,
+                sources=WeightSource(
+                    path, format=format, nested_key=nested, include=(prefix + "decoder.*",), strip_prefix=prefix
+                ),
+            )
+        else:
+            if checkpoint_path.suffix == ".safetensors":
+                from safetensors.torch import load_file
+
+                checkpoint = load_file(str(checkpoint_path), device="cpu")
+            else:
+                checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=True)
+            state = extract_turbo_decoder_state_dict(checkpoint)
+            self.load_state_dict(state, strict=True)
         self.eval().requires_grad_(False)
         self.use_tiling = False
         self.use_slicing = False
@@ -730,7 +746,13 @@ class Magi2TurboVAEDecoder(nn.Module, DistributedVaeMixin):
             chunks.append((task.grid_coord, tensor.cpu() if output_offload else tensor))
         return self._merge_chunks(dict(chunks), grid_spec)
 
-    forward = decode
+    def forward(
+        self, z: torch.Tensor, *, output_offload: bool = False, before_decode: Callable[[], None] | None = None
+    ) -> torch.Tensor:
+        """Confirm readiness after the weight hooks and before the first tile collective."""
+        if before_decode is not None:
+            before_decode()
+        return self.decode(z, output_offload=output_offload)
 
 
 __all__ = [

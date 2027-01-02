@@ -13,7 +13,8 @@ while this sampler only prepares tensors and invokes the already placed model.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,8 +25,16 @@ from diffusers.schedulers.scheduling_utils import SchedulerMixin
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
 from vllm_omni.diffusion.models.schedulers import FlowUniPCMultistepScheduler
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 
 from .preview_data_proxy import Magi2DataProxy, ModelInput
+
+
+@contextmanager
+def sampling_grad_mode() -> Iterator[None]:
+    """Preserve the runtime's version counters for streamed and HSDP weights."""
+    with torch.no_grad() if using_unified_weights() else torch.inference_mode():
+        yield
 
 
 def _pad_or_trim(
@@ -137,7 +146,7 @@ class Magi2PreviewSampler(CFGParallelMixin):
         # and parameter dtype are owned by the generic loader/offloader.
         self.dtype = dtype
 
-    @torch.inference_mode()
+    @sampling_grad_mode()
     def forward(self, model_input: ModelInput) -> tuple[torch.Tensor, torch.Tensor]:
         packed_input = self.data_proxy.process_input(model_input)
         model_output = self.model(*packed_input.model_args)
@@ -150,7 +159,7 @@ class Magi2PreviewSampler(CFGParallelMixin):
 
         return self.forward(model_input)
 
-    @torch.inference_mode()
+    @sampling_grad_mode()
     def sample(self, sampler_input: SamplerInput) -> tuple[torch.Tensor, torch.Tensor]:
         video_timesteps = list(sampler_input.video_t_list)
         audio_timesteps = list(sampler_input.audio_t_list)

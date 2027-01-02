@@ -33,6 +33,18 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 pytestmark = [pytest.mark.diffusion]
 
 
+@pytest.fixture(autouse=True)
+def fixture_model_paths(monkeypatch):
+    get_model_path = diffusion_data.get_model_path
+
+    def local_fixture_path(model, revision):
+        if model in ("test/model", "tiny-random/Qwen-Image"):
+            return model
+        return get_model_path(model, revision)
+
+    monkeypatch.setattr(diffusion_data, "get_model_path", local_fixture_path)
+
+
 def _make_od_config(**overrides) -> OmniDiffusionConfig:
     od_config = OmniDiffusionConfig(
         model="test/model",

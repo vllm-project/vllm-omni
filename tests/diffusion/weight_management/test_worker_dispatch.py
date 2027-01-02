@@ -53,6 +53,7 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
     runner = _make_runner(od_config)
     factory = FakeRuntimeFactory()
     pools = FakeMemoryPools()
+
     install_runtime(monkeypatch, factory)
 
     runner.load_model(memory_pools=pools)
@@ -75,6 +76,69 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
     assert factory.offloader is not None and factory.offloader.slot_closed == 1
     runner.close_weight_runtime()
     assert factory.offloader.slot_closed == 1
+
+
+@pytest.mark.parametrize("backend", ["legacy", "unified"])
+@pytest.mark.parametrize("preview", [False, True])
+def test_magi2_rejects_strategy_without_operation_inventory(monkeypatch, backend, preview):
+    from tests.diffusion.weight_management.fakes import FakeLoader
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.magi2.pipeline import Magi2VideoPipeline
+    from vllm_omni.diffusion.models.magi2.pipeline_magi2 import Magi2Pipeline
+    from vllm_omni.diffusion.worker import diffusion_model_runner as runner_mod
+
+    cls = Magi2Pipeline if preview else Magi2VideoPipeline
+    pipeline = cls.__new__(cls)
+    torch.nn.Module.__init__(pipeline)
+    config = OmniDiffusionConfig(
+        weight_backend=backend,
+        model_class_name=cls.__name__,
+        enforce_eager=True,
+        diffusion_attention_config=AttentionConfig(presets={"base": "FLASH_ATTN"}, layout={"default": "base"}),
+    )
+    assert config.diffusion_attention_config.strategy is not None
+    monkeypatch.setattr(runner_mod.current_omni_platform, "init_diffusion_model_runner_runtime", lambda **kw: None)
+    monkeypatch.setattr(
+        runner_mod, "DiffusersPipelineLoader", lambda *a, **kw: SimpleNamespace(load_model=lambda **kw: pipeline)
+    )
+    install_runtime(monkeypatch, FakeRuntimeFactory())
+    monkeypatch.setattr(FakeLoader, "build_structure", lambda self: (pipeline, None))
+    with pytest.raises((RuntimeError, ValueError), match="attention_strategy_components"):
+        _make_runner(config).load_model(memory_pools=FakeMemoryPools())
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_unified_strategy_requires_compiled_forward_bank(monkeypatch, compiled):
+    from unittest.mock import Mock
+
+    from tests.diffusion.weight_management.fakes import FakeLoader, make_startup_context, run_startup
+    from vllm_omni.diffusion.attention.strategy import AttentionOperation
+    from vllm_omni.diffusion.data import AttentionConfig
+
+    ctx = make_startup_context(compile_enabled=True)
+    ctx.od_config.diffusion_attention_config = AttentionConfig(
+        presets={"base": "FLASH_ATTN"}, layout={"default": "base"}
+    )
+    ctx.od_config.enforce_eager = False
+    ctx.od_config.diffusion_compile_dynamic = True
+    ctx.od_config.diffusion_compile_granularity = "regional"
+    op = AttentionOperation("self.0", 0, "self", None, component="0")
+    runner = SimpleNamespace(plan=SimpleNamespace(operations=[op]), compile=Mock(), compiled=compiled)
+    build = FakeLoader.build_structure
+
+    def build_with_strategy(loader):
+        model, catalog = build(loader)
+        model.attention_strategy_components = ("0",)
+        model[0]._attention_strategy_runner = runner
+        return model, catalog
+
+    monkeypatch.setattr(FakeLoader, "build_structure", build_with_strategy)
+    if compiled:
+        run_startup(ctx, FakeRuntimeFactory()).close()
+    else:
+        with pytest.raises(ValueError, match="configured compilation mode"):
+            run_startup(ctx, FakeRuntimeFactory())
+    runner.compile.assert_called_once_with(dynamic=True, granularity="regional")
 
 
 def test_runner_legacy_load_keeps_existing_call_sequence(monkeypatch):

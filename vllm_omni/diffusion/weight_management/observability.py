@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Protocol
 
-HOST_KINDS = ("private", "shared", "shard")
+HOST_KINDS = ("private", "shared", "shard", "checkpoint")
 DEVICE_SLOTS = ("ring_rank_local", "ring_allgather", "shard", "overlay")
 _context = (0, 0, 1)
 _started = time.monotonic()
@@ -186,11 +186,23 @@ def log_startup_summary(handle: object) -> None:
         host_private_bytes=report.host_bytes["private"],
         host_shared_bytes=report.host_bytes["shared"],
         host_shard_bytes=report.host_bytes["shard"],
+        host_checkpoint_mapped_bytes=report.host_bytes["checkpoint"],
         registered_bytes=report.registered_bytes,
         staging_bytes=report.staging_bytes,
         device_slot_bytes=sum(report.device_slot_bytes.values()),
         startup_s=time.monotonic() - _started,
     )
+
+
+_MemoryRPC = Callable[[], Sequence[WeightMemoryReport | None | list[WeightMemoryReport | None]]]
+
+
+def _rank_reports(
+    rpc: _MemoryRPC,
+) -> Sequence[WeightMemoryReport | None]:
+    """Unwrap the single multiprocess reply or accept individual rank replies."""
+    replies = rpc()
+    return [report for reply in replies for report in (reply if isinstance(reply, list) else (reply,))]
 
 
 class MemoryReportCollector:
@@ -210,7 +222,7 @@ class MemoryReportCollector:
 
     async def collect(
         self,
-        rpc: Callable[[], Sequence[WeightMemoryReport | None]],
+        rpc: _MemoryRPC,
         executor: Executor | None,
         logger: logging.Logger,
     ) -> list[dict[str, object]] | None:
@@ -223,7 +235,7 @@ class MemoryReportCollector:
         self._collecting = True
         self._next_collection = now + 30
         try:
-            future = asyncio.get_running_loop().run_in_executor(executor, rpc)
+            future = asyncio.get_running_loop().run_in_executor(executor, _rank_reports, rpc)
             try:
                 reports = await asyncio.shield(future)
             except asyncio.CancelledError:

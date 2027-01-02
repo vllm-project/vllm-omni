@@ -35,6 +35,18 @@ def test_prefetch_subfolders_propagates_revision(monkeypatch, tmp_path):
     ]
 
 
+def test_prefetch_subfolders_preserves_configured_cache_and_exclusions(monkeypatch, tmp_path):
+    calls = []
+    patch_hf_snapshot_download(monkeypatch, lambda **kwargs: calls.append(kwargs), hf_home=tmp_path)
+    monkeypatch.setattr(hub_prefetch, "_repo_prefetch_lock", lambda _model: contextlib.nullcontext())
+    hub_prefetch.prefetch_subfolders(
+        "org/model", ["encoder"], revision="pinned", cache_dir="selected-cache", ignore_patterns=["*.unused"]
+    )
+    assert calls[0]["cache_dir"] == "selected-cache"
+    assert calls[0]["ignore_patterns"] == ["*.unused"]
+    assert calls[0]["revision"] == "pinned"
+
+
 def test_from_pretrained_retry_preserves_revision(monkeypatch):
     factory_calls = []
     prefetch_calls = []

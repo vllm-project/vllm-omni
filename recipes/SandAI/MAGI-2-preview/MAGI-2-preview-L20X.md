@@ -111,6 +111,30 @@ available kernel for diagnostics or output comparisons.
 
 ## Offline generation
 
+### Unified weight management
+
+The profiles and measurements on this page use the default `legacy`
+backend. To try unified loading with either four-GPU command below,
+keep the text encoder parallel size at 1 and append these flags.
+Each device must fit its full DiT shard during denoising.
+
+```bash
+--weight-backend unified \
+--diffusion-offload-policy '{"mode":"module","components":{"dit":{},"text_encoder":{},"vae":{}}}'
+```
+
+For the one-device example, replace both `--enable-cpu-offload` and
+`--enable-layerwise-offload` with the following flags. Each DiT block
+streams from host memory. The text encoder and codecs move as whole modules.
+
+```bash
+--weight-backend unified \
+--diffusion-offload-policy '{"components":{"dit":{"mode":"layer"},"text_encoder":{"mode":"module"},"vae":{"mode":"module"}}}'
+```
+
+See the [migration guide](../../../docs/user_guide/diffusion/weight_management_migration.md)
+for differences between Preview and released MAGI-2.
+
 ### Recommended four-GPU T2VA
 
 ```bash
@@ -149,7 +173,7 @@ python examples/offline_inference/image_to_video/image_to_video.py \
 
 ### One-device layerwise offload
 
-MAGI-2 already stages Qwen, the image VAE, TurboVAE, and Oobleck from pinned
+The legacy backend already stages Qwen, the image VAE, TurboVAE, and Oobleck from pinned
 CPU memory. Ordinary layerwise offload streams the Preview DiT blocks so the
 complete transformer does not need to fit in HBM at once.
 
@@ -167,7 +191,7 @@ python examples/offline_inference/text_to_video/text_to_video.py \
   --output magi2_272p_cpu_layerwise.mp4
 ```
 
-Standalone `--enable-cpu-offload` is rejected because staging whole modules
+The legacy backend rejects standalone `--enable-cpu-offload` because staging whole modules
 does not make the complete Preview DiT fit on one qualified GPU. When both
 flags are supplied, the shared offloader selects layerwise mode and MAGI's
 native auxiliary staging remains active.

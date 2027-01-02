@@ -26,7 +26,8 @@ class ExactProjectionCache:
     projections. Outputs returned on cache hits must be treated as read-only.
 
     The original projection computes misses, preserving its quantization, LoRA
-    and TP behavior. Parameter/buffer versions guard reuse, and TP ranks vote
+    and TP behavior. Legacy reuse tracks tensor versions; unified reuse tracks
+    object identity and write generation. TP ranks vote
     before skipping collectives. Call :meth:`clear` for adapter/configuration
     changes or model moves. Gradient-enabled and compiled execution bypass reuse.
     A caller that already knows the conditioning values exactly passes them to
@@ -40,6 +41,7 @@ class ExactProjectionCache:
     """
 
     def __init__(self, *, max_bytes: int = 256 * 1024**2) -> None:
+        """Create a bounded projection cache with unbound generation zero."""
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("Projection cache budget must be a nonnegative byte count")
         self.max_bytes = max_bytes
@@ -48,6 +50,11 @@ class ExactProjectionCache:
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: Any | None = None
         self.hits = self.misses = 0
+        self._weight_generation: Callable[[], int] | None = None
+
+    def bind_weight_generation(self, source: Callable[[], int]) -> None:
+        """Bind committed write generation without discarding generation-zero seeds."""
+        self._weight_generation = source
 
     def clear(self) -> None:
         self._entries.clear()
@@ -101,6 +108,24 @@ class ExactProjectionCache:
             or any(child._forward_pre_hooks or child._forward_hooks for child in module.modules())
         )
 
+    def _cache_signature(self, module: nn.Module) -> tuple[Any, ...]:
+        """Use unified logical weight identity or the unchanged legacy signature."""
+        from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
+        if not using_unified_weights():
+            return self._signature(module)
+        tensors = [*module.named_parameters(), *module.named_buffers()]
+        for field in ("lora_a_stacked", "lora_b_stacked"):
+            tensors.extend((f"{field}.{i}", value) for i, value in enumerate(getattr(module, field, ())))
+        generation = 0 if self._weight_generation is None else self._weight_generation()
+        return (
+            id(module),
+            id(getattr(module, "quant_method", None)),
+            getattr(module, "_diffusion_lora_active_slices", None),
+            generation,
+            *((name, id(value)) for name, value in tensors),
+        )
+
     @staticmethod
     def _signature(module: nn.Module) -> tuple[Any, ...]:
         # A replaced or restored storage conservatively causes a miss. The
@@ -127,6 +152,7 @@ class ExactProjectionCache:
         embedding: torch.Tensor,
         compute: Callable[[], torch.Tensor],
     ) -> torch.Tensor:
+        """Reuse an exact projection only while its conditioning and weight identity match."""
         if (
             torch.is_grad_enabled()
             or torch.compiler.is_compiling()
@@ -138,7 +164,7 @@ class ExactProjectionCache:
         key = self._key, name, self._numerical_settings(embedding.device.type)
         signature: tuple[Any, ...] | None
         try:
-            signature = self._signature(module)
+            signature = self._cache_signature(module)
             if self._has_forward_hooks(module):
                 # A linear hook may mutate weights or transform the output;
                 # executing it only on misses would change its semantics.

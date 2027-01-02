@@ -27,7 +27,7 @@ from __future__ import annotations
 import math
 import subprocess
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -36,6 +36,9 @@ from PIL import Image
 from vllm_omni.errors import OmniClientError
 
 from .references import MAX_REFERENCE_SECONDS, ffmpeg_exe, load_image, media_seconds, video_size
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
 RULES = (
@@ -146,9 +149,12 @@ class Magi2TextEncoder(nn.Module):
         *,
         dtype: torch.dtype = torch.bfloat16,
         local_files_only: bool = True,
+        tp_group: GroupCoordinator | None = None,
     ) -> None:
         super().__init__()
         from transformers import AutoProcessor, Qwen3_5Model
+
+        from vllm_omni.diffusion.model_loader.construct import is_building_structure
 
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=local_files_only)
         # Some Qwen3.5 checkpoints store the template only in tokenizer_config.json.
@@ -156,12 +162,19 @@ class Magi2TextEncoder(nn.Module):
             self.processor.chat_template = self.processor.tokenizer.chat_template
         if not self.processor.chat_template:
             raise ValueError("MAGI-2 requires a Qwen3.5 chat template on the processor or tokenizer")
-        self.model = Qwen3_5Model.from_pretrained(
-            model_path,
-            dtype=dtype,
-            attn_implementation="sdpa",
-            local_files_only=local_files_only,
-        )
+        unified = is_building_structure()
+        if unified:
+            from transformers import Qwen3_5Config
+
+            config = Qwen3_5Config.from_pretrained(model_path, local_files_only=local_files_only)
+            self.model = Qwen3_5Model._from_config(config, dtype=dtype, attn_implementation="sdpa")
+        else:
+            self.model = Qwen3_5Model.from_pretrained(
+                model_path,
+                dtype=dtype,
+                attn_implementation="sdpa",
+                local_files_only=local_files_only,
+            )
         text = self.model.config.text_config
         if text.num_hidden_layers != NUM_DECODER_LAYERS or text.hidden_size != FEATURE_DIM:
             raise ValueError(
@@ -170,6 +183,15 @@ class Magi2TextEncoder(nn.Module):
             )
         del self.model.language_model.layers[FEATURE_LAYER + 1 :]
         self.model.eval().requires_grad_(False)
+        if tp_group is not None:
+            from vllm_omni.diffusion.distributed.text_encoder_tp import shard_text_encoder
+
+            shard_text_encoder(self.model.language_model, tp_group, gather_weights=True)
+        if unified:
+            from .unified_build import declare_text_weights
+
+            unused = tuple(f"model.language_model.layers.{i}.*" for i in range(FEATURE_LAYER + 1, NUM_DECODER_LAYERS))
+            self.text_shard = declare_text_weights(self.model, model_path, unused)
 
     @property
     def device(self) -> torch.device:

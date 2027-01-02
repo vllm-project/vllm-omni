@@ -164,7 +164,9 @@ def test_shared_stage_memory_envelope_preserves_fixed_kv(weight_sharing, role, k
 
 @pytest.mark.parametrize("manager_mode", ["none", "default", "close_error"])
 def test_loader_handles_are_reused_and_detached_before_release(weight_sharing, monkeypatch, mocker, manager_mode):
+    from vllm_omni.diffusion.weight_management.components import using_unified_weights
     from vllm_omni.diffusion.weight_management.startup import is_unified
+    from vllm_omni.diffusion.worker.diffusion_worker import _close_lora_manager
 
     runtime = importlib.import_module(f"{weight_sharing.__name__}.runtime")
     worker = importlib.import_module(f"{weight_sharing.__name__}.worker_session")
@@ -243,6 +245,8 @@ def test_loader_handles_are_reused_and_detached_before_release(weight_sharing, m
             gc=mocker.Mock(),
             get_process_gpu_memory=lambda device: None,
             is_unified=is_unified,
+            using_unified_weights=using_unified_weights,
+            _close_lora_manager=_close_lora_manager,
             _flashinfer_autotune_wanted=mocker.Mock(return_value=False),
             DiffusionLoRAManager=RetainingManager,
             LoRABackend=SimpleNamespace(PEFT="peft"),

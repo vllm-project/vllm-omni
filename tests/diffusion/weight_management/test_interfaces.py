@@ -76,6 +76,7 @@ EXPECTED_PROTOCOLS: dict[type, dict[str, list[str]]] = {
         "allocate": ["self", "layout", "share_plan", "elections"],
     },
     HostStorage: {
+        "logical_view": ["self", "tensor_key"],
         "view": ["self", "tensor_key"],
         "owned_interval": ["self", "tensor_key"],
         "ranges": ["self", "unit"],
@@ -178,6 +179,9 @@ class _FakeHostWeightManager:
 
 
 class _FakeHostStorage:
+    def logical_view(self, tensor_key):
+        return None
+
     def view(self, tensor_key):
         return None
 

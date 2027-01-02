@@ -579,3 +579,15 @@ def stream_pcm_format_from_env(
         except ValueError:
             logger.warning("Invalid %s=%r; using default %d", AUDIO_CHANNELS_ENV, raw_ch, channels)
     return max(sample_rate, 1), max(channels, 1)
+
+
+DIFFUSION_WEIGHT_MEMORY_KEY = "weight_memory"
+DIFFUSION_WORKER_PSS_BYTES = METRIC_PREFIX + "diffusion_worker_pss_bytes"
+DIFFUSION_MACHINE_PSS_BYTES = METRIC_PREFIX + "diffusion_machine_pss_bytes"
+DIFFUSION_HOST_STORAGE_BYTES = METRIC_PREFIX + "diffusion_host_storage_bytes"
+DIFFUSION_HOST_REGISTERED_BYTES = METRIC_PREFIX + "diffusion_host_registered_bytes"
+DIFFUSION_STAGING_BYTES = METRIC_PREFIX + "diffusion_staging_bytes"
+DIFFUSION_DEVICE_SLOT_BYTES = METRIC_PREFIX + "diffusion_device_slot_bytes"
+DIFFUSION_MEMORY_LABELS = (*STAGE_LABELS, "rank")
+DIFFUSION_HOST_KINDS = ("private", "shared", "shard", "checkpoint")
+DIFFUSION_DEVICE_SLOTS = ("ring_rank_local", "ring_allgather", "shard", "overlay")

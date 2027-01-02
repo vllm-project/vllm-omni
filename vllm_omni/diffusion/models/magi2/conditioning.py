@@ -245,7 +245,10 @@ class Magi2Qwen35TextEncoder(nn.Module):
 
         from transformers import Qwen3_5TextModel
 
-        self.text_model = Qwen3_5TextModel.from_pretrained(
+        from vllm_omni.diffusion.model_loader.construct import hf_component
+
+        self.text_model = hf_component(
+            Qwen3_5TextModel.from_pretrained,
             model_path,
             torch_dtype=dtype,
             local_files_only=local_files_only,
@@ -296,7 +299,7 @@ class Magi2Qwen35TextEncoder(nn.Module):
                 embeddings.append(text_features.new_zeros(text_features.shape[-1]))
         return torch.stack(embeddings)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def encode(self, prompt: str) -> torch.Tensor:
         inputs = self._tokenize(prompt)
         device = next(self.text_model.parameters()).device
