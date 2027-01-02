@@ -98,7 +98,7 @@ response = client.chat.completions.create(
     },
 )
 
-img_url = response.choices[0].message.content[0].image_url.url
+img_url = response.choices[0].message.content[0]["image_url"]["url"]
 _, b64_data = img_url.split(",", 1)
 with open("output.png", "wb") as f:
     f.write(base64.b64decode(b64_data))

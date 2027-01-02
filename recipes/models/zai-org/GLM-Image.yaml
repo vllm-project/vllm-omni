@@ -116,7 +116,7 @@ guide: |
       messages=[{"role": "user", "content": "A beautiful landscape painting with mountains and a lake at sunset"}],
   )
 
-  image_url = response.choices[0].message.content[0].image_url.url
+  image_url = response.choices[0].message.content[0]["image_url"]["url"]
   image_data = base64.b64decode(image_url.split(",")[1])
   with open("output.png", "wb") as f:
       f.write(image_data)
@@ -154,7 +154,7 @@ guide: |
       }],
   )
 
-  image_url = response.choices[0].message.content[0].image_url.url
+  image_url = response.choices[0].message.content[0]["image_url"]["url"]
   image_data = base64.b64decode(image_url.split(",")[1])
   with open("output.png", "wb") as f:
       f.write(image_data)
