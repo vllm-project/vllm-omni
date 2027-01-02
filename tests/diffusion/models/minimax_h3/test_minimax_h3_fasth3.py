@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+import vllm_omni.diffusion.models.minimax_h3.fasth3 as fasth3_mod
 from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_mmap_plan
 from vllm_omni.diffusion.models.minimax_h3.fasth3 import (
@@ -23,6 +25,7 @@ from vllm_omni.diffusion.models.minimax_h3.fasth3 import (
 )
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 from vllm_omni.errors import OmniClientError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -427,18 +430,74 @@ def test_a_request_may_not_carry_a_lora_on_a_fused_server(tmp_path):
         _check_request(fusion, _sampling(lora_request=SimpleNamespace(lora_int_id=1)))
 
 
-def test_offload_is_refused_because_it_bypasses_the_fusion(tmp_path):
+def test_model_cpu_offload_keeps_checkpoint_fusion_enabled(tmp_path):
     fusion = _fusion(tmp_path)
-    for flag in ("enable_cpu_offload", "enable_layerwise_offload", "enable_distributed_layerwise_offload"):
-        # A host-weight plan installs the transformer without load_weights(),
-        # so the fusion and its completeness check would both be skipped.
-        with pytest.raises(ValueError, match="cannot be combined with"):
+    od_config = SimpleNamespace(diffusion_offload_config={"mode": "module", "components": ["dit", "text_encoder"]})
+    assert resolve_offload_strategy(od_config) is OffloadStrategy.MODEL_LEVEL
+
+    # Model-level CPU offload is installed after the ordinary checkpoint load,
+    # so FastH3 still fuses every adapter delta and validates completeness.
+    fusion.check_serving_contract(
+        partition="fl2va",
+        od_config=od_config,
+        video_shift=12.0,
+        audio_shift=3.0,
+    )
+
+
+class _UnvalidatedStrategy(str, Enum):
+    FUTURE_OFFLOAD = "future_offload"
+
+
+@pytest.mark.parametrize("requires_vsa", [False, True], ids=["dense", "vsa"])
+@pytest.mark.parametrize("strategy", [*OffloadStrategy, _UnvalidatedStrategy.FUTURE_OFFLOAD])
+def test_offload_contract_enforces_supported_strategy_allowlist(monkeypatch, requires_vsa, strategy, tmp_path):
+    if requires_vsa:
+        sparse = tmp_path / "vsa" / "adapter_model.safetensors"
+        _write_adapter(sparse, tensors={"transformer_blocks.0.attn.to_gate_compress.set_weight": torch.ones((2, 2))})
+        fusion = _load(sparse.parent)
+        od_config = SimpleNamespace(diffusion_attention_backend="FASTVIDEO_VSA")
+        supported = {OffloadStrategy.NONE}
+    else:
+        fusion = _fusion(tmp_path)
+        od_config = SimpleNamespace()
+        supported = {OffloadStrategy.NONE, OffloadStrategy.MODEL_LEVEL}
+
+    monkeypatch.setattr(fasth3_mod, "resolve_offload_strategy", lambda _cfg: strategy)
+
+    if strategy in supported:
+        fusion.check_serving_contract(
+            partition="fl2va",
+            od_config=od_config,
+            video_shift=12.0,
+            audio_shift=3.0,
+        )
+        return
+
+    if requires_vsa and strategy is OffloadStrategy.MODEL_LEVEL:
+        with pytest.raises(ValueError, match="Dense / Data-Free"):
             fusion.check_serving_contract(
                 partition="fl2va",
-                od_config=SimpleNamespace(**{flag: True}),
+                od_config=od_config,
                 video_shift=12.0,
                 audio_shift=3.0,
             )
+        return
+
+    with pytest.raises(ValueError, match=f"cannot be combined with {strategy.value}") as exc_info:
+        fusion.check_serving_contract(
+            partition="fl2va",
+            od_config=od_config,
+            video_shift=12.0,
+            audio_shift=3.0,
+        )
+
+    message = str(exc_info.value)
+    if requires_vsa:
+        assert message.endswith("Serve VSA without offload.")
+        assert "model-level CPU offload" not in message
+    else:
+        assert message.endswith("Use model-level CPU offload or serve it without offload.")
 
 
 def test_adopting_the_contract_refuses_a_vsa_variant_and_ref2va(tmp_path):
