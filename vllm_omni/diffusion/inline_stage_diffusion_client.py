@@ -30,7 +30,11 @@ from vllm_omni.engine.stage_client import StageClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.errors import client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt
-from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID, diffusion_exception_metrics
+from vllm_omni.metrics.utils import (
+    DIFFUSION_METRICS_ONLY_REQUEST_ID,
+    diffusion_exception_metrics,
+    diffusion_scheduler_waiting_metrics,
+)
 from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
@@ -69,6 +73,7 @@ class InlineStageDiffusionClient(StageClientBase):
 
         self._enrich_config()
         self._engine = DiffusionEngine.make_engine(self.od_config)
+        self._engine.set_scheduler_waiting_callback(self._emit_scheduler_waiting_metrics)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inline-diffusion")
 
         self._output_queue: asyncio.Queue[OmniRequestOutput] = asyncio.Queue()
@@ -87,6 +92,15 @@ class InlineStageDiffusionClient(StageClientBase):
             self.stage_id,
             self.replica_id,
             self.od_config.max_num_seqs,
+        )
+
+    def _emit_scheduler_waiting_metrics(self, n_waiting: int) -> None:
+        self._output_queue.put_nowait(
+            OmniRequestOutput(
+                request_id=DIFFUSION_METRICS_ONLY_REQUEST_ID,
+                finished=True,
+                metrics=diffusion_scheduler_waiting_metrics(n_waiting),
+            )
         )
 
     def _enrich_config(self) -> None:
@@ -409,6 +423,7 @@ class InlineStageDiffusionClient(StageClientBase):
                 # Stop the engine first so any control RPC running in the thread
                 # pool can observe shutdown instead of keeping stage teardown
                 # blocked while the executor waits for that RPC.
+                self._engine.set_scheduler_waiting_callback(None)
                 self._engine.close()
             finally:
                 if not self._executor_stopped:

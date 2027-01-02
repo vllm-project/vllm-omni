@@ -334,8 +334,17 @@ async def test_run_loop_exits_when_executor_fails_between_requests(failed_before
     request_port = request_socket.bind_to_random_port("tcp://127.0.0.1")
     response_port = response_socket.bind_to_random_port("tcp://127.0.0.1")
     executor = _FailingExecutor(is_dead=failed_before_loop)
+
+    class _Engine:
+        def __init__(self) -> None:
+            self.executor = executor
+            self.scheduler_waiting_callback: Callable[[int], None] | None = None
+
+        def set_scheduler_waiting_callback(self, callback: Callable[[int], None] | None) -> None:
+            self.scheduler_waiting_callback = callback
+
     stage_proc = StageDiffusionProc.__new__(StageDiffusionProc)
-    stage_proc._engine = type("_Engine", (), {"executor": executor})()
+    stage_proc._engine = _Engine()
     stage_proc._active_tasks = None
     stage_proc._fatal_event = None
     try:
@@ -398,6 +407,41 @@ def proc_control_loop(monkeypatch: pytest.MonkeyPatch):
 
     yield proc, submit, outgoing, request_socket, response_socket, context
     proc._executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_proc_forwards_scheduler_waiting_changes_as_metrics(proc_control_loop):
+    from vllm_omni.metrics import definitions as metric_defs
+
+    proc, submit, outgoing, _request_socket, _response_socket, _context = proc_control_loop
+    task = asyncio.create_task(proc.run_loop("request", "response"))
+    try:
+        for _ in range(100):
+            if proc._engine.set_scheduler_waiting_callback.call_args is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert proc._engine.set_scheduler_waiting_callback.call_args is not None
+        callback = proc._engine.set_scheduler_waiting_callback.call_args.args[0]
+
+        callback(2)
+        callback(3)
+        assert await asyncio.wait_for(outgoing.get(), 1) == {
+            "type": "metrics",
+            "metrics": {metric_defs.DIFFUSION_SCHEDULER_WAITING_KEY: 3},
+        }
+        callback(0)
+        assert await asyncio.wait_for(outgoing.get(), 1) == {
+            "type": "metrics",
+            "metrics": {metric_defs.DIFFUSION_SCHEDULER_WAITING_KEY: 0},
+        }
+
+        submit({"type": "shutdown"})
+        await asyncio.wait_for(task, 1)
+        proc._engine.set_scheduler_waiting_callback.assert_called_with(None)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

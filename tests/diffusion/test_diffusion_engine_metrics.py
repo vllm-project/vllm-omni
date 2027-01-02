@@ -10,9 +10,13 @@ layout and should be updated whenever the inspected helper code is refactored.
 from __future__ import annotations
 
 import ast
+import asyncio
 import os
+import threading
 
 import pytest
+
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -163,6 +167,27 @@ class TestMetricKeys:
         step_streaming_source = _get_function_source(source, "DiffusionEngine", "step_streaming")
         assert "diffusion_scheduler_waiting_metrics(" in step_streaming_source
         assert "_scheduler_num_waiting_reqs" in step_streaming_source
+
+    @pytest.mark.asyncio
+    async def test_scheduler_waiting_callback_emits_only_count_changes(self) -> None:
+        engine = object.__new__(DiffusionEngine)
+        engine.main_loop = asyncio.get_running_loop()
+        engine._scheduler_num_waiting_reqs = 0
+        engine._scheduler_waiting_callback = None
+        updates: list[int] = []
+        engine.set_scheduler_waiting_callback(updates.append)
+
+        def update_counts() -> None:
+            engine._update_scheduler_waiting(2)
+            engine._update_scheduler_waiting(2)
+            engine._update_scheduler_waiting(-1)
+
+        worker = threading.Thread(target=update_counts)
+        worker.start()
+        await asyncio.to_thread(worker.join)
+        await asyncio.sleep(0)
+
+        assert updates == [2, 0]
 
     def test_step_streaming_preserves_snapshot_on_postprocess_error(self) -> None:
         source = _read_source(_ENGINE_PATH)

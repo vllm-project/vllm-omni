@@ -40,8 +40,8 @@ def _make_omni_base_with_mock_prom(mocker):
     from vllm_omni.entrypoints.omni_base import OmniBase
 
     obj = object.__new__(OmniBase)
+    obj._initialize_output_state()
     obj.prom_metrics = mocker.Mock(spec=OmniPrometheusMetrics)
-    obj.request_states = {}
     obj.log_stats = True
     return obj, obj.prom_metrics
 

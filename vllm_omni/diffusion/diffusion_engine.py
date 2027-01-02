@@ -282,6 +282,8 @@ class DiffusionEngine:
     # Disabled until runtime initialization resolves the pipeline capability.
     _request_cancellations: RequestCancellationRegistry | None = None
     _streaming_playback: dict[str, _StreamingPlayback] | None = None
+    _scheduler_waiting_callback: Callable[[int], None] | None = None
+    _scheduler_num_waiting_reqs: int = 0
 
     def __init__(
         self,
@@ -520,9 +522,22 @@ class DiffusionEngine:
         self._scheduling_paused = False
         self._streaming_playback = {}
         self._request_chunk_states: dict[str, RequestStreamState] = {}
-        # Copied onto the existing output metrics payload so queue monitoring
-        # reuses the normal diffusion result path without additional IPC.
-        self._scheduler_num_waiting_reqs = 0
+
+    def set_scheduler_waiting_callback(self, callback: Callable[[int], None] | None) -> None:
+        """Register a callback for scheduler waiting-count changes."""
+        self._scheduler_waiting_callback = callback
+
+    def _update_scheduler_waiting(self, n_waiting: int) -> None:
+        n_waiting = max(int(n_waiting), 0)
+        if n_waiting == self._scheduler_num_waiting_reqs:
+            return
+        self._scheduler_num_waiting_reqs = n_waiting
+        callback = self._scheduler_waiting_callback
+        if callback is None:
+            return
+        loop = self.main_loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(callback, n_waiting)
 
     def _init_execute_fn(self) -> None:
         if self.execution_mode == DiffusionExecutionMode.STEP_BATCH:
@@ -818,7 +833,7 @@ class DiffusionEngine:
                 except Exception as exc:
                     self._fail_engine(exc)
                     return
-                self._scheduler_num_waiting_reqs = max(int(sched_output.num_waiting_reqs), 0)
+                self._update_scheduler_waiting(sched_output.num_waiting_reqs)
 
             self._emit_request_started_outputs(sched_output)
 
@@ -1769,6 +1784,7 @@ class DiffusionEngine:
                 )
             self._out_streams[request_id] = queue
             self._init_request_stream(request, request_id)
+            self._update_scheduler_waiting(self.scheduler.num_waiting_requests())
             self._cv.notify_all()
 
         return request_id
@@ -2552,6 +2568,7 @@ class DiffusionEngine:
                 self._streaming_playback.pop(request_id, None)
             if self.scheduler.get_request_state(request_id) is not None:
                 self.scheduler.finish_requests(request_id, DiffusionRequestStatus.FINISHED_ABORTED)
+        self._update_scheduler_waiting(self.scheduler.num_waiting_requests())
         if getattr(self, "execution_mode", None) == DiffusionExecutionMode.STEP_BATCH and request_ids:
             # Abort processing is serialized with execution. There may never be
             # another scheduler wave to deliver finished_req_ids to the runner.

@@ -64,7 +64,7 @@ There are five independent paths for metric collection.
 
 `OmniPrometheusMetrics` registers the Gauge / Counter / Histogram collectors at import time. It is instantiated once per entrypoint, labeled with the model name. The entrypoint calls its methods as requests progress:
 
-- `set_running(n)` / `set_waiting(n)` — updated after each request completes. The running count comes from `OmniRequestCounter`, a simple counter incremented/decremented by the Orchestrator as it tracks requests. Waiting is derived as `total - running`.
+- `set_running(n)` / `set_waiting(n)` — refreshed on request activity and whenever a stage scheduler's waiting count changes. The running count comes from `OmniRequestCounter`, a simple counter incremented/decremented by the Orchestrator as it tracks requests. Waiting includes requests in the Orchestrator queue and stage-engine queues. Each entrypoint serializes snapshot reads and both gauge writes across frontend activity and the orchestrator waiting-count callback. The callback reads the frontend request count inside that critical section.
 - `request_succeeded(e2e_seconds, finished_reason="stop")` — recorded when a request finishes at the final stage. `finished_reason` is extracted from `engine_outputs.outputs[0].finish_reason` (vLLM `CompletionOutput` convention) and increments `vllm_omni:requests_success_total{finished_reason}`.
 - `request_failed()` — recorded by the cleanup path when a request exits without natural completion. Internally maps to `finished_reason="abort"` on the existing completion Counter.
 - `inc_requests_failed(reason)` — increments the dedicated failure-attribution Counter once per request. Reasons are normalized to the bounded set `client_abort`, `client_disconnect`, `stage_error`, and `unknown`.
@@ -76,7 +76,7 @@ Image and diffusion metrics use two cooperating collectors. `OmniPrometheusMetri
 - `stage_gen_time_s`, `stage_in_queue_s`, image workload, inference-step, and per-stage peak-memory values are emitted from `StageRequestStats` when a stage finishes. `image_pixels` and `image_count_total` are restricted to image outputs; `num_inference_steps` is restricted to diffusion stages.
 - Diffusion engine timings are accumulated per request by `OrchestratorAggregator.accumulate_diffusion_metrics`. Engine-side millisecond values are converted to seconds before `observe_modality_at_finalize(...)` dispatches the per-replica Histogram observations.
 - `request_queue_wait_s` is emitted once at final request completion from `pipeline_timings["queue_wait_ms"]`. That value is the orchestrator admission hop plus the sum of diffusion `stage_in_queue_s` across finished stages. Do not add `request_queue_wait_s` and `stage_in_queue_s`. `stage_gen_time_s` and `stage_*_gen_ms` exclude that admission wait. A sample is emitted when the orchestrator recorded `queue_wait_ms`, or when any finished diffusion stage reported `scheduler_queue_wait_ms` (that wait is then stored as `queue_wait_ms` even if the orchestrator hop was absent). A present value of `0` is a valid observation. If neither source is present, no sample is emitted.
-- `stage_waiting_requests` is the sum of the latest scheduler snapshots for all live replicas in a stage. AR snapshots arrive through `SchedulerStats`; diffusion snapshots ride normal diffusion output metrics. A dead replica's snapshot is removed. Because this deliberately reuses existing message paths, the gauge can retain its last value while a replica produces no output.
+- `stage_waiting_requests` is the sum of the latest scheduler snapshots for all live replicas in a stage. AR snapshots arrive through `SchedulerStats`; diffusion snapshots arrive through normal outputs and metrics-only updates when the scheduler count changes. A dead replica's snapshot is removed.
 - `kv_wait_s` measures the AR scheduler interval from entering the KV-transfer-free wait state until extraction acknowledgement. The sample is carried to the Orchestrator through the existing engine output and labeled by connector type. Abort/error/removal paths discard incomplete timers rather than emitting partial waits.
 
 Zero and missing values have different meanings. Valid zero-duration queue observations are recorded, while unavailable optional measurements are omitted instead of being exported as synthetic zeroes. `peak_memory_mb`, `diffusion_forward_s`, `diffusion_kv_load_s`, `vae_decode_s`, and `kv_wait_s` therefore appear only when their data source is active.
@@ -202,7 +202,7 @@ second.
 | Metric | Type | Labels | Description |
 | -------- | ------ | -------- | ------------- |
 | `vllm_omni:num_requests_running` | Gauge | `model_name` | Requests currently executing across all stages |
-| `vllm_omni:num_requests_waiting` | Gauge | `model_name` | Requests queued but not yet scheduled |
+| `vllm_omni:num_requests_waiting` | Gauge | `model_name` | Requests queued in the Orchestrator or a stage engine |
 | `vllm_omni:requests_success_total` | Counter | `model_name`, `finished_reason` | Total requests by completion reason ({stop, length, abort, ...}); aborts cover client-disconnect / cancellation paths in addition to upstream `FinishReason.ABORT` |
 | `vllm_omni:e2e_request_latency_s` | Histogram | `model_name` | Pipeline-global end-to-end latency in seconds |
 

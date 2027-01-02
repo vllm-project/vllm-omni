@@ -2127,7 +2127,7 @@ class OrchestratorBase:
         frontend so engine-queued requests show as waiting, not running."""
         counter = self._engines_waiting_counter
         if counter is not None:
-            counter.value = sum(self._stage_replica_waiting.values())
+            counter.set(sum(self._stage_replica_waiting.values()))
 
     def _set_stage_waiting_total(self, stage_id: int) -> None:
         if self._prom_metrics is None:

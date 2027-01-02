@@ -66,6 +66,20 @@ def test_inline_client_implements_shared_prompt_hook_protocol(client):
     assert client.prompt_expand_func is None
 
 
+def test_inline_client_forwards_scheduler_waiting_updates_as_metrics_only(client, mock_engine):
+    from vllm_omni.metrics import definitions as metric_defs
+    from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
+
+    mock_engine.set_scheduler_waiting_callback.assert_called_once_with(client._emit_scheduler_waiting_metrics)
+
+    client._emit_scheduler_waiting_metrics(2)
+
+    output = client.get_diffusion_output_nowait()
+    assert output is not None
+    assert output.request_id == DIFFUSION_METRICS_ONLY_REQUEST_ID
+    assert output.metrics == {metric_defs.DIFFUSION_SCHEDULER_WAITING_KEY: 2}
+
+
 @pytest.mark.asyncio
 async def test_inline_dispatch_request_success(client, mock_engine):
     mock_result = OmniRequestOutput.from_diffusion(request_id="req-1", images=[MagicMock()])
@@ -340,6 +354,7 @@ def test_inline_shutdown(client, mock_engine):
     client.shutdown()
 
     assert client._shutting_down
+    mock_engine.set_scheduler_waiting_callback.assert_called_with(None)
     mock_engine.close.assert_called_once()
 
 

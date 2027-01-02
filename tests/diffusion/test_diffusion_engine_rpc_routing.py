@@ -1006,6 +1006,58 @@ async def _wait_until(predicate, timeout: float = 3.0) -> None:
 
 
 @pytest.mark.asyncio
+async def test_waiting_metrics_update_while_executor_is_running() -> None:
+    engine = _make_engine_with_loop(asyncio.get_running_loop())
+    updates: asyncio.Queue[int] = asyncio.Queue()
+    engine._scheduler_num_waiting_reqs = 0
+    engine._scheduler_waiting_callback = updates.put_nowait
+    gate = engine.executor.gates["A"] = threading.Event()
+    requests: list[asyncio.Task] = []
+    try:
+        requests.append(_submit(engine, "A"))
+        await _wait_until(lambda: _executed(engine) == [("A", "v1")])
+        while not updates.empty():
+            updates.get_nowait()
+
+        requests.append(_submit(engine, "B"))
+        assert await asyncio.wait_for(updates.get(), 1.0) == 1
+        assert engine.scheduler.num_waiting_requests() == 1
+        assert not requests[0].done()
+        assert not gate.is_set()
+
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(*requests), 3.0)
+        assert await asyncio.wait_for(updates.get(), 1.0) == 0
+    finally:
+        _stop_engine(engine)
+        for request in requests:
+            request.cancel()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_aborting_last_waiting_request_clears_metrics_while_paused() -> None:
+    engine = _make_engine_with_loop(asyncio.get_running_loop())
+    updates: asyncio.Queue[int] = asyncio.Queue()
+    engine.set_scheduler_waiting_callback(updates.put_nowait)
+    request: asyncio.Task | None = None
+    try:
+        await _pause(engine)
+        request = _submit(engine, "queued")
+        assert await asyncio.wait_for(updates.get(), 1.0) == 1
+
+        engine.abort("queued")
+        assert await asyncio.wait_for(updates.get(), 1.0) == 0
+        assert (await asyncio.wait_for(request, 3.0)).aborted
+        assert _executed(engine) == []
+    finally:
+        _stop_engine(engine)
+        if request is not None:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_keep_pause_retains_waiting_request_and_serves_control_rpcs():
     loop = asyncio.get_running_loop()
     engine = _make_engine_with_loop(loop)

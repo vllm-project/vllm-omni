@@ -747,6 +747,7 @@ def test_paged_abort_clears_worker_rows_before_scheduler_free() -> None:
     engine.scheduler = SimpleNamespace(
         get_request_state=lambda _request_id: None,
         finish_requests=Mock(side_effect=AssertionError("unknown request must not be logically freed")),
+        num_waiting_requests=lambda: 0,
     )
 
     engine._abort_requests(["req-idle", "req-idle"])

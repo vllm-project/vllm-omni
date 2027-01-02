@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import weakref
 from collections.abc import Mapping, Sequence
@@ -236,6 +237,16 @@ class OmniBase(PDDisaggregationMixin):
             watermark_config=watermark_config,
             **kwargs,
         )
+        waiting_counter = getattr(self.engine, "_engines_waiting_counter", None)
+        if waiting_counter is not None:
+            owner_ref = weakref.ref(self)
+
+            def _refresh_request_gauges(_value: int) -> None:
+                owner = owner_ref()
+                if owner is not None:
+                    owner._publish_request_gauges()
+
+            waiting_counter.set_change_callback(_refresh_request_gauges)
         self._shutdown_called = False
         self._weak_finalizer = weakref.finalize(self, _weak_shutdown_engine, self.engine)
         et = time.time()
@@ -280,6 +291,7 @@ class OmniBase(PDDisaggregationMixin):
         """Bookkeeping shared by generation and session-only frontends."""
         self.__dict__["_name"] = self.__class__.__name__
         self.request_states: dict[str, ClientRequestState] = {}
+        self._request_gauges_lock = threading.Lock()
 
     def _create_engine(self, **engine_kwargs: Any) -> OmniEngineBase:
         """Construct this entrypoint's engine (``AsyncOmniEngine`` for turn-based use)."""
@@ -440,25 +452,29 @@ class OmniBase(PDDisaggregationMixin):
         prom.request_failed()
         prom.inc_requests_failed(normalize_failure_reason(reason))
 
-    def _publish_request_gauges(self, total: int) -> None:
+    def _publish_request_gauges(self, total: int | None = None) -> None:
         """Publish num_requests_running / num_requests_waiting for ``total`` in-flight requests.
 
         ``_running_counter`` counts requests from the moment the orchestrator
         dispatches them to a stage engine, which includes requests still queued
         inside a stage scheduler. The orchestrator reports those via
-        ``_engines_waiting_counter``.
+        ``_engines_waiting_counter``. When ``total`` is omitted, read the
+        frontend request count inside the publication lock.
         """
         prom = getattr(self, "prom_metrics", None)
         if prom is None:
             return
-        engine = getattr(self, "engine", None)
-        counter = getattr(engine, "_running_counter", None)
-        waiting_counter = getattr(engine, "_engines_waiting_counter", None)
-        dispatched = counter.value if counter is not None else total
-        in_engine_waiting = waiting_counter.value if waiting_counter is not None else 0
-        in_engine_waiting = min(max(0, in_engine_waiting), dispatched)
-        prom.set_running(max(0, dispatched - in_engine_waiting))
-        prom.set_waiting(max(0, total - dispatched) + in_engine_waiting)
+        with self._request_gauges_lock:
+            if total is None:
+                total = len(self.request_states)
+            engine = getattr(self, "engine", None)
+            counter = getattr(engine, "_running_counter", None)
+            waiting_counter = getattr(engine, "_engines_waiting_counter", None)
+            dispatched = counter.value if counter is not None else total
+            in_engine_waiting = waiting_counter.value if waiting_counter is not None else 0
+            in_engine_waiting = min(max(0, in_engine_waiting), dispatched)
+            prom.set_running(max(0, dispatched - in_engine_waiting))
+            prom.set_waiting(max(0, total - dispatched) + in_engine_waiting)
 
     def _log_summary_and_cleanup(self, request_id: str, reason: str = "stage_error") -> None:
         req_state = self.request_states.get(request_id)
