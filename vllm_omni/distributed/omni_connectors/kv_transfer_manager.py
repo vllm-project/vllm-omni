@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import asdict, dataclass
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import torch
@@ -20,6 +20,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import KVPrefetchJob
 from vllm_omni.platforms import current_omni_platform
 
+from .connectors.base import PermanentTransferError
 from .factory import OmniConnectorFactory
 from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec
 from .utils.env import expand_env_int
@@ -50,8 +51,16 @@ logger = init_logger(__name__)
 LayerKV: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
+def _requires_shm_backend(c_type: str | None, c_extra: dict[str, Any]) -> bool:
+    return c_type == "SharedMemoryConnector" and c_extra.get("shm_backend", "python") != "python"
+
+
 class KVPrefetchConsumeError(RuntimeError):
     """Payload consumed from connector but post-get processing failed — sync retry impossible."""
+
+
+class _NativeKVFrameError(KVPrefetchConsumeError):
+    """A native SHM read consumed at least one key without yielding usable KV."""
 
 
 class ReceiveRole(enum.Enum):
@@ -367,6 +376,13 @@ class OmniKVTransferManager:
     def __init__(self, config: OmniKVCacheConfig, *, async_prefetch: bool = False):
         self.config = config
         self._connector: OmniConnectorBase | Literal[False] | None = None
+        cfg = config.connector_config
+        if cfg and cfg.get("shm_backend") == "rust" and cfg.get("type") != "SharedMemoryConnector":
+            raise ValueError("shm_backend='rust' requires SharedMemoryConnector")
+        if cfg and _requires_shm_backend(cfg.get("type"), cfg):
+            native = current_omni_platform.get_shared_memory_connector_cls()._load_shm_backend(cfg)
+            if not all(callable(getattr(native, name, None)) for name in ("kv_pack", "kv_unpack")):
+                raise RuntimeError("The _omni_connector extension lacks KV support")
 
         # Pre-calculate send stages (from_stage, to_stage)
         self.send_stages = (
@@ -424,11 +440,13 @@ class OmniKVTransferManager:
 
         self._topo_config: _TransferTopoConfig | None = None
 
-        if config.need_send_cache and config.connector_config:
+        if config.need_send_cache and cfg:
             try:
                 _ = self.connector
                 logger.info("Sender connector eagerly initialized")
             except Exception as e:
+                if _requires_shm_backend(cfg.get("type"), cfg):
+                    raise
                 logger.warning("Failed to eagerly initialize sender connector: %s", e)
 
     @property
@@ -543,8 +561,8 @@ class OmniKVTransferManager:
         if self._connector is None:
             cfg = self.config.connector_config
             if cfg and (c_type := cfg.get("type")):
+                c_extra = {k: v for k, v in cfg.items() if k != "type"}
                 try:
-                    c_extra = {k: v for k, v in cfg.items() if k != "type"}
                     if c_type == "SharedMemoryConnector" and self.config.stage_id is not None:
                         c_extra.setdefault("stage_id", self.config.stage_id)
                     if c_type in TRANSFER_ENGINE_CONNECTOR_NAMES:
@@ -593,12 +611,25 @@ class OmniKVTransferManager:
                     )
                     self._connector = OmniConnectorFactory.create_connector(ConnectorSpec(name=c_type, extra=c_extra))
                 except Exception:
+                    if _requires_shm_backend(c_type, c_extra):
+                        raise
                     logger.exception("Failed to initialize OmniConnector")
                     self._connector = False
 
         return self._connector if self._connector else None
 
     get_connector = property(lambda self: self.connector)
+
+    def _native_shm(self) -> ModuleType | None:
+        cfg = self.config.connector_config or {}
+        if cfg.get("type") != "SharedMemoryConnector" or cfg.get("shm_backend") != "rust":
+            return None
+        from .connectors.shm_connector import SharedMemoryConnector
+
+        connector = self.connector
+        if type(connector) is not SharedMemoryConnector or connector._rust is None or connector.supports_raw_data:
+            raise RuntimeError("Expected the native SharedMemoryConnector")
+        return connector._rust
 
     def _build_topo_config(self) -> _TransferTopoConfig:
         """Build the parallel topology snapshot (called once at init)."""
@@ -762,6 +793,9 @@ class OmniKVTransferManager:
 
     def _serialize_transfer_payload(self, kv_data: KVCacheTransferData) -> torch.Tensor | bytes | dict[str, Any]:
         """Serialize KV transfer data using the connector's fastest supported path."""
+        if (native := self._native_shm()) is not None:
+            descriptors, chunks, _, _ = kv_data._build_tensors_desc(cpu=False)
+            return native.kv_pack(kv_data._build_header_bytes(descriptors), descriptors, chunks)
         if getattr(self.connector, "supports_raw_data", False):
             try:
                 return kv_data.to_gpu_tensor()
@@ -1459,6 +1493,9 @@ class OmniKVTransferManager:
         )
         pending_pairs = list(recv_key_pairs)
         received_payloads: dict[str, tuple[dict[str, Any], int]] = {}
+        native = self._native_shm()
+        claimed_key: str | None = None
+        failure: tuple[str, Exception] | None = None
         deferred_memory: list[Any] = []
 
         # Per-call sender_info takes precedence over instance fields.
@@ -1495,16 +1532,25 @@ class OmniKVTransferManager:
                         )
                         return None, 0
 
-                    result = self.connector.get(
-                        from_stage=from_stage,
-                        to_stage=to_stage,
-                        get_key=get_key,
-                        metadata=rank_metadata,
-                    )
+                    try:
+                        result = self.connector.get(
+                            from_stage=from_stage,
+                            to_stage=to_stage,
+                            get_key=get_key,
+                            metadata=rank_metadata,
+                        )
+                    except PermanentTransferError as exc:
+                        if native is None:
+                            raise
+                        claimed_key = get_key
+                        failure = failure or (get_key, exc)
+                        continue
                     if not result:
                         continue
 
                     raw_data, size = result
+                    if native is not None:
+                        claimed_key = get_key
 
                     if hasattr(raw_data, "tensor") and hasattr(raw_data, "release"):
                         try:
@@ -1520,7 +1566,18 @@ class OmniKVTransferManager:
                             raw_data.release()
                             return None, 0
                     elif isinstance(raw_data, (bytes, bytearray)):
-                        data = KVCacheTransferData.from_bytes(raw_data)
+                        try:
+                            if native is None:
+                                data = KVCacheTransferData.from_bytes(raw_data)
+                            else:
+                                frame = bytes(raw_data)
+                                header, _ = KVCacheTransferData._load_header_from_memoryview(memoryview(frame))
+                                data = native.kv_unpack(frame, header, _SAFE_TORCH_DTYPES)
+                        except Exception as exc:
+                            if native is None:
+                                raise
+                            failure = failure or (get_key, exc)
+                            continue
                     elif isinstance(raw_data, torch.Tensor) and raw_data.dtype == torch.uint8 and raw_data.dim() == 1:
                         if getattr(raw_data.device, "type", "cpu") != "cpu":
                             data = KVCacheTransferData.from_bytes_device(raw_data)
@@ -1532,6 +1589,9 @@ class OmniKVTransferManager:
                     received_payloads[get_key] = (data, size)
                     pending_pairs.remove((get_key, from_rank))
 
+                if failure is not None:
+                    key, cause = failure
+                    raise _NativeKVFrameError(f"Failed to read consumed KV key {key}") from cause
                 if not pending_pairs and received_payloads:
                     elapsed = time.time() - start_time
                     link_ms = (time.perf_counter() - link_start) * 1000
@@ -1544,6 +1604,8 @@ class OmniKVTransferManager:
                     else:
                         payload = merge_received_rank_shards(ordered_payloads, merger=self.kv_payload_merger)
                     payload = slice_received_rank_shard(payload, topo, slicer=self.kv_payload_slicer)
+                    if claimed_key is not None and (not isinstance(payload, dict) or "layer_blocks" not in payload):
+                        raise _NativeKVFrameError(f"No KV payload after consuming {claimed_key}")
 
                     needs_clone = bool(deferred_memory)
                     try:
@@ -1562,6 +1624,8 @@ class OmniKVTransferManager:
                                     elif needs_clone:
                                         cache_list[i] = tensor.clone()
                     except Exception as exc:
+                        if claimed_key is not None:
+                            raise _NativeKVFrameError(f"Failed KV placement after consuming {claimed_key}") from exc
                         logger.exception("Failed to detach/move KV cache tensors for %s", request_id)
                         raise KVPrefetchConsumeError(
                             f"Post-get processing failed for {request_id} (payload already consumed)"
@@ -1578,6 +1642,8 @@ class OmniKVTransferManager:
                     return payload, total_size
 
                 if time.time() - start_time > timeout:
+                    if claimed_key is not None:
+                        raise _NativeKVFrameError(f"{len(pending_pairs)} KV keys missing after consuming {claimed_key}")
                     logger.error(f"Timeout waiting for KV cache for request {request_id} after {timeout}s")
                     return None, 0
 
@@ -1586,7 +1652,9 @@ class OmniKVTransferManager:
 
         except KVPrefetchConsumeError:
             raise
-        except Exception:
+        except Exception as exc:
+            if claimed_key is not None:
+                raise _NativeKVFrameError(f"Failed to assemble KV after consuming {claimed_key}") from exc
             logger.exception("Error receiving KV cache for %s", request_id)
             return None, 0
         finally:
@@ -1641,7 +1709,11 @@ class OmniKVTransferManager:
             logger.warning("Request has no ID, cannot receive KV cache")
             return False
 
-        data, size = self.receive_kv_cache_for_request(request_id, target_device)
+        try:
+            data, size = self.receive_kv_cache_for_request(request_id, target_device)
+        except _NativeKVFrameError:
+            logger.exception("Failed to receive KV for request %s", request_id)
+            return False
         if data:
             self.apply_kv_cache_to_request(req, data)
             return True
@@ -1716,11 +1788,16 @@ class OmniKVTransferManager:
         # shared deadline: missing samples cost one receive timeout, not one each.
         deadline = time.time() + self.config.recv_timeout
         for index in range(num_samples):
-            data, _ = self.receive_kv_cache_for_request(
-                per_sample_kv_request_id(request_id, index),
-                target_device,
-                timeout=max(0.0, deadline - time.time()),
-            )
+            try:
+                data, _ = self.receive_kv_cache_for_request(
+                    per_sample_kv_request_id(request_id, index),
+                    target_device,
+                    timeout=max(0.0, deadline - time.time()),
+                )
+            except _NativeKVFrameError:
+                logger.exception("Failed to receive KV for sample %s of request %s", index, request_id)
+                missing.append(index)
+                continue
             if not data or "layer_blocks" not in data:
                 missing.append(index)
                 continue
