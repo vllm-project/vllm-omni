@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 from cache_dit import ForwardPattern
 from torch import nn
 
@@ -15,6 +16,9 @@ from vllm_omni.diffusion.models.hidream_o1_image.hidream_o1_image_transformer im
 from vllm_omni.diffusion.models.hidream_o1_image.pipeline_hidream_o1_image import (
     HiDreamO1ImagePipeline,
 )
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -65,3 +69,54 @@ def test_cache_dit_targets_the_decoder_module_that_owns_layers():
         num_inference_steps=50,
         verbose=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("guidance_scale", "enable_separate_cfg"),
+    [
+        pytest.param(5.0, True, id="cfg"),
+        pytest.param(1.0, False, id="no-cfg"),
+    ],
+)
+def test_each_request_sets_cache_dit_separate_cfg(guidance_scale: float, enable_separate_cfg: bool):
+    text_model = _empty_text_model()
+    decoder = nn.Module()
+    decoder.language_model = text_model
+    model = nn.Module()
+    model.model = decoder
+    pipeline = HiDreamO1ImagePipeline.__new__(HiDreamO1ImagePipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.model = model
+    pipeline.dtype = torch.bfloat16
+    pipeline.device = torch.device("cpu")
+    pipeline._build_and_validate_sample = lambda prompt, *args: prompt
+
+    class StopBeforeDenoisingError(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise StopBeforeDenoisingError
+
+    pipeline._prepare_noise_and_patchify = stop
+    request = DiffusionRequestBatch(
+        requests=[
+            OmniDiffusionRequest(
+                prompt="a cat",
+                sampling_params=OmniDiffusionSamplingParams(
+                    height=2048, width=2048, num_inference_steps=2, guidance_scale=guidance_scale, seed=0
+                ),
+                request_id="request-0",
+            )
+        ]
+    )
+
+    with (
+        patch("vllm_omni.diffusion.cache.cachedit.backend.BlockAdapter.is_cached", return_value=True),
+        patch("vllm_omni.diffusion.cache.cachedit.backend.cache_dit.refresh_context") as refresh_context,
+        pytest.raises(StopBeforeDenoisingError),
+    ):
+        pipeline.forward(request)
+
+    refresh_context.assert_called_once()
+    assert refresh_context.call_args.args == (text_model,)
+    assert refresh_context.call_args.kwargs["cache_config"].enable_separate_cfg is enable_separate_cfg
