@@ -356,7 +356,7 @@ def test_rf_model_kernel_policy(monkeypatch, env, global_mode, compiling, expect
     assert model._use_npu_kernels(x) is expected
 
 
-@pytest.mark.parametrize("precision,a5", [("bf16", False), ("mix", True)])
+@pytest.mark.parametrize("precision,a5", [("bf16", False), ("mix", True), ("mxfp4", True)])
 def test_rf_requires_compatible_backend_and_topology(monkeypatch, precision, a5):
     from vllm_omni.diffusion.models.magi2 import pipeline
     from vllm_omni.platforms import npu

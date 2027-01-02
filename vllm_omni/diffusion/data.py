@@ -2776,12 +2776,14 @@ class RainFusionPrecision(str, Enum):
     ``fp8``: BSA FP8 path - Hadamard rotation then full FP8 block quantization
         of Q/K/V before the BSA kernel.
     ``mix``: EagleQBSA mixed precision - Q/K per-block INT8 + V per-channel FP8.
+    ``mxfp4``: grouped EagleQBSA with MXFP4 Q/K/V and an FP32 log normalizer.
     """
 
     BF16 = "bf16"
     FP16 = "fp16"
     FP8 = "fp8"
     MIX = "mix"
+    MXFP4 = "mxfp4"
     MXFP8 = "mxfp8"
 
 
@@ -2824,7 +2826,7 @@ class BlockSparseSpec:
     ``skip_layers`` exempts individual DiT blocks by index (for example, "0-3,38").
     ``precision`` selects the kernel precision mode (see ``RainFusionPrecision``).
     Leave ``sparse_type`` unset for the consuming backend's default (rf_v2 for
-    BF16 RainFusion and rf_v3 for MAGI-2 mixed precision).
+    BF16 RainFusion and rf_v3 for quantized MAGI-2 attention).
     """
 
     sparsity: float | None = _BLOCK_SPARSE_UNSET

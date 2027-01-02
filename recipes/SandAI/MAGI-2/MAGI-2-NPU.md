@@ -19,6 +19,18 @@ These combinations still need end-to-end validation. Start with the
 [asynchronous text request](MAGI-2-requests.md#text) and
 [download the result](MAGI-2-requests.md#poll-and-download).
 
+### Optional MXFP4 attention for Magi2VideoPipeline
+
+For MXFP4 attention on Ascend 950, use the following option with the BF16
+checkpoint. This changes Q/K/V attention precision independently of the
+expert and projection weights. Install matching MindIE-SD components with
+Eagle MXFP4 grouped attention and FP32 LSE support. The startup probe
+rejects incompatible builds.
+
+```bash
+--diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"precision":"mxfp4","sparsity":0.8}}}'
+```
+
 ## Builds with Magi2BasePipeline
 
 The rest of this guide applies to [MAGI-2](https://huggingface.co/sand-ai/MAGI-2)

@@ -160,8 +160,14 @@ as a contiguous batch-by-KV-head tensor with identical values.
 Unsupported metadata must not silently switch a quantized call to SDPA.
 See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
 
-MAGI-2 selects RF-v2 for BF16 by default and RF-v3 for mixed precision.
-It uses mode 0 for BF16 and mode 6 for mixed precision with external sinks.
+MAGI-2 defaults to RF-v2 mode 0 for BF16 on Ascend A2/A3. On Ascend 950
+it selects RF-v3 mode 6 for `mix` or mode 4 for `mxfp4`. Both quantized
+paths retain local KV heads and use the FP32 log normalizer returned by
+the same kernel for the external sink. The MXFP4 startup probe accounts
+for the kernel's rounded softmax weights. For each zero logit, EQBSA
+rounds the shifted exponential `exp(half(1.96))` to the FP4 value 6.
+For `N` visible keys, the probe expects `log(N * 6) - half(1.96)`.
+The model consumes the returned log normalizer unchanged.
 Generic RainFusion retains its existing precision defaults.
 MAGI-2 uses the standard self-attention config and keeps its THD
 custom kernel, distributed execution and sink normalization. With RainFusion
