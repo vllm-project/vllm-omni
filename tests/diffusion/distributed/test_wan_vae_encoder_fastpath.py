@@ -204,6 +204,29 @@ def test_tiled_encoder_preserves_reference_blending():
 
 
 @torch.no_grad()
+@pytest.mark.parametrize(("dtype", "tolerance"), [(torch.float32, 1e-6), (torch.bfloat16, 0.0)])
+@pytest.mark.parametrize("tiled", [False, True])
+def test_encode_of_clip_prefix_matches_prefix_of_full_encode(tiled, dtype, tolerance):
+    ref, fast = pair(dtype)
+    install_wan_vae_encoder_fastpath(fast)
+    x = (torch.rand(1, 3, 17, 32, 64) * 2 - 1).to(dtype)
+    for vae in (ref, fast):
+        if tiled:
+            vae.enable_tiling(
+                tile_sample_min_height=32,
+                tile_sample_min_width=32,
+                tile_sample_stride_height=16,
+                tile_sample_stride_width=16,
+            )
+        full = vae.encode(x).latent_dist.mode()
+        assert full.shape[2] == 5
+        for last in range(4):
+            prefix = vae.encode(x[:, :, : 4 * last + 1]).latent_dist.mode()
+            torch.testing.assert_close(prefix, full[:, :, : last + 1], rtol=0, atol=tolerance)
+        assert not torch.equal(full[:, :, :1], full[:, :, 1:2])
+
+
+@torch.no_grad()
 def test_downsample_first_chunk_and_history(monkeypatch):
     module = WanResample(8, "downsample3d").eval()
     calls = []
