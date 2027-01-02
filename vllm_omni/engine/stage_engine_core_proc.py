@@ -39,6 +39,7 @@ from vllm_omni.distributed.omni_coordinator import create_stage_coord_client
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_init_utils import (
+    adapt_request_input_ready,
     maybe_apply_cfg_scheduler_patches,
     set_death_signal,
 )
@@ -184,10 +185,16 @@ class StageEngineCoreProc(EngineCoreProc):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model = getattr(getattr(worker, "model_runner", None), "model", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
-            input_ready = getattr(model, "input_ready", None)
-            if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
-                self.scheduler.input_ready = input_ready
-                self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
+            ready_hook = adapt_request_input_ready(
+                getattr(model, "input_ready", None),
+                getattr(model, "request_input_ready", None),
+            )
+            if ready_hook is not None and hasattr(self.scheduler, "request_input_ready"):
+                self.scheduler.request_input_ready = ready_hook
+                if hasattr(self.scheduler, "input_defer_seconds"):
+                    self.scheduler.input_defer_seconds = getattr(model, "input_defer_seconds", 0.0)
+                if hasattr(self.scheduler, "flush_encoder_inputs"):
+                    self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")

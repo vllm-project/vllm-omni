@@ -344,3 +344,72 @@ def test_platform_compat_runs_before_engine_construction(monkeypatch):
     with pytest.raises(ConstructionStoppedError):
         StageEngineCoreProc()
     assert calls == ["platform", "engine"]
+
+
+def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    from vllm_omni.engine import stage_engine_core_proc as module
+
+    monkeypatch.setattr(module.current_omni_platform, "prepare_stage_engine", lambda: None)
+    monkeypatch.setattr(module, "_bind_first_audio_sink", lambda *a, **kw: False)
+    monkeypatch.setattr(module, "_bind_native_data_plane_ready_sink", lambda *a, **kw: False)
+
+    def make_proc(model):
+        executor = UniProcExecutor.__new__(UniProcExecutor)
+        executor.driver_worker = SimpleNamespace(worker=SimpleNamespace(model_runner=SimpleNamespace(model=model)))
+        scheduler = SimpleNamespace(
+            request_input_ready=None,
+            input_defer_seconds=0.0,
+            flush_encoder_inputs=None,
+            finish_requests=Mock(),
+        )
+
+        def init_parent(self, *args, **kwargs):
+            self.vllm_config = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    architectures=["Dummy"],
+                    registry=SimpleNamespace(resolve_model_cls=lambda *a, **kw: (SimpleNamespace(), None)),
+                )
+            )
+            self.model_executor = executor
+            self.scheduler = scheduler
+            self.output_queue = Mock()
+            self.input_queue = Mock()
+
+        monkeypatch.setattr(EngineCoreProc, "__init__", init_parent)
+        return StageEngineCoreProc(), scheduler
+
+    # Buffer-level model hook (MiniCPM-o) is adapted to a single request-level readiness hook.
+    ready_fn = Mock(return_value=False)
+    flush_fn = Mock()
+    model = SimpleNamespace(
+        early_input_prefetch=Mock(),
+        input_ready=ready_fn,
+        input_defer_seconds=0.040,
+        flush_encoder_inputs=flush_fn,
+    )
+    proc, scheduler = make_proc(model)
+    assert proc._early_input_prefetch is model.early_input_prefetch
+    assert callable(scheduler.request_input_ready)
+    assert scheduler.request_input_ready(SimpleNamespace(request_id="r0", model_intermediate_buffer=None)) is True
+    ready_fn.assert_not_called()
+    req_with_buf = SimpleNamespace(request_id="r1", model_intermediate_buffer={"duplex": {}})
+    assert scheduler.request_input_ready(req_with_buf) is False
+    ready_fn.assert_called_once_with("r1", {"duplex": {}})
+    assert scheduler.input_defer_seconds == pytest.approx(0.040)
+    assert scheduler.flush_encoder_inputs is flush_fn
+
+    # Models without readiness hooks keep scheduler readiness unbound.
+    _, unbound = make_proc(SimpleNamespace())
+    assert unbound.request_input_ready is None
+    assert unbound.input_defer_seconds == 0.0
+
+    # Request-level model hooks are wired directly.
+    request_ready = Mock(return_value=True)
+    _, custom_scheduler = make_proc(SimpleNamespace(request_input_ready=request_ready, input_defer_seconds=0.025))
+    assert custom_scheduler.request_input_ready is request_ready
+    assert custom_scheduler.input_defer_seconds == pytest.approx(0.025)

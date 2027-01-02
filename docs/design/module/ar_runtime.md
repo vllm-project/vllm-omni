@@ -42,6 +42,11 @@ length cap deliver the final chunk. Finishing the request early can leave the
 downstream stage waiting for that chunk. The runner reserves new draft slots
 when all rows have codec state again.
 
+When external encoding and [prefix caching](../feature/prefix_caching.md#what-about-multimodal-inputs)
+are both enabled, multimodal prefills defer KV publication until the step
+succeeds. The scheduler subtracts in-flight tokens from the computed length
+before publication, including when an async decode overlaps the last prefill.
+
 Cross-stage KV export consumes one bound cache per logical attention layer.
 Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
 the NPU runner retains the attention bindings for export instead, including
@@ -185,6 +190,9 @@ local KV capacity including the watermark for the first prefill chunk (plus
 speculative padding/lookahead) and, when full-input reservation is enabled,
 the full input. AR generation coalescing runs ahead of rotation on combined
 prefill/decode readiness. Deferred requests retain queue and KV ownership.
+An in-process input readiness provider supplies its own deferral budget.
+MiniCPM-o uses 40 ms per segment. Rotation preserves skipped waiting rows
+during admission even when it temporarily holds every runnable decode.
 The rotator restores their eligibility and admission limits in `finally` and
 commits the next phase preference only when scheduling succeeds.
 See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the

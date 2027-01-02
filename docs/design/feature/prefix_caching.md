@@ -175,6 +175,13 @@ When we pass our multimodal tensors to the language model component in the same 
 
 Finally, we look up the output hidden states/multimodal tensors corresponding to the prefix cache hit `Block 1` and concatenate it with the forward pass result to get the final result, which is expected to be identical to the full hidden states when prefix caching is disabled.
 
+With an independent encoder, allocating KV slots does not establish that the
+media embeddings are available. The AR scheduler defers publishing new blocks
+for multimodal prompts until the worker reports a successful prefill step.
+Only complete blocks through the confirmed position can be reused. A failed
+step therefore leaves neither a KV hit nor a way to look up its corresponding
+hidden states. Earlier successful chunks remain reusable.
+
 ### Diffusion KV Prefix Caching
 
 HunyuanImage3's standalone DiT pipeline can reuse stable text/reference-image KV

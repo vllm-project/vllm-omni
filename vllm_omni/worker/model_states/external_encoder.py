@@ -1,33 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Request-local errors for ordinary multimodal prompts on a duplex Thinker."""
+"""Request-local failure isolation for external multimodal encoders."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import replace
+from typing import NamedTuple
 
 import torch
-from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
+from vllm_omni.distributed.ec_transfer.transport import detach_shared_storage
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
-from .encoder_transport import EncoderBatchRejectedError
-from .stage0 import EncoderRequestError
+
+def _validate_mm_embeddings(outputs: Sequence[torch.Tensor], rows: Sequence[int]) -> None:
+    """Validate an encoder RPC before publishing any of its results to the encoder cache."""
+    if len(outputs) != len(rows):
+        raise EncoderBatchRejectedError(f"Expected {len(rows)} embeddings, got {len(outputs)}")
+    for tensor, expected in zip(outputs, rows, strict=True):
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 2 or tensor.shape[0] != expected:
+            shape = getattr(tensor, "shape", None)
+            raise EncoderBatchRejectedError(f"Expected a 2D embedding with {expected} rows, got {shape}")
 
 
-class MiniCPMOEncoderModelState(OmniModelState):
-    """Keep a failed external encoder RPC out of the shared embedding cache."""
+class _EncoderInput(NamedTuple):
+    req_id: str
+    key: str
+    rows: int
+    kwargs: tuple[str, MultiModalKwargsItem]
+
+
+class ExternalEncoderModelState(OmniModelState):
+    """Keep failed external encoder RPCs out of the shared embedding cache."""
 
     _missing_cache_keys: set[str] | None = None
     _encoder_errors: dict[int, str] | None = None
     _recovery_idle = False
     _encoder_cache_epoch = 0
+    _missing_input_reason = "Missing encoder input after an earlier failure"
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> None:
         """Keep failed cache reservations until eviction, scanning only while referenced."""
         if scheduler_output.encoder_cache_epoch != self._encoder_cache_epoch:
             self._encoder_cache_epoch = scheduler_output.encoder_cache_epoch
             self._missing_cache_keys = None
+
         missing = self._missing_cache_keys
         if not missing:
             return
@@ -93,12 +116,8 @@ class MiniCPMOEncoderModelState(OmniModelState):
                 scheduled.add(feature.identifier)
         return inputs
 
-    def _record_missing_keys(self, inputs) -> None:
-        self._recovery_idle = False
+    def _uncached_keys(self, inputs: dict[str, list[int]]):
         cache = self.encoder_cache
-        missing = self._missing_cache_keys
-        if missing is None:
-            missing = self._missing_cache_keys = set()
         for req_id, indices in inputs.items():
             features = cache.mm_features.get(req_id)
             if not features:
@@ -106,7 +125,14 @@ class MiniCPMOEncoderModelState(OmniModelState):
             for index in indices:
                 key = features[index].identifier
                 if key not in cache.encoder_outputs:
-                    missing.add(key)
+                    yield key
+
+    def _record_missing_keys(self, inputs) -> None:
+        self._recovery_idle = False
+        missing = self._missing_cache_keys
+        if missing is None:
+            missing = self._missing_cache_keys = set()
+        missing.update(self._uncached_keys(inputs))
 
     def _prune_missing_keys(self) -> bool:
         missing = self._missing_cache_keys
@@ -118,6 +144,72 @@ class MiniCPMOEncoderModelState(OmniModelState):
             return False
         return True
 
+    def execute_mm_encoder(
+        self, scheduled_encoder_inputs: dict[str, list[int]], *, retry_errors: dict[str, str] | None = None
+    ) -> None:
+        """Publish each successful RPC before starting the next multimodal batch."""
+        if not scheduled_encoder_inputs:
+            return
+        mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
+        if not mm_kwargs:
+            return
+        scheduled = (
+            (req_id, self.encoder_cache.mm_features[req_id][index])
+            for req_id, indices in scheduled_encoder_inputs.items()
+            for index in indices
+        )
+        items = [
+            next(
+                _EncoderInput(req_id, key, feature.mm_position.get_num_embeds(), kwargs)
+                for req_id, feature in scheduled
+                if feature.identifier == key and feature.modality == kwargs[0] and feature.data is not None
+            )
+            for key, kwargs in zip(mm_hashes, mm_kwargs, strict=True)
+        ]
+        items.sort(key=lambda item: item.kwargs[0])
+        with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
+            self._encode_mm_groups(items, retry_errors)
+
+    def _encode_mm_groups(self, items: list[_EncoderInput], retry_errors: dict[str, str] | None) -> None:
+        offset = 0
+        for _modality, size, kwargs in group_and_batch_mm_kwargs(
+            [item.kwargs for item in items], device="cpu", pin_memory=False
+        ):
+            batch = items[offset : offset + size]
+            offset += size
+            keys = [item.key for item in batch]
+            rows = [item.rows for item in batch]
+            try:
+                outputs = self.model.embed_multimodal(**kwargs)
+                _validate_mm_embeddings(outputs, rows)
+                owned = [detach_shared_storage(tensor) for tensor in outputs]
+                del outputs
+            except EncoderRequestError as exc:
+                if retry_errors is None:
+                    raise
+                retry_errors.update(dict.fromkeys(keys, str(exc)))
+                if not isinstance(exc, EncoderBatchRejectedError):
+                    raise
+                if size > 1:
+                    self._retry_rejected_inputs(batch, retry_errors)
+                continue
+            self.encoder_cache.encoder_outputs.update(zip(keys, owned, strict=True))
+
+    def _retry_rejected_inputs(self, batch: list[_EncoderInput], retry_errors: dict[str, str]) -> None:
+        """Split only the rejected RPC, by request first and then by distinct feature."""
+        by_request: dict[str, list[_EncoderInput]] = {}
+        seen: set[str] = set()
+        for item in batch:
+            if item.key not in seen:
+                by_request.setdefault(item.req_id, []).append(item)
+                seen.add(item.key)
+        for subset in by_request.values():
+            if len(by_request) > 1:
+                self._encode_mm_groups(subset, retry_errors)
+            else:
+                for item in subset:
+                    self._encode_mm_groups([item], retry_errors)
+
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
         self._encoder_errors = None
         inputs = scheduled_encoder_inputs
@@ -127,24 +219,22 @@ class MiniCPMOEncoderModelState(OmniModelState):
         elif not inputs:
             return super().prepare_inputs_embeds(inputs, input_batch, req_states)
 
-        reason = "Missing MiniCPM-o encoder input after an earlier failure"
+        retry_errors: dict[str, str] = {}
         if inputs:
             try:
-                self.execute_mm_encoder(inputs)
+                self.execute_mm_encoder(inputs, retry_errors=retry_errors)
             except EncoderRequestError as exc:
-                reason = str(exc)
-                if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
-                    for req_id, indices in inputs.items():
-                        try:
-                            self.execute_mm_encoder({req_id: indices})
-                        except EncoderBatchRejectedError:
-                            continue
-                        except EncoderRequestError:
-                            break
+                for key in self._uncached_keys(inputs):
+                    retry_errors.setdefault(key, str(exc))
+            if retry_errors:
                 self._record_missing_keys(inputs)
 
         if self._prune_missing_keys():
-            self._encoder_errors = {row: reason for row, _, _ in self._missing_features(input_batch)}
+            self._encoder_errors = {}
+            for row, _, feature in self._missing_features(input_batch):
+                self._encoder_errors.setdefault(row, self._missing_input_reason)
+                if feature.identifier in retry_errors:
+                    self._encoder_errors[row] = retry_errors[feature.identifier]
         return super().prepare_inputs_embeds({}, self._without_failed_media(input_batch), req_states)
 
     def gather_mm_embeddings(self, input_batch, draft_lookahead=0):
@@ -153,12 +243,5 @@ class MiniCPMOEncoderModelState(OmniModelState):
     def run_preprocess(self, input_batch, model_inputs, *args, **kwargs):
         super().run_preprocess(input_batch, model_inputs, *args, **kwargs)
         if self._encoder_errors:
-            if self._preprocess_error is None:
-                self._preprocess_error = (
-                    torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_batch.input_ids.device),
-                    {},
-                )
-            mask, reasons = self._preprocess_error
             for row, reason in self._encoder_errors.items():
-                mask[row] = True
-                reasons[input_batch.req_ids[row]] = reason
+                self._record_request_error(input_batch, row, reason)

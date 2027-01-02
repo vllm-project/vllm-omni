@@ -37,6 +37,8 @@ class LocalPDRotator:
     def __init__(self, *, decode_next: bool = True, max_prefill_admissions: int | None = None) -> None:
         self.decode_next = decode_next
         self.max_prefill_admissions = max_prefill_admissions
+        self.deferred_inputs: set[str] = set()
+        self.has_held_running = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> LocalPDRotator | None:
@@ -186,6 +188,7 @@ class LocalPDRotator:
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     continue
                 if allow_encoder_defer and not scheduler._encoder_input_ready_for_admission(request):
+                    self.deferred_inputs.add(request.request_id)
                     hold_admission = True
                     continue
                 if scheduler.connector is not None:
@@ -203,7 +206,7 @@ class LocalPDRotator:
         scheduler: OmniARScheduler,
         throttle_prefills: bool,
     ) -> tuple[list[Request], bool, bool | None]:
-        """Return ``(deferred_running, admit_prefills, next_decode)`` without mutating state.
+        """Return ``(deferred_running, admit_prefills, next_decode)`` without holding requests yet.
 
         Admission and replay after preemption start with a prefill. On a
         persistent running request, an append extends the prompt boundary,
@@ -213,6 +216,7 @@ class LocalPDRotator:
         a pending grammar could finish during booking. Admission is shared, so
         any running or queued chat request bypasses rotation for this step.
         """
+        self.deferred_inputs.clear()
         if scheduler._pause_state == PauseState.PAUSED_ALL:
             return [], True, None
         prefill: list[Request] = []
@@ -259,29 +263,32 @@ class LocalPDRotator:
         Restores request eligibility, admission limit, and ``prefill_capacity_bound``
         in ``finally``, and updates ``decode_next`` only if scheduling succeeds.
         """
-        deferred_running, admit_prefills, next_decode = self.select_phase(scheduler, throttle_prefills)
         held_steps: list[tuple[Request, int]] = []
-        for request in deferred_running:
-            held_steps.append((request, request.next_decode_eligible_step))
-            request.next_decode_eligible_step = _HELD_DECODE_STEP
         saved_max_num_active_reqs: int | None = None
         saved_prefill_capacity_bound: bool | None = None
-        if not admit_prefills and self._has_free_slot(scheduler):
-            saved_max_num_active_reqs = scheduler.max_num_active_reqs
-            saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
-            scheduler.max_num_active_reqs = 0
-        elif next_decode is True and self.max_prefill_admissions is not None:
-            active = len(scheduler.running) + scheduler.num_waiting_for_streaming_input
-            limit = active + self.max_prefill_admissions
-            if limit < scheduler.max_num_active_reqs:
+        try:
+            deferred_running, admit_prefills, next_decode = self.select_phase(scheduler, throttle_prefills)
+            for request in deferred_running:
+                held_steps.append((request, request.next_decode_eligible_step))
+                request.next_decode_eligible_step = _HELD_DECODE_STEP
+            self.has_held_running = bool(held_steps)
+            if not admit_prefills and self._has_free_slot(scheduler):
                 saved_max_num_active_reqs = scheduler.max_num_active_reqs
                 saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
-                scheduler.max_num_active_reqs = limit
-        try:
+                scheduler.max_num_active_reqs = 0
+            elif next_decode is True and self.max_prefill_admissions is not None:
+                active = len(scheduler.running) + scheduler.num_waiting_for_streaming_input
+                limit = active + self.max_prefill_admissions
+                if limit < scheduler.max_num_active_reqs:
+                    saved_max_num_active_reqs = scheduler.max_num_active_reqs
+                    saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
+                    scheduler.max_num_active_reqs = limit
             yield
             if next_decode is not None:
                 self.decode_next = next_decode
         finally:
+            self.has_held_running = False
+            self.deferred_inputs.clear()
             for request, eligible_step in held_steps:
                 if request.next_decode_eligible_step == _HELD_DECODE_STEP:
                     request.next_decode_eligible_step = eligible_step
