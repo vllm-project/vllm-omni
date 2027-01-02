@@ -510,6 +510,16 @@ class CausVidWanPipeline(nn.Module):
             blocks_per_rank=local_blocks if local_blocks > 0 else None,
             chunk_base=chunk_base,
             same_step_session=same_step_session,
+            omit_terminal_clean=(
+                ordering is Ordering.SELF_FORCING
+                and step_replicas == 1
+                and self.layer_groups == 1
+                and chunk_base == 0
+                and not same_step_session
+                and kv_request_binding(req).close
+                and getattr(self.od_config, "streaming_output", False) is True
+                and get_emit_chunk() is not None
+            ),
         )
         # Logical prior (not local residency) drives plan sources + cross-rank handoffs.
         prior = expected_prior_cells(schedule)

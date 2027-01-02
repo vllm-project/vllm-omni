@@ -244,6 +244,7 @@ def test_local_cancel_stops_consumer_without_join(monkeypatch):
 def test_pipeline_forward_cancels_stream_job_when_cell_compute_fails(monkeypatch):
     """Creating a stream job then failing in the cell loop must cancel the job."""
     pipeline = CausVidWanPipeline.__new__(CausVidWanPipeline)
+    torch.nn.Module.__init__(pipeline)
     pipeline._chunk_ctx = SimpleNamespace()
     cancelled: list[bool] = []
     job = SimpleNamespace(cancel=lambda: cancelled.append(True))
