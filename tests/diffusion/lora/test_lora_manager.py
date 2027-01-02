@@ -1415,6 +1415,60 @@ def test_lora_manager_evicts_lru_adapter_when_cache_full(monkeypatch):
     assert set(manager.list_adapters()) == {1, 3}
 
 
+def test_lora_manager_rejects_cached_id_with_another_path(monkeypatch):
+    manager = DiffusionLoRAManager(pipeline=torch.nn.Module(), device=torch.device("cpu"), dtype=torch.bfloat16)
+    monkeypatch.setattr(manager, "_load_adapter", lambda _req: (Mock(), Mock()))
+    monkeypatch.setattr(manager, "_replace_layers_with_lora", lambda _peft: None)
+    monkeypatch.setattr(manager, "_activate_adapter", lambda _adapter_id, scale: None)
+    monkeypatch.setattr(manager, "_validate_adapter_targets", lambda _peft: None)
+    manager.add_adapter(_dummy_lora_request(1))
+    other = LoRARequest(lora_name="other", lora_int_id=1, lora_path="/tmp/other")
+
+    for call in (manager.add_adapter, manager.set_active_adapter):
+        with pytest.raises(ValueError, match="already used"):
+            call(other)
+
+    manager.remove_adapter(1)
+    assert manager.add_adapter(other)
+
+
+def test_cached_adapter_survives_a_vanished_path(monkeypatch, tmp_path):
+    manager = DiffusionLoRAManager(pipeline=torch.nn.Module(), device=torch.device("cpu"), dtype=torch.bfloat16)
+    monkeypatch.setattr(manager, "_load_adapter", lambda _req: (Mock(), Mock()))
+    monkeypatch.setattr(manager, "_replace_layers_with_lora", lambda _peft: None)
+    monkeypatch.setattr(manager, "_activate_adapter", lambda _adapter_id, scale: None)
+    monkeypatch.setattr(manager, "_validate_adapter_targets", lambda _peft: None)
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "current").symlink_to(tmp_path / "v1")
+    request = LoRARequest(lora_name="a", lora_int_id=1, lora_path=str(tmp_path / "current"))
+    manager.add_adapter(request)
+    (tmp_path / "v1").rmdir()
+
+    for path in (request.lora_path, f"{tmp_path / 'v1'}/"):
+        manager.set_active_adapter(LoRARequest(lora_name="a", lora_int_id=1, lora_path=path))
+
+
+def test_fixed_adapter_survives_a_repointed_symlink(monkeypatch, tmp_path):
+    for name, value in (
+        ("_load_adapter", (Mock(), Mock())),
+        ("_validate_adapter_targets", None),
+        ("_replace_layers_with_lora", None),
+        ("_activate_adapter", None),
+    ):
+        monkeypatch.setattr(DiffusionLoRAManager, name, Mock(return_value=value))
+    pipeline = torch.nn.Module()
+    pipeline.diffusion_lora_fixed_adapter = True
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "v2").mkdir()
+    current = tmp_path / "current"
+    current.symlink_to(tmp_path / "v1")
+    manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.bfloat16, lora_path=str(current))
+    current.unlink()
+    current.symlink_to(tmp_path / "v2")
+
+    manager.set_request_adapter(None)
+
+
 def test_lora_manager_does_not_evict_pinned_adapter(monkeypatch):
     manager = DiffusionLoRAManager(
         pipeline=torch.nn.Module(),
@@ -2386,6 +2440,15 @@ def test_set_active_adapters_composes_and_caches(monkeypatch):
     manager.set_active_adapters([req1, req2], [0.5, 1.0])
     assert len(manager._composed_adapters) == 2
     assert activations[-1][0] != composed_id
+
+    other = LoRARequest(lora_name="other", lora_int_id=2, lora_path="/tmp/other")
+    with pytest.raises(ValueError, match="already used"):
+        manager.set_active_adapters([req1, other], [0.5, 1.0])
+    monkeypatch.setattr(manager, "_validate_adapter_targets", lambda _peft: None)
+    manager.add_adapter(req1)
+    moved = LoRARequest(lora_name="moved", lora_int_id=1, lora_path="/tmp/other")
+    with pytest.raises(ValueError, match="already used"):
+        manager.set_active_adapters([moved, req2], [0.25, 1.0])
 
 
 def test_composition_validates_each_source_before_loading_the_next(monkeypatch):

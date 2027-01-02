@@ -4,10 +4,23 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vllm_omni.lora.request import LoRARequest
+
+
+def canonical_lora_path(lora_path: str) -> str:
+    expanded = os.path.expanduser(lora_path)
+    return os.path.realpath(expanded) if os.path.isabs(expanded) or os.path.exists(expanded) else lora_path
+
+
+def _adapter_files(path: str) -> list[str]:
+    if not os.path.isdir(path):
+        return [path] if os.path.isfile(path) else []
+    suffixes = (".safetensors", ".bin", ".pt", ".json")
+    return sorted(entry.path for entry in os.scandir(path) if entry.name.endswith(suffixes) and entry.is_file())
 
 
 def stable_lora_int_id(lora_path: str) -> int:
@@ -16,9 +29,18 @@ def stable_lora_int_id(lora_path: str) -> int:
     vLLM uses `lora_int_id` as the adapter's cache key. Python's built-in
     `hash()` is intentionally randomized per process (PYTHONHASHSEED), which
     makes it unsuitable for persistent IDs. This helper derives a stable
-    63-bit positive integer from the adapter path.
+    63-bit positive integer from the adapter path and files.
     """
-    digest = hashlib.sha256(lora_path.encode("utf-8")).digest()
+    path = canonical_lora_path(lora_path)
+    identity = [path]
+    try:
+        for file in _adapter_files(path):
+            stat = os.stat(file)
+            name = os.path.relpath(file, path)
+            identity.append(f"{name}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}")
+    except OSError as e:
+        raise ValueError(f"Cannot read LoRA adapter {lora_path!r}: {e}") from e
+    digest = hashlib.sha256("\0".join(identity).encode("utf-8")).digest()
     value = int.from_bytes(digest[:8], byteorder="big", signed=False) & ((1 << 63) - 1)
     return value or 1
 
@@ -85,6 +107,7 @@ def filter_active_lora_adapters(
 __all__ = [
     "LORA_SCALE_ROUND_DECIMALS",
     "build_lora_batch_key",
+    "canonical_lora_path",
     "filter_active_lora_adapters",
     "round_lora_scale",
     "stable_lora_int_id",
