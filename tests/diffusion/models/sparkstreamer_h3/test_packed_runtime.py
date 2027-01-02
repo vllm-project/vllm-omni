@@ -41,10 +41,12 @@ def test_mixed_packed_loader(diffusers, tp, monkeypatch):
     model.blocks = nn.ModuleList([block])
     block.attn = nn.Module()
     block.mlp = nn.Module()
-    cfg = quantization.QATMixedConfig(layer_formats={"mlp.fc1": "nvfp4"})
+    cfg = quantization.QATMixedConfig(layer_formats={"mlp.fc1": "nvfp4", "mlp.fc2": "nvfp4"})
 
     block.attn.qkv_proj = QKVParallelLinear(32, 2, 2, bias=False, quant_config=cfg, prefix="blocks.0.attn.qkv_proj")
+    block.attn.out_proj = RowParallelLinear(64, 4, bias=False, quant_config=cfg, prefix="blocks.0.attn.out_proj")
     block.mlp.fc1 = MergedColumnParallelLinear(32, [4, 4], bias=False, quant_config=cfg, prefix="blocks.0.mlp.fc1")
+    block.mlp.fc2 = RowParallelLinear(64, 4, bias=False, quant_config=cfg, prefix="blocks.0.mlp.fc2")
 
     weights = {}
     for leaf, width in (("weight_codes", 32), ("weight_scales", 1)):
@@ -54,18 +56,36 @@ def test_mixed_packed_loader(diffusers, tp, monkeypatch):
         else:
             rows = torch.arange(3, dtype=torch.uint8).repeat_interleave(2).repeat(2)
             weights[f"blocks.0.attn.qkv_proj.{leaf}"] = rows[:, None].expand(-1, width)
+    out_proj = "transformer_blocks.0.attn.to_out.0" if diffusers else "blocks.0.attn.out_proj"
+    for leaf, width in (("weight_codes", 64), ("weight_scales", 2)):
+        cols = torch.arange(2, dtype=torch.uint8).repeat_interleave(width // 2)
+        weights[f"{out_proj}.{leaf}"] = cols[None, :].expand(4, -1).contiguous()
     fc = "transformer_blocks.0.ff.net.0.proj" if diffusers else "blocks.0.mlp.fc1"
     for leaf, width in (("weight_codes", 16), ("weight_scales", 2)):
         rows = torch.arange(2, dtype=torch.uint8).repeat_interleave(4)
         weights[f"{fc}.{leaf}"] = rows[:, None].expand(-1, width)
     weights[f"{fc}.weight_global_scale"] = torch.tensor(2.0)
+    fc2 = "transformer_blocks.0.ff.net.2" if diffusers else "blocks.0.mlp.fc2"
+    for leaf, width in (("weight_codes", 32), ("weight_scales", 4)):
+        cols = torch.arange(2, dtype=torch.uint8).repeat_interleave(width // 2)
+        weights[f"{fc2}.{leaf}"] = cols[None, :].expand(4, -1).contiguous()
+    weights[f"{fc2}.weight_global_scale"] = torch.tensor(3.0)
     loaded = model.load_weights(weights.items())
     assert set(dict(model.named_parameters())) <= loaded
     n = 4 // tp
     for leaf in ("weight_codes", "weight_scales"):
         assert getattr(block.attn.qkv_proj, leaf)[:, 0].tolist() == [0] * n + [1] * n + [2] * n
         assert getattr(block.mlp.fc1, leaf)[:, 0].tolist() == ([1] * n + [0] * n if diffusers else [0] * n + [1] * n)
+        out_slice = getattr(block.attn.out_proj, leaf)[0].tolist()
+        fc2_slice = getattr(block.mlp.fc2, leaf)[0].tolist()
+        if tp == 2:
+            assert set(out_slice) == {1}
+            assert set(fc2_slice) == {1}
+        else:
+            assert out_slice[0] == 0 and out_slice[-1] == 1
+            assert fc2_slice[0] == 0 and fc2_slice[-1] == 1
     assert block.mlp.fc1.weight_global_scale.item() == 2.0
+    assert block.mlp.fc2.weight_global_scale.item() == 3.0
     del weights[f"{fc}.weight_global_scale"]
     with pytest.raises(ValueError, match="missing packed"):
         model.load_weights(weights.items())
@@ -354,3 +374,98 @@ def test_spark_ar_video_vae_and_streaming_decoder_cpu_dtypes(dtype):
     assert decoder.push(state, torch.zeros(1, 24, 5, 2, 2)) is None
     tail = decoder.flush(state)
     assert tail is not None and tail.shape == (1, 3, 17, 2, 2)
+
+
+def test_static_adapter_warns_when_checkpoint_declares_qat(monkeypatch, caplog):
+    model = nn.Module()
+    block = nn.Module()
+    model.blocks = nn.ModuleList([block])
+    block.mlp = nn.Module()
+    layer = nn.Linear(4, 2, bias=False, dtype=torch.bfloat16)
+    block.mlp.fc2 = layer
+    monkeypatch.setattr(checkpoint, "BLOCK_COUNTS", (("transformer_blocks", 1),))
+    monkeypatch.setattr(checkpoint, "TARGET_DIMS", {"ff.net.2": (4, 2)})
+    adapter = checkpoint.Stage2Adapter(
+        tensors={
+            "transformer_blocks.0.ff.net.2.lora_A.weight": torch.zeros(2, 4, dtype=torch.bfloat16),
+            "transformer_blocks.0.ff.net.2.lora_B.weight": torch.zeros(2, 2, dtype=torch.bfloat16),
+        },
+        manifest={},
+        step=1,
+        rank=2,
+        alpha=2,
+        qat={"weight_format": "mxfp8"},
+    )
+    with caplog.at_level("WARNING", logger=checkpoint.logger.name):
+        summary = checkpoint.install_static_adapter(model, adapter)
+    assert summary == {"sidecar": 1}
+    assert any("sparkstreamer_merged_transformer" in rec.getMessage() for rec in caplog.records)
+
+
+@torch.no_grad()
+def test_attention_honors_cache_history_chunks_over_global():
+    def rope(positions: torch.Tensor) -> torch.Tensor:
+        inv_freq = 10000 ** -(torch.arange(16, dtype=torch.float32) / 16)
+        half = (positions[0].float().unsqueeze(-1) * inv_freq).flatten(1)
+        return torch.cat((half, half), dim=-1)
+
+    assert runtime.HISTORY_CHUNKS == 5
+    cache = runtime.SparkARServingKVCache(1, history_chunks=2)
+    heads = 2
+    for chunk in range(3):
+        cache.stage(0, chunk, torch.zeros(1, 5, heads, 128), torch.zeros(1, 5, heads, 128))
+        cache.commit_chunk(chunk)
+    layout = transformer.build_layout(
+        torch.tensor([1, 0]), num_video_latents=5, latent_height=2, latent_width=2, num_audio_latents=0
+    )
+    views = torch.eye(4).repeat(1, 21, 1, 1)
+    intrinsics = torch.eye(3).repeat(1, 21, 1, 1)
+    control = attention.prepare_sparkar_rotaries(
+        attention.SparkARAttentionContext(layout, views, intrinsics, chunk_index=3, cache=cache),
+        rope,
+    )
+    rows = int(layout.sequence_length)
+    q = torch.randn(1, rows, heads, 128)
+    out = attention.sparkar_rollout_attention(q, q, q, control=control, layer=0)
+    assert out.shape == (1, rows, heads, 128)
+    assert torch.isfinite(out).all()
+
+
+def test_rola_triton_rejects_invalid_block_size_and_non_cuda():
+    cuda_q = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, shape=(1, 2, 64, 128))
+    assert rola._use_triton(cuda_q, rola.SparkARServingRoLaConfig(enabled=True, block_size=64)) is True  # type: ignore[arg-type]
+    for bad_block in (8, 48):
+        bad_cfg = rola.SparkARServingRoLaConfig(enabled=True, block_size=bad_block, provider="triton", fallback="error")
+        assert rola._use_triton(cuda_q, bad_cfg) is False  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="no sparse kernel"):
+            rola.dispatch_sparse_attention(
+                cuda_q,  # type: ignore[arg-type]
+                cuda_q,  # type: ignore[arg-type]
+                cuda_q,  # type: ignore[arg-type]
+                torch.ones(1, 2, 1, 1, dtype=torch.bool),
+                config=bad_cfg,
+                prefix_rows=0,
+                current_key_start=0,
+            )
+    x = torch.zeros(1, 1, 16, 64, dtype=torch.bfloat16)
+    lut = torch.zeros(1, 1, 1, 1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="power of 2"):
+        block_sparse.block_sparse_attention_lut(x, x, x, lut, maxk=1, block_size=48)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        block_sparse.block_sparse_attention_lut(x, x, x, lut, maxk=1, block_size=16)
+
+
+def test_config_propagates_rola_checkpoint_and_split_rola_and_dead_symbols_removed():
+    cfg = config.SparkStreamerConfig.from_model_config(
+        {
+            "sparkstreamer_rola_checkpoint_path": "/tmp/rola.safetensors",
+            "sparkstreamer_sgf_plus_split_rola": True,
+        }
+    )
+    overrides = cfg.to_model_config_overrides()
+    assert overrides["sparkstreamer_rola_checkpoint_path"] == "/tmp/rola.safetensors"
+    assert overrides["sparkstreamer_sgf_plus_split_rola"] is True
+    assert not hasattr(checkpoint, "build_correction")
+    assert not hasattr(quantization, "mxfp8_rows")
+    assert not hasattr(quantization, "decode_nvfp4")
+    assert not hasattr(quantization, "mxfp8_gemm_via_fp8")

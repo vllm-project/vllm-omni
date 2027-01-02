@@ -101,11 +101,13 @@ class SparkStreamerConfig:
     checkpoint_weights: str = "live"
     stage: str = ""
     sgf_plus_writer: str | None = None
+    sgf_plus_split_rola: bool = False
 
     qat_gemm: str = "auto"
 
     rola_enabled: bool = False
     rola_enabled_explicit: bool = False
+    rola_checkpoint_path: str | None = None
     rola_rank: int = 128
     rola_topk_ratio: float = 0.1
     rola_block_size: int = 64
@@ -147,9 +149,11 @@ class SparkStreamerConfig:
             checkpoint_weights=_as_str(cfg.get("sparkstreamer_checkpoint_weights"), default="live") or "live",
             stage=_as_str(cfg.get("sparkstreamer_stage"), default=""),
             sgf_plus_writer=_as_optional_str(cfg.get("sparkstreamer_sgf_plus_writer")),
+            sgf_plus_split_rola=_as_bool(cfg.get("sparkstreamer_sgf_plus_split_rola"), default=False),
             qat_gemm=_as_str(cfg.get("sparkstreamer_qat_gemm"), default="auto").lower() or "auto",
             rola_enabled_explicit=cfg.get("sparkstreamer_rola_enabled") is not None,
             rola_enabled=_as_bool(cfg.get("sparkstreamer_rola_enabled"), default=False),
+            rola_checkpoint_path=_as_optional_str(cfg.get("sparkstreamer_rola_checkpoint_path")),
             rola_rank=_as_int(cfg.get("sparkstreamer_rola_rank"), default=128, name="sparkstreamer_rola_rank"),
             rola_topk_ratio=_as_float(topk_raw, default=0.1, name="sparkstreamer_rola_topk_ratio"),
             rola_block_size=_as_int(block_raw, default=64, name="sparkstreamer_rola_block_size"),
@@ -189,6 +193,10 @@ class SparkStreamerConfig:
         }
         if self.rola_enabled or self.rola_enabled_explicit:
             overrides["sparkstreamer_rola_enabled"] = self.rola_enabled
+        if self.rola_checkpoint_path is not None:
+            overrides["sparkstreamer_rola_checkpoint_path"] = self.rola_checkpoint_path
+        if self.sgf_plus_split_rola:
+            overrides["sparkstreamer_sgf_plus_split_rola"] = True
         if self.rola_enabled:
             overrides.update(
                 {

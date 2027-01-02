@@ -212,11 +212,16 @@ def triton_block_sparse_attention(
     return block_sparse_attention_lut(query, key, value, lut, maxk=maxk, block_size=block)
 
 
+def _is_triton_block_size(block_size: int) -> bool:
+    return block_size >= 16 and (block_size & (block_size - 1)) == 0
+
+
 def _use_triton(query: torch.Tensor, config: SparkARServingRoLaConfig) -> bool:
     return (
         query.is_cuda
         and query.dtype == torch.bfloat16
         and query.shape[-1] in (64, 128)
+        and _is_triton_block_size(config.block_size)
         and config.provider in {"triton", "auto"}
     )
 
