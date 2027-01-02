@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -330,7 +331,7 @@ def test_sanitize_tts_model_cfg_disables_pretrained_loads(monkeypatch) -> None:
         sanitize_tts_model_cfg,
     )
 
-    original: dict = {
+    original: dict[str, Any] = {
         "pretrained_lm_name": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
         "pretrained_codec_model": "/some/external/codec.ckpt",
         "tts_config": {
@@ -889,3 +890,16 @@ def test_talker_sync_mode_drains_whole_timeline_in_one_wake() -> None:
     assert session["step"] == 5  # t advanced 1 -> T in one wake
     assert update["codes"]["audio"].shape == (4, 31)
     assert float(embeds[0, 0]) == 1.0  # stop flag on the same wake
+
+
+def test_ack_end_only_changes_talker_boundary() -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import thinker2talker_async_chunk
+
+    tm = _fake_transfer_manager()
+    req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
+    for token, eos, expected in [(7, None, [7]), (_PAD, 2, [7, 2]), (_PAD, None, [7, 2, _PAD])]:
+        req.output_token_ids.append(token)
+        mm = {} if eos is None else {"nvc_ack_talker_eos": torch.tensor([eos])}
+        payload = thinker2talker_async_chunk(tm, mm, req, new_token_ids=[token])
+        assert payload.ids.all == [_PAD, *expected]
+    assert req.output_token_ids == [7, _PAD, _PAD]

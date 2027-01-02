@@ -281,6 +281,10 @@ class ToolCallLedger:
         """Immutable identities for final plugin disposal when the session closes."""
         return tuple(call.origin for call in self._calls.values())
 
+    def pending_call_ids(self) -> frozenset[str]:
+        """IDs of calls that are still pending, after any epoch reconciliation."""
+        return frozenset(call.origin.call_id for call in self._calls.values() if call.is_pending)
+
     def first_pending_origin(self) -> ToolCallOrigin | None:
         """The first named call that a new tool result would overlap."""
         if not self._pending:

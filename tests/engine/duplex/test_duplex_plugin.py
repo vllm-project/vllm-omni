@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 import pytest
 from vllm.sampling_params import SamplingParams
 
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexAppendPlan
@@ -329,6 +331,20 @@ def test_coerce_int(value: object, expected: int | None) -> None:
 # --------------------------------------------------------------------------- #
 # PipelineConfig binding                                                      #
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted({p.duplex_plugin for p in OMNI_PIPELINES.values() if isinstance(p, PipelineConfig) and p.duplex_plugin}),
+)
+def test_duplex_tool_hook_signatures(path: str) -> None:
+    plugin = load_duplex_plugin(path, _encode_audio)
+    inspect.signature(plugin.note_published_function_call).bind(
+        {}, call_id="call_1", history_len=0, source_id=None, name="lookup"
+    )
+    inspect.signature(plugin.retire_pending_function_output).bind(
+        DuplexSessionConfig(model="m"), {}, pending_call_ids=frozenset()
+    )
 
 
 def test_pipeline_config_binds_one_duplex_plugin_path() -> None:

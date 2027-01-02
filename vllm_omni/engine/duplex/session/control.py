@@ -514,6 +514,13 @@ class SessionControl:
                 public = {"id": session.session_id}
             self._out.emit({"type": "session.updated", "session": public})
 
+        # Invalidate queued ACKs on a real transition, including off/on.
+        # Compatible updates still recheck the current lead limit at append.
+        was_enabled = previous_config.extra_body.get("silence_continuation") is not False
+        enabled = session.config.extra_body.get("silence_continuation") is not False
+        if was_enabled != enabled:
+            self._ctx.run.ack_config_revision = session.config_revision
+
     async def _on_conversation_item_create(self, event: dict[str, object]) -> None:
         session = self._ctx.session
         payload = event.get("payload")

@@ -1976,6 +1976,8 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object] | None:
         del config
         if not current.get("fish_tool_pending"):
