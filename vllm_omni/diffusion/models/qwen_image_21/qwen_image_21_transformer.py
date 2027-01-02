@@ -53,6 +53,7 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import eligible as pointwis
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, silu_mul
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
+from vllm_omni.diffusion.models.qwen_image_21.cuda_fused_ops import prepare_decode_qkv
 from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
@@ -714,6 +715,29 @@ class QwenImage21Attention(nn.Module):
         batch_size, seq_len, _ = hidden_states.shape
 
         qkv, _ = self.to_qkv(hidden_states)
+        if (
+            torch.compiler.is_compiling()
+            and kv_cache is not None
+            and cache_write_len is None
+            and self.prefix_kv_cache_dtype is None
+            and not sp_decode
+            and sp_prefix_len == 0
+            and attn_metadata is None
+            and self.head_dim == 128
+            and self.num_heads == self.num_kv_heads
+            and self.norm_q.bias is None
+            and self.norm_k.bias is None
+            and self.norm_q.eps == self.norm_k.eps
+        ):
+            prefix = kv_cache[cache_branch]
+            prepared = prepare_decode_qkv(
+                qkv, self.norm_q.weight, self.norm_k.weight, freqs, prefix["key"], prefix["value"], self.norm_q.eps
+            )
+            if prepared is not None:
+                query, key, value = prepared
+                output = self.attn(query, key, value, None)
+                return self.to_out(output.flatten(2, 3).type_as(hidden_states))
+
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
         query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -1762,8 +1786,14 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             # The model shares one modulation across all blocks. Materialize
             # its token selection/scale/tanh once per step, using the same ops.
             scale1, gate1, scale2, gate2 = modulation.chunk(4, dim=-1)
+            cuda_broadcast = (
+                joint_hidden_states.device.type == "cuda"
+                and torch.version.hip is None
+                and not self._enforce_eager
+                and not self.enable_cuda_graph_decode
+            )
             decode_broadcast = (
-                joint_hidden_states.device.type in ("npu", "musa")
+                (joint_hidden_states.device.type in ("npu", "musa") or cuda_broadcast)
                 and joint_hidden_states.dtype == torch.bfloat16
                 and batch_size == 1
                 and is_decode
