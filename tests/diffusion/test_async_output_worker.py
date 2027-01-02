@@ -937,8 +937,16 @@ class TestStepExecutionAsyncOutputOffload:
         cpu_dict_out = DiffusionOutput(output={"payload": {"image": torch.zeros((2, 2))}, "metadata": {}})
         cpu_tuple_out = DiffusionOutput(output=(torch.zeros((2, 2)), "ok"))
         typed_media_out = DiffusionOutput(
-            output=torch.empty((2, 2), device="meta"),
-            media=MagicMock(spec=DiffusionMediaOutput),
+            media=DiffusionMediaOutput(
+                video=VideoMediaOutput(
+                    tensor=torch.empty((1, 3, 2, 4, 4), device="meta"),
+                    spec=VideoTensorSpec(
+                        layout=VideoTensorLayout.BCTHW,
+                        encoding=VideoTensorEncoding.NORMALIZED_FLOAT,
+                        value_range=VideoValueRange.NEGATIVE_ONE_TO_ONE,
+                    ),
+                ),
+            ),
         )
 
         ro_dict = RunnerOutput(request_id="r-dict", finished=True, result=dict_out)
@@ -984,6 +992,256 @@ class TestStepExecutionAsyncOutputOffload:
         got = executor._dequeue_one_with_failure_polling(deadline=None, method="execute_step")
         assert got is sentinel
         executor._result_mq.dequeue.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arrival_order", ["batch_first", "output_ready_first"])
+    async def test_worker_to_engine_non_playback_async_output_e2e(self, mocker, monkeypatch, arrival_order):
+        """Primary step-mode path: a finished, non-playback device-resident
+        DiffusionOutput offloads onto the worker async thread, flows through
+        MultiprocDiffusionExecutor._result_pump and StepScheduler.update_from_output
+        with result=None + async_output_id, and resolves to the unpacked tensor
+        at the DiffusionEngine stream consumer under both arrival orders.
+        """
+        import asyncio
+        from collections import OrderedDict
+
+        from vllm_omni.diffusion.data import OmniDiffusionConfig
+        from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
+        from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+        from vllm_omni.diffusion.sched import DiffusionRequestStatus, StepScheduler
+        from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+        class _InMemoryMQ:
+            def __init__(self) -> None:
+                self._q: queue.Queue = queue.Queue()
+
+            def enqueue(self, msg, timeout=None) -> None:
+                self._q.put(msg)
+
+            def dequeue(self, timeout: float = 1.0):
+                try:
+                    return self._q.get(timeout=min(timeout, 0.05))
+                except queue.Empty as exc:
+                    raise TimeoutError("queue empty") from exc
+
+        expected_tensor = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        fake_event = object()
+        mock_platform = mocker.MagicMock()
+        mock_platform.record_device_event.return_value = fake_event
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform",
+            mock_platform,
+        )
+        fake_stream = mocker.MagicMock()
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.torch.Stream",
+            return_value=fake_stream,
+        )
+        monkeypatch.setattr(diffusion_ipc, "_SHM_TENSOR_THRESHOLD", 1)
+
+        allow_bg_pack = threading.Event()
+        if arrival_order == "output_ready_first":
+            allow_bg_pack.set()
+        output_ready_cached = threading.Event()
+
+        def _pack_with_simulated_d2h(value, d2h_stream=None, **kwargs):
+            if d2h_stream is not None and isinstance(value, DiffusionOutput):
+                assert allow_bg_pack.wait(timeout=5.0), "timed out waiting to release async packer"
+                assert isinstance(value.output, torch.Tensor) and value.output.device.type == "meta"
+                # Simulate side-stream D2H materialization before real POSIX SHM packing.
+                value.output = expected_tensor.clone()
+                return diffusion_ipc.pack_diffusion_output_shm(value)
+            return diffusion_ipc.pack_diffusion_output_shm(value)
+
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm",
+            side_effect=_pack_with_simulated_d2h,
+        )
+
+        result_mq = _InMemoryMQ()
+        proc = _make_worker_proc(step_execution=True)
+        proc._async_output_queue = queue.Queue()
+        proc.result_mq = result_mq
+
+        if arrival_order == "output_ready_first":
+            original_enqueue = proc._enqueue_result
+
+            def _ordered_enqueue(msg):
+                if isinstance(msg, BatchRunnerOutput):
+                    assert output_ready_cached.wait(timeout=5.0), "OUTPUT_READY did not arrive first"
+                original_enqueue(msg)
+
+            proc._enqueue_result = _ordered_enqueue  # type: ignore[method-assign]
+
+        worker_async_thread = threading.Thread(target=proc._async_output_loop, daemon=True)
+        worker_async_thread.start()
+
+        executor = object.__new__(MultiprocDiffusionExecutor)
+        executor.od_config = SimpleNamespace(step_execution=True)
+        executor._closed = False
+        executor._is_failed = False
+        executor._result_mq = result_mq
+        executor._result_mqs = [result_mq]
+        executor._rpc_id_counter = 0
+        executor._rpc_id_lock = threading.Lock()
+        executor._rpc_futures = {}
+        executor._output_futures = {}
+        executor._completed_outputs = {}
+        executor._batch_split_map = {}
+        executor._dropped_output_ids = OrderedDict()
+        executor._futures_lock = threading.RLock()
+        executor._chunk_ready_handler = None
+        executor._pump_running = False
+        executor._pump_stop = threading.Event()
+        executor._sync_result_buffer = queue.Queue()
+        executor._result_pump_threads = []
+        executor._result_pump_thread = None
+        executor._processes = []
+        executor._shutdown_cleaner = None
+        executor._finalizer = SimpleNamespace(alive=False)
+        executor.collective_rpc = MagicMock(return_value=None)
+
+        if arrival_order == "output_ready_first":
+            original_finish_output = executor._finish_output
+
+            def _track_finish_output(async_output_id, output, exc=None):
+                original_finish_output(async_output_id, output, exc)
+                output_ready_cached.set()
+
+            executor._finish_output = _track_finish_output  # type: ignore[method-assign]
+
+        executor._start_result_pump()
+
+        scheduler = StepScheduler()
+        scheduler.initialize(OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None))
+
+        observed_update_inputs: list[tuple[str, DiffusionOutput | None, str | None, int | None]] = []
+        observed_update_results: list[tuple[set[str], DiffusionRequestStatus | None, str | None]] = []
+        real_update_from_output = scheduler.update_from_output
+
+        def _spy_update_from_output(sched_output, runner_output):
+            for req_id in sched_output.scheduled_request_ids:
+                ro = runner_output.get_request_output(req_id)
+                assert ro is not None
+                observed_update_inputs.append((req_id, ro.result, ro.async_output_id, ro.step_index))
+            finished = real_update_from_output(sched_output, runner_output)
+            for req_id in sched_output.scheduled_request_ids:
+                st = scheduler.get_request_state(req_id)
+                observed_update_results.append((set(finished), st.status if st else None, st.error if st else None))
+            return finished
+
+        scheduler.update_from_output = _spy_update_from_output  # type: ignore[method-assign]
+
+        def execute_step(sched_output):
+            request_id = sched_output.scheduled_request_ids[0]
+            payload = torch.empty((4, 4), dtype=torch.float32, device="meta")
+            batch = BatchRunnerOutput(
+                runner_outputs=[
+                    RunnerOutput(
+                        request_id=request_id,
+                        step_index=1,
+                        finished=True,
+                        result=DiffusionOutput(output=payload, finished=True),
+                    )
+                ]
+            )
+            proc._return_result(batch)
+            return executor._dequeue_one_with_failure_polling(deadline=None, method="execute_stepwise")
+
+        engine = DiffusionEngine.__new__(DiffusionEngine)
+        engine._request_chunk_states = {}
+        engine._closed = False
+        engine.od_config = SimpleNamespace(streaming_output=False, max_num_seqs=1)
+        engine.executor = executor
+        engine.scheduler = scheduler
+        engine.step_execution = True
+        engine.supports_request_batch = False
+        engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
+        engine.execute_fn = execute_step
+        engine._rpc_lock = threading.RLock()
+        engine._cv = threading.Condition(engine._rpc_lock)
+        engine._out_streams = {}
+        engine._unclaimed_async_outputs = {}
+        engine._shutdown_output_futures = {}
+        engine._streaming_playback = {}
+        engine.abort_queue = queue.Queue()
+        engine._rpc_queue = queue.Queue()
+        engine._scheduling_paused = False
+        engine.main_loop = asyncio.get_running_loop()
+        engine.stop_event = threading.Event()
+        engine._loop_started = True
+        engine.worker_thread = threading.Thread(target=engine._busy_loop, daemon=True)
+        engine.worker_thread.start()
+
+        try:
+            engine.add_request(
+                OmniDiffusionRequest(
+                    request_id="req-img",
+                    prompt="a cat",
+                    sampling_params=OmniDiffusionSamplingParams(num_inference_steps=1),
+                )
+            )
+            stream = engine.get_output_stream("req-img")
+            if arrival_order == "batch_first":
+                # Wait until engine has enqueued the async handle and consumer is waiting.
+                consume_task = asyncio.create_task(anext(stream))
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    with executor._futures_lock:
+                        if executor._output_futures:
+                            break
+                    await asyncio.sleep(0.01)
+                assert executor._output_futures, "expected consumer to wait on pending async output"
+                allow_bg_pack.set()
+                delivered = await asyncio.wait_for(consume_task, timeout=5.0)
+            else:
+                delivered = await asyncio.wait_for(anext(stream), timeout=5.0)
+
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+
+            # Worker offloaded the finished non-playback meta tensor onto the side stream.
+            mock_platform.record_device_event.assert_called_once_with()
+            fake_stream.wait_event.assert_called_once_with(fake_event)
+            fake_stream.synchronize.assert_called_once_with()
+            assert proc.drain_async_outputs(timeout=5.0)
+            assert proc._async_output_pending == 0
+
+            # StepScheduler.update_from_output observed result=None + async_output_id
+            # and transitioned the request cleanly to FINISHED_COMPLETED.
+            assert len(observed_update_inputs) == 1
+            req_id, ro_result, ro_async_id, ro_step_index = observed_update_inputs[0]
+            assert req_id == "req-img"
+            assert ro_result is None
+            assert ro_async_id is not None
+            assert ro_step_index == 1
+            assert observed_update_results == [({"req-img"}, DiffusionRequestStatus.FINISHED_COMPLETED, None)]
+
+            # Consumer received the unpacked tensor payload (not output=None).
+            assert delivered.finished is True
+            assert delivered.error is None
+            assert isinstance(delivered.output, torch.Tensor)
+            assert delivered.output.device.type == "cpu"
+            assert torch.equal(delivered.output, expected_tensor)
+
+            # All async bookkeeping is retired after delivery.
+            assert not engine._unclaimed_async_outputs
+            with executor._futures_lock:
+                assert not executor._output_futures
+                assert not executor._completed_outputs
+        finally:
+            allow_bg_pack.set()
+            output_ready_cached.set()
+            with engine._cv:
+                engine.stop_event.set()
+                engine._cv.notify_all()
+            engine.worker_thread.join(timeout=5.0)
+            proc._async_output_queue.put(None)
+            worker_async_thread.join(timeout=5.0)
+            executor.shutdown()
+            assert not engine.worker_thread.is_alive()
+            assert not worker_async_thread.is_alive()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("max_output_bytes", [32, 128])
