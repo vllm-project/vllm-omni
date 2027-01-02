@@ -58,6 +58,10 @@ class ResolvedOffload:
     def __post_init__(self) -> None:
         object.__setattr__(self, "transfers", _FrozenMapping(self.transfers))
 
+    @property
+    def low_cpu_mem_usage(self) -> bool:
+        return self.public is not None and self.public.low_cpu_mem_usage
+
     def offloads(self, component: str) -> bool:
         return component in self.components
 
