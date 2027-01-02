@@ -24,6 +24,7 @@ import time
 import weakref
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -86,14 +87,9 @@ from .tensor_utils import (
 logger = init_logger(__name__)
 
 
-def _host_copy_lanes(nbytes: int) -> int:
-    """Bound large single-threaded staging copies by worker affinity and rank count."""
-    if (
-        nbytes < (256 << 20)
-        or torch.get_num_threads() != 1
-        or not hasattr(os, "sched_getaffinity")
-        or not current_omni_platform.is_cuda()
-    ):
+def _eligible_host_copy_lanes(nbytes: int) -> int:
+    """Return CUDA staging copy lane count independent of intra-op thread count."""
+    if nbytes < (256 << 20) or not hasattr(os, "sched_getaffinity") or not current_omni_platform.is_cuda():
         return 1
     try:
         cpus = len(os.sched_getaffinity(0))
@@ -101,6 +97,13 @@ def _host_copy_lanes(nbytes: int) -> int:
         return 1
     ranks = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     return max(1, min(4, cpus // ranks, nbytes // (128 << 20)))
+
+
+def _host_copy_lanes(nbytes: int) -> int:
+    """Bound large single-threaded staging copies by worker affinity and rank count."""
+    if torch.get_num_threads() != 1:
+        return 1
+    return _eligible_host_copy_lanes(nbytes)
 
 
 def _copy_mmap_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -129,6 +132,37 @@ def _copy_mmap_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
     pending = len(futures) + 1
     for target, source in zip(targets[pending:], values[pending:], strict=True):
         copy_slice(target, source)
+
+
+def _staging_thread_budget() -> tuple[int, bool]:
+    """Return ``(threads, is_explicit)`` bounded by worker affinity and rank count."""
+    override = os.environ.get("VLLM_OMNI_DLO_STAGING_THREADS")
+    if override is not None:
+        return max(1, int(override)), True
+    cpus = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            cpus = len(os.sched_getaffinity(0))
+        except OSError:
+            pass
+    ranks = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    return max(1, min(16, cpus // max(1, ranks))), False
+
+
+@contextmanager
+def _staging_threads(target: int | None = None):
+    """Temporarily raise PyTorch intra-op threads and restore on exit."""
+    if target is None:
+        target, _ = _staging_thread_budget()
+    previous = torch.get_num_threads()
+    if target <= previous:
+        yield
+        return
+    torch.set_num_threads(target)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
 
 
 # A backend normally owns both objects below. This process-lifetime safety
@@ -750,23 +784,40 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         slot_buffers: dict[torch.dtype, torch.Tensor],
     ) -> dict[torch.dtype, torch.Tensor]:
         staged: dict[torch.dtype, torch.Tensor] = {}
-        for dtype, metas in metadata.items():
-            total_numel = sum(meta["numel"] for meta in metas)
-            destination = slot_buffers[dtype][:total_numel]
-            sources = cpu_sources[dtype]
-            for source_info, meta in zip(sources, metas, strict=True):
-                source = DistributedLayerwiseOffloadHook._resolve_mmap_source(source_info, meta, dtype)
-                start = meta["offset"]
-                physical_storage = destination[start : start + meta["numel"]]
-                if source.is_contiguous():
-                    _copy_mmap_tensor(physical_storage, source.flatten())
-                else:
-                    torch.as_strided(
-                        physical_storage,
-                        size=source.shape,
-                        stride=source.stride(),
-                    ).copy_(source)
-            staged[dtype] = destination
+        previous = torch.get_num_threads()
+        target, explicit = _staging_thread_budget()
+        with _staging_threads(target):
+            for dtype, metas in metadata.items():
+                total_numel = sum(meta["numel"] for meta in metas)
+                destination = slot_buffers[dtype][:total_numel]
+                sources = cpu_sources[dtype]
+                for source_info, meta in zip(sources, metas, strict=True):
+                    source = DistributedLayerwiseOffloadHook._resolve_mmap_source(source_info, meta, dtype)
+                    start = meta["offset"]
+                    physical_storage = destination[start : start + meta["numel"]]
+                    if source.is_contiguous():
+                        flat = source.flatten()
+                        if (
+                            not explicit
+                            and previous == 1
+                            and target > 1
+                            and physical_storage.is_pinned()
+                            and _eligible_host_copy_lanes(flat.nbytes) > 1
+                        ):
+                            torch.set_num_threads(1)
+                            try:
+                                _copy_mmap_tensor(physical_storage, flat)
+                            finally:
+                                torch.set_num_threads(target)
+                        else:
+                            _copy_mmap_tensor(physical_storage, flat)
+                    else:
+                        torch.as_strided(
+                            physical_storage,
+                            size=source.shape,
+                            stride=source.stride(),
+                        ).copy_(source)
+                staged[dtype] = destination
         return staged
 
     def _stage_mmap_sources(self, slot: int) -> dict[torch.dtype, torch.Tensor]:

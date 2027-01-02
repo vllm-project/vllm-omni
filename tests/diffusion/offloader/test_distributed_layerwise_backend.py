@@ -4437,3 +4437,202 @@ def test_mmap_staging_survives_partial_thread_start(monkeypatch):
     dst = torch.full_like(src, -1)
     dist_backend_module._copy_mmap_tensor(dst, src)
     assert len(calls) == 1 and torch.equal(dst, src)
+
+
+@pytest.mark.parametrize(
+    ("cpus", "ranks", "override", "expected"),
+    [
+        (16, 4, None, (4, False)),
+        (4, 4, None, (1, False)),
+        (128, 4, None, (16, False)),
+        (16, 1, None, (16, False)),
+        (16, 4, "12", (12, True)),
+        (16, 4, "1", (1, True)),
+    ],
+)
+def test_mmap_staging_thread_budget_shared_affinity_and_override(monkeypatch, cpus, ranks, override, expected):
+    if override is None:
+        monkeypatch.delenv("VLLM_OMNI_DLO_STAGING_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_DLO_STAGING_THREADS", override)
+    monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", lambda _: range(cpus), raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: ranks > 1)
+    monkeypatch.setattr(dist, "get_world_size", lambda: ranks)
+    assert dist_backend_module._staging_thread_budget() == expected
+
+
+def test_mmap_staging_thread_budget_affinity_oserror_fallback(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_DLO_STAGING_THREADS", raising=False)
+
+    def _fail(_pid):
+        raise OSError("affinity unavailable")
+
+    monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", _fail, raising=False)
+    monkeypatch.setattr(dist_backend_module.os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    assert dist_backend_module._staging_thread_budget() == (3, False)
+
+
+@pytest.mark.parametrize(
+    ("ambient", "cpus", "ranks", "expected_in_pack"),
+    [
+        (3, 16, 2, 8),
+        (6, 16, 4, 6),
+    ],
+)
+def test_mmap_staging_pack_uses_staging_threads_and_restores(monkeypatch, ambient, cpus, ranks, expected_in_pack):
+    monkeypatch.delenv("VLLM_OMNI_DLO_STAGING_THREADS", raising=False)
+    monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", lambda _: range(cpus), raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: ranks)
+    saved = torch.get_num_threads()
+    torch.set_num_threads(ambient)
+    seen: list[int] = []
+
+    def transform(tensor):
+        seen.append(torch.get_num_threads())
+        return tensor.t().contiguous().t()
+
+    contiguous = torch.randn(1000)
+    strided = torch.randn(8, 6).t()
+    cpu_sources = {
+        torch.float32: [
+            {"tensor": contiguous, "transform": None, "name": "w0"},
+            {"tensor": strided, "transform": transform, "name": "w1"},
+        ]
+    }
+    metadata = {
+        torch.float32: [
+            {"numel": 1000, "offset": 0, "shape": contiguous.shape, "stride": contiguous.stride()},
+            {"numel": 48, "offset": 1000, "shape": strided.shape, "stride": strided.stride()},
+        ]
+    }
+    slot = {torch.float32: torch.full((1053,), float("nan"))}
+    try:
+        staged = DistributedLayerwiseOffloadHook._pack_mmap_sources(cpu_sources, metadata, slot)[torch.float32]
+        after = torch.get_num_threads()
+    finally:
+        torch.set_num_threads(saved)
+
+    assert seen == [expected_in_pack]
+    assert after == ambient
+    assert torch.equal(staged[:1000], contiguous)
+    packed_strided = torch.as_strided(staged[1000:1048], size=strided.shape, stride=strided.stride())
+    assert torch.equal(packed_strided, strided)
+
+
+def test_mmap_staging_pack_restores_non_default_threads_on_failure(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_DLO_STAGING_THREADS", raising=False)
+    monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", lambda _: range(16), raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    saved = torch.get_num_threads()
+    torch.set_num_threads(3)
+
+    def failing_transform(_tensor):
+        assert torch.get_num_threads() == 8
+        raise RuntimeError("pack transform failure")
+
+    src = torch.randn(16)
+    cpu_sources = {torch.float32: [{"tensor": src, "transform": failing_transform, "name": "w_fail"}]}
+    metadata = {torch.float32: [{"numel": 16, "offset": 0, "shape": src.shape, "stride": src.stride()}]}
+    slot = {torch.float32: torch.empty(16)}
+    try:
+        with pytest.raises(RuntimeError, match="pack transform failure"):
+            DistributedLayerwiseOffloadHook._pack_mmap_sources(cpu_sources, metadata, slot)
+        assert torch.get_num_threads() == 3
+    finally:
+        torch.set_num_threads(saved)
+
+
+@pytest.mark.parametrize(
+    (
+        "is_cuda",
+        "override",
+        "expected_transform_threads",
+        "expected_big_lanes",
+        "expected_big_threads",
+        "expected_pool_changes",
+    ),
+    [
+        (True, None, 4, 2, 1, [4, 1, 4, 1]),
+        (True, "8", 8, 1, 8, [8, 1]),
+        (False, None, 4, 1, 4, [4, 1]),
+    ],
+)
+def test_mmap_staging_pack_preserves_cuda_pinned_copy_lanes(
+    monkeypatch,
+    is_cuda,
+    override,
+    expected_transform_threads,
+    expected_big_lanes,
+    expected_big_threads,
+    expected_pool_changes,
+):
+    if override is None:
+        monkeypatch.delenv("VLLM_OMNI_DLO_STAGING_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_DLO_STAGING_THREADS", override)
+    monkeypatch.setattr(dist_backend_module.current_omni_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", lambda _: range(16), raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+
+    orig_copy = dist_backend_module._copy_mmap_tensor
+    copy_obs: list[tuple[int, int, int]] = []
+
+    def spy_copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+        copy_obs.append((src.nbytes, dist_backend_module._host_copy_lanes(src.nbytes), torch.get_num_threads()))
+        orig_copy(dst, src)
+
+    monkeypatch.setattr(dist_backend_module, "_copy_mmap_tensor", spy_copy)
+
+    transform_threads: list[int] = []
+
+    def transform(tensor: torch.Tensor) -> torch.Tensor:
+        transform_threads.append(torch.get_num_threads())
+        return tensor.flip(0)
+
+    small = torch.arange(64, dtype=torch.uint8)
+    big_nbytes = 256 << 20
+    big = torch.full((big_nbytes,), 7, dtype=torch.uint8)
+    cpu_sources = {
+        torch.uint8: [
+            {"tensor": small, "transform": transform, "name": "w_small"},
+            {"tensor": big, "transform": None, "name": "w_big"},
+        ]
+    }
+    metadata = {
+        torch.uint8: [
+            {"numel": small.numel(), "offset": 0, "shape": small.shape, "stride": small.stride()},
+            {"numel": big.numel(), "offset": small.numel(), "shape": big.shape, "stride": big.stride()},
+        ]
+    }
+    slot = {torch.uint8: torch.zeros(small.numel() + big.numel(), dtype=torch.uint8)}
+    saved = torch.get_num_threads()
+    torch.set_num_threads(1)
+    orig_set_num_threads = torch.set_num_threads
+    pool_changes: list[int] = []
+
+    def spy_set_num_threads(n: int) -> None:
+        pool_changes.append(n)
+        orig_set_num_threads(n)
+
+    try:
+        monkeypatch.setattr(torch, "set_num_threads", spy_set_num_threads)
+        staged = DistributedLayerwiseOffloadHook._pack_mmap_sources(cpu_sources, metadata, slot)[torch.uint8]
+        after = torch.get_num_threads()
+    finally:
+        orig_set_num_threads(saved)
+
+    assert transform_threads == [expected_transform_threads]
+    assert copy_obs == [
+        (small.nbytes, 1, expected_transform_threads),
+        (big_nbytes, expected_big_lanes, expected_big_threads),
+    ]
+    assert pool_changes == expected_pool_changes
+    assert after == 1
+    assert torch.equal(staged[: small.numel()], small.flip(0))
+    assert int(staged[small.numel()]) == 7 and int(staged[-1]) == 7
