@@ -14,6 +14,7 @@ use super::{
 };
 
 mod copy;
+mod ipc;
 mod memory;
 mod scope;
 mod stream;
@@ -21,11 +22,14 @@ mod stream;
 #[cfg(test)]
 mod copy_tests;
 #[cfg(test)]
+mod ipc_tests;
+#[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
 mod tests;
 
 pub use copy::CopySpan;
+pub use ipc::{EventHandle, IpcBuffer, Mapping, MemHandle, ProducerEvent, ReaderEvent};
 pub use memory::DeviceBuffer;
 pub use stream::{CudaEvent, CudaStream, StreamRef};
 
@@ -161,10 +165,64 @@ impl LibMissing {
     }
 }
 
+pub(super) struct IpcMemApi {
+    pub(super) enable_peer: unsafe extern "C" fn(c_int, c_uint) -> c_int,
+    pub(super) memset_async: unsafe extern "C" fn(Handle, c_int, usize, Handle) -> c_int,
+    pub(super) get_mem_handle: unsafe extern "C" fn(*mut MemHandle, Handle) -> c_int,
+    pub(super) open_mem_handle: unsafe extern "C" fn(*mut Handle, MemHandle, c_uint) -> c_int,
+    pub(super) close_mem_handle: unsafe extern "C" fn(Handle) -> c_int,
+}
+
+impl IpcMemApi {
+    fn load(rt: &Library) -> Result<Self, LibMissing> {
+        unsafe {
+            Ok(Self {
+                enable_peer: rt
+                    .load_fn(c"cudaDeviceEnablePeerAccess")
+                    .map_err(LibMissing::from_err)?,
+                memset_async: rt
+                    .load_fn(c"cudaMemsetAsync")
+                    .map_err(LibMissing::from_err)?,
+                get_mem_handle: rt
+                    .load_fn(c"cudaIpcGetMemHandle")
+                    .map_err(LibMissing::from_err)?,
+                open_mem_handle: rt
+                    .load_fn(c"cudaIpcOpenMemHandle")
+                    .map_err(LibMissing::from_err)?,
+                close_mem_handle: rt
+                    .load_fn(c"cudaIpcCloseMemHandle")
+                    .map_err(LibMissing::from_err)?,
+            })
+        }
+    }
+}
+
+pub(super) struct IpcEventApi {
+    pub(super) get_event_handle: unsafe extern "C" fn(*mut EventHandle, Handle) -> c_int,
+    pub(super) open_event_handle: unsafe extern "C" fn(*mut Handle, EventHandle) -> c_int,
+}
+
+impl IpcEventApi {
+    fn load(rt: &Library) -> Result<Self, LibMissing> {
+        unsafe {
+            Ok(Self {
+                get_event_handle: rt
+                    .load_fn(c"cudaIpcGetEventHandle")
+                    .map_err(LibMissing::from_err)?,
+                open_event_handle: rt
+                    .load_fn(c"cudaIpcOpenEventHandle")
+                    .map_err(LibMissing::from_err)?,
+            })
+        }
+    }
+}
+
 pub(super) struct CudaRuntime {
     pub(super) count: u32,
     pub(super) api: CoreApi,
     pub(super) d2d: Result<D2dApi, LibMissing>,
+    pub(super) ipc_mem: Result<IpcMemApi, LibMissing>,
+    pub(super) ipc_event: Result<IpcEventApi, LibMissing>,
     poisoned: AtomicBool,
     pub(super) _libs: Option<(Library, Library)>,
 }
@@ -173,6 +231,8 @@ impl CudaRuntime {
     pub(super) fn from_api(
         api: CoreApi,
         d2d: Result<D2dApi, LibMissing>,
+        ipc_mem: Result<IpcMemApi, LibMissing>,
+        ipc_event: Result<IpcEventApi, LibMissing>,
         libs: Option<(Library, Library)>,
     ) -> DeviceResult<Arc<Self>> {
         let mut raw_count: c_int = 0;
@@ -184,6 +244,8 @@ impl CudaRuntime {
             count,
             api,
             d2d,
+            ipc_mem,
+            ipc_event,
             poisoned: AtomicBool::new(false),
             _libs: libs,
         }))
@@ -191,6 +253,12 @@ impl CudaRuntime {
 
     pub(super) fn d2d(&self) -> DeviceResult<&D2dApi> {
         self.d2d.as_ref().map_err(LibMissing::to_error)
+    }
+    pub(super) fn ipc_mem(&self) -> DeviceResult<&IpcMemApi> {
+        self.ipc_mem.as_ref().map_err(LibMissing::to_error)
+    }
+    pub(super) fn ipc_event(&self) -> DeviceResult<&IpcEventApi> {
+        self.ipc_event.as_ref().map_err(LibMissing::to_error)
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
@@ -255,7 +323,9 @@ impl CudaBackend {
         let (rt_lib, drv_lib) = (Library::open(CUDART)?, Library::open(DRIVER)?);
         let api = CoreApi::load(&rt_lib, &drv_lib)?;
         let d2d = D2dApi::load(&rt_lib);
-        let rt = CudaRuntime::from_api(api, d2d, Some((rt_lib, drv_lib)))?;
+        let ipc_mem = IpcMemApi::load(&rt_lib);
+        let ipc_event = IpcEventApi::load(&rt_lib);
+        let rt = CudaRuntime::from_api(api, d2d, ipc_mem, ipc_event, Some((rt_lib, drv_lib)))?;
         Ok(Self {
             rt,
             _nosend: PhantomData,
@@ -299,6 +369,40 @@ impl CudaBackend {
 
     pub fn alloc(&self, d: DeviceId, bytes: NonZeroUsize) -> DeviceResult<DeviceBuffer> {
         DeviceBuffer::alloc(Arc::clone(&self.rt), d, bytes)
+    }
+
+    pub fn ipc_buffer(&self, d: DeviceId, pages: NonZeroUsize) -> DeviceResult<IpcBuffer> {
+        IpcBuffer::new(Arc::clone(&self.rt), d, pages)
+    }
+
+    pub fn enable_peer(&self, from: DeviceId, to: DeviceId) -> DeviceResult<()> {
+        ipc::enable_peer(&self.rt, from, to)
+    }
+
+    /// Open a trusted peer's exported CUDA IPC memory handle on `d`.
+    ///
+    /// # Safety
+    /// `h` must be a live exported handle whose owner remains alive until [`Mapping::close`],
+    /// and `bytes` must match the exact exported allocation size.
+    pub unsafe fn open_ipc(
+        &self,
+        d: DeviceId,
+        h: MemHandle,
+        bytes: NonZeroUsize,
+    ) -> DeviceResult<Mapping> {
+        unsafe { Mapping::open(Arc::clone(&self.rt), d, h, bytes) }
+    }
+
+    pub fn ipc_event(&self, d: DeviceId) -> DeviceResult<ProducerEvent> {
+        ProducerEvent::new(Arc::clone(&self.rt), d)
+    }
+
+    /// Open a trusted peer's exported CUDA IPC event handle on `d`.
+    ///
+    /// # Safety
+    /// `h` must be a live exported event handle whose producer remains alive until [`ReaderEvent::close`].
+    pub unsafe fn open_event(&self, d: DeviceId, h: EventHandle) -> DeviceResult<ReaderEvent> {
+        unsafe { ReaderEvent::open(Arc::clone(&self.rt), d, h) }
     }
 
     /// Borrow an externally owned explicit CUDA stream without taking ownership.
@@ -351,6 +455,12 @@ impl DeviceBackend for CudaBackend {
             .with(Capability::Events);
         if self.rt.d2d.is_ok() {
             caps = caps.with(Capability::D2d);
+            if self.rt.ipc_mem.is_ok() {
+                caps = caps.with(Capability::IpcMemory);
+            }
+        }
+        if self.rt.ipc_event.is_ok() {
+            caps = caps.with(Capability::IpcEvent);
         }
         Ok(caps)
     }

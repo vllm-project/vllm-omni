@@ -54,6 +54,8 @@ pub enum Capability {
     Streams = 1 << 0,
     Events = 1 << 1,
     D2d = 1 << 2,
+    IpcMemory = 1 << 3,
+    IpcEvent = 1 << 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

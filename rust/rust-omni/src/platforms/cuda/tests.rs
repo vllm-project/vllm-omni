@@ -7,7 +7,10 @@ use std::ffi::{c_int, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::scope::DeviceScope;
-use super::{CoreApi, CudaBackend, CudaRuntime, D2dApi, Handle};
+use super::{
+    CoreApi, CudaBackend, CudaRuntime, D2dApi, EventHandle, Handle, IpcEventApi, IpcMemApi,
+    MemHandle,
+};
 use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,12 @@ pub(super) struct FakeState {
     pub(super) memcpy_rcs: VecDeque<c_int>,
     pub(super) copies: Vec<(usize, usize, usize, c_int)>,
     pub(super) frees: Vec<usize>,
+    pub(super) enable_peer_rc: c_int,
+    pub(super) ipc_open_mem_rc: c_int,
+    pub(super) ipc_open_mem_null: bool,
+    pub(super) ipc_open_ev_null: bool,
+    pub(super) ipc_closes: Vec<usize>,
+    pub(super) memsets: Vec<(usize, c_int, usize)>,
 }
 
 thread_local! {
@@ -185,19 +194,93 @@ pub(super) fn fake_d2d_api() -> D2dApi {
     }
 }
 
+pub(super) fn fake_ipc_mem_api() -> IpcMemApi {
+    unsafe extern "C" fn enable(_: c_int, _: c_uint) -> c_int {
+        with_fake(|s| s.enable_peer_rc)
+    }
+    unsafe extern "C" fn memset(p: Handle, v: c_int, n: usize, _: Handle) -> c_int {
+        with_fake(|s| {
+            s.memsets.push((p as usize, v, n));
+            0
+        })
+    }
+    unsafe extern "C" fn get_mem(out: *mut MemHandle, _: Handle) -> c_int {
+        unsafe { out.write(MemHandle([0xAB; 64])) };
+        0
+    }
+    unsafe extern "C" fn open_mem(out: *mut Handle, _: MemHandle, _: c_uint) -> c_int {
+        with_fake(|s| {
+            if s.ipc_open_mem_rc != 0 {
+                return s.ipc_open_mem_rc;
+            }
+            let h = if s.ipc_open_mem_null {
+                std::ptr::null_mut()
+            } else {
+                s.next_handle += 0x1000;
+                s.next_handle as Handle
+            };
+            unsafe { out.write(h) };
+            0
+        })
+    }
+    unsafe extern "C" fn close_mem(p: Handle) -> c_int {
+        with_fake(|s| {
+            s.ipc_closes.push(p as usize);
+            0
+        })
+    }
+    IpcMemApi {
+        enable_peer: enable,
+        memset_async: memset,
+        get_mem_handle: get_mem,
+        open_mem_handle: open_mem,
+        close_mem_handle: close_mem,
+    }
+}
+
+pub(super) fn fake_ipc_event_api() -> IpcEventApi {
+    unsafe extern "C" fn get_ev(out: *mut EventHandle, _: Handle) -> c_int {
+        unsafe { out.write(EventHandle([0xCD; 64])) };
+        0
+    }
+    unsafe extern "C" fn open_ev(out: *mut Handle, _: EventHandle) -> c_int {
+        with_fake(|s| {
+            let h = if s.ipc_open_ev_null {
+                std::ptr::null_mut()
+            } else {
+                s.next_handle += 16;
+                s.next_handle as Handle
+            };
+            unsafe { out.write(h) };
+            0
+        })
+    }
+    IpcEventApi {
+        get_event_handle: get_ev,
+        open_event_handle: open_ev,
+    }
+}
+
+pub(super) fn fake_runtime() -> crate::platforms::DeviceResult<std::sync::Arc<CudaRuntime>> {
+    CudaRuntime::from_api(
+        fake_core_api(),
+        Ok(fake_d2d_api()),
+        Ok(fake_ipc_mem_api()),
+        Ok(fake_ipc_event_api()),
+        None,
+    )
+}
+
 pub(super) fn fake_backend() -> CudaBackend {
     reset_fake();
-    CudaBackend::from_runtime(
-        CudaRuntime::from_api(fake_core_api(), Ok(fake_d2d_api()), None).unwrap(),
-    )
+    CudaBackend::from_runtime(fake_runtime().unwrap())
 }
 
 #[test]
 fn device_count_zero_vs_error_and_metadata() {
     reset_fake();
     with_fake(|s| s.count = 0);
-    let rt = CudaRuntime::from_api(fake_core_api(), Ok(fake_d2d_api()), None).unwrap();
-    let z = CudaBackend::from_runtime(rt);
+    let z = CudaBackend::from_runtime(fake_runtime().unwrap());
     assert!(
         z.device_count() == 0 && z.current_device().is_err() && z.caps(DeviceId::cuda(0)).is_err()
     );
@@ -207,9 +290,7 @@ fn device_count_zero_vs_error_and_metadata() {
         s.count_rc = 100;
         s.last_errs.push_back(700);
     });
-    let err = CudaRuntime::from_api(fake_core_api(), Ok(fake_d2d_api()), None)
-        .err()
-        .unwrap();
+    let err = fake_runtime().err().unwrap();
     assert!(matches!(
         err,
         DeviceError::Cuda {

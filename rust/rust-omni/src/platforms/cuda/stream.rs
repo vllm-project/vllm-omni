@@ -182,6 +182,36 @@ impl CudaEvent {
         })
     }
 
+    pub(super) fn from_imported(
+        rt: Arc<CudaRuntime>,
+        device: DeviceId,
+        raw: NonNull<c_void>,
+    ) -> Self {
+        Self {
+            inner: OwnedRaw {
+                rt,
+                device,
+                raw,
+                armed: false,
+                is_event: true,
+                _nosend: PhantomData,
+            },
+            recorded: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.inner.armed = false;
+    }
+
+    pub(super) const fn raw(&self) -> NonNull<c_void> {
+        self.inner.raw
+    }
+
+    pub(super) fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.inner.rt
+    }
+
     pub const fn device(&self) -> DeviceId {
         self.inner.device
     }

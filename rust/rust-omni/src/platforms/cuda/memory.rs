@@ -65,6 +65,18 @@ impl DeviceBuffer {
         DeviceSlice::from_checked(self.device, self.raw, self.bytes)
     }
 
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(super) const fn raw(&self) -> NonNull<u8> {
+        self.raw
+    }
+
+    pub(super) fn runtime(&self) -> &Arc<CudaRuntime> {
+        &self.rt
+    }
+
     fn free_now(&mut self) -> DeviceResult<()> {
         self.armed = false;
         let free = self.rt.d2d()?.free;
