@@ -202,7 +202,9 @@ def _codec_config(transfer_manager: Any, *, first_chunk: bool = False) -> tuple[
     config = config if isinstance(config, dict) else {}
     chunk_frames = int(config.get("codec_chunk_frames", 25))
     if first_chunk:
-        chunk_frames = int(config.get("codec_first_chunk_frames", chunk_frames))
+        raw_first = config.get("codec_first_chunk_frames")
+        if raw_first is not None:
+            chunk_frames = int(raw_first)
     left_context_frames = int(config.get("codec_left_context_frames", 3))
     if chunk_frames <= 0 or left_context_frames < 0:
         raise ValueError(
@@ -444,9 +446,7 @@ def tts2code2wav_async_chunk(
         finished = finished or any(token in stop_ids for token in getattr(request, "sampled_token_ids", ()))
     if finished and condition_key is not None:
         record["last_closed_condition"] = condition_key
-    chunk_frames, left_context_frames = _codec_config(
-        transfer_manager, first_chunk=unit_aligned and not state["codec_end"]
-    )
+    chunk_frames, left_context_frames = _codec_config(transfer_manager, first_chunk=not state["codec_end"])
     flush_pending = finished
     if live:
         last_chunk = bool(flush_pending and live_turn_end)

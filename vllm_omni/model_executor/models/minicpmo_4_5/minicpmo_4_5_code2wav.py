@@ -453,6 +453,10 @@ class MiniCPMO45Code2Wav(nn.Module):
         self._prefetch_setup_holder: str | None = None
         # The holder's prompt features, to check its setup is still cached.
         self._prefetch_setup_features: PromptFeatures | None = None
+        raw_initial_chunk_frames = extra.get("initial_codec_chunk_frames")
+        if raw_initial_chunk_frames is None:
+            raw_initial_chunk_frames = extra.get("codec_first_chunk_frames")
+        initial_codec_chunk_frames = 0 if raw_initial_chunk_frames is None else int(raw_initial_chunk_frames)
         self._connector_config = {
             "token2wav_capture_reference_frontend": read_bool_flag(
                 extra, "token2wav_capture_reference_frontend", False
@@ -460,7 +464,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             "flow_reference_max_codec_frames": int(extra.get("flow_reference_max_codec_frames", 0)),
             "flow_cuda_relative_sdpa": read_bool_flag(extra, "flow_cuda_relative_sdpa", False),
             "codec_chunk_frames": int(extra.get("codec_chunk_frames", 25)),
-            "initial_codec_chunk_frames": int(extra.get("initial_codec_chunk_frames", 0)),
+            "initial_codec_chunk_frames": initial_codec_chunk_frames,
             "codec_left_context_frames": int(extra.get("codec_left_context_frames", 3)),
             "hift_max_lazy_graphs": int(extra.get("hift_max_lazy_graphs", 8)),
             "hift_graph_codec_chunk_frames": list(extra.get("hift_graph_codec_chunk_frames") or ()),
@@ -470,7 +474,11 @@ class MiniCPMO45Code2Wav(nn.Module):
         }
         if "flow_cache_suffix_frames" in extra:
             self._connector_config["flow_cache_suffix_frames"] = extra["flow_cache_suffix_frames"]
-        if self._connector_config["codec_chunk_frames"] <= 0 or self._connector_config["codec_left_context_frames"] < 0:
+        if (
+            self._connector_config["codec_chunk_frames"] <= 0
+            or self._connector_config["initial_codec_chunk_frames"] < 0
+            or self._connector_config["codec_left_context_frames"] < 0
+        ):
             raise ValueError(f"Invalid MiniCPM-o connector chunk configuration: {self._connector_config}")
         max_num_seqs = getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", None)
         raw_capture_batch_sizes = extra.get("hift_graph_capture_batch_sizes")

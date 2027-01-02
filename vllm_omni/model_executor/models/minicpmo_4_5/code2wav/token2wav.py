@@ -1543,16 +1543,18 @@ class BatchedToken2Wav(nn.Module):
             for module in (embed, getattr(encoder, "up_embed", None))
             if isinstance(getattr(getattr(module, "pos_enc", None), "pe", None), torch.Tensor)
         ]
-        # Default width: the steady duplex chunk, the left context plus one unit of new frames.
-        unit = int(connector.get("initial_codec_chunk_frames", 0) or 0) or int(connector.get("codec_chunk_frames", 25))
+        left_context = int(connector.get("codec_left_context_frames", 3))
+        chunk_frames = int(connector.get("codec_chunk_frames", 25))
+        initial_frames = int(connector.get("initial_codec_chunk_frames", 0) or 0)
+        default_widths = {left_context + chunk_frames}
+        if initial_frames:
+            default_widths.add(left_context + initial_frames)
         graphs = self._chunk_encoder_graph or FlowEncoderGraphs(
             functools.partial(self._encode_chunk_eager, last_chunk=False),
             chunk_forward=self._encode_chunk_eager,
         )
         graphs.rows = tuple(sorted(set(config.get("rows") or [1])))
-        graphs.token_widths = tuple(
-            sorted(set(config.get("token_widths") or [int(connector.get("codec_left_context_frames", 3)) + unit]))
-        )
+        graphs.token_widths = tuple(sorted(set(config.get("token_widths") or default_widths)))
         graphs.lookahead = lookahead
         graphs.upsample = self._upsample_stride()
         graphs._held_tensors = lambda: tuple(module.pos_enc.pe for module in tables)
