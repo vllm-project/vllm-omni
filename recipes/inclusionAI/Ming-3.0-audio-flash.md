@@ -266,6 +266,30 @@ repetition blocking for text-only transcription; use a full profile for speech o
 Tiny templates have configuration-resolution coverage; validate their checkpoint
 compatibility, memory requirements and output quality on the target GPU.
 
+### MTP speculative decoding (Tiny thinker-only)
+
+The checkpoint ships one MTP layer (`num_nextn_predict_layers: 1`). Enable it
+as the Thinker's draft model with a stage override:
+
+```bash
+vllm serve inclusionAI/Ming-3.0-audio-tiny --omni \
+    --deploy-config ming3_audio_tiny_thinker_only.yaml \
+    --stage-overrides '{"0": {"speculative_config": {"method": "mtp", "num_speculative_tokens": 1}}}' \
+    --served-model-name ming3-audio-tiny --port 8091
+```
+
+The drafter loads the MTP weights from the same checkpoint and needs no extra
+download. It is validated on the Tiny thinker-only profile with one draft token.
+Decode at concurrency 1 was 58% faster on H100 (vLLM 0.35.0) and 7% faster on
+A40 (vLLM 0.36.0), so measure it on your GPU before enabling it.
+
+Greedy output matched the run without MTP on H100 at concurrency 1. On A40,
+audio QA and chat replies differed, because matrix multiplication there rounds
+differently for the two tokens of an MTP step than for the single token of a
+normal decode step. The quality of those replies was not scored. Do not enable
+MTP on the ASR profiles: their no-repeat n-gram blocking requires
+non-speculative decoding. Use MTP with the thinker-only profile.
+
 ## Verification
 
 Use a full Thinker/Talker profile for the speech-output examples. Text-only profiles support transcription and text QA. Run client requests in a separate terminal after the server is ready.
