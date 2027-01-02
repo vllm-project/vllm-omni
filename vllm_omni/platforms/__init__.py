@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import logging
+import os
 import subprocess
 import traceback
 from itertools import chain
@@ -159,8 +160,16 @@ builtin_omni_platform_plugins = {
 }
 
 
+# Set by the diffusion executor for workers of a ``devices: "cpu"`` stage, so
+# the worker process resolves the host-CPU platform even on an accelerator host.
+OMNI_PLATFORM_ENV = "VLLM_OMNI_PLATFORM"
+
+
 def resolve_current_omni_platform_cls_qualname() -> str:
     """Resolve the current OmniPlatform class qualified name."""
+    if os.environ.get(OMNI_PLATFORM_ENV, "").strip().lower() == "cpu":
+        logger.debug("%s=cpu, vLLM-Omni is running on CPUOmniPlatform", OMNI_PLATFORM_ENV)
+        return "vllm_omni.platforms.cpu.platform.CPUOmniPlatform"
     # SAIL's NVML compatibility layer also reports PPUs as CUDA devices.
     sail_platform = sail_omni_platform_plugin()
     if sail_platform is not None:

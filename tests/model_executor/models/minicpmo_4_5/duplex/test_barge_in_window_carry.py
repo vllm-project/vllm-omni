@@ -105,7 +105,6 @@ def _scheduler() -> OmniARScheduler:
     sched.queued_workload_tally = None
     sched.max_model_len = 4096
     sched.hash_block_size = 16
-    sched.chunk_transfer_adapter = None
     sched.kv_holding_waiting = set()
     sched.deferred_waiting = set()
     sched._free_request_blocks = MagicMock()
@@ -1050,6 +1049,7 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
 
     config = VllmConfig()
     config.model_config = SimpleNamespace(
+        enforce_eager=True,
         scheduler_window_policy="vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy",
         multimodal_config=None,
         uses_mrope=False,

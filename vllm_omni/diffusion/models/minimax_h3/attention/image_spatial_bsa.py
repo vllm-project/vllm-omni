@@ -226,7 +226,6 @@ class ImageSpatialBSA:
         *,
         strategy: bool,
         use_ring: bool,
-        ascend_vsa: bool,
         gated: bool,
     ) -> bool:
         """Allow only plain, unsharded FlashAttention without a custom KV path.
@@ -243,7 +242,6 @@ class ImageSpatialBSA:
             and not attention.is_paged_kv_active()
             and attention.parallel_strategy.name == "none"
             and attention._effective_kv_cache_dtype() is None
-            and not ascend_vsa
             and not gated
         )
 

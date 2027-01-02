@@ -26,8 +26,7 @@ perf JSON.
   There is currently no diffusion Perf step in the weekly pipeline, so adding one
   is a new wiring decision, not a copy of an existing diffusion row.
 
-Mark the weekly variant with `slow` in the JSON `mark` array, following the omni
-`test_qwen3_omni_async_chunk.json` pattern.
+Mark the weekly variant with `slow` in the JSON `mark` array.
 
 ## NPU routing
 

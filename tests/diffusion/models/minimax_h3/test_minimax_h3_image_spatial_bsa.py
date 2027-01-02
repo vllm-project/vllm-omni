@@ -11,6 +11,7 @@ import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends.abstract import ImageTokenSpan, VideoTokenLayout, VideoTokenSpan
+from vllm_omni.diffusion.attention.backends.fastvideo_vsa import FastVideoVSABackend
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3.attention import image_spatial_bsa as bsa
@@ -131,20 +132,17 @@ def test_disabled_plan_preserves_taomate_attention_signature():
     signature(TaoMateH3StreamingAttention.forward).bind(block.attn, *args, **options)
 
 
-@pytest.mark.cpu
-def test_dispatch_keeps_dense_path_for_incompatible_calls():
+@pytest.fixture
+def packed_spatial_call():
+    """Build a padded BF16 call with a real spatial plan and recording executors."""
     used = 16384 + 33
     total = used + 17
     q = torch.zeros(total, 1, 128, dtype=torch.bfloat16)
     op = Mock(return_value=(q[:used], None))
+    layout = _layout(33)
     with patch.object(bsa, "_resolve_op", return_value=op):
-        plan = bsa.ImageSpatialBSA.prepare(_layout(33), 33, 0.125, _CPU)
+        plan = bsa.ImageSpatialBSA.prepare(layout, 33, 0.125, _CPU)
     assert plan is not None
-    assert not plan.supports(q[None], q[None], q[None].float(), used, total)
-    assert not plan.supports(q[None], q[None], q[None], used, total * 2)
-    assert not plan.supports(q[None], q[None], q[None], used - 1, total)
-    batch = q.expand(2, -1, -1, -1)
-    assert not plan.supports(batch, batch, batch, used, total)
 
     layer = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
     torch.nn.Module.__init__(layer)
@@ -157,7 +155,61 @@ def test_dispatch_keeps_dense_path_for_incompatible_calls():
     layer.attention = dense
     layer.to_gate_compress = None
     layer.softmax_scale = 128**-0.5
-    params = dict(cu_seqlens=torch.tensor([0, used, total], dtype=torch.int32), max_seqlen=used, packed_total=total)
+    params = dict(
+        cu_seqlens=torch.tensor([0, used, total], dtype=torch.int32),
+        max_seqlen=used,
+        packed_total=total,
+        video_layout=layout,
+        vsa_prefix_segments=(1, 32),
+    )
+    return layer, q, plan, params
+
+
+@pytest.mark.cpu
+def test_resolved_vsa_keeps_prefix_with_spatial_plan(packed_spatial_call, monkeypatch):
+    """A gateless VSA layer needs its prefix even without a FastH3 environment override."""
+    layer, q, plan, params = packed_spatial_call
+    monkeypatch.setattr(blocks.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    layer.attention.attn_backend = FlashAttentionBackend
+    layer.attention.effective_attention.return_value = (None, FastVideoVSABackend, None)
+
+    layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
+
+    plan.op.assert_not_called()
+    layer.attention.assert_called_once()
+    metadata = layer.attention.call_args.args[3]
+    assert metadata.extra["vsa_h3_prefix_segments"] == (1, 32)
+    assert metadata.extra["vsa_h3_gateless"] is True
+
+
+@pytest.mark.cpu
+def test_resolved_flash_uses_spatial_bsa_despite_legacy_vsa_mode(packed_spatial_call, monkeypatch):
+    """A legacy FastH3 setting must not veto an eligible resolved Flash layer."""
+    layer, q, plan, params = packed_spatial_call
+    monkeypatch.setattr(blocks.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+
+    output = layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
+
+    plan.op.assert_called_once()
+    layer.attention.assert_not_called()
+    assert output.shape == q.shape
+
+
+@pytest.mark.cpu
+def test_dispatch_keeps_dense_path_for_incompatible_calls(packed_spatial_call):
+    """Preserve the original backend for incompatible calls and propagate operator failures."""
+    layer, q, plan, params = packed_spatial_call
+    dense, op = layer.attention, plan.op
+    used, total = params["max_seqlen"], params["packed_total"]
+    assert not plan.supports(q[None], q[None], q[None].float(), used, total)
+    assert not plan.supports(q[None], q[None], q[None], used, total * 2)
+    assert not plan.supports(q[None], q[None], q[None], used - 1, total)
+    batch = q.expand(2, -1, -1, -1)
+    assert not plan.supports(batch, batch, batch, used, total)
     with patch.object(FlashAttentionBackend, "supports_packed_mask_free", return_value=True):
         layer._run_packed_attention(q, q, q, **params)
         layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan, gate_compress=q)

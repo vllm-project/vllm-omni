@@ -184,8 +184,7 @@ def test_batched_prompt_consumption_matches_serial_and_clears_cache(task_type: s
 @pytest.mark.parametrize(
     "device",
     [
-        pytest.param("cuda", id="l4", marks=hardware_marks(res={"cuda": "L4"})),
-        pytest.param("cuda", id="h100-h200", marks=hardware_marks(res={"cuda": ["H100", "H200"]})),
+        pytest.param("cuda", id="l4-h200", marks=hardware_marks(res={"cuda": ["L4", "H200"]})),
         pytest.param("cuda", id="mi325", marks=hardware_marks(res={"rocm": "MI325"})),
     ],
 )

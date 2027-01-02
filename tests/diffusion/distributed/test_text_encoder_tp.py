@@ -366,6 +366,22 @@ def test_qwen3_5_sharded_matches_unsharded(tp_size):
         torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_weight_gather_keeps_complete_projections_and_attention_layout(tp_size):
+    base = _tiny_qwen3_5()
+    inputs = torch.randint(0, 128, (1, 13))
+    expected = _last_hidden(base, inputs)
+    for result in _run_sharded(base, tp_size, inputs, gather_weights=True):
+        assert torch.equal(result, expected)
+    group = _ThreadGroup(tp_size, 0, {})
+    sharded = shard_text_encoder(copy.deepcopy(base), group, gather_weights=True)
+    full = base.layers[3].self_attn
+    local = sharded.layers[3].self_attn
+    assert full.num_key_value_groups == local.num_key_value_groups
+    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        assert getattr(local, name).weight.shape[0] * tp_size == getattr(full, name).weight.shape[0]
+
+
 def test_qwen3_5_shard_layout_replicates_kv_heads():
     model = shard_text_encoder(_tiny_qwen3_5(), _ThreadGroup(8, 5, {}), replicate_kv=True)
     linear, full = model.layers[0].linear_attn, model.layers[3].self_attn

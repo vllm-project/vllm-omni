@@ -174,9 +174,10 @@ def test_code2wav_runtime_disables_internal_format_and_jit(monkeypatch):
         {"code2wav_fused_qkv_norm": False},
         {"code2wav_fused_qkv_norm": True},
         {"code2wav_fused_qkv_norm": None},
+        {"minicpmo_prefill_graph_startup": False},
     ],
 )
-def test_code2wav_removed_qkv_switch_warns_without_changing_dispatch(monkeypatch, additional_config):
+def test_code2wav_retired_options_warn_without_changing_dispatch(monkeypatch, additional_config):
     from unittest.mock import Mock
 
     warning = Mock()
@@ -197,6 +198,9 @@ def test_code2wav_removed_qkv_switch_warns_without_changing_dispatch(monkeypatch
         assert "including false" in message
         assert "Eligible FP32 and FP16 inputs automatically use fused QKV normalization" in message
         assert "native fallback" in message
+    elif "minicpmo_prefill_graph_startup" in additional_config:
+        warning.assert_called_once()
+        assert "minicpmo_prefill_graph_startup" in warning.call_args.args[0]
     else:
         warning.assert_not_called()
 

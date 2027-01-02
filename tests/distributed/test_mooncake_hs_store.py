@@ -18,7 +18,11 @@ from typing import Protocol
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import ChunkedTokenDatabase
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import KeyMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
+    KeyMetadata,
+    LayerRangeObjects,
+    RankLocalStoreLayout,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import MooncakeStoreConnectorStats
 
 from vllm_omni.distributed.kv_transfer.mooncake import connector as connector_module
@@ -91,9 +95,18 @@ def native_connector(native_store):
         model_revision="native-test-model-revision",
         load_timeout_seconds=2,
     )
+    # The pin requires an explicit store layout and keys it through
+    # LayerRangeObjects; this is the rank-local default it retired.
+    key_metadata = KeyMetadata("native-test", 0, 0, 0, (0, 0), cache_prefix=namespace)
     connector.connector_worker = NativeWorkerSeam(
         store=store,
-        token_dbs=[ChunkedTokenDatabase(KeyMetadata("native-test", 0, 0, 0, 0, cache_prefix=namespace), 4)],
+        token_dbs=[
+            ChunkedTokenDatabase(
+                key_metadata,
+                4,
+                store_layout=RankLocalStoreLayout(4, 4, LayerRangeObjects((key_metadata,), {})),
+            )
+        ],
     )
     attempt = Attempt("request", uuid.uuid4().hex, 5, [b"prefix-0"])
     hs = hs_key(namespace, attempt.hashes[0])
