@@ -30,9 +30,17 @@ def sm90_int8_supported(device: torch.device) -> bool:
 
 
 def fp8_linear_supported(device: torch.device) -> bool:
-    """Return True when the device is an NVIDIA CUDA GPU with SM89+ FP8 tensor-core support."""
+    """Return True on NVIDIA SM89+ CUDA GPUs and on ROCm gfx942 (MI300 series, e4m3fnuz)."""
     capability = cuda_capability(device)
-    return capability is not None and capability >= (8, 9)
+    if capability is not None:
+        return capability >= (8, 9)
+    from vllm_omni.platforms import current_omni_platform
+
+    return (
+        device.type == "cuda"
+        and current_omni_platform.is_rocm()
+        and current_omni_platform.get_device_capability(device.index or 0) == (9, 4)
+    )
 
 
 def _find_cutlass_include() -> tuple[str | None, str]:
