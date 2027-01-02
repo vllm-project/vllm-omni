@@ -27,6 +27,12 @@ measure tail latency and playout stalls before increasing the limit. Adjust
 `max_sessions`, `max_num_seqs`, `ar_default_generation_min_batch_size` and
 `mrt3_graph_sizes` together. Set `enforce_eager: true` to disable frame graphs.
 
+Keep `max_num_batched_tokens` at `max_model_len - 1` or higher. Each append adds
+one prompt token, and vLLM 0.36.0 lowers `max_model_len` to fit this budget for
+models without a KV cache, which ends sessions early. The default of 90112 is a
+limit of about one hour per session at 25 appends per second. On an RTX PRO 4500
+it raised GPU memory after startup by about 1 GiB compared with a budget of 64.
+
 Install the optional style-conditioning runtime when using text instructions
 or `ref_audio`:
 
@@ -80,9 +86,9 @@ Run the model contract tests from the checkout with the test dependencies instal
 python -m pytest -q tests/model_executor/models/test_magenta_realtime_3.py
 ```
 
-With the server running, send the session above, followed by 26 appends at
-40 ms intervals. Expect 26 ordered acknowledgements, a final `audio_end_ms`
-of 1040, and 25 output frames (192,000 PCM16 bytes). End with `session.close`
+With the server running, send the session above, followed by 100 appends at
+40 ms intervals. Expect 100 ordered acknowledgements, a final `audio_end_ms`
+of 4000, and 99 output frames (760,320 PCM16 bytes). End with `session.close`
 and wait for `session.closed`. On the tested GPU, four synchronized streams
 kept p95 below the 40 ms frame period in two 30 s loopback runs. Eight
 exceeded that budget. These observations exclude client network latency.

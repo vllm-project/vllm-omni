@@ -7,14 +7,18 @@ import io
 import sys
 import wave
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pybase64 as base64
 import pytest
 import torch
 from torch.nn import functional as F
+from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+from vllm_omni.config.stage_config import load_deploy_config
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexRuntimeConfigError
@@ -45,6 +49,28 @@ def test_configless_routing_and_checkpoint_geometry(tmp_path):
         StreamingSpectroStream(weights, 2)
         assert len(weights.targets) == 510
         assert sum(p.numel() for p in weights.parameters()) == 2_368_230_360
+
+
+def test_default_deploy_keeps_the_configured_session_length():
+    stage = load_deploy_config(get_deploy_config_path("magenta_realtime_3.yaml")).stages[0]
+    config = create_autospec(
+        VllmConfig,
+        instance=True,
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=stage.max_num_seqs,
+            max_num_batched_tokens=stage.max_num_batched_tokens,
+            max_model_len=stage.max_model_len,
+            is_encoder_decoder=False,
+        ),
+        model_config=create_autospec(
+            ModelConfig, instance=True, max_model_len=stage.max_model_len, runner_type="generate"
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=False),
+        speculative_config=None,
+        is_mm_encoder_only=False,
+    )
+    VllmConfig.resolve_unchunked_prefill(config, no_kv_cache=True)
+    assert config.model_config.max_model_len == stage.max_model_len
 
 
 def test_strict_loading_and_square_projection_layout():
