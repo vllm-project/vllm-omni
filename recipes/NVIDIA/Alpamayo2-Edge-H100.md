@@ -154,6 +154,17 @@ Each request returns one trajectory. To sample K trajectories, submit K
 requests with different seeds; requests in flight decode together and share
 expert batches.
 
+#### Replaying initial action noise offline
+
+To compare the expert with a reference implementation, pass the same
+initial noise to both. Before `omni.generate`, set
+`expert_params.action_latents` to a finite floating-point tensor of shape
+`(n, 64, 2)` in reasoning sample order. Use `(1, 64, 2)` for one sample.
+The expert converts the noise to float32 and skips its random draw,
+leaving the expert generator unchanged. Omit the tensor to keep seeded
+sampling. This controls only the initial noise. Reasoning tokens and the
+transferred KV prefix can still differ.
+
 ### Online serving (OpenPI)
 
 Start the server; the deploy config declares the OpenPI handshake and the
