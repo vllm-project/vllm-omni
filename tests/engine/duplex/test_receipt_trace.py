@@ -141,7 +141,7 @@ def test_traces_join_append_mappings_by_unit_seq_in_either_order(receipt_first):
 
 def test_a_standalone_vision_receipt_is_traced_like_an_audio_receipt():
     clock, events = _receipt_clock()
-    rows = []
+    rows: list[ReceiptTrace] = []
     clock.on_receipt_trace = rows.append
     for input_us, frame_id in [(1_000_000, None), (0, "frame-1"), (1_000_000, None)]:
         unit = clock.new_unit(input_us=input_us, epoch=0)
