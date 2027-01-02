@@ -3,7 +3,7 @@
 """INT8 quantization config for diffusion transformers.
 
 Supports both online (dynamic) and offline (checkpoint) INT8 quantization
-on CUDA and NPU platforms.
+on CUDA, ROCm, Intel XPU and NPU platforms.
 """
 
 from collections.abc import Callable
@@ -167,7 +167,7 @@ class DiffusionInt8Config(QuantizationConfig):
 
     Supports online (dynamic) quantization from BF16/FP16 checkpoints
     and offline quantization from serialized INT8 checkpoints.
-    Works on both CUDA and NPU platforms.
+    Works on CUDA, ROCm, Intel XPU and NPU platforms.
     """
 
     def __init__(
@@ -240,7 +240,7 @@ class DiffusionInt8Config(QuantizationConfig):
             ):
                 return UnquantizedLinearMethod()
             if not self.is_checkpoint_int8_serialized:
-                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm():
+                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm() or current_omni_platform.is_xpu():
                     online_method = Int8OnlineLinearMethod(self)
                 elif current_omni_platform.is_npu():
                     online_method = NPUInt8OnlineLinearMethod(self)
@@ -248,7 +248,7 @@ class DiffusionInt8Config(QuantizationConfig):
                     raise NotImplementedError("The current platform is not supported int8 online quant.")
                 return online_method
             else:
-                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm():
+                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm() or current_omni_platform.is_xpu():
                     offline_method = Int8LinearMethod(self)
                 elif current_omni_platform.is_npu():
                     offline_method = NPUInt8LinearMethod(self)

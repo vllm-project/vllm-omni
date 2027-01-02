@@ -19,8 +19,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 npu_available = pytest.mark.skipif(not current_omni_platform.is_npu(), reason="NPU platform not available.")
 
 gpu_available = pytest.mark.skipif(
-    not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm()),
-    reason="CUDA or ROCm platform not available.",
+    not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm() or current_omni_platform.is_xpu()),
+    reason="CUDA, ROCm or XPU platform not available.",
 )
 
 
@@ -105,10 +105,10 @@ def test_quantization_config_string_and_dict_equivalent():
     assert config_str.quantization_config.activation_scheme == config_dict.quantization_config.activation_scheme
 
 
-@pytest.mark.parametrize("platform", ["cuda", "rocm"])
+@pytest.mark.parametrize("platform", ["cuda", "rocm", "xpu"])
 @pytest.mark.parametrize("serialized", [False, True])
 def test_get_quant_method(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, platform, serialized):
-    """Both GPU backends delegate online and serialized INT8 to vLLM."""
+    """CUDA, ROCm and XPU delegate online and serialized INT8 to vLLM."""
     from vllm_omni.quantization.int8_config import Int8LinearMethod, Int8OnlineLinearMethod
 
     config = build_quant_config("int8", is_checkpoint_int8_serialized=serialized)
@@ -120,6 +120,7 @@ def test_get_quant_method(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
     monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: platform == "rocm")
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: platform == "xpu")
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     method = config.get_quant_method(layer, prefix)
     expected_method = Int8LinearMethod if serialized else Int8OnlineLinearMethod
@@ -150,6 +151,7 @@ def test_get_npu_quant_method(mocker: MockerFixture, monkeypatch: pytest.MonkeyP
     # Mock the platform to be NPU
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
     method = config.get_quant_method(layer, prefix)
     assert isinstance(method, NPUInt8OnlineLinearMethod)
@@ -170,6 +172,7 @@ def test_fused_layer_can_be_ignored_by_its_prefix(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
     config = build_quant_config("int8", ignored_layers=["blocks.0.attn.qkv_proj"])
     layer = mocker.Mock(spec=LinearBase)
@@ -832,14 +835,14 @@ class TestNPUInt8Smoke:
 
 @gpu_available
 class TestGPUInt8Smoke:
-    """Smoke tests using the upstream CUDA or ROCm INT8 kernels."""
+    """Smoke tests using the upstream CUDA, ROCm or XPU INT8 kernels."""
 
     @pytest.fixture
     def real_layer(self):
         """Create a real linear layer with fp16 weights on the active GPU."""
         layer = torch.nn.Module()
         layer.weight = torch.nn.Parameter(
-            torch.randn(128, 64, dtype=torch.float16, device="cuda"),
+            torch.randn(128, 64, dtype=torch.float16, device=current_omni_platform.device_type),
             requires_grad=False,
         )
         layer.logical_widths = [128]
@@ -852,7 +855,7 @@ class TestGPUInt8Smoke:
         """Smoke test: verify scaled_int8_quant returns correct shapes."""
         from vllm import _custom_ops as ops
 
-        weight = torch.randn(128, 64, dtype=torch.float16, device="cuda")
+        weight = torch.randn(128, 64, dtype=torch.float16, device=current_omni_platform.device_type)
         qweight, scale, _ = ops.scaled_int8_quant(weight, scale=None)
 
         assert qweight.shape == weight.shape
@@ -881,7 +884,7 @@ class TestGPUInt8Smoke:
 
         # Create layer with pre-processed weights
         layer = torch.nn.Module()
-        weight_fp16 = torch.randn(128, 64, dtype=torch.float16, device="cuda")
+        weight_fp16 = torch.randn(128, 64, dtype=torch.float16, device=current_omni_platform.device_type)
         qweight, scale, _ = ops.scaled_int8_quant(weight_fp16, scale=None)
         layer.weight = torch.nn.Parameter(qweight.t(), requires_grad=False)
         layer.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
@@ -892,7 +895,7 @@ class TestGPUInt8Smoke:
         layer.azp_adj = None
 
         # Forward pass
-        x = torch.randn(2, 16, 64, dtype=torch.float16, device="cuda")
+        x = torch.randn(2, 16, 64, dtype=torch.float16, device=current_omni_platform.device_type)
         output = method.apply(layer, x)
 
         assert output.shape == (2, 16, 128)
