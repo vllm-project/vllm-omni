@@ -100,6 +100,8 @@ def test_talker_and_prompt_builder_dtype_follow_model_dtype(
         "_load_custom_voice_profiles",
     )
 
+    mocker.patch(f"{_MOD}.cached_snapshot_or_repo_id", return_value="/snapshot")
+
     talker = talker_mod.Qwen3TTSTalkerForConditionalGeneration(
         vllm_config=_make_vllm_config(dtype),
     )
@@ -114,3 +116,7 @@ def test_talker_and_prompt_builder_dtype_follow_model_dtype(
 
     # The constant pad embedding must agree with the selected model dtype.
     assert talker._tts_pad_embed.dtype == dtype
+
+    assert talker._prompt_builder._model_path == "/snapshot"
+    for reader in (talker_mod.Qwen3TTSTokenizerV2Config, talker_mod.AutoFeatureExtractor):
+        reader.from_pretrained.assert_called_once_with("/snapshot", subfolder="speech_tokenizer")

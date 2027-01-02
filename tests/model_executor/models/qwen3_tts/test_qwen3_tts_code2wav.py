@@ -1282,6 +1282,20 @@ def test_load_weights_uses_model_dtype_before_precomputing_caches(dtype):
     assert cache_dtypes == [dtype]
 
 
+def test_snapshot_is_looked_up_at_init_and_again_for_each_load(mocker):
+    module = "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav"
+    mocker.patch(f"{module}.cached_snapshot_or_repo_id", side_effect=["/snapshot", "org/model"])
+    model = _make_model()
+    model.decoder = nn.Linear(2, 2)
+    loader = mocker.patch(f"{module}.DefaultModelLoader")
+    mocker.patch(f"{module}.AutoWeightsLoader")
+
+    model.load_weights(iter(()))
+
+    assert model.model_path == "/snapshot"
+    assert loader.Source.call_args.kwargs["model_or_path"] == "org/model"
+
+
 @pytest.mark.parametrize("capture_fails", [False, True])
 def test_decode_autotune_restores_process_flags(mocker, monkeypatch, capture_fails):
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)

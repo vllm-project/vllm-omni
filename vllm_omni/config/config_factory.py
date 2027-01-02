@@ -14,7 +14,7 @@ from typing import Any
 from transformers import PretrainedConfig
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_config
-from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+from vllm.transformers_utils.repo_utils import get_hf_file_to_dict, resolve_revision
 from vllm.transformers_utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 from vllm_omni.config.endpoint_policy import EndpointRestriction
@@ -203,11 +203,12 @@ class StageConfigFactory:
         """
         hf_config = None
         try:
+            config_source = _materialize_object_storage_configs(model)
             # Upstream `get_config` requires a bool; treat an unspecified (None) flag as False.
             return get_config(
-                _materialize_object_storage_configs(model),
+                config_source,
                 trust_remote_code=bool(trust_remote_code),
-                revision=revision,
+                revision=resolve_revision(config_source, revision),
             )
         except Exception as e:
             logger.debug(f"`get_config` failed with exception {e}; inferred HF config is None")

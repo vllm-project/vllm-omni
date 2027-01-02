@@ -318,6 +318,18 @@ def test_checkpoint_reload_uses_active_speech_tokenizer(model, monkeypatch, flat
     assert sources == [("A", "speech_tokenizer"), ("B", "speech_tokenizer")]
 
 
+@pytest.mark.cpu
+def test_each_load_looks_up_the_snapshot_again(model, monkeypatch):
+    read = Mock(return_value=())
+    monkeypatch.setattr(talker, "cached_snapshot_or_repo_id", Mock(side_effect=["/snapshot", "org/model"]))
+    monkeypatch.setattr(talker.DefaultModelLoader, "_get_weights_iterator", read)
+
+    for _ in range(2):
+        load_checkpoint(model, weights())
+
+    assert [call.args[-1].model_or_path for call in read.call_args_list] == ["/snapshot", "org/model"]
+
+
 @hardware_test(res={"cuda": "L4"})
 @torch.inference_mode()
 def test_stream_decoder_reload_recaptures_priming_and_pcm(model, monkeypatch):

@@ -119,7 +119,10 @@ response conversion, streaming/session behavior, and engine handoff.
 
 An explicit model revision applies to startup prefetch and pipeline discovery.
 In Hugging Face offline mode, these steps use the cached snapshot for that
-revision.
+revision. A stage config keeps the Hub repo ID as its `model`. Qwen3-TTS
+stages and the Breeze TTS codec stage, which shares their code, read the
+resolved commit from their own node's cache when that snapshot is complete, and
+use the repo ID otherwise.
 
 `AsyncOmni.generate(priority=...)` forwards the value when creating a
 stage-0 AR request, including the first ADD for streaming input and the

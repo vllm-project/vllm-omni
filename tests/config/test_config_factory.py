@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from huggingface_hub import HfApi, ResolvedRevision
 from transformers import PretrainedConfig, Qwen3OmniMoeConfig
 
 from tests.helpers.stage_config import get_deploy_config_path, get_deploy_config_stage, modify_stage_config
@@ -73,6 +74,27 @@ def clear_config_factory_caches():
 
 Q3_OMNI_ALL_STAGES_HF_CONFIG = Qwen3OmniMoeConfig(enable_audio_output=True)
 Q3_OMNI_THINKER_HF_CONFIG = Qwen3OmniMoeConfig(enable_audio_output=False)
+
+
+def test_get_hf_config_resolves_the_revision_once(monkeypatch):
+    requests, seen = [], []
+
+    def resolve_revision(_api, repo_id, *, revision=None, **_kwargs):
+        if not isinstance(revision, ResolvedRevision):
+            requests.append(revision)
+            revision = ResolvedRevision("a" * 40, revision, repo_id)
+        return revision
+
+    def get_config(model, *, trust_remote_code, revision):
+        seen.append((model, trust_remote_code, revision.resolved))
+        return PretrainedConfig()
+
+    monkeypatch.setattr(HfApi, "resolve_revision", resolve_revision)
+    monkeypatch.setattr(config_factory_module, "get_config", get_config)
+
+    assert StageConfigFactory.get_hf_config("org/model", False, revision="release") is not None
+    assert requests == ["release"]
+    assert seen == [("org/model", False, "a" * 40)]
 
 
 class TestStageType:

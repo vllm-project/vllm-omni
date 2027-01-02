@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for resolve_model_to_local_path."""
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ def test_repo_id_is_cache_only_by_default(paths, kwargs, allow_patterns, cache_d
         REPO_ID,
         cache_dir=cache_dir,
         allow_patterns=allow_patterns,
+        revision=None,
         local_files_only=True,
     )
     paths.download.assert_not_called()
@@ -87,6 +88,7 @@ def test_download_routes_through_the_locked_helper(paths, kwargs, allow_patterns
         model_name_or_path=REPO_ID,
         cache_dir="/cache",
         allow_patterns=allow_patterns,
+        revision=None,
         require_all=True,
     )
     paths.cache_only.assert_not_called()
