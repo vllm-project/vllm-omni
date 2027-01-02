@@ -2087,8 +2087,11 @@ def test_full_payload_token_ranges_after_draft_rejection(monkeypatch, async_sche
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("num_spec_tokens_to_schedule", [3, 0])
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_sample_tokens_snapshots_gpu_computed_tokens_before_postprocess(monkeypatch, async_scheduling) -> None:
+def test_sample_tokens_snapshots_gpu_computed_tokens_before_postprocess(
+    monkeypatch, async_scheduling, num_spec_tokens_to_schedule
+) -> None:
     runner = OmniARModelRunner.__new__(OmniARModelRunner)
     input_batch = SimpleNamespace(
         req_ids=["a", "b"],
@@ -2111,7 +2114,7 @@ def test_sample_tokens_snapshots_gpu_computed_tokens_before_postprocess(monkeypa
         slot_mappings_by_layer="slots",
         aux_hidden_states=None,
         dp_sync_state=None,
-        num_spec_tokens_to_schedule=3,
+        num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
     )
     runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
     runner.is_last_pp_rank, runner.pp_handler, runner.check_ep_fault = True, None, False
@@ -2181,11 +2184,8 @@ def test_sample_tokens_snapshots_gpu_computed_tokens_before_postprocess(monkeypa
 
     assert runner.postprocess_sampled.called
     assert computed_gpu.tolist() == [999, 999]
-    if async_scheduling:
-        assert captured["num_computed_tokens_gpu"] is not None
-        assert captured["num_computed_tokens_gpu"].tolist() == [20, 12]
-    else:
-        assert captured["num_computed_tokens_gpu"] is None
+    assert captured["num_computed_tokens_gpu"] is not None
+    assert captured["num_computed_tokens_gpu"].tolist() == [20, 12]
 
 
 @pytest.mark.cpu

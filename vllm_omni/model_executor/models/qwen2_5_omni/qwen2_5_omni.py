@@ -889,7 +889,7 @@ class Qwen2_5OmniForConditionalGeneration(
             thinker_prompt_embeds=prompt_conditioning,
             prompt_token_ids=prompt_token_ids,
         )
-        update_dict["embed"] = {"thinker_reply": reply_conditioning[1:].detach().to("cpu").contiguous()}
+        update_dict.setdefault("embed", {})["thinker_reply"] = reply_conditioning[1:].detach().to("cpu").contiguous()
         return req_input_ids, req_embeds, update_dict
 
     def _thinker_to_talker_prefill(

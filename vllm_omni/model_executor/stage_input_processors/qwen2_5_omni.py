@@ -296,20 +296,22 @@ def thinker2talker_full_payload(
                 ):
                     if isinstance(sid, int):
                         stop_ids.add(sid)
-            terminal = output_token_ids[-1] in stop_ids or len(output_token_ids) == getattr(
-                sampling_params, "max_tokens", None
+            max_tokens = getattr(sampling_params, "max_tokens", None)
+            terminal = output_token_ids[-1] in stop_ids or (
+                isinstance(max_tokens, int) and len(output_token_ids) >= max_tokens
             )
 
-    if terminal and output_token_ids:
+    terminal_drop = int(bool(terminal and output_token_ids))
+    if terminal_drop:
         output_token_ids = output_token_ids[:-1]
     h = hidden.detach().cpu().to(torch.float32)
-    target_rows = max(0, len(all_token_ids) - int(terminal))
+    target_rows = max(0, len(all_token_ids) - terminal_drop)
     if target_rows <= 0:
         logger.warning(
             "qwen2_5_omni.thinker2talker_full_payload: target_rows<=0 "
             "(all_token_ids=%d, stop_drop=%d) for req=%s; nothing to ship.",
             len(all_token_ids),
-            int(terminal),
+            terminal_drop,
             getattr(request, "request_id", "?"),
         )
         return None
@@ -319,7 +321,7 @@ def thinker2talker_full_payload(
             "(got %d, target %d, stop_drop %d) for req=%s; trimming",
             int(h.shape[0]),
             target_rows,
-            int(terminal),
+            terminal_drop,
             getattr(request, "request_id", None),
         )
         h = h[:target_rows]

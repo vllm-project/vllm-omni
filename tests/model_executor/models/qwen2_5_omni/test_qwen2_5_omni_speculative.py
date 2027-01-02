@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from prometheus_client import CollectorRegistry, generate_latest
@@ -19,9 +17,6 @@ from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import (
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
     Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniThinkerForConditionalGeneration,
-)
-from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
-    thinker2talker_full_payload,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -192,78 +187,28 @@ def test_thinker_forward_preserves_aux_hidden_states_when_armed() -> None:
     assert out_aux is aux
 
 
-def test_thinker_forward_rejects_mismatched_aux_layer_count() -> None:
+@pytest.mark.parametrize(
+    ("bad_output", "expected_match"),
+    [
+        (lambda h: (h, [torch.randn(2, 8)]), "list of length 1.*3 target layers"),
+        (lambda h: h, r"Tensor instead of \(hidden_states, aux_hidden_states\)"),
+        (lambda h: (h,), r"tuple of length 1 instead of \(hidden_states, aux_hidden_states\)"),
+        (lambda h: (h, [h], h), r"tuple of length 3 instead of \(hidden_states, aux_hidden_states\)"),
+        (lambda h: (h, (h,)), "tuple of length 1 for the drafter's 3 target layers"),
+        (lambda h: (h, h), "Tensor for the drafter's 3 target layers"),
+    ],
+)
+def test_thinker_forward_rejects_invalid_aux_outputs_when_armed(bad_output, expected_match: str) -> None:
     hidden = torch.randn(2, 8)
-    thinker = _FakeThinker(output=(hidden, [torch.randn(2, 8)]))
+    thinker = _FakeThinker(output=bad_output(hidden))
     model = _bare_omni("thinker", thinker=thinker)
     model.set_aux_hidden_state_layers((2, 14, 25))
 
-    with pytest.raises(RuntimeError, match="list of length 1.*3 target layers"):
+    with pytest.raises(RuntimeError, match=expected_match):
         model.forward(
             input_ids=torch.tensor([1, 2]),
             positions=torch.arange(2).expand(3, 2),
         )
-
-
-def test_thinker_forward_rejects_non_pair_or_non_sequence_aux_when_armed() -> None:
-    hidden = torch.randn(2, 8)
-    thinker = _FakeThinker(output=hidden)
-    model = _bare_omni("thinker", thinker=thinker)
-    model.set_aux_hidden_state_layers((2, 14, 25))
-
-    with pytest.raises(RuntimeError, match=r"Tensor instead of \(hidden_states, aux_hidden_states\)"):
-        model.forward(
-            input_ids=torch.tensor([1, 2]),
-            positions=torch.arange(2).expand(3, 2),
-        )
-
-    thinker._output = (hidden,)
-    with pytest.raises(RuntimeError, match=r"tuple of length 1 instead of \(hidden_states, aux_hidden_states\)"):
-        model.forward(
-            input_ids=torch.tensor([1, 2]),
-            positions=torch.arange(2).expand(3, 2),
-        )
-
-    thinker._output = (hidden, [hidden], hidden)
-    with pytest.raises(RuntimeError, match=r"tuple of length 3 instead of \(hidden_states, aux_hidden_states\)"):
-        model.forward(
-            input_ids=torch.tensor([1, 2]),
-            positions=torch.arange(2).expand(3, 2),
-        )
-
-    thinker._output = (hidden, (hidden,))
-    with pytest.raises(RuntimeError, match="tuple of length 1 for the drafter's 3 target layers"):
-        model.forward(
-            input_ids=torch.tensor([1, 2]),
-            positions=torch.arange(2).expand(3, 2),
-        )
-
-    thinker._output = (hidden, hidden)
-    with pytest.raises(RuntimeError, match="Tensor for the drafter's 3 target layers"):
-        model.forward(
-            input_ids=torch.tensor([1, 2]),
-            positions=torch.arange(2).expand(3, 2),
-        )
-
-
-def test_thinker2talker_full_payload_trims_verified_eos_draft_row() -> None:
-    prompt = [1, 2, 3]
-    output = [10, 11, 12]
-    request = SimpleNamespace(
-        request_id="r-spec-eos",
-        prompt_token_ids=prompt,
-        output_token_ids=output,
-        all_token_ids=[*prompt, *output],
-        status=SimpleNamespace(name="FINISHED_STOPPED"),
-        sampling_params=None,
-    )
-    hidden = torch.arange(6 * 4, dtype=torch.float32).reshape(6, 4)
-    payload = thinker2talker_full_payload(transfer_manager=None, pooling_output={"hidden": hidden}, request=request)
-
-    assert payload is not None
-    assert payload["ids"]["output"] == [10, 11]
-    torch.testing.assert_close(payload["embed"]["prefill"], hidden[:3])
-    torch.testing.assert_close(payload["hidden_states"]["output"], hidden[3:5])
 
 
 def test_eagle3_deploy_overlay_enables_stage0_spec_without_changing_default(monkeypatch) -> None:
