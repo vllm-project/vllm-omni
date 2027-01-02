@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Check request isolation and seed handling during MAGI-2 input prefetch."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 from torch import nn
 
 from vllm_omni.diffusion.models.magi2 import pipeline as base
@@ -21,6 +22,7 @@ def test_prefetch_keeps_slots_and_does_not_share_request_data(monkeypatch):
     nn.Module.__init__(pipe)
     pipe.device_str = "cpu"
     pipe._component_on_device = nullcontext
+    pipe._first_frame_cache = None
     pipe.image_vae = SimpleNamespace(encode_video=lambda x, use_sample: x)
     pipe.audio_vae = SimpleNamespace(encode=lambda x: x)
     started = Event()
@@ -119,3 +121,68 @@ def test_sampler_uses_request_seed_during_prefetch(monkeypatch, unavailable):
             (1, base.MAGI2_GENERATION_CONFIG.video_latent_channels, *grid), seed=seed, stream="base_video"
         )
         assert torch.equal(video.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_first_frame_cache_reuses_pixels_across_requests(tmp_path, overlap):
+    pipe = base.Magi2VideoPipeline.__new__(base.Magi2VideoPipeline)
+    nn.Module.__init__(pipe)
+    pipe.device_str = "cpu"
+    pipe._overlap_inputs = overlap
+    pipe._first_frame_cache = None
+    stages = []
+    encoded_shapes = []
+
+    @contextmanager
+    def stage(component):
+        stages.append(component)
+        yield component
+
+    def encode(pixels, *, use_sample):
+        assert not use_sample
+        encoded_shapes.append(tuple(pixels.shape))
+        return pixels.mean(dim=(-2, -1), keepdim=True)
+
+    pipe._component_on_device = stage
+    pipe.image_vae = SimpleNamespace(encode_video=encode)
+    pipe.text_encoder = SimpleNamespace(encode=lambda prompt, groups: torch.tensor([len(prompt)]))
+
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    image = Image.new("RGB", (32, 32), "red")
+    image.save(first)
+    image.save(second)
+
+    def request(path, width=32, prompt="one"):
+        return pipe._encode_conditions(prompt, base._RequestMedia(images=[path], first_frame=0), width, 32)
+
+    fresh = request(first)
+    pipe._first_frame_cache = base._FirstFrameLatentCache(24)
+    request(first)
+    hit = request(second, prompt="another prompt")
+    assert hit["first_frame"].numpy().tobytes() == fresh["first_frame"].numpy().tobytes()
+    assert hit["text"].item() == len("another prompt")
+    assert stages.count(pipe.image_vae) == len(encoded_shapes) == 2
+
+    request(first, width=64)
+    request(second)  # Keep the original resolution most recently used.
+    Image.new("RGB", (32, 32), "blue").save(second)
+    changed = request(second)
+    assert changed["first_frame"].numpy().tobytes() != fresh["first_frame"].numpy().tobytes()
+    request(first)  # Still cached.
+    request(first, width=64)  # Evicted to keep the 24-byte budget.
+    assert stages.count(pipe.image_vae) == len(encoded_shapes) == 5
+
+    pipe._first_frame_cache = base._FirstFrameLatentCache(8)
+    request(first)
+    request(first)
+    assert stages.count(pipe.image_vae) == len(encoded_shapes) == 7
+
+    pipe._first_frame_cache = base._FirstFrameLatentCache(24)
+    request(first)
+    mixed = base._RequestMedia(images=[first, second], first_frame=0, spec=[{"image": 1}])
+    before = len(encoded_shapes)
+    conditions = pipe._encode_conditions("one", mixed, 32, 32)
+    assert len(encoded_shapes) == before + 1
+    assert len(conditions["ref_images"]) == 1
+    assert conditions["first_frame"].numpy().tobytes() == fresh["first_frame"].numpy().tobytes()

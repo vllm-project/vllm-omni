@@ -46,6 +46,15 @@ Every worker needs access to all five directories.
 | `vae/` | `Wan2.2_VAE.pth` |
 | `ear_vae/pretrained_weight/` | `ear_vae_44k.pyt` |
 
+## Reuse a first frame
+
+Add `--custom-pipeline-args '{"magi2_first_frame_cache_mib":32}'` when serving
+MAGI-2 to reserve up to 32 MiB of host memory for first-frame latents per output
+worker. The cache is off by default. It reuses the VAE result when requests
+produce the same resized first frame, even when their prompts differ. It applies
+when reference parallelism and VAE encoder parallelism both have degree one.
+The output worker logs a startup warning if a higher degree bypasses the cache.
+
 ## Generate a video
 
 **We highly recommend the [MAGI-2 prompt-writing skill](https://github.com/vllm-project/vllm-omni/blob/main/.agents/skills/magi2-prompt-writing/SKILL.md) for text-to-video and first-frame image-to-video.**

@@ -26,16 +26,19 @@ text encoders keep their own schedules.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import numpy as np
@@ -461,6 +464,37 @@ def _use_reference_latent_scale(vae: nn.Module) -> None:
         vae._latent_inv_std.copy_(inv_std.to(vae._latent_inv_std))
 
 
+class _FirstFrameLatentCache:
+    """Byte-bounded LRU of host latents for one pipeline's fixed image VAE."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self._bytes = 0
+        self._latents: OrderedDict[tuple[tuple[int, ...], bytes], torch.Tensor] = OrderedDict()
+        self._lock = Lock()
+
+    def get(self, key: tuple[tuple[int, ...], bytes]) -> torch.Tensor | None:
+        with self._lock:
+            latent = self._latents.get(key)
+            if latent is not None:
+                self._latents.move_to_end(key)
+            return latent
+
+    def put(self, key: tuple[tuple[int, ...], bytes], latent: torch.Tensor) -> None:
+        size = latent.untyped_storage().nbytes()
+        if size > self.max_bytes:
+            return
+        with self._lock:
+            previous = self._latents.pop(key, None)
+            if previous is not None:
+                self._bytes -= previous.untyped_storage().nbytes()
+            while self._bytes + size > self.max_bytes:
+                _, oldest = self._latents.popitem(last=False)
+                self._bytes -= oldest.untyped_storage().nbytes()
+            self._latents[key] = latent
+            self._bytes += size
+
+
 class Magi2VideoPipeline(
     Magi2WeightsMixin,
     nn.Module,
@@ -515,6 +549,9 @@ class Magi2VideoPipeline(
             if not (platform.is_cuda() or platform.is_npu() or platform.is_xpu() or platform.is_musa()):
                 raise ValueError("magi2_dlo_cache_gib requires CUDA, NPU, XPU or MUSA")
             self._offload_plan = replace(self._offload_plan, mmap_cache_bytes=cache_gib * 1024**3)
+        cache_mib = _pipeline_arg(od_config, "magi2_first_frame_cache_mib", 0)
+        if type(cache_mib) is not int or cache_mib < 0:
+            raise ValueError("magi2_first_frame_cache_mib must be a non-negative integer per worker")
         if od_config.step_execution or od_config.streaming_output:
             if (od_config.max_num_seqs or 1) != 1:
                 raise ValueError("MAGI-2 step execution supports a single request. Set max_num_seqs=1.")
@@ -522,6 +559,21 @@ class Magi2VideoPipeline(
                 raise ValueError("MAGI-2 step execution supports only cache_dit or no cache.")
         if current_omni_platform.device_type == "cpu" or not current_omni_platform.is_available():
             raise RuntimeError("MAGI-2 requires an accelerator")
+
+        parallel = od_config.parallel_config
+        self._parallel_group = get_magi2_replica_group(int(parallel.data_parallel_size or 1))
+        self._is_output_rank = self._parallel_group.rank == 0
+        self._reference_degree, self._encoder_degree = _reference_degrees(od_config)
+        self._first_frame_cache = None
+        if cache_mib and self._is_output_rank:
+            if self._reference_degree == self._encoder_degree == 1:
+                self._first_frame_cache = _FirstFrameLatentCache(cache_mib * 1024**2)
+            else:
+                logger.warning(
+                    "Ignoring magi2_first_frame_cache_mib (reference parallel size %d, VAE encoder size %d)",
+                    self._reference_degree,
+                    self._encoder_degree,
+                )
 
         self.od_config = od_config
         self._offload_plan = resident_offload_plan(
@@ -559,10 +611,6 @@ class Magi2VideoPipeline(
 
         from .modeling import Magi2AttentionKernel, _npu_kernels_enabled
 
-        parallel = od_config.parallel_config
-        self._parallel_group = get_magi2_replica_group(int(parallel.data_parallel_size or 1))
-        self._is_output_rank = self._parallel_group.rank == 0
-        self._reference_degree, self._encoder_degree = _reference_degrees(od_config)
         self._encoder_group = None
         if self._encoder_degree > 1:
             from vllm_omni.diffusion.distributed.parallel_state import get_vae_encoder_group
@@ -904,14 +952,26 @@ class Magi2VideoPipeline(
             "ref_images": [],
             "ref_videos": [],
         }
-        if media.first_frame is not None or images or videos:
+        cache = self._first_frame_cache
+        frame = None
+        first_key = None
+        if first is not None and cache is not None:
+            frame = first()
+            first_key = (frame.shape, hashlib.sha256(frame).digest())
+            conditions["first_frame"] = cache.get(first_key)
+        encode_first = first is not None and conditions["first_frame"] is None
+        if encode_first or images or videos:
             with self._component_on_device(self.image_vae) as vae:
 
                 def encode(pixels: torch.Tensor) -> torch.Tensor:
                     return vae.encode_video(pixels, use_sample=False)[0].float().cpu()
 
-                if first is not None:
-                    conditions["first_frame"] = encode(self._first_frame_tensor(first()))
+                if encode_first:
+                    assert first is not None
+                    latent = encode(self._first_frame_tensor(frame if frame is not None else first()))
+                    conditions["first_frame"] = latent
+                    if cache is not None and first_key is not None:
+                        cache.put(first_key, latent)
                 conditions["ref_images"] = [encode(self._reference_pixels(read())) for read in pictures]
                 conditions["ref_videos"] = [encode(self._reference_pixels(read())) for read in clips]
         if audios:
