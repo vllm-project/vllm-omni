@@ -429,3 +429,40 @@ def test_eager_pre_and_post_match_torch_on_npu():
         want = (0 <= l0 < vocab) and ((0 <= inp < vocab) or prefill)
         assert bool(valid[b]) == want
         assert bool(valid_out[row]) == want
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_record_history_copies_spans_match_torch_on_npu():
+    """The packed-pointer history copy reproduces per-request torch copies.
+
+    The kernel reads a [4, n] int64 table whose first row is each request's
+    storage address and whose fourth row is the token-prefix, followed by a
+    per-token request index -- exactly what record_inputs() packs for batches
+    of 32 or more.
+    """
+    import numpy as np
+    import torch_npu  # noqa: F401
+
+    from vllm_omni.utils.device_copy import DeviceStager
+    from vllm_omni.worker_v2.model_states.eager_mtp_kernels import record_history
+
+    device = torch.device("npu", 0)
+    hidden = 128
+    num_reqs = 3
+    storages = [torch.zeros(16, hidden, device=device, dtype=torch.bfloat16) for _ in range(num_reqs)]
+    inputs = torch.randn(24, hidden, device=device, dtype=torch.bfloat16)
+
+    counts = [5, 7, 12]
+    starts = [0, 5, 12]
+    offsets = [2, 0, 4]
+    addresses = [s.data_ptr() for s in storages]
+    token_prefix = [0] + np.cumsum(counts)[:-1].tolist()
+    meta = np.array([addresses, starts, offsets, token_prefix], dtype=np.int64)
+    token_rows = np.repeat(np.arange(num_reqs, dtype=np.int64), counts)
+    packed = np.concatenate((meta.reshape(-1), token_rows))
+
+    record_history(DeviceStager()(packed, device), inputs, num_reqs, len(token_rows))
+
+    for i, storage in enumerate(storages):
+        count, start, offset = counts[i], starts[i], offsets[i]
+        torch.testing.assert_close(storage[offset : offset + count], inputs[start : start + count], rtol=0, atol=0)
