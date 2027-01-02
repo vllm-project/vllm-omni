@@ -108,15 +108,16 @@ def _convert_to_session_format(pcm16_16k: bytes, target: AudioFormat) -> bytes:
 
 def _session_config(preset: str, *, ref_audio_path: str | None) -> SessionConfig:
     ref_audio = audio_data_url(Path(ref_audio_path).expanduser()) if ref_audio_path else None
+    options = {"silence_continuation_max_lead_units": 0}
     if preset == "minicpmo_4_5":
         from vllm_omni.clients.minicpmo_4_5 import create_duplex_session_config
 
-        return create_duplex_session_config(ref_audio=ref_audio)
+        return create_duplex_session_config(ref_audio=ref_audio, extra_body=options)
     if preset == "personaplex":
         from vllm_omni.clients.personaplex import create_duplex_session_config
 
         return create_duplex_session_config()
-    return SessionConfig(ref_audio=ref_audio)
+    return SessionConfig(ref_audio=ref_audio, extra_body=options)
 
 
 def _fold_responses(collector: EventCollector) -> dict[str, dict[str, object]]:
@@ -220,6 +221,8 @@ async def run(args: argparse.Namespace) -> int:
             # until the model yields the turn.
             print("[2] interrupting mid-answer ...", file=sys.stderr)
             ids_before_interrupt = set(collector.response_ids)
+            acknowledged_bytes: dict[str, int] = {}
+            await acknowledge_collected_playback(client, collector, acknowledged_bytes=acknowledged_bytes)
             await client.stream_pcm(interrupt, chunk_ms=chunk_ms)
             await client.commit(create_response=False)
 
@@ -242,7 +245,7 @@ async def run(args: argparse.Namespace) -> int:
             )
 
             # HANG UP: report playback, close the session cleanly.
-            await acknowledge_collected_playback(client, collector)
+            await acknowledge_collected_playback(client, collector, acknowledged_bytes=acknowledged_bytes)
             await client.close(timeout_s=args.timeout_s)
             try:
                 await asyncio.wait_for(consume_task, timeout=5.0)

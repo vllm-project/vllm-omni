@@ -31,6 +31,7 @@ from transformers import PretrainedConfig
 from vllm.logger import init_logger
 
 from vllm_omni.config.stage_config import (
+    PipelineCapabilities,
     PipelineConfig,
 )
 from vllm_omni.diffusion.models.invoker_render.pipeline_config import INVOKER_RENDER_PIPELINE
@@ -100,6 +101,7 @@ from vllm_omni.model_executor.models.hunyuan_image3.pipeline import (
     HUNYUAN_IMAGE3_PIPELINE,
 )
 from vllm_omni.model_executor.models.hunyuan_video.pipeline import HUNYUAN_VIDEO_15_PIPELINE
+from vllm_omni.model_executor.models.hy_simulmt.pipeline import HY_SIMULMT_PIPELINE
 from vllm_omni.model_executor.models.indextts2.pipeline import (
     INDEXTTS2_PIPELINE,
     INDEXTTS25_PIPELINE,
@@ -139,6 +141,13 @@ from vllm_omni.model_executor.models.ming_tts.pipeline import (
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
     MINICPMO_4_5_PIPELINE,
     MINICPMO_4_5_THINKER_ONLY_PIPELINE,
+)
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+    MINICPMO_5_5_AUDIO_PIPELINE,
+    MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+    MINICPMO_5_5_TURN_PIPELINE,
+    MINICPMO_5_5_TURN_THINKER_ONLY_PIPELINE,
+    resolve_minicpmo_5_5_pipeline,
 )
 from vllm_omni.model_executor.models.minimax_h3.pipeline import (
     MINIMAX_H3_DECODE_PIPELINE,
@@ -192,6 +201,8 @@ from vllm_omni.model_executor.models.yue2.pipeline import YUE2_PIPELINE
 logger = init_logger(__name__)
 
 PipelineResolverFunc: TypeAlias = Callable[[PretrainedConfig | None], PipelineConfig | None]
+
+DEPLOY_PIPELINE_ALIASES = {"minicpmo_5_5": "minicpmo_5_5_thinker_only"}
 
 # --- Multi-stage omni pipelines (LLM-centric; audio / video I/O) ---
 OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
@@ -249,6 +260,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "hunyuan_image3_dit": HUNYUAN_IMAGE3_DIT_PIPELINE,
     "hunyuan_image_3_moe": HUNYUAN_IMAGE3_PIPELINE,
     "hunyuan_video_15": HUNYUAN_VIDEO_15_PIPELINE,
+    "hy_simulmt": HY_SIMULMT_PIPELINE,
     "indextts2": INDEXTTS2_PIPELINE,
     "indextts2_5": INDEXTTS25_PIPELINE,
     "invoker_render": INVOKER_RENDER_PIPELINE,
@@ -278,6 +290,11 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "ming_tts_moe": MING_TTS_MOE_PIPELINE,
     "minicpmo_4_5": MINICPMO_4_5_PIPELINE,
     "minicpmo_4_5_thinker_only": MINICPMO_4_5_THINKER_ONLY_PIPELINE,
+    "minicpmo_5_5": resolve_minicpmo_5_5_pipeline,
+    "minicpmo_5_5_audio": MINICPMO_5_5_AUDIO_PIPELINE,
+    "minicpmo_5_5_thinker_only": MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+    "minicpmo_5_5_turn": MINICPMO_5_5_TURN_PIPELINE,
+    "minicpmo_5_5_turn_thinker_only": MINICPMO_5_5_TURN_THINKER_ONLY_PIPELINE,
     "minimax_h3_disaggregated": MINIMAX_H3_PIPELINE,
     "minimax_h3_disaggregated_decode": MINIMAX_H3_DECODE_PIPELINE,
     "minimax_h3_s0_only": MINIMAX_H3_S0_ONLY_PIPELINE,
@@ -351,6 +368,19 @@ def register_pipeline(pipeline: PipelineConfig | PipelineResolverFunc, model_typ
     if model_type in OMNI_PIPELINES:
         logger.warning(f"Model type {model_type} is already registered; the old mapping will be clobbered")
     OMNI_PIPELINES[model_type] = pipeline
+
+
+def legacy_pipeline_capabilities(model_arch: str | None) -> PipelineCapabilities:
+    """Use only unambiguous static declarations for clients without a resolved pipeline."""
+    if model_arch:
+        choices = {
+            pipeline.capabilities
+            for pipeline in OMNI_PIPELINES.values()
+            if isinstance(pipeline, PipelineConfig) and pipeline.model_arch == model_arch
+        }
+        if len(choices) == 1:
+            return choices.pop()
+    return PipelineCapabilities()
 
 
 def resolve_pipeline_config(

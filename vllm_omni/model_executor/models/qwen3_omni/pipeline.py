@@ -109,9 +109,6 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
 QWEN3_OMNI_RESUMABLE_PIPELINE = replace(
     QWEN3_OMNI_PIPELINE,
     model_type="qwen3_omni_moe_resumable",
-    # Scheduler-owned chunk publication confirms the segment boundary before
-    # forwarding Thinker's committed tokens and Talker's codec frames.
-    stages=tuple(replace(stage, supports_native_mrv2_data_plane=False) for stage in QWEN3_OMNI_PIPELINE.stages),
 )
 
 QWEN3_OMNI_THINKER_ONLY_PIPELINE = PipelineConfig(

@@ -21,7 +21,7 @@ _VIDEO_SYSTEM = (
 class TextEncoder(nn.Module):
     def __init__(self, text_encoder_path, tokenizer_path, *, device):
         super().__init__()
-        model = AutoModel.from_pretrained(text_encoder_path, low_cpu_mem_usage=True)
+        model = AutoModel.from_pretrained(text_encoder_path, low_cpu_mem_usage=True, use_kernels=False)
         if hasattr(model, "language_model"):
             model = model.language_model
         self.model = model.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)

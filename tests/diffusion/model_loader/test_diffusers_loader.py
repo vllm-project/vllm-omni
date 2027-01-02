@@ -47,6 +47,29 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 model_path = "hf-internal-testing/tiny-helios-modular-pipe"
 
 
+def test_component_reader_keeps_prefix_and_closes_on_error(tmp_path, monkeypatch):
+    loader, src_cls = object.__new__(DiffusersPipelineLoader), DiffusersPipelineLoader.ComponentSource
+    loader.counter_before_loading_weights = 0.0
+    monkeypatch.setattr(loader, "_prepare_weights", lambda *_: pytest.fail("custom reader must own file loading"))
+    weight, closed = torch.tensor([[1, -2]], dtype=torch.int8), [False]
+    src = src_cls("unused", None, None, "transformer.", weight_iterator_factory=lambda: iter([("proj.weight", weight)]))
+    assert list(loader._get_weights_iterator(src)) == [("transformer.proj.weight", weight)]
+    assert loader.counter_before_loading_weights > 0
+
+    def tracked():
+        try:
+            yield "bad.weight", weight
+        finally:
+            closed[0] = True
+
+    model = nn.Module()
+    model.weights_sources = [src_cls(str(tmp_path), None, None, "transformer.", weight_iterator_factory=tracked)]
+    model.load_weights = lambda w: (_ for _ in ()).throw(ValueError(f"reject {next(w)[0]}"))
+    with pytest.raises(ValueError, match=r"reject transformer\.bad\.weight"):
+        DiffusersPipelineLoader(LoadConfig(), OmniDiffusionConfig(model=str(tmp_path))).load_weights(model)
+    assert closed[0]
+
+
 @pytest.fixture(scope="module")
 def prefetch_helios_model():
     """Downloads the tiny helios model prior to running a test."""
@@ -1070,6 +1093,12 @@ class _ConfigAwareModel(nn.Module):
         self.od_config = od_config
 
 
+class _CheckpointLoaderAwareModel(_ConfigAwareModel):
+    def __init__(self, *, od_config, checkpoint_loader):
+        super().__init__(od_config=od_config)
+        self.checkpoint_loader = checkpoint_loader
+
+
 def test_initialize_model_sets_current_diffusion_config_during_model_construction(monkeypatch):
     import vllm_omni.diffusion.registry as registry_mod
 
@@ -1096,6 +1125,7 @@ def test_initialize_model_sets_current_diffusion_config_during_model_constructio
 
 def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+    import vllm_omni.diffusion.utils.pipeline_utils as pipeline_utils_mod
 
     class _DeviceContext:
         def __init__(self, device_type: str):
@@ -1121,7 +1151,7 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     loader.load_weights = lambda model: None  # type: ignore[assignment]
     loader._process_weights_after_loading = lambda model, target_device: None  # type: ignore[assignment]
 
-    monkeypatch.setattr(loader_mod, "resolve_obj_by_qualname", lambda _name: _ConfigAwareModel)
+    monkeypatch.setattr(pipeline_utils_mod, "resolve_obj_by_qualname", lambda _name: _CheckpointLoaderAwareModel)
     monkeypatch.setattr(loader_mod.torch, "device", lambda _name: _DeviceContext("cpu"))
 
     model = loader.load_model(
@@ -1132,6 +1162,7 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
 
     assert model.captured_config is od_config
     assert model.seen_config_during_init is od_config
+    assert model.checkpoint_loader is loader
     assert get_current_diffusion_config_or_none() is None
 
 
@@ -1323,6 +1354,23 @@ def test_video_vae_mxfp8_cpu_offload_load_device(
     else:
         load_weights.assert_called_once_with(model, stream_online_quant_to_cpu=True)
     assert loader.quant_config is quant_config
+
+
+def test_offline_component_reader_bypasses_dlo_direct_mmap(monkeypatch):
+    from vllm_omni.quantization.npu_mx import NativeMXLinearMethod
+
+    cfg = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "allgather"}})
+    loader, model = DiffusersPipelineLoader(LoadConfig(), cfg), _DummyPipelineModel(source_prefix="transformer.")
+    expected = torch.tensor([[1.25, -2.5], [3.75, 0.5]], dtype=torch.float32)
+    model.weights_sources[0].weight_iterator_factory = lambda: iter([("weight", expected.clone())])
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_a, **_kw: model)
+    monkeypatch.setattr(loader, "_process_weights_after_loading", lambda *_a: None)
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _m: None)
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", lambda *_a, **_kw: pytest.fail("must bypass mmap"))
+    assert loader.load_model(load_device="cpu") is model and loader.take_host_weight_plan() is None
+    torch.testing.assert_close(model.transformer.weight, expected, rtol=0, atol=0)
+    model.transformer.quant_method = NativeMXLinearMethod(8)
+    assert DiffusersPipelineLoader._unsupported_dlo_allgather_online_quant_methods(model) == ()
 
 
 def test_text_encoder_allgather_rejects_unsupported_online_quantization(monkeypatch):
@@ -1769,7 +1817,7 @@ def test_dlo_allgather_rejects_unvalidated_online_quant_method(monkeypatch):
         ),
     )
 
-    with pytest.raises(ValueError, match="per-tensor FP8, INT8, MXFP8, and MXFP4 linears"):
+    with pytest.raises(ValueError, match="per-tensor FP8, INT8, MXFP8"):
         loader.load_model(load_device="cpu")
 
 
@@ -3770,3 +3818,118 @@ def test_quantized_dit_outside_the_plan_finalizes(
     assert finalized == [(frozenset({"transformer"}), device if post_load_device else torch.device("cpu"))]
     plan = loader.take_host_weight_plan()
     assert plan is not None and plan.planned_source_prefixes == frozenset({"text_encoder."})
+
+
+@pytest.mark.parametrize("weight_name_patterns", [None, ("a.*",)])
+def test_evict_shard_cache_env_evicts_each_shard_after_loading(tmp_path, monkeypatch, weight_name_patterns):
+    t_a = torch.tensor([1.0, 2.0])
+    t_b = torch.tensor([3.0, 4.0])
+    shard1 = tmp_path / "model-00001-of-00002.safetensors"
+    shard2 = tmp_path / "model-00002-of-00002.safetensors"
+    save_file({"a.weight": t_a}, str(shard1))
+    save_file({"b.weight": t_b}, str(shard2))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a.weight": shard1.name, "b.weight": shard2.name}})
+    )
+
+    evicted: list[str] = []
+    monkeypatch.setenv("VLLM_OMNI_EVICT_SHARD_CACHE", "1")
+    monkeypatch.setattr(loader_module, "_supports_page_cache_eviction", lambda: True)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+
+    loader = DiffusersPipelineLoader(LoadConfig(), OmniDiffusionConfig(model=str(tmp_path)))
+    source = DiffusersPipelineLoader.ComponentSource(
+        str(tmp_path),
+        None,
+        None,
+        prefix="transformer.",
+        weight_name_patterns=weight_name_patterns,
+    )
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert evicted == [str(shard1), str(shard2)]
+    torch.testing.assert_close(loaded["transformer.a.weight"], t_a, atol=0, rtol=0)
+    if weight_name_patterns is None:
+        assert set(loaded) == {"transformer.a.weight", "transformer.b.weight"}
+        torch.testing.assert_close(loaded["transformer.b.weight"], t_b, atol=0, rtol=0)
+    else:
+        assert set(loaded) == {"transformer.a.weight"}
+
+
+@pytest.mark.parametrize("strategy", ["eager", "prefetch"])
+def test_evict_shard_cache_preserves_explicit_load_strategy(tmp_path, monkeypatch, strategy):
+    shard = tmp_path / "model.safetensors"
+    t_a = torch.tensor([1.0, 2.0])
+    save_file({"a.weight": t_a}, str(shard))
+
+    called: dict[str, object] = {}
+    evicted: list[str] = []
+
+    def fake_st_iter(files, use_tqdm, load_strategy):
+        called["files"] = list(files)
+        called["strategy"] = load_strategy
+        yield "a.weight", t_a
+
+    monkeypatch.setenv("VLLM_OMNI_EVICT_SHARD_CACHE", "1")
+    monkeypatch.setattr(loader_module, "_supports_page_cache_eviction", lambda: True)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+    monkeypatch.setattr(loader_module, "safetensors_weights_iterator", fake_st_iter)
+
+    od_config = OmniDiffusionConfig(model=str(tmp_path), enable_multithread_weight_load=False)
+    loader = DiffusersPipelineLoader(LoadConfig(safetensors_load_strategy=strategy), od_config)
+    source = DiffusersPipelineLoader.ComponentSource(str(tmp_path), None, None, prefix="transformer.")
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert called == {"files": [str(shard)], "strategy": strategy}
+    assert evicted == []
+    torch.testing.assert_close(loaded["transformer.a.weight"], t_a, atol=0, rtol=0)
+
+
+def test_evict_shard_cache_is_noop_when_posix_fadvise_unavailable(tmp_path, monkeypatch):
+    shard = tmp_path / "model.safetensors"
+    t_a = torch.tensor([1.0, 2.0])
+    save_file({"a.weight": t_a}, str(shard))
+
+    mt_called: list[list[str]] = []
+    evicted: list[str] = []
+
+    def fake_mt_iter(files, use_tqdm, max_workers=None):
+        del use_tqdm, max_workers
+        mt_called.append(list(files))
+        yield "a.weight", t_a
+
+    monkeypatch.setenv("VLLM_OMNI_EVICT_SHARD_CACHE", "1")
+    monkeypatch.setattr(loader_module.os, "posix_fadvise", None, raising=False)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+    monkeypatch.setattr(loader_module, "multi_thread_safetensors_weights_iterator", fake_mt_iter)
+
+    od_config = OmniDiffusionConfig(model=str(tmp_path), enable_multithread_weight_load=True)
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    source = DiffusersPipelineLoader.ComponentSource(str(tmp_path), None, None, prefix="transformer.")
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert mt_called == [[str(shard)]]
+    assert evicted == []
+    torch.testing.assert_close(loaded["transformer.a.weight"], t_a, atol=0, rtol=0)
+
+
+def test_evict_shard_cache_disabled_by_default(tmp_path, monkeypatch):
+    shard = tmp_path / "model.safetensors"
+    save_file({"a.weight": torch.tensor([1.0, 2.0])}, str(shard))
+
+    evicted: list[str] = []
+    monkeypatch.delenv("VLLM_OMNI_EVICT_SHARD_CACHE", raising=False)
+    monkeypatch.setattr(loader_module, "_evict_file_page_cache", evicted.append)
+
+    loader = DiffusersPipelineLoader(LoadConfig(), OmniDiffusionConfig(model=str(tmp_path)))
+    source = DiffusersPipelineLoader.ComponentSource(
+        str(tmp_path),
+        None,
+        None,
+        prefix="transformer.",
+        weight_name_patterns=("a.*",),
+    )
+    loaded = dict(loader._get_weights_iterator(source))
+
+    assert evicted == []
+    assert set(loaded) == {"transformer.a.weight"}

@@ -77,10 +77,12 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
 
     @property
     def is_dead(self) -> bool:
-        return self._closed or self._is_failed
+        return getattr(self, "_closed", False) or getattr(self, "_is_failed", False)
 
     def _ensure_open(self) -> None:
-        if self._closed:
+        if getattr(self, "_is_failed", False):
+            raise EngineDeadError()
+        if getattr(self, "_closed", False):
             raise RuntimeError("DiffusionExecutor is closed.")
         if self.driver_worker is None:
             raise RuntimeError("Diffusion worker is not initialized.")
@@ -220,7 +222,7 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         return True
 
     def _mark_failed(self) -> None:
-        if self._is_failed:
+        if getattr(self, "_is_failed", False):
             return
         self._is_failed = True
         logger.error("Diffusion worker failed unrecoverably in-process; marking the executor dead.")
@@ -241,8 +243,6 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         self._failure_callbacks.append(callback)
 
     def check_health(self) -> None:
-        if self._is_failed:
-            raise EngineDeadError()
         self._ensure_open()
 
     def shutdown(self) -> None:

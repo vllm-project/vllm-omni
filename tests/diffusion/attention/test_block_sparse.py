@@ -470,7 +470,7 @@ def test_fa4_prepare_device_version_guard(monkeypatch):
     monkeypatch.setattr(platform, "get_device_capability", pytest.fail)
     for ver in ("4.0.0b42", "4.0.0", "test"):
         check_prepare("cuda:0", ver)
-    check_prepare("cpu", "4.0.0b33")
+    check_prepare("cpu", "4.0.0b33", r"requires CUDA tensors")
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     check_prepare("cuda", "4.0.0b33")
@@ -861,21 +861,31 @@ def test_padding_preparation_uses_executed_views(hopper):
     )
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("field", ["q_length", "kv_length"])
+@pytest.mark.parametrize("bad_length", [True, 1.5, 0, -1, None, "cpu_scalar", 5])
+def test_padding_validates_host_lengths(field, bad_length):
+    from vllm_omni.diffusion.attention.block_sparse import BlockSparseAttention
+
+    if bad_length == "cpu_scalar":
+        bad_length = torch.tensor(1)
+    with pytest.raises(ValueError, match=field):
+        BlockSparseAttention._validate_real_length(field, bad_length, storage_length=4)
+
+
 @pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("field", ["q_length", "kv_length"])
-@pytest.mark.parametrize("bad_length", [True, 1.5, 0, -1, None, "cpu_scalar", "cuda_scalar", "overflow"])
+@pytest.mark.parametrize("bad_length", ["cuda_scalar", "overflow"])
 @torch.inference_mode()
 def test_padding_rejects_invalid_host_lengths(hopper, field, bad_length, monkeypatch):
     from dataclasses import replace
 
     impl = make_impl()
     q, k, v, metadata = make_padded_request()
-    if bad_length == "cpu_scalar":
-        bad_length = torch.tensor(1)
-    elif bad_length == "cuda_scalar":
+    if bad_length == "cuda_scalar":
         bad_length = torch.tensor(1, device=q.device)
-    elif bad_length == "overflow":
+    else:
         bad_length = max(q.shape[1], k.shape[1]) + 1
     metadata.packed_padding = replace(metadata.packed_padding, **{field: bad_length})
     monkeypatch.setattr(impl, "_execute", lambda *args: pytest.fail("Invalid padding must not execute"))
