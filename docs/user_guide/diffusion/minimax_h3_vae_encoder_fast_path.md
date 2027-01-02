@@ -43,7 +43,10 @@ The decoder, the audio VAE and the DiT are not changed.
 | Intel XPU | exact fusion | fast path |
 | CUDA SM90 | exact fusion | fast path |
 | other CUDA | checkpoint encoder | fast path |
-| ROCm, NPU, CPU | checkpoint encoder | checkpoint encoder |
+| Ascend 910B and 950 | FP32 GroupNorm + SiLU fusion for eligible references | same as default |
+| ROCm, other NPUs, CPU | checkpoint encoder | checkpoint encoder |
+
+On Ascend, `VLLM_OMNI_H3_VAE_ENCODER_FUSION=0` restores the checkpoint encoder.
 
 On CUDA the fast path follows PyTorch's TF32 settings. With TF32 enabled (the
 PyTorch default for cuDNN convolutions) its channels-last convolutions pick
