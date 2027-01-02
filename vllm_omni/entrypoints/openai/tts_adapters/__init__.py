@@ -131,6 +131,7 @@ from vllm_omni.entrypoints.openai.tts_adapters import (  # noqa: E402,F401
     omnivoice,
     phonon,
     qwen3_tts,
+    soprano,
     step_audio2,
     voxcpm2,
     voxtral,

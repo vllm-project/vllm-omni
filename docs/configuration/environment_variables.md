@@ -231,6 +231,10 @@ ownership of their variables. Common groups include:
   names);
 - accelerator libraries such as NCCL, FlashInfer, MindIE, MORI, and quack.
 
+Triton owns `TRITON_F32_DEFAULT`. For Soprano's FP32 attention, export
+`TRITON_F32_DEFAULT=ieee` before launching Python so workers inherit it.
+The AR stage checks this setting; it does not change the process environment.
+
 Consult the owning project's documentation for accepted values and support.
 The inventory marks `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `OPENAI_API_KEY`,
 `VLLM_API_KEY`, and `FDB_EXAMINER_API_KEY` for redaction. Never print their
