@@ -829,30 +829,7 @@ class HunYuanRotary2DEmbedder:
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
-        self.custom_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None
         self.rope = RotaryEmbedding(is_neox_style=True)
-
-    def _prepare_cos_sin(
-        self,
-        custom_pos_emb: tuple[torch.Tensor, torch.Tensor],
-        first_step: bool,
-        device: torch.device,
-    ):
-        """Returns cos/sin on the target device based on first_step and caching strategy."""
-        if first_step:
-            cos_input, sin_input = custom_pos_emb
-            cos = cos_input.to(device)
-            sin = sin_input.to(device)
-            self.custom_pos_emb = None
-        else:
-            if self.custom_pos_emb is None:
-                cos_input, sin_input = custom_pos_emb
-                cos = cos_input.to(device)
-                sin = sin_input.to(device)
-                self.custom_pos_emb = (cos, sin)
-            else:
-                cos, sin = self.custom_pos_emb
-        return cos, sin
 
     def __call__(
         self,
@@ -867,10 +844,10 @@ class HunYuanRotary2DEmbedder:
         if kwargs.get("mode", "gen_text") != "gen_image":
             return q, k
 
-        first_step = kwargs.get("first_step", False)
-        device = q.device
-        # 1. Prepare cos/sin
-        cos, sin = self._prepare_cos_sin(custom_pos_emb, first_step, device)
+        # The pipeline selects positions for the current request rows on every step.
+        # Model-level reuse would mix tables when continuous batching changes requests.
+        cos, sin = custom_pos_emb
+        cos, sin = cos.to(q.device), sin.to(q.device)
 
         # 2. Shape validation
         query_lens: list[int] = kwargs.get("query_lens")
