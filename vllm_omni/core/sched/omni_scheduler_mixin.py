@@ -192,6 +192,8 @@ class _OmniWaitingQueue:
 class OmniSchedulerMixin(_SchedulerMixinBase):
     """Shared scheduler helpers for omni-specific request handling."""
 
+    _pending_spec_decoding_stats: SpecDecodingStats | None = None
+
     # Provided by the concrete vLLM scheduler.
     vllm_config: VllmConfig
     max_num_running_reqs: int
@@ -1589,12 +1591,39 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 pending_prewarms.pop(req_id, None)
         return finished
 
-    def make_stats(self, *args, **kwargs) -> SchedulerStats | None:
-        now = time.monotonic()
-        if now - getattr(self, "_last_stats_time", 0.0) < _STATS_INTERVAL_S:
+    def make_stats(
+        self, spec_decoding_stats: SpecDecodingStats | None = None, *args, **kwargs
+    ) -> SchedulerStats | None:
+        """Accumulate per-step speculative deltas until a report takes ownership.
+
+        Each update supplies a fresh delta at this scheduler's fixed draft width.
+        An early flush on the last active step leaves the next regular report due.
+        """
+        if not self.collect_stats:
+            self._pending_spec_decoding_stats = None
             return None
-        self._last_stats_time = now
-        return super().make_stats(*args, **kwargs)
+
+        pending = self._pending_spec_decoding_stats
+        if pending is None:
+            pending = spec_decoding_stats
+        elif spec_decoding_stats is not None:
+            pending.num_drafts += spec_decoding_stats.num_drafts
+            pending.num_draft_tokens += spec_decoding_stats.num_draft_tokens
+            pending.num_verified_tokens += spec_decoding_stats.num_verified_tokens
+            pending.num_accepted_tokens += spec_decoding_stats.num_accepted_tokens
+            for i in range(pending.num_spec_tokens):
+                pending.num_draft_tokens_per_pos[i] += spec_decoding_stats.num_draft_tokens_per_pos[i]
+                pending.num_verified_tokens_per_pos[i] += spec_decoding_stats.num_verified_tokens_per_pos[i]
+                pending.num_accepted_tokens_per_pos[i] += spec_decoding_stats.num_accepted_tokens_per_pos[i]
+
+        now = time.monotonic()
+        if now - getattr(self, "_last_stats_time", 0.0) >= _STATS_INTERVAL_S:
+            self._last_stats_time = now
+        elif pending is None or self.get_num_unfinished_requests() > 0:
+            self._pending_spec_decoding_stats = pending
+            return None
+        self._pending_spec_decoding_stats = None
+        return super().make_stats(pending, *args, **kwargs)
 
     def _realign_request_status_to_queues(self, request_ids: str | Iterable[str] | None) -> None:
         """Match live queue membership before upstream removes cancelled sessions."""

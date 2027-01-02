@@ -23,6 +23,8 @@ Contents:
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
 from threading import Lock
 from weakref import WeakKeyDictionary
 
@@ -32,7 +34,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorProm, KVConnectorPromMetrics
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.perf import PerfMetricsProm
-from vllm.v1.spec_decode.metrics import SpecDecodingProm
+from vllm.v1.spec_decode.metrics import SpecDecodingProm, SpecDecodingStats
 
 from vllm_omni.metrics import definitions as defs
 from vllm_omni.outputs import StagePostWarmupMemoryStats
@@ -245,7 +247,50 @@ class _OmniPerfMetricsProm(PerfMetricsProm):
 
 
 class _OmniSpecDecodingProm(SpecDecodingProm):
-    _counter_cls = _RelabelCounter
+    _counter_cls: Callable[..., Counter] = _RelabelCounter
+
+
+class _StageSpecDecodingProm:
+    """Share Prometheus families while letting vLLM bind positions for each replica."""
+
+    def __init__(
+        self,
+        stage_configs: dict[str, VllmConfig | None],
+        _speculative_config,
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+        is_diffusion: bool = False,
+    ) -> None:
+        families: dict[str, _RelabelCounter] = {}
+
+        def shared_counter(*, name, **kwargs):
+            if name not in families:
+                families[name] = _RelabelCounter(name=name, **kwargs)
+            return families[name]
+
+        class ReplicaProm(_OmniSpecDecodingProm):
+            _counter_cls = staticmethod(shared_counter)
+
+        self._prom_cls = ReplicaProm
+        self._stage_configs = stage_configs
+        self._labelnames = labelnames
+        self._replicas: dict[int, SpecDecodingProm] = {}
+        for idx, labels in per_engine_labelvalues.items():
+            self.register_replica(idx, labels)
+
+    def register_replica(self, engine_idx: int, labels: list[object]) -> None:
+        config = self._stage_configs[str(labels[1])]
+        if config is not None:
+            self._replicas[engine_idx] = self._prom_cls(
+                config.speculative_config,
+                self._labelnames,
+                {engine_idx: labels},
+                is_diffusion=config.model_config.is_diffusion,
+            )
+
+    def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0) -> None:
+        if (prom := self._replicas.get(engine_idx)) is not None:
+            prom.observe(spec_decoding_stats, engine_idx)
 
 
 class _OmniKVConnectorProm(KVConnectorProm):
@@ -277,14 +322,17 @@ class OmniPrometheusStatLogger(PrometheusStatLogger):
     # `Incorrect label count` when create_metric_per_engine fans out the
     # rewritten 3-element per_engine_labelvalues over their internal families.
     _perf_metrics_cls = _OmniPerfMetricsProm
-    _spec_decoding_cls = _OmniSpecDecodingProm
+    _spec_decoding_cls: Callable[..., _OmniSpecDecodingProm | _StageSpecDecodingProm] = _OmniSpecDecodingProm
     _kv_connector_cls = _OmniKVConnectorProm
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         stage_replica_map: dict[int, tuple[str, str]],
+        stage_configs: dict[str, VllmConfig | None] | None = None,
     ) -> None:
+        if stage_configs is not None:
+            self._spec_decoding_cls = partial(_StageSpecDecodingProm, stage_configs)
         self._stage_replica_map = stage_replica_map
         # Populate the process-level translation table that wrapper metric
         # classes consult on every `.labels()` call. Cleared first so a
@@ -315,6 +363,8 @@ class OmniPrometheusStatLogger(PrometheusStatLogger):
             return
         _extend_metric_maps(vars(self), engine_idx, stage, replica)
         self.per_engine_labelvalues[engine_idx] = [self.vllm_config.model_config.served_model_name, stage, replica]
+        if isinstance(self.spec_decoding_prom, _StageSpecDecodingProm):
+            self.spec_decoding_prom.register_replica(engine_idx, self.per_engine_labelvalues[engine_idx])
         self.engine_indexes.append(engine_idx)
         self.gauge_engine_sleep_state["awake"][engine_idx].set(1)
 

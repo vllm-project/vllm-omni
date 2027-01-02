@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import multiprocessing
 from contextlib import suppress
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -691,6 +692,72 @@ def stats_config():
     )
     yield config
     unregister_vllm_metrics()
+
+
+@pytest.mark.parametrize("widths", [(15, 7), (7, 24), (0, 3), (3, 0), (7, 7)])
+@pytest.mark.parametrize("initial_replicas", [0, 1])
+def test_spec_counters_follow_each_stage(stats_config, widths, initial_replicas):
+    pools = []
+    for width in widths:
+        config = copy(stats_config)
+        config.speculative_config = Mock(spec=SpeculativeConfig, num_speculative_tokens=width) if width else None
+        pools.append(Mock(spec=StagePool, stage_vllm_config=config, num_replicas=initial_replicas))
+
+    orchestrator = Orchestrator.__new__(Orchestrator)
+    orchestrator._init_metrics_state(pools, None, None, log_stats=True)
+    logger = orchestrator._stat_logger
+    assert logger is not None
+    for replica in (0, 1, 0):
+        for stage, width in enumerate(widths):
+            idx = orchestrator._get_replica_engine_idx(stage, replica)
+            if width:
+                stats = SpecDecodingStats.new(num_spec_tokens=width)
+                stats.observe_draft_stats_per_req(
+                    num_draft_tokens=width, num_accepted_tokens=width - 1, num_verified_tokens=width
+                )
+                logger.record(SchedulerStats(spec_decoding_stats=stats), None, engine_idx=idx)
+
+    for stage, width in enumerate(widths):
+        for replica, reports in ((0, 2), (1, 1)):
+            labels = {"model_name": "test-model", "stage": str(stage), "replica": str(replica)}
+            total = REGISTRY.get_sample_value("vllm:spec_decode_num_verified_tokens_total", labels)
+            assert total == (reports * width if width else None)
+            for field, count in (("verified", width), ("accepted", width - 1)):
+                metric = f"vllm:spec_decode_num_{field}_tokens_per_pos_total"
+                for pos in range(width):
+                    value = REGISTRY.get_sample_value(metric, labels | {"position": str(pos)})
+                    assert value == (reports if pos < count else 0)
+                assert REGISTRY.get_sample_value(metric, labels | {"position": str(width)}) is None
+
+
+def test_native_diffusion_pool_has_no_speculative_counters(stats_config):
+    pools = [
+        Mock(spec=StagePool, stage_vllm_config=None, num_replicas=1),
+        Mock(spec=StagePool, stage_vllm_config=stats_config, num_replicas=1),
+    ]
+    orchestrator = Orchestrator.__new__(Orchestrator)
+    orchestrator._init_metrics_state(pools, None, None, log_stats=True)
+    assert orchestrator._stat_logger is not None
+    orchestrator._get_replica_engine_idx(0, 1)
+    metric = "vllm:spec_decode_num_drafts_total"
+    labels = {"model_name": "test-model", "stage": "0", "replica": "0"}
+    assert REGISTRY.get_sample_value(metric, labels) is None
+    assert REGISTRY.get_sample_value(metric, labels | {"replica": "1"}) is None
+    assert REGISTRY.get_sample_value(metric, labels | {"stage": "1"}) == 0
+
+
+def test_late_diffusion_replica_uses_diffusion_counters(stats_config):
+    diffusion = copy(stats_config)
+    diffusion.model_config = Mock(spec=ModelConfig, is_diffusion=True)
+    diffusion.speculative_config = None
+    logger = OmniPrometheusStatLogger(stats_config, {0: ("0", "0")}, stage_configs={"0": stats_config, "1": diffusion})
+    logger.register_replica(1, "1", "0")
+    stats = SpecDecodingStats.new(num_spec_tokens=0)
+    stats.num_drafts = 3
+    logger.record(SchedulerStats(spec_decoding_stats=stats), None, engine_idx=1)
+    labels = {"model_name": "test-model", "stage": "1", "replica": "0"}
+    assert REGISTRY.get_sample_value("vllm:diffusion_num_denoising_steps_total", labels) == 3
+    assert REGISTRY.get_sample_value("vllm:spec_decode_num_drafts_total", labels) is None
 
 
 @pytest.mark.parametrize("initial_map", [{}, {0: ("0", "0"), 1: ("1", "0")}])

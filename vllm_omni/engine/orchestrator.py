@@ -651,6 +651,7 @@ class OrchestratorBase:
             self._stat_logger = OmniPrometheusStatLogger(
                 vllm_config=vllm_config_for_stats,
                 stage_replica_map=stage_replica_map,
+                stage_configs={str(i): pool.stage_vllm_config for i, pool in enumerate(stage_pools)},
             )
         except Exception:
             # Minimal vllm_config in unit-test contexts can lack fields the
