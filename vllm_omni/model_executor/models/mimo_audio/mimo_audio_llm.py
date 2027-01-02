@@ -289,7 +289,7 @@ class MiMoLocalDecodeCudaGraph:
         cuda_graph = torch.cuda.CUDAGraph()
         if eager_run_first:
             model.base_local_forward(input_tensor, local_sampler=sampler, sampling_uniforms=sampling_uniforms)
-        with torch.cuda.graph(cuda_graph, pool=current_platform.get_global_graph_pool()):
+        with current_omni_platform.guarded_graph_capture(cuda_graph, pool=current_platform.get_global_graph_pool()):
             output_tensor = model.base_local_forward(
                 input_tensor, local_sampler=sampler, sampling_uniforms=sampling_uniforms
             )
@@ -375,7 +375,7 @@ class MiMoInputLocalTransformerCudaGraph:
             out = model.input_local_transformer(inputs_embeds=input_tensor, return_dict=True, is_causal=False)
             _ = out.last_hidden_state
 
-        with torch.cuda.graph(cuda_graph, pool=current_platform.get_global_graph_pool()):
+        with current_omni_platform.guarded_graph_capture(cuda_graph, pool=current_platform.get_global_graph_pool()):
             out = model.input_local_transformer(inputs_embeds=input_tensor, return_dict=True, is_causal=False)
             output_tensor = out.last_hidden_state
 
