@@ -799,7 +799,7 @@ class DiffusionCacheConfig:
         - TeaCache: rel_l1_thresh, coefficients (optional)
         - cache-dit: Fn_compute_blocks, Bn_compute_blocks, max_warmup_steps,
                     residual_diff_threshold, enable_taylorseer, taylorseer_order,
-                    scm_steps_mask_policy, scm_steps_policy
+                    scm_steps_mask_policy, scm_steps_policy, steps_computation_mask
         - MagCache: mag_threshold, mag_max_skip_steps, mag_retention_ratio,
                     mag_ratios, mag_calibrate
         - SeaCache: sea_threshold, sea_residual_order,
@@ -873,6 +873,7 @@ class DiffusionCacheConfig:
     taylorseer_order: int = 1
     # Default: None SCM mask policy (disabled by default)
     scm_steps_mask_policy: str | None = None
+    steps_computation_mask: list[int] | None = field(default=None, kw_only=True)
     # Default: "dynamic" steps policy for adaptive caching
     scm_steps_policy: str = "dynamic"
     # Used by cache-dit for scm mask generation. If this value changes during inference,

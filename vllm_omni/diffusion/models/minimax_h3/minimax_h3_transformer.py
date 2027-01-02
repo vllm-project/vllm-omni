@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from cache_dit import ForwardPattern
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.lora.layers import BaseLayerWithLoRA
@@ -36,7 +35,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.contracts import DEFAULT_ATTENTION_EXECUTION, StrategyModelSupport
 from vllm_omni.diffusion.attention.strategy import AttentionOperation, finalize_attention_strategy
-from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, ForwardPattern, MiniMaxH3ImageResidual
 from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.distributed.sp_plan import (
@@ -44,7 +43,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutput,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
-from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
+from vllm_omni.diffusion.layers.indexed_modulation import indexed_gate, indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
@@ -1813,6 +1812,7 @@ class MiniMaxH3DiTModel(nn.Module):
         endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
+        image_residual: MiniMaxH3ImageResidual | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -2144,7 +2144,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
             )
         handover = {}
+        anchor = None
+        skip_middle = False
         for block_index, block in enumerate(self.blocks):
+            if image_residual is not None and skip_middle and block_index <= image_residual.middle_end:
+                continue
             defer_gate = block_index < last_block and block_index not in hints
             hidden = block(
                 hidden,
@@ -2172,6 +2176,24 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+            if image_residual is not None and pdd_step is not None:
+                if block_index == image_residual.front_end:
+                    boundary = indexed_gate(hidden, *handover["pending_gate"], block_combined) if defer_gate else hidden
+                    if pdd_step + 1 in image_residual.reuse_steps:
+                        anchor = boundary
+                    elif pdd_step in image_residual.reuse_steps:
+                        predicted = image_residual.consume(pdd_step, boundary)
+                        if predicted is not None:
+                            hidden = predicted
+                            handover = {}
+                            skip_middle = True
+                            del predicted
+                    del boundary
+                elif block_index == image_residual.middle_end and anchor is not None:
+                    boundary = indexed_gate(hidden, *handover["pending_gate"], block_combined) if defer_gate else hidden
+                    image_residual.record(pdd_step, anchor, boundary, max_seqlen)
+                    anchor = None
+                    del boundary
         if local_len == seq_len:
             if not single_device_strategy:
                 hidden = self.sp_gather(hidden)

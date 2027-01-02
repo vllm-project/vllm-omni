@@ -19,6 +19,7 @@ from vllm_omni.diffusion.cache.cachedit.config import (
     CacheDiTAdapterConfig,
     CacheDiTConfig,
 )
+from vllm_omni.diffusion.cache.cachedit.h3_image import MiniMaxH3ImageResidual
 from vllm_omni.diffusion.cache.cachedit.model_specific import (
     BagelCachedAdapter,
     QwenImage21CachedAdapter,
@@ -43,6 +44,7 @@ __all__ = [
     "CacheDiTConfig",
     "CacheDiTRequestSpec",
     "ForwardPattern",
+    "MiniMaxH3ImageResidual",
     "QwenImage21CachedAdapter",
     "RequestScopedCacheDiTRuntime",
     "SensenovaCachedAdapter",

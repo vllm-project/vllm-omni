@@ -234,6 +234,27 @@ since under CFG parallel each rank runs one forward per step. It only changes
 that field in the installed cache context. The value stays until the next call,
 so it has to be called for every request, not only for CFG ones.
 
+### Example 5: Fixed middle-block reuse (MiniMax-H3-Image)
+
+The H3 Image adapter in `vllm_omni/diffusion/cache/cachedit/h3_image.py`
+registers a custom enabler. It uses Cache-DiT's backend lifecycle and a
+fresh `CachedContext` per eligible denoise. The model retains its indexed
+50-block loop, including deferred gate handoffs and six PDD heads. Wrapping
+the entire block list would hide the two handoff boundaries.
+
+On a producer step, snapshot the two gated window boundaries without
+consuming the pending gates. The context stores their difference with
+padding zeroed. At the next step's front boundary all TP ranks reduce the
+local validity flag with MIN over the TP CPU group. Only a unanimous hit
+applies the difference, clears the pending gate and skips the middle.
+On a miss each rank keeps its normal deferred gate and executes all blocks.
+The adapter consumes the buffer on either outcome and clears it on exit.
+
+This fixed mask does not run the adaptive DBCache policy or install a
+`BlockAdapter` target. Generic wrapped-block summary counters are unavailable.
+See the [Ascend image guide](../../user_guide/diffusion/minimax_h3_image_npu.md#experimental-cross-step-residual-reuse)
+for the explicit schedule and compatibility limits.
+
 ### Registering Custom Implementations
 
 After writing your custom enabler, register it in

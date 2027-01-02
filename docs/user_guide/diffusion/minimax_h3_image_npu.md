@@ -121,6 +121,55 @@ and determinism identical. Measure complete
 HTTP response receipt, with the same warmup and repetition policy, separately
 from profiling. No cross-hardware performance or quality guarantee is implied.
 
+## Experimental cross-step residual reuse
+
+For text-to-image requests on a 4096 × 4096 generation canvas, the H3 Image
+Cache-DiT adapter can reuse a middle window of DiT blocks from the previous
+denoising step. This approximation is disabled by default. It can change fine
+detail, object outlines and composition. Keep it off for exact reproduction.
+
+The example below uses two devices with TP2 and no sequence parallelism.
+It keeps 12 blocks on each end and attempts to reuse the other 26 on the last
+step. Use one JSON object for all cache options, including any AdaLN settings.
+
+```bash
+vllm serve "${MODEL_PATH:?Set the model directory}" \
+  --omni --served-model-name MiniMaxAI/MiniMax-H3-Image \
+  --num-gpus 2 --tensor-parallel-size 2 --text-encoder-tp-size 2 \
+  --cache-backend cache_dit \
+  --cache-config '{"Fn_compute_blocks":12,"Bn_compute_blocks":12,"steps_computation_mask":[1,1,1,1,1,0]}'
+```
+
+- `steps_computation_mask` needs six integers in execution order.
+  A `1` computes all blocks. A `0` requests reuse from the immediately
+  preceding full step. Start with `1`, include at least one `0`, and
+  separate any two zeros with a full step. Omit the mask to keep all blocks.
+- `Fn_compute_blocks` and `Bn_compute_blocks` must be equal integers
+  from 1 to 24. With 12, step 4 stores the difference between the gated
+  outputs of blocks 37 and 11 (zero-based). Step 5 runs blocks 0–11, adds
+  the difference once and runs blocks 38–49 on a hit. Set both counts to 3
+  to reuse 44 blocks instead. Compare outputs before selecting the window.
+
+All six PDD heads and Euler updates run. Every TP rank must have a compatible
+residual before any rank skips a block. A miss runs all blocks. Each request
+holds one extra packed BF16 activation between adjacent steps and releases it
+on use, completion or cancellation. Allow headroom for the anchor and temporary
+tensors. The exact AdaLN projection cache remains independent.
+
+This adapter requires the native six-step, 50-block BF16 image DiT, default
+attention, legacy weight backend, resident DiT and TP1 or TP2 with SP1, DP1
+and PP1. Other configurations keep all blocks, including the four-device
+Ulysses setup above, LoRA, edits, shorter warmups and other canvas sizes.
+Active spatial BSA, TaylorSeer, generated mask policies and forced refresh
+are incompatible. The explicit mask controls reuse decisions. Generic DBCache
+thresholds, warmup and hit limits do not tune this fixed policy.
+
+For a paired evaluation, omit `--cache-backend cache_dit` and the three
+window and mask fields for the control. Keep the checkpoint, prompts,
+seeds, six steps, concurrency, AdaLN and VAE settings fixed. Measure complete
+response latency and peak device memory after warmup. Compare paired images
+and CLIPScore with the same evaluator before deploying.
+
 ## DiT modulation kernel
 
 The DiT block fuses the gated residual, the following RMSNorm and the AdaLN affine

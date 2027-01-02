@@ -134,6 +134,7 @@ class CacheDiTEnableResult:
 
     refresh: RefreshCacheContextFunc
     targets: tuple[Any, ...]
+    disable: Callable[[Any], None] | None = None
 
 
 CacheDiTEnabler: TypeAlias = Callable[
@@ -170,13 +171,12 @@ def cache_summary(pipeline: SupportsComponentDiscovery, details: bool = True) ->
     targets = getattr(pipeline, "_cache_dit_targets", None)
     if targets is None:
         targets = tuple(attrgetter(name)(pipeline) for name in _dit_module_names(pipeline))
+        if not targets:
+            logger.warning("CacheDiT summary failed; this pipeline has no defined transformer attribute")
     for target in targets:
         if not BlockAdapter.is_cached(target):
             continue
         cache_dit.summary(target, details=details)
-
-    if not targets:
-        logger.warning("CacheDiT summary failed; this pipeline has no defined transformer attribute")
 
 
 def cached_step_count(pipeline: SupportsComponentDiscovery) -> int | None:
@@ -449,6 +449,7 @@ class CacheDiTBackend(CacheBackend):
         super().__init__(config)
         self._refresh_funcs: list[RefreshCacheContextFunc] = []
         self._cache_targets: list[Any] = []
+        self._custom_disable: Callable[[Any], None] | None = None
 
     def enable(self, pipeline: SupportsComponentDiscovery) -> None:
         _raise_if_unsupported_cfg_parallel_cache()
@@ -456,12 +457,14 @@ class CacheDiTBackend(CacheBackend):
         custom_enabler = CUSTOM_DIT_ENABLERS.get(pipeline_name)
         self._refresh_funcs = []
         self._cache_targets = []
+        self._custom_disable = None
         if custom_enabler is not None:
             logger.info("Using custom cache-dit enabler for model: %s", pipeline_name)
             result = custom_enabler(pipeline, self.config)
             if isinstance(result, CacheDiTEnableResult):
                 self._refresh_funcs = [result.refresh]
                 self._cache_targets = list(result.targets)
+                self._custom_disable = result.disable
             else:
                 self._refresh_funcs = [result]
                 # An enabler that only returns a refresh func decides for itself
@@ -534,9 +537,12 @@ class CacheDiTBackend(CacheBackend):
             type(pipeline).__name__,
         )
         try:
+            if self._custom_disable is not None:
+                self._custom_disable(pipeline)
             for target in self._cache_targets:
                 cache_dit.disable_cache(target)
         finally:
+            self._custom_disable = None
             self._refresh_funcs = []
             self._cache_targets = []
             if hasattr(pipeline, "_cache_dit_targets"):

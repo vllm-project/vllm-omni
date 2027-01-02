@@ -36,6 +36,7 @@ from vllm_omni.diffusion.cache.cachedit.backend import (
     resolve_has_separate_cfg,
 )
 from vllm_omni.diffusion.cache.cachedit.config import CacheDiTConfig
+from vllm_omni.diffusion.cache.cachedit.h3_image import enable_cache_for_h3_image
 from vllm_omni.diffusion.data import DiffusionCacheConfig
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 
@@ -1088,6 +1089,7 @@ def register_custom_dit_enablers() -> None:
     """
     CUSTOM_DIT_ENABLERS.update(
         {
+            "MiniMaxH3ImagePipeline": enable_cache_for_h3_image,
             "Wan22Pipeline": enable_cache_for_wan22,
             "Wan22I2VPipeline": enable_cache_for_wan22,
             "Wan22TI2VPipeline": enable_cache_for_wan22,

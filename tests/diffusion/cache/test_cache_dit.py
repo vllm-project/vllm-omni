@@ -74,6 +74,7 @@ def test_custom_cache_dit_enablers_are_registered_explicitly():
         "Magi2Pipeline": cd_model_specific.enable_cache_for_magi2,
         "Magi2VideoPipeline": cd_model_specific.enable_cache_for_magi2,
         "MammothModa2DiTPipeline": cd_model_specific.enable_cache_for_mammothmoda2,
+        "MiniMaxH3ImagePipeline": cd_model_specific.enable_cache_for_h3_image,
         "SenseNovaU1Pipeline": cd_model_specific.enable_cache_for_sensenova_u1,
     }
 
@@ -208,6 +209,17 @@ def test_cache_summary_uses_custom_nested_targets(mock_is_cached, mock_summary):
     mock_summary.assert_called_once_with(target, details=True)
 
 
+@patch("vllm_omni.diffusion.cache.cachedit.backend.logger.warning")
+def test_cache_summary_allows_explicit_empty_targets(warning):
+    """A context-only enabler has no wrapped blocks and should not warn about a missing DiT."""
+    pipe = SimpleNamespace(_cache_dit_targets=())
+    cache_summary(pipe)
+    warning.assert_not_called()
+    assert cd_backend.cached_step_count(pipe) is None
+    cache_summary(SimpleNamespace())
+    warning.assert_called_once()
+
+
 def test_cachedit_public_api_is_explicit():
     assert set(cd_backend.__all__) == {
         "BagelCachedAdapter",
@@ -218,6 +230,7 @@ def test_cachedit_public_api_is_explicit():
         "CacheDiTConfig",
         "CacheDiTRequestSpec",
         "ForwardPattern",
+        "MiniMaxH3ImageResidual",
         "QwenImage21CachedAdapter",
         "RequestScopedCacheDiTRuntime",
         "SensenovaCachedAdapter",
