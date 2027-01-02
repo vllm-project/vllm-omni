@@ -7,7 +7,7 @@ import copy
 import json
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -901,7 +901,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     default_template_content_format=self.chat_template_content_format,
                     default_template_kwargs=merged_template_kwargs,
                     tool_dicts=tool_dicts,
-                    tool_parser=tool_parser,
                     # OMNI: Additional parameters
                     renderer=renderer,
                     add_generation_prompt=request.add_generation_prompt,
@@ -910,6 +909,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     add_special_tokens=request.add_special_tokens,
                     entry_stage_id=entry_stage_id,
                 )
+                if tool_parser is not None and request.tool_choice != "none":
+                    if request.tool_choice in ("auto", None) or (
+                        request.tool_choice == "required" and request.parallel_tool_calls is not False
+                    ):
+                        request = cast(ChatCompletionRequest, tool_parser(tokenizer).adjust_request(request=request))
+                    else:
+                        parser = self._make_parser(request, tokenizer, merged_template_kwargs)
+                        prompt_token_ids = self._extract_prompt_components(engine_prompts[0]).token_ids
+                        if prompt_token_ids is not None:
+                            parser.set_prompt_token_ids(prompt_token_ids)
+                        request = cast(ChatCompletionRequest, parser.adjust_request(request))
             else:
                 should_include_tools = tool_dicts is not None
                 conversation, engine_prompts = self.online_renderer._make_request_with_harmony(
@@ -1215,7 +1225,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         default_template_content_format: ChatTemplateContentFormatOption,
         default_template_kwargs: dict[str, Any] | None = None,
         tool_dicts: list[dict[str, Any]] | None = None,
-        tool_parser: Callable[[TokenizerLike], ToolParser] | None = None,
         # OMNI: Additional parameters for backward compatibility
         renderer: BaseRenderer | None = None,
         add_generation_prompt: bool = True,
@@ -1331,24 +1340,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         else:
             (conversation,), (engine_prompt,) = await renderer.render_chat_async(
                 [messages], chat_params, tok_params, **render_kwargs
-            )
-
-        tokenizer = renderer.get_tokenizer()
-
-        # tool parsing is done only if a tool_parser has been set and if
-        # tool_choice is not "none" (if tool_choice is "none" but a tool_parser
-        # is set, we want to prevent parsing a tool_call hallucinated by the LLM
-        should_parse_tools = tool_parser is not None and (
-            hasattr(request, "tool_choice") and request.tool_choice != "none"
-        )
-
-        if should_parse_tools:
-            if not isinstance(request, ChatCompletionRequest):
-                msg = "Tool usage is only supported for Chat Completions API"
-                raise NotImplementedError(msg)
-
-            request = tool_parser(tokenizer).adjust_request(  # type: ignore
-                request=request
             )
 
         # Preserve a clean text prompt for downstream stages (e.g., GLM-Image diffusion).
