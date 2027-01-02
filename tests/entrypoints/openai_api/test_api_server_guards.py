@@ -544,6 +544,9 @@ _EXPECTED_ROUTER_ROUTES = {
     ("GET", "/v1/videos/{video_id}"),
     ("DELETE", "/v1/videos/{video_id}"),
     ("GET", "/v1/videos/{video_id}/content"),
+    ("GET", "/v1/omni/replicas"),
+    ("POST", "/v1/omni/replicas/drain"),
+    ("POST", "/v1/omni/replicas/undrain"),
     ("POST", "/v1/omni/sleep"),
     ("POST", "/v1/omni/wakeup"),
 }

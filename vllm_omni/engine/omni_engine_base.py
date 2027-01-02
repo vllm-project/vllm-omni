@@ -53,6 +53,9 @@ from vllm_omni.engine.messages import (
     EngineQueueMessage,
     ErrorMessage,
     OutputMessage,
+    ReplicaDrainMessage,
+    ReplicaDrainResultMessage,
+    ReplicaDrainStatus,
 )
 from vllm_omni.engine.orchestrator import OrchestratorBase
 from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
@@ -66,6 +69,7 @@ from vllm_omni.engine.stage_runtime import (
 )
 from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 from vllm_omni.entrypoints.utils import prepare_stage_config_inputs
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniSamplingParams
 from vllm_omni.inputs.preprocess import build_omni_renderer
 from vllm_omni.metrics.prometheus import OmniRequestCounter
@@ -949,6 +953,35 @@ class OmniEngineBase:
         if not result_msg.success:
             raise RuntimeError(result_msg.error or "abort failed")
         return list(result_msg.abort_outputs or [])
+
+    async def replica_drain_async(
+        self,
+        *,
+        stage_id: int | None = None,
+        replica_id: int | None = None,
+        draining: bool | None = None,
+        timeout: float | None = None,
+    ) -> list[ReplicaDrainStatus]:
+        """Set or read which stage replicas are draining.
+
+        ``draining=None`` only reads. Raises ``OmniClientError`` when the
+        orchestrator refuses the change.
+        """
+        rpc_id = uuid.uuid4().hex
+        msg = ReplicaDrainMessage(rpc_id=rpc_id, stage_id=stage_id, replica_id=replica_id, draining=draining)
+        result_msg = await asyncio.to_thread(
+            self.rpc_client.execute,
+            ("replica_drain", rpc_id),
+            msg,
+            timeout=timeout,
+            timeout_message=f"replica drain timed out after {timeout} seconds",
+            block_on_submit=True,
+        )
+        if not isinstance(result_msg, ReplicaDrainResultMessage):
+            raise RuntimeError(f"unexpected replica drain result type: {type(result_msg).__name__}")
+        if result_msg.error is not None:
+            raise OmniClientError(result_msg.error, status_code=result_msg.status_code or 400)
+        return result_msg.replicas
 
     def collective_rpc(
         self,

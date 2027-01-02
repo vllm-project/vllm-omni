@@ -81,6 +81,9 @@ from vllm_omni.engine.messages import (
     OutputMessage,
     OutputQueueWriter,
     RegisterRemoteReplicaMessage,
+    ReplicaDrainMessage,
+    ReplicaDrainResultMessage,
+    ReplicaDrainStatus,
     ShutdownRequestMessage,
     StageMetricsMessage,
     StageSubmissionMessage,
@@ -866,6 +869,8 @@ class OrchestratorBase:
             elif isinstance(msg, UnregisterRemoteReplicaMessage):
                 if self._membership is not None:
                     await self._membership.handle_unregister(msg.stage_id, msg.input_addr)
+            elif isinstance(msg, ReplicaDrainMessage):
+                await self._handle_replica_drain(msg)
             elif isinstance(msg, ShutdownRequestMessage):
                 logger.info("[Orchestrator] Received shutdown signal")
                 self._shutdown_event.set()
@@ -897,6 +902,9 @@ class OrchestratorBase:
 
     async def _shutdown_extensions(self) -> None:
         """Runs in ``run()``'s ``finally`` after task cancellation, before membership drain."""
+
+    def _check_replica_drain_supported(self) -> None:
+        """Raise ``OmniClientError`` if the stage pools don't see all work that replicas hold."""
 
     def _session_route(self, stage_id: int, req_state: OrchestratorRequestState) -> int | None:
         """Return a required replica, if any, without changing request bindings."""
@@ -1048,6 +1056,42 @@ class OrchestratorBase:
         """Release all stage-local route bindings for the given request ids."""
         for pool in self.stage_pools:
             pool.release_bindings(request_ids)
+
+    async def _handle_replica_drain(self, msg: ReplicaDrainMessage) -> None:
+        """Apply a drain change, if any, and always answer the waiting caller."""
+        replicas: list[ReplicaDrainStatus] = []
+        error: OmniClientError | None = None
+        try:
+            self._check_replica_drain_supported()
+            if msg.stage_id is not None and not 0 <= msg.stage_id < self.num_stages:
+                raise OmniClientError(f"stage {msg.stage_id} does not exist", status_code=404)
+            pools = self.stage_pools if msg.stage_id is None else [self.stage_pools[msg.stage_id]]
+            if msg.draining is not None:
+                if msg.stage_id is None or msg.replica_id is None:
+                    raise OmniClientError("changing the drain state needs a stage_id and a replica_id")
+                pools[0].set_replica_draining(msg.replica_id, msg.draining)
+                logger.info(
+                    "[Orchestrator] Stage-%s replica-%s %s new requests",
+                    msg.stage_id,
+                    msg.replica_id,
+                    "is draining and takes no" if msg.draining else "takes",
+                )
+            replicas = [
+                status
+                for pool in pools
+                for status in pool.replica_drain_statuses()
+                if msg.replica_id is None or status.replica_id == msg.replica_id
+            ]
+        except OmniClientError as exc:
+            error = exc
+        await self.rpc_async_queue.put(
+            ReplicaDrainResultMessage(
+                rpc_id=msg.rpc_id,
+                replicas=replicas,
+                error=None if error is None else error.message,
+                status_code=None if error is None else error.status_code,
+            )
+        )
 
     async def _handle_collective_rpc(self, msg: CollectiveRPCRequestMessage) -> None:
         """Handle a control-plane RPC request from the main thread."""
@@ -4489,7 +4533,11 @@ class Orchestrator(OrchestratorBase):
             return
         if msg.requested_replica_id is not None:
             try:
-                self.stage_pools[receiver_stage_id].reserve_requested_replica(req_id, msg.requested_replica_id)
+                self.stage_pools[receiver_stage_id].reserve_requested_replica(
+                    req_id,
+                    msg.requested_replica_id,
+                    params=msg.sampling_params_list[receiver_stage_id],
+                )
             except OmniClientError as exc:
                 await self._fail_request_client_error(
                     req_id,
@@ -4592,7 +4640,11 @@ class Orchestrator(OrchestratorBase):
         artifact_dirs = msg.request_artifact_dirs or []
         if msg.requested_replica_id is not None:
             try:
-                self.stage_pools[stage_id].reserve_requested_replica(request_id, msg.requested_replica_id)
+                self.stage_pools[stage_id].reserve_requested_replica(
+                    request_id,
+                    msg.requested_replica_id,
+                    params=sampling_params_list[stage_id],
+                )
             except OmniClientError as exc:
                 cleanup_request_artifact_dirs(artifact_dirs)
                 await self._fail_request_client_error(
@@ -4822,6 +4874,7 @@ class Orchestrator(OrchestratorBase):
                 "[Orchestrator] streaming_update for unknown req=%s; dropping (request finished or aborted)",
                 request_id,
             )
+            self._release_request_bindings([request_id])
             return
 
         stage_id = req_state.entry_stage_id

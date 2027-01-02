@@ -26,9 +26,9 @@ resolves a voice. Keep that directory on a local filesystem: client-side
 attribute caching on network filesystems delays when other processes see a
 change. It defaults to `~/.cache/vllm-omni/speakers`, which every server run by
 the same user shares; set `SPEAKER_SAMPLES_DIR` per deployment to keep their
-voices apart. The `/v1/omni/sleep` and `/v1/omni/wakeup` control routes
-return HTTP 409 because their bookkeeping is process-local while stage engines
-are shared.
+voices apart. The `/v1/omni/sleep`, `/v1/omni/wakeup` and `/v1/omni/replicas`
+control routes return HTTP 409 because their bookkeeping is process-local while
+stage engines are shared.
 
 A single-stage model pipeline is supported through the normal launch command;
 this is distinct from the distributed `--stage-id` / `--headless` launch mode.

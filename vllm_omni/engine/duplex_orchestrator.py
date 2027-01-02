@@ -63,6 +63,7 @@ from vllm_omni.engine.orchestrator import (
     stamp_stage_submit,
 )
 from vllm_omni.engine.stage_pool import StageUnavailableError
+from vllm_omni.errors import OmniClientError
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.tracing import RequestTrace
 
@@ -195,6 +196,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def _shutdown_extensions(self) -> None:
         await self.session_manager.shutdown()
+
+    def _check_replica_drain_supported(self) -> None:
+        """Refuse: between turns, sessions hold replicas outside the stage pools' ledgers."""
+        raise OmniClientError("replica draining is not supported on duplex deployments", status_code=409)
 
     def _session_route(self, stage_id: int, req_state: OrchestratorRequestState) -> int | None:
         if self.replica_placement is None or not isinstance(req_state, DuplexOrchestratorRequestState):

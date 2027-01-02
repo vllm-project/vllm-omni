@@ -40,6 +40,7 @@ from vllm_omni.engine.messages import (
     ErrorMessage,
     NextStageInputMessage,
     OutputMessage,
+    ReplicaDrainStatus,
     raise_for_collective_rpc_failure,
 )
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
@@ -102,6 +103,7 @@ class _SubmitRevokedError(Exception):
 
 
 CACHE_RESET_TIMEOUT_S = 60.0
+REPLICA_DRAIN_TIMEOUT_S = 30.0
 
 WEIGHT_TRANSFER_TIMEOUT_S = 300.0
 WEIGHT_ABORT_TIMEOUT_S = 30.0
@@ -1123,6 +1125,21 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             )
 
         return results
+
+    async def get_replica_drain_statuses(self, stage_id: int | None = None) -> list[ReplicaDrainStatus]:
+        """Report the attached replicas of one stage, or of every stage.
+
+        Like :meth:`set_replica_draining`, this only reaches the head's routing
+        state, so it also works while stages sleep.
+        """
+        return await self.engine.replica_drain_async(stage_id=stage_id, timeout=REPLICA_DRAIN_TIMEOUT_S)
+
+    async def set_replica_draining(self, stage_id: int, replica_id: int, draining: bool) -> ReplicaDrainStatus:
+        """Stop or resume sending new requests to one replica; assigned work finishes there."""
+        (status,) = await self.engine.replica_drain_async(
+            stage_id=stage_id, replica_id=replica_id, draining=draining, timeout=REPLICA_DRAIN_TIMEOUT_S
+        )
+        return status
 
     async def _engine_core_rpc(
         self,

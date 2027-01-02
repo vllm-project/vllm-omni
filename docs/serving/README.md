@@ -227,6 +227,7 @@ and closes the connection with code `1008`.
 | Image job lifecycle | `GET /v1/images`, `GET/DELETE /v1/images/{job_id}`, `GET /v1/images/{job_id}/content` | [Image jobs](image_generation_api.md#asynchronous-jobs) |
 | Video job lifecycle | `GET /v1/videos`, `GET/DELETE /v1/videos/{video_id}`, `GET /v1/videos/{video_id}/content` | [Video endpoints](videos_api.md#endpoints) |
 | Release and restore stage memory | `POST /v1/omni/sleep`, `POST /v1/omni/wakeup` | [Sleep Mode](../features/sleep_mode.md) |
+| Stop new requests to one stage replica | `GET /v1/omni/replicas`, `POST /v1/omni/replicas/drain`, `POST /v1/omni/replicas/undrain` | [Draining a Stage Replica](../features/replica_draining.md) |
 | Run one stage per call (experimental) | `POST /v1/run` | [Independent Stage Execution](../features/independent_stage_execution.md) |
 
 ## Compatibility Notes

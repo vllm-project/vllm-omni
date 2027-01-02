@@ -41,6 +41,7 @@ validation_paths:
   - tests/engine/test_membership_controller.py
   - tests/engine/test_orchestrator.py
   - tests/engine/test_orchestrator_error_handling.py
+  - tests/engine/test_replica_drain.py
   - tests/engine/test_single_stage_mode.py
   - tests/engine/test_stage_engine_core_client.py
   - tests/engine/test_stage_engine_core_proc.py
@@ -124,6 +125,28 @@ requests. The [orchestrator tests](https://github.com/vllm-project/vllm-omni/blo
 (`test_multi_replica_round_robin_distribution`), reuse of an existing binding
 (`test_stage_pool_submit_update_reuses_existing_binding`), and abort routing
 (`test_multi_replica_abort_broadcasts_to_all_replicas`).
+
+### Draining
+
+[`StagePool.set_replica_draining`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/engine/stage_pool.py)
+stops assigning new work to one live replica. The replica stays `UP` and
+available: the membership watcher unregisters a replica that leaves `UP`, which
+fails its requests, and the orchestrator only polls available replicas.
+
+Only the choice of a replica for new work skips it. Request bindings, CFG
+companion affinity and session bindings still resolve to it, so STAGE-INV-100
+holds during a drain. The pool refuses to drain the last replica that takes new
+work, and a replica that attaches to the slot starts undrained.
+
+A replica is safe to remove once no request or session in the pool's ledgers
+routes to it. The orchestrator releases a request's bindings in every stage at
+once, when the pipeline is done, so a sender stays busy while a later stage may
+still read its output. A `/v1/run` request is the exception: its bindings end
+with its call, although the returned input can name the replica as a KV sender.
+Duplex sessions also hold replicas in
+`DuplexReplicaPlacement` and Stage-0 windows, so `DuplexOrchestrator` refuses
+the operation. `tests/engine/test_replica_drain.py` covers these rules. See
+[Draining a Stage Replica](../../features/replica_draining.md) for the HTTP API.
 
 ### Replica loss
 
