@@ -67,6 +67,7 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self.kv_cache = kv_cache
         self.session_id = session_id
         self.adapters = dict(adapters)
+        self._pending_release: list[ARDiffusionRequestAdapter] = []
         self.num_layers = num_layers
         self._committed: dict[str, int] = dict.fromkeys(expected, 0)
         self._paged_pending: dict[str, ARDiffusionPagedForwardContext | None] = dict.fromkeys(expected)
@@ -98,6 +99,10 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         if kv_branch not in self._segments:
             self._segments[kv_branch] = ARDiffusionSegmentedKVState(self.kv_cache, adapter.request_id, kv_branch)
         return self._segments[kv_branch]
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
 
     @property
     def kv_branch_names(self) -> tuple[str, ...]:
@@ -342,27 +347,38 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
 
     def close(self) -> None:
         """Release all self- and cross-attention storage owned by this session."""
-        if self._closed:
-            return
-        for memory in self._worldkv_memories.values():
-            memory.close()
-        self._worldkv_memories.clear()
-        for segments in self._segments.values():
-            segments.close()
-        self._segments.clear()
-        errors: list[Exception] = []
-        for adapter in self.adapters.values():
+        if not self._closed:
+            for memory in self._worldkv_memories.values():
+                memory.close()
+            self._worldkv_memories.clear()
+            self.kv_cache.release_cross_attention(self.session_id)
+            self.conditioning_kv.close()
+            self._paged_pending = dict.fromkeys(self.adapters)
+            self._paged_tasks.clear()
+            self._closed = True
+            self._pending_release.extend(self.adapters.values())
+
+        # A closed session cannot serve requests, but still owns refused
+        # segmented branches and adapters until their retry succeeds.
+        error: Exception | None = None
+        for kv_branch, segments in tuple(self._segments.items()):
+            try:
+                segments.close()
+            except Exception as exc:  # noqa: BLE001 - attempt every branch before reporting failure
+                if error is None:
+                    error = exc
+            else:
+                del self._segments[kv_branch]
+        for adapter in tuple(self._pending_release):
             try:
                 self.kv_cache.release_history(adapter)
-            except Exception as exc:  # noqa: BLE001 - release all owned storage even on failure
-                errors.append(exc)
-        self.kv_cache.release_cross_attention(self.session_id)
-        self.conditioning_kv.close()
-        self._paged_pending = dict.fromkeys(self.adapters)
-        self._paged_tasks.clear()
-        self._closed = True
-        if errors:
-            raise errors[0]
+            except Exception as exc:  # noqa: BLE001 - attempt every branch before reporting failure
+                if error is None:
+                    error = exc
+            else:
+                self._pending_release.remove(adapter)
+        if error is not None:
+            raise error
 
     def reset(self, *, keep_cross_attention: Collection[str] = ()) -> None:
         """Release resident blocks and reopen this session with fresh adapters.

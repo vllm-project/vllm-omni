@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Exact-token storage and transactions through the real vLLM KV allocator."""
 
+from collections import OrderedDict
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -340,6 +342,192 @@ def test_thirteen_windows_exact_sink_recent_and_periodic_modality_reset():
             assert free - cache.manager.block_pool.get_num_free_blocks() <= SPEC.retained_blocks(cache.block_size)
     owner.close()
     assert cache.manager.block_pool.get_num_free_blocks() == free
+
+
+def test_state_close_completes_teardown_and_retries_only_refused_segments_and_adapters(monkeypatch):
+    branches = (ARDiffusionKVBranchSpec("main", 0), ARDiffusionKVBranchSpec("aux", 1))
+    cache = make_cache(kv_branches=branches, cross_attention_lengths={"text": 4})
+    pool = cache.manager.block_pool
+    free = pool.get_num_free_blocks()
+    adapters = {branch.name: cache.begin_request(branch.name) for branch in branches}
+    owner = ARDiffusionKVState(cache, "session", adapters, num_layers=cache.num_layers)
+    owner.populate_cross_attention(
+        "main",
+        "text",
+        [(rows(4, layer).unsqueeze(0), -rows(4, layer).unsqueeze(0)) for layer in range(cache.num_layers)],
+    )
+    main_segments = owner.segmented("main")
+    aux_segments = owner.segmented("aux")
+    first, _second = append(main_segments, (3, 5))
+    append(aux_segments, (4,))
+    blocked_segment = main_segments._allocations[first].adapter
+    release = cache.release_history
+    calls: list[str] = []
+
+    def refuse(adapter):
+        calls.append(adapter.request_id)
+        if adapter in (blocked_segment, adapters["main"]):
+            raise RuntimeError("release refused")
+        release(adapter)
+
+    monkeypatch.setattr(cache, "release_history", refuse)
+    with pytest.raises(RuntimeError, match="release refused"):
+        owner.close()
+
+    assert owner.is_closed
+    with pytest.raises(RuntimeError, match="is closed"):
+        owner.adapter("main")
+    with pytest.raises(RuntimeError, match="is closed"):
+        owner.finish_request()
+    with pytest.raises(RuntimeError, match="is closed"):
+        owner.clear_cross_attention()
+    assert not cache.is_cross_attention_populated("session", "text", "main")
+    assert tuple(owner._segments) == ("main",)
+    assert tuple(main_segments._allocations) == (first,)
+    assert adapters["aux"].request_id not in cache._adapters
+    assert adapters["main"].request_id in cache._adapters
+
+    calls.clear()
+    with pytest.raises(RuntimeError, match="release refused"):
+        owner.close()
+    assert calls == [blocked_segment.request_id, adapters["main"].request_id]
+
+    monkeypatch.setattr(cache, "release_history", release)
+    owner.close()
+    assert not owner._segments
+    assert not owner._pending_release
+    assert not cache._adapters
+    assert pool.get_num_free_blocks() == free
+
+
+def test_runner_retries_only_unreleased_adapters(monkeypatch):
+    from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+    branches = (ARDiffusionKVBranchSpec("main", 0), ARDiffusionKVBranchSpec("aux", 1))
+    cache = make_cache(kv_branches=branches)
+    adapters = {branch.name: cache.begin_request(branch.name) for branch in branches}
+    owner = ARDiffusionKVState(cache, "session", adapters, num_layers=cache.num_layers)
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner._sessions = OrderedDict([("session", owner)])
+    runner._session_capacity = 1
+    runner._ar_diffusion_capability = None
+    runner.noisy_kv_cache = None
+    release = cache.release_history
+    calls = []
+
+    def refuse(adapter):
+        calls.append(adapter.request_id)
+        if adapter is adapters["main"]:
+            raise RuntimeError("adapter refused")
+        release(adapter)
+
+    monkeypatch.setattr(cache, "release_history", refuse)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="adapter refused"):
+            runner.close_session("session")
+        assert runner._sessions["session"] is owner
+        assert owner.is_closed
+        with pytest.raises(RuntimeError, match="pending KV cleanup"):
+            runner._get_or_create_session("session")
+    assert calls == ["main", "aux", "main"]
+    monkeypatch.setattr(cache, "release_history", release)
+    runner.close_session("session")
+    assert not cache._adapters
+    assert not runner._sessions
+
+
+def test_runner_retries_failed_segment_cleanup_and_blocks_overadmission(monkeypatch):
+    from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+    cache = make_cache(session_capacity=1)
+    owner = make_state(cache)
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner.kv_cache = cache
+    runner._ar_diffusion_kv_cache_spec = SimpleNamespace(kv_branches=cache.kv_branches, num_layers=cache.num_layers)
+    runner._sessions = OrderedDict([("session", owner)])
+    runner._session_capacity = 1
+    runner._ar_diffusion_capability = None
+    runner.noisy_kv_cache = None
+    pool = cache.manager.block_pool
+    free = pool.get_num_free_blocks()
+    state = owner.segmented("main")
+    first, second = append(state, (3, 5))
+    release = cache.release_history
+    blocked = state._allocations[first].adapter
+
+    def refuse(adapter):
+        if adapter is blocked:
+            raise RuntimeError("release refused")
+        release(adapter)
+
+    monkeypatch.setattr(cache, "release_history", refuse)
+    with pytest.raises(RuntimeError, match="release refused"):
+        state.retain((second,))
+    runner._release_session("session", reset_model=False, reason="failure", suppress_errors=True)
+    assert tuple(state._allocations) == (first,)
+    assert runner._sessions["session"] is owner
+    assert owner.is_closed
+    with pytest.raises(RuntimeError, match="pending KV cleanup"):
+        runner._get_or_create_session("session")
+    with pytest.raises(RuntimeError, match="release refused"):
+        runner._get_or_create_session("other")
+    assert tuple(runner._sessions) == ("session",)
+
+    monkeypatch.setattr(cache, "release_history", release)
+    other = runner._get_or_create_session("other")
+    assert other.session_id == "other"
+    assert tuple(runner._sessions) == ("other",)
+    runner.close_session("other")
+    assert not runner._sessions
+    assert pool.get_num_free_blocks() == free
+
+
+def test_runner_failed_cleanup_moves_to_lru_front_ahead_of_healthy_sessions(monkeypatch):
+    from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+    cache = make_cache(session_capacity=2)
+    healthy = make_state(cache, "healthy")
+    broken = make_state(cache, "broken")
+    runner = object.__new__(ARDiffusionModelRunner)
+    runner.kv_cache = cache
+    runner._ar_diffusion_kv_cache_spec = SimpleNamespace(kv_branches=cache.kv_branches, num_layers=cache.num_layers)
+    runner._sessions = OrderedDict([("healthy", healthy), ("broken", broken)])
+    runner._session_capacity = 2
+    runner._ar_diffusion_capability = None
+    runner.noisy_kv_cache = None
+    pool = cache.manager.block_pool
+    free = pool.get_num_free_blocks()
+    broken_state = broken.segmented("main")
+    first, _second = append(broken_state, (3, 5))
+    release = cache.release_history
+    blocked = broken_state._allocations[first].adapter
+
+    def refuse(adapter):
+        if adapter is blocked:
+            raise RuntimeError("release refused")
+        release(adapter)
+
+    monkeypatch.setattr(cache, "release_history", refuse)
+    runner._release_session("broken", reset_model=False, reason="failure", suppress_errors=True)
+    assert tuple(runner._sessions) == ("broken", "healthy")
+    assert broken.is_closed
+    assert not healthy.is_closed
+
+    with pytest.raises(RuntimeError, match="release refused"):
+        runner._get_or_create_session("third")
+    assert tuple(runner._sessions) == ("broken", "healthy")
+    assert not healthy.is_closed
+
+    monkeypatch.setattr(cache, "release_history", release)
+    third = runner._get_or_create_session("third")
+    assert third.session_id == "third"
+    assert tuple(runner._sessions) == ("healthy", "third")
+    assert not healthy.is_closed
+
+    runner.close_session("healthy")
+    runner.close_session("third")
+    assert not runner._sessions
+    assert pool.get_num_free_blocks() == free
 
 
 @pytest.mark.parametrize("operation", ["close", "reset"])

@@ -425,13 +425,19 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         suppress_errors: bool = False,
     ) -> None:
         """One release path for reset, close, eviction, and failed forwards."""
-        state = self._sessions.pop(session_id, None)
+        state = self._sessions.get(session_id)
         errors: list[Exception] = []
         if state is not None:
             try:
                 state.release_history(session_id)
             except Exception as exc:  # noqa: BLE001 - notify the pipeline even if pool cleanup fails
+                # Keep the closed state at the LRU front so it still counts
+                # against capacity and is retried before admitting or evicting
+                # healthy sessions.
+                self._sessions.move_to_end(session_id, last=False)
                 errors.append(exc)
+            else:
+                self._sessions.pop(session_id, None)
         capability = self._ar_diffusion_capability
         if capability is not None:
             try:
@@ -472,7 +478,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         if not callable(undo):
             return None
         try:
-            result = undo(session_id, expected_chunk_index, self._sessions.get(session_id))
+            state = self._sessions.get(session_id)
+            live_state = None if getattr(state, "is_closed", False) else state
+            result = undo(session_id, expected_chunk_index, live_state)
             if result is not None:
                 current_omni_platform.synchronize()
             return result
@@ -482,13 +490,16 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
 
     def _get_or_create_session(self, session_id: str) -> ARDiffusionKVState:
         state = self._sessions.get(session_id)
-        if state is None:
-            while len(self._sessions) >= self._session_capacity:
-                oldest = next(iter(self._sessions))
-                self._release_session(oldest, reset_model=False, reason="lru_eviction")
-            state = self._new_session_state(session_id)
-            self._sessions[session_id] = state
-        self._sessions.move_to_end(session_id)
+        if state is not None:
+            if getattr(state, "is_closed", False):
+                raise RuntimeError("Session has pending KV cleanup")
+            self._sessions.move_to_end(session_id)
+            return state
+        while len(self._sessions) >= self._session_capacity:
+            oldest = next(iter(self._sessions))
+            self._release_session(oldest, reset_model=False, reason="lru_eviction")
+        state = self._new_session_state(session_id)
+        self._sessions[session_id] = state
         return state
 
     @staticmethod
@@ -869,7 +880,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         state_cache = getattr(self, "state_cache", None)
         if isinstance(state_cache, dict):
             state_cache.pop(request_id, None)
-        if request_id in self._sessions:
+        state = self._sessions.get(request_id)
+        if state is not None and not getattr(state, "is_closed", False):
             self._release_session(request_id, reset_model=False, reason="forward_exception", suppress_errors=True)
             logger.warning(
                 "AR-Diffusion stepwise chunk barrier failed for session=%s; KV and model state were released",

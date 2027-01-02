@@ -886,6 +886,7 @@ def _hold_pipeline(monkeypatch):
     from vllm_omni.diffusion.models.taomate_h3.pipeline import TaoMateH3Pipeline
 
     pipe = object.__new__(TaoMateH3Pipeline)  # no weights: only the boundary logic runs
+    nn.Module.__init__(pipe)
     pipe._tm_hold_for_prompt = True
     pipe._tm_hold_poll_seconds = 0.0
     pipe._tm_hold_max_seconds = 0.0
