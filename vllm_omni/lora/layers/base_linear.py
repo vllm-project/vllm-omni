@@ -3,12 +3,43 @@
 
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Callable
 
 import torch
 import vllm.envs as envs
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.model_executor.determinism.batch_invariant import addmm_out_batch_invariant, mm_batch_invariant
+
+# Target size, in MB, of the LoRA delta temporary (the expand product
+# ``buffer @ B.T``) per chunk. ``0`` keeps the single-call path. Chunking keeps
+# that temporary inside the on-chip cache for long sequences, where the
+# full-width product would otherwise be written to and read back from HBM.
+LORA_DELTA_CHUNK_MB_ENV = "VLLM_OMNI_LORA_DELTA_CHUNK_MB"
+_MIN_CHUNK_ROWS = 256
+
+
+def _lora_delta_chunk_mb() -> float:
+    """Parse the chunk target from the environment; 0 disables chunking."""
+    spec = os.environ.get(LORA_DELTA_CHUNK_MB_ENV, "").strip()
+    if not spec or spec.lower() in {"off", "0", "none"}:
+        return 0.0
+    try:
+        value = float(spec)
+    except ValueError as exc:
+        raise ValueError(f"{LORA_DELTA_CHUNK_MB_ENV} must be a number of MB, got {spec!r}") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{LORA_DELTA_CHUNK_MB_ENV} must be a finite, non-negative number of MB, got {spec!r}")
+    return value
+
+
+def _lora_delta_chunk_rows(slice_size: int, element_size: int) -> int | None:
+    """Rows per chunk for a slice of ``slice_size`` outputs; None when disabled."""
+    chunk_mb = _lora_delta_chunk_mb()
+    if chunk_mb <= 0:
+        return None
+    return max(_MIN_CHUNK_ROWS, int(chunk_mb * 1e6 // (slice_size * element_size)))
 
 
 class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
@@ -198,11 +229,32 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
                 shrink_input = x_flat
             else:
                 shrink_input = x_flat.to(A.dtype)
+            y_slice = y_flat[:, offset : offset + slice_size]
+
+            # Chunked path: shrink and expand a few hundred rows at a time so
+            # the delta temporary stays cache-resident. Only the row count of
+            # each GEMM changes; every row still depends on its own input row.
+            chunk_rows = None
+            if not batch_invariant and not torch.is_grad_enabled() and y_slice.dtype == A.dtype == B.dtype:
+                chunk_rows = _lora_delta_chunk_rows(slice_size, y_slice.element_size())
+                if chunk_rows is not None and chunk_rows >= shrink_input.shape[0]:
+                    chunk_rows = None
+            if chunk_rows is not None:
+                b_t = B.t()
+                for start in range(0, shrink_input.shape[0], chunk_rows):
+                    stop = min(start + chunk_rows, shrink_input.shape[0])
+                    chunk = shrink_input[start:stop] @ A.t()
+                    if epilogue_scale is None:
+                        y_slice[start:stop].addmm_(chunk, b_t)
+                    else:
+                        y_slice[start:stop].addmm_(chunk, b_t, alpha=epilogue_scale)
+                offset += slice_size
+                continue
+
             if batch_invariant:
                 buffer = mm_batch_invariant(shrink_input, A.t())
             else:
                 buffer = shrink_input @ A.t()
-            y_slice = y_flat[:, offset : offset + slice_size]
 
             # In inference, accumulate the expand GEMM directly into the base
             # output. This avoids materializing both a full-width delta and the
