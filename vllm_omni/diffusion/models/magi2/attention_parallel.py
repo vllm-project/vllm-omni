@@ -165,6 +165,27 @@ class BaseParallel:
         return cls(sp, ulysses, tp, outer, ring, advanced, ce, chunks)
 
 
+def _preserve_ring_query_dtype(query: torch.Tensor, k: torch.Tensor) -> bool:
+    if query.is_cuda:
+        return True
+    if query.device.type == "npu":
+        from .modeling import _use_npu_kernels
+
+        return _use_npu_kernels(query) and query.size(-1) == 128 and query.size(1) == k.size(1) * 8
+    if query.device.type == "musa":
+        from vllm_omni.diffusion.attention.backends.utils.fa import flash_attn_3_varlen_unsupported
+
+        from .layers.musa.attention_ops import _MUSA_FA3_MIN_TOKENS
+        from .modeling import _use_musa_kernels
+
+        return (
+            _use_musa_kernels(query)
+            and query.shape[0] >= _MUSA_FA3_MIN_TOKENS
+            and flash_attn_3_varlen_unsupported(False, True) is None
+        )
+    return False
+
+
 def _regional_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -198,7 +219,7 @@ def _regional_attention(
 
         comm = RingComm(outer.group)
         query = q[:local]
-        if not query.is_cuda:
+        if not _preserve_ring_query_dtype(query, k):
             query = query.float()
         combined = total_lse = None
         for step in range(outer.world_size):

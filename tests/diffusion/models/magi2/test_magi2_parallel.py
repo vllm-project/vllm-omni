@@ -313,3 +313,48 @@ def test_ce_auto_tolerates_missing_runtime(monkeypatch):
 
     monkeypatch.setattr(a2a_permute, "ensure_a2a_permute_available", Mock(side_effect=OSError("missing runtime")))
     assert not attention_parallel._copy_engine_ready()
+
+
+@pytest.mark.parametrize(("preserve", "expected_dtype"), [(False, torch.float32), (True, torch.bfloat16)])
+def test_regional_ring_attention_query_dtype_follows_fused_eligibility(monkeypatch, preserve, expected_dtype):
+    from vllm_omni.diffusion.distributed import comm as dist_comm
+
+    class _FakeRingComm:
+        def __init__(self, _group):
+            pass
+
+        def send_recv(self, tensor):
+            return tensor
+
+        def commit(self):
+            pass
+
+        def wait(self):
+            pass
+
+    monkeypatch.setattr(dist_comm, "RingComm", _FakeRingComm)
+    monkeypatch.setattr(attention_parallel, "_preserve_ring_query_dtype", lambda _q, _k: preserve)
+    seen_dtypes: list[torch.dtype] = []
+
+    def record_block(q, k, v):
+        seen_dtypes.append(q.dtype)
+        assert k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
+        return torch.empty_like(q), torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
+
+    q = torch.empty((4, 8, 16), device="cpu", dtype=torch.bfloat16)
+    k = torch.empty((4, 1, 16), device="cpu", dtype=torch.bfloat16)
+    v = torch.empty((4, 1, 16), device="cpu", dtype=torch.bfloat16)
+    sinks = torch.empty((8,), device="cpu", dtype=torch.float32)
+    outer = Magi2ParallelGroup(object(), 2, 0)
+    layout = BaseParallel(outer, Magi2ParallelGroup(None, 1, 0), outer=outer, ring=True)
+
+    out = attention_parallel._regional_attention(q, k, v, sinks, valid=6, layout=layout, block=record_block)
+    assert seen_dtypes == [expected_dtype, expected_dtype]
+    assert out.dtype == torch.bfloat16
+    assert out.shape == q.shape
+
+
+def test_preserve_ring_query_dtype_returns_false_on_cpu():
+    q = torch.empty((32, 8, 128), device="cpu", dtype=torch.bfloat16)
+    k = torch.empty((32, 1, 128), device="cpu", dtype=torch.bfloat16)
+    assert not attention_parallel._preserve_ring_query_dtype(q, k)
