@@ -24,6 +24,7 @@ from .layers import varlen_attention_with_sink
 from .parallel import (
     Magi2ParallelGroup,
     get_magi2_ulysses_group,
+    npu_safe_all_to_all_single,
     scatter_heads_gather_seqlen,
     scatter_seqlen_gather_heads,
 )
@@ -300,13 +301,14 @@ def _ulysses_packed_attention_overlap(
             fused = torch.cat(parts, dim=1).contiguous()
             pre_inputs.append(fused)
             works.append(
-                dist.all_to_all_single(
+                npu_safe_all_to_all_single(
                     outs[c],
                     fused,
                     output_split_sizes=split_sizes,
                     input_split_sizes=[s_rank] * world,
                     group=comm_group,
                     async_op=True,
+                    shared_split_sizes=split_sizes,
                 )
             )
             outs[c].record_stream(side)

@@ -27,6 +27,7 @@ from . import execution_policy
 from .parallel import (
     Magi2ParallelGroup,
     get_magi2_tp_group,
+    npu_safe_all_gather_into_tensor,
     scatter_heads_gather_seqlen,
     scatter_seqlen_gather_heads,
 )
@@ -182,7 +183,7 @@ def _regional_attention(
     kv = torch.stack((k, v), dim=1)
     if not layout.ring:
         full = kv.new_empty((rows * outer.world_size, *kv.shape[1:]))
-        dist.all_gather_into_tensor(full, kv, group=outer.group)
+        npu_safe_all_gather_into_tensor(full, kv, group=outer.group)
         if not local:
             return torch.zeros_like(q)
         result, lse = block(q[:local], full[:valid, 0], full[:valid, 1])
