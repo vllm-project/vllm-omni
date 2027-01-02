@@ -469,3 +469,104 @@ def test_config_propagates_rola_checkpoint_and_split_rola_and_dead_symbols_remov
     assert not hasattr(quantization, "mxfp8_rows")
     assert not hasattr(quantization, "decode_nvfp4")
     assert not hasattr(quantization, "mxfp8_gemm_via_fp8")
+
+
+def test_fp8_linear_cached_propagates_oom_and_caches_per_device(monkeypatch):
+    monkeypatch.setattr(quantization, "_FP8_MM_MODES", {})
+    layer = nn.Module()
+    layer.weight_codes = torch.zeros(4, 32, dtype=torch.uint8)
+    layer.weight_scales = torch.full((4, 1), 127, dtype=torch.uint8)
+    x = torch.ones(2, 32, dtype=torch.bfloat16)
+    key = quantization._fp8_mode_key(x.device)
+
+    # First-call OOM must propagate without mutating cached mode.
+    def raise_oom(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(torch, "_scaled_mm", raise_oom)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="out of memory"):
+        quantization.fp8_linear_cached(x, layer, out_dtype=torch.bfloat16)
+    assert key not in quantization._FP8_MM_MODES
+
+    # Generic CUDA execution error must also propagate without mutating mode.
+    def raise_cuda_err(*args, **kwargs):
+        raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    monkeypatch.setattr(torch, "_scaled_mm", raise_cuda_err)
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        quantization.fp8_linear_cached(x, layer, out_dtype=torch.bfloat16)
+    assert key not in quantization._FP8_MM_MODES
+
+    # Unsupported rowwise scale layout falls back to tensor scaling and caches per device key.
+    calls: list[int] = []
+
+    def rowwise_unsupported(a, b, *, scale_a, scale_b, out_dtype):
+        calls.append(scale_b.ndim)
+        if scale_b.ndim > 0:
+            raise RuntimeError("scale_a and scale_b must be scalar tensors for _scaled_mm")
+        return torch.ones(a.shape[0], b.shape[1], dtype=out_dtype)
+
+    monkeypatch.setattr(torch, "_scaled_mm", rowwise_unsupported)
+    out = quantization.fp8_linear_cached(x, layer, out_dtype=torch.bfloat16)
+    assert out.shape == (2, 4)
+    assert calls == [2, 0]
+    assert quantization._FP8_MM_MODES[key] == "tensor"
+
+    # Once locked to tensor mode, a later OOM propagates and does not switch to flashinfer.
+    monkeypatch.setattr(torch, "_scaled_mm", raise_oom)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="out of memory"):
+        quantization.fp8_linear_cached(x, layer, out_dtype=torch.bfloat16)
+    assert quantization._FP8_MM_MODES[key] == "tensor"
+
+    # A different device key stays independent of the cached CPU decision.
+    other_key = ("cuda", 1, (9, 0))
+    assert other_key not in quantization._FP8_MM_MODES
+
+
+def test_checkpoint_resolve_stage_and_steps_contract():
+    plain = SimpleNamespace(kind="stage2", sgf_plus=None)
+    sgf_plus = SimpleNamespace(kind="stage2", sgf_plus={"version": "h3-sgf-plus.v1"})
+    bad_kind = SimpleNamespace(kind="stage1r", sgf_plus=None)
+
+    assert checkpoint.resolve("auto", adapter=None).stage == "5"
+    assert checkpoint.resolve("auto", adapter=None, has_writer=True).stage == "6"
+    assert checkpoint.resolve("auto", adapter=plain).stage == "5"
+    assert checkpoint.resolve("auto", adapter=sgf_plus).stage == "6"
+    assert checkpoint.resolve("5", adapter=plain, steps=4).steps == 4
+    assert checkpoint.resolve("6", adapter=sgf_plus, steps=4).writer is True
+
+    for kwargs in (
+        {"stage": "2", "adapter": plain},
+        {"stage": "5", "adapter": sgf_plus},
+        {"stage": "6", "adapter": plain},
+        {"stage": "6", "adapter": None},
+        {"stage": "auto", "adapter": bad_kind},
+        {"stage": "5", "adapter": plain, "steps": 3},
+        {"stage": "5", "adapter": plain, "steps": True},
+    ):
+        with pytest.raises(ValueError):
+            checkpoint.resolve(**kwargs)  # type: ignore[arg-type]
+
+
+def test_load_writer_correction_validates_manifest(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.zeros(2, 2)}, str(tmp_path / "writer_correction.safetensors"))
+
+    (tmp_path / "manifest.json").write_text(json.dumps({"schema": checkpoint.SGF_PLUS_WRITER_SCHEMA, "rank": 4}))
+    tensors, manifest = checkpoint.load_writer_correction(tmp_path)
+    assert manifest["rank"] == 4
+    assert "w" in tensors
+
+    for bad_manifest in (
+        {"schema": "wrong.schema.v1", "rank": 4},
+        {"schema": checkpoint.SGF_PLUS_WRITER_SCHEMA, "rank": 0},
+        {"schema": checkpoint.SGF_PLUS_WRITER_SCHEMA, "rank": -2},
+        {"schema": checkpoint.SGF_PLUS_WRITER_SCHEMA, "rank": True},
+        {"schema": checkpoint.SGF_PLUS_WRITER_SCHEMA, "rank": "4"},
+    ):
+        (tmp_path / "manifest.json").write_text(json.dumps(bad_manifest))
+        with pytest.raises(ValueError):
+            checkpoint.load_writer_correction(tmp_path)
