@@ -46,7 +46,7 @@ before closing admission or making RPCs. Pending submissions delay sleep for
 another full timeout, avoiding changes to individual submission cleanup paths.
 
 During sleep, incoming requests wait on the shared sleep task. Once sleep
-finishes, the first remaining waiter starts shared wake and resume. Requests
+finishes, the first remaining waiter starts shared wake. Requests
 use `asyncio.shield` so cancellation does not propagate to the lifecycle
 task. If every waiter disappears during sleep, the model stays asleep. If
 every waiter disappears during wake, successful recovery rearms the timer.
@@ -66,8 +66,8 @@ sleep only triggers when `request_states`, `_admitting`, and `_pending_submits`
 are empty and frontend admission is closed, diffusion stages rely on
 `DiffusionEngine`'s serialized RPC queue and `handle_sleep_task`'s device
 synchronization barrier directly without an extra `pause_generation` round-trip.
-Recovery runs `wake_up()` and, when admission remains held (AR or mixed
-pipelines), `resume_generation()`.
+Recovery runs `wake_up()`, which wakes all stages and reopens frontend
+admission once all sleeping tags are warm.
 
 The five public lifecycle methods reject outside callers with
 `OmniClientError(409)` while automatic ownership is enabled. Other control RPCs
