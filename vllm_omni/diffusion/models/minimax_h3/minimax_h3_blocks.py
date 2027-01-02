@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ from vllm_omni.diffusion.attention.strategy import AttentionOperation
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
-from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_rope
+from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qk_norm_rope, fused_qkv_split_norm_rope
 from vllm_omni.diffusion.layers.indexed_modulation import (
     indexed_gate,
     indexed_gate_rms_norm_scale_shift,
@@ -52,6 +53,7 @@ from .vdnh3 import VDNConfig, VDNH3HybridAttention
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from ...attention.backends.route10 import StepRoutes
     from .npu.sp_input_exchange import InputExchange
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
@@ -228,6 +230,26 @@ class MiniMaxH3Attention(nn.Module):
         self.head_dim = arch.attention_head_dim
         inner_dim = self.total_num_heads * self.head_dim
         self.softmax_scale = self.head_dim**-0.5
+        projection = quant_config
+        requested = None
+        if (
+            type(self) is MiniMaxH3Attention
+            and operation is not None
+            and operation.component == "transformer"
+            and operation.role == "minimax_h3.dit"
+            and arch.num_layers == 50
+            and current_omni_platform.is_npu()
+        ):
+            self.dense07_layer = operation.layer
+            from ...attention.backends.dense07 import switch
+
+            requested = switch("PROJECTION")
+            if requested is not None:
+                from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+                if getattr(quant_config, "is_checkpoint_int8_serialized", False):
+                    raise ValueError("Projection switching requires BF16 checkpoint weights")
+                projection = DiffusionInt8Config() if requested else None
         self.qkv_proj = QKVParallelLinear(
             hidden_size=arch.hidden_size,
             head_size=self.head_dim,
@@ -235,7 +257,7 @@ class MiniMaxH3Attention(nn.Module):
             total_num_kv_heads=self.total_num_heads,
             bias=False,
             params_dtype=_BF16_DTYPE,
-            quant_config=quant_config,
+            quant_config=projection,
             prefix=f"{prefix}.qkv_proj",
             return_bias=True,
         )
@@ -254,6 +276,14 @@ class MiniMaxH3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
         )
+        if requested is not None:
+            from ...attention.backends.dense07 import log
+
+            for tag, proj in (("qkv", self.qkv_proj), ("output", self.out_proj)):
+                method = type(proj.quant_method).__name__
+                if tag == "qkv" and ("Int8" in method) != requested:
+                    raise RuntimeError(f"Projection mismatch {prefix} {method}")
+                log("projection_config", prefix=prefix, tag=tag, method=method)
         # VSA compression gate. A FastH3 VSA artifact assigns this projection
         # with ``.set_weight``; the dense path never builds it, so the module is
         # created only once the loader knows a VSA artifact is coming.
@@ -401,6 +431,8 @@ class MiniMaxH3Attention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         packed_total: int,
+        pending_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+        step_routes: StepRoutes | None = None,
         num_requests: int = 1,
         video_layout: VideoTokenLayout | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
@@ -503,6 +535,33 @@ class MiniMaxH3Attention(nn.Module):
             "vsa_h3_ref_policy": self.vsa_ref_policy,
             "vsa_h3_ref_keep_rate": self.vsa_ref_keep_rate,
         }
+        if (
+            hasattr(self, "dense07_layer")
+            and not strategy
+            and not local_heads
+            and any(os.getenv(key) is not None for key in ("H3_TRACE", "ATTN_QUANT_QK", "ATTN_QUANT_PV"))
+        ):
+            from ...attention.backends.dense07 import dense_mode
+            from ...forward_context import get_forward_context, is_forward_context_available
+
+            step = get_forward_context().denoise_step_idx if is_forward_context_available() else None
+            mode = dense_mode()
+            extra["dense07_mode"] = mode
+            extra["dense07_layer"] = self.dense07_layer
+            extra["dense07_step"] = step
+            for reject, code in (
+                (q.ndim == 4, "head_partitions"),
+                (reference_kv_state is not None or reference_isolation is not None, "reference"),
+                (num_requests != 1, "multi"),
+                (use_ring, "ring"),
+                (reference_kv_compact, "compact"),
+                (vdn_window is not None, "vdn"),
+                (gate_compress is not None, "vsa"),
+                (attn_mask is not None, "mask"),
+            ):
+                if reject:
+                    extra["dense07_block"] = code
+                    break
         if q.ndim == 4:
             extra["qkv_head_partitions"] = q.shape[0]
         else:
@@ -547,6 +606,19 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
+        if pending_rope is not None:
+            from ...attention.backends.route10 import try_dense
+
+            raw, table = pending_rope
+            result = try_dense(self, metadata, raw, table, packed_total, step_routes=step_routes)
+            if result is not None:
+                return result
+            if step_routes is not None and step_routes.sparse(self):
+                q, k, v, _, _ = self._split_projection(raw, table)
+                q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+            else:
+                q, k = self._normalize_projection(q.squeeze(0), k.squeeze(0), table)
+                q, k = q.unsqueeze(0), k.unsqueeze(0)
         run = attention._run_local_attention if local_heads else attention
         return run(q, k, v, metadata).squeeze(0)
 
@@ -560,6 +632,44 @@ class MiniMaxH3Attention(nn.Module):
         impl = self.attention.effective_attention()[0]
         return isinstance(impl, MiniMaxH3VSAImpl) and impl.ascend_mode() == "vsa"
 
+    def _project_raw(self, x: torch.Tensor, vdn_window: VDNLayout | None):
+        total = x.shape[0]
+        qkv, _ = self.qkv_proj(x)
+        if os.getenv("H3_TRACE") and hasattr(self, "dense07_layer"):
+            from ...attention.backends.dense07 import log
+
+            log(
+                "projection",
+                layer=self.dense07_layer,
+                dtype=str(qkv.dtype),
+                method=type(self.qkv_proj.quant_method).__name__,
+                weight=str(getattr(getattr(self.qkv_proj, "weight", None), "dtype", None)),
+            )
+        q_size = self.num_heads * self.head_dim
+        kv_size = self.num_kv_heads * self.head_dim
+        q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+        q = q.view(total, self.num_heads, self.head_dim)
+        k = k.view(total, self.num_kv_heads, self.head_dim)
+        v = v.view(total, self.num_kv_heads, self.head_dim)
+        if self.vdn is not None and vdn_window is None:
+            raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
+        return qkv, q, k, v
+
+    def _normalize_projection(self, q, k, rope_table):
+        if rope_table is None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        else:
+            q, k = fused_qk_norm_rope(
+                q,
+                k,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                rope_table,
+                self.q_norm.variance_epsilon,
+            )
+        return q, k
+
     def _project_qkv(
         self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -567,6 +677,9 @@ class MiniMaxH3Attention(nn.Module):
         qkv, _ = self.qkv_proj(x)
         if self.vdn is not None and vdn_window is None:
             raise ValueError(f"{self._prefix} is VDN-H3 hybrid attention but received no VDN window")
+        return self._split_projection(qkv, rope_table)
+
+    def _split_projection(self, qkv, rope_table):
         head_counts = [self.num_heads, self.num_kv_heads, self.num_kv_heads]
         if rope_table is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
@@ -610,6 +723,7 @@ class MiniMaxH3Attention(nn.Module):
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
         input_exchange: InputExchange | None = None,
+        step_routes: StepRoutes | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -631,12 +745,36 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
+        if getattr(self, "dense07_layer", None) == 0 and not isinstance(self.attention, StrategyAttention):
+            from ...attention.backends.route10 import verify_switches
+
+            verify_switches(self, x.device)
+        pending_rope = None
         projected = input_exchange.project(self, x) if input_exchange is not None else None
-        if projected is None:
-            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
-        else:
+        if (
+            projected is None
+            and hasattr(self, "dense07_layer")
+            and rope_table is not None
+            and self.vdn is None
+            and self.to_gate_compress is None
+            and self.enrc_partitions == 1
+            and not isinstance(self.attention, StrategyAttention)
+            and reference_kv_state is None
+            and reference_isolation is None
+            and num_requests == 1
+            and getattr(self, "sla_module", None) is None
+        ):
+            from ...attention.backends.route10 import requested
+
+            if requested(self) and not (step_routes is not None and step_routes.sparse(self)):
+                raw, q_raw, k_raw, v = self._project_raw(x, vdn_window)
+                q, k = q_raw, k_raw
+                pending_rope = raw, rope_table
+        if projected is not None:
             q, k, v, group = projected
             q_raw = k_raw = None
+        elif pending_rope is None:
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
 
         # The gate is projected from the same local rows as Q. Pure Ulysses
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
@@ -661,6 +799,8 @@ class MiniMaxH3Attention(nn.Module):
             v,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            pending_rope=pending_rope,
+            step_routes=step_routes,
             # Before Ulysses, q contains only this rank's row shard. The
             # backend receives the global sequence after all-to-all, so carry
             # its Python length explicitly instead of inferring it from q.
@@ -682,7 +822,18 @@ class MiniMaxH3Attention(nn.Module):
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
+        input_dtype = out.dtype
         out, _ = self.out_proj(out)
+        if os.getenv("H3_TRACE") and hasattr(self, "dense07_layer"):
+            from ...attention.backends.dense07 import log
+
+            log(
+                "output_projection",
+                layer=self.dense07_layer,
+                input=str(input_dtype),
+                output=str(out.dtype),
+                method=type(self.out_proj.quant_method).__name__,
+            )
         if self.vdn is not None:
             out = self.vdn.add_linear(out, x, q_raw, k_raw, v, vdn_window)
         return out
@@ -962,6 +1113,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
         input_exchange: InputExchange | None = None,
+        step_routes: StepRoutes | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -1017,6 +1169,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             **({"input_exchange": input_exchange} if input_exchange is not None else {}),
+            **({"step_routes": step_routes} if step_routes is not None else {}),
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,

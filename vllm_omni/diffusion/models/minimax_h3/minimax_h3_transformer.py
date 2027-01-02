@@ -2143,6 +2143,25 @@ class MiniMaxH3DiTModel(nn.Module):
             exchange = InputExchange.agree(
                 exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
             )
+        step_routes = None
+        if (
+            hidden.device.type == "npu"
+            and exchange is None
+            and attention_layout is None
+            and num_requests == 1
+            and reference_kv_state is None
+            and reference_isolation is None
+            and vdn_window is None
+            and block_rope is not None
+            and getattr(self.arch, "num_layers", 0) == 50
+        ):
+            from ...attention.backends.route10 import StepRoutes, dense_mode
+            from .reference_kv_cache_dit import cache_dit_edges, iter_minimax_h3_blocks
+
+            if dense_mode() != "bf16":
+                layers = tuple(block.attn for block in iter_minimax_h3_blocks(self.blocks))
+                if len(layers) == 50 and all(getattr(m, "dense07_layer", None) == i for i, m in enumerate(layers)):
+                    step_routes = StepRoutes(layers, cache_edges=cache_dit_edges(self.blocks))
         handover = {}
         for block_index, block in enumerate(self.blocks):
             defer_gate = block_index < last_block and block_index not in hints
@@ -2163,6 +2182,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 vdn_window=vdn_window,
                 **handover,
                 **({"input_exchange": exchange} if exchange is not None else {}),
+                **({"step_routes": step_routes} if step_routes is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )

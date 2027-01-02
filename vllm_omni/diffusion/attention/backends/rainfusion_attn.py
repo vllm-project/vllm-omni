@@ -511,10 +511,24 @@ class RainFusionAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        if attn_metadata and "dense07_layer" in attn_metadata.extra:
+            from .dense07 import log
+
+            log(
+                "rainfusion_entry",
+                layer=attn_metadata.extra["dense07_layer"],
+                step=attn_metadata.extra.get("dense07_step"),
+                shape=list(query.shape),
+                dtype=str(query.dtype),
+                precision=self.rainfusion.precision,
+            )
         reference_rows = (
             int(attn_metadata.extra.get("minimax_h3_compact_reference_rows", 0)) if attn_metadata is not None else 0
         )
         if attn_metadata is not None and reference_rows:
+            from .dense07 import fallback
+
+            fallback(attn_metadata.extra, "reference_compact")
             if self.qkv_layout != _INPUT_LAYOUT:
                 raise ValueError("RainFusion reference-KV reuse requires BSND layout")
             if key.shape != value.shape or key.shape[1] != query.shape[1] + reference_rows:
@@ -573,7 +587,12 @@ class RainFusionAttentionImpl(AttentionImpl):
         plan = self._resolve_plan(attn_metadata)
         if plan is None:
             return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
-        return self._forward_sparse_npu(query, key, value, plan, attn_metadata)
+        output = self._forward_sparse_npu(query, key, value, plan, attn_metadata)
+        if attn_metadata and "dense07_layer" in attn_metadata.extra:
+            from .dense07 import log
+
+            log("sparse", layer=attn_metadata.extra["dense07_layer"], step=attn_metadata.extra.get("dense07_step"))
+        return output
 
     def _can_use_hybrid(self, query: torch.Tensor, metadata: AttentionMetadata | None) -> bool:
         if (

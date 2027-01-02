@@ -1426,7 +1426,13 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         """NPU attention implementation using mindiesd."""
+        if attn_metadata and attn_metadata.extra.get("dense07_mode", "bf16") != "bf16":
+            from .dense07 import dispatch
 
+            return dispatch(self._h3_npu_impl, query, key, value, attn_metadata)
+        return self._h3_npu_impl(query, key, value, attn_metadata)
+
+    def _h3_npu_impl(self, query, key, value, attn_metadata):
         extra = attn_metadata.extra if attn_metadata else {}
         method = extra.get("kv_cache_dtype")
         if method not in (None, "float", "auto"):
@@ -1906,7 +1912,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
             return None
-        _, seq_k = resolved
+        seq_q, seq_k = resolved
         used_k = seq_k[0]  # real document length (first cumulative end)
 
         from mindiesd import attention_forward
@@ -1920,6 +1926,19 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         use_laser = os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
         input_scale_raw = extra.get("laser_input_scale") if use_laser else None
+        if use_laser and "dense07_layer" in extra and query_ranges is None:
+            from .dense07 import log, reason, run
+
+            layer = extra["dense07_layer"]
+            why = reason(layer, query, key, value, seq_q[0], self.softmax_scale, extra)
+            if extra["dense07_mode"] == "bf16":
+                why = "disabled"
+            if why is None:
+                return run(query, key, value, seq_q[0], extra["dense07_mode"], layer, extra.get("dense07_step"))
+            from .dense07 import fallback
+
+            fallback(extra, why)
+            log("original", layer=layer, step=extra.get("dense07_step"), reason=why)
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
             input_scale = float(input_scale_raw)
         else:

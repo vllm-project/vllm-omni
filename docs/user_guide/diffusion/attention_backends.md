@@ -177,6 +177,43 @@ portable guarantees.
 Mask-heavy DiTs favored `CUDNN_ATTN`; lighter-mask or TP-saturated workloads
 were close enough that users should benchmark their exact model and shape.
 
+## MiniMax-H3 INT8 dense attention on Ascend
+
+This experimental path requires a BF16 checkpoint, the Ascend Laser backend
+(`MINDIE_SD_FA_TYPE=ascend_laser_attention`) and the matching
+[MindIE-SD Ulysses encoder](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1296).
+Install the [QK operators](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1200) for QK INT8.
+PV INT8 also needs `laser_pv_only` for BF16 Q/K or `laser_vpack` and `laser_pv_fuse` for INT8 Q/K.
+The [integration snapshot](https://gitcode.com/dangkan/MindIE-SD/tree/01e88b165b5addbb890a199297838542c40914cc)
+includes the native operators and accepts sequence lengths at runtime in the
+Ulysses encoder, receive layout and indexed modulation kernels. This lets
+successive requests reuse compiled kernels across lengths. A change in
+shard alignment can still require new kernels.
+Use the same settings on every worker before the model loads. Each setting accepts `0` or `1`.
+
+`ATTN_QUANT_PROJECTION` selects BF16 (0) or dynamic INT8 (1) computation for the main DiT's
+`qkv_proj`. Omit it to inherit the model's quantization policy. The projection
+writes BF16 activations. The override applies to the standard 50-layer video
+transformer on NPU. Reference components and image-specific attention retain
+their model configuration. `out_proj` retains its own model configuration.
+
+`ATTN_QUANT_QK` and `ATTN_QUANT_PV` default to zero. For an eligible dense layer,
+the selected resolution applies to the forward Ulysses exchange and the corresponding
+attention product. The inverse exchange uses BF16.
+
+| QK | PV | Q and K sent | V sent |
+| --- | --- | --- | --- |
+| 0 | 0 | BF16 | BF16 |
+| 1 | 0 | INT8 | BF16 |
+| 0 | 1 | BF16 | INT8 |
+| 1 | 1 | INT8 | INT8 |
+
+Use a single request on eight Ascend NPUs in strict Ulysses mode, with 56 heads
+of dimension 128, equal row shards and a single valid prefix. Q/K scales cover
+128-token blocks. V uses per-head scales. RainFusion sparse steps retain their
+existing path. Unsupported communication layouts retain the standard exchange.
+Eligible local dense consumers can still quantize after that exchange.
+
 ## Unified attention quantization (`diffusion_kv_cache_dtype`)
 
 `diffusion_kv_cache_dtype` is a historically named Omni option. It requests

@@ -37,6 +37,44 @@ quality override or use `quality="lossless"`. Requests selecting Cache-DiT are
 rejected before changing its runtime hooks. Existing non-strategy behavior is
 preserved.
 
+## Ascend dense transport
+
+For the legacy MiniMax-H3 attention executor on Ascend, the
+[three INT8 settings](../../user_guide/diffusion/attention_backends.md#minimax-h3-int8-dense-attention-on-ascend)
+control the QKV projection and the dense QK and PV products. Resolve the actual
+dense or sparse plan before choosing the Ulysses payload. The INT8 route
+requires sequence-sharded input rows with all heads present. The strategy
+executor, input exchange with local heads, reference reuse and partitioned
+QKV use their existing communication contracts. All participating ranks
+must agree on the payload before the first quantized exchange.
+
+On the 50-layer legacy path, the first eligible projection of each transformer
+call supplies packed metadata for a group vote. It includes layer routes,
+step, lengths, quantized operands and wire layout. With a single Cache-DiT
+Pattern 3 wrapper, the first vote covers the configured front and tail
+blocks and explicitly marks the middle blocks as deferred. Cache-DiT alone
+decides whether to reuse cached states after the front blocks. A hit needs
+no middle plan. On a miss, the first executed middle block triggers a
+second vote before exchanging its payload. Without a recognized cache
+context, the first vote covers all layers. Dynamic routes still vote
+individually. Plans expire at the end of each transformer call. Confirmed
+sparse layers reuse the regular fused split, normalization and rotary
+embedding path.
+
+When both products use INT8 and the encoder supports `encode_rows`, the
+sender writes contiguous destination slices ordered by token, Q/K/V role,
+local head and channel. The receiver combines source and token axes as a
+view. The Laser packer reads the strided role views directly. Other
+encoders keep the original role-first layout. Neither layout changes the
+scale granularity, the floating-point softmax or the BF16 inverse exchange.
+
+The step vote uses the same 11 integers as a layer vote so mismatched
+plans reach the same collective. A tag distinguishes the two messages.
+Four 26-bit words encode two bits per layer, including deferred layers.
+The planner reads metadata without loading offloaded weights. It discards
+projection views after each vote. A changed agreed route raises an error
+before transport.
+
 ## Validation
 
 ```bash
