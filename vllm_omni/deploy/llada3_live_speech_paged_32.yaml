@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+base_config: llada3_live_speech_paged.yaml
+duplex_session:
+  max_sessions: 32
+stages:
+  - stage_id: 0
+    max_num_seqs: 32
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 16, 32]
+      prefill_cudagraph_capture_token_sizes:
+        [1, 2, 4, 8, 16, 17, 18, 32, 34, 36, 68, 72, 128, 136, 144, 256, 272, 288, 512, 544, 576]
+  - stage_id: 1
+    max_num_seqs: 32
+    additional_config:
+      llada_cuda_graphs: true
+      llada_talker_slots: true
+      llada_fused_mtp: true
+      llada_streaming_wave: true
+      llada_paged_codec: true
+      llada_talker_graph_sizes: [1, 2, 4, 8, 16, 32]

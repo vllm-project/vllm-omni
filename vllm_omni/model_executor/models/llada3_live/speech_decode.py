@@ -442,7 +442,7 @@ def step_batch(streams):
     """Advance each ready stream by at most one frame, preserving input order."""
     if not streams:
         return []
-    # Fixed slots capture every active width, including ragged subsets.
+    # Fixed slots dispatch after the ready and emitting subsets are known.
     if len(streams) > 1 and not all(s.slot is not None for s in streams):
         from vllm_omni.model_executor.models.qwen3_tts.segmented_graph_wrapper import CUDAGraphDecoderWrapper
 
@@ -457,7 +457,7 @@ def _slot_rows(model, streams, args, *, codec):
     slots = index_to_device([s.slot for s in streams], device)
     if codec:
         lengths = [s.cache[0].size(2) for s in streams]
-        inputs = (torch.cat(args), slots, index_to_device(lengths, device), model.freq)
+        inputs = (torch.cat(args), slots, index_to_device(lengths, device))
         hidden, logits = pool.run(pool.backbone, model.backbone, inputs)
         return [
             (hidden[r : r + 1], logits[r : r + 1], *pool.view(pool.codec, s.slot, lengths[r] + 1))
@@ -470,7 +470,6 @@ def _slot_rows(model, streams, args, *, codec):
         slots,
         index_to_device(lengths, device),
         index_to_device(frames, device),
-        model.freq,
     )
     outputs = pool.run(pool.acoustic, model.acoustic, inputs)
     return list(zip(*(x.split(1) for x in outputs), strict=True))

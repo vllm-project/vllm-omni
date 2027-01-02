@@ -177,14 +177,29 @@ checking numerical drift. For a local checkpoint, set
 `LLADA_LIVE_SPEECH_ROOT` and run `test_paged_codec_ragged_decode` in
 `tests/model_executor/models/llada3_live/test_speech_slots.py`.
 
-### Eight concurrent speech sessions
+### Concurrent speech sessions and CUDA graph sizes
 
-Use `llada3_live_speech_paged_8.yaml` for up to eight sessions on one
-CUDA worker. The Thinker uses vLLM's native BailingMoE V3 projections,
-router and attention backend selection. Short audio appends reuse
-`chunk_kda` graphs with the native packed row order, including leading
-decode rows. Other layouts use the native KDA path. The paged Talker
-can process up to eight ready slots together.
+Choose `llada3_live_speech_paged_8.yaml`, `llada3_live_speech_paged_16.yaml`
+or `llada3_live_speech_paged_32.yaml` for 8, 16 or 32 sessions on one
+CUDA worker. For a custom capacity, align `duplex_session.max_sessions`
+with `max_num_seqs` on both stages. Stage 1 allocates KV and waveform
+state for every slot even when the largest graph is smaller. Check GPU
+memory headroom before increasing capacity.
+
+Graph sizes count **ready rows in one step**. The 16- and 32-session
+profiles capture powers of two up to the configured capacity.
+
+- The Thinker uses vLLM's native BailingMoE V3. Stage 0's
+  `compilation_config.decode_cudagraph_capture_request_sizes` selects
+  total row counts and nonzero leading decode counts for auxiliary
+  `chunk_kda` graphs. Only exact packed layouts replay. Other layouts
+  use native KDA without padding recurrent state.
+- The Talker uses Stage 1's `additional_config.llada_talker_graph_sizes`.
+  For example, 23 ready rows in the 32-session profile replay as
+  16 + 4 + 2 + 1 in input order. Any remainder below the smallest
+  bucket runs eagerly. Set the list to `[]` to keep slots and disable
+  their graphs. Omitting it captures widths 1 through 8 and powers of
+  two above 8, up to the slot count.
 
 ### Optional batch invariance
 

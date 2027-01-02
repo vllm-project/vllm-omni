@@ -15,29 +15,31 @@ from vllm.third_party.flash_linear_attention.ops.index import (
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
-_MAX_SEQS = 8
 _APPEND_WIDTHS = (18, 17)
 
 
-def _layouts(max_seqs):
+def _layouts(sizes):
     # vLLM orders decode rows first. An audio append can include a deferred im_end.
-    for size in range(1, min(max_seqs, _MAX_SEQS) + 1):
-        for decodes in range(size):
+    # Bucket both total rows and leading decodes. Never pad recurrent state.
+    for i, size in enumerate(sizes):
+        for decodes in (0, *sizes[:i]):
             for width in _APPEND_WIDTHS:
                 yield tuple(accumulate((1,) * decodes + (width,) * (size - decodes), initial=0))
 
 
-def _layout(ctx, meta):
+def _layout(ctx, meta, sizes):
     if (
         meta is None
         or not meta.num_prefills
         or meta.spec_sequence_masks is not None
         or meta.checkpoint is not None
-        or meta.num_actual_tokens > _MAX_SEQS * max(_APPEND_WIDTHS)
+        or meta.num_decodes + meta.num_prefills not in sizes
+        or (meta.num_decodes and meta.num_decodes not in sizes)
+        or meta.num_actual_tokens > (meta.num_decodes + max(_APPEND_WIDTHS) * meta.num_prefills)
     ):
         return None
     cu = meta.non_spec_query_start_loc
-    if cu is None or cu.numel() > _MAX_SEQS + 1 or cu.dtype != torch.int32:
+    if cu is None or cu.numel() != meta.num_decodes + meta.num_prefills + 1 or cu.dtype != torch.int32:
         return None
     if cu.numel() == 2:
         return (0, meta.num_actual_tokens)
@@ -108,7 +110,8 @@ class _ChunkGraph:
 class KDAGraphs:
     """Bind only this backbone's KDA prefill boundary. Keep native decode and checkpoints."""
 
-    def __init__(self, backbone, max_seqs, device):
+    def __init__(self, backbone, sizes, device):
+        self.sizes = frozenset(sizes)
         layers = [m for m in backbone.modules() if isinstance(m, bailing.BailingMoeV3KimiDeltaAttention)]
         self.layers = layers
         if not layers:
@@ -117,7 +120,7 @@ class KDAGraphs:
         current = torch.cuda.current_stream(device)
         stream.wait_stream(current)
         with torch.cuda.stream(stream):
-            self.graphs = {key: _ChunkGraph(layers[0], key, stream) for key in _layouts(max_seqs)}
+            self.graphs = {key: _ChunkGraph(layers[0], key, stream) for key in _layouts(sizes)}
         current.wait_stream(stream)
         for layer in layers:
             layer._forward = partial(self._forward, layer)
@@ -131,7 +134,7 @@ class KDAGraphs:
     def _forward(self, layer, q_proj_states, k_proj_states, v_proj_states, g1, beta, core_attn_out):
         ctx = bailing.get_forward_context()
         meta = ctx.attn_metadata.get(layer.prefix) if isinstance(ctx.attn_metadata, dict) else None
-        graph = None if torch.cuda.is_current_stream_capturing() else self.graphs.get(_layout(ctx, meta))
+        graph = None if torch.cuda.is_current_stream_capturing() else self.graphs.get(_layout(ctx, meta, self.sizes))
         if graph is None:
             return bailing.BailingMoeV3KimiDeltaAttention._forward(
                 layer, q_proj_states, k_proj_states, v_proj_states, g1, beta, core_attn_out

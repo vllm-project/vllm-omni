@@ -97,7 +97,7 @@ def _check_acoustic_slot_replay(fused):
                     if state.is_floating_point():
                         state.fill_(torch.nan)
 
-    pool.capture(model)
+    pool.capture(model, (1,) if fused else (1, 2))
     gen = torch.Generator(device=model.freq.device).manual_seed(42)
     for repeat in range(2):
         poison()
@@ -122,7 +122,6 @@ def _check_acoustic_slot_replay(fused):
                 code.new_tensor([stream.slot]),
                 code.new_tensor([ref.mtp[0].size(2)]),
                 code.new_tensor([frame]),
-                model.freq,
             )
             outputs = (
                 pool.run(pool.acoustic, model.acoustic, inputs) if repeat else pool.acoustic(model.acoustic, *inputs)
@@ -279,3 +278,103 @@ def test_paged_codec_ragged_decode(tmp_path):
             if owned:
                 parallel_state.destroy_model_parallel()
                 parallel_state.destroy_distributed_environment()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("capacity", [16, 32, 48])
+def test_slot_capacity_independent_of_graph_sizes(capacity):
+    from vllm_omni.model_executor.models.llada3_live.codec_backbone import PagedCodec
+    from vllm_omni.model_executor.models.llada3_live.speech_slots import SpeechSlots
+    from vllm_omni.model_executor.models.llada3_live.stage1 import LLaDA3LiveTalkerStage
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(model="/test/thinker", hf_config=None),
+        device_config=SimpleNamespace(device="cuda"),
+        scheduler_config=SimpleNamespace(max_num_seqs=capacity),
+        parallel_config=SimpleNamespace(world_size=1),
+        additional_config={
+            "llada_cuda_graphs": True,
+            "llada_talker_slots": True,
+            "llada_paged_codec": True,
+            "llada_talker_graph_sizes": [8, 2, 8, 64],
+        },
+    )
+    stage = LLaDA3LiveTalkerStage(vllm_config=config)
+    assert stage._slot_sizes == (2, 8)
+    # Exercise live ownership and reuse without allocating the full GPU buffers.
+    freq = torch.empty(64, device="meta")
+    codec = PagedCodec.__new__(PagedCodec)
+    torch.nn.Module.__init__(codec)
+    codec.head = freq.bfloat16()
+    codec.model = SimpleNamespace(
+        layers=[SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace())) for _ in range(28)]
+    )
+    pool = SpeechSlots(freq, stage._limit, paged=codec, streaming_wave=Mock())
+    assert codec.scratch == capacity and codec.table.shape[0] == capacity + 1
+    assert pool.mtp.shape[1] == capacity
+
+    class Owner:
+        cache = [freq.new_zeros((1, 8, 1, 128))] * 56
+        mtp = cache[:38]
+
+    owners = [Owner() for _ in range(capacity)]
+    assert [pool.acquire(stream) for stream in owners] == list(range(capacity))
+    with pytest.raises(RuntimeError, match="No free"):
+        pool.acquire(Owner())
+    del owners[-1]
+    assert pool.acquire(Owner()) == capacity - 1
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "n,expected", [(1, [1]), (8, [8]), (15, [8, 4, 2, 1]), (16, [8, 8]), (31, [8, 8, 8, 4, 2, 1]), (32, [8] * 4)]
+)
+def test_ragged_slot_graph_buckets(n, expected):
+    from vllm_omni.model_executor.models.llada3_live.speech_slots import SpeechSlots
+
+    pool = SpeechSlots(torch.empty(64, device="meta"), 32, streaming_wave=Mock())
+    pool.sizes = (2, 4, 8)
+    calls = []
+    updates = torch.zeros(32, dtype=torch.long)
+
+    def step(module, slots, noise):
+        calls.append(len(slots))
+        updates.index_add_(0, slots, torch.ones_like(slots))
+        return slots.clone(), noise + slots
+
+    def capture(width):
+        inputs = (torch.empty(width, dtype=torch.long), torch.empty(width))
+        outputs = tuple(torch.empty_like(x) for x in inputs)
+
+        def replay():
+            for dst, src in zip(outputs, step(None, *inputs), strict=True):
+                dst.copy_(src)
+
+        return SimpleNamespace(replay=replay), inputs, outputs
+
+    pool.graphs = {("step", width): capture(width) for width in pool.sizes}
+    slots = torch.arange(31, 31 - n, -1)
+    noise = torch.randn(n)
+    ids, values = pool.run(step, None, (slots, noise))
+    assert calls == expected
+    assert torch.equal(ids, slots) and torch.equal(values, noise + slots)
+    assert updates[slots].eq(1).all() and updates.sum() == n
+
+
+@pytest.mark.cpu
+def test_slot_graph_size_defaults_and_disable():
+    from vllm_omni.model_executor.models.llada3_live.graph_sizes import graph_sizes
+    from vllm_omni.model_executor.models.llada3_live.speech_slots import SpeechSlots
+
+    assert graph_sizes(4, None) == (1, 2, 3, 4)
+    assert graph_sizes(32, None) == (*range(1, 9), 16, 32)
+    for invalid in ([0], [-1], [True], [1.5], "8"):
+        with pytest.raises(ValueError, match="positive integers"):
+            graph_sizes(32, invalid)
+    pool = SpeechSlots(torch.empty(64, device="meta"), 32, streaming_wave=Mock())
+    pool.sizes = graph_sizes(32, [])
+    assert pool.sizes == ()
+    step = Mock()
+    rows = torch.arange(32)
+    pool.run(step, None, (rows,))
+    step.assert_called_once_with(None, rows)

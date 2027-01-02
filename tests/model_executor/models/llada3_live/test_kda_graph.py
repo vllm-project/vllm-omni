@@ -14,8 +14,10 @@ pytestmark = [pytest.mark.core_model]
 
 
 def _meta(offsets):
+    decodes = sum(b - a == 1 for a, b in zip(offsets, offsets[1:]))
     return SimpleNamespace(
-        num_prefills=1,
+        num_prefills=len(offsets) - 1 - decodes,
+        num_decodes=decodes,
         spec_sequence_masks=None,
         checkpoint=None,
         num_actual_tokens=offsets[-1],
@@ -25,23 +27,23 @@ def _meta(offsets):
 
 @pytest.mark.cpu
 def test_layout_is_exact_and_scoped_to_one_step():
-    keys = set(kda._layouts(4))
-    assert len(keys) == 20
-    extended = set(kda._layouts(8))
-    assert len(extended) == 72 and set(kda._layouts(9)) == extended
-    assert (0, 1, 2, 3, 21, 39, 57, 75, 93) in extended
-    assert kda._layout(SimpleNamespace(additional_kwargs={}), _meta(list(range(0, 145, 18)))) in extended
-    assert kda._layout(SimpleNamespace(additional_kwargs={}), _meta(list(range(10)))) is None
-    assert set(kda._layouts(1)) == {(0, 17), (0, 18)}
+    sizes = (1, 2, 4, 8, 16, 32)
+    keys = set(kda._layouts(sizes))
+    assert len(keys) == 42
+    assert len(set(kda._layouts(tuple(range(1, 9))))) == 72
+    assert set(kda._layouts((1,))) == {(0, 17), (0, 18)}
     ctx = SimpleNamespace(additional_kwargs={})
     meta = _meta([0, 1, 19])
-    assert kda._layout(ctx, meta) in keys
+    assert kda._layout(ctx, meta, sizes) in keys
     meta.non_spec_query_start_loc[1] = 2
     ctx = SimpleNamespace(additional_kwargs={})
-    assert kda._layout(ctx, meta) not in keys
-    assert kda._layout(ctx, _meta([0, 18, 36])) in keys
-    assert kda._layout(ctx, _meta([0, 17, 36])) not in keys
-    assert kda._layout(ctx, _meta([0, 180])) is None
+    assert kda._layout(ctx, meta, sizes) not in keys
+    for n in (16, 32):
+        assert kda._layout(ctx, _meta(list(range(0, 18 * n + 1, 18))), sizes) in keys
+    assert kda._layout(ctx, _meta([0, 17, 36]), sizes) not in keys
+    assert kda._layout(ctx, _meta([0, 180]), sizes) is None
+    assert kda._layout(ctx, _meta([0, 18, 36, 54]), sizes) is None
+    assert kda._layout(ctx, _meta([0, 1, 2, 3, 21]), sizes) is None
 
 
 @pytest.mark.cpu
@@ -53,7 +55,7 @@ def test_native_fallback(monkeypatch, override):
     monkeypatch.setattr(kda.bailing, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(kda.bailing.BailingMoeV3KimiDeltaAttention, "_forward", lambda *args: args)
-    graphs = SimpleNamespace(graphs={(0, 18): object()})
+    graphs = SimpleNamespace(sizes={1, 2}, graphs={(0, 18): object()})
     args = (SimpleNamespace(prefix="a"), 1, 2, 3, 4, 5, 6)
     assert kda.KDAGraphs._forward(graphs, *args) == args
 
@@ -73,8 +75,8 @@ def test_graph_binding_and_release_are_model_local(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_stream", Mock())
     monkeypatch.setattr(torch.cuda, "stream", nullcontext)
     original = kda.bailing.chunk_kda
-    graphs = kda.KDAGraphs(backbone, 2, "cuda")
-    assert capture.call_count == len(set(kda._layouts(2)))
+    graphs = kda.KDAGraphs(backbone, (1, 2), "cuda")
+    assert capture.call_count == len(set(kda._layouts((1, 2))))
     assert all("_forward" in vars(layer) for layer in backbone)
     assert other._forward() == "native" and kda.bailing.chunk_kda is original
     graphs.release()
@@ -109,7 +111,7 @@ def test_replay_updates_only_selected_slots(monkeypatch):
         assert initial[0].eq(2).all() and initial[1].eq(0).all()
         return sum(qkv), initial + 1
 
-    graphs = SimpleNamespace(graphs={(0, 1, 19): SimpleNamespace(replay=replay)})
+    graphs = SimpleNamespace(sizes={1, 2}, graphs={(0, 1, 19): SimpleNamespace(replay=replay)})
     x = torch.ones(34, 2)
     out = torch.zeros(1, 34, 1, 2)
     kda.KDAGraphs._forward(graphs, layer, x, 2 * x, 3 * x, out, out[..., 0], out)
@@ -134,7 +136,7 @@ def test_chunk_graph_reuse_after_index_cache_eviction():
     )
     stream = torch.cuda.Stream(device=device)
     with torch.cuda.stream(stream):
-        graphs = {loc: kda._ChunkGraph(layer, loc, stream) for loc in kda._layouts(8)}
+        graphs = {loc: kda._ChunkGraph(layer, loc, stream) for loc in kda._layouts((1, 2, 4, 8, 16, 32))}
         for loc in [*graphs, (0, 17), (0, 1, 19), (0, 18)]:
             graph = graphs[loc]
             q, k, v = (torch.randn_like(x) for x in graph.qkv)
@@ -157,3 +159,15 @@ def test_chunk_graph_reuse_after_index_cache_eviction():
             actual = graph.replay([q, k, v], g, beta, state)
             for a, b in zip(actual, expected, strict=True):
                 torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+
+@pytest.mark.cpu
+def test_capture_grid_validation():
+    from vllm_omni.model_executor.models.llada3_live.graph_sizes import graph_sizes
+
+    assert graph_sizes(32, []) == ()
+    assert graph_sizes(20, [16, 1, 4, 4, 32]) == (1, 4, 16)
+    assert graph_sizes(64, None)[-3:] == (16, 32, 64)
+    for invalid in ([0], [-1], [True], [1.5], "8"):
+        with pytest.raises(ValueError, match="positive integers"):
+            graph_sizes(32, invalid)

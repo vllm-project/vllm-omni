@@ -701,7 +701,16 @@ def test_duplex_mel_wire_roundtrip(config):
 
 
 @pytest.mark.parametrize(
-    "sessions,slots,paged", [(1, False, False), (4, False, False), (4, True, False), (4, True, True), (8, True, True)]
+    "sessions,slots,paged",
+    [
+        (1, False, False),
+        (4, False, False),
+        (4, True, False),
+        (4, True, True),
+        (8, True, True),
+        (16, True, True),
+        (32, True, True),
+    ],
 )
 def test_native_speech_deploy(sessions, slots, paged):
     from tests.helpers.stage_config import get_deploy_config_path
@@ -711,8 +720,8 @@ def test_native_speech_deploy(sessions, slots, paged):
     name = "llada3_live_speech_batch.yaml" if sessions > 1 else "llada3_live_speech.yaml"
     if slots:
         name = "llada3_live_speech_paged.yaml" if paged else "llada3_live_speech_slots.yaml"
-    if sessions == 8:
-        name = "llada3_live_speech_paged_8.yaml"
+    if sessions >= 8:
+        name = f"llada3_live_speech_paged_{sessions}.yaml"
     deploy = load_deploy_config(get_deploy_config_path(name))
     stages = merge_pipeline_deploy(LLADA3_LIVE_SPEECH_PIPELINE, deploy)
     assert deploy.duplex_session.max_sessions == sessions
@@ -722,8 +731,11 @@ def test_native_speech_deploy(sessions, slots, paged):
     assert thinker["max_model_len"] == 4096
     graphs = thinker["compilation_config"]
     assert graphs["cudagraph_mode"] == "FULL_AND_PIECEWISE"
-    assert graphs["decode_cudagraph_capture_request_sizes"] == list(range(1, sessions + 1))
-    for n in range(1, sessions + 1):
+    sizes = list(range(1, sessions + 1)) if sessions <= 8 else [1 << i for i in range(sessions.bit_length())]
+    assert graphs["decode_cudagraph_capture_request_sizes"] == sizes
+    if sessions > 8:
+        assert talker["additional_config"]["llada_talker_graph_sizes"] == sizes
+    for n in sizes:
         assert {17 * n, 18 * n}.issubset(graphs["prefill_cudagraph_capture_token_sizes"])
     assert not thinker["enable_prefix_caching"]
     assert not thinker["async_scheduling"]
@@ -753,7 +765,11 @@ def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch, s
     monkeypatch.setattr(audio_graph, "AudioGraphs", Mock(return_value=object()))
     monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
     monkeypatch.setattr(kda_graph, "KDAGraphs", Mock())
-    config = Mock(additional_config={"llada_cuda_graphs": True}, scheduler_config=SimpleNamespace(max_num_seqs=4))
+    config = Mock(
+        additional_config={"llada_cuda_graphs": True},
+        scheduler_config=SimpleNamespace(max_num_seqs=32),
+        compilation_config=SimpleNamespace(decode_cudagraph_capture_request_sizes=[1, 4, 16]),
+    )
     model = cls(vllm_config=config)
     model.capture_auxiliary_graphs()
     model.capture_auxiliary_graphs()
@@ -761,7 +777,7 @@ def test_native_thinker_uses_one_packed_forward_with_audio_graphs(monkeypatch, s
     if strict:
         kda_graph.KDAGraphs.assert_not_called()
     else:
-        kda_graph.KDAGraphs.assert_called_once_with(language, 4, "cuda:0")
+        kda_graph.KDAGraphs.assert_called_once_with(language, (1, 4, 16), "cuda:0")
     assert audio.graphs is not None
     x = torch.arange(4)[:, None]
     for key, row in (("a", x[:1]), ("b", x[1:])):

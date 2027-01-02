@@ -13,6 +13,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.utils.audio import float32_to_pcm16_bytes
 
+from .graph_sizes import graph_sizes
 from .instruct import select_instruct
 from .speech_decode import SpeechDecoder, SpeechStream, step_batch
 
@@ -45,9 +46,10 @@ class LLaDA3LiveTalkerStage(nn.Module):
         self._streaming_wave = vllm_config.additional_config.get("llada_streaming_wave", False)
         self._codec_config = vllm_config if vllm_config.additional_config.get("llada_paged_codec", False) else None
         self._limit = vllm_config.scheduler_config.max_num_seqs
+        self._slot_sizes = graph_sizes(self._limit, vllm_config.additional_config.get("llada_talker_graph_sizes"))
         if self._codec_config is not None:
-            if not self._slots or not 1 <= self._limit <= 8:
-                raise ValueError("Paged codec requires fixed slots and 1 to 8 active streams")
+            if not self._slots or self._limit < 1:
+                raise ValueError("Paged codec requires fixed slots and a positive max_num_seqs")
             if torch.device(self.device).type != "cuda" or vllm_config.parallel_config.world_size != 1:
                 raise ValueError("Paged codec requires a single CUDA worker")
         self.requests: dict[str, _Request] = {}
@@ -71,7 +73,7 @@ class LLaDA3LiveTalkerStage(nn.Module):
                 from .speech_slots import SpeechSlots
                 from .speech_weights import Checkpoint
 
-                count = self._limit if self._codec_config is not None else min(self._limit, 4)
+                count = self._limit
                 cuda = self.model.freq.is_cuda and current_omni_platform.is_cuda()
                 wave = None
                 if cuda and self._streaming_wave:
@@ -83,8 +85,8 @@ class LLaDA3LiveTalkerStage(nn.Module):
                     streaming_wave=wave,
                     paged=self.model.backbone if self._codec_config is not None else None,
                 )
-                if self.model.capture_graphs:
-                    self.model.slots.capture(self.model)
+                if self.model.capture_graphs and self._slot_sizes:
+                    self.model.slots.capture(self.model, self._slot_sizes)
             warmup = self.model.begin("chinese")
             warmup.append("你好。", True)
             warmup.step()

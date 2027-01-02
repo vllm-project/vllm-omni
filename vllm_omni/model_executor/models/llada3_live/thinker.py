@@ -13,6 +13,7 @@ from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 
 from .audio import AudioEncoder, AudioProjector
+from .graph_sizes import graph_sizes
 from .session import apply_audio
 
 
@@ -35,7 +36,12 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         self.config = vllm_config.model_config.hf_config
         self._graphs = vllm_config.additional_config.get("llada_cuda_graphs", False)
         self._kda_graphs = None
-        self._max_seqs = vllm_config.scheduler_config.max_num_seqs if self._graphs else 0
+        self._kda_sizes = ()
+        if self._graphs:
+            self._kda_sizes = graph_sizes(
+                vllm_config.scheduler_config.max_num_seqs,
+                vllm_config.compilation_config.decode_cudagraph_capture_request_sizes,
+            )
         self.audio_encoder = AudioEncoder(self.config.audio_config)
         self.multi_modal_projector = AudioProjector(self.config.audio_config)
         self.language_model = BailingMoeV3ForCausalLM(
@@ -61,8 +67,8 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
 
         self.audio_encoder.graphs = AudioGraphs(self.audio_encoder)
         # Strict mode must use the upstream backend's own metadata and kernels.
-        if not envs.VLLM_BATCH_INVARIANT:
-            self._kda_graphs = KDAGraphs(self.language_model, self._max_seqs, self.audio_encoder.conv1.weight.device)
+        if self._kda_sizes and not envs.VLLM_BATCH_INVARIANT:
+            self._kda_graphs = KDAGraphs(self.language_model, self._kda_sizes, self.audio_encoder.conv1.weight.device)
 
     def release_auxiliary_graphs(self):
         if self._kda_graphs is not None:

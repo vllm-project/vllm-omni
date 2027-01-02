@@ -51,21 +51,23 @@ class SlotBatch:
 class SpeechSlots:
     """Time-major KV per layer, ping-pong convolution and overlap per request."""
 
-    def __init__(self, like, count, *, fused_mtp=False, streaming_wave=None, paged=None):
+    def __init__(self, freq, count, *, fused_mtp=False, streaming_wave=None, paged=None):
+        self.freq = freq
         self.paged = paged is not None
         self.fused_mtp = fused_mtp
         self.streaming_wave = streaming_wave
         self.count = count
         self.owners = WeakValueDictionary()
-        self.codec = paged.bind(count) if self.paged else like.new_empty((56, count, CAPACITY, 8, 128))
-        self.mtp = like.new_empty((38, count, CAPACITY, 8, 128))
-        self.wave = like.new_empty((16, count, 72, 16, 64)) if streaming_wave is None else None
+        self.codec = paged.bind(count) if self.paged else freq.new_empty((56, count, CAPACITY, 8, 128))
+        self.mtp = freq.new_empty((38, count, CAPACITY, 8, 128))
+        self.wave = freq.new_empty((16, count, 72, 16, 64)) if streaming_wave is None else None
         self.history = (
-            [like.new_zeros((2, count, *shape[1:])) for _, shape in waveform_states()[16:]]
+            [freq.new_zeros((2, count, *shape[1:])) for _, shape in waveform_states()[16:]]
             if streaming_wave is None
             else []
         )
         self.graphs = {}
+        self.sizes = ()
 
     def acquire(self, stream):
         slot = next((i for i in range(self.count) if i not in self.owners), None)
@@ -92,17 +94,17 @@ class SpeechSlots:
             return tuple(x for layer in rows for x in layer.chunk(2, -1))
         return rows.unbind()
 
-    def backbone(self, module, inputs, slots, past, freq):
+    def backbone(self, module, inputs, slots, past):
         if self.paged:
             return module(inputs, slots, past)
         positions = (past - 1).float()
-        angles = positions[:, None, None, None] * freq
+        angles = positions[:, None, None, None] * self.freq
         angles = torch.cat((angles, angles), -1)
         batch = SlotBatch(self.codec, slots, past, sentinel=True)
         return module(inputs, None, angles.cos(), angles.sin(), slots=batch)[:2]
 
-    def acoustic(self, module, hidden, code, detail, uniforms, slots, past, frames, freq):
-        angles = past[:, None, None].float() * freq
+    def acoustic(self, module, hidden, code, detail, uniforms, slots, past, frames):
+        angles = past[:, None, None].float() * self.freq
         parity = frames % 2
         history = [x[parity, slots] for x in self.history]
         result = module(
@@ -132,7 +134,7 @@ class SpeechSlots:
     def frame(self, model, inputs, detail, slots, past, mtp_past, frames, seen, exponential, uniforms):
         from .speech_decode import sample_codec0_with_seg
 
-        hidden, logits = self.backbone(model.backbone, inputs, slots, past, model.freq)
+        hidden, logits = self.backbone(model.backbone, inputs, slots, past)
         mask = torch.zeros_like(logits[:, 0], dtype=torch.bool).scatter_(1, seen, True)
         code = sample_codec0_with_seg(
             logits,
@@ -149,26 +151,46 @@ class SpeechSlots:
             generator=None,
             exponential=exponential,
         )
-        return self.acoustic(model.acoustic, hidden, code, detail, uniforms, slots, mtp_past, frames, model.freq)
+        return self.acoustic(model.acoustic, hidden, code, detail, uniforms, slots, mtp_past, frames)
 
     def run(self, fn, module, args):
-        graph = self.graphs.get((fn.__name__, len(args[0])))
-        if graph is None:
+        n = len(args[0])
+        if not self.graphs or n < self.sizes[0]:
             return fn(module, *args)
+        graph = self.graphs.get((fn.__name__, n))
+        if graph is not None:
+            return self._replay(graph, args)
+
+        # All inputs are row-major, including the caller's slot IDs and RNG
+        # samples. Never replay a padded row against a live stream's state.
+        parts = []
+        start = 0
+        for width in reversed(self.sizes):
+            while n - start >= width:
+                rows = tuple(x[start : start + width] for x in args)
+                parts.append(self._replay(self.graphs[fn.__name__, width], rows))
+                start += width
+        if start < n:
+            parts.append(fn(module, *(x[start:] for x in args)))
+        return tuple(torch.cat(col) for col in zip(*parts, strict=True))
+
+    @staticmethod
+    def _replay(graph, args):
         capture, inputs, outputs = graph
         for dst, src in zip(inputs, args, strict=True):
             dst.copy_(src)
         capture.replay()
         return tuple(x.clone() for x in outputs)
 
-    def capture(self, model):
+    def capture(self, model, sizes):
+        self.sizes = sizes
         # Only before admitting live streams. Capture never mutates a caller's state.
         stream = torch.cuda.Stream(device=model.freq.device)
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             self.codec.zero_()
             self.mtp.zero_()
-            for n in range(1, self.count + 1):
+            for n in sizes:
                 ids = torch.arange(n, device=model.freq.device)
                 pos = torch.ones_like(ids)
                 x = model.freq.new_zeros((n, 1, 2048))
@@ -189,7 +211,7 @@ class SpeechSlots:
                             noise,
                         ),
                     ),
-                    (self.backbone, model.backbone, (x, ids, pos, model.freq.clone())),
+                    (self.backbone, model.backbone, (x, ids, pos)),
                     (
                         self.acoustic,
                         model.acoustic,
@@ -201,7 +223,6 @@ class SpeechSlots:
                             ids,
                             pos.clone(),
                             ids.clone().zero_(),
-                            model.freq.clone(),
                         ),
                     ),
                 ):
