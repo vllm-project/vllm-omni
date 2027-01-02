@@ -370,7 +370,41 @@ def quantize_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     return out, scale
 
 
-_FP8_MM_MODE: str | None = None
+_FP8_MM_MODES: dict[tuple[str, int | None, tuple[int, int] | None], str] = {}
+
+_UNSUPPORTED_SCALED_MM_MARKERS = (
+    "not implemented",
+    "unsupported",
+    "not supported",
+    "rowwise",
+    "row-wise",
+    "scale_a",
+    "scale_b",
+    "scaling",
+    "invalid scaling",
+    "must be a scalar",
+    "must be 1d",
+    "only support",
+    "cublaslt",
+)
+
+
+def _fp8_mode_key(device: torch.device) -> tuple[str, int | None, tuple[int, int] | None]:
+    cap = torch.cuda.get_device_capability(device) if _is_nvidia_cuda(device) else None
+    return (device.type, device.index, cap)
+
+
+def _is_unsupported_scaled_mm_error(exc: BaseException) -> bool:
+    if isinstance(exc, (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError)):
+        return False
+    if isinstance(exc, NotImplementedError):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc).lower()
+    if any(fatal in msg for fatal in ("out of memory", "cuda error", "illegal memory", "device-side assert", "nccl")):
+        return False
+    return any(marker in msg for marker in _UNSUPPORTED_SCALED_MM_MARKERS)
 
 
 def prepare_fp8_weight(layer: Module, *, rowwise: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -388,18 +422,18 @@ def prepare_fp8_weight(layer: Module, *, rowwise: bool) -> tuple[torch.Tensor, t
 
 
 def fp8_linear_cached(x: torch.Tensor, layer: Module, *, out_dtype: torch.dtype) -> torch.Tensor:
-    global _FP8_MM_MODE
-    if _FP8_MM_MODE in (None, "rowwise"):
+    key = _fp8_mode_key(x.device)
+    mode = _FP8_MM_MODES.get(key)
+    if mode in (None, "rowwise"):
         w_row_t, w_row_scale = prepare_fp8_weight(layer, rowwise=True)
         a_fp8, a_scale = quantize_fp8_per_token(x)
         try:
             out = torch._scaled_mm(a_fp8, w_row_t, scale_a=a_scale, scale_b=w_row_scale, out_dtype=out_dtype)
-            _FP8_MM_MODE = "rowwise"
+            _FP8_MM_MODES[key] = "rowwise"
             return out
-        except Exception:
-            if _FP8_MM_MODE == "rowwise":
+        except Exception as exc:
+            if mode == "rowwise" or not _is_unsupported_scaled_mm_error(exc):
                 raise
-            _FP8_MM_MODE = "tensor"
             layer.__dict__.pop("_qat_weight_cache", None)
             del w_row_t, w_row_scale
 
@@ -407,13 +441,17 @@ def fp8_linear_cached(x: torch.Tensor, layer: Module, *, out_dtype: torch.dtype)
     xf = torch.nan_to_num(x.float(), nan=0.0, posinf=448.0, neginf=-448.0)
     a_scale = (xf.abs().amax().clamp(min=1e-12) / 448.0).to(torch.float32)
     a_fp8 = (xf / a_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-    if _FP8_MM_MODE in ("tensor", None):
+    if mode in (None, "tensor"):
         try:
             out = torch._scaled_mm(a_fp8, w_t_t, scale_a=a_scale, scale_b=w_t_scale, out_dtype=out_dtype)
-            _FP8_MM_MODE = "tensor"
+            _FP8_MM_MODES[key] = "tensor"
             return out
-        except Exception:
-            _FP8_MM_MODE = "flashinfer"
+        except Exception as exc:
+            if mode == "tensor" or not _is_unsupported_scaled_mm_error(exc):
+                raise
+            _FP8_MM_MODES[key] = "flashinfer"
+    elif mode != "flashinfer":
+        raise RuntimeError(f"unsupported cached FP8 mode {mode!r} for {key}")
 
     from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
 

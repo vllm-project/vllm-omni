@@ -128,7 +128,7 @@ def load_writer_correction(path: str | Path) -> tuple[dict[str, torch.Tensor], d
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest.get("schema") != SGF_PLUS_WRITER_SCHEMA:
         raise ValueError(f"unsupported SGF+ writer schema {manifest.get('schema')!r}")
-    if not isinstance(manifest.get("rank"), int) or manifest["rank"] < 1:
+    if type(manifest.get("rank")) is not int or manifest["rank"] < 1:
         raise ValueError("SGF+ writer manifest needs a positive integer rank")
     tensors = load_file(str(root / "writer_correction.safetensors"), device="cpu")
     return tensors, manifest
