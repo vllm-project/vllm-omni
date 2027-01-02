@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, Protocol, get_args
+from typing import Any, Protocol, cast, get_args
 
 import torch
 import torch.nn as nn
@@ -18,11 +18,7 @@ from vllm.lora.lora_model import LoRAModel
 from vllm.lora.lora_weights import LoRALayerWeights, PackedLoRALayerWeights
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
-from vllm.lora.utils import (
-    get_adapter_absolute_path,
-    get_supported_lora_modules,
-    replace_submodule,
-)
+from vllm.lora.utils import get_supported_lora_modules, replace_submodule
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
 
 from vllm_omni.lora.binding import (
@@ -34,12 +30,27 @@ from vllm_omni.lora.binding import (
     moe_lora_kernel_requires_context,
     normalize_target_modules,
 )
-from vllm_omni.lora.capability import MergedLoRASpec, resolve_merged_lora_spec
+from vllm_omni.lora.capability import MergedLoRACapabilityError, MergedLoRASpec, resolve_merged_lora_spec
+from vllm_omni.lora.loader import FilesystemLoRALoader, LoRALoader
 from vllm_omni.lora.merged_weights import MergedLinearWeights
 from vllm_omni.lora.request import TensorLoRARequest
 from vllm_omni.lora.utils import round_lora_scale, stable_lora_int_id
 
 logger = init_logger(__name__)
+
+
+def _detach_lora_scaling_tensors(lora: LoRALayerWeights | PackedLoRALayerWeights) -> None:
+    """Copy the factors ``optimize()`` scales in place away from their source.
+
+    A loader may build a fresh adapter over tensors it retains (for example an
+    in-memory adapter cache). Scaling such shared tensors in place would apply
+    the alpha/rank factor again when the same source is loaded after eviction.
+    """
+    if isinstance(lora, PackedLoRALayerWeights):
+        if any(scaling != 1 for scaling in lora.scaling):
+            lora.lora_b = [b.clone() if b is not None else None for b in lora.lora_b]
+    elif lora.scaling != 1:
+        lora.lora_b = lora.lora_b.clone()
 
 
 def repack_lora_weights(
@@ -138,6 +149,7 @@ class LoRAManager:
     _merged_bank: MergedLinearWeights | None = None
     _merged_spec: MergedLoRASpec | None = None
     _defer_moe_wrap: bool = False
+    _custom_lora_loader: bool = False
 
     def __init__(
         self,
@@ -149,6 +161,7 @@ class LoRAManager:
         lora_scale: float = 1.0,
         max_num_batched_tokens: int | None = None,
         lora_application: str = "runtime",
+        lora_loader: LoRALoader | None = None,
     ):
         """
         Initialize the LoRAManager.
@@ -160,6 +173,11 @@ class LoRAManager:
             max_num_batched_tokens: Preallocated token-mapping capacity for MoE
                 LoRA forwards.
             lora_application: Runtime adapters or one globally merged policy.
+            lora_loader: Optional instance-scoped adapter loader. A pipeline may
+                alternatively expose ``diffusion_lora_loader`` during worker
+                initialization. The default preserves filesystem loading and
+                pipeline-owned loader hooks. The caller retains ownership of an
+                injected loader; this manager never closes it.
         """
         self.pipeline = pipeline
         self.device = device
@@ -195,6 +213,23 @@ class LoRAManager:
         )
         # Include indexed expert suffixes before replacing MoE runners.
         self._expected_lora_modules = self._expand_expected_modules_for_moe(self._expected_lora_modules)
+        # A custom pipeline can supply its loader during worker initialization;
+        # direct manager users can override it explicitly at construction time.
+        selected_loader = lora_loader
+        custom_loader = selected_loader is not None
+        if selected_loader is None:
+            selected_loader = getattr(pipeline, "diffusion_lora_loader", None)
+            custom_loader = selected_loader is not None
+        if selected_loader is None:
+            selected_loader = FilesystemLoRALoader(
+                pipeline=self.pipeline,
+                expected_lora_modules=self._expected_lora_modules,
+                dtype=self.dtype,
+            )
+        if not callable(getattr(selected_loader, "load", None)):
+            raise TypeError("lora_loader must provide a callable load(request) method")
+        self._lora_loader = cast(LoRALoader, selected_loader)
+        self._custom_lora_loader = custom_loader
 
         # LRU-style cache management
         self.max_cached_adapters = max_cached_adapters  # max_cpu_loras
@@ -928,36 +963,29 @@ class LoRAManager:
                     raise ValueError(f"LoRA factor rank does not match PEFT config: {weights.module_name}")
             return lora_model, peft_helper
 
-        lora_path = get_adapter_absolute_path(lora_request.lora_path)
-        logger.debug("Resolved LoRA path: %s", lora_path)
-
-        model_loader = getattr(self.pipeline, "_load_diffusion_lora_adapter", None)
-        loaded = None
-        if callable(model_loader):
-            loaded = model_loader(
-                lora_request=lora_request,
-                lora_path=lora_path,
-                dtype=self.dtype,
+        if (
+            self.lora_application == "merged"
+            and getattr(self, "_custom_lora_loader", False)
+            and not (self._merged_spec is not None and self._merged_spec.allow_custom_loader)
+        ):
+            raise MergedLoRACapabilityError(
+                "a custom LoRA loader requires MergedLoRASpec.allow_custom_loader=True in merged mode"
             )
 
-        if loaded is None:
-            peft_helper = PEFTHelper.from_local_dir(
-                lora_path,
-                max_position_embeddings=None,  # no need in diffusion
-            )
-
-            lora_model = LoRAModel.from_local_checkpoint(
-                lora_path,
+        loader = getattr(self, "_lora_loader", None)
+        if loader is None:
+            # Some legacy integrations construct the manager with object.__new__.
+            # Preserve their pipeline-owned loading path without requiring __init__.
+            loader = FilesystemLoRALoader(
+                pipeline=self.pipeline,
                 expected_lora_modules=self._expected_lora_modules,
-                peft_helper=peft_helper,
-                lora_model_id=lora_request.lora_int_id,
-                device="cpu",  # consistent w/ vllm's behavior
                 dtype=self.dtype,
-                model_vocab_size=None,
-                weights_mapper=None,
             )
-        else:
-            lora_model, peft_helper = loaded
+        lora_model, peft_helper = loader.load(lora_request)
+        if lora_model.id != lora_request.lora_int_id:
+            raise ValueError(
+                f"LoRA loader returned adapter id {lora_model.id} for request id {lora_request.lora_int_id}"
+            )
 
         logger.info(
             "Loaded PEFT config: r=%d, lora_alpha=%d, target_modules=%s",
@@ -975,6 +1003,7 @@ class LoRAManager:
 
         if self.lora_application == "runtime" and not getattr(self, "_scale_in_epilogue", False):
             for lora in lora_model.loras.values():
+                _detach_lora_scaling_tensors(lora)
                 lora.optimize()  # ref: _create_merged_loras_inplace, internal scaling
 
         return lora_model, peft_helper
