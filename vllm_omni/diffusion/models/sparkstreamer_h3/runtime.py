@@ -145,12 +145,13 @@ class StreamingBlockStager:
         index = self._index[id(module)]
         slot = index % self.slots
         self._slot_free[slot].record(torch.cuda.current_stream())
+        self._stagers[index]._restore_masters()
         self._prefetched.discard(index)
 
     def install(self) -> int:
         for block in self._blocks:
             block.register_forward_pre_hook(lambda m, a, _s=self: _s.pre_forward(m))
-            block.register_forward_hook(lambda m, a, o, _s=self: _s.post_forward(m))
+            block.register_forward_hook(lambda m, a, o, _s=self: _s.post_forward(m), always_call=True)
         return len(self._blocks)
 
     def report(self, forwards: int | None = None) -> dict[str, float]:

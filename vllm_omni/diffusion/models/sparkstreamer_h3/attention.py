@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -236,8 +237,13 @@ _KV_OFFLOAD_FLAG: bool = False
 
 Rotary = tuple[torch.Tensor, torch.Tensor]
 
-_WINDOW_ROTARY_CACHE: dict[tuple, Rotary] = {}
+_MAX_WINDOW_ROTARY_ENTRIES = 12
+_WINDOW_ROTARY_CACHE: OrderedDict[tuple, Rotary] = OrderedDict()
 RawKVEntry = tuple[int, torch.Tensor, torch.Tensor]
+
+
+def reset_window_rotary_cache() -> None:
+    _WINDOW_ROTARY_CACHE.clear()
 
 
 class SparkARServingKVCache(Protocol):
@@ -291,6 +297,7 @@ def prepare_sparkar_rotaries(
     local_frames = (index - first + 1) * 5
     origin = float(layout.text_indices.numel())
     cache_key = (
+        id(rope),
         local_frames,
         layout.latent_height,
         layout.latent_width,
@@ -298,8 +305,11 @@ def prepare_sparkar_rotaries(
         origin,
         str(device),
     )
-    rotations = {local_frames: _WINDOW_ROTARY_CACHE.get(cache_key)}
-    if rotations[local_frames] is None:
+    cached_rotary = _WINDOW_ROTARY_CACHE.get(cache_key)
+    if cached_rotary is not None:
+        _WINDOW_ROTARY_CACHE.move_to_end(cache_key)
+        rotations = {local_frames: cached_rotary}
+    else:
         positions = native_video_position_grid(
             local_frames,
             layout.latent_height,
@@ -308,8 +318,11 @@ def prepare_sparkar_rotaries(
             origin=origin,
             device=device,
         )
-        rotations[local_frames] = rotary(positions)
-        _WINDOW_ROTARY_CACHE[cache_key] = rotations[local_frames]
+        computed = rotary(positions)
+        _WINDOW_ROTARY_CACHE[cache_key] = computed
+        while len(_WINDOW_ROTARY_CACHE) > _MAX_WINDOW_ROTARY_ENTRIES:
+            _WINDOW_ROTARY_CACHE.popitem(last=False)
+        rotations = {local_frames: computed}
 
     prefix_view = torch.eye(4, device=device, dtype=torch.float32).repeat(1, prefix, 1, 1)
     prefix_intrinsics = torch.eye(3, device=device, dtype=torch.float32).repeat(1, prefix, 1, 1)
@@ -480,13 +493,13 @@ def _sdpa(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.
 
 
 def _av_window_cache_enabled(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
     raw = _AV_WINDOW_CACHE
     if raw in ("0", "false", "no", "off"):
         return False
     if raw in ("1", "true", "yes", "on"):
         return True
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return False
     return torch.cuda.get_device_properties(device).total_memory >= 64 * (1024**3)
 
 
@@ -1394,7 +1407,19 @@ def raw_window_keys(fast: FastState, tables: SimpleNamespace, layer: int, cache,
     return window.transpose(1, 2)
 
 
-def rola_low_rank(rola, fast: FastState, tables: SimpleNamespace, layer: int, cache, q, k, value, sparse):
+def rola_low_rank(
+    rola,
+    fast: FastState,
+    tables: SimpleNamespace,
+    layer: int,
+    cache,
+    q,
+    k,
+    value,
+    sparse,
+    *,
+    head_offset: int | None = None,
+):
     if rola.config.rank != rola.head_dim:
         raise ValueError("SparkStreamer fast path RoLA low-rank branch needs rank == head_dim (128)")
     query = q.unsqueeze(0).transpose(1, 2)
@@ -1404,7 +1429,8 @@ def rola_low_rank(rola, fast: FastState, tables: SimpleNamespace, layer: int, ca
     )
     k_lr = fused_rope_prope(rola.proj_k(key), tables.key_cos, tables.key_sin, tables.kv_matrix, rot=96, silu=True)
     lowrank = F.rms_norm(torch.matmul(q_lr, torch.matmul(k_lr.transpose(-2, -1), value)), [rola.head_dim])
-    return fused_gate(sparse, lowrank, rola.gate_proj(query), rola.gate_bias, fast.rank * query.shape[1])
+    offset = fast.rank * query.shape[1] if head_offset is None else head_offset
+    return fused_gate(sparse, lowrank, rola.gate_proj(query), rola.gate_bias, offset)
 
 
 def attention_fast(attn, x: torch.Tensor, run: SimpleNamespace) -> torch.Tensor:
@@ -1426,12 +1452,13 @@ def attention_fast(attn, x: torch.Tensor, run: SimpleNamespace) -> torch.Tensor:
     cos, sin, cam = tables.key_cos[lo:], tables.key_sin[lo:], tables.kv_matrix[:, lo:]
     transform_into(k.unsqueeze(0).transpose(1, 2), cos, sin, cam, key[:, :, lo:])
     transform_into(v.unsqueeze(0).transpose(1, 2), cos, sin, cam, value[:, :, lo:], rope=False)
-    if attn.rola is None or tables.index < attn.rola.config.dense_chunks:
+    active_rola = attn.rola_context if getattr(attn, "rola_context", None) is not None and is_writing() else attn.rola
+    if active_rola is None or tables.index < active_rola.config.dense_chunks:
         out = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0, is_causal=False)
     else:
         from .rola import build_rola_block_map, triton_block_sparse_attention
 
-        config = attn.rola.config
+        config = active_rola.config
         block_map, _, _, _ = build_rola_block_map(
             query, key, prefix_rows=tables.prefix, current_key_start=lo, config=config, pad=False
         )
@@ -1441,7 +1468,8 @@ def attention_fast(attn, x: torch.Tensor, run: SimpleNamespace) -> torch.Tensor:
         from .rola import _LOWRANK_ENABLED
 
         if _LOWRANK_ENABLED:
-            out = rola_low_rank(attn.rola, fast, tables, layer, run.cache, q, k, value, out)
+            head_offset = int(getattr(attn.qkv_proj, "tp_rank", 0) or 0) * attn.num_heads + fast.rank * local
+            out = rola_low_rank(active_rola, fast, tables, layer, run.cache, q, k, value, out, head_offset=head_offset)
     rowmajor = torch.empty((n, local, dim), device=x.device, dtype=x.dtype)
     transform_into(
         out, tables.query_cos, tables.query_sin, tables.output_matrix, rowmajor.unsqueeze(0).transpose(1, 2), rope=False

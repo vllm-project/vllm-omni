@@ -359,6 +359,7 @@ class SparkStreamerConfig:
             "sparkstreamer_offload_profile": self.offload_profile,
             "sparkstreamer_offload_min_free": self.offload_min_free,
             "sparkstreamer_vae_layerwise": self.vae_layerwise,
+            "sparkstreamer_rola_provider": self.rola_provider,
         }
         if self.rola_enabled or self.rola_enabled_explicit:
             overrides["sparkstreamer_rola_enabled"] = self.rola_enabled
