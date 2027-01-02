@@ -10,6 +10,7 @@ reducing kernel launch overhead during inference.
 
 import bisect
 import time
+import weakref
 from collections.abc import Callable, Collection, Sequence
 
 import torch
@@ -135,6 +136,9 @@ class CUDAGraphDecoderWrapper:
     This wrapper captures the decoder forward pass for fixed input sizes
     and replays them during inference to reduce kernel launch overhead.
 
+    The decoder owns this wrapper, so the wrapper only holds a weak reference to
+    it: dropping the decoder frees the captured graphs without a GC pass.
+
     Usage:
         wrapper = CUDAGraphDecoderWrapper(decoder, capture_sizes=[25, 50, 100, 200, 300])
         wrapper.warmup(device)
@@ -153,7 +157,7 @@ class CUDAGraphDecoderWrapper:
         num_quantizers: int = 8,
         enabled: bool = True,
     ):
-        self.decoder = decoder
+        self.decoder = weakref.proxy(decoder)
         self._explicit_sizes = capture_sizes is not None
         self.capture_sizes = sorted(capture_sizes) if capture_sizes else []
         self.capture_batch_sizes = sorted(set(capture_batch_sizes or [1]))
@@ -345,6 +349,7 @@ class CUDAGraphDecoderWrapper:
                     size,
                     exc_info=True,
                 )
+        self._compiled_decoder = None
         logger.info(
             "torch.compile + CUDA Graph warmup complete: %d/%d shapes ready in %.1f ms",
             len(self._compiled_shapes),

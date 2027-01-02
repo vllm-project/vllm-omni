@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import contextlib
+import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -142,6 +145,44 @@ def test_decode_groups_beyond_largest_graph_use_eager(monkeypatch, frames):
     assert wrapper.decoder.call_count == 2
     for graph in (*wrapper.graphs.values(), *wrapper._compiled_graphs.values()):
         graph.replay.assert_not_called()
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_dropped_code2wav_frees_its_graphs_without_gc(monkeypatch, compiled):
+    import vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper as wrapper_module
+
+    class Graph:
+        pass
+
+    def capture_on_cpu(wrapper, device, dtype, **_):
+        if not compiled:
+            wrapper._capture(1, 8, torch.device("cpu"), dtype)
+            return
+        wrapper.compile_shapes = [(1, 8)]
+        wrapper._warmup_compile_shapes(torch.device("cpu"), dtype)
+
+    monkeypatch.setattr(wrapper_module, "CUDAGraph", Graph)
+    monkeypatch.setattr(wrapper_module.current_platform, "get_global_graph_pool", lambda: None, raising=False)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *_, **__: contextlib.nullcontext())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *_: None)
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
+    monkeypatch.setattr(wrapper_module.CUDAGraphDecoderWrapper, "warmup", capture_on_cpu)
+    code2wav = _code2wav()
+    code2wav.enable_cudagraph(device=torch.device("cuda"))
+    dropped = weakref.ref(code2wav)
+    wrapper = code2wav._cudagraph_wrapper
+    graph = weakref.ref((wrapper._compiled_graphs if compiled else wrapper.graphs)[1, 8])
+    del wrapper
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del code2wav
+        assert dropped() is None
+        assert graph() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 class _PaddingGraphs:
