@@ -30,6 +30,7 @@ from vllm_omni.diffusion.models.magi2.magi_compile_integration import (
     _build_offloaded_layer_slice,
     _import_magi_compiler,
     _make_config_patch,
+    _wrap_pre_adapter_region,
     install_magi2_preload_cpu_guard,
     is_magi2_cpu_offload_enabled,
     maybe_compile_magi2_transformer,
@@ -477,7 +478,7 @@ def test_boundary_custom_ops_work_without_magi_compiler(monkeypatch: pytest.Monk
     with torch.inference_mode():
         ref_out = ref_sampler.forward(step_ref)
         unbound_out = bounded_sampler.forward(step_bounded)
-        with bind_block_exec_context(packed.model_args[3], [packed.model_args[0].shape[0]]):
+        with bind_block_exec_context(packed.varlen_handler, [packed.output_layout.total_token_num]):
             bound_out = bounded_sampler.forward(step_bounded)
 
     torch.testing.assert_close(unbound_out[0], ref_out[0], rtol=0.0, atol=0.0)
@@ -924,6 +925,38 @@ def test_whole_block_piecewise_compile_splits_boundaries_without_cpu_branch_mist
 
 
 @pytest.mark.cpu
+@torch.no_grad()
+def test_compiled_pre_adapter_accepts_native_and_dense_shards() -> None:
+    """Check flat tensor arguments, empty-modality fallback and dense projection parity."""
+    model = _tiny_magi_model()
+    sampler = _tiny_magi_sampler(model)
+    step = sampler.prepare_model_input(**_sample_inputs(0), t=torch.tensor([900.0]), cfg_config=CFGConfig())
+    packed = sampler.data_proxy.process_input(step)
+    dense = packed.token_sequence
+    indices = tuple(torch.where(packed.modality_mapping == i)[0] for i in range(3))
+    expected = model.pre_adapter(dense, *indices)
+    compiled = []
+
+    def compile_region(region, *, dynamic_arg_dims, **kwargs):
+        compiled.append(dynamic_arg_dims)
+        return region
+
+    with patch(
+        "vllm_omni.diffusion.models.magi2.magi_compile_integration._import_magi_compiler",
+        return_value=(compile_region, None, None, None, None, None),
+    ):
+        _wrap_pre_adapter_region(model.pre_adapter, Magi2CompilerSettings(backend="magi"))
+        local = packed.output_layout.local_tokens(0, len(dense))
+        torch.testing.assert_close(model.pre_adapter(local, *indices), expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.pre_adapter(dense, *indices), expected, rtol=0, atol=0)
+        video = packed.output_layout.local_tokens(0, 2)
+        empty = indices[1][:0]
+        torch.testing.assert_close(model.pre_adapter(video, indices[0][:2], empty, empty), expected[:2])
+    assert set(compiled[0]) == {"video", "audio", "text", "v_idx", "a_idx", "t_idx"}
+    assert len(compiled) == 2
+
+
+@pytest.mark.cpu
 def test_static_regions_disable_dynamic_dim_inference() -> None:
     model = _tiny_magi_model()
     sampler = _tiny_magi_sampler(model)
@@ -1146,7 +1179,7 @@ def test_musa_boundary_custom_ops_and_split_free_layers_without_magi_compiler(
     with torch.inference_mode():
         ref_out = ref_sampler.forward(step_ref)
         unbound_out = bounded_sampler.forward(step_bounded)
-        with bind_block_exec_context(packed.model_args[3], [packed.model_args[0].shape[0]]):
+        with bind_block_exec_context(packed.varlen_handler, [packed.output_layout.total_token_num]):
             bound_out = bounded_sampler.forward(step_bounded)
 
     assert ref_out[0].device == device and ref_out[1].device == device

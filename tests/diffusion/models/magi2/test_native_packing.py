@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
+from vllm_omni.diffusion.models.magi2 import parallel, preview_data_proxy
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import (
     Magi2MHCConfig,
     Magi2MoEConfig,
@@ -16,6 +19,8 @@ from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreviewTransfor
 from vllm_omni.diffusion.models.magi2.preview_data_proxy import (
     Magi2DataProxy,
     Magi2PreviewDataProxyConfig,
+    Modality,
+    ModelInput,
 )
 from vllm_omni.diffusion.models.magi2.sampler_magi2 import CFGConfig, Magi2PreviewSampler
 
@@ -115,3 +120,70 @@ def test_pre_adapter_embeds_directly_in_checkpoint_dtype() -> None:
 
     assert hidden.dtype == torch.bfloat16
     assert hidden.shape == (6, model.config.virtual_width)
+
+
+def test_packed_input_rejects_inconsistent_lengths() -> None:
+    model = _tiny_model()
+    sampler = _tiny_sampler(model)
+    data = sampler.prepare_model_input(**_sampler_tensors(0), t=torch.tensor([500.0]), cfg_config=CFGConfig())
+    layout, coords, modalities, varlen, times = sampler.data_proxy.process_input(data).model_args
+
+    with pytest.raises(ValueError, match="features and metadata must share a sequence length"):
+        model(layout, coords[:-1], modalities[:-1], varlen, times[:-1])
+
+    layout[0].audio_x_t = layout[0].audio_x_t[:-1]
+    with pytest.raises(ValueError, match="token lengths do not match the feature rows"):
+        model(layout, coords, modalities, varlen, times)
+
+
+@pytest.mark.parametrize("world_size", [1, 4, 8])
+@pytest.mark.parametrize("num_images", [0, 1, 2])
+@pytest.mark.parametrize("add_time_token", [False, True])
+@torch.no_grad()
+def test_local_features_match_padded_projection(
+    world_size: int, num_images: int, add_time_token: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare the dispatched rows and first block input across uneven shards and CFG boundaries."""
+    generator = torch.Generator().manual_seed(42)
+    data = ModelInput(
+        x_t=torch.randn(2, 2, 1, 1, 6, dtype=torch.bfloat16, generator=generator),
+        audio_x_t=torch.randn(2, 2, 3, generator=generator),
+        audio_feat_len=[1, 2],
+        txt_feat=torch.randn(2, 3, 4, generator=generator),
+        txt_feat_len=[1, 2],
+        t=torch.tensor([0.5, 0.75]),
+        per_token_video_t=torch.rand(2, 1, 1, 1, 6, generator=generator),
+        per_token_audio_t=torch.rand(2, 2, 1, generator=generator),
+    )
+    if num_images:
+        data.ref_image_feat = torch.randn(2, num_images, 2, 1, 1, 2, generator=generator)
+        data.ref_image_feat_len = torch.tensor([[[1, 2], [1, 1]], [[1, 1], [1, 2]]])[:, :num_images]
+        data.ref_image_special_token_embedding = torch.randn(2, num_images, 4, generator=generator)
+    proxy = Magi2DataProxy(Magi2PreviewDataProxyConfig(time_channel_dim=2, add_time_token=add_time_token))
+    reference = proxy.process_input(data).token_sequence
+    monkeypatch.setattr(preview_data_proxy, "_pad_cat", lambda *_: pytest.fail("unexpected padding"))
+    packed = proxy.process_input(data)
+    layout, coords, modalities, varlen, times = packed.model_args
+    assert layout is packed.output_layout
+    config = replace(_tiny_config(torch.bfloat16), video_in_channels=2, audio_in_channels=3)
+    model = Magi2PreviewTransformer(config)
+    monkeypatch.setattr(model.block, "forward", lambda hidden, *_: hidden)
+    monkeypatch.setattr(model.post_adapter, "forward", lambda hidden, *_: hidden)
+    monkeypatch.setattr(parallel, "gather_sequence", lambda hidden, *_: hidden)
+    start = 0
+    for rank, size in enumerate(parallel.balanced_split_sizes(len(reference), world_size)):
+        group = parallel.Magi2ParallelGroup(None, world_size, rank)
+        monkeypatch.setattr(parallel, "get_magi2_ulysses_group", lambda group=group: group)
+        local = layout.local_tokens(start, size)
+        padded = reference[start : start + size]
+        mapping = modalities[start : start + size]
+        mapping = torch.where(mapping == Modality.TIME, int(Modality.TEXT), mapping)
+        indices = [(mapping == i).nonzero().flatten() for i in range(3)]
+        for i, rows in enumerate(indices):
+            if rows.numel():
+                torch.testing.assert_close(local[i], padded[rows, : 2 + i], rtol=0, atol=0)
+            else:
+                assert i not in local
+        expected = model(reference, coords, modalities, varlen, times)
+        torch.testing.assert_close(model(*packed.model_args), expected, rtol=0, atol=0)
+        start += size

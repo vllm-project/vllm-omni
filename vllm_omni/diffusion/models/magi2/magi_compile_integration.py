@@ -34,6 +34,7 @@ from .magi_compile_boundaries import (
     bind_block_exec_context,
     install_layer_boundary_ops,
 )
+from .preview_data_proxy import Modality
 
 if TYPE_CHECKING:
     from .common_layers import ModalityDispatcher
@@ -570,13 +571,14 @@ def _wrap_lazy_region(
 
 
 def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSettings, *, dynamic: bool = True) -> None:
+    """Compile dense and native-width inputs separately with tensor-only region signatures."""
     orig = pre_adapter.forward
     patch = _make_config_patch(settings, enable_cpu_offload=False, with_splitting_ops=False, allow_cudagraph=False)
 
     def _fwd(self: _RegionModule, packed: torch.Tensor, v_idx: torch.Tensor, a_idx: torch.Tensor, t_idx: torch.Tensor):
         return self._forward_impl(packed, v_idx, a_idx, t_idx)
 
-    pre_adapter.forward = _wrap_lazy_region(  # type: ignore[method-assign]
+    dense = _wrap_lazy_region(
         _make_region_module(pre_adapter, orig, _fwd),
         tag_name="magi2_pre_adapter",
         config_patch=patch,
@@ -584,6 +586,46 @@ def _wrap_pre_adapter_region(pre_adapter: nn.Module, settings: Magi2CompilerSett
         extract_dyn_tensors=lambda p, v, a, t: {"packed": p, "v_idx": v, "a_idx": a, "t_idx": t},
         dynamic=dynamic,
     )
+
+    def _native_fwd(
+        self: _RegionModule,
+        video: torch.Tensor,
+        audio: torch.Tensor,
+        text: torch.Tensor,
+        v_idx: torch.Tensor,
+        a_idx: torch.Tensor,
+        t_idx: torch.Tensor,
+    ):
+        packed = {Modality.VIDEO: video, Modality.AUDIO: audio, Modality.TEXT: text}
+        return self._forward_impl(packed, v_idx, a_idx, t_idx)
+
+    region = _make_region_module(pre_adapter, orig, _native_fwd)
+    native = _wrap_lazy_region(
+        region,
+        tag_name="magi2_pre_adapter_native",
+        config_patch=patch,
+        fallback_fn=region,
+        extract_dyn_tensors=lambda video, audio, text, v, a, t: {
+            "video": video,
+            "audio": audio,
+            "text": text,
+            "v_idx": v,
+            "a_idx": a,
+            "t_idx": t,
+        },
+        dynamic=dynamic,
+    )
+
+    def _dispatch(
+        packed: torch.Tensor | dict[int, torch.Tensor], v_idx: torch.Tensor, a_idx: torch.Tensor, t_idx: torch.Tensor
+    ):
+        if isinstance(packed, torch.Tensor):
+            return dense(packed, v_idx, a_idx, t_idx)
+        if not (v_idx.numel() and a_idx.numel() and t_idx.numel()):
+            return orig(packed, v_idx, a_idx, t_idx)
+        return native(packed[Modality.VIDEO], packed[Modality.AUDIO], packed[Modality.TEXT], v_idx, a_idx, t_idx)
+
+    pre_adapter.forward = _dispatch  # type: ignore[method-assign]
 
 
 def _wrap_post_adapter_region(

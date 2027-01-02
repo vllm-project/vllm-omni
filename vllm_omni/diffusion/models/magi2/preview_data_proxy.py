@@ -6,8 +6,8 @@
 
 The released model consumes one varlen sequence per sample.  Tokens are laid
 out in VIDEO -> AUDIO -> TEXT order, followed by zero or more reference-image
-special-token/image-token pairs.  This module keeps that layout and its 9-D
-coordinate metadata independent of any particular distributed topology.
+special-token/image-token pairs and an optional time token. This layout and
+its 9-D coordinate metadata are independent of the distributed topology.
 
 The packing math is adapted from SandAI's Apache-2.0 MAGI-2 Preview inference
 implementation.  It intentionally has no dependency on that implementation at
@@ -38,7 +38,6 @@ class Modality(IntEnum):
     VIDEO = 0
     AUDIO = 1
     TEXT = 2
-    # TIME is remapped to TEXT by the transformer after selecting time tokens.
     TIME = 3
 
 
@@ -443,6 +442,32 @@ class SimplePackedData:
         tensors = list(chain.from_iterable(item.feat_to_cat for item in self.items))
         return _pad_cat(tensors, self.device, self.default_dtype)
 
+    def local_tokens(self, start: int, length: int) -> dict[int, torch.Tensor]:
+        """Group the global interval [start, start + length) by input projection.
+
+        Only a scalar time token needs padding to use the text projection.
+        Omit absent modalities. Rows retain sequence order, matching the
+        nonzero indices of the local modality map even across CFG branches.
+        Raise ValueError if feature rows disagree with the packed length.
+        """
+        groups: dict[int, list[torch.Tensor]] = {}
+        offset = 0
+        for item in self.items:
+            _, modalities = item.modality_map_seqlens
+            for modality, segment in zip(modalities, item.feat_to_cat, strict=True):
+                left = max(start - offset, 0)
+                right = min(start + length - offset, segment.shape[0])
+                if left < right:
+                    rows = segment[left:right].to(device=self.device, dtype=self.default_dtype)
+                    if modality == Modality.TIME:
+                        modality = Modality.TEXT
+                        rows = F.pad(rows, (0, item.txt_feat.shape[-1] - 1))
+                    groups.setdefault(modality, []).append(rows)
+                offset += segment.shape[0]
+        if offset != self.total_token_num:
+            raise ValueError("MAGI-2 token lengths do not match the feature rows")
+        return {key: parts[0] if len(parts) == 1 else torch.cat(parts) for key, parts in groups.items()}
+
     @property
     def modality_mapping(self) -> torch.Tensor:
         seqlens: list[int] = []
@@ -522,7 +547,6 @@ class SimplePackedData:
 class PackedModelInput:
     """Request-owned packed transformer arguments and output layout."""
 
-    token_sequence: torch.Tensor
     coords_mapping: torch.Tensor
     modality_mapping: torch.Tensor
     varlen_handler: VarlenHandler
@@ -530,9 +554,17 @@ class PackedModelInput:
     output_layout: SimplePackedData
 
     @property
-    def model_args(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, torch.Tensor]:
+    def token_sequence(self) -> torch.Tensor:
+        """Materialize the full channel-padded sequence on each explicit access."""
+        return self.output_layout.token_sequence
+
+    @property
+    def model_args(
+        self,
+    ) -> tuple[SimplePackedData, torch.Tensor, torch.Tensor, VarlenHandler, torch.Tensor]:
+        """Keep features segmented until the DiT knows its local sequence interval."""
         return (
-            self.token_sequence,
+            self.output_layout,
             self.coords_mapping,
             self.modality_mapping,
             self.varlen_handler,
@@ -665,7 +697,6 @@ class Magi2DataProxy:
             max_seqlen_k=packed.max_seqlen,
         )
         return PackedModelInput(
-            token_sequence=packed.token_sequence,
             coords_mapping=packed.coords_mapping,
             modality_mapping=packed.modality_mapping,
             varlen_handler=varlen_handler,
