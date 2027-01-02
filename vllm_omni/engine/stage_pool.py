@@ -694,7 +694,9 @@ class StagePool:
         the hub's cached replica snapshot once and records the selected input
         address in ``_affinity`` so the async submit path reuses the route. If
         no replica is currently serviceable, return ``None`` and let the async
-        submit-time router wait without blocking the caller.
+        submit-time router wait without blocking the caller. A drain can start on
+        the orchestrator's thread between the choice and the binding, so a new
+        binding to a draining replica is dropped and chosen again.
         """
         requested_replica_id = self._requested_replica_ids.get(request_id)
         if requested_replica_id is not None:
@@ -749,6 +751,11 @@ class StagePool:
         )
         replica_info, replica_id = candidates[lb_idx]
         self._affinity[request_id] = replica_info.input_addr
+        if replica_id in self._draining_replicas:
+            self._affinity.pop(request_id, None)
+            return self.preselect_replica_id(
+                request_id, task, affinity_request_id=affinity_request_id, session_id=session_id
+            )
         if session_id is not None:
             self._bind_session(session_id, replica_id)
             return self._sync_session_route(request_id, replica_id)
@@ -1380,6 +1387,12 @@ class StagePool:
                     start = self._next_replica_id % len(live)
                     chosen = live[start]
                     self._next_replica_id = (self._next_replica_id + 1) % len(live)
+            self._request_bindings[request_id] = chosen
+            if chosen in self._draining_replicas:
+                self._request_bindings.pop(request_id, None)
+                return self.select_replica_id(
+                    request_id, affinity_request_id=affinity_request_id, session_id=session_id
+                )
 
         self._request_bindings[request_id] = chosen
         if session_id is not None:

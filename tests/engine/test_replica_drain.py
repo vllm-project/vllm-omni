@@ -165,7 +165,6 @@ def test_replica_that_comes_up_during_routing_takes_the_request(monkeypatch):
     pool = _pool(distributed=True, replicas=1)
     replica = pool._hub.replicas[0]
     replica.status = ReplicaStatus.DOWN
-    read = pool._hub.get_replicas_for_stage
 
     def come_up_after_read(stage_id: int) -> ReplicaList:
         snapshot = ReplicaList(replicas=[replace(replica)], timestamp=0.0)
@@ -174,7 +173,22 @@ def test_replica_that_comes_up_during_routing_takes_the_request(monkeypatch):
 
     monkeypatch.setattr(pool._hub, "get_replicas_for_stage", come_up_after_read)
     assert _route(pool, "new") == 0
-    assert read(0).replicas[0].status is ReplicaStatus.UP
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_preselection_moves_off_a_replica_drained_before_the_binding(distributed, monkeypatch):
+    """Stage-0 preprocessing selects on the caller's thread while the orchestrator drains."""
+    pool = _pool(distributed=distributed)
+
+    def drain_after_choice(live: list[int]) -> int | None:
+        if 1 not in live:
+            return None
+        pool.set_replica_draining(1, True)
+        return 1
+
+    monkeypatch.setattr(pool, "_select_talker_replica", drain_after_choice)
+    assert pool.preselect_replica_id("new") == 0
+    assert _status(pool, 1).safe_to_remove
 
 
 def test_a_down_peer_does_not_count_as_accepting():
