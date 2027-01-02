@@ -38,13 +38,16 @@ meta:
     intel_d_series_8x: [default, xpu_mxfp8]
     mtt_s5000_8x: *native
     ascend_910b: *native
-    ascend_950dt: *native
+    ascend_910c: *native
     ascend_950pr_8x: *native
+    ascend_950dt: *native
   hardware:
     b300: verified
     intel_d_series_8x: verified
     mtt_s5000_8x: verified
     ascend_910b: supported
+    ascend_910c: supported
+    ascend_950pr_8x: supported
     ascend_950dt: supported
     h100: verified
     h200: verified
@@ -61,7 +64,6 @@ meta:
     mi325x: supported
     mi350x: supported
     mi355x: supported
-    ascend_950pr_8x: supported
 
 model:
   model_id: "sand-ai/MAGI-2"
@@ -302,8 +304,9 @@ variants:
       - intel_d_series_8x
       - mtt_s5000_8x
       - ascend_910b
-      - ascend_950dt
+      - ascend_910c
       - ascend_950pr_8x
+      - ascend_950dt
     hardware_overrides:
       nvidia: &cuda_container
         extra_args: ["--host", "0.0.0.0", "--vae-parallel-mode", "tile", "--vae-use-tiling"]
@@ -416,21 +419,6 @@ variants:
           - "1800"
           - "--stage-init-timeout"
           - "1200"
-      ascend_950dt:
-        vram_minimum_gb: 768
-        extra_args:
-          - "--ring-degree"
-          - "1"
-          - "--enable-distributed-layerwise-offload"
-          - "--dlo-no-use-allgather"
-          - "--dlo-resident-layers"
-          - "0"
-          - "--custom-pipeline-args"
-          - '{"magi2_dlo_cache_gib":16}'
-          - "--init-timeout"
-          - "7200"
-          - "--stage-init-timeout"
-          - "7200"
       ascend_910b: &stream_ascend
         vram_minimum_gb: 512
         extra_args:
@@ -448,7 +436,41 @@ variants:
           - "7200"
           - "--stage-init-timeout"
           - "7200"
+      ascend_910c:
+        vram_minimum_gb: 512
+        extra_env:
+          ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
+        extra_args:
+          - "--diffusion-attention-config"
+          - '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"precision":"bf16","sparse_type":"rf_v2","sparsity":0.0,"image_sparsity":0.0}}}'
+          - "--ring-degree"
+          - "1"
+          - "--enable-distributed-layerwise-offload"
+          - "--dlo-no-use-allgather"
+          - "--dlo-resident-layers"
+          - "0"
+          - "--custom-pipeline-args"
+          - '{"magi2_dlo_cache_gib":16,"magi2_moe_chunk_rows":32768}'
+          - "--init-timeout"
+          - "7200"
+          - "--stage-init-timeout"
+          - "7200"
       ascend_950pr_8x: *stream_ascend
+      ascend_950dt:
+        vram_minimum_gb: 768
+        extra_args:
+          - "--ring-degree"
+          - "1"
+          - "--enable-distributed-layerwise-offload"
+          - "--dlo-no-use-allgather"
+          - "--dlo-resident-layers"
+          - "0"
+          - "--custom-pipeline-args"
+          - '{"magi2_dlo_cache_gib":16}'
+          - "--init-timeout"
+          - "7200"
+          - "--stage-init-timeout"
+          - "7200"
 
   fp8:
     precision: fp8
@@ -595,17 +617,23 @@ hardware_notes:
     link:
       href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md
       label: "MUSA checkpoint and host memory requirements"
-  ascend_950dt:
-    title: "Ascend 950DT · BF16 routed experts"
-    body: "Reserve 16 GiB of pinned host cache per worker (128 GiB total), plus weights and staging. The MX examples require a different pipeline build."
-    link: &ascend_guide
-      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe
-      label: "Ascend profiles and pipeline requirements"
   ascend_910b: &ascend_unpinned
     title: "Ascend · BF16 with unpinned host staging"
     body: "This command limits MoE chunks to 16,384 rows. Leave the pinned DLO cache off while pin_cpu_memory is false."
-    link: *ascend_guide
+    link: &ascend_guide
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe
+      label: "Ascend profiles and pipeline requirements"
+  ascend_910c:
+    title: "Ascend 910C (A3) · eight logical NPUs"
+    body: "Use eight logical devices on one host. Install MindIE-SD for BF16 RainFusion and reserve 128 GiB of pinned host memory for the cache, plus weights and staging."
+    link:
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#ascend-a3
+      label: "Tested A3 command for Magi2BasePipeline"
   ascend_950pr_8x: *ascend_unpinned
+  ascend_950dt:
+    title: "Ascend 950DT · BF16 routed experts"
+    body: "Reserve 16 GiB of pinned host cache per worker (128 GiB total), plus weights and staging. The MX examples require a different pipeline build."
+    link: *ascend_guide
   rtx_pro_6000_8x:
     title: "RTX PRO 6000 · NVFP4 with eight resident layers"
     body: "Start with NVFP4 and Dense attention. In a four-second MAGI-2 first-frame run, Sol-Attn reduced server time from 145.56 s to 84.33 s."
@@ -689,8 +717,10 @@ guide: |
 
   | Platform (eight devices) | Starting configuration | Validation coverage |
   | --- | --- | --- |
+  | [Ascend 910B](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | An earlier 910B2 offline run used TP4/VPP4. The TP8/VPP8 launch still needs validation. |
+  | [Ascend 910C](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#ascend-a3) | BF16 RainFusion with zero sparsity | Tested with `Magi2BasePipeline` only. |
+  | [Ascend 950PR](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | The TP8/VPP8 launch still needs validation. |
   | [Ascend 950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with a 16 GiB pinned host cache per worker | Earlier runs used text TP1 and a single decoder. The TP8/VPP8 launch still needs validation. |
-  | [Ascend 910B and 950PR](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | An earlier 910B2 offline run used TP4/VPP4. Both TP8/VPP8 launches still need validation. |
   | [Intel GPU D-series (XPU)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md) | BF16 with offload or online MXFP8 with a resident DiT | Text only. Use one VAE decoder. |
   | [Moore Threads MTT S5000 (MUSA)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | BF16 with offload | The ten-second text run used 72 GiB of pinned host cache per worker. |
 

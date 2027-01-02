@@ -80,6 +80,7 @@ from vllm_omni.diffusion.ipc import (
     StreamingVideoSHM,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
+    release_pinned_d2h_buffer,
 )
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager, LoRABackend
 from vllm_omni.diffusion.registry import get_diffusion_ir_op_priority_func
@@ -2261,9 +2262,12 @@ class WorkerProc:
         Uses a side stream so the D2H transfer does not block the default
         stream where the next forward runs.
         """
-        with closing(StreamingVideoSHM()) as video_shm:
-            self._chunk_video_shm = video_shm
-            self._process_async_outputs(video_shm)
+        try:
+            with closing(StreamingVideoSHM()) as video_shm:
+                self._chunk_video_shm = video_shm
+                self._process_async_outputs(video_shm)
+        finally:
+            release_pinned_d2h_buffer()
 
     def _process_async_outputs(self, video_shm: StreamingVideoSHM) -> None:
         # init_device() already selected the worker's device. gpu_id is the

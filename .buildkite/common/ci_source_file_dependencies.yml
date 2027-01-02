@@ -164,6 +164,7 @@ x-diffusion-runtime: &diffusion_runtime
   - vllm_omni/diffusion/media.py
   - vllm_omni/diffusion/model_loader/
   - vllm_omni/diffusion/model_metadata.py
+  - vllm_omni/diffusion/module_residency.py
   - vllm_omni/diffusion/offloader/
   - vllm_omni/diffusion/output_formatter.py
   - vllm_omni/diffusion/postprocess/
@@ -536,6 +537,7 @@ x-minimax-h3-image: &minimax_h3_image
   - vllm_omni/diffusion/model_metadata.py
 
 x-minimax-h3-image-functional-runtime: &minimax_h3_image_functional_runtime
+  - vllm_omni/diffusion/module_residency.py
   - vllm_omni/diffusion/offloader/
   - vllm_omni/diffusion/distributed/
   - vllm_omni/diffusion/attention/
@@ -598,6 +600,7 @@ x-sparse-ulysses: &sparse_ulysses
   - vllm_omni/diffusion/hooks/
   - vllm_omni/diffusion/layers/
   - vllm_omni/diffusion/model_metadata.py
+  - vllm_omni/diffusion/module_residency.py
   - vllm_omni/diffusion/offloader/
   - vllm_omni/diffusion/utils/
   - vllm_omni/platforms/
@@ -934,6 +937,7 @@ source_file_dependencies:
 
   diffusion_minimax_h3_adaln:
     - tests/diffusion/models/minimax_h3/test_adaln_cache_device.py
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/module_residency.py
 
   diffusion_ring_ce:
@@ -1022,6 +1026,7 @@ source_file_dependencies:
 
   diffusion_offloader:
     - tests/diffusion/offloader/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
 
   diffusion_quantization:
@@ -1572,6 +1577,15 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/models/qwen3_tts.py
     - vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py
 
+  watermarking_function:
+    - tests/helpers/client.py
+    - vllm_omni/watermarking/
+    - vllm_omni/config/watermarking.py
+    - vllm_omni/metrics/definitions.py
+    - vllm_omni/metrics/prometheus.py
+    - vllm_omni/engine/stage_pool.py
+    - vllm_omni/engine/orchestrator.py
+
   tts_voxcpm2_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - tests/e2e/offline_inference/test_voxcpm2_tts.py
@@ -1732,6 +1746,17 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/step_audio2/
     - vllm_omni/model_executor/stage_input_processors/step_audio2.py
     - vllm_omni/outputs/
+
+  tts_step_audio_r11_weekly:
+    - *test_infrastructure
+    - *omni_runtime
+    - tests/e2e/online_serving/test_step_audio_r11.py
+    - tests/helpers/media.py
+    - vllm_omni/deploy/step_audio_2_async_chunk.yaml
+    - vllm_omni/deploy/step_audio_r11.yaml
+    - vllm_omni/model_executor/models/step_audio2/
+    - vllm_omni/model_executor/stage_input_processors/step_audio2.py
+    - vllm_omni/transformers_utils/chat_templates/step_audio2.jinja
 
   tts_ming_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
@@ -2032,6 +2057,7 @@ source_file_dependencies:
     - tests/helpers/fixtures/
     - vllm_omni/diffusion/cache/cachedit/
     - vllm_omni/diffusion/distributed/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/model_extras/vace.py
     - vllm_omni/model_extras/registry.py
@@ -2125,6 +2151,7 @@ source_file_dependencies:
     - vllm_omni/config/
     - vllm_omni/diffusion/cache/
     - vllm_omni/diffusion/distributed/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - tests/e2e/online_serving/test_qwen_image_edit.py
     - tests/e2e/online_serving/test_qwen_image_edit_expansion.py
@@ -2140,6 +2167,7 @@ source_file_dependencies:
 
   diffusion_kandinsky6_weekly:
     - vllm_omni/diffusion/models/kandinsky6/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/diffusion/data.py
     - vllm_omni/diffusion/model_loader/
@@ -2152,6 +2180,7 @@ source_file_dependencies:
   diffusion_qwen_image_autoround_weekly:
     - *qwen_image
     - vllm_omni/config/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/diffusion/data.py
     - vllm_omni/diffusion/model_loader/
@@ -2167,6 +2196,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/cache/
     - vllm_omni/diffusion/distributed/
     - vllm_omni/diffusion/models/longcat_image/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/entrypoints/openai/
     - tests/e2e/online_serving/test_longcat_image_expansion.py
@@ -2187,6 +2217,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/distributed/
     - vllm_omni/diffusion/models/flux/
     - vllm_omni/diffusion/models/flux2/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/entrypoints/openai/
     - tests/e2e/online_serving/test_flux_2_dev_expansion.py
@@ -2199,6 +2230,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/distributed/
     - vllm_omni/diffusion/lora/
     - vllm_omni/diffusion/models/krea2/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/entrypoints/openai/
     - vllm_omni/lora/
@@ -2211,6 +2243,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/attention/
     - vllm_omni/diffusion/distributed/
     - vllm_omni/diffusion/model_loader/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/entrypoints/openai/
     - tests/e2e/online_serving/test_ltx.py
@@ -2334,6 +2367,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/cache/
     - vllm_omni/diffusion/models/flux/
     - vllm_omni/diffusion/models/flux2/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/entrypoints/openai/
     - vllm_omni/watermarking/
@@ -2350,6 +2384,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/distributed/
     - vllm_omni/diffusion/models/ernie_image/
     - vllm_omni/diffusion/models/nextstep_1_1/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/entrypoints/openai/
     - tests/e2e/offline_inference/test_ernie_image_expansion.py
@@ -2365,6 +2400,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/distributed/
     - vllm_omni/diffusion/models/flux2/
     - vllm_omni/diffusion/models/sd3/
+    - vllm_omni/diffusion/module_residency.py
     - vllm_omni/diffusion/offloader/
     - vllm_omni/diffusion/quantization/
     - vllm_omni/entrypoints/openai/

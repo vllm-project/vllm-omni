@@ -269,23 +269,24 @@ def _canvas_packed_swallows_trailing_newline(compute_fn: Callable[..., Any]) -> 
     """Probe whether ``_compute_canvas_packed`` absorbs a trailing newline into the image canvas."""
     import torch
 
-    # Sequence: [<im_start>=20, <unk>=0, <im_end>=21, '\n'=24, text=1]
-    input_ids = torch.tensor([[20, 0, 21, 24, 1]], dtype=torch.long)
-    pos2d = torch.arange(5, dtype=torch.long).unsqueeze(0)
-    cu_seqlens = torch.tensor([0, 5], dtype=torch.long)
-    image_bound = torch.tensor([[1, 2]], dtype=torch.long)
-    target_sizes = torch.tensor([[1, 1]], dtype=torch.long)
-    special_ids = {
-        "im_start_id": 20,
-        "im_end_id": 21,
-        "slice_start_id": 22,
-        "slice_end_id": 23,
-        "newline_id": 24,
-    }
-    pos3d = compute_fn(pos2d, cu_seqlens, image_bound, target_sizes, input_ids, special_ids)
-    nl_pos = pos3d[:, 0, 3]
-    text_pos = pos3d[:, 0, 4]
-    return not bool(torch.equal(nl_pos + 1, text_pos))
+    with torch.device("cpu"):
+        # Sequence: [<im_start>=20, <unk>=0, <im_end>=21, '\n'=24, text=1]
+        input_ids = torch.tensor([[20, 0, 21, 24, 1]], dtype=torch.long)
+        pos2d = torch.arange(5, dtype=torch.long).unsqueeze(0)
+        cu_seqlens = torch.tensor([0, 5], dtype=torch.long)
+        image_bound = torch.tensor([[1, 2]], dtype=torch.long)
+        target_sizes = torch.tensor([[1, 1]], dtype=torch.long)
+        special_ids = {
+            "im_start_id": 20,
+            "im_end_id": 21,
+            "slice_start_id": 22,
+            "slice_end_id": 23,
+            "newline_id": 24,
+        }
+        pos3d = compute_fn(pos2d, cu_seqlens, image_bound, target_sizes, input_ids, special_ids)
+        nl_pos = pos3d[:, 0, 3]
+        text_pos = pos3d[:, 0, 4]
+        return not bool(torch.equal(nl_pos + 1, text_pos))
 
 
 def _make_canvas_packed_without_trailing_newline(assign_canvas_span: Callable[..., int]) -> Callable[..., Any]:

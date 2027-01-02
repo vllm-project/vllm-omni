@@ -960,19 +960,38 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
             assert not missing, f"{source} did not select {sorted(missing)} in {lane}"
 
 
-def test_bootstrap_if_injected_by_step_key() -> None:
+@pytest.mark.parametrize(
+    ("bootstrap", "branch", "pull_request", "nightly_only"),
+    [
+        (NPU_BOOTSTRAP_STEPS, "main", "false", True),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0", "false", True),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0-rc1", "false", False),
+        (NPU_BOOTSTRAP_STEPS, "main", "42", False),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0", "42", False),
+        (NPU_BOOTSTRAP_STEPS, "feature", "42", False),
+        (CUDA_BOOTSTRAP_STEPS, "main", "false", False),
+        (CUDA_BOOTSTRAP_STEPS, "release/v0.30.0", "false", False),
+    ],
+)
+def test_bootstrap_if_injected_by_step_key(
+    monkeypatch: pytest.MonkeyPatch, bootstrap: Path, branch: str, pull_request: str, nightly_only: bool
+) -> None:
+    monkeypatch.setenv("BUILDKITE_BRANCH", branch)
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", pull_request)
+    template = _load_bootstrap_steps(bootstrap)
+    image_keys = [step["key"] for step in yaml.safe_load(template)["steps"] if step["key"].startswith("image-build")]
+    assert image_keys
     rendered = _render_bootstrap_pipeline(
-        BOOTSTRAP_STEPS_TEMPLATE,
-        decision=resolve_ci_decision([]),
-        path=Path(".buildkite/npu/bootstrap-upload-steps.yml"),
+        template,
+        decision=resolve_ci_decision(["vllm_omni/engine/example.py"]),
+        path=bootstrap,
     )
-    doc = yaml.safe_load(rendered)
-    by_key = {step["key"]: step for step in doc["steps"]}
-    assert "image-build" in by_key
-    # Unconditional image has no ``if`` (Buildkite rejects YAML bool if: true).
-    assert "if" not in by_key["image-build"]
+    by_key = {step["key"]: step for step in yaml.safe_load(rendered)["steps"]}
     assert isinstance(by_key["upload-ready-pipeline"]["if"], str)
-    assert isinstance(by_key["upload-nightly-pipeline"]["if"], str)
+    nightly = by_key["upload-nightly-pipeline"]["if"]
+    assert isinstance(nightly, str)
+    for key in image_keys:
+        assert by_key[key].get("if") == (nightly if nightly_only else None), key
 
 
 def test_bootstrap_steps_loaded_from_file() -> None:
@@ -1969,3 +1988,31 @@ def test_dockerfile_ci_only_retains_jobs_that_depend_on_it(monkeypatch: pytest.M
         if not any(_commands_are_subsequence(commands, rendered_cmd) for rendered_cmd in rendered_commands)
     ]
     assert not missing
+
+
+def test_module_residency_only_matches_every_legacy_offloader_dependency_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing only vllm_omni/diffusion/module_residency.py must match every offloader group and Ready job."""
+    deps_registry = upload_pipeline._load_source_file_dependencies()
+    legacy_file = ["vllm_omni/diffusion/offloader/module_residency.py"]
+    relocated_file = ["vllm_omni/diffusion/module_residency.py"]
+
+    legacy_groups = {
+        name for name, patterns in deps_registry.items() if upload_pipeline._match_source_file(legacy_file, patterns)
+    }
+    relocated_groups = {
+        name for name, patterns in deps_registry.items() if upload_pipeline._match_source_file(relocated_file, patterns)
+    }
+    assert "diffusion_offloader" in relocated_groups
+    assert legacy_groups <= relocated_groups, sorted(legacy_groups - relocated_groups)
+
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    monkeypatch.setattr("upload_pipeline._plan_automatic_shard", lambda step: step)
+    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    legacy_rendered = _render_test_pipeline(doc, changed_files=legacy_file, pipeline_path=CUDA_READY_YAML)
+    relocated_rendered = _render_test_pipeline(doc, changed_files=relocated_file, pipeline_path=CUDA_READY_YAML)
+    legacy_labels = {step["label"] for step in _leaf_steps(legacy_rendered.get("steps") or [])}
+    relocated_labels = {step["label"] for step in _leaf_steps(relocated_rendered.get("steps") or [])}
+    assert legacy_labels
+    assert legacy_labels <= relocated_labels, sorted(legacy_labels - relocated_labels)
