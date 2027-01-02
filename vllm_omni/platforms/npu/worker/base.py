@@ -24,6 +24,7 @@ class OmniNPUWorkerBase(NPUWorker):
         super().__init__(*args, **kwargs)
 
         self.use_v2_model_runner = True
+        self._isolate_triton_cache_dir()
 
         # Replace vllm-ascend's profiler with OmniProfiler
         profiler_config = self.vllm_config.profiler_config
@@ -37,6 +38,28 @@ class OmniNPUWorkerBase(NPUWorker):
                 worker_name=worker_name,
                 local_rank=self.local_rank,
             )
+
+    def _isolate_triton_cache_dir(self) -> None:
+        from vllm_omni.platforms.npu import _parse_non_negative_int, isolate_npu_triton_cache_dir
+
+        parallel_config = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
+        rank = _parse_non_negative_int(getattr(self, "rank", None))
+        world_size = _parse_non_negative_int(getattr(parallel_config, "world_size", None))
+        world_size_across_dp = _parse_non_negative_int(getattr(parallel_config, "world_size_across_dp", None))
+        dp_rank = _parse_non_negative_int(getattr(parallel_config, "data_parallel_rank", None))
+        if (
+            world_size_across_dp is not None
+            and world_size_across_dp > 1
+            and world_size is not None
+            and world_size >= 1
+            and rank is not None
+            and dp_rank is not None
+        ):
+            rank = dp_rank * world_size + rank
+            world_size = world_size_across_dp
+        elif world_size_across_dp is not None and world_size is None:
+            world_size = world_size_across_dp
+        isolate_npu_triton_cache_dir(rank=rank, world_size=world_size)
 
     def get_stage_post_warmup_memory_stats(self) -> None:
         """NPU workers do not provide the optional CUDA warmup snapshot."""
