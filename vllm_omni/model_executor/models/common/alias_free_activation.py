@@ -32,6 +32,10 @@ logger = init_logger(__name__)
 def kaiser_sinc_filter1d(cutoff: float, half_width: float, kernel_size: int) -> torch.Tensor:
     """Generate a 1-D Kaiser-windowed sinc low-pass filter.
 
+    The filter is created on the default device. ``torch.kaiser_window`` is not
+    supported on NPU / XPU, so there the window is computed on CPU and then
+    moved to that device.
+
     Args:
         cutoff: Normalized cutoff frequency (0 to 0.5).
         half_width: Transition bandwidth.
@@ -53,22 +57,17 @@ def kaiser_sinc_filter1d(cutoff: float, half_width: float, kernel_size: int) -> 
     else:
         beta = 0.0
 
-    # torch.kaiser_window is not supported on NPU / XPU — compute on CPU.
-    if current_omni_platform.is_npu():
-        kaiser_window = torch.kaiser_window(
-            kernel_size, beta=beta, periodic=False, dtype=torch.float32, device="cpu"
-        ).to("npu")
-    elif current_omni_platform.is_xpu():
-        kaiser_window = torch.kaiser_window(
-            kernel_size, beta=beta, periodic=False, dtype=torch.float32, device="cpu"
-        ).to("xpu")
-    else:
-        kaiser_window = torch.kaiser_window(kernel_size, beta=beta, periodic=False, dtype=torch.float32)
-
     if is_even:
         time_indices = torch.arange(-half_size, half_size) + 0.5
     else:
         time_indices = torch.arange(kernel_size) - half_size
+
+    if current_omni_platform.is_npu() or current_omni_platform.is_xpu():
+        kaiser_window = torch.kaiser_window(
+            kernel_size, beta=beta, periodic=False, dtype=torch.float32, device="cpu"
+        ).to(time_indices.device)
+    else:
+        kaiser_window = torch.kaiser_window(kernel_size, beta=beta, periodic=False, dtype=torch.float32)
 
     if cutoff == 0:
         return torch.zeros((1, 1, kernel_size), dtype=torch.float32)
