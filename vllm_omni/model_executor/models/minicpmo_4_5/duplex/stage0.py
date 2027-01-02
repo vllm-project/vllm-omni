@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from PIL import Image
     from torch import nn
 
+    from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioChunk
+
 logger = init_logger(__name__)
 
 _MINICPMO45_SPECIAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.SPECIAL_TOKEN_FIELDS
@@ -2060,6 +2062,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         requests: list[_MiniCPMO45AudioEncodeRequest],
         *,
         streams: tuple[torch.Stream, torch.Stream] | None = None,
+        prepared_chunks: list[StreamingAudioChunk | None] | None = None,
     ) -> list[torch.Tensor | None]:
         """Encode one unit per request (distinct sessions); those the batched encoder takes share one pass."""
         results: list[torch.Tensor | None] = [None] * len(requests)
@@ -2073,6 +2076,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             streams,
             legacy=native_cache and not self._whisper_paged_kv,
             overflow=overflow,
+            prepared_chunks=prepared_chunks,
         )
         if overflow:
             self._encode_ready_audio(overflow, results, self._native_audio_batch, None, legacy=True, overflow=None)
@@ -2099,6 +2103,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         *,
         legacy: bool,
         overflow: list[tuple[int, _MiniCPMO45AudioEncodeRequest]] | None,
+        prepared_chunks: list[StreamingAudioChunk | None] | None = None,
     ) -> None:
         from transformers.cache_utils import EncoderDecoderCache
 
@@ -2116,11 +2121,12 @@ class MiniCPMO45Stage0DuplexRuntime:
                 assert overflow is not None
                 overflow.append((index, request))
                 continue
-            chunk = (
-                self._batched_audio_chunk(request, native_cache=native_cache, legacy=legacy)
-                if encoder is not None
-                else None
-            )
+            if prepared_chunks is not None:
+                chunk = prepared_chunks[index]
+            elif encoder is not None:
+                chunk = self._batched_audio_chunk(request, native_cache=native_cache, legacy=legacy)
+            else:
+                chunk = None
             if chunk is None:
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
             else:

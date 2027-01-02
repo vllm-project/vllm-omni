@@ -69,6 +69,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
     _cache_ref_audio = False
     _last_ref = None
     _silent_prefix = None
+    _cache_mixed_silent_prefix = False
 
     def __init__(self, stage_model, *, model_path: str, device: str, early_cpu_preprocessing: bool = False):
         super().__init__(
@@ -92,6 +93,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             from .silent_prefix import SilentPrefix
 
             self._silent_prefix = SilentPrefix()
+            self._cache_mixed_silent_prefix = getattr(config, "duplex_cache_mixed_silent_prefix", False) is True
 
     def clear_weight_caches(self) -> None:
         self._marker_embeddings.clear()
@@ -104,10 +106,13 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         prefix = self._silent_prefix
         if prefix is None:
             return encode(requests, streams=streams)
-        if len(requests) == 1 and self._batched_audio_encoder() is not None:
-            chunk = self._batched_audio_chunk(requests[0])
-            if chunk is not None:
-                return prefix.encode(requests[0], chunk, lambda: encode(requests, streams=streams))
+        allow_reuse = len(requests) == 1 or self._cache_mixed_silent_prefix
+        if allow_reuse and not self._use_native_audio_cache and self._batched_audio_encoder() is not None:
+            return prefix.encode_batch(
+                requests,
+                self._batched_audio_chunk,
+                lambda rows, chunks: encode(rows, streams=streams, prepared_chunks=chunks),
+            )
         for request in requests:
             prefix.take_cursor(request.state)
         return encode(requests, streams=streams)

@@ -35,18 +35,20 @@ class SilentPrefix:
             state._silent_prefix_cursor = None
         return cursor
 
-    def encode(self, request, chunk, encode):
+    def _signature(self, request, chunk):
         state = request.state
+        cursor = self.take_cursor(state)
+        if chunk is None:
+            return None
         index = state.audio_encoder_chunk_idx
         kv = chunk.cache
-        cursor = self.take_cursor(state)
         if index == 0:
             if kv is not None:
-                return encode()
+                return None
             start = 0
         else:
             if kv is None or not cursor or cursor != (kv, index, kv.length):
-                return encode()
+                return None
             start = kv.length
         x = chunk.features
         if (
@@ -56,31 +58,59 @@ class SilentPrefix:
             or x.shape not in ((1, 80, 102), (1, 80, 104))
             or not (x == -1.5).all().item()
         ):
-            return encode()
-        signature = (start, x.shape, chunk.feature_length, chunk.prefix_extra_frames, chunk.suffix_extra_frames)
-        if index < len(self.units):
-            unit = self.units[index]
-            if unit.signature != signature:
-                return encode()
-            if kv is None:
-                kv = replace(unit.template)
-            end = start + unit.kv.shape[2]
-            kv.reserve(end, device=unit.kv.device, dtype=unit.kv.dtype)
-            kv.commit(start, unit.kv)
-            kv.length = end
-            state.audio_past_key_values = kv
-            outputs = [unit.embedding.clone()]
-        else:
-            outputs = encode()
-            kv = state.audio_past_key_values
-            if (
-                index != len(self.units)
-                or outputs[0] is None
-                or not isinstance(kv, StreamingAudioKVCache)
-                or kv.length != start + 50
-            ):
-                return outputs
+            return None
+        return (start, x.shape, chunk.feature_length, chunk.prefix_extra_frames, chunk.suffix_extra_frames)
+
+    def _restore(self, state, chunk, signature):
+        index = state.audio_encoder_chunk_idx
+        if index >= len(self.units) or self.units[index].signature != signature:
+            return None
+        unit = self.units[index]
+        kv = chunk.cache if chunk.cache is not None else replace(unit.template)
+        start = signature[0]
+        end = start + unit.kv.shape[2]
+        kv.reserve(end, device=unit.kv.device, dtype=unit.kv.dtype)
+        kv.commit(start, unit.kv)
+        kv.length = end
+        state.audio_past_key_values = kv
+        state._silent_prefix_cursor = (kv, index + 1, end)
+        return unit.embedding.clone()
+
+    def _record(self, state, signature, embedding):
+        index = state.audio_encoder_chunk_idx
+        kv = state.audio_past_key_values
+        start = signature[0]
+        if not isinstance(kv, StreamingAudioKVCache) or kv.length != start + 50:
+            return
+        if index == len(self.units):
             rows = kv.history(kv.length)[:, :, start:].clone(memory_format=torch.contiguous_format)
-            self.units.append(_Unit(signature, replace(kv), rows, outputs[0].clone()))
-        state._silent_prefix_cursor = (kv, index + 1, kv.length)
+            self.units.append(_Unit(signature, replace(kv), rows, embedding.clone()))
+        if index < len(self.units) and self.units[index].signature == signature:
+            state._silent_prefix_cursor = (kv, index + 1, kv.length)
+
+    def encode_batch(self, requests, get_chunk, encode):
+        """Encode all misses together and scatter them back into the original row order."""
+        if all(
+            getattr(req.state, "audio_encoder_chunk_idx", 0)
+            and getattr(req.state, "_silent_prefix_cursor", None) is None
+            for req in requests
+        ):
+            return encode(requests, None)
+        outputs: list[torch.Tensor | None] = [None] * len(requests)
+        misses = []
+        chunks = []
+        for row, request in enumerate(requests):
+            chunk = get_chunk(request)
+            signature = self._signature(request, chunk)
+            if signature is not None:
+                outputs[row] = self._restore(request.state, chunk, signature)
+            if outputs[row] is None:
+                misses.append((row, request, signature))
+                chunks.append(chunk)
+        if misses:
+            embeddings = encode([request for _, request, _ in misses], chunks)
+            for (row, request, signature), embedding in zip(misses, embeddings, strict=True):
+                outputs[row] = embedding
+                if signature is not None and embedding is not None:
+                    self._record(request.state, signature, embedding)
         return outputs
