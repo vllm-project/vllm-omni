@@ -63,6 +63,7 @@ from vllm_omni.transformers_utils.configs.ming_flash_omni import (
 
 from .ming_flash_omni_thinker import (
     MingFlashOmniThinkerDummyInputsBuilder,
+    MingFlashOmniThinkerForConditionalGeneration,
     MingFlashOmniThinkerMultiModalProcessor,
     MingFlashOmniThinkerProcessingInfo,
 )
@@ -86,6 +87,10 @@ class MingFlashOmniForConditionalGeneration(
 
     supports_multimodal = True
     requires_raw_input_tokens: bool = True
+
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        return MingFlashOmniThinkerForConditionalGeneration.get_placeholder_str(modality, i)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
