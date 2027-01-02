@@ -192,21 +192,32 @@ The Thinker's worker doesn't make this decision. It attempts to publish a payloa
 finish marker for each request with a later final stage that finishes or is aborted,
 because its token count can differ from the output processor's: it can lag behind at an
 abort, and it keeps a token that the scheduler drops when it resets a running request. No
-stage reads what was published for a skipped reply. The orchestrator asks each stage to
-release the request's resources, and `SharedMemoryConnector` then unlinks the unread entry.
-This is best effort: the release call can time out. Other connectors don't get that release,
-so an unread entry can affect later requests. Examples:
+stage reads what was published for a skipped reply, so the entry has to be reclaimed.
 
-- `NixlConnector` keeps the entry's tensors and registrations until its lease
-  expires, 3600 seconds by default (`lease_seconds` in the connector config, or
-  `VLLM_OMNI_NIXL_LEASE_S`).
-- `MooncakeTransferEngineConnector`, `MoriTransferEngineConnector` and
-  `YuanrongTransferEngineConnector` keep the entry in a fixed-size buffer pool, and a
-  put that needs a pool buffer fails while the pool is full. After 300 seconds the entry
-  becomes eligible for a periodic cleanup. On Mooncake that age is `buffer_ttl_seconds`,
-  and a value of 0 or less turns the cleanup off.
+When the request ends, the orchestrator asks each stage to release its resources.
+[`release_shm_resources`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/worker/omni_data_plane.py)
+then reclaims the request's unread entries on every connector that has `cleanup_prefix`,
+not only on shared memory:
 
-[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks the NIXL case.
+- `SharedMemoryConnector` unlinks the segments.
+- `NixlConnector` drops the tensors and registrations that no receiver has claimed.
+- `MooncakeTransferEngineConnector` returns the buffers that no receiver has started to
+  pull to its pool.
+
+This is best effort: the release call can fail or time out, and it isn't retried. An entry
+that it misses stays until a fallback:
+
+- `SharedMemoryConnector` unlinks it when the connector closes.
+- `NixlConnector` drops it when its lease expires, after 3600 seconds by default
+  (`lease_seconds` in the connector config, or `VLLM_OMNI_NIXL_LEASE_S`).
+- `MooncakeTransferEngineConnector` has a periodic cleanup for entries older than
+  `buffer_ttl_seconds`, 300 by default. A value of 0 or less turns it off.
+
+`MoriTransferEngineConnector` and `YuanrongTransferEngineConnector` don't have
+`cleanup_prefix`, so every unread entry stays until it is 300 seconds old and the periodic
+cleanup runs. These two and Mooncake Transfer Engine use a fixed-size buffer pool, and a
+put that needs a pool buffer fails while the pool is full, so entries that stay can affect
+later requests.
 
 The source reply is complete at this point, as it is for a text-only request.
 If a stop string ended it at the first token and the engine finishes or fails it in
@@ -304,14 +315,12 @@ Thinker's deployment sampling defaults; the shipped configs don't set one.
 
 Nothing reads an entry that the worker published for a skipped stage: the terminal
 entry, or the full payload if the engine finished first.
-`SharedMemoryConnector` unlinks such entries on a best-effort basis when the
-request is released. Other connectors don't get that release, as for a
-[source reply with no next-stage input](#source-reply-with-no-next-stage-input), and
-[#13079](https://github.com/vllm-project/vllm-omni/issues/13079) tracks the NIXL case.
+How it is reclaimed depends on the connector, see
+[Source reply with no next-stage input](#source-reply-with-no-next-stage-input).
 
 When the engine finished first, a next stage that ran would have read the full
-payload and let the connector free it. Skipping that stage leaves the payload to the
-cleanup above, if there is one. In a `/v1/run` call the stage returns its payload with its output instead
+payload and let the connector free it. Skipping that stage leaves the payload to that
+cleanup. In a `/v1/run` call the stage returns its payload with its output instead
 of sending it through the connector.
 
 Functions without the declaration run as usual. For example, Covo-Audio
