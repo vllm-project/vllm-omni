@@ -1157,29 +1157,34 @@ def _validate_minimax_h3_image_payload(
         )
 
 
+def _validate_magi2_reference_file_counts(request: VideoGenerationRequest, uploads: list[UploadFile]) -> None:
+    from vllm_omni.diffusion.models.magi2 import references
+
+    kinds = [_uploaded_media_kind(upload) for upload in uploads]
+    images = kinds.count("image") + len(_reference_list(request.image_reference))
+    videos = kinds.count("video") + len(_reference_list(request.video_reference))
+    audios = kinds.count("audio") + len(_reference_list(request.audio_reference))
+    for kind, count, limit in (
+        ("image", images, references.MAX_REFERENCE_IMAGES + 1),
+        ("video", videos, references.MAX_REFERENCE_VIDEOS),
+        ("audio", audios, references.MAX_REFERENCE_AUDIOS + videos),
+    ):
+        if count > limit:
+            raise HTTPException(400, detail=f"MAGI-2 accepts at most {limit} {kind} files for this request.")
+
+
 async def _persist_uploaded_media_references(
     uploads: list[UploadFile],
     resources: VideoRequestResources,
     *,
     proxy_video: bool = False,
 ) -> tuple[list[Image.Image], list[str], list[str]]:
-    """Persist a mixed MiniMax H3 multipart reference list.
-
-    Images are decoded in memory; videos and audio remain files because H3's
-    reference encoders need the original container streams (including video
-    soundtracks).
-    """
     images: list[Image.Image] = []
     videos: list[str] = []
     audios: list[str] = []
     if proxy_video and sorted(_uploaded_media_kind(upload) for upload in uploads) != ["image", "video"]:
         raise HTTPException(400, detail="Proxy video rendering requires one reference image and one proxy video.")
     video_suffixes = MINIMAX_H3_REFERENCE_VIDEO_SUFFIXES | ({".mkv"} if proxy_video else set())
-    if len(uploads) > MINIMAX_H3_MAX_REFERENCE_COUNT:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"MiniMax H3 accepts at most {MINIMAX_H3_MAX_REFERENCE_COUNT} total references.",
-        )
     for upload in uploads:
         kind = _uploaded_media_kind(upload)
         payload = await _read_upload_limited(upload, max_bytes=_minimax_h3_upload_limit(upload))
@@ -1527,7 +1532,9 @@ async def _parse_video_form(
                 detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
             )
 
-    metadata = handler._resolve_diffusion_metadata()[1] if isinstance(handler, OmniOpenAIServingVideo) else ()
+    od_config, metadata = (
+        handler._resolve_diffusion_metadata() if isinstance(handler, OmniOpenAIServingVideo) else (None, ())
+    )
     image_only = next((m for m in metadata if m.image_only_references), None)
     if image_only is not None:
         if request.video_reference is not None or request.audio_reference is not None or input_references:
@@ -1634,6 +1641,18 @@ async def _parse_video_form(
                     raise HTTPException(400, detail="Omit num_frames or match the proxy video frame count.")
                 handler.set_stage_configs_if_missing(stage_configs)
         supports_mixed_reference_inputs = handler.supports_mixed_reference_inputs
+        if supports_mixed_reference_inputs and not proxy_video:
+            if (
+                not h3_control
+                and od_config is not None
+                and "Magi2VideoPipeline" in handler._get_model_architectures(od_config)
+            ):
+                uploads = [input_reference] if input_reference is not None else input_references
+                _validate_magi2_reference_file_counts(request, uploads)
+            elif len(input_references) > MINIMAX_H3_MAX_REFERENCE_COUNT:
+                raise HTTPException(
+                    400, detail=f"MiniMax H3 accepts at most {MINIMAX_H3_MAX_REFERENCE_COUNT} total references."
+                )
         if input_reference is not None:
             input_reference_bytes = await _read_upload_limited(
                 input_reference,

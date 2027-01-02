@@ -77,8 +77,8 @@ Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
 | `source_reference` | file | null | H3 inpainting source video, up to 512 MiB; requires `mask_reference` |
 | `mask_reference` | file | null | H3 static mask image or temporal mask video, up to 512 MiB; white means regenerate |
 | `control_type` | string | null | Cosmos3: `edge`, `blur`, `depth`, `seg`, `wsm`; H3: `canny`, `depth`, `hed`, `mlsd`, `pose`, `inpaint`. See model-specific requirements below |
-| `image_reference` | string | null | JSON-encoded reference image payload; do not combine with `input_reference` or `video_reference` |
-| `video_reference` | string | null | JSON-encoded reference video payload; do not combine with `input_reference` or `image_reference` |
+| `image_reference` | string | null | JSON-encoded reference image payload. Do not combine with `input_reference` or `input_references`. |
+| `video_reference` | string | null | JSON-encoded reference video payload. Do not combine with `input_reference` or `input_references`. |
 | `audio_reference` | string | null | JSON-encoded audio reference for speech-to-video: `{"audio_url": "..."}` — supports HTTP(s) URLs or base64 data URLs |
 | `source_video` | file | null | Source for MiniMax H3 or MAGI-2 latent editing, or H3 IC refinement (`.mp4` or `.mov`, up to 512 MiB) |
 | `output_size` | string | 2560x1440 | [Regenerate IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) delivery dimensions. Use `size` for the input canvas. |
@@ -195,8 +195,9 @@ curl -s http://localhost:8091/v1/videos \
 ```
 
 You can also pass a JSON-safe video URL or `data:video/...;base64,...` payload
-through `video_reference`. Do not send `video_reference` together with
-`input_reference` or `image_reference`.
+through `video_reference`. Models that support mixed references can also
+accept `image_reference` in the same request. Omit `input_reference` and
+`input_references` when using either URL field.
 
 ```bash
 curl -s http://localhost:8091/v1/videos \
@@ -479,6 +480,22 @@ magi2_video heron.mp4 \
 This request returns 125 frames and 44.1 kHz stereo audio. At 25 fps, the
 same duration gives 249 decoded frames plus one copy of the last frame.
 At 12.5 fps, the model omits the extra copy.
+
+### MAGI-2 Base reference inputs
+
+Both `/v1/videos` and `/v1/videos/sync` use the same
+[MAGI-2 reference counts](gh-file:recipes/SandAI/MAGI-2/MAGI-2-requests.md#file-limits)
+for repeated `input_references` uploads and URL fields. You can combine
+`image_reference`, `video_reference` and `audio_reference` in one request.
+For video uploads, use `input_references` even for a single clip to preserve
+the original file. If you also supply `audio_reference`, its entries follow
+the uploaded audio files when indexing `reference_groups`.
+
+A locked first frame is separate from the 50 reference images. Audio paired
+with a video in `reference_groups` does not count toward the 10 standalone
+audio clips. The model checks the final groups and the durations of
+reference videos and standalone audio. For asynchronous requests, poll
+the job for errors even if the upload succeeds.
 
 ### MAGI-2 local editing (experimental)
 
