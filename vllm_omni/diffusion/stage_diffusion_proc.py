@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import msgspec
 import zmq
@@ -59,6 +59,29 @@ logger = init_logger(__name__)
 
 
 _SIGNAL_EXIT_BASE = 128
+_T = TypeVar("_T")
+
+
+@contextlib.asynccontextmanager
+async def _closing_stream(stream: AsyncGenerator[_T, None]) -> AsyncGenerator[AsyncGenerator[_T, None], None]:
+    """Close an async generator on exit without replacing an active error or cancellation."""
+    active_exc: BaseException | None = None
+    try:
+        yield stream
+    except GeneratorExit:
+        raise
+    except BaseException as exc:
+        active_exc = exc
+        raise
+    finally:
+        try:
+            await stream.aclose()
+        except Exception as close_error:
+            if active_exc is not None:
+                raise active_exc from close_error
+            raise
+        finally:
+            active_exc = None
 
 
 def _signal_exit_code(signum: int) -> int:
@@ -198,15 +221,17 @@ class StageDiffusionProc:
 
         # Non-streaming callers share the streaming engine path but only
         # return the final output.
+        assert self._engine is not None
         result = None
-        async for results in self._engine.step_streaming(request):
-            output = results[0]
-            if is_diffusion_request_started_output(output) and on_request_started is not None:
-                if not output.request_id:
-                    output.request_id = request_id
-                await on_request_started(output)
-                continue
-            result = output
+        async with _closing_stream(self._engine.step_streaming(request)) as stream:
+            async for results in stream:
+                output = results[0]
+                if is_diffusion_request_started_output(output) and on_request_started is not None:
+                    if not output.request_id:
+                        output.request_id = request_id
+                    await on_request_started(output)
+                    continue
+                result = output
         if result is None:
             raise RuntimeError("Diffusion execution finished without output.")
         if not result.request_id:
@@ -234,11 +259,15 @@ class StageDiffusionProc:
             payload_sender_info=payload_sender_info,
         )
 
-        async for results in self._engine.step_streaming(request):  # pyright: ignore[reportOptionalMemberAccess]
-            result = results[0]
-            if not result.request_id:
-                result.request_id = request_id
-            yield result
+        assert self._engine is not None
+        async with _closing_stream(
+            self._engine.step_streaming(request)  # pyright: ignore[reportOptionalMemberAccess]
+        ) as stream:
+            async for results in stream:
+                result = results[0]
+                if not result.request_id:
+                    result.request_id = request_id
+                yield result
 
     # ------------------------------------------------------------------
     # Collective RPC dispatch
@@ -290,8 +319,8 @@ class StageDiffusionProc:
                     pass
                 raise
 
+        assert self._engine is not None
         if method == "profile":
-            assert self._engine is not None
             is_start = args[0] if args else True
             profile_prefix = args[1] if len(args) > 1 else None
             return await run_executor(partial(self._engine.profile, is_start, profile_prefix, **(kwargs or {})))
@@ -473,15 +502,18 @@ class StageDiffusionProc:
                     )
                     await response_socket.send(encoder.encode({"type": "result", "output": result}))
                 else:
-                    async for result in self._process_streaming_request(
-                        request_id,
-                        prompt,
-                        sampling_params_dict,
-                        kv_sender_info=kv_sender_info,
-                        kv_transfer_params=kv_transfer_params,
-                        payload_sender_info=payload_sender_info,
-                    ):
-                        await response_socket.send(encoder.encode({"type": "result", "output": result}))
+                    async with _closing_stream(
+                        self._process_streaming_request(
+                            request_id,
+                            prompt,
+                            sampling_params_dict,
+                            kv_sender_info=kv_sender_info,
+                            kv_transfer_params=kv_transfer_params,
+                            payload_sender_info=payload_sender_info,
+                        )
+                    ) as stream:
+                        async for result in stream:
+                            await response_socket.send(encoder.encode({"type": "result", "output": result}))
             except DiffusionRequestAbortedError as e:
                 logger.info(
                     "request_id: %s aborted: %s",
@@ -613,6 +645,7 @@ class StageDiffusionProc:
                     tasks[request_id] = task
 
                 elif msg_type == "abort":
+                    assert self._engine is not None
                     for rid in msg.get("request_ids", []):
                         # Let the request task consume the terminal abort
                         # output so it can publish the scheduler snapshot.

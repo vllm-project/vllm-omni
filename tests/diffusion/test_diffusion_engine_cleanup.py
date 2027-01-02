@@ -475,6 +475,134 @@ async def test_nonterminal_failure_releases_stream_before_error_delivery(mocker)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["aclose", "cancelled"])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_step_streaming_early_exit_closes_inner_stream(signal: str, close_fails: bool) -> None:
+    engine = _make_engine()
+    request = _make_request(f"early-{signal}-{close_fails}")
+    queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    close_error = RuntimeError("close failed")
+    formatted = SimpleNamespace(metrics={})
+    engine._check_and_start_background_loop = AsyncMock()
+    engine.postprocess_output = Mock(return_value=[formatted])
+
+    def admit(req):
+        engine._out_streams[req.request_id] = queue
+        engine._unclaimed_async_outputs[queue] = {"aid-early"}
+        queue.put_nowait(DiffusionOutput(finished=False))
+        return req.request_id
+
+    engine._add_prepared_request = Mock(side_effect=admit)
+    if close_fails:
+        engine.executor.drop_output.side_effect = close_error
+    stream = engine.step_streaming(request)
+    assert await anext(stream) == [formatted]
+
+    if signal == "aclose":
+        if close_fails:
+            with pytest.raises(RuntimeError, match="close failed") as caught:
+                await stream.aclose()
+            assert caught.value is close_error
+            assert caught.value.__cause__ is None
+        else:
+            assert await stream.aclose() is None
+    else:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await stream.athrow(asyncio.CancelledError())
+        assert caught.value.__cause__ is (close_error if close_fails else None)
+
+    engine.executor.drop_output.assert_called_once_with("aid-early")
+    assert request.request_id not in engine._out_streams
+    assert not engine._unclaimed_async_outputs
+    assert engine.abort_queue.get_nowait() == request.request_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["aclose", "cancelled"])
+@pytest.mark.parametrize("fail_on_call", [1, 2])
+async def test_step_streaming_early_exit_drops_all_unclaimed_outputs_after_failure(
+    signal: str, fail_on_call: int
+) -> None:
+    engine = _make_engine()
+    request = _make_request(f"early-all-{signal}-{fail_on_call}")
+    output_queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    first_error = RuntimeError("drop failed")
+    attempted: list[str] = []
+    formatted = SimpleNamespace(metrics={})
+    engine._check_and_start_background_loop = AsyncMock()
+    engine.postprocess_output = Mock(return_value=[formatted])
+
+    def admit(req: OmniDiffusionRequest) -> str:
+        engine._out_streams[req.request_id] = output_queue
+        engine._unclaimed_async_outputs[output_queue] = {"aid-1", "aid-2", "aid-3"}
+        output_queue.put_nowait(DiffusionOutput(finished=False))
+        return req.request_id
+
+    def drop_output(async_output_id: str) -> None:
+        attempted.append(async_output_id)
+        if len(attempted) == fail_on_call:
+            raise first_error
+        if fail_on_call == 1 and len(attempted) == 3:
+            raise RuntimeError("later drop failed")
+
+    engine._add_prepared_request = Mock(side_effect=admit)
+    engine.executor.drop_output.side_effect = drop_output
+    stream = engine.step_streaming(request)
+    assert await anext(stream) == [formatted]
+
+    if signal == "aclose":
+        with pytest.raises(RuntimeError) as caught:
+            await stream.aclose()
+        assert caught.value is first_error
+        assert caught.value.__cause__ is None
+    else:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await stream.athrow(asyncio.CancelledError())
+        assert caught.value.__cause__ is first_error
+
+    assert len(attempted) == 3
+    assert set(attempted) == {"aid-1", "aid-2", "aid-3"}
+    assert request.request_id not in engine._out_streams
+    assert not engine._unclaimed_async_outputs
+    assert engine.abort_queue.get_nowait() == request.request_id
+
+
+@pytest.mark.asyncio
+async def test_step_streaming_wait_cancellation_preserves_cancelled_error_on_drop_failure() -> None:
+    engine = _make_engine()
+    request = _make_request("wait-cancel-drop-fail")
+    waiting = asyncio.Event()
+
+    class _SignalingQueue(asyncio.Queue[DiffusionOutput]):
+        async def get(self) -> DiffusionOutput:
+            waiting.set()
+            return await super().get()
+
+    output_queue: asyncio.Queue[DiffusionOutput] = _SignalingQueue()
+    close_error = RuntimeError("drop failed")
+    engine._check_and_start_background_loop = AsyncMock()
+
+    def admit(req: OmniDiffusionRequest) -> str:
+        engine._out_streams[req.request_id] = output_queue
+        engine._unclaimed_async_outputs[output_queue] = {"aid-wait"}
+        return req.request_id
+
+    engine._add_prepared_request = Mock(side_effect=admit)
+    engine.executor.drop_output.side_effect = close_error
+    stream = engine.step_streaming(request)
+    wait_task = asyncio.create_task(anext(stream))
+    await asyncio.wait_for(waiting.wait(), 1)
+    wait_task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await wait_task
+    assert caught.value.__cause__ is close_error
+    engine.executor.drop_output.assert_called_once_with("aid-wait")
+    assert request.request_id not in engine._out_streams
+    assert not engine._unclaimed_async_outputs
+    assert engine.abort_queue.get_nowait() == request.request_id
+
+
+@pytest.mark.asyncio
 async def test_real_stream_records_output_wait_and_excludes_it_from_execution() -> None:
     engine = _make_engine()
     engine.main_loop = None

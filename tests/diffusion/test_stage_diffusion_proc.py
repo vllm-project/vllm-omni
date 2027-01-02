@@ -2,19 +2,28 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
+import queue
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
 import vllm_omni.diffusion.stage_diffusion_proc as stage_diffusion_proc
 import vllm_omni.plugins as omni_plugins
-from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from vllm_omni.diffusion.data import (
+    DIFFUSION_REQUEST_LIFECYCLE_KEY,
+    DIFFUSION_REQUEST_STARTED,
+    DiffusionOutput,
+    OmniDiffusionConfig,
+)
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.sched import RequestScheduler
 from vllm_omni.diffusion.stage_diffusion_proc import StageDiffusionProc
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -32,6 +41,51 @@ BASE_HEIGHT = 512
 BASE_WIDTH = 512
 BASE_INFER_STEPS = 10
 DELAY_BASE = 0.01
+
+
+def _make_cleanup_engine() -> DiffusionEngine:
+    engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine._request_chunk_states = {}
+    engine.od_config = SimpleNamespace(distributed_executor_backend=None)
+    engine.scheduler = RequestScheduler()
+    engine.scheduler.initialize(OmniDiffusionConfig(diffusion_attention_schedule=None))
+    engine.execution_mode = DiffusionExecutionMode.REQUEST_BATCH
+    engine.executor = SimpleNamespace(
+        collective_rpc=Mock(),
+        drop_output=Mock(),
+        shutdown=Mock(),
+        wait_output_ready=Mock(),
+        is_dead=False,
+        register_failure_callback=Mock(),
+    )
+    engine._rpc_lock = threading.RLock()
+    engine._cv = threading.Condition(engine._rpc_lock)
+    engine._out_streams = {}
+    engine._unclaimed_async_outputs = {}
+    engine._shutdown_output_futures = {}
+    engine._closed = False
+    engine._shutting_down = False
+    engine._shutdown_complete = False
+    engine.abort_queue = queue.Queue()
+    engine._loop_started = False
+    engine.stop_event = None
+    engine.worker_thread = None
+    engine._check_and_start_background_loop = AsyncMock()
+    return engine
+
+
+def _admit_nonterminal_output(
+    engine: DiffusionEngine,
+    request: OmniDiffusionRequest,
+    output_id: str,
+    *,
+    request_started: bool = False,
+) -> str:
+    output_queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    engine._out_streams[request.request_id] = output_queue
+    engine._unclaimed_async_outputs[output_queue] = {output_id}
+    output_queue.put_nowait(DiffusionOutput(finished=False, request_started=request_started))
+    return request.request_id
 
 
 @pytest.mark.asyncio
@@ -262,6 +316,147 @@ async def test_proc_non_streaming_forwards_lifecycle_before_final_output():
     assert lifecycle.request_id == "req-lifecycle"
     assert result is final
     assert result.request_id == "req-lifecycle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["error", "cancelled"])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_proc_streaming_send_exit_closes_engine_stream(proc_control_loop, signal, close_fails):
+    proc, submit, outgoing, request_socket, response_socket, _context = proc_control_loop
+    engine = _make_cleanup_engine()
+    proc._engine = engine
+    proc._od_config = SimpleNamespace(streaming_output=True)
+    request_id = f"stream-send-{signal}"
+    engine._add_prepared_request = Mock(
+        side_effect=lambda request: _admit_nonterminal_output(engine, request, "aid-stream-send")
+    )
+    cleanup = asyncio.Event()
+    close_error = RuntimeError("drop failed")
+
+    def drop_output(_output_id: str) -> None:
+        cleanup.set()
+        if close_fails:
+            raise close_error
+
+    engine.executor.drop_output.side_effect = drop_output
+    send_started = asyncio.Event()
+    allow_error = asyncio.Event()
+    send_finished = asyncio.Event()
+    send_calls = 0
+    decoder = stage_diffusion_proc.OmniMsgpackDecoder()
+
+    async def send(payload: bytes) -> None:
+        nonlocal send_calls
+        send_calls += 1
+        send_started.set()
+        if signal == "error" and send_calls == 1:
+            await allow_error.wait()
+            raise RuntimeError("send failed")
+        if signal == "cancelled" and send_calls == 1:
+            await asyncio.Future()
+        await outgoing.put(payload if payload == StageDiffusionProc.DIFFUSION_PROC_DEAD else decoder.decode(payload))
+        send_finished.set()
+
+    response_socket.send = AsyncMock(side_effect=send)
+    loop_task = asyncio.create_task(proc.run_loop("request", "response"))
+    dispatch_task: asyncio.Task[None] | None = None
+    try:
+        submit(
+            {
+                "type": "add_request",
+                "request_id": request_id,
+                "prompt": "prompt",
+                "sampling_params": asdict(OmniDiffusionSamplingParams()),
+            }
+        )
+        await asyncio.wait_for(send_started.wait(), 1)
+        assert proc._active_tasks is not None
+        dispatch_task = proc._active_tasks[request_id]
+        assert dispatch_task is not None
+        if signal == "cancelled":
+            dispatch_task.cancel()
+        else:
+            allow_error.set()
+        await asyncio.wait_for(cleanup.wait(), 1)
+        if signal == "error":
+            await asyncio.wait_for(send_finished.wait(), 1)
+            assert send_calls == 2
+            message = await asyncio.wait_for(outgoing.get(), 1)
+            assert isinstance(message, dict)
+            assert message["type"] == "error"
+            assert message["error"] == "send failed"
+            assert dispatch_task is not None
+            await asyncio.wait_for(dispatch_task, 1)
+        else:
+            assert dispatch_task is not None
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await dispatch_task
+            assert caught.value.__cause__ is (close_error if close_fails else None)
+            assert send_calls == 1
+            assert outgoing.empty()
+
+        assert request_id not in engine._out_streams
+        assert not engine._unclaimed_async_outputs
+        engine.executor.drop_output.assert_called_once_with("aid-stream-send")
+        assert engine.abort_queue.get_nowait() == request_id
+
+        submit({"type": "shutdown"})
+        await asyncio.wait_for(loop_task, 1)
+    finally:
+        if not loop_task.done():
+            loop_task.cancel()
+        await asyncio.gather(loop_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["error", "cancelled"])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_proc_lifecycle_callback_exit_closes_engine_stream(signal, close_fails):
+    engine = _make_cleanup_engine()
+    proc = object.__new__(StageDiffusionProc)
+    proc._engine = engine
+    request_id = f"lifecycle-callback-{signal}"
+    engine._add_prepared_request = Mock(
+        side_effect=lambda request: _admit_nonterminal_output(
+            engine, request, "aid-lifecycle-callback", request_started=True
+        )
+    )
+    close_error = RuntimeError("drop failed")
+    if close_fails:
+        engine.executor.drop_output.side_effect = close_error
+    callback_called = False
+
+    async def on_request_started(_output):
+        nonlocal callback_called
+        callback_called = True
+        if signal == "error":
+            raise RuntimeError("callback failed")
+        raise asyncio.CancelledError
+
+    if signal == "error":
+        with pytest.raises(RuntimeError, match="callback failed") as caught:
+            await proc._process_request(
+                request_id=request_id,
+                prompt="prompt",
+                sampling_params_dict=asdict(OmniDiffusionSamplingParams()),
+                on_request_started=on_request_started,
+            )
+        assert caught.value.__cause__ is (close_error if close_fails else None)
+    else:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await proc._process_request(
+                request_id=request_id,
+                prompt="prompt",
+                sampling_params_dict=asdict(OmniDiffusionSamplingParams()),
+                on_request_started=on_request_started,
+            )
+        assert caught.value.__cause__ is (close_error if close_fails else None)
+
+    assert callback_called
+    assert request_id not in engine._out_streams
+    assert not engine._unclaimed_async_outputs
+    engine.executor.drop_output.assert_called_once_with("aid-lifecycle-callback")
+    assert engine.abort_queue.get_nowait() == request_id
 
 
 @pytest.mark.asyncio

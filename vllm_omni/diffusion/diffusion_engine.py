@@ -575,64 +575,76 @@ class DiffusionEngine:
         generator = self.get_output_stream(request_id)
         log_execution = getattr(getattr(self, "od_config", None), "enable_execution_summary", False) is True
         num_streamed_frames = 0
-        async for output in generator:
-            output_ready_wait_time = output.output_ready_wait_time
-            # The stream now materializes async outputs before yielding. Keep
-            # that wait separate from execution time in the timing breakdown.
-            exec_total_time = time.perf_counter() - exec_start_time - output_ready_wait_time
-            postprocess_start_time = time.perf_counter()
-            scheduler_metrics = diffusion_scheduler_waiting_metrics(getattr(self, "_scheduler_num_waiting_reqs", 0))
-            try:
-                formatted_outputs = self.postprocess_output(request, output)
-            except Exception as exc:
-                # Preserve the latest scheduler snapshot across terminal
-                # abort/error paths, which do not produce formatted outputs.
-                setattr(exc, "diffusion_metrics", scheduler_metrics)
+        active_exc: BaseException | None = None
+        try:
+            async for output in generator:
+                output_ready_wait_time = output.output_ready_wait_time
+                # The stream now materializes async outputs before yielding. Keep
+                # that wait separate from execution time in the timing breakdown.
+                exec_total_time = time.perf_counter() - exec_start_time - output_ready_wait_time
+                postprocess_start_time = time.perf_counter()
+                scheduler_metrics = diffusion_scheduler_waiting_metrics(getattr(self, "_scheduler_num_waiting_reqs", 0))
                 try:
-                    await generator.aclose()
-                except Exception as close_error:
-                    raise exc from close_error
-                raise
-            execution = None
-            if log_execution:
-                execution, num_streamed_frames = self._execution_facts(
-                    request, output, formatted_outputs, num_streamed_frames
+                    formatted_outputs = self.postprocess_output(request, output)
+                except Exception as exc:
+                    # Preserve the latest scheduler snapshot across terminal
+                    # abort/error paths, which do not produce formatted outputs.
+                    setattr(exc, "diffusion_metrics", scheduler_metrics)
+                    raise
+                execution = None
+                if log_execution:
+                    execution, num_streamed_frames = self._execution_facts(
+                        request, output, formatted_outputs, num_streamed_frames
+                    )
+                postprocess_time = time.perf_counter() - postprocess_start_time
+                step_total_ms = (time.perf_counter() - diffusion_engine_start_time) * 1000
+                logger.debug(
+                    "DiffusionEngine.step_streaming breakdown: preprocess=%.2f ms, "
+                    "add_req_and_wait=%.2f ms, output_ready_wait=%.2f ms, "
+                    "postprocess=%.2f ms, total=%.2f ms",
+                    preprocess_time * 1000,
+                    exec_total_time * 1000,
+                    output_ready_wait_time * 1000,
+                    postprocess_time * 1000,
+                    step_total_ms,
                 )
-            postprocess_time = time.perf_counter() - postprocess_start_time
-            step_total_ms = (time.perf_counter() - diffusion_engine_start_time) * 1000
-            logger.debug(
-                "DiffusionEngine.step_streaming breakdown: preprocess=%.2f ms, "
-                "add_req_and_wait=%.2f ms, output_ready_wait=%.2f ms, "
-                "postprocess=%.2f ms, total=%.2f ms",
-                preprocess_time * 1000,
-                exec_total_time * 1000,
-                output_ready_wait_time * 1000,
-                postprocess_time * 1000,
-                step_total_ms,
-            )
-            for request_output in formatted_outputs:
-                metrics_update: dict[str, float | dict[str, Any]] = {
-                    "preprocess_time_ms": preprocess_time * 1000,
-                    "diffusion_engine_exec_time_ms": exec_total_time * 1000,
-                    "output_ready_wait_time_ms": output_ready_wait_time * 1000,
-                    "postprocess_time_ms": postprocess_time * 1000,
-                    **scheduler_metrics,
-                }
-                if request.scheduler_queue_wait_ms is not None:
-                    metrics_update[SCHEDULER_QUEUE_WAIT_MS] = request.scheduler_queue_wait_ms
-                vae_decode_ms = extract_diffusion_vae_decode_ms(output)
-                if vae_decode_ms is not None:
-                    metrics_update["vae_decode_time_ms"] = vae_decode_ms
-                forward_ms = extract_diffusion_denoise_ms(output)
-                if forward_ms is not None:
-                    metrics_update["forward_time_ms"] = forward_ms
-                kv_recv_ms = getattr(output, "kv_recv_ms", 0.0)
-                if kv_recv_ms > 0:
-                    metrics_update["kv_recv_time_ms"] = kv_recv_ms
-                if execution is not None:
-                    metrics_update[EXECUTION_METRICS_KEY] = execution
-                request_output.metrics.update(metrics_update)
-            yield formatted_outputs
+                for request_output in formatted_outputs:
+                    metrics_update: dict[str, float | dict[str, Any]] = {
+                        "preprocess_time_ms": preprocess_time * 1000,
+                        "diffusion_engine_exec_time_ms": exec_total_time * 1000,
+                        "output_ready_wait_time_ms": output_ready_wait_time * 1000,
+                        "postprocess_time_ms": postprocess_time * 1000,
+                        **scheduler_metrics,
+                    }
+                    if request.scheduler_queue_wait_ms is not None:
+                        metrics_update[SCHEDULER_QUEUE_WAIT_MS] = request.scheduler_queue_wait_ms
+                    vae_decode_ms = extract_diffusion_vae_decode_ms(output)
+                    if vae_decode_ms is not None:
+                        metrics_update["vae_decode_time_ms"] = vae_decode_ms
+                    forward_ms = extract_diffusion_denoise_ms(output)
+                    if forward_ms is not None:
+                        metrics_update["forward_time_ms"] = forward_ms
+                    kv_recv_ms = getattr(output, "kv_recv_ms", 0.0)
+                    if kv_recv_ms > 0:
+                        metrics_update["kv_recv_time_ms"] = kv_recv_ms
+                    if execution is not None:
+                        metrics_update[EXECUTION_METRICS_KEY] = execution
+                    request_output.metrics.update(metrics_update)
+                yield formatted_outputs
+        except GeneratorExit:
+            raise
+        except BaseException as exc:
+            active_exc = exc
+            raise
+        finally:
+            try:
+                await generator.aclose()
+            except Exception as close_error:
+                if active_exc is not None:
+                    raise active_exc from close_error
+                raise
+            finally:
+                active_exc = None
 
     def _execution_facts(
         self,
@@ -1792,6 +1804,7 @@ class DiffusionEngine:
         self, request_id: str, queue: asyncio.Queue[DiffusionOutput]
     ) -> AsyncGenerator[DiffusionOutput, None]:
         finished = False
+        active_exc: BaseException | None = None
         try:
             while True:
                 output: DiffusionOutput = await queue.get()
@@ -1853,13 +1866,41 @@ class DiffusionEngine:
                     self.release_streaming_output(request_id, output.chunk_index)
                 if output.finished:
                     break
+        except GeneratorExit:
+            raise
         except Exception as e:
+            active_exc = e
             logger.error(f"Wait for response failed: {e}")
             raise
+        except BaseException as exc:
+            active_exc = exc
+            raise
         finally:
-            self._release_output_stream(request_id, queue)
-            if not finished:
-                self.abort(request_id)
+            close_error: BaseException | None = None
+            try:
+                try:
+                    self._release_output_stream(request_id, queue)
+                except BaseException as exc:
+                    close_error = exc
+                finally:
+                    if not finished:
+                        try:
+                            self.abort(request_id)
+                        except Exception:
+                            if close_error is None and active_exc is None:
+                                raise
+                            logger.warning(
+                                "Failed to abort request %s after output stream cleanup failed.",
+                                request_id,
+                                exc_info=True,
+                            )
+                if close_error is not None:
+                    if active_exc is not None:
+                        raise active_exc from close_error
+                    raise close_error
+            finally:
+                active_exc = None
+                close_error = None
 
     def _release_output_stream(self, request_id: str, queue: asyncio.Queue[DiffusionOutput]) -> None:
         with self._cv:
@@ -1867,8 +1908,21 @@ class DiffusionEngine:
                 self._out_streams.pop(request_id, None)
             abandoned_ids = self._unclaimed_async_outputs.pop(queue, set())
             self._shutdown_output_futures.pop(queue, None)
+        first_error: Exception | None = None
         for async_output_id in abandoned_ids:
-            self.executor.drop_output(async_output_id)
+            try:
+                self.executor.drop_output(async_output_id)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    logger.warning(
+                        "Failed to drop abandoned async output %s after an earlier drop failed.",
+                        async_output_id,
+                        exc_info=True,
+                    )
+        if first_error is not None:
+            raise first_error
 
     def async_add_req_and_stream_response(self, request: OmniDiffusionRequest) -> AsyncGenerator[DiffusionOutput, None]:
         request_id = self.add_request(request)
