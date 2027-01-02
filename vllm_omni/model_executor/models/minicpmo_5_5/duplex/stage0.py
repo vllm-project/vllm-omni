@@ -199,11 +199,14 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         if self._camera_lut is None:
             values = torch.arange(256, device="cpu", dtype=torch.float32)
             self._camera_lut = normalize_pixels(values).to(self.device)
-        pixels = frame["pixel_values"][0][0].to(self.device, non_blocking=True)
+        pixels = frame["pixel_values"][0][0]
+        device = self._camera_lut.device
+        if self._camera_graphs is None or "camera_grid" not in frame:
+            pixels = pixels.to(device, non_blocking=True)
         if "camera_grid" in frame:
             rows, cols = frame["camera_grid"]
 
-            filters = resize_filters(pixels, rows * 14, cols * 14)
+            filters = resize_filters(pixels, rows * 14, cols * 14, device=device)
 
             def pack(rgb, *axes):
                 image = resize_rgb(rgb, rows * 14, cols * 14, axes)
@@ -213,7 +216,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             if self._camera_graphs is None:
                 (normalized,) = pack(pixels, *filters)
             else:
-                (normalized,) = self._camera_graphs.run((rows, cols), pack, pixels, *filters)
+                (normalized,) = self._camera_graphs.run_with_upload((rows, cols), pack, device, pixels, *filters)
         else:
             normalized = self._camera_lut[pixels.int()]
         return {"tgt_sizes": frame["tgt_sizes"], "pixel_values": [[normalized]]}

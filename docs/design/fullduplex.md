@@ -2433,7 +2433,7 @@ outputs and requires rechecking long-video recognition for the workload.
 
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
 camera frames in an affinity-aware CPU pool when the three native MRv2 stages
-share one 910B1 device and each stage has one replica. The two CPU pools share a
+share one 910B1 device and each stage has one replica. The two vision CPU pools share a
 budget of up to eight workers, bounded by process CPU affinity and the
 visible Linux cgroup CPU quota.
 The MiniCPM-o plugin authorizes the path after checking the resolved placement.
@@ -2444,13 +2444,45 @@ placement decision for the full local pipeline.
 It matches ready results by session, epoch, append sequence, and frame payload.
 An unfinished prefetch falls back to ordinary frame preparation.
 The frame path qualifies BF16 preprocessing per layout against the checkpoint processor.
-The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
-It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
+A separate pool of up to four workers prepares audio features from a private
+snapshot. The runner accepts a ready result only for matching stream state and
+PCM. Whisper encodes one or two ready units without waiting for another session.
+A weight reload retires vision and paged Whisper graphs that captured the old
+weights. Paged sessions fall back to per-session audio until restart. With paging
+disabled, native audio batching remains available across reloads.
+The bundled NPU profile enables Whisper paging on Stage 0. To opt out, set
+`enable_whisper_paged_kv: false` directly on Stage 0 under `platforms.npu.stages`
+and restart the worker. This keeps native audio batching and skips both the
+Whisper pool and graph capture. Custom stages that omit the field default to
+`false`. Preparation alone does not enable paging.
+
+With paging enabled, ten slots reserve 1,440 MiB
+for BF16 Whisper history before automatic KV sizing. Steady 50-position
+units replay SDPA graphs with separate Q, K and V projections. The admission
+limit remains 16. When slots run out, compatible requests use native pairs.
+Only the active pair copies unexpired history. Unpaired requests run individually.
+
+For common camera sizes the NPU performs bicubic resize and BF16 patch packing.
+The first output per geometry is checked against the CPU path. The 24 by 43
+patch layout can also replay the vision encoder and resampler together.
+Camera frames use Pillow for decoding. RGB JPEG frames reuse the decoded image.
 
 The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
-buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
-overrides, eager execution, custom prefill buckets, and turn deployments keep
-their resolved graph settings.
+buckets of 80, 96, 160, 240, 320 and 400 tokens. It clears the stock seven-token
+ngram configuration unless Stage 0 explicitly overrides `speculative_config` in a custom deploy YAML or on the CLI. Explicit compilation overrides, eager execution, custom
+prefill buckets and turn deployments keep their resolved graph settings.
+
+The Thinker keeps BF16 by default. To opt in to online W8A8, set
+`enable_prefill_w8a8: true` in the NPU Thinker stage's `engine_extras.additional_config`.
+At load time the BF16 Thinker then packs additional INT8 gate/up weights for layers
+9 through 26 (zero-based). This costs about 1.69 GiB per worker in addition to
+graph, vision and audio buffers. Batches with at least 79 rows use dynamic
+activation quantization. Smaller batches keep BF16. No quantized checkpoint is
+needed. Quantization can change generated tokens. Check correction quality and
+first-audio latency as well as Busy RTF before deploying.
+Sampling graphs cover top-k 20, top-p
+0.8 and widths 1 through 8. These graph widths do not limit the 16 sessions.
+The Talker checks fused native decode against ordinary decode before committing.
 
 Entirely zero PCM windows use the guarded log-mel shortcut, with
 nonzero windows still processed by the checkpoint. The Thinker can pass prompt
@@ -3221,7 +3253,18 @@ The BF16 Thinker runs alone on GPU 0 with a memory budget of 0.93.
 The Talker (0.15) shares GPU 1 with two Code2Wav replicas (0.40 each).
 The Thinker relies on vLLM's breakable CUDA graphs (leave
 `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled) and verifies up to 15
-prompt n-gram tokens per step. The replicas receive 50-code chunks, which can delay
+prompt n-gram tokens per step by default. Use
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker_turn` for Stage-0 Turn
+multimodal chat (text, vision, and audio inputs) without Talker/Code2Wav.
+On CUDA, set `VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD=dspark` on either
+`turn` or `thinker_turn` (or pass a Stage-0 `speculative_config` override)
+to verify 15-token blocks from `openbmb/MiniCPM-o-5_5-VL-only-DSpark`
+(`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`) with
+`enable_adaptive_verification: false` so target verification remains
+strictly lossless (`none` disables Stage-0 speculation); `dspark` is
+supported on CUDA in `turn` mode only and raises a startup `ValueError`
+under `duplex` or on non-CUDA platforms.
+The replicas receive 50-code chunks, which can delay
 the first packet at low load. Reference-based routing preserves cache
 locality. Use the TTS template with greedy text decoding. The Talker
 samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT

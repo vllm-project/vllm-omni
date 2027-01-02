@@ -24,7 +24,7 @@ from .distributed_layerwise_backend import (
     remove_distributed_block_hook,
 )
 from .layerwise_backend import LayerWiseOffloadBackend
-from .module_residency import BoundedAllocatorCache, PinnedModuleStager
+from .module_residency import BoundedAllocatorCache, PinnedHostAllocationError, PinnedModuleStager
 from .offload_plan import OffloadPlan, get_offload_plan
 from .plan_resolver import (
     BlockStack,
@@ -70,6 +70,7 @@ __all__ = [
     "SubmoduleOffloadHook",
     "ModelLevelOffloadBackend",
     "BoundedAllocatorCache",
+    "PinnedHostAllocationError",
     "PinnedModuleStager",
     "apply_sequential_offload",
     "has_sequential_offload_hook",

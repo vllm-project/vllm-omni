@@ -82,6 +82,7 @@ FLUX3_MAX_INPUT_IMAGES = 10
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+    "MatrixGame4Pipeline": DiffusionModelMetadata(supports_multimodal_inputs=True, final_output_type="video"),
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
         default_attention_backends=(("npu", "FLASH_ATTN"), (None, "TORCH_SDPA")),

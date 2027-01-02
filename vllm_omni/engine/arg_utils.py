@@ -407,6 +407,7 @@ class OmniEngineArgs(EngineArgs):
     # Engine admission is the single source of truth for per-stage pools of
     # model-owned streaming state (codec, decoder, and similar resources).
     duplex_max_sessions: int = 1
+    enable_whisper_paged_kv: bool = False
     omni_kv_config: dict | None = None
     dit_load_aware_config: dict[str, Any] | None = None
     quantization_config: Any | None = None
@@ -765,6 +766,7 @@ class OmniEngineArgs(EngineArgs):
             supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,
             duplex_max_sessions=self.duplex_max_sessions,
+            enable_whisper_paged_kv=self.enable_whisper_paged_kv,
             model_stage=self.model_stage,
             model_arch=self.model_arch,
             worker_type=self.worker_type,
