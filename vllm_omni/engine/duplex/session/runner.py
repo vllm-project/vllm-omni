@@ -414,6 +414,7 @@ class DuplexSessionRunner:
         if clocked or unit_receipts_enabled(session.config.extra_body):
             clock_options = session.config.extra_body if clocked else None
             self._unit_tracker = InputClock(
+                session_id=session.session_id,
                 receipts_only=not clocked,
                 emit=self._emit_events,
                 plugin=plugin,

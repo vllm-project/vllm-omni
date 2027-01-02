@@ -281,7 +281,7 @@ def test_streamed_bank_only_registers_router():
             Magi2MultiHeadMoE(8192, config, ep_group=Magi2ParallelGroup(None, 2, 0))
 
 
-def test_single_device_does_not_relax_online_flashinfer(monkeypatch):
+def test_only_streamed_nvfp4_requires_single_device(monkeypatch):
     from vllm_omni.diffusion.models.magi2 import weight_loading
     from vllm_omni.diffusion.models.magi2.layers.cuda import flashinfer_moe
 
@@ -302,8 +302,13 @@ def test_single_device_does_not_relax_online_flashinfer(monkeypatch):
     monkeypatch.setattr(platform, "get_device_capability", lambda: SimpleNamespace(major=12, minor=0))
     monkeypatch.setattr(flashinfer_moe, "require_flashinfer", lambda: None)
     weight_loading.validate_flashinfer_moe(config, "nvfp4", streamed=True)
-    with pytest.raises(ValueError, match="Ulysses 8"):
+    for degree in (1, 2, 4, 8):
+        parallel.ulysses_degree = parallel.sequence_parallel_size = degree
         weight_loading.validate_flashinfer_moe(config, "nvfp4")
+        if degree != 1:
+            with pytest.raises(ValueError, match="Ulysses 1"):
+                weight_loading.validate_flashinfer_moe(config, "nvfp4", streamed=True)
+    parallel.ulysses_degree = parallel.sequence_parallel_size = 1
     parallel.use_hsdp = True
     with pytest.raises(ValueError, match="no HSDP"):
         weight_loading.validate_flashinfer_moe(config, "nvfp4", streamed=True)

@@ -265,14 +265,15 @@ def validate_flashinfer_moe(od_config: OmniDiffusionConfig, precision: str = "bf
     parallel = od_config.parallel_config
     if not current_omni_platform.is_cuda() or not od_config.enforce_eager:
         raise ValueError("FlashInfer MAGI-2 requires CUDA with enforce_eager")
-    degree = 1 if streamed else 8
+    if streamed and parallel.ulysses_degree != 1:
+        raise ValueError("Streamed MAGI-2 NVFP4 requires Ulysses 1")
     if (
-        parallel.ulysses_degree != degree
-        or parallel.sequence_parallel_size != degree
+        parallel.ulysses_degree not in (1, 2, 4, 8)
+        or parallel.sequence_parallel_size != parallel.ulysses_degree
         or parallel.tensor_parallel_size != 1
         or parallel.use_hsdp
     ):
-        raise ValueError(f"FlashInfer MAGI-2 requires Ulysses {degree}, TP1 and no HSDP")
+        raise ValueError("FlashInfer MAGI-2 requires Ulysses 1, 2, 4 or 8, TP1 and no HSDP")
     if (
         od_config.dtype != torch.bfloat16
         or od_config.weight_transfer_config is not None
