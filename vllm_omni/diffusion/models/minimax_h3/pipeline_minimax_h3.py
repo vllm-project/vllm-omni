@@ -119,6 +119,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
     check_continuation_conditions,
+    resolve_continuation_clock,
     validate_encoded_frame_limit,
 )
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
@@ -4880,6 +4881,7 @@ class MiniMaxH3Pipeline(
         continuation_pin = resolve_continuation_pin(extra, continuation=continuation)
         continue_return_overlap = resolve_continue_return_overlap(extra)
         continue_into = resolve_continuation_request(extra, CONTINUE_INTO)
+        continuation_clock = resolve_continuation_clock(extra, conditioning.task)
         validate_encoded_frame_limit(extra, conditioning.task, conditioning.num_frames)
         if continuation is not None and (
             conditioning.video_edit_clean_rows is not None or conditioning.audio_edit_clean_rows is not None
@@ -5311,6 +5313,7 @@ class MiniMaxH3Pipeline(
             "continuation": continuation,
             "continuation_pin": continuation_pin,
             "continue_return_overlap": continue_return_overlap,
+            "continuation_clock": continuation_clock,
             "latent_continuation": latent_continuation,
             "latent_suffix": latent_suffix,
             "latent_cache_key": cache_key if isinstance(cache_key, str) else None,
@@ -5854,6 +5857,7 @@ class MiniMaxH3Pipeline(
                     timeline_guides=continuation_uses_timeline_guides(context["task"]),
                     pin=context.get("continuation_pin", "none"),
                     suffix=suffix,
+                    clock=context["continuation_clock"],
                 )
             check_request_cancellation()
             # Continuations stay on the base canvas, so an upscaled clip is cached
@@ -6071,7 +6075,6 @@ class MiniMaxH3Pipeline(
         continuation = context.get("latent_continuation")
         prefix = None if continuation is None else _device_prefix(continuation, self.device)
         if prefix is not None:
-            # One window behind the hidden prefix, on the chain's global clock.
             denoise_kwargs = window_args(
                 denoise_kwargs,
                 ContinuationWindow(
@@ -6082,6 +6085,7 @@ class MiniMaxH3Pipeline(
                 timeline_guide=True,
                 audio_origin=_audio_t(prefix.start_frame),
                 pin=context.get("continuation_pin", "none"),
+                clock=context["continuation_clock"],
             )
         inputs = self._build_denoise_inputs(
             **denoise_kwargs,
