@@ -90,6 +90,7 @@ def _clock(
     sent: list[InputProcessed] = []
     timer = now if now is not None else [0.0]
     clock = InputClock(
+        session_id=SESSION,
         emit=lambda events: sent.extend(e for e in events if isinstance(e, InputProcessed)),
         plugin=plugin if plugin is not None else _plugin(),
         runtime_config=dict,
@@ -1214,7 +1215,14 @@ def test_a_maximum_age_settlement_does_not_restart_the_liveness_window() -> None
 def test_passive_receipts_never_report_an_unfinished_speaking_unit():
     now = 0.0
     events: list[DuplexEvent] = []
-    clock = InputClock(emit=events.extend, plugin=_plugin(), runtime_config=dict, clock=lambda: now, receipts_only=True)
+    clock = InputClock(
+        session_id=SESSION,
+        emit=events.extend,
+        plugin=_plugin(),
+        runtime_config=dict,
+        clock=lambda: now,
+        receipts_only=True,
+    )
     for _ in range(2):
         clock.unit_submitted(clock.new_unit(input_us=1_000_000, epoch=0))
         _progress(clock, stage_id=0)
