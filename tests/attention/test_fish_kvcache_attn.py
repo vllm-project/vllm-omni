@@ -1408,3 +1408,317 @@ def test_fish_kvcache_native_long_op_can_be_captured_by_cuda_graph():
     torch.accelerator.synchronize()
 
     torch.testing.assert_close(out, expected, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.parametrize("seq_len", [1025, 2048])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("batch_size", [1, 3])
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not fish_kvcache_attn.is_available(),
+    reason="Fish kvcache Triton attention is not available",
+)
+def test_fish_kvcache_native_op_64kb_smem_matches_reference(monkeypatch, seq_len, dtype, batch_size):
+    monkeypatch.setattr(fish_kvcache_triton, "get_max_shared_memory_bytes", lambda _gpu=0: 65536)
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    block_size = 16
+    num_q_heads = 4
+    num_kv_heads = 2
+    head_dim = 128
+    max_blocks = (seq_len + block_size - 1) // block_size
+    num_blocks = batch_size * max_blocks + 3
+    scale = head_dim**-0.5
+
+    q = torch.randn((batch_size, num_q_heads, head_dim), device=device, dtype=dtype)
+    k_cache = torch.randn((num_blocks, block_size, num_kv_heads, head_dim), device=device, dtype=dtype)
+    v_cache = torch.randn((num_blocks, block_size, num_kv_heads, head_dim), device=device, dtype=dtype)
+    block_table = torch.empty((batch_size, max_blocks), device=device, dtype=torch.int32)
+    for batch_idx in range(batch_size):
+        pages = torch.arange(batch_idx * max_blocks, (batch_idx + 1) * max_blocks, device=device, dtype=torch.int32)
+        block_table[batch_idx] = torch.flip(pages, dims=[0])
+    seq_lens = torch.full((batch_size,), seq_len, device=device, dtype=torch.int32)
+
+    out = torch.empty_like(q)
+    fish_kvcache_attn.fish_decode_kvcache_attn(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        seq_lens,
+        out,
+        scale=scale,
+        max_seq_len=seq_len,
+    )
+
+    expected = _reference_decode_attention(q, k_cache, v_cache, block_table, seq_lens, scale)
+    torch.testing.assert_close(out, expected, atol=3e-2, rtol=3e-2)
+
+
+def _has_nvidia_triton_compiler() -> bool:
+    if not fish_kvcache_triton.is_available() or current_platform.is_rocm() or current_platform.is_xpu():
+        return False
+    import inspect
+    from pathlib import Path
+
+    from triton.backends import backends
+
+    backend = backends.get("nvidia")
+    if backend is None or backend.compiler is None:
+        return False
+    nvidia_dir = Path(inspect.getfile(backend.compiler)).resolve().parent
+    return (nvidia_dir / "bin" / "ptxas").is_file()
+
+
+_requires_nvidia_triton_compiler = pytest.mark.skipif(
+    not _has_nvidia_triton_compiler(),
+    reason="Requires Triton with the NVIDIA ptxas compiler backend",
+)
+
+
+@_requires_nvidia_triton_compiler
+def test_fish_kvcache_triton_kernels_despecialize_dynamic_dimensions(tmp_path, monkeypatch):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    from triton.compiler import compile as triton_compile
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    target = GPUTarget("cuda", 75, 32)
+
+    small_kernel = fish_kvcache_triton._small_decode_kernel
+    assert "MAX_SEQ_LEN" not in small_kernel.arg_names
+    small_blocks_idx = small_kernel.arg_names.index("MAX_BLOCKS_PER_SEQ")
+    assert small_blocks_idx not in small_kernel.constexprs
+    assert "MAX_BLOCKS_PER_SEQ" in small_kernel.do_not_specialize
+
+    partial_kernel = fish_kvcache_triton._split_partial_decode_kernel
+    for name in ("MAX_BLOCKS_PER_SEQ", "BATCH_SIZE"):
+        idx = partial_kernel.arg_names.index(name)
+        assert idx not in partial_kernel.constexprs
+        assert name in partial_kernel.do_not_specialize
+
+    combine_kernel = fish_kvcache_triton._split_combine_decode_kernel
+    for name in ("BATCH_SIZE", "NUM_SPLITS"):
+        idx = combine_kernel.arg_names.index(name)
+        assert idx not in combine_kernel.constexprs
+        assert name in combine_kernel.do_not_specialize
+
+    for max_blocks in (64, 96):
+        triton_compile(
+            ASTSource(
+                fn=small_kernel,
+                signature={
+                    "Q": "*fp16",
+                    "K": "*fp16",
+                    "V": "*fp16",
+                    "BLOCK_TABLE": "*i32",
+                    "SEQ_LENS": "*i32",
+                    "OUT": "*fp16",
+                    "MAX_BLOCKS_PER_SEQ": "i32",
+                },
+                constexprs={
+                    "SCALE": 0.08838834764831845,
+                    "NUM_Q_HEADS": 4,
+                    "NUM_KV_HEADS": 2,
+                    "KV_GROUP": 2,
+                    "BLOCK_H": 2,
+                    "BLOCK_D": 128,
+                    "BLOCK_N": 128,
+                    "K_STRIDE_BLOCK": 4096,
+                    "K_STRIDE_TOKEN": 256,
+                    "K_STRIDE_HEAD": 128,
+                    "K_STRIDE_DIM": 1,
+                    "V_STRIDE_BLOCK": 4096,
+                    "V_STRIDE_TOKEN": 256,
+                    "V_STRIDE_HEAD": 128,
+                    "V_STRIDE_DIM": 1,
+                    "GUARD_MAX_SEQ_LEN": 0,
+                },
+            ),
+            target=target,
+            options={"num_warps": 4, "num_stages": 3},
+        )
+        triton_compile(
+            ASTSource(
+                fn=partial_kernel,
+                signature={
+                    "Q": "*fp16",
+                    "K": "*fp16",
+                    "V": "*fp16",
+                    "BLOCK_TABLE": "*i32",
+                    "SEQ_LENS": "*i32",
+                    "PARTIAL_M": "*fp32",
+                    "PARTIAL_L": "*fp32",
+                    "PARTIAL_ACC": "*fp32",
+                    "MAX_BLOCKS_PER_SEQ": "i32",
+                    "BATCH_SIZE": "i32",
+                },
+                constexprs={
+                    "SCALE": 0.08838834764831845,
+                    "NUM_Q_HEADS": 4,
+                    "NUM_KV_HEADS": 2,
+                    "KV_GROUP": 2,
+                    "BLOCK_H": 2,
+                    "BLOCK_D": 128,
+                    "BLOCK_N": 64,
+                    "K_STRIDE_BLOCK": 4096,
+                    "K_STRIDE_TOKEN": 256,
+                    "K_STRIDE_HEAD": 128,
+                    "K_STRIDE_DIM": 1,
+                    "V_STRIDE_BLOCK": 4096,
+                    "V_STRIDE_TOKEN": 256,
+                    "V_STRIDE_HEAD": 128,
+                    "V_STRIDE_DIM": 1,
+                    "SPLIT_TOKENS": 1024,
+                    "MIN_SEQ_LEN": 1025,
+                },
+            ),
+            target=target,
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        triton_compile(
+            ASTSource(
+                fn=combine_kernel,
+                signature={
+                    "SEQ_LENS": "*i32",
+                    "PARTIAL_M": "*fp32",
+                    "PARTIAL_L": "*fp32",
+                    "PARTIAL_ACC": "*fp32",
+                    "OUT": "*fp16",
+                    "BATCH_SIZE": "i32",
+                    "NUM_SPLITS": "i32",
+                },
+                constexprs={
+                    "NUM_Q_HEADS": 4,
+                    "NUM_KV_HEADS": 2,
+                    "KV_GROUP": 2,
+                    "BLOCK_H": 2,
+                    "BLOCK_D": 128,
+                    "MIN_SEQ_LEN": 1025,
+                },
+            ),
+            target=target,
+            options={"num_warps": 4, "num_stages": 3},
+        )
+
+    assert len(list(tmp_path.rglob("*.cubin"))) == 3
+
+
+@_requires_nvidia_triton_compiler
+def test_fish_kvcache_long_decode_fits_64kb_shared_memory_target(monkeypatch):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    from triton.compiler import compile as triton_compile
+
+    orig_partial_kernel = fish_kvcache_triton._split_partial_decode_kernel
+    captured_partial_launches = []
+
+    class _KernelRecorder:
+        def __init__(self, record):
+            self._record = record
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                if self._record:
+                    captured_partial_launches.append((grid, args, kwargs))
+
+            return _launch
+
+    monkeypatch.setattr(fish_kvcache_triton, "_small_decode_kernel", _KernelRecorder(False))
+    monkeypatch.setattr(fish_kvcache_triton, "_split_partial_decode_kernel", _KernelRecorder(True))
+    monkeypatch.setattr(fish_kvcache_triton, "_split_combine_decode_kernel", _KernelRecorder(False))
+
+    q = torch.zeros((2, 32, 128), dtype=torch.float16)
+    k_cache = torch.zeros((128, 16, 8, 128), dtype=torch.float16)
+    v_cache = torch.zeros_like(k_cache)
+    block_table = torch.zeros((2, 128), dtype=torch.int32)
+    seq_lens = torch.full((2,), 2048, dtype=torch.int32)
+    out = torch.empty_like(q)
+    partial_m = torch.empty((2, 2, 32), dtype=torch.float32)
+    partial_l = torch.empty((2, 2, 32), dtype=torch.float32)
+    partial_acc = torch.empty((2, 2, 32, 128), dtype=torch.float32)
+
+    monkeypatch.setattr(fish_kvcache_triton, "get_max_shared_memory_bytes", lambda _gpu=0: 65536)
+
+    fish_kvcache_triton.fish_decode_kvcache_attn_triton(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        seq_lens,
+        out,
+        scale=128**-0.5,
+        max_seq_len=2048,
+        small_path_max_seq_len=1024,
+        long_split_tokens=1024,
+        partial_m=partial_m,
+        partial_l=partial_l,
+        partial_acc=partial_acc,
+    )
+    assert len(captured_partial_launches) == 1
+    _, _, launch_64kb = captured_partial_launches[0]
+
+    signature = {
+        "Q": "*fp16",
+        "K": "*fp16",
+        "V": "*fp16",
+        "BLOCK_TABLE": "*i32",
+        "SEQ_LENS": "*i32",
+        "PARTIAL_M": "*fp32",
+        "PARTIAL_L": "*fp32",
+        "PARTIAL_ACC": "*fp32",
+        "MAX_BLOCKS_PER_SEQ": "i32",
+        "BATCH_SIZE": "i32",
+    }
+    constexprs = {
+        "SCALE": float(launch_64kb["SCALE"]),
+        "NUM_Q_HEADS": int(launch_64kb["NUM_Q_HEADS"]),
+        "NUM_KV_HEADS": int(launch_64kb["NUM_KV_HEADS"]),
+        "KV_GROUP": int(launch_64kb["KV_GROUP"]),
+        "BLOCK_H": int(launch_64kb["BLOCK_H"]),
+        "BLOCK_D": int(launch_64kb["BLOCK_D"]),
+        "BLOCK_N": int(launch_64kb["BLOCK_N"]),
+        "K_STRIDE_BLOCK": int(launch_64kb["K_STRIDE_BLOCK"]),
+        "K_STRIDE_TOKEN": int(launch_64kb["K_STRIDE_TOKEN"]),
+        "K_STRIDE_HEAD": int(launch_64kb["K_STRIDE_HEAD"]),
+        "K_STRIDE_DIM": int(launch_64kb["K_STRIDE_DIM"]),
+        "V_STRIDE_BLOCK": int(launch_64kb["V_STRIDE_BLOCK"]),
+        "V_STRIDE_TOKEN": int(launch_64kb["V_STRIDE_TOKEN"]),
+        "V_STRIDE_HEAD": int(launch_64kb["V_STRIDE_HEAD"]),
+        "V_STRIDE_DIM": int(launch_64kb["V_STRIDE_DIM"]),
+        "SPLIT_TOKENS": int(launch_64kb["SPLIT_TOKENS"]),
+        "MIN_SEQ_LEN": int(launch_64kb["MIN_SEQ_LEN"]),
+    }
+
+    compiled_sm75 = triton_compile(
+        ASTSource(fn=orig_partial_kernel, signature=signature, constexprs=constexprs),
+        target=GPUTarget("cuda", 75, 32),
+        options={
+            "num_warps": int(launch_64kb["num_warps"]),
+            "num_stages": int(launch_64kb["num_stages"]),
+        },
+    )
+    assert compiled_sm75.metadata.shared <= 65536
+    assert launch_64kb["BLOCK_N"] == 64
+    assert launch_64kb["num_stages"] == 2
+
+    captured_partial_launches.clear()
+    monkeypatch.setattr(fish_kvcache_triton, "get_max_shared_memory_bytes", lambda _gpu=0: 166912)
+    fish_kvcache_triton.fish_decode_kvcache_attn_triton(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        seq_lens,
+        out,
+        scale=128**-0.5,
+        max_seq_len=2048,
+        small_path_max_seq_len=1024,
+        long_split_tokens=1024,
+        partial_m=partial_m,
+        partial_l=partial_l,
+        partial_acc=partial_acc,
+    )
+    assert len(captured_partial_launches) == 1
+    _, _, launch_large_smem = captured_partial_launches[0]
+    assert launch_large_smem["BLOCK_N"] == 128
+    assert launch_large_smem["num_stages"] == 3
