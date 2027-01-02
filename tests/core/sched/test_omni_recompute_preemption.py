@@ -45,6 +45,8 @@ def _scheduler(
     async_scheduling=None,
     model_overrides=None,
     additional_config=None,
+    *,
+    scheduler_cls=None,
 ):
     config = VllmConfig(additional_config=additional_config or {})
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
@@ -93,7 +95,8 @@ def _scheduler(
             )
         ],
     )
-    scheduler_cls = omni_ar_scheduler.OmniARAsyncScheduler if async_scheduling else OmniARScheduler
+    if scheduler_cls is None:
+        scheduler_cls = omni_ar_scheduler.OmniARAsyncScheduler if async_scheduling else OmniARScheduler
     scheduler = scheduler_cls(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
     if requires_kv_delivery:
         connector = Mock(spec=KVConnectorBase_V1)
@@ -655,3 +658,70 @@ def test_reserve_adds_only_what_the_callers_reservation_does_not_cover(scheduler
 def test_reserve_is_installed_only_for_fail_mode_full_attention(mode, sliding_window):
     scheduler = _scheduler(mode, num_blocks=6, sliding_window=sliding_window)
     assert scheduler._preemption_reserve is None
+
+
+@pytest.mark.parametrize("boundary", ["abc", "eos", "budget"])
+def test_yue2_async_preemption_replays_phase_boundary(boundary):
+    from vllm_omni.model_executor.models.yue2.request import AUTO_ABC, SEMANTIC_ARGS, phase_params
+    from vllm_omni.model_executor.models.yue2.runtime import AcousticPhase, Yue2Scheduler
+    from vllm_omni.model_executor.models.yue2.yue2 import ABC_END, CODEC_OFFSET, MUSIC_END, MUSIC_START
+    from vllm_omni.request import OmniRequest
+
+    scheduler = _scheduler(
+        mode="allow", scheduler_cls=Yue2Scheduler, async_scheduling=True, num_blocks=4, max_num_batched_tokens=16
+    )
+    prefix = list(range(15))
+    abc = boundary == "abc"
+    params = phase_params(prefix, "abc" if abc else "semantic", 42, 2 if boundary == "budget" else 32)
+    params.min_tokens = 0
+    if abc:
+        params.extra_args.update({AUTO_ABC: True, SEMANTIC_ARGS: phase_params([], "semantic", 42, 32).extra_args})
+    request = OmniRequest("song", prefix, params, None)
+    scheduler.add_request(request)
+
+    def deliver(step, tokens):
+        output = _output(request)
+        output.sampled_token_ids = [tokens]
+        return scheduler.update_from_output(step, output)
+
+    # Only one page is available until the in-flight decode has been preempted.
+    pool = scheduler.kv_cache_manager.block_pool
+    held = pool.get_new_blocks(2)
+    first = scheduler.schedule()
+    decode = scheduler.schedule()
+    assert request.num_output_placeholders == 2
+    token = 1 if abc else CODEC_OFFSET
+    deliver(first, [token])
+    pressure = scheduler.schedule()
+    assert request.status == RequestStatus.PREEMPTED
+    assert request.num_stale_output_tokens == 1
+    last = {"abc": ABC_END, "eos": MUSIC_END, "budget": CODEC_OFFSET + 1}[boundary]
+    results = deliver(decode, [last])
+    assert request.status == RequestStatus.PREEMPTED
+    assert request.num_stale_output_tokens == request.num_output_placeholders == 0
+    assert list(request.output_token_ids) == [token, last]
+    if boundary != "budget":
+        assert not any(o.new_token_ids for batch in results.values() for o in batch.outputs)
+    scheduler.update_from_output(pressure, _output())
+    pool.free_blocks(held)
+
+    replay = scheduler.schedule()
+    assert replay.num_scheduled_tokens == {"song": 16}
+    assert request.num_output_placeholders == 0
+    assert not replay.acoustic_tails
+    deliver(replay, [])
+    final = scheduler.schedule()
+    assert final.num_scheduled_tokens == {"song": 1}
+    assert final.forced_tokens == {"song": MUSIC_START if abc else MUSIC_END}
+    if abc:
+        deliver(final, [MUSIC_START])
+        assert request.sampling_params.extra_args["yue2_phase"] == "semantic"
+        assert list(request.output_token_ids) == [token, ABC_END, MUSIC_START]
+    elif boundary == "budget":
+        deliver(final, [MUSIC_END])
+        assert request.yue2_semantic_truncated
+        assert scheduler.schedule().acoustic_tails == {"song": ([token, last], True)}
+    else:
+        assert request.yue2_acoustic_phase is AcousticPhase.TAIL_IN_FLIGHT
+        assert final.acoustic_tails == {"song": ([token], False)}
+        assert "song" in final.acoustic_kv_bindings

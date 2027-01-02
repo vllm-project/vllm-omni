@@ -6,8 +6,9 @@ The default profile uses Model Runner V2 on CUDA with vLLM 0.34. Its
 model-owned sampler preserves ABC and semantic sampling, request-local seeds
 and paired CFG. Model-state lifecycle hooks retain acoustic jobs after releasing AR slots,
 so audio completion, truncation/error metadata and cancellation survive the
-handoff. TP/PP, asynchronous scheduling, prefix caching, external KV transfer
-and speculative decoding remain unsupported.
+handoff. Async scheduling is enabled by default for ordinary requests.
+TP/PP, prefix caching, external KV transfer and speculative decoding remain
+unsupported.
 
 ## Summary
 
@@ -95,6 +96,9 @@ uses a separate native AR slot and paged KV, and receives the token sampled
 once from guided logits on the positive branch. Only the positive branch
 synthesizes audio.
 
+Paired CFG requires synchronous scheduling. Set stage 0
+`async_scheduling: false` in the deployment or pass
+`--stage-overrides '{"0":{"async_scheduling":false}}'`.
 CFG needs at least two AR slots, complete prefills, sufficient prefill token
 budget for both actual prefixes, and enough KV capacity to reserve both
 branches through their output budgets. A pair that cannot fit fails its
@@ -103,11 +107,11 @@ request lengths; four AR slots allow at most two guided semantic songs.
 Ordinary CFG=1 songs retain native AR admission and support one-slot servers.
 
 This implementation requires one GPU (`TP=PP=1`), Model Runner V2,
-synchronous FCFS scheduling, prefix caching disabled, and no external KV
+FCFS scheduling, prefix caching disabled, and no external KV
 connector or speculative decoding. Chunked prefill remains available for
 ordinary requests; CFG requests require it disabled. The default config
-keeps the existing 24576 context, four AR slots and eager backbone, with
-chunked prefill disabled. Existing two-call ABC/semantic clients and external
+uses a 24576-token context, four AR slots, and AR CUDA graphs
+(`enforce_eager: false`), with chunked prefill disabled. Existing two-call ABC/semantic clients and external
 scores remain supported; pipeline, architecture and HTTP endpoint names stay
 `yue2`, `Yue2ForCausalLM` and `/v1/audio/speech`.
 

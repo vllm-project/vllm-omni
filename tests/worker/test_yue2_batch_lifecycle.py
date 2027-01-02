@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """V2 batch binding and the AR-to-acoustic lifecycle for YuE2."""
 
+import sys
 from dataclasses import replace
 
 import numpy as np
@@ -49,6 +50,7 @@ def batch():
 def state(mocker):
     state = object.__new__(Yue2ModelState)
     state.model = mocker.Mock(spec=Yue2ForCausalLM)
+    state.model.take_acoustic_retired.return_value = set()
     state.intermediate_buffer = OmniIntermediateBuffer(4)
     for slot, rid, seed in ((1, "first", 11), (3, "second", 22)):
         state.intermediate_buffer.buffers[slot] = {
@@ -91,7 +93,12 @@ def test_v2_sampler_uses_model_tokens_and_keeps_prefill_counts(state, batch, moc
     state.model.sample.return_value = SamplerOutput(tokens, None)
     hidden = torch.arange(16).reshape(4, 4)
     stock = mocker.Mock(side_effect=AssertionError("YuE2 must own real-request sampling"))
-    request_state = mocker.Mock(spec=RequestState, prefill_len=mocker.Mock(gpu=torch.tensor([0, 5, 0, 3])))
+    request_state = mocker.Mock(
+        spec=RequestState,
+        prefill_len=mocker.Mock(gpu=torch.tensor([0, 5, 0, 3])),
+        all_token_ids=mocker.Mock(gpu=torch.zeros(4, 8, dtype=torch.int32)),
+        total_len=mocker.Mock(gpu=torch.tensor([0, 5, 0, 3])),
+    )
     result = sampler.sample_step(hidden, batch, request_state, None, stock)
     torch.testing.assert_close(state.model.compute_logits.call_args.args[0], hidden[[1, 3]])
     assert result.sampler_output.sampled_token_ids is tokens
@@ -231,14 +238,28 @@ def test_waiting_semantic_cfg_pair_releases_its_old_abc_slot(mocker, monkeypatch
 def test_audio_completion_preserves_metadata_and_drains_started_once(state, mocker, asynchronous):
     audio = {"audio": torch.ones(2, 8), "sr": torch.tensor(48000), "meta.truncated": torch.tensor(1)}
     model = mocker.Mock(spec=Yue2ForCausalLM, acoustic_started=["song"])
-    model.poll_audio.return_value = {"song": audio}
+    model.take_legacy_draws.return_value = {"song": object()}
+    model.poll_audio.return_value = ({"song": audio}, False)
     runner = object.__new__(OmniARModelRunner)
     runner.model_state = state
     state.model = model
     output = OmniModelRunnerOutput(req_ids=["song"], sampled_token_ids=[[MUSIC_END]])
     output._async_chunk = False
-    carrier = mocker.Mock(spec=AsyncModelRunnerOutput, get_output=lambda: output) if asynchronous else output
+    carrier = mocker.Mock(spec=AsyncModelRunnerOutput) if asynchronous else output
+    if asynchronous:
+        carrier.get_output.return_value = output
     result = runner._finalize_runner_output(carrier, idle=False)
+    if asynchronous:
+        carrier.get_output.assert_not_called()
+        model.commit_legacy_draws.assert_not_called()
+        # This later notification belongs to another tick, even if the
+        # first tick's tokens have not been consumed yet.
+        model.acoustic_started.append("later")
+        result = result.get_output()
+        carrier.get_output.assert_called_once_with()
+        assert model.acoustic_started == ["later"]
+        model.acoustic_started.clear()
+    model.commit_legacy_draws.assert_called_once_with(mocker.ANY, output)
     assert result.req_ids == ["song"] and result.sampled_token_ids == [[MUSIC_END]]
     assert result.acoustic_started == ["song"] and not model.acoustic_started
     assert result.acoustic_ready["song"] is audio
@@ -251,20 +272,26 @@ def test_idle_execution_polls_audio_without_a_sampling_step(state, mocker, dummy
     runner.model_state, runner.model = state, state.model
     runner.model.acoustic_started = []
     runner.execute_model_state = None
+    if not dummy:
+        runner.kv_caches_by_layer = {"layer": torch.empty(0)}
+    post_execute = mocker.spy(Yue2ModelState, "post_execute_model")
 
-    def poll_audio():
-        assert torch.is_inference_mode_enabled()
-        return {"song": {"audio": torch.ones(2, 8)}}
+    def poll_audio(*, report_progress):
+        assert torch.is_inference_mode_enabled() and report_progress
+        return {"song": {"audio": torch.ones(2, 8)}}, False
 
     runner.model.poll_audio.side_effect = poll_audio
     mocker.patch.object(runner, "_handle_kv_transfer_pre")
     output = OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[])
     mocker.patch.object(OmniGPUModelRunner, "execute_model", return_value=output)
-    result = runner.execute_model(_schedule(), dummy_run=dummy)
+    schedule = _schedule()
+    result = runner.execute_model(schedule, dummy_run=dummy)
     if dummy:
         assert result is output
         runner.model.poll_audio.assert_not_called()
+        post_execute.assert_not_called()
     else:
+        post_execute.assert_called_once_with(state, schedule, runner.kv_caches_by_layer)
         assert result.acoustic_ready["song"]["audio"].shape == (2, 8)
 
 
@@ -276,3 +303,21 @@ def test_other_model_states_preserve_deferred_outputs(mocker, state_cls, idle):
     output = mocker.Mock(spec=AsyncModelRunnerOutput)
     assert runner._finalize_runner_output(output, idle=idle) is output
     output.get_output.assert_not_called()
+
+
+@pytest.mark.parametrize("has_cache", [False, True])
+def test_unusable_paged_binding_retires_and_falls_back(state, monkeypatch, mocker, has_cache):
+    monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn", None)
+    song = mocker.Mock(first_chunk_kv=None, finished=False)
+    state.model._states = {"song": song}
+    state.model.acoustic_retired = set()
+    output = mocker.Mock(
+        spec=Yue2SchedulerOutput,
+        acoustic_kv_bindings={"song": ([0], 4, 2)},
+        acoustic_tails={"song": ([1, 2], False)},
+    )
+
+    state.post_execute_model(output, {"layer": mocker.Mock(is_cuda=True)} if has_cache else {})
+    assert song.first_chunk_kv is None
+    assert state.model.acoustic_retired == {"song"}
+    state.model.submit_acoustic.assert_called_once_with(song, [1, 2], False)

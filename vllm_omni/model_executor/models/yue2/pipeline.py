@@ -11,7 +11,7 @@ duplicated across stages. The VAE decoder is a separate repository
 ``hf_overrides.yue2_vae_revision`` in the deployment config.
 
 Sampling is model-owned. ``sampling_constraints`` pins ``detokenize`` and the
-union of both phase end tokens; ``extra_args`` carry the phase and the
+song end token; ``extra_args`` carry the phase and the
 request-local sampling preset. The V2 model state reads each request's
 sampling parameters before every forward or CUDA graph replay.
 """
