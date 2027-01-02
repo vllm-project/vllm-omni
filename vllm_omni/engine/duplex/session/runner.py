@@ -162,6 +162,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_RESOURCE_INTERVAL_S = 10.0
+_RESOURCE_TIMEOUT_S = 1.0
+
 #: How long a stage-progress record of an input-clocked session waits for the
 #: response continuations spawned by its output's handler before the
 #: acknowledgement goes out without them (``_on_stage_progress``).
@@ -342,6 +345,7 @@ class DuplexSessionRunner:
         self._worker_stopped = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._background_tasks: set[asyncio.Task[None]] = set()
+        self._resource_rpc: asyncio.Task[list[object]] | None = None
         #: Response continuations a stage-progress record already waited for in vain
         #: (``_on_stage_progress``): later records do not wait for them again.
         self._timed_out_continuations: set[asyncio.Task[None]] = set()
@@ -458,6 +462,53 @@ class DuplexSessionRunner:
         self._worker = self._loop.create_task(self._run(), name=f"duplex-session-{session.session_id}")
         self.emit({"type": "session.created", "session": session.as_public_dict()})
 
+        if session.perf is not None and self.plugin.supports_resource_stats:
+            self.spawn(self._periodic_resources(), name="duplex-resources")
+
+    async def _periodic_resources(self) -> None:
+        try:
+            while not self.closing:
+                await asyncio.sleep(_RESOURCE_INTERVAL_S)
+                if not self.closing:
+                    await self.sample_resources()
+        finally:
+            if self._resource_rpc is not None and not self._resource_rpc.done():
+                self._resource_rpc.cancel()
+
+    async def sample_resources(self, *, cleanup: str | None = None) -> None:
+        """Only the waiter writes to the ledger, never a late RPC completion."""
+        perf = self.session.perf
+        if perf is None or not self.plugin.supports_resource_stats:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RESOURCE_TIMEOUT_S
+        previous = self._resource_rpc
+        if previous is not None and not previous.done():
+            if cleanup is None:
+                return
+            await asyncio.wait((previous,), timeout=_RESOURCE_TIMEOUT_S)
+        remaining = deadline - loop.time()
+        if remaining <= 0 or (previous is not None and not previous.done()):
+            perf.record_resources([], cleanup=cleanup, error="busy")
+            return
+        task = asyncio.create_task(self.stage_port.session_resources(self.session.session_id, timeout=remaining))
+        self._resource_rpc = task
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        try:
+            done, _ = await asyncio.wait((task,), timeout=remaining)
+            if not done:
+                perf.record_resources([], cleanup=cleanup, error="timeout")
+            elif task.cancelled():
+                perf.record_resources([], cleanup=cleanup, error="cancelled")
+            elif cleanup is not None or not self.closing:
+                perf.record_resources(task.result(), cleanup=cleanup)
+        except Exception:
+            logger.debug("Duplex resource snapshot unavailable", exc_info=True)
+            perf.record_resources([], cleanup=cleanup, error="unavailable")
+        finally:
+            if cleanup is not None and not task.done():
+                task.cancel()
+
     def submit(self, command: DuplexCommand) -> None:
         if isinstance(command, AppendAudio | AppendText):
             self._pending_input_appends += 1
@@ -469,14 +520,19 @@ class DuplexSessionRunner:
             self._admitted_acks.append(clock.admit_input(command.wire_type))
         self._mailbox.put_nowait(command)
 
-    def on_stage_work(self, rows: Sequence[tuple[int, int, int, int, int]]) -> None:
-        """Record ``(stage_id, epoch, seq, start_ns, duration_ns)`` step spans (orchestrator loop).
+    def on_stage_work(
+        self,
+        rows: Sequence[tuple[int, int, int, int, int]],
+        *,
+        token_counts: Sequence[tuple[int, int, int, int]] = (),
+    ) -> None:
+        """Record step spans and per-chunk scheduled token deltas on the orchestrator loop.
 
         Spans arrive with the raw stage output, not with a session output: a step
         whose output never reaches the session still did work for its chunk.
         """
         if self.session.perf is not None:
-            self.session.perf.record_stage_work(rows)
+            self.session.perf.record_stage_work(rows, token_counts=token_counts)
 
     def input_refused(self, command: DuplexCommand, code: str) -> None:
         """The manager refused ``command`` at admission and answered it with error ``code``.
@@ -3238,8 +3294,11 @@ class DuplexSessionRunner:
         # session two terminal events: this path can run concurrently, when an
         # append task abandoned by that close fails and calls back in.
         if not self.run.closed_emitted and not self.run.closed_deferred:
-            self.run.closed_emitted = True
-            self.emit({"type": "session.closed", "session_id": session.session_id, "reason": reason})
+            if session.perf is not None and self.plugin.supports_resource_stats:
+                self.run.closed_deferred = True
+            else:
+                self.run.closed_emitted = True
+                self.emit({"type": "session.closed", "session_id": session.session_id, "reason": reason})
         session.close()
         # The manager aborts the stage requests (if any) and frees the
         # admission slot; a session without stage requests must not stay

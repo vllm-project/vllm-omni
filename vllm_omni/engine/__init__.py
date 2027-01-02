@@ -200,6 +200,7 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     # ``ModelRunnerOutput.logprobs``; a ``LogprobsTensors`` annotation would send
     # the numpy dtype string into ``_decode_tensor``'s ``getattr(torch, dtype)``.
     new_logprobs: LogprobsLists | None = None
+    stage_work_tokens: tuple[int, list[tuple[int, int, int]]] | None = None
 
 
 class OmniEngineCoreOutputs(EngineCoreOutputs):

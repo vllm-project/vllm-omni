@@ -2448,6 +2448,19 @@ class StagePool:
                 "error": f"stage {self.stage_id} replica {replica_id} is not attached",
             }
         try:
+            if method == "omni_duplex_resources":
+                if (
+                    self.stage_id != 0
+                    or self.stage_type == "diffusion"
+                    or kwargs
+                    or len(args) != 1
+                    or not isinstance(args[0], str)
+                    or not args[0]
+                ):
+                    raise ValueError("omni_duplex_resources requires Stage 0 and a nonempty session ID")
+                call = cast(StagePoolLLMClient, client).call_utility_all_async(method, args[0], timeout)
+                return {"replica_id": replica_id, "engines": await asyncio.wait_for(call, timeout=timeout)}
+
             if self.stage_type != "diffusion" and method in WEIGHT_TRANSFER_RPC_METHODS:
                 return await self._llm_weight_rpc(cast(StagePoolLLMClient, client), method, timeout, args, kwargs)
 

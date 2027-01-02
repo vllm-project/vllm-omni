@@ -8,7 +8,9 @@ from ``schedule()`` returning the batch to ``update_from_output()`` finishing it
 tagged with the chunk the request was working on. In-process input hooks can
 also report earlier work consumed by that step. The spans ride back to the API
 process on ``OmniEngineCoreOutput.stage_work`` as ``[epoch, seq, start_ns,
-duration_ns]`` rows, the producing step's chunk last. Requests without a chunk id
+duration_ns]`` rows, the producing step's chunk last. Scheduled token counts
+for returned runner rows travel separately so merging spans or including
+prefetch intervals cannot change the counts. Requests without a chunk id
 are never touched. Until a stage first sees a chunk id, each step checks only
 its newly scheduled requests, so collection costs one short loop when it is off.
 """
@@ -16,7 +18,7 @@ its newly scheduled requests, so collection costs one short loop when it is off.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -29,6 +31,7 @@ PERF_CHUNK_KEY = "perf_chunk"
 # Set on a stage Request when an update or a connector payload names its chunk.
 _REQUEST_CHUNK_ATTR = "_omni_duplex_perf_chunk"
 _REQUEST_SPANS_ATTR = "_omni_duplex_stage_work"
+_REQUEST_TOKENS_ATTR = "_omni_duplex_pending_tokens"
 _INPUT_WORK_KEY = "_omni_duplex_input_work"
 # Steps whose update never arrives (engine reset) must not grow the table forever.
 _MAX_IN_FLIGHT_STEPS = 64
@@ -98,13 +101,22 @@ def request_perf_chunk(request: Request) -> tuple[int, int] | None:
     return perf_chunk_from_buffer(getattr(request, "model_intermediate_buffer", None))
 
 
+@dataclass(slots=True)
+class _StepEntry:
+    request: Request
+    chunk: tuple[int, int]
+    input_work: DuplexInputWork | None
+    scheduled_tokens: int
+
+
 class DuplexStageWorkRecorder:
     """Times scheduler steps for measured duplex requests and attaches the spans to outputs."""
 
     def __init__(self, clock: Callable[[], int] = time.monotonic_ns) -> None:
         self._clock = clock
         self._active = False
-        self._in_flight: dict[int, tuple[int, dict[str, tuple[Request, tuple[int, int], DuplexInputWork | None]]]] = {}
+        self._in_flight: dict[int, tuple[int, dict[str, _StepEntry]]] = {}
+        self._report_id = 0
 
     def step_begin(self, scheduler_output: SchedulerOutput, requests: Mapping[str, Request]) -> None:
         if not self._active:
@@ -119,41 +131,65 @@ class DuplexStageWorkRecorder:
             self._active = True
         scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
         entries = {}
-        for req_id in scheduled:
+        for req_id, count in scheduled.items():
             request = requests.get(req_id)
-            chunk = request_perf_chunk(request) if request is not None else None
+            if request is None:
+                continue
+            chunk = request_perf_chunk(request)
             if chunk is not None:
                 buffer = getattr(request, "model_intermediate_buffer", None)
                 work = buffer.pop(_INPUT_WORK_KEY, None) if isinstance(buffer, dict) else None
-                entries[req_id] = (request, chunk, work)
+                entries[req_id] = _StepEntry(request, chunk, work, int(count))
         if not entries:
             return
         if len(self._in_flight) >= _MAX_IN_FLIGHT_STEPS:
             self._in_flight.pop(next(iter(self._in_flight)))
         self._in_flight[id(scheduler_output)] = (self._clock(), entries)
 
-    def step_end(self, scheduler_output: SchedulerOutput, engine_core_outputs: Mapping[int, EngineCoreOutputs]) -> None:
+    def step_end(
+        self,
+        scheduler_output: SchedulerOutput,
+        engine_core_outputs: Mapping[int, EngineCoreOutputs],
+        returned_req_ids: Container[str] = (),
+        failed_kv_load_req_ids: Container[str] = (),
+    ) -> None:
         record = self._in_flight.pop(id(scheduler_output), None)
         if record is None:
             return
         begin_ns, entries = record
         end_ns = self._clock()
-        by_id = {}
-        for request, chunk, work in entries.values():
+        self._report_id += 1
+        for req_id, entry in entries.items():
+            request, chunk, work = entry.request, entry.chunk, entry.input_work
             if isinstance(work, DuplexInputWork) and work.chunk == chunk:
                 for start, end in sorted(work.spans):
                     if start < begin_ns:
                         _add_span(request, chunk, start, min(end, begin_ns))
             _add_span(request, chunk, begin_ns, end_ns)
-            by_id[request.request_id] = request
+            if req_id in returned_req_ids and req_id not in failed_kv_load_req_ids:
+                pending = getattr(request, _REQUEST_TOKENS_ATTR, None)
+                if pending is None:
+                    pending = {}
+                    setattr(request, _REQUEST_TOKENS_ATTR, pending)
+                pending[chunk] = pending.get(chunk, 0) + entry.scheduled_tokens
         for client_outputs in engine_core_outputs.values():
             for output in getattr(client_outputs, "outputs", ()):
-                request = by_id.get(output.request_id)
-                if request is not None and hasattr(output, "stage_work"):
-                    spans = getattr(request, _REQUEST_SPANS_ATTR, None)
-                    if spans:
-                        output.stage_work = spans
-                        setattr(request, _REQUEST_SPANS_ATTR, [])
+                source = entries.get(output.request_id)
+                if source is None or not hasattr(output, "stage_work"):
+                    continue
+                request = source.request
+                spans = getattr(request, _REQUEST_SPANS_ATTR, None)
+                if not spans:
+                    continue
+                output.stage_work = spans
+                setattr(request, _REQUEST_SPANS_ATTR, [])
+                pending = getattr(request, _REQUEST_TOKENS_ATTR, None)
+                if pending:
+                    output.stage_work_tokens = (
+                        self._report_id,
+                        [(epoch, seq, n) for (epoch, seq), n in pending.items()],
+                    )
+                    pending.clear()
 
     def step_chunk(self, scheduler_output: SchedulerOutput, req_id: str) -> tuple[int, int] | None:
         """The chunk ``req_id`` worked on in this step, fixed at ``schedule()``.
@@ -163,7 +199,7 @@ class DuplexStageWorkRecorder:
         """
         record = self._in_flight.get(id(scheduler_output))
         entry = record[1].get(req_id) if record is not None else None
-        return entry[1] if entry is not None else None
+        return entry.chunk if entry is not None else None
 
 
 def _add_span(request: Request, chunk: tuple[int, int], begin_ns: int, end_ns: int) -> None:

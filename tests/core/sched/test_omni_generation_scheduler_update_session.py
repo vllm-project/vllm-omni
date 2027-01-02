@@ -24,10 +24,10 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoord
 # isort: off
 import vllm_omni  # noqa: F401 - import for side effects (patch vLLM)
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.engine import EngineCoreEventType, FinishReason
 from vllm.v1.metrics.stats import PrefillStats
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
@@ -212,6 +212,45 @@ def test_resumable_generation_stop_marks_segment_boundary() -> None:
     assert output.is_segment_finished is True
     sched._handle_stopped_request.assert_called_once_with(session)
     assert sched._pending_finish_reqs == []
+
+
+@pytest.mark.parametrize("failed_load,expected_tokens", [(False, 3), (True, 2)], ids=["success", "failed-kv-load"])
+def test_generation_reports_unsampled_prefill_and_excludes_failed_kv_loads(
+    mocker, failed_load, expected_tokens
+) -> None:
+    request = _make_request(prompt_token_ids=[1, 2, 3, 4])
+    request.status = RequestStatus.RUNNING
+    request.model_intermediate_buffer = {"duplex": {"perf_chunk": [2, 7]}}
+    sched = _ActionCaptureSchedulerStub(request)
+    req_id = request.request_id
+
+    prefill = SchedulerOutput.make_empty()
+    prefill.scheduled_new_reqs.append(NewRequestData.from_request(request, ([0],), [1, 2, 3, 4]))
+    prefill.num_scheduled_tokens[req_id] = prefill.total_num_scheduled_tokens = 2
+    request.num_computed_tokens = request.num_in_flight_tokens = 2
+    outputs = sched.update_from_output(
+        sched._wrap_omni_scheduler_output(prefill),
+        ModelRunnerOutput(req_ids=[req_id], sampled_token_ids=[[]]),
+    )
+    assert not outputs
+
+    step = SchedulerOutput.make_empty()
+    step.num_scheduled_tokens[req_id] = step.total_num_scheduled_tokens = 1
+    request.num_computed_tokens += 1
+    request.num_in_flight_tokens = 1
+    runner_output = OmniModelRunnerOutput(req_ids=[req_id], sampled_token_ids=[[]], multimodal_outputs=[{}])
+    if failed_load:
+        runner_output.kv_connector_output = KVConnectorOutput(invalid_block_ids={0})
+        mocker.patch.object(sched, "_handle_invalid_blocks", return_value={req_id})
+        finish = mocker.patch.object(sched, "finish_requests")
+
+    outputs = sched.update_from_output(sched._wrap_omni_scheduler_output(step), runner_output)
+    if failed_load:
+        finish.assert_called_once_with({req_id}, RequestStatus.FINISHED_ERROR)
+    [output] = outputs[request.client_index].outputs
+    assert output.request_id == req_id
+    assert output.new_token_ids == []
+    assert output.stage_work_tokens == (2, [(2, 7, expected_tokens)])
 
 
 def test_generation_step_forwards_action_capture() -> None:

@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Per-session record of stage work and emitted audio, by turn (RFC #8325).
 
-The ledger keeps raw data only: each chunk's acceptance and handling times and
-the stage processes' step spans, and each turn's emitted audio. Clients derive
+The ledger keeps each chunk's acceptance and handling times, stage step spans,
+completed-step scheduled token counts and each turn's emitted audio. Clients derive
 busy RTF and the stall ratio from a ``session.stats`` snapshot
 (``vllm_omni.benchmarks.duplex_session_metrics``).
 
@@ -24,6 +24,7 @@ report times relative to the session's open time.
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -53,6 +54,7 @@ class ChunkPerfRecord:
     submitted_ns: int
     # stage_id -> [[start_ns, duration_ns], ...] sorted by start, absolute monotonic time
     stage_work: dict[int, list[list[int]]] = field(default_factory=dict)
+    completed_step_scheduled_tokens: dict[int, int] = field(default_factory=dict)
     # Latest time the API process handled a stage output of this chunk. It only
     # gates finality: None while the chunk is still queued.
     handled_ns: int | None = None
@@ -105,6 +107,35 @@ class TurnPerfRecord:
         )
 
 
+def _resource_status(routes: list[object]) -> str:
+    """Any observed residue is meaningful even if another owner is missing."""
+    complete = bool(routes)
+    for route in routes:
+        if not isinstance(route, dict) or not route.get("engines"):
+            complete = False
+            continue
+        for engine in route["engines"]:
+            kv = engine.get("kv") or {}
+            if kv.get("physical_blocks"):
+                return "residual"
+            if not kv.get("groups") or kv.get("physical_blocks") != 0 or not engine.get("workers"):
+                complete = False
+            for worker in engine.get("workers") or ():
+                tensors = worker.get("retained_tensors")
+                if not tensors:
+                    complete = False
+                    continue
+                if tensors.get("state_present") or tensors.get("devices"):
+                    return "residual"
+                if (
+                    tensors.get("opaque_audio_cache") is not False
+                    or tensors.get("state_present") is not False
+                    or tensors.get("devices") != {}
+                ):
+                    complete = False
+    return "no_visible_state" if complete else "unavailable"
+
+
 class SessionPerfLedger:
     """Bounded per-session store of turns and their chunks."""
 
@@ -122,8 +153,10 @@ class SessionPerfLedger:
         self.stages = [(int(stage_id), str(name)) for stage_id, name in stages]
         self.max_turns = max(1, int(max_turns))
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
+        self._resources: deque[dict[str, object]] = deque(maxlen=32)
         self.dropped_turns = 0
         self.dropped_spans = 0
+        self._completed_step_scheduled_tokens: dict[int, int] = {}
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
         # Chunk id -> turn. A chunk's id is its (epoch, seq) unless that seq was dropped before.
@@ -132,6 +165,20 @@ class SessionPerfLedger:
         self._dropped_chunks: set[tuple[int, int]] = set()
         self._next_retry_id = -1
         self._response_turns: dict[str, tuple[int, int]] = {}
+
+    def record_resources(self, routes: list[object], *, cleanup: str | None = None, error: str | None = None) -> None:
+        """Keep bounded gauges and seal the series at the first terminal sample."""
+        if self._resources and "cleanup" in self._resources[-1]:
+            return
+        sample: dict[str, object] = {
+            "recorded_ns": self._clock() - self.opened_at_ns,
+            "routes": routes,
+        }
+        if error:
+            sample["error"] = error
+        if cleanup is not None:
+            sample.update(cleanup=cleanup, visible_state=_resource_status(routes), pool_release="unconfirmed")
+        self._resources.append(sample)
 
     def now_ns(self) -> int:
         return self._clock()
@@ -171,8 +218,22 @@ class SessionPerfLedger:
         if not turn.chunks and not turn.response_ids:
             del self._turns[turn.key]
 
-    def record_stage_work(self, rows: Iterable[Sequence[int]]) -> None:
-        """Add ``(stage_id, epoch, seq, start_ns, duration_ns)`` spans; unknown chunks are ignored."""
+    def record_stage_work(
+        self, rows: Iterable[Sequence[int]], *, token_counts: Iterable[tuple[int, int, int, int]] = ()
+    ) -> None:
+        """Record spans and (stage_id, epoch, seq, count) deltas from one deduplicated report.
+
+        Token counts are independent of time overlap, prefetch spans and span retention.
+        Like spans, they cannot change a final turn or resurrect a dropped chunk.
+        """
+        for stage_id, epoch, seq, count in token_counts:
+            found = self._chunk(epoch, seq)
+            if found is None or found[0].final or count <= 0:
+                continue
+            chunk = found[1]
+            chunk.stage_work.setdefault(stage_id, [])
+            for totals in (chunk.completed_step_scheduled_tokens, self._completed_step_scheduled_tokens):
+                totals[stage_id] = totals.get(stage_id, 0) + count
         for stage_id, epoch, seq, start_ns, duration_ns in rows:
             found = self._chunk(epoch, seq)
             if found is None:
@@ -251,9 +312,13 @@ class SessionPerfLedger:
         origin = self.opened_at_ns
         return {
             "schema_version": SCHEMA_VERSION,
+            **({"resources": list(self._resources)} if self._resources else {}),
             "clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "origin": "session_opened"},
             "generated_at_ns": self._clock() - origin,
-            "stages": [{"stage_id": stage_id, "name": name} for stage_id, name in self.stages],
+            "stages": [
+                {"stage_id": stage_id, "name": name, **_token_field(self._completed_step_scheduled_tokens, stage_id)}
+                for stage_id, name in self.stages
+            ],
             "turns": [_turn_document(turn, origin) for turn in self._turns.values()],
             "dropped_turns": self.dropped_turns,
             "dropped_spans": self.dropped_spans,
@@ -335,17 +400,26 @@ def _turn_document(turn: TurnPerfRecord, origin: int) -> dict[str, object]:
     }
 
 
+def _token_field(counts: Mapping[int, int], stage_id: int) -> dict[str, int]:
+    return {"completed_step_scheduled_tokens": counts[stage_id]} if stage_id in counts else {}
+
+
 def _chunk_document(chunk: ChunkPerfRecord, origin: int, *, final: bool) -> dict[str, object]:
     done_ns = chunk.done_ns() if final else None
     return {
         "seq": chunk.seq,
         "turn_seq": chunk.turn_seq,
         "submitted_ns": chunk.submitted_ns - origin,
+        "handled_ns": None if chunk.handled_ns is None else chunk.handled_ns - origin,
         "done_ns": None if done_ns is None else done_ns - origin,
         "complete": final,
         "truncated": chunk.truncated,
         "stage_work": [
-            {"stage_id": stage_id, "spans": [[start - origin, duration] for start, duration in spans]}
+            {
+                "stage_id": stage_id,
+                "spans": [[start - origin, duration] for start, duration in spans],
+                **_token_field(chunk.completed_step_scheduled_tokens, stage_id),
+            }
             for stage_id, spans in sorted(chunk.stage_work.items())
         ],
     }

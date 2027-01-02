@@ -1047,9 +1047,13 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self,
         scheduler_output: SchedulerOutput,
         engine_core_outputs: dict[int, EngineCoreOutputs],
+        req_indices: Mapping[str, int],
+        failed_kv_load_req_ids: set[str],
     ) -> None:
-        """Close this step's duplex work spans and attach them to its outputs (RFC #8325)."""
-        OmniSchedulerMixin._duplex_stage_work_recorder(self).step_end(scheduler_output, engine_core_outputs)
+        """Reuse the runner row index even on steps with no sampled tokens."""
+        OmniSchedulerMixin._duplex_stage_work_recorder(self).step_end(
+            scheduler_output, engine_core_outputs, req_indices, failed_kv_load_req_ids
+        )
 
     def _rewrap_scheduled_new_reqs(self, scheduler_output: SchedulerOutput) -> None:
         """Attach Omni payloads without reconstructing existing Omni entries."""

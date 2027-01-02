@@ -39,6 +39,21 @@ def _turn(ledger: SessionPerfLedger, turn_id: int = 0, epoch: int = 0) -> dict:
     return next(t for t in ledger.snapshot()["turns"] if (t["epoch"], t["turn_id"]) == (epoch, turn_id))
 
 
+def test_handling_latency_is_visible_before_turn_finality_and_freezes_on_close() -> None:
+    ledger, clock = _ledger()
+    _open(ledger, seq=1, at=3 * MS)
+    assert _turn(ledger)["chunks"][0]["handled_ns"] is None
+    _handle(ledger, clock, (0, 1), at=8 * MS)
+    chunk = _turn(ledger)["chunks"][0]
+    assert chunk["handled_ns"] - chunk["submitted_ns"] == 5 * MS
+    assert (chunk["done_ns"], chunk["complete"]) == (None, False)
+    _handle(ledger, clock, (0, 1), at=9 * MS)
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+    _handle(ledger, clock, (0, 1), at=11 * MS)
+    chunk = _turn(ledger)["chunks"][0]
+    assert (chunk["handled_ns"], chunk["done_ns"], chunk["complete"]) == (9 * MS, 3 * MS, True)
+
+
 def test_snapshot_is_session_relative_and_final_after_turn_and_responses_end() -> None:
     ledger, clock = _ledger()
     origin = ledger.opened_at_ns
@@ -278,6 +293,44 @@ def test_span_cap_marks_the_chunk_truncated_and_the_turn_never_final() -> None:
     assert stats["turns"][0]["final"] is False
 
 
+def test_token_totals_survive_span_merging_truncation_and_turn_eviction() -> None:
+    ledger, _ = _ledger(max_turns=1, max_spans_per_chunk=2)
+    origin = ledger.opened_at_ns
+    _open(ledger, seq=1)
+    for start, count in [(0, 12), (5, 4), (25, 1), (50, 2)]:
+        ledger.record_stage_work([(0, 0, 1, origin + start, 10)], token_counts=[(0, 0, 1, count)])
+    ledger.record_stage_work([(1, 0, 1, origin + 80, 10)], token_counts=[(1, 0, 1, 6)])
+    stats = ledger.snapshot()
+    assert stats["dropped_spans"] == 2
+    assert stats["turns"][0]["chunks"][0]["stage_work"] == [
+        {"stage_id": 0, "spans": [[0, 15], [25, 10]], "completed_step_scheduled_tokens": 19},
+        {"stage_id": 1, "spans": [], "completed_step_scheduled_tokens": 6},
+    ]
+    ledger.cancel_epoch(0)
+    _open(ledger, seq=1, epoch=1)
+    ledger.record_stage_work([(0, 1, 1, origin + 100, 1)], token_counts=[(0, 0, 1, 99), (0, 1, 1, 3)])
+    stats = ledger.snapshot()
+    assert stats["dropped_turns"] == 1
+    assert [s["completed_step_scheduled_tokens"] for s in stats["stages"]] == [22, 6]
+    assert stats["turns"][0]["chunks"][0]["stage_work"][0]["completed_step_scheduled_tokens"] == 3
+    assert ledger.snapshot() == stats
+
+
+def test_token_counts_respect_dropped_retry_and_final_chunk_identity() -> None:
+    ledger, clock = _ledger()
+    _open(ledger, seq=1)
+    ledger.drop_chunk((0, 1))
+    retry = ledger.open_chunk(epoch=0, seq=1, turn_id=0, turn_seq=1, submitted_ns=clock.now)
+    ledger.record_stage_work([(0, *retry, clock.now, 1)], token_counts=[(0, 0, 1, 40), (0, *retry, 7)])
+    _handle(ledger, clock, retry, at=2)
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+    ledger.record_stage_work([(0, *retry, clock.now, 1)], token_counts=[(0, *retry, 9)])
+    turn = _turn(ledger)
+    assert turn["final"] and turn["late_spans"] == 1
+    assert turn["chunks"][0]["stage_work"][0]["completed_step_scheduled_tokens"] == 7
+    assert ledger.snapshot()["stages"][0]["completed_step_scheduled_tokens"] == 7
+
+
 def test_retention_evicts_the_oldest_finished_turn_first() -> None:
     ledger, clock = _ledger(max_turns=2)
     _open(ledger, seq=1, turn_id=0)
@@ -314,3 +367,72 @@ def test_with_perf_chunk_copies_existing_envelopes_and_creates_missing_ones(plai
         "model_intermediate_buffer": {"duplex": {"perf_chunk": [0, 3]}},
     }
     assert plain == original
+
+
+def _resource_routes(blocks=0):
+    return [
+        {
+            "replica_id": 3,
+            "engines": [
+                {
+                    "engine_index": 2,
+                    "sampled_ns": 123,
+                    "kv": {"physical_blocks": blocks, "groups": [{"group_id": 0}]},
+                    "workers": [
+                        {
+                            "rank": rank,
+                            "sampled_ns": 124 + rank,
+                            "retained_tensors": {"state_present": False, "opaque_audio_cache": False, "devices": {}},
+                        }
+                        for rank in range(2)
+                    ],
+                }
+            ],
+        }
+    ]
+
+
+def test_resource_snapshots_are_bounded_gauges_and_sealed_at_cleanup():
+    ledger, _ = _ledger()
+    assert "resources" not in ledger.snapshot()
+    for blocks in range(50):
+        ledger.record_resources(_resource_routes(blocks))
+    routes = _resource_routes(3)
+    worker = routes[0]["engines"][0]["workers"][1]
+    worker["retained_tensors"]["devices"]["cuda:1"] = {"logical_bytes": 8, "storage_bytes": 16}
+    ledger.record_resources(routes)
+    ledger.record_resources(_resource_routes(), cleanup="completed")
+    ledger.record_resources(_resource_routes(99))
+    samples = ledger.snapshot()["resources"]
+    assert len(samples) == 32
+    assert samples[-2]["routes"] == routes
+    assert samples[-1]["visible_state"] == "no_visible_state"
+    assert samples[-1]["pool_release"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("missing", ["kv", "workers", "retained_tensors", "replica"])
+def test_incomplete_snapshots_never_confirm_release(missing):
+    ledger, _ = _ledger()
+    routes = _resource_routes()
+    engine = routes[0]["engines"][0]
+    if missing == "replica":
+        routes.append({"replica_id": 4, "error": "unavailable"})
+    elif missing == "retained_tensors":
+        engine["workers"][1][missing] = None
+    else:
+        del engine[missing]
+    ledger.record_resources(routes, cleanup="failed")
+    sample = ledger.snapshot()["resources"][-1]
+    assert sample["cleanup"] == "failed"
+    assert sample["visible_state"] == "unavailable"
+    assert sample["pool_release"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("blocks", [0, 2])
+def test_final_resource_residue_in_either_owner(blocks):
+    ledger, _ = _ledger()
+    routes = _resource_routes(blocks)
+    if not blocks:
+        routes[0]["engines"][0]["workers"][1]["retained_tensors"]["state_present"] = True
+    ledger.record_resources(routes, cleanup="completed")
+    assert ledger.snapshot()["resources"][-1]["visible_state"] == "residual"

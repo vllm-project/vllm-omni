@@ -344,3 +344,31 @@ def test_platform_compat_runs_before_engine_construction(monkeypatch):
     with pytest.raises(ConstructionStoppedError):
         StageEngineCoreProc()
     assert calls == ["platform", "engine"]
+
+
+def test_duplex_resource_utility_returns_serializable_worker_snapshots(mocker: MockerFixture):
+    from vllm.v1.worker.worker_base import WorkerBase, WorkerWrapperBase
+
+    engine = StageEngineCoreProc.__new__(StageEngineCoreProc)
+    engine.engine_index = 2
+    engine.scheduler = mocker.Mock(spec=Scheduler)
+    engine.scheduler.kv_cache_manager = mocker.Mock()
+    engine.scheduler.kv_cache_manager.coordinator.single_type_managers = ()
+    engine.model_executor = mocker.Mock(spec=UniProcExecutor)
+    wrapper = object.__new__(WorkerWrapperBase)
+    wrapper.worker = mocker.Mock(spec=WorkerBase)
+    wrapper.worker.rank = 0
+    snapshot = wrapper.worker.get_model.return_value.duplex_retained_tensors
+    snapshot.return_value = {"state_present": False, "devices": {}}
+    engine.model_executor.collective_rpc.side_effect = lambda method, timeout, args: [
+        run_method(wrapper, method, args, {})
+    ]
+
+    result = msgspec.msgpack.decode(msgspec.msgpack.encode(engine.omni_duplex_resources("s", 2.0)))
+    snapshot.assert_called_once_with("s")
+    assert result["engine_index"] == 2
+    assert result["kv"]["groups"] == []
+    (worker,) = result["workers"]
+    assert worker["retained_tensors"] == snapshot.return_value
+    assert worker["rank"] == 0
+    assert worker["sampled_ns"] >= result["sampled_ns"]

@@ -1099,6 +1099,33 @@ async def test_touch_records_activity_and_detach_marks_the_lease_detached() -> N
 # --------------------------------------------------------------------------- #
 
 
+async def test_expiry_reserves_session_id_until_final_stats_are_delivered(monkeypatch) -> None:
+    async with Harness.create(collect_stats=True, idle_ttl_s=2.0, max_sessions=1) as harness:
+        harness.plugin.supports_resource_stats = True
+        sampling = asyncio.Event()
+        release = asyncio.Event()
+
+        async def sample(session_id: str, *, timeout: float) -> list[object]:
+            sampling.set()
+            await release.wait()
+            return []
+
+        monkeypatch.setattr(harness.stage_port, "session_resources", sample)
+        assert (await harness.open("idle")).ok
+        await harness.events()
+        harness.clock.advance(3)
+        expiry = asyncio.create_task(harness.manager.reap_expired())
+        try:
+            await asyncio.wait_for(sampling.wait(), timeout=2)
+            assert harness.manager.free_session_slots == 1
+            assert (await harness.open("idle")).error_code == "session_exists"
+        finally:
+            release.set()
+            await expiry
+        assert [event.type for event in await harness.events()] == ["session.stats", "session.expired"]
+        assert (await harness.open("idle")).ok
+
+
 async def test_reaper_expires_idle_sessions_and_emits_session_expired() -> None:
     async with Harness.create(idle_ttl_s=2.0, disconnect_grace_s=1.0) as harness:
         await harness.open("sid-idle")

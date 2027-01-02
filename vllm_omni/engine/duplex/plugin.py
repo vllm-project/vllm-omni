@@ -590,6 +590,7 @@ class DuplexModelPlugin(ABC):
         return None
 
     projects_intermediate_outputs: bool = False
+    supports_resource_stats: bool = False
     supports_auxiliary_requests: bool = False
     refresh_auxiliary_policy_while_running: bool = True
     #: Whether sessions of this model may set ``extra_body.clock == "input"``;

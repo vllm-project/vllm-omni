@@ -14,6 +14,7 @@ import contextlib
 import math
 import os
 import signal
+import time
 from typing import Any
 
 import msgspec
@@ -34,6 +35,7 @@ from vllm.v1.engine.utils import (
     SignalCallback,
 )
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
+from vllm.v1.worker.worker_base import WorkerBase, WorkerWrapperBase
 
 from vllm_omni.distributed.omni_coordinator import create_stage_coord_client
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
@@ -109,6 +111,18 @@ def _bind_first_audio_sink(model_executor: Any, output_queue: Any, scheduler: An
         model_state.set_first_audio_sink(engine_output_queue_sink(output_queue, scheduler))
         return True
     return False
+
+
+def _runner_duplex_resources(worker: WorkerBase | WorkerWrapperBase, session_id: str) -> dict[str, object]:
+    if isinstance(worker, WorkerWrapperBase):
+        worker = worker.worker
+    model = worker.get_model()
+    snapshot = getattr(model, "duplex_retained_tensors", None)
+    return {
+        "rank": worker.rank,
+        "sampled_ns": time.monotonic_ns(),
+        "retained_tensors": snapshot(session_id) if snapshot is not None else None,
+    }
 
 
 def _release_runner_session_window(worker: Any, session_id: str) -> None:
@@ -237,6 +251,20 @@ class StageEngineCoreProc(EngineCoreProc):
             release_overflowed = getattr(self.scheduler, "release_overflowed_requests", None)
             if release_overflowed is not None:
                 release_overflowed(request)
+
+    def omni_duplex_resources(self, session_id: str, timeout: float | None) -> dict[str, object]:
+        """Sample local tables and workers on demand, even after session teardown."""
+        from vllm_omni.core.sched.duplex_kv import duplex_kv_snapshot
+
+        managers = self.scheduler.kv_cache_manager.coordinator.single_type_managers
+        return {
+            "engine_index": self.engine_index,
+            "sampled_ns": time.monotonic_ns(),
+            "kv": duplex_kv_snapshot(managers, session_id),
+            "workers": self.model_executor.collective_rpc(
+                _runner_duplex_resources, timeout=timeout, args=(session_id,)
+            ),
+        }
 
     def omni_release_session_window(self, session_id: str) -> None:
         policy = getattr(self.scheduler, "_window_policy", None)

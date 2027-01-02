@@ -2391,7 +2391,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `session.created` | 2 | Session opened. OpenAI name; adds `attachment_generation`, `resume_token` and vLLM-Omni keys inside `session` (`id` is the server-allocated session id, `epoch`, `turn_id`, `playback`, `capabilities`, ...). |
 | `session.updated` | 2 | Echo of the effective session config after every `session.update` (same extended `session` object). |
 | `session.heartbeat_ack` | 3 | Reply to `session.heartbeat`. |
-| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, plus the turn's audio pieces; times relative to the session open). Not journaled, so never replayed on resume. |
+| `session.stats` | 3 | Reply to `session.stats.get`: `request_event_id` and a raw `stats` document (per turn: `status`, `final`, `late_spans`, chunks with `submitted_ns`, `handled_ns`, `done_ns`, `complete` and per-stage `[start_ns, duration_ns]` spans, plus the turn's audio pieces; times relative to the session open). Not journaled, so never replayed on resume. |
 | `session.closed` | 3 | Last event on the socket, emitted once the engine released the session; `reason` ∈ `client_close`, `disconnect`, `timeout`, `transport_error`, `shutdown`, `output_backpressure`, `close_details_exceed_output_limit`, ... |
 | `session.resumed` | 3 | Resume accepted; carries the new `attachment_generation` and rotated `resume_token`; journaled events are replayed after it. |
 | `session.replaced` | 3 | Sent to the superseded socket when another socket resumes the session. |
@@ -2573,6 +2573,23 @@ withholds numbers for a turn that emitted audio but has no spans from some stage
 comparable only when every stage runs on the API server's
 host.
 
+A unit receipt acknowledges an ordered input decision. It does not finalize
+a turn. While a turn is open, draining, cancelled or has unhandled or
+truncated chunks, `complete` stays false and `done_ns` stays null.
+For latency analysis with stats enabled, keep these intervals separate.
+
+- Union the selected `stage_work` spans for host-side engine work. Gaps are
+  excluded and overlapping spans count once.
+- The optional `handled_ns` is null until an output marks the chunk handled.
+  Subtract `submitted_ns` for elapsed server time from acceptance to the
+  latest handling mark. This includes waiting and may change before finality.
+  A mark can cover multiple chunks and does not imply successful delivery.
+- For client latency, time the send and matching unit receipt on the same
+  client clock, using session and cumulative audio end to match receipts.
+  Do not equate receipt order with chunk sequence or subtract server times
+  from client times. Report chunk timings per unit only with a verified
+  one-to-one mapping.
+
 ```json
 {"type": "session.stats.get", "event_id": "evt_42"}
 ```
@@ -2580,14 +2597,56 @@ host.
 ```json
 {"type": "session.stats", "session_id": "duplex-5f2a…", "request_event_id": "evt_42",
  "stats": {"schema_version": 1, "clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "origin": "session_opened"},
-  "stages": [{"stage_id": 0, "name": "thinker"}, {"stage_id": 1, "name": "talker"}, {"stage_id": 2, "name": "code2wav"}],
+  "stages": [{"stage_id": 0, "name": "thinker", "completed_step_scheduled_tokens": 132}, {"stage_id": 1, "name": "talker"}, {"stage_id": 2, "name": "code2wav"}],
   "turns": [{"epoch": 0, "turn_id": 0, "status": "done", "final": true, "late_spans": 0, "response_ids": ["resp-…"],
    "chunks": [{"seq": 1, "turn_seq": 1, "submitted_ns": 4000312000, "done_ns": 4291000000,
     "complete": true, "truncated": false,
-    "stage_work": [{"stage_id": 0, "spans": [[4001100000, 48000000]]}]}],
+    "stage_work": [{"stage_id": 0, "spans": [[4001100000, 48000000]], "completed_step_scheduled_tokens": 132}]}],
    "audio": [{"response_id": "resp-…", "emitted_ns": 4215000000, "duration_ms": 520.0}]}],
   "dropped_turns": 0, "dropped_spans": 0}}
 ```
+
+MiniCPM-o 5.5 duplex sessions with stats enabled also report up to 32 recent
+Stage 0 snapshots in `stats.resources`. The first periodic query runs after
+10 seconds. Each query follows the previous one by at least 10 seconds.
+`recorded_ns` is relative to session open. Per-replica `routes` preserve
+[EngineCore and worker gauges](../design/fullduplex.md) and their absolute
+monotonic sample times. Read each EngineCore's KV counts once across ranks.
+Missing routes, errors and null readings mean unavailable data.
+
+On managed close or expiry the server attempts a final `session.stats`
+without a request ID before the terminal event. Sampling has a one-second
+budget and delivery is best effort within the existing output limit.
+Cancelling the local task stops waiting for a reply. An RPC already sent
+to an EngineCore or worker may continue running after cancellation.
+The last sample distinguishes `cleanup` (completed, failed or unconfirmed)
+from `visible_state` (residual, no_visible_state or unavailable).
+An early terminal during independent request cleanup can only report
+unconfirmed cleanup. The scheduler's deferred frees lack session identity,
+so `pool_release` remains unconfirmed even with empty request tables.
+No reaper retry revises an already emitted report.
+
+To track token workload with `duplex_session.collect_stats` enabled, read
+`stats.stages[].completed_step_scheduled_tokens` for the cumulative workload
+of one stage since the session opened. For Thinker comparisons select
+`stage_id == 0` and compare at matched counts as well as matched elapsed times.
+Each `turns[].chunks[].stage_work[]` entry reports the same field for that
+chunk alone. Both fields are optional until the first count arrives.
+
+The unit is one token scheduled for a request in a completed scheduler step
+with a returned runner row. It includes prefill without a sample, speculative
+positions later rejected and stale results under their original chunk.
+Known KV load failures and missing rows are excluded. A successful recompute
+counts again. Reserved prompt slots, generation limits, logical context length
+and accepted output tokens measure different quantities. This counter cannot
+measure exact GPU execution, graph padding or separate encoder work.
+
+Counts arrive with the next raw output for the request. A snapshot can lag
+in-flight or buffered work, and an abort can strand unsent counts. Reports for
+unknown, evicted or already final chunks are ignored. Totals already recorded
+survive cancellation, turn eviction and span truncation. Use the stage total
+directly. Summing retained chunks can miss older work, and summing successive
+snapshots double-counts it.
 
 `C→S session.event_ack`
 

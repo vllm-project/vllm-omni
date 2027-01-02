@@ -57,6 +57,17 @@ class DuplexSlotTokenIds:
         return cls(*ids)
 
 
+def _tensors(value: object) -> Iterator[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _tensors(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _tensors(item)
+
+
 class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
     _backend_text_opens_turn = False
     _reuse_running_vision = True
@@ -92,6 +103,78 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             from .silent_prefix import SilentPrefix
 
             self._silent_prefix = SilentPrefix()
+
+    def retained_tensors(self, session_id: str) -> dict[str, object]:
+        """Measure selected session roots without reading device data or retaining references."""
+        from vllm_omni.engine.duplex.contracts import duplex_resource_request_belongs_to_session
+        from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioKVCache
+
+        state = self.sessions.get(session_id)
+        roots: list[object] = []
+        opaque_audio_cache = False
+        if state is not None:
+            roots.extend(
+                (
+                    state.context_embeds,
+                    state.context_prefix_embeds,
+                    state.context_suffix_embeds,
+                    state.prepared_inputs_embeds,
+                    state.prepared_result,
+                    state.staged_prefill,
+                )
+            )
+            for units in (state.window_units, state.carried_window_units):
+                roots.extend(unit.embeds for unit in units)
+            if state.pending_window_unit is not None:
+                roots.append(state.pending_window_unit.embeds)
+            for closed, _, _, tensor, _, _ in state.replay_inputs.values():
+                roots.extend(unit.embeds for unit in closed)
+                roots.append(tensor)
+            history = getattr(state, "spoken_history", None)
+            if history is not None:
+                roots.append(history.buffer)
+            cache = state.audio_past_key_values
+            if isinstance(cache, StreamingAudioKVCache):
+                roots.append(cache._buffer)
+            elif isinstance(cache, (list, tuple)):
+                roots.append(cache)
+            elif cache is not None:
+                opaque_audio_cache = True
+
+        packed_windows = [self._carried_window_units.get(session_id)]
+        handed = self._handed_window_units.get(session_id)
+        if handed is not None:
+            packed_windows.append(handed[1])
+        packed_windows.extend(
+            packed
+            for request_id, packed in self._replay_windows.items()
+            if duplex_resource_request_belongs_to_session(request_id, session_id)
+        )
+        for packed in packed_windows:
+            if packed is not None:
+                roots.append(packed.embeds)
+                roots.extend(unit.embeds for unit in packed.units or ())
+
+        shared = {t.untyped_storage() for t in self._marker_embeddings.values()}
+        for context, _, prefix, _, suffix, _, _ in self._shared_context_cache.values():
+            shared.update(t.untyped_storage() for t in _tensors((context, prefix, suffix)))
+
+        seen: set[int] = set()
+        storages = set()
+        devices: dict[str, dict[str, int]] = {}
+        for tensor in _tensors(roots):
+            if id(tensor) in seen:
+                continue
+            seen.add(id(tensor))
+            storage = tensor.untyped_storage()
+            if storage in shared:
+                continue
+            counts = devices.setdefault(str(tensor.device), {"logical_bytes": 0, "storage_bytes": 0})
+            counts["logical_bytes"] += tensor.numel() * tensor.element_size()
+            if storage not in storages:
+                storages.add(storage)
+                counts["storage_bytes"] += storage.nbytes()
+        return {"state_present": state is not None, "opaque_audio_cache": opaque_audio_cache, "devices": devices}
 
     def clear_weight_caches(self) -> None:
         self._marker_embeddings.clear()
