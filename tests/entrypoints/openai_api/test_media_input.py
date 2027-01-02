@@ -3,6 +3,7 @@
 
 import asyncio
 import socket
+import ssl
 from functools import partial
 
 import httpx
@@ -193,9 +194,11 @@ async def test_media_download_timeout_includes_address_resolution(monkeypatch, i
 @pytest.mark.asyncio
 async def test_media_download_timeout_closes_a_stalled_body(mocker, install_transport):
     class StalledBody(httpx.AsyncByteStream):
+        started = False
         closed = False
 
         async def __aiter__(self):
+            self.started = True
             yield b"partial media"
             await asyncio.Event().wait()
 
@@ -204,11 +207,14 @@ async def test_media_download_timeout_closes_a_stalled_body(mocker, install_tran
 
     body = StalledBody()
     mocker.patch.object(asyncio.get_running_loop(), "getaddrinfo", return_value=[_address_info("93.184.216.34", 443)])
+    # Avoid synchronous CA bundle loading consuming the timeout before the stream opens under xdist load.
+    mocker.patch.object(media_input.httpx, "create_ssl_context", return_value=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
     install_transport(lambda request: httpx.Response(200, stream=body))
 
     with pytest.raises(media_input.MediaInputTimeoutError):
         await media_input.download_media_bytes(
-            "https://media.example.com/asset", max_bytes=None, source="reference", timeout_s=0.05
+            "https://media.example.com/asset", max_bytes=None, source="reference", timeout_s=0.5
         )
 
+    assert body.started
     assert body.closed
